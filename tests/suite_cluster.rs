@@ -44,6 +44,8 @@ mod e2e_geo_residency_and_wan_lww_convergence;
 mod e2e_mixed_version_matrix;
 #[path = "e2e_multiraft_apply_hydration_and_cold_halt.rs"]
 mod e2e_multiraft_apply_hydration_and_cold_halt;
+#[path = "e2e_pg_mirror_metadata_column_collision.rs"]
+mod e2e_pg_mirror_metadata_column_collision;
 #[path = "e2e_pg_mirror_pub_filters_and_ddl_recovery.rs"]
 mod e2e_pg_mirror_pub_filters_and_ddl_recovery;
 #[path = "e2e_pg_mirror_streaming_throughput_and_wal_lag.rs"]

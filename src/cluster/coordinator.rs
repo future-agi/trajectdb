@@ -16766,15 +16766,354 @@ fn scatter_gather_parquet_export(
     }
 }
 
-fn is_cdc_delete_tombstone(row: &JsonValue) -> bool {
+fn is_cdc_delete_tombstone(row: &JsonValue, explicit_delete_col: Option<&str>) -> bool {
+    let is_tombstone_val = |v: &JsonValue| v.as_i64() == Some(1) || v.as_bool() == Some(true);
+    if let Some(col) = explicit_delete_col {
+        return row.get(col).is_some_and(is_tombstone_val);
+    }
     for col in ["_peerdb_is_deleted", "is_deleted"] {
         if let Some(v) = row.get(col)
-            && (v.as_i64() == Some(1) || v.as_bool() == Some(true))
+            && is_tombstone_val(v)
         {
             return true;
         }
     }
     false
+}
+
+/// Returns `true` when a `POST /api/v1/query` error response indicates a genuine missing table
+/// (`404`, ClickHouse `Code: 60.`, or `400` carrying `DbError::NotFound`'s `"not found"` error),
+/// so `custom_table_replacing_delete_col` can let the downstream shard `INSERT` emit its normal
+/// table-not-found error instead of masking it.
+fn is_show_create_table_not_found(status: u16, resp_bytes: &[u8]) -> bool {
+    if status == 404 {
+        return true;
+    }
+    let text = String::from_utf8_lossy(resp_bytes);
+    if text.contains("Code: 60.") {
+        return true;
+    }
+    if status == 400
+        && let Ok(v) = json::parse(&text)
+        && let Some(err_msg) = v.get("error").and_then(|e| e.as_str())
+    {
+        return err_msg.to_ascii_lowercase().contains("not found");
+    }
+    false
+}
+
+fn is_bare_show_create_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn quote_bare_ident_list(list: &str) -> String {
+    list.split(',')
+        .map(|part| {
+            let trimmed = part.trim();
+            if is_bare_show_create_ident(trimmed) {
+                format!("`{trimmed}`")
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Normalize unquoted valid identifiers (for example hyphenated names like `events-2024` or
+/// `orders--archive`, digit-leading names like `2024_events`, or SQL-keyword identifiers) in
+/// `SHOW CREATE` DDL output so `parse_query_with_dialect` can round-trip responses from both
+/// current and older shard binaries without weakening fail-closed parse validation.
+fn normalize_show_create_ddl_identifiers(ddl: &str) -> String {
+    let trimmed = ddl.trim();
+    let (first_line, rest_lines) = match trimmed.split_once('\n') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (trimmed, None),
+    };
+
+    const CREATE_PREFIXES: &[&str] = &[
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS ",
+        "CREATE MATERIALIZED VIEW ",
+        "CREATE TABLE IF NOT EXISTS ",
+        "CREATE TABLE ",
+        "CREATE VIEW IF NOT EXISTS ",
+        "CREATE VIEW ",
+        "CREATE DICTIONARY IF NOT EXISTS ",
+        "CREATE DICTIONARY ",
+    ];
+
+    let first_upper = first_line.to_ascii_uppercase();
+    let norm_first = CREATE_PREFIXES
+        .iter()
+        .find_map(|prefix| {
+            if !first_upper.starts_with(prefix) {
+                return None;
+            }
+            let after_prefix = &first_line[prefix.len()..];
+            let leading_ws_len = after_prefix.len() - after_prefix.trim_start().len();
+            let after_ws = &after_prefix[leading_ws_len..];
+            let target_end = after_ws
+                .find(|c: char| c.is_ascii_whitespace() || c == '(')
+                .unwrap_or(after_ws.len());
+            let target_tok = &after_ws[..target_end];
+            if target_tok.is_empty()
+                || target_tok.starts_with('`')
+                || target_tok.starts_with('"')
+            {
+                return None;
+            }
+            let parts: Vec<&str> = target_tok.split('.').collect();
+            if !(1..=2).contains(&parts.len())
+                || !parts.iter().all(|p| is_bare_show_create_ident(p))
+            {
+                return None;
+            }
+            let quoted = parts
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(".");
+            Some(format!(
+                "{}{}{}{}",
+                &first_line[..prefix.len()],
+                &after_prefix[..leading_ws_len],
+                quoted,
+                &after_ws[target_end..]
+            ))
+        })
+        .unwrap_or_else(|| first_line.to_string());
+
+    let Some(rest) = rest_lines else {
+        return norm_first;
+    };
+
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    out.push_str(&norm_first);
+    let mut in_table_clauses = false;
+    for line in rest.split('\n') {
+        out.push('\n');
+        if !in_table_clauses {
+            out.push_str(line);
+            if line.trim() == ")" {
+                in_table_clauses = true;
+            }
+            continue;
+        }
+        let line_trim = line.trim();
+        let line_upper = line_trim.to_ascii_uppercase();
+        if line_upper.starts_with("ENGINE")
+            && let Some(eq_pos) = line_trim.find('=')
+            && let Some(open_rel) = line_trim[eq_pos + 1..].find('(')
+            && line_trim.ends_with(')')
+        {
+            let open_pos = eq_pos + 1 + open_rel;
+            let inner = line_trim[open_pos + 1..line_trim.len() - 1].trim();
+            if inner.is_empty() {
+                out.push_str(line);
+            } else if inner.starts_with('(') && inner.ends_with(')') {
+                let inner_list = &inner[1..inner.len() - 1];
+                out.push_str(&line_trim[..=open_pos]);
+                out.push('(');
+                out.push_str(&quote_bare_ident_list(inner_list));
+                out.push_str("))");
+            } else {
+                out.push_str(&line_trim[..=open_pos]);
+                out.push_str(&quote_bare_ident_list(inner));
+                out.push(')');
+            }
+        } else if let Some(kw_len) = if line_upper.starts_with("PRIMARY KEY ") {
+            Some("PRIMARY KEY ".len())
+        } else if line_upper.starts_with("ORDER BY ") {
+            Some("ORDER BY ".len())
+        } else {
+            None
+        } {
+            let val = line_trim[kw_len..].trim();
+            if val.eq_ignore_ascii_case("tuple()") {
+                out.push_str(line);
+            } else if val.starts_with('(') && val.ends_with(')') {
+                out.push_str(&line_trim[..kw_len]);
+                out.push('(');
+                out.push_str(&quote_bare_ident_list(&val[1..val.len() - 1]));
+                out.push(')');
+            } else if is_bare_show_create_ident(val) {
+                out.push_str(&line_trim[..kw_len]);
+                out.push('`');
+                out.push_str(val);
+                out.push('`');
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn parse_replacing_delete_col_from_show_create_ddl(
+    ddl: &str,
+    quoted_target: &str,
+) -> std::result::Result<Option<String>, (u16, String)> {
+    let parsed = match crate::query::parser::parse_query_with_dialect(
+        ddl,
+        crate::query::lexer::SqlDialect::ClickHouse,
+    ) {
+        Ok(stmt) => Ok(stmt),
+        Err(orig_err) => {
+            let normalized = normalize_show_create_ddl_identifiers(ddl);
+            if normalized != ddl {
+                crate::query::parser::parse_query_with_dialect(
+                    &normalized,
+                    crate::query::lexer::SqlDialect::ClickHouse,
+                )
+                .map_err(|_| orig_err)
+            } else {
+                Err(orig_err)
+            }
+        }
+    };
+    match parsed {
+        Ok(crate::query::ast::Statement::CreateCustomTable {
+            engine:
+                crate::query::ast::ClickHouseTableEngineSpec::ReplacingMergeTree {
+                    is_deleted_col,
+                    ..
+                },
+            ..
+        }) => Ok(is_deleted_col),
+        Ok(
+            crate::query::ast::Statement::CreateCustomTable { .. }
+            | crate::query::ast::Statement::CreateDictionary { .. }
+            | crate::query::ast::Statement::CreateMaterializedView { .. }
+            | crate::query::ast::Statement::CreateView { .. },
+        ) => Ok(None),
+        Ok(_) => Err((
+            502,
+            format!(
+                "SHOW CREATE TABLE '{quoted_target}' returned unexpected DDL during tombstone routing"
+            ),
+        )),
+        Err(e) => Err((
+            502,
+            format!(
+                "cannot parse SHOW CREATE TABLE DDL for '{quoted_target}' during tombstone routing: {e}"
+            ),
+        )),
+    }
+}
+
+/// Inspect a shard 0 endpoint via `SHOW CREATE TABLE` (`send_with_safe_failover`) to discover the
+/// target table's explicit `ReplacingMergeTree(..., is_deleted_col)` column name (for example
+/// `__trajectdb_cdc_is_deleted` on collision-relocated CDC tables, or `_peerdb_is_deleted` /
+/// `is_deleted` on default CDC tables).
+///
+/// Forwards the inserting caller's headers (never cached rebalance `roll_forward_hdrs`, which may
+/// hold an expired OIDC JWT or rotated key) with a 16 MiB response cap so wide tables (up to
+/// PostgreSQL's 1,600-column limit) succeed. Returns `Ok(None)` only for a genuine missing table
+/// (`404` / `Code: 60.` / `400` not-found), a non-`ReplacingMergeTree` table/dictionary/view, or a
+/// single-argument `ReplacingMergeTree(ver)` table (which falls back to the legacy
+/// `_peerdb_is_deleted`/`is_deleted` heuristic). Fails closed on `429`, `5xx`, other non-200
+/// statuses, transport errors, or unparsable 200 responses so transient or corrupt schema reads
+/// never fall back silently to the legacy heuristic.
+fn custom_table_replacing_delete_col(
+    state: &CoordinatorState,
+    shard0_eps: &[String],
+    raw_target_parts: &[&str],
+    fwd_hdrs: &[(String, String)],
+) -> std::result::Result<Option<String>, (u16, String)> {
+    const MAX_SHOW_CREATE_RESP_BYTES: usize = 16 * 1024 * 1024;
+    if raw_target_parts.is_empty() {
+        return Ok(None);
+    }
+    let quoted_target = raw_target_parts
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(".");
+    let mut payload = BTreeMap::new();
+    payload.insert(
+        "sql".into(),
+        JsonValue::String(format!("SHOW CREATE TABLE {quoted_target}")),
+    );
+    let body = JsonValue::Object(payload).to_canonical_string();
+    let mut hdrs = fwd_hdrs.to_vec();
+    hdrs.push(("Content-Type".into(), "application/json".into()));
+    let (status, resp_bytes) = match send_with_safe_failover(
+        state,
+        shard0_eps,
+        "POST",
+        "/api/v1/query",
+        body.as_bytes(),
+        &hdrs,
+        true,
+        MAX_SHOW_CREATE_RESP_BYTES,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            return Err((
+                502,
+                format!(
+                    "cannot read ReplacingMergeTree schema of '{quoted_target}' for tombstone routing: {e}"
+                ),
+            ));
+        }
+    };
+    if status != 200 {
+        if is_show_create_table_not_found(status, &resp_bytes) {
+            return Ok(None);
+        }
+        let msg = String::from_utf8_lossy(&resp_bytes);
+        return Err((
+            status,
+            format!(
+                "cannot read ReplacingMergeTree schema of '{quoted_target}' for tombstone routing (HTTP {status}): {msg}"
+            ),
+        ));
+    }
+    let resp_str = std::str::from_utf8(&resp_bytes).map_err(|e| {
+        (
+            502,
+            format!(
+                "invalid UTF-8 in SHOW CREATE TABLE response for '{quoted_target}' during tombstone routing: {e}"
+            ),
+        )
+    })?;
+    let v = json::parse(resp_str).map_err(|e| {
+        (
+            502,
+            format!(
+                "invalid JSON in SHOW CREATE TABLE response for '{quoted_target}' during tombstone routing: {e}"
+            ),
+        )
+    })?;
+    let ddl = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .and_then(|rows| rows.first())
+        .and_then(|first_row| {
+            first_row
+                .as_array()
+                .and_then(|cols| cols.first())
+                .and_then(|c| c.as_str())
+                .or_else(|| {
+                    first_row
+                        .as_object()
+                        .and_then(|obj| obj.values().next())
+                        .and_then(|c| c.as_str())
+                })
+        })
+        .ok_or_else(|| {
+            (
+                502,
+                format!(
+                    "SHOW CREATE TABLE '{quoted_target}' returned no DDL row during tombstone routing"
+                ),
+            )
+        })?;
+    parse_replacing_delete_col_from_show_create_ddl(ddl, &quoted_target)
 }
 
 /// Distributed ClickHouse `INSERT INTO <table> ... FORMAT JSONEachRow` router:
@@ -17002,13 +17341,40 @@ fn route_clickhouse_jsoneachrow_insert(
             // Partition custom-table rows by `trace_id` (or `id` for `traces` so physical `traces`
             // co-locates on the exact same shard as `spans`!, `trace_session_id` / `end_user_id` /
             // `item_hash` for companion tables); otherwise route to shard 0 (canonical owner).
-            // For CDC delete tombstones (`_peerdb_is_deleted=1` / `is_deleted=1|true`) whose shard
+            // For CDC delete tombstones (using the table's declared `ReplacingMergeTree`
+            // `is_deleted_col` when present, else `_peerdb_is_deleted`/`is_deleted`) whose shard
             // routing key is absent (or `trace_id` is NULL under PostgreSQL REPLICA IDENTITY DEFAULT),
             // broadcast the tombstone to ALL shards so zombie rows are never left behind on shard K!
+            let needs_tombstone_col = all_shards.len() > 1
+                && rows_json.iter().any(|row| {
+                    custom_table_row_shard_key(&target, row).is_none()
+                        || matches!(row.get("trace_id"), Some(JsonValue::Null))
+                });
+            let declared_delete_col = if needs_tombstone_col {
+                match custom_table_replacing_delete_col(
+                    state,
+                    &all_shards[0].endpoints,
+                    &raw_target_parts,
+                    fwd_hdrs,
+                ) {
+                    Ok(col) => col,
+                    Err((code, msg)) => {
+                        return HttpResponse::bytes(
+                            code,
+                            "text/plain; charset=utf-8",
+                            format!("Code: 1002. DB::Exception: {msg}\n").into_bytes(),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
             for row in rows_json {
                 let shard_key = custom_table_row_shard_key(&target, &row);
-                let broadcast_tombstone = is_cdc_delete_tombstone(&row)
-                    && (shard_key.is_none() || matches!(row.get("trace_id"), Some(JsonValue::Null)));
+                let broadcast_tombstone =
+                    is_cdc_delete_tombstone(&row, declared_delete_col.as_deref())
+                        && (shard_key.is_none()
+                            || matches!(row.get("trace_id"), Some(JsonValue::Null)));
                 if broadcast_tombstone {
                     for sg in &all_shards {
                         by_shard
@@ -47304,5 +47670,54 @@ mod route_fence_cutover_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn test_parse_replacing_delete_col_from_show_create_ddl_hyphenated_and_fail_closed() {
+        // Hyphenated, double-hyphen, digit-leading, and keyword table/column names emitted unquoted
+        // by shard `SHOW CREATE TABLE` must round-trip cleanly.
+        let hyphen_mt = "CREATE TABLE default.events-2024\n(\n    `id` Int64\n)\nENGINE = MergeTree()\nORDER BY id";
+        assert_eq!(
+            parse_replacing_delete_col_from_show_create_ddl(hyphen_mt, "`events-2024`"),
+            Ok(None)
+        );
+
+        let double_hyphen_rmt = "CREATE TABLE default.orders--archive\n(\n    `id` Int64,\n    `__trajectdb_cdc_version` Int64,\n    `__trajectdb_cdc_is_deleted` Int64\n)\nENGINE = ReplacingMergeTree(__trajectdb_cdc_version, __trajectdb_cdc_is_deleted)\nORDER BY id";
+        assert_eq!(
+            parse_replacing_delete_col_from_show_create_ddl(double_hyphen_rmt, "`orders--archive`"),
+            Ok(Some("__trajectdb_cdc_is_deleted".to_string()))
+        );
+
+        let digit_and_hyphen_cols = "CREATE TABLE default.2024_events\n(\n    `row-id` Int64,\n    `ver-col` UInt64,\n    `del--col` UInt8\n)\nENGINE = ReplacingMergeTree(ver-col, del--col)\nPRIMARY KEY row-id\nORDER BY (row-id, 2024_col)";
+        assert_eq!(
+            parse_replacing_delete_col_from_show_create_ddl(digit_and_hyphen_cols, "`2024_events`"),
+            Ok(Some("del--col".to_string()))
+        );
+
+        let keyword_table = "CREATE TABLE default.order\n(\n    `id` Int64\n)\nENGINE = MergeTree()\nORDER BY id";
+        assert_eq!(
+            parse_replacing_delete_col_from_show_create_ddl(keyword_table, "`order`"),
+            Ok(None)
+        );
+
+        let hyphen_view = "CREATE VIEW events-2024 AS SELECT 1";
+        assert_eq!(
+            parse_replacing_delete_col_from_show_create_ddl(hyphen_view, "`events-2024`"),
+            Ok(None)
+        );
+
+        // Corrupt / unexpected DDL must still fail closed with 502.
+        assert_eq!(
+            parse_replacing_delete_col_from_show_create_ddl("NOT VALID SQL AT ALL", "`t`")
+                .unwrap_err()
+                .0,
+            502
+        );
+        assert_eq!(
+            parse_replacing_delete_col_from_show_create_ddl("SELECT 1", "`t`")
+                .unwrap_err()
+                .0,
+            502
+        );
     }
 }

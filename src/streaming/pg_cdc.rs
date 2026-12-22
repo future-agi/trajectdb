@@ -232,23 +232,231 @@ impl PgCdcCompatColumns {
     }
 }
 
+/// Resolved per-table CDC metadata column names (`version`, `is_deleted`, `synced_at`).
+///
+/// Defaults to the active [`PgCdcCompatColumns`] convention (`_peerdb_*` or
+/// `_version`/`is_deleted`/`_synced_at`). When a PostgreSQL source table defines any column
+/// colliding with the mode's default metadata names, non-colliding internal names
+/// (`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`, `__trajectdb_cdc_synced_at`,
+/// suffixed `_1`, `_2`, ... iteratively if needed) are selected automatically so source columns
+/// and CDC metadata are stored side-by-side without collision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgCdcTableMetadataCols {
+    pub version_col: String,
+    pub is_deleted_col: String,
+    pub synced_at_col: String,
+}
+
+const INTERNAL_CDC_VERSION_COL_BASE: &str = "__trajectdb_cdc_version";
+const INTERNAL_CDC_IS_DELETED_COL_BASE: &str = "__trajectdb_cdc_is_deleted";
+const INTERNAL_CDC_SYNCED_AT_COL_BASE: &str = "__trajectdb_cdc_synced_at";
+
+impl PgCdcTableMetadataCols {
+    pub fn for_compat(compat: PgCdcCompatColumns) -> Self {
+        Self {
+            version_col: compat.version_col().to_string(),
+            is_deleted_col: compat.is_deleted_col().to_string(),
+            synced_at_col: compat.synced_at_col().to_string(),
+        }
+    }
+
+    pub fn is_default_for(&self, compat: PgCdcCompatColumns) -> bool {
+        self.version_col == compat.version_col()
+            && self.is_deleted_col == compat.is_deleted_col()
+            && self.synced_at_col == compat.synced_at_col()
+    }
+
+    pub fn names(&self) -> [&str; 3] {
+        [
+            self.version_col.as_str(),
+            self.is_deleted_col.as_str(),
+            self.synced_at_col.as_str(),
+        ]
+    }
+
+    pub fn collides_with_name(&self, name: &str) -> bool {
+        self.names().contains(&name)
+    }
+
+    fn uses_internal_prefix(&self) -> bool {
+        self.version_col.starts_with(INTERNAL_CDC_VERSION_COL_BASE)
+            || self.is_deleted_col.starts_with(INTERNAL_CDC_IS_DELETED_COL_BASE)
+            || self.synced_at_col.starts_with(INTERNAL_CDC_SYNCED_AT_COL_BASE)
+    }
+
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "version_col".into(),
+            JsonValue::String(self.version_col.clone()),
+        );
+        m.insert(
+            "is_deleted_col".into(),
+            JsonValue::String(self.is_deleted_col.clone()),
+        );
+        m.insert(
+            "synced_at_col".into(),
+            JsonValue::String(self.synced_at_col.clone()),
+        );
+        JsonValue::Object(m)
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self> {
+        let version_col = v
+            .get("version_col")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| {
+                DbError::Corruption("checkpoint table_metadata_cols missing version_col".into())
+            })?
+            .to_string();
+        let is_deleted_col = v
+            .get("is_deleted_col")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| {
+                DbError::Corruption("checkpoint table_metadata_cols missing is_deleted_col".into())
+            })?
+            .to_string();
+        let synced_at_col = v
+            .get("synced_at_col")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| {
+                DbError::Corruption("checkpoint table_metadata_cols missing synced_at_col".into())
+            })?
+            .to_string();
+        validate_pg_ident(&version_col, "metadata version_col")?;
+        validate_pg_ident(&is_deleted_col, "metadata is_deleted_col")?;
+        validate_pg_ident(&synced_at_col, "metadata synced_at_col")?;
+        if version_col == is_deleted_col
+            || version_col == synced_at_col
+            || is_deleted_col == synced_at_col
+        {
+            return Err(DbError::Corruption(
+                "checkpoint table_metadata_cols must have three distinct column names".into(),
+            ));
+        }
+        Ok(Self {
+            version_col,
+            is_deleted_col,
+            synced_at_col,
+        })
+    }
+}
+
+fn pick_non_colliding_metadata_col(base: &str, occupied: &mut HashSet<String>) -> String {
+    if !occupied.contains(base) {
+        occupied.insert(base.to_string());
+        return base.to_string();
+    }
+    let mut suffix = 1u64;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !occupied.contains(&candidate) {
+            occupied.insert(candidate.clone());
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Resolve per-table CDC metadata column names so they never collide with any source column name
+/// (exact-case, matching TrajectDB's custom-table column identity so case variants such as
+/// `IS_DELETED` or `_PEERDB_IS_DELETED` remain distinct columns without relocating existing
+/// mirrors).
+///
+/// When `existing` is `Some(prev)` and none of `prev`'s metadata names collide with `columns`,
+/// `prev` is preserved unchanged so re-copies keep writing to the target table's existing
+/// `ReplacingMergeTree` control columns. Otherwise, non-colliding `__trajectdb_cdc_*` names are
+/// picked iteratively (`_1`, `_2`, ...) disjoint from `columns`, from `prev` (when relocating an
+/// existing table), and from each other.
+pub fn resolve_pg_cdc_metadata_cols<'a>(
+    columns: impl IntoIterator<Item = &'a str>,
+    compat: PgCdcCompatColumns,
+    existing: Option<&PgCdcTableMetadataCols>,
+) -> PgCdcTableMetadataCols {
+    let mut source_names: HashSet<String> = HashSet::new();
+    for c in columns {
+        source_names.insert(c.to_string());
+    }
+    let current = existing
+        .cloned()
+        .unwrap_or_else(|| PgCdcTableMetadataCols::for_compat(compat));
+    if !current.names().iter().any(|m| source_names.contains(*m)) {
+        return current;
+    }
+    let mut occupied = source_names.clone();
+    if existing.is_some() {
+        for m in current.names() {
+            occupied.insert(m.to_string());
+        }
+    }
+    if existing.is_some() && current.uses_internal_prefix() {
+        let version_col = if source_names.contains(&current.version_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_VERSION_COL_BASE, &mut occupied)
+        } else {
+            current.version_col
+        };
+        let is_deleted_col = if source_names.contains(&current.is_deleted_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_IS_DELETED_COL_BASE, &mut occupied)
+        } else {
+            current.is_deleted_col
+        };
+        let synced_at_col = if source_names.contains(&current.synced_at_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_SYNCED_AT_COL_BASE, &mut occupied)
+        } else {
+            current.synced_at_col
+        };
+        PgCdcTableMetadataCols {
+            version_col,
+            is_deleted_col,
+            synced_at_col,
+        }
+    } else {
+        let version_col =
+            pick_non_colliding_metadata_col(INTERNAL_CDC_VERSION_COL_BASE, &mut occupied);
+        let is_deleted_col =
+            pick_non_colliding_metadata_col(INTERNAL_CDC_IS_DELETED_COL_BASE, &mut occupied);
+        let synced_at_col =
+            pick_non_colliding_metadata_col(INTERNAL_CDC_SYNCED_AT_COL_BASE, &mut occupied);
+        PgCdcTableMetadataCols {
+            version_col,
+            is_deleted_col,
+            synced_at_col,
+        }
+    }
+}
+
+fn validate_pg_cdc_metadata_names_against<'a>(
+    schema: &str,
+    pg_table: &str,
+    columns: impl IntoIterator<Item = &'a str>,
+    meta_cols: &PgCdcTableMetadataCols,
+    compat: PgCdcCompatColumns,
+) -> Result<()> {
+    if let Some(name) = columns
+        .into_iter()
+        .find(|name| meta_cols.collides_with_name(name))
+    {
+        let mode = match compat {
+            PgCdcCompatColumns::PeerDb => "PeerDB",
+            PgCdcCompatColumns::Native => "native",
+        };
+        return Err(DbError::InvalidArgument(format!(
+            "PostgreSQL table '{schema}.{pg_table}' has source column '{name}', which collides with active {mode} pg-mirror metadata column layout ({:?}); rename the source column and restart, leave the table out with --tables, or rebuild the mirror into a clean destination (see the PostgreSQL CDC guide)",
+            meta_cols.names()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn validate_pg_cdc_metadata_names<'a>(
     schema: &str,
     pg_table: &str,
     columns: impl IntoIterator<Item = &'a str>,
     compat: PgCdcCompatColumns,
 ) -> Result<()> {
-    let reserved = [compat.version_col(), compat.is_deleted_col(), compat.synced_at_col()];
-    if let Some(name) = columns.into_iter().find(|name| reserved.contains(name)) {
-        let mode = match compat {
-            PgCdcCompatColumns::PeerDb => "PeerDB",
-            PgCdcCompatColumns::Native => "native",
-        };
-        return Err(DbError::InvalidArgument(format!(
-            "PostgreSQL table '{schema}.{pg_table}' has source column '{name}', which is reserved for {mode} pg-mirror metadata; rename the source column and restart; if it was added after the table was copied, also leave the table out with --tables or rebuild the mirror into a clean destination (see the PostgreSQL CDC guide)"
-        )));
-    }
-    Ok(())
+    let defaults = PgCdcTableMetadataCols::for_compat(compat);
+    validate_pg_cdc_metadata_names_against(schema, pg_table, columns, &defaults, compat)
 }
 
 /// Restrict catalog queries to real, non-dropped attributes without excluding generated columns.
@@ -3829,6 +4037,11 @@ pub struct PgMirrorCheckpoint {
     pub pub_membership_ids: BTreeMap<String, String>,
     /// Per-table column DDL identity state (`type_mods`, `attnums`, `retired_columns`).
     pub table_column_ddl: BTreeMap<String, PgTableColumnDdlState>,
+    /// Per-table non-default CDC metadata column names keyed by `"schema.table"`.
+    /// Populated when a source table defines columns colliding with the configured
+    /// `PgCdcCompatColumns` defaults so both snapshot and WAL paths use the same non-colliding
+    /// internal metadata columns across restarts.
+    pub table_metadata_cols: BTreeMap<String, PgCdcTableMetadataCols>,
     /// Pre-reset column lists keyed by `"schema.table"` for non-shared destinations whose
     /// mid-snapshot crash reset cleared `tables` before dropped-column reconciliation finished in
     /// `run_initial_snapshot`. Persisted across crashes and retries until every table's
@@ -3908,6 +4121,13 @@ impl PgMirrorCheckpoint {
             if !ddl_map.is_empty() {
                 m.insert("table_column_ddl".into(), JsonValue::Object(ddl_map));
             }
+        }
+        if !self.table_metadata_cols.is_empty() {
+            let mut mc_map = BTreeMap::new();
+            for (k, v) in &self.table_metadata_cols {
+                mc_map.insert(k.clone(), v.to_json());
+            }
+            m.insert("table_metadata_cols".into(), JsonValue::Object(mc_map));
         }
         if !self.pending_drop_reconcile.is_empty() {
             let mut pending = BTreeMap::new();
@@ -4012,6 +4232,12 @@ impl PgMirrorCheckpoint {
                 table_column_ddl.insert(k.clone(), PgTableColumnDdlState::from_json(dv));
             }
         }
+        let mut table_metadata_cols = BTreeMap::new();
+        if let Some(obj) = v.get("table_metadata_cols").and_then(|x| x.as_object()) {
+            for (k, mv) in obj {
+                table_metadata_cols.insert(k.clone(), PgCdcTableMetadataCols::from_json(mv)?);
+            }
+        }
         let mut pending_drop_reconcile = BTreeMap::new();
         if let Some(obj) = v.get("pending_drop_reconcile").and_then(|x| x.as_object()) {
             for (k, arr) in obj {
@@ -4042,8 +4268,94 @@ impl PgMirrorCheckpoint {
             backfill_snapshots,
             pub_membership_ids,
             table_column_ddl,
+            table_metadata_cols,
             pending_drop_reconcile,
         })
+    }
+
+    /// Return the resolved CDC metadata columns for `"schema.table"`, falling back to the
+    /// configured compatibility mode defaults when no collision override is recorded.
+    pub fn metadata_cols_for(
+        &self,
+        key: &str,
+        compat: PgCdcCompatColumns,
+    ) -> PgCdcTableMetadataCols {
+        self.table_metadata_cols
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| PgCdcTableMetadataCols::for_compat(compat))
+    }
+
+    /// Return the resolved CDC metadata columns for destination table `target_table`.
+    pub fn metadata_cols_for_target(
+        &self,
+        target_table: &str,
+        compat: PgCdcCompatColumns,
+    ) -> PgCdcTableMetadataCols {
+        for (src_key, meta) in &self.tables {
+            if meta.target_table == target_table
+                && let Some(mc) = self.table_metadata_cols.get(src_key)
+            {
+                return mc.clone();
+            }
+        }
+        PgCdcTableMetadataCols::for_compat(compat)
+    }
+
+    /// Zero-allocation O(1) fast-path lookup of `(version_col, is_deleted_col, synced_at_col)` for
+    /// a CDC row operation on the hot WAL flush / truncate / heal paths.
+    fn metadata_col_names_for<'a>(
+        &'a self,
+        source_key: Option<&str>,
+        target_table: &str,
+        compat: PgCdcCompatColumns,
+    ) -> (&'a str, &'a str, &'a str) {
+        if self.table_metadata_cols.is_empty() {
+            return (
+                compat.version_col(),
+                compat.is_deleted_col(),
+                compat.synced_at_col(),
+            );
+        }
+        if let Some(sk) = source_key
+            && let Some(mc) = self.table_metadata_cols.get(sk)
+        {
+            return (
+                mc.version_col.as_str(),
+                mc.is_deleted_col.as_str(),
+                mc.synced_at_col.as_str(),
+            );
+        }
+        for (sk, meta) in &self.tables {
+            if meta.target_table == target_table
+                && let Some(mc) = self.table_metadata_cols.get(sk)
+            {
+                return (
+                    mc.version_col.as_str(),
+                    mc.is_deleted_col.as_str(),
+                    mc.synced_at_col.as_str(),
+                );
+            }
+        }
+        (
+            compat.version_col(),
+            compat.is_deleted_col(),
+            compat.synced_at_col(),
+        )
+    }
+
+    /// Record resolved metadata column names for `key`, omitting entries equal to mode defaults.
+    pub fn set_table_metadata_cols(
+        &mut self,
+        key: &str,
+        cols: PgCdcTableMetadataCols,
+        compat: PgCdcCompatColumns,
+    ) {
+        if cols.is_default_for(compat) {
+            self.table_metadata_cols.remove(key);
+        } else {
+            self.table_metadata_cols.insert(key.to_string(), cols);
+        }
     }
 
     /// Persist atomically with `0600` + fsync + optional KMS encryption (and optional GCS/S3 mirror).
@@ -8450,6 +8762,7 @@ impl PgMirrorRunner {
                 ck.backfill_snapshots.clear();
                 ck.pub_membership_ids.clear();
                 ck.table_column_ddl.clear();
+                ck.table_metadata_cols.clear();
                 ck.snapshot_consistent_lsn = 0;
                 ck.confirmed_flush_lsn = 0;
                 ck.applied_end_lsn = 0;
@@ -8609,6 +8922,7 @@ impl PgMirrorRunner {
                     }
                 }
                 ck.table_column_ddl.remove(&stale_k);
+                ck.table_metadata_cols.remove(&stale_k);
                 membership_pruned_or_updated = true;
             }
 
@@ -9368,21 +9682,21 @@ impl PgMirrorRunner {
         Ok(merged)
     }
 
-    fn validate_pg_cdc_metadata_columns_on_conn(
+    fn resolve_pg_cdc_metadata_cols_on_conn(
         &self,
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<()> {
+    ) -> Result<PgCdcTableMetadataCols> {
         if !self.pg_catalog_available.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(PgCdcTableMetadataCols::for_compat(self.cfg.compat_columns));
         }
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
         let q = pg_cdc_attribute_query(schema, pg_table, "a.attname");
         let columns = sql_conn.simple_query(&q)?;
         let Some(first) = columns.first() else {
-            return Ok(());
+            return Ok(PgCdcTableMetadataCols::for_compat(self.cfg.compat_columns));
         };
         let key = format!("{schema}.{pg_table}");
         let published_cols = self
@@ -9397,7 +9711,41 @@ impl PgMirrorRunner {
                     .as_ref()
                     .is_none_or(|allowed| allowed.contains(*name))
             });
-        validate_pg_cdc_metadata_names(schema, pg_table, names, self.cfg.compat_columns)
+        Ok(resolve_pg_cdc_metadata_cols(
+            names,
+            self.cfg.compat_columns,
+            None,
+        ))
+    }
+
+    fn rename_target_metadata_cols(
+        &self,
+        target_table: &str,
+        old: &PgCdcTableMetadataCols,
+        new: &PgCdcTableMetadataCols,
+        ignore_missing_table: bool,
+    ) -> Result<()> {
+        validate_pg_ident(target_table, "target_table")?;
+        for (old_c, new_c) in [
+            (&old.version_col, &new.version_col),
+            (&old.is_deleted_col, &new.is_deleted_col),
+            (&old.synced_at_col, &new.synced_at_col),
+        ] {
+            if old_c == new_c {
+                continue;
+            }
+            validate_pg_ident(old_c, "metadata_column")?;
+            validate_pg_ident(new_c, "metadata_column")?;
+            let sql = format!(
+                "ALTER TABLE `{target_table}` RENAME COLUMN IF EXISTS `{old_c}` TO `{new_c}`"
+            );
+            match self.sink.execute_ddl(&sql) {
+                Ok(()) => {}
+                Err(DbError::NotFound(_)) if ignore_missing_table => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn ensure_publication_and_resolve_tables(
@@ -9523,13 +9871,6 @@ impl PgMirrorRunner {
             }
             out
         };
-
-        // Validate every published source schema before the snapshot can create a destination or
-        // write rows. This keeps a later table's reserved metadata column from being discovered
-        // only after an earlier table has already been copied.
-        for (schema, pg_table) in &out {
-            self.validate_pg_cdc_metadata_columns_on_conn(sql_conn, schema, pg_table)?;
-        }
 
         // Fail closed on accidental cross-schema destination table name collisions (e.g.
         // `app.users` vs `auth.users`). Explicit `table_route_overrides` entries are permitted to
@@ -9679,7 +10020,8 @@ impl PgMirrorRunner {
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<(PgMirroredTableMeta, PgTableColumnDdlState)> {
+        prior_meta_cols: Option<&PgCdcTableMetadataCols>,
+    ) -> Result<(PgMirroredTableMeta, PgTableColumnDdlState, PgCdcTableMetadataCols)> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
         let cols_q = pg_cdc_attribute_query(
@@ -9745,12 +10087,11 @@ impl PgMirrorRunner {
                 columns.push((name.to_string(), oid, nullable));
             }
         }
-        validate_pg_cdc_metadata_names(
-            schema,
-            pg_table,
+        let meta_cols = resolve_pg_cdc_metadata_cols(
             attribute_names.iter().map(String::as_str),
             self.cfg.compat_columns,
-        )?;
+            prior_meta_cols,
+        );
         if columns.is_empty() {
             return Err(DbError::NotFound(format!(
                 "PostgreSQL table '{schema}.{pg_table}' not found or has 0 non-generated columns"
@@ -9861,6 +10202,7 @@ impl PgMirrorRunner {
                 snapshot_rows: 0,
             },
             ddl_state,
+            meta_cols,
         ))
     }
 
@@ -9869,8 +10211,9 @@ impl PgMirrorRunner {
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<PgMirroredTableMeta> {
-        self.introspect_and_create_table_opts(sql_conn, schema, pg_table, true)
+        prior_meta_cols: Option<&PgCdcTableMetadataCols>,
+    ) -> Result<(PgMirroredTableMeta, PgCdcTableMetadataCols)> {
+        self.introspect_and_create_table_opts(sql_conn, schema, pg_table, true, prior_meta_cols)
     }
 
     fn introspect_and_create_table_opts(
@@ -9879,18 +10222,25 @@ impl PgMirrorRunner {
         schema: &str,
         pg_table: &str,
         add_missing_columns: bool,
-    ) -> Result<PgMirroredTableMeta> {
-        let (meta, ddl_state) = self.introspect_table_schema(sql_conn, schema, pg_table)?;
+        prior_meta_cols: Option<&PgCdcTableMetadataCols>,
+    ) -> Result<(PgMirroredTableMeta, PgCdcTableMetadataCols)> {
+        let (meta, ddl_state, meta_cols) =
+            self.introspect_table_schema(sql_conn, schema, pg_table, prior_meta_cols)?;
         if !ddl_state.is_empty()
             && let Ok(mut cache) = self.introspected_ddl_cache.lock()
         {
             cache.insert(format!("{schema}.{pg_table}"), ddl_state);
         }
+        if let Some(prev_cols) = prior_meta_cols
+            && *prev_cols != meta_cols
+        {
+            self.rename_target_metadata_cols(&meta.target_table, prev_cols, &meta_cols, true)?;
+        }
         let ddl = build_create_mirror_table_ddl(
             &meta.target_table,
             &meta.columns,
             &meta.pk_columns,
-            self.cfg.compat_columns,
+            &meta_cols,
         )?;
         self.sink.execute_ddl(&ddl)?;
         if add_missing_columns {
@@ -9911,7 +10261,7 @@ impl PgMirrorRunner {
                 ))?;
             }
         }
-        Ok(meta)
+        Ok((meta, meta_cols))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9941,9 +10291,6 @@ impl PgMirrorRunner {
             return Err(e);
         }
 
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
         let snap_version = snapshot_cdc_version(consistent_lsn);
         let attempt_nonce = format!("{consistent_lsn:x}-{:x}", now_unix_nanos());
         let attempt_nonce_ref = attempt_nonce.as_str();
@@ -9966,7 +10313,11 @@ impl PgMirrorRunner {
                     return Ok(());
                 }
                 let key = format!("{schema}.{pg_table}");
-                let mut meta = self.introspect_and_create_table(sql_conn, schema, pg_table)?;
+                let (mut meta, meta_cols) =
+                    self.introspect_and_create_table(sql_conn, schema, pg_table, None)?;
+                let ver_col = meta_cols.version_col.as_str();
+                let del_col = meta_cols.is_deleted_col.as_str();
+                let sync_col = meta_cols.synced_at_col.as_str();
                 let shared_target = self.check_shared_destination_compat(ck, &key, &meta)?;
                 // Reconcile any persisted pre-reset columns dropped during the outage before
                 // recording `meta` in `ck.tables`. Errors are propagated so `pending_drop_reconcile`
@@ -9995,8 +10346,10 @@ impl PgMirrorRunner {
                 if had_pending_drop {
                     ck.pending_drop_reconcile.remove(&key);
                 }
-                // Record table in checkpoint immediately so a mid-table crash knows to truncate it on reset!
+                // Record table and its resolved metadata columns in checkpoint immediately so a
+                // mid-table crash knows both its target and its metadata layout on reset/resume!
                 ck.tables.insert(key.clone(), meta.clone());
+                ck.set_table_metadata_cols(&key, meta_cols.clone(), self.cfg.compat_columns);
                 self.save_checkpoint_opts(ck, false)?;
 
                 let col_list: Vec<String> = meta
@@ -10408,11 +10761,20 @@ impl PgMirrorRunner {
         let _ = self.fetch_publication_table_filters(sql_conn)?;
         let prior_meta = ck.tables.get(&key).cloned();
         let prior_ddl_state = ck.table_column_ddl.get(&key).cloned().unwrap_or_default();
-        let mut pre_meta = match self.introspect_and_create_table_opts(
+        let target_name = self.cfg.destination_table_name(schema, pg_table);
+        let prior_meta_cols = if ck.tables.contains_key(&key) {
+            Some(ck.metadata_cols_for(&key, self.cfg.compat_columns))
+        } else if ck.tables.values().any(|m| m.target_table == target_name) {
+            Some(ck.metadata_cols_for_target(&target_name, self.cfg.compat_columns))
+        } else {
+            None
+        };
+        let (mut pre_meta, pre_meta_cols) = match self.introspect_and_create_table_opts(
             sql_conn,
             schema,
             pg_table,
             !inflight_spill_holds_target,
+            prior_meta_cols.as_ref(),
         ) {
             Ok(m) => m,
             Err(DbError::NotFound(msg)) => {
@@ -10445,6 +10807,18 @@ impl PgMirrorRunner {
         in_progress_meta.snapshot_completed = false;
         in_progress_meta.snapshot_rows = 0;
         ck.tables.insert(key.clone(), in_progress_meta);
+        ck.set_table_metadata_cols(&key, pre_meta_cols.clone(), self.cfg.compat_columns);
+        if shared_target {
+            for sib in self.shared_destination_siblings(ck, &key, &pre_meta.target_table) {
+                if ck.tables.contains_key(&sib) {
+                    ck.set_table_metadata_cols(
+                        &sib,
+                        pre_meta_cols.clone(),
+                        self.cfg.compat_columns,
+                    );
+                }
+            }
+        }
         ck.backfill_snapshots.remove(&key);
         if !reused_prior_meta
             && let Ok(cache) = self.introspected_ddl_cache.lock()
@@ -10491,9 +10865,6 @@ impl PgMirrorRunner {
             });
         }
 
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
         let synced_at = format_unix_ms_iso(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -10555,8 +10926,17 @@ impl PgMirrorRunner {
         // ADD/DROP/ALTER COLUMN that committed before snapshot acquisition is reflected in the
         // target DDL, COPY column list, checkpoint metadata, and DDL cache.
         let mut reconciled_drops: Vec<(String, u32)> = Vec::new();
-        let (mut meta, snap_ddl_state) = match (|| -> Result<(PgMirroredTableMeta, PgTableColumnDdlState)> {
-            let (snap_meta, snap_ddl_state) = match self.introspect_table_schema(sql_conn, schema, pg_table) {
+        let (mut meta, snap_ddl_state, snap_meta_cols) = match (|| -> Result<(
+            PgMirroredTableMeta,
+            PgTableColumnDdlState,
+            PgCdcTableMetadataCols,
+        )> {
+            let (snap_meta, snap_ddl_state, snap_meta_cols) = match self.introspect_table_schema(
+                sql_conn,
+                schema,
+                pg_table,
+                Some(&pre_meta_cols),
+            ) {
                 Ok(res) => res,
                 Err(DbError::NotFound(msg)) => {
                     return Err(DbError::InvalidArgument(format!(
@@ -10565,6 +10945,14 @@ impl PgMirrorRunner {
                 }
                 Err(e) => return Err(e),
             };
+            if snap_meta_cols != pre_meta_cols {
+                self.rename_target_metadata_cols(
+                    &snap_meta.target_table,
+                    &pre_meta_cols,
+                    &snap_meta_cols,
+                    false,
+                )?;
+            }
             if snap_meta.pk_columns != pre_meta.pk_columns {
                 return Err(DbError::InvalidArgument(format!(
                     "primary key / replica identity on PostgreSQL table '{key}' changed concurrently during backfill ({:?} -> {:?}); retry or re-bootstrap required",
@@ -10670,7 +11058,7 @@ impl PgMirrorRunner {
                     }
                 }
             }
-            Ok((snap_meta, snap_ddl_state))
+            Ok((snap_meta, snap_ddl_state, snap_meta_cols))
         })() {
             Ok(res) => res,
             Err(e) => {
@@ -10678,6 +11066,26 @@ impl PgMirrorRunner {
                 return Err(e);
             }
         };
+
+        if snap_meta_cols != pre_meta_cols {
+            ck.set_table_metadata_cols(&key, snap_meta_cols.clone(), self.cfg.compat_columns);
+            if shared_target {
+                for sib in self.shared_destination_siblings(ck, &key, &meta.target_table) {
+                    if ck.tables.contains_key(&sib) {
+                        ck.set_table_metadata_cols(
+                            &sib,
+                            snap_meta_cols.clone(),
+                            self.cfg.compat_columns,
+                        );
+                    }
+                }
+            }
+            self.save_checkpoint_opts(ck, true)?;
+        }
+
+        let ver_col = snap_meta_cols.version_col.as_str();
+        let del_col = snap_meta_cols.is_deleted_col.as_str();
+        let sync_col = snap_meta_cols.synced_at_col.as_str();
 
         let col_list: Vec<String> = meta
             .columns
@@ -10916,12 +11324,13 @@ impl PgMirrorRunner {
     }
 
     /// Cache a Relation for decoding. An uncovered Relation of a mirrored table was already
-    /// checked for reserved metadata column names on the schema path. A Relation decoded inside
-    /// a transaction that a copy covers skips that path and may describe a historic layout the
-    /// copy supersedes, so it is not refused here: a mirrored table's layout that uses a
-    /// reserved name is marked instead, and the first uncovered change that would decode rows
-    /// with it stops the mirror (see `check_cached_relation_layout`). A published table that is
-    /// not mirrored is cached unmarked: its changes are skipped anyway.
+    /// reconciled on the schema path (including relocating CDC metadata columns if a source column
+    /// collided). A Relation decoded inside a transaction that a copy covers skips that path and
+    /// may describe a historic layout the copy supersedes, so it is not refused here: a mirrored
+    /// table's layout that collides with the table's active metadata columns is marked instead,
+    /// and the first uncovered change that would decode rows with it stops the mirror. A published
+    /// table that is not mirrored is cached unmarked: its changes are skipped anyway.
+    #[cfg(test)]
     fn cache_relation(
         &self,
         relations: &mut HashMap<u32, PgRelation>,
@@ -10929,7 +11338,22 @@ impl PgMirrorRunner {
         rel: PgRelation,
         mirrored: bool,
     ) {
-        let reserved = mirrored && self.check_cached_relation_layout(&rel).is_err();
+        let active_meta = PgCdcTableMetadataCols::for_compat(self.cfg.compat_columns);
+        self.cache_relation_for_meta(relations, reserved_layouts, rel, mirrored, &active_meta);
+    }
+
+    fn cache_relation_for_meta(
+        &self,
+        relations: &mut HashMap<u32, PgRelation>,
+        reserved_layouts: &mut HashSet<u32>,
+        rel: PgRelation,
+        mirrored: bool,
+        active_meta: &PgCdcTableMetadataCols,
+    ) {
+        let reserved = mirrored
+            && self
+                .check_cached_relation_layout_for_meta(&rel, active_meta)
+                .is_err();
         if reserved {
             reserved_layouts.insert(rel.rel_id);
         } else {
@@ -10938,13 +11362,24 @@ impl PgMirrorRunner {
         relations.insert(rel.rel_id, rel);
     }
 
-    /// Refuse to decode a change with a cached layout whose columns use the mirror's reserved
-    /// metadata names, so a source value is never overwritten by mirror metadata.
+    /// Refuse to decode a change with a cached layout whose columns collide with the table's
+    /// active CDC metadata columns, so a source value is never overwritten by mirror metadata.
+    #[cfg(test)]
     fn check_cached_relation_layout(&self, rel: &PgRelation) -> Result<()> {
-        validate_pg_cdc_metadata_names(
+        let active_meta = PgCdcTableMetadataCols::for_compat(self.cfg.compat_columns);
+        self.check_cached_relation_layout_for_meta(rel, &active_meta)
+    }
+
+    fn check_cached_relation_layout_for_meta(
+        &self,
+        rel: &PgRelation,
+        active_meta: &PgCdcTableMetadataCols,
+    ) -> Result<()> {
+        validate_pg_cdc_metadata_names_against(
             &rel.namespace,
             &rel.name,
             rel.columns.iter().map(|column| column.name.as_str()),
+            active_meta,
             self.cfg.compat_columns,
         )
     }
@@ -11236,8 +11671,6 @@ impl PgMirrorRunner {
                                     let defer_uncommitted_ddl = already_deferred_rel
                                         || self.relation_has_uncommitted_ddl(&rel, ck, &full_key)?;
                                     if defer_uncommitted_ddl {
-                                        let reserved =
-                                            self.check_cached_relation_layout(&rel).is_err();
                                         let tx_target = if let Some(sx) = active_stream_xid {
                                             streaming_txs
                                                 .entry(sx)
@@ -11255,11 +11688,10 @@ impl PgMirrorRunner {
                                         tx_target
                                             .tx_relations
                                             .insert(rel_id, (stream_subxid, rel));
-                                        if reserved {
-                                            tx_target.tx_reserved_layouts.insert(rel_id);
-                                        } else {
-                                            tx_target.tx_reserved_layouts.remove(&rel_id);
-                                        }
+                                        // Non-covered deferred Relations run `ensure_relation_schema_inner`
+                                        // at commit time (Step A), relocating any colliding metadata
+                                        // columns before rows are flushed.
+                                        tx_target.tx_reserved_layouts.remove(&rel_id);
                                         continue;
                                     }
                                     let tx_target = if let Some(sx) = active_stream_xid {
@@ -11308,8 +11740,8 @@ impl PgMirrorRunner {
                                 let hold = min_prepare_hold(&prepared_txs);
                                 let ack_lsn = safe_ack_lsn(ck.confirmed_flush_lsn, hold, last_acked_lsn);
                                 last_acked_lsn = last_acked_lsn.max(ack_lsn);
-                                let (backfilled, renamed, effective_rel, cleared) = self
-                                    .ensure_relation_schema_with_shutdown(
+                                let (backfilled, renamed, effective_rel, cleared, meta_relocated) =
+                                    self.ensure_relation_schema_inner(
                                         &rel,
                                         ck,
                                         shutdown,
@@ -11331,6 +11763,9 @@ impl PgMirrorRunner {
                                         &mut prepared_txs,
                                     )?;
                                 } else {
+                                    if meta_relocated {
+                                        toast_cache.invalidate_table(&target_tbl);
+                                    }
                                     for (old_c, new_c) in &renamed {
                                         toast_cache.rename_column(&target_tbl, old_c, new_c);
                                     }
@@ -11384,6 +11819,7 @@ impl PgMirrorRunner {
                             if mirrored && rel_has_toastable_cols(&rel) {
                                 toastable_targets.insert(target_table.clone());
                             }
+                            let active_meta = ck.metadata_cols_for(&full_key, self.cfg.compat_columns);
                             rel_infos.insert(
                                 rel_id,
                                 CachedRelInfo {
@@ -11392,11 +11828,12 @@ impl PgMirrorRunner {
                                     mirrored,
                                 },
                             );
-                            self.cache_relation(
+                            self.cache_relation_for_meta(
                                 &mut relations,
                                 &mut reserved_layouts,
                                 rel,
                                 mirrored,
+                                &active_meta,
                             );
                         }
                         PgOutputMessage::Insert { rel_id, tuple } => {
@@ -11464,7 +11901,9 @@ impl PgMirrorRunner {
                                 continue;
                             }
                             if is_reserved {
-                                self.check_cached_relation_layout(rel)?;
+                                let active_meta =
+                                    ck.metadata_cols_for(full_key, self.cfg.compat_columns);
+                                self.check_cached_relation_layout_for_meta(rel, &active_meta)?;
                             }
                             let target = rel_info.target_table.as_str();
                             let op_res = (|| -> Result<BufferedTxOp> {
@@ -11576,7 +12015,9 @@ impl PgMirrorRunner {
                                 continue;
                             }
                             if is_reserved {
-                                self.check_cached_relation_layout(rel)?;
+                                let active_meta =
+                                    ck.metadata_cols_for(full_key, self.cfg.compat_columns);
+                                self.check_cached_relation_layout_for_meta(rel, &active_meta)?;
                             }
                             let target = rel_info.target_table.as_str();
                             let tx_target = if let Some(sx) = active_stream_xid {
@@ -11749,7 +12190,9 @@ impl PgMirrorRunner {
                                 continue;
                             }
                             if is_reserved {
-                                self.check_cached_relation_layout(rel)?;
+                                let active_meta =
+                                    ck.metadata_cols_for(full_key, self.cfg.compat_columns);
+                                self.check_cached_relation_layout_for_meta(rel, &active_meta)?;
                             }
                             let target = rel_info.target_table.as_str();
                             let tx_target = if let Some(sx) = active_stream_xid {
@@ -12641,9 +13084,6 @@ impl PgMirrorRunner {
         if pending.is_empty() {
             return Ok(());
         }
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
 
         let batches = std::mem::take(pending);
         let mut max_end_lsn = ck.confirmed_flush_lsn;
@@ -12705,8 +13145,14 @@ impl PgMirrorRunner {
                         target_table,
                         mut row,
                         is_insert,
+                        source_key,
                         ..
                     } => {
+                        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+                            source_key.as_deref(),
+                            &target_table,
+                            self.cfg.compat_columns,
+                        );
                         let row_est = row.iter().fold(64usize, |acc, (k, v)| {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
@@ -12724,8 +13170,14 @@ impl PgMirrorRunner {
                     BufferedTxOp::Delete {
                         target_table,
                         mut row,
+                        source_key,
                         ..
                     } => {
+                        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+                            source_key.as_deref(),
+                            &target_table,
+                            self.cfg.compat_columns,
+                        );
                         let row_est = row.iter().fold(64usize, |acc, (k, v)| {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
@@ -12847,9 +13299,6 @@ impl PgMirrorRunner {
         toast_cache: &mut ToastRowCache,
         toastable_targets: &HashSet<String>,
     ) -> Result<()> {
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
         let synced_str = format_unix_ms_iso(commit_ms);
         let version = deterministic_cdc_version(end_lsn);
         let max_chunk_rows = self.cfg.snapshot_batch_rows.max(1);
@@ -12983,8 +13432,14 @@ impl PgMirrorRunner {
                         target_table,
                         mut row,
                         is_insert,
+                        source_key,
                         ..
                     } => {
+                        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+                            source_key.as_deref(),
+                            &target_table,
+                            self.cfg.compat_columns,
+                        );
                         let row_est = row.iter().fold(64usize, |acc, (k, v)| {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
@@ -13002,8 +13457,14 @@ impl PgMirrorRunner {
                     BufferedTxOp::Delete {
                         target_table,
                         mut row,
+                        source_key,
                         ..
                     } => {
+                        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+                            source_key.as_deref(),
+                            &target_table,
+                            self.cfg.compat_columns,
+                        );
                         let row_est = row.iter().fold(64usize, |acc, (k, v)| {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
@@ -13242,9 +13703,8 @@ impl PgMirrorRunner {
             )));
         }
         let pk_cols = &meta.pk_columns;
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
+        let (ver_col, del_col, sync_col) =
+            ck.metadata_col_names_for(source_key, target_table, self.cfg.compat_columns);
         let tdb_rows = self
             .sink
             .fetch_live_rows_for_parity(target_table, pk_cols, del_col)?;
@@ -13695,8 +14155,8 @@ impl PgMirrorRunner {
                     *last_acked_lsn,
                 );
                 *last_acked_lsn = (*last_acked_lsn).max(ack_lsn);
-                let (backfilled, renamed, effective_rel, cleared) = self
-                    .ensure_relation_schema_with_shutdown(
+                let (backfilled, renamed, effective_rel, cleared, meta_relocated) = self
+                    .ensure_relation_schema_inner(
                         &rel,
                         ck,
                         shutdown,
@@ -13723,6 +14183,9 @@ impl PgMirrorRunner {
                         prepared_txs,
                     )?;
                 } else {
+                    if meta_relocated {
+                        toast_cache.invalidate_table(&target_tbl);
+                    }
                     for (old_c, new_c) in &renamed {
                         toast_cache.rename_column(&target_tbl, old_c, new_c);
                     }
@@ -13759,7 +14222,8 @@ impl PgMirrorRunner {
                     }
                 }
             }
-            self.cache_relation(relations, reserved_layouts, rel, true);
+            let active_meta = ck.metadata_cols_for(&full_key, self.cfg.compat_columns);
+            self.cache_relation_for_meta(relations, reserved_layouts, rel, true, &active_meta);
         }
 
         // Step B: Check live pg_attribute for every mirrored table this transaction touched.
@@ -14066,24 +14530,39 @@ impl PgMirrorRunner {
     /// buffered value needs stripping, and spilled ops of those transactions are filtered when
     /// they are decoded again.
     #[allow(clippy::type_complexity)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn ensure_relation_schema_with_shutdown(
+        &self,
+        rel: &PgRelation,
+        ck: &mut PgMirrorCheckpoint,
+        shutdown: &AtomicBool,
+        repl_keepalive: Option<(&mut PgWireClient, u64)>,
+        inflight_spill_holds_target: bool,
+    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>)> {
+        let (backfilled, renamed, eff_rel, cleared, _meta_relocated) = self
+            .ensure_relation_schema_inner(
+                rel,
+                ck,
+                shutdown,
+                repl_keepalive,
+                inflight_spill_holds_target,
+            )?;
+        Ok((backfilled, renamed, eff_rel, cleared))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn ensure_relation_schema_inner(
         &self,
         rel: &PgRelation,
         ck: &mut PgMirrorCheckpoint,
         shutdown: &AtomicBool,
         mut repl_keepalive: Option<(&mut PgWireClient, u64)>,
         inflight_spill_holds_target: bool,
-    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>)> {
+    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>, bool)> {
         validate_pg_ident(&rel.namespace, "schema")?;
         validate_pg_ident(&rel.name, "table")?;
         let key = format!("{}.{}", rel.namespace, rel.name);
         let target_table = self.cfg.destination_table_name(&rel.namespace, &rel.name);
-        validate_pg_cdc_metadata_names(
-            &rel.namespace,
-            &rel.name,
-            rel.columns.iter().map(|column| column.name.as_str()),
-            self.cfg.compat_columns,
-        )?;
 
         let mut needs_backfill = ck
             .tables
@@ -14193,7 +14672,7 @@ impl PgMirrorRunner {
                 .map(|_| ());
             sql_conn.terminate();
             if shutdown.load(Ordering::Acquire) {
-                return Ok((false, Vec::new(), rel.clone(), Vec::new()));
+                return Ok((false, Vec::new(), rel.clone(), Vec::new(), false));
             }
             backfill_res?;
         }
@@ -14201,6 +14680,7 @@ impl PgMirrorRunner {
         if ck.tables.contains_key(&key) {
             self.merge_introspected_ddl_into_checkpoint(ck);
             let mut ddl_state = ck.table_column_ddl.get(&key).cloned().unwrap_or_default();
+            let mut meta_relocated = false;
 
             // Rewrite historical pre-rename column names in replayed `Relation` messages to their
             // already-applied current target names so crash/replay after a rename never drops the
@@ -14267,6 +14747,66 @@ impl PgMirrorRunner {
                 }
                 _ => None,
             };
+
+            // 00. Relocate active CDC metadata columns on the destination table BEFORE any
+            //     source-column RENAME/ADD DDL whenever an incoming Relation introduces a new
+            //     source column whose exact name collides with the table's current metadata columns.
+            //     Only columns not already tracked in `ck.tables[key].columns` trigger relocation
+            //     so a legacy checkpoint is never renamed away without a matching `ADD COLUMN`.
+            {
+                let cur_meta = ck.metadata_cols_for(&key, self.cfg.compat_columns);
+                let tracked_names: HashSet<&str> = ck
+                    .tables
+                    .get(&key)
+                    .map(|ex| ex.columns.iter().map(|(c, _, _)| c.as_str()).collect())
+                    .unwrap_or_default();
+                let collides = effective_rel.columns.iter().any(|c| {
+                    !tracked_names.contains(c.name.as_str())
+                        && cur_meta.collides_with_name(&c.name)
+                });
+                if collides {
+                    let mut all_names: Vec<String> = Vec::new();
+                    if let Some(ex_ref) = ck.tables.get(&key) {
+                        for (c, _, _) in &ex_ref.columns {
+                            all_names.push(c.clone());
+                        }
+                    }
+                    for c in &effective_rel.columns {
+                        all_names.push(c.name.clone());
+                    }
+                    for retired in ddl_state.retired_columns.keys() {
+                        all_names.push(retired.clone());
+                    }
+                    let siblings = self.shared_destination_siblings(ck, &key, &target_table);
+                    for sib_key in &siblings {
+                        if let Some(sib_meta) = ck.tables.get(sib_key) {
+                            for (c, _, _) in &sib_meta.columns {
+                                all_names.push(c.clone());
+                            }
+                        }
+                    }
+                    let new_meta = resolve_pg_cdc_metadata_cols(
+                        all_names.iter().map(String::as_str),
+                        self.cfg.compat_columns,
+                        Some(&cur_meta),
+                    );
+                    if new_meta != cur_meta {
+                        self.rename_target_metadata_cols(&target_table, &cur_meta, &new_meta, false)?;
+                        ck.set_table_metadata_cols(&key, new_meta.clone(), self.cfg.compat_columns);
+                        for sib_key in &siblings {
+                            if ck.tables.contains_key(sib_key) {
+                                ck.set_table_metadata_cols(
+                                    sib_key,
+                                    new_meta.clone(),
+                                    self.cfg.compat_columns,
+                                );
+                            }
+                        }
+                        self.save_checkpoint_opts(ck, true)?;
+                        meta_relocated = true;
+                    }
+                }
+            }
 
             let existing = ck.tables.get_mut(&key).unwrap();
             let mut known_oids: HashMap<String, u32> = existing
@@ -14482,7 +15022,7 @@ impl PgMirrorRunner {
                     })();
                     sql_conn.terminate();
                     if shutdown.load(Ordering::Acquire) {
-                        return Ok((false, renamed_columns, effective_rel, Vec::new()));
+                        return Ok((false, renamed_columns, effective_rel, Vec::new(), meta_relocated));
                     }
                     resnap_res?;
                     if let Some(entry) = ck.table_column_ddl.get_mut(&key) {
@@ -14504,7 +15044,7 @@ impl PgMirrorRunner {
                     // the dropped columns; the caller strips them, as for a DROP COLUMN.
                     let cleared: Vec<String> =
                         snap_drops.into_iter().map(|(name, _)| name).collect();
-                    return Ok((true, renamed_columns, effective_rel, cleared));
+                    return Ok((true, renamed_columns, effective_rel, cleared, meta_relocated));
                 }
             }
 
@@ -14711,7 +15251,7 @@ impl PgMirrorRunner {
                 })();
                 sql_conn.terminate();
                 if shutdown.load(Ordering::Acquire) {
-                    return Ok((false, renamed_columns, effective_rel, cleared_columns));
+                    return Ok((false, renamed_columns, effective_rel, cleared_columns, meta_relocated));
                 }
                 let _resnap_copied = resnap_res.map_err(|e| {
                     map_type_change_resnapshot_error(e, |other| {
@@ -14812,7 +15352,13 @@ impl PgMirrorRunner {
             if evolved {
                 self.save_checkpoint_opts(ck, true)?;
             }
-            return Ok((needs_backfill, renamed_columns, effective_rel, cleared_columns));
+            return Ok((
+                needs_backfill,
+                renamed_columns,
+                effective_rel,
+                cleared_columns,
+                meta_relocated,
+            ));
         }
 
         // Unreachable when backfill above succeeded cleanly; fail closed rather than creating an empty table.
@@ -15052,13 +15598,21 @@ impl PgMirrorRunner {
     pub fn verify_parity(&self) -> Result<Vec<PgTableParityReport>> {
         let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
         let table_specs = self.ensure_publication_and_resolve_tables(&mut sql_conn, false)?;
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let mut pg_counts: Vec<(String, String, String, u64)> =
+        let ck = self.reload_checkpoint_from_disk()?;
+        let mut pg_counts: Vec<(String, String, String, u64, String)> =
             Vec::with_capacity(table_specs.len());
         let mut target_pg_totals: HashMap<String, u64> = HashMap::new();
         let mut target_sources_count: HashMap<String, usize> = HashMap::new();
         for (schema, pg_table) in table_specs {
             let key = format!("{schema}.{pg_table}");
+            let del_col = if ck.tables.contains_key(&key) || ck.table_metadata_cols.contains_key(&key)
+            {
+                ck.metadata_cols_for(&key, self.cfg.compat_columns)
+                    .is_deleted_col
+            } else {
+                self.resolve_pg_cdc_metadata_cols_on_conn(&mut sql_conn, &schema, &pg_table)?
+                    .is_deleted_col
+            };
             let row_filter = self
                 .cached_pub_table_filter(&key)
                 .and_then(|f| f.row_filter);
@@ -15073,16 +15627,16 @@ impl PgMirrorRunner {
             let target = self.cfg.destination_table_name(&schema, &pg_table);
             *target_pg_totals.entry(target.clone()).or_insert(0) += pg_cnt;
             *target_sources_count.entry(target.clone()).or_insert(0) += 1;
-            pg_counts.push((schema, pg_table, target, pg_cnt));
+            pg_counts.push((schema, pg_table, target, pg_cnt, del_col));
         }
         sql_conn.terminate();
         let mut tdb_counts: HashMap<String, u64> = HashMap::new();
         let mut reports = Vec::with_capacity(pg_counts.len());
-        for (schema, pg_table, target, pg_cnt) in pg_counts {
+        for (schema, pg_table, target, pg_cnt, del_col) in pg_counts {
             let tdb_cnt = if let Some(&c) = tdb_counts.get(&target) {
                 c
             } else {
-                let c = self.sink.count_live_rows(&target, del_col)?;
+                let c = self.sink.count_live_rows(&target, &del_col)?;
                 tdb_counts.insert(target.clone(), c);
                 c
             };
@@ -15116,7 +15670,6 @@ impl PgMirrorRunner {
         let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
         let table_specs = self.ensure_publication_and_resolve_tables(&mut sql_conn, false)?;
         let mut ck = self.reload_checkpoint_from_disk()?;
-        let del_col = self.cfg.compat_columns.is_deleted_col();
 
         // Pre-resolve table metadata before starting the read-only snapshot transaction.
         let mut table_metas = Vec::with_capacity(table_specs.len());
@@ -15124,12 +15677,12 @@ impl PgMirrorRunner {
         for (schema, pg_table) in table_specs {
             let key = format!("{schema}.{pg_table}");
             requested_keys.insert(key.clone());
-            let meta = if let Some(m) = ck.tables.get(&key) {
-                m.clone()
+            let (meta, meta_cols) = if let Some(m) = ck.tables.get(&key) {
+                (m.clone(), ck.metadata_cols_for(&key, self.cfg.compat_columns))
             } else {
-                self.introspect_and_create_table(&mut sql_conn, &schema, &pg_table)?
+                self.introspect_and_create_table(&mut sql_conn, &schema, &pg_table, None)?
             };
-            table_metas.push((schema, pg_table, key, meta));
+            table_metas.push((schema, pg_table, key, meta, meta_cols));
         }
 
         // Identify any sibling source tables sharing a destination with a requested table that
@@ -15138,7 +15691,7 @@ impl PgMirrorRunner {
         let mut extra_sibling_metas: Vec<(String, String, String, PgMirroredTableMeta)> =
             Vec::new();
         let mut seen_extra_sibs: HashSet<String> = HashSet::new();
-        for (_, _, key, meta) in &table_metas {
+        for (_, _, key, meta, _) in &table_metas {
             for sib_key in self.shared_destination_siblings(&ck, key, &meta.target_table) {
                 if !requested_keys.contains(&sib_key)
                     && seen_extra_sibs.insert(sib_key.clone())
@@ -15147,7 +15700,8 @@ impl PgMirrorRunner {
                     let sib_meta = if let Some(m) = ck.tables.get(&sib_key) {
                         m.clone()
                     } else {
-                        self.introspect_and_create_table(&mut sql_conn, sib_schema, sib_table)?
+                        self.introspect_and_create_table(&mut sql_conn, sib_schema, sib_table, None)?
+                            .0
                     };
                     extra_sibling_metas.push((
                         sib_schema.to_string(),
@@ -15180,7 +15734,7 @@ impl PgMirrorRunner {
                 .unwrap_or(0);
 
             let mut pg_snapshots = Vec::with_capacity(table_metas.len());
-            for (schema, pg_table, key, meta) in table_metas {
+            for (schema, pg_table, key, meta, meta_cols) in table_metas {
                 let col_names: Vec<String> =
                     meta.columns.iter().map(|(c, _, _)| c.clone()).collect();
                 let pg_cols_sql: Vec<String> =
@@ -15226,7 +15780,7 @@ impl PgMirrorRunner {
                 .map_err(|e| {
                     annotate_copy_table_error(&schema, &pg_table, e, self.cfg.max_copy_row_bytes)
                 })?;
-                pg_snapshots.push((schema, pg_table, meta, col_names, pg_digest, pg_rows));
+                pg_snapshots.push((schema, pg_table, key, meta, meta_cols, col_names, pg_digest, pg_rows));
             }
             let mut extra_sibling_pks: HashMap<String, HashSet<String>> = HashMap::new();
             for (sib_schema, sib_table, sib_key, sib_meta) in extra_sibling_metas {
@@ -15301,7 +15855,7 @@ impl PgMirrorRunner {
         // Build per-shared-destination union PK sets so sibling source partitions sharing one
         // destination table are never misclassified as `extra_in_trajectdb`.
         let mut target_source_count: HashMap<String, usize> = HashMap::new();
-        for (_, _, meta, _, _, _) in &pg_snapshots {
+        for (_, _, _, meta, _, _, _, _) in &pg_snapshots {
             *target_source_count
                 .entry(meta.target_table.clone())
                 .or_insert(0) += 1;
@@ -15310,7 +15864,7 @@ impl PgMirrorRunner {
             *target_source_count.entry(tgt.clone()).or_insert(0) += 1;
         }
         let mut shared_target_pks: HashMap<String, HashSet<String>> = HashMap::new();
-        for (_, _, meta, _, _, pg_rows) in &pg_snapshots {
+        for (_, _, _, meta, _, _, _, pg_rows) in &pg_snapshots {
             if target_source_count.get(&meta.target_table).copied().unwrap_or(0) > 1 {
                 let set = shared_target_pks
                     .entry(meta.target_table.clone())
@@ -15370,10 +15924,20 @@ impl PgMirrorRunner {
 
         // 3. Fetch TrajectDB live rows and compare digests + exact PK diffs.
         let mut reports = Vec::with_capacity(pg_snapshots.len());
-        for (schema, pg_table, meta, col_names, pg_digest, pg_rows) in pg_snapshots {
-            let tdb_raw =
-                self.sink
-                    .fetch_live_rows_for_parity(&meta.target_table, &col_names, del_col)?;
+        for (schema, pg_table, key, meta, fallback_meta_cols, col_names, pg_digest, pg_rows) in
+            pg_snapshots
+        {
+            let table_del_col = if ck.table_metadata_cols.contains_key(&key) {
+                ck.metadata_cols_for(&key, self.cfg.compat_columns)
+                    .is_deleted_col
+            } else {
+                fallback_meta_cols.is_deleted_col
+            };
+            let tdb_raw = self.sink.fetch_live_rows_for_parity(
+                &meta.target_table,
+                &col_names,
+                &table_del_col,
+            )?;
             let mut tdb_digest = PgRowSetDigest::default();
             let mut tdb_rows: BTreeMap<String, String> = BTreeMap::new();
             for row in tdb_raw {
@@ -15518,9 +16082,11 @@ impl PgMirrorRunner {
             .iter()
             .map(String::as_str)
             .collect();
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
+        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+            Some(&key),
+            &meta.target_table,
+            self.cfg.compat_columns,
+        );
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -16560,21 +17126,30 @@ fn build_create_mirror_table_ddl(
     target_table: &str,
     columns: &[(String, u32, bool)],
     pk_columns: &[String],
-    compat: PgCdcCompatColumns,
+    meta_cols: &PgCdcTableMetadataCols,
 ) -> Result<String> {
     validate_pg_ident(target_table, "target_table")?;
+    let ver_col = meta_cols.version_col.as_str();
+    let del_col = meta_cols.is_deleted_col.as_str();
+    let sync_col = meta_cols.synced_at_col.as_str();
+    validate_pg_ident(ver_col, "metadata version_col")?;
+    validate_pg_ident(del_col, "metadata is_deleted_col")?;
+    validate_pg_ident(sync_col, "metadata synced_at_col")?;
     let mut col_defs = Vec::with_capacity(columns.len() + 3);
     let mut seen = BTreeSet::new();
     for (name, oid, nullable) in columns {
         validate_pg_ident(name, "column")?;
+        if meta_cols.collides_with_name(name) {
+            return Err(DbError::InvalidArgument(format!(
+                "mirror destination '{target_table}' source column '{name}' collides with resolved CDC metadata columns {:?}",
+                meta_cols.names()
+            )));
+        }
         let is_pk = pk_columns.contains(name);
         let tdb_ty = pg_oid_to_trajectdb_type(*oid, *nullable && !is_pk);
         col_defs.push(format!("`{name}` {tdb_ty}"));
-        seen.insert(name.clone());
+        seen.insert(name.as_str());
     }
-    let ver_col = compat.version_col();
-    let del_col = compat.is_deleted_col();
-    let sync_col = compat.synced_at_col();
     if !seen.contains(ver_col) {
         col_defs.push(format!("`{ver_col}` Int64 DEFAULT 0"));
     }
@@ -16815,9 +17390,9 @@ mod tests {
     }
 
     #[test]
-    fn test_pg_cdc_relation_reserved_column_stops_before_sink_writes() {
+    fn test_pg_cdc_relation_colliding_column_relocates_metadata_before_add_column() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_pg_cdc_relation_reserved_{}_{}",
+            "tdb_pg_cdc_relation_relocate_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));
@@ -16829,11 +17404,29 @@ mod tests {
             "postgres",
             "u",
             "p",
-            "slot_reserved",
-            "pub_reserved",
+            "slot_relocate",
+            "pub_relocate",
             dir.join("ck.pgcd"),
         );
         let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_relocate".into(),
+            publication_name: "pub_relocate".into(),
+            snapshot_complete: true,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.events".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "events".into(),
+                target_table: "events".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![("id".into(), 20, false), ("payload".into(), 25, true)],
+                snapshot_completed: true,
+                snapshot_rows: 1,
+            },
+        );
         let rel = PgRelation {
             rel_id: 11,
             namespace: "public".into(),
@@ -16848,21 +17441,164 @@ mod tests {
                 },
                 PgRelationColumn {
                     is_key: false,
+                    name: "payload".into(),
+                    type_oid: 25,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
                     name: "_peerdb_version".into(),
                     type_oid: 20,
                     type_mod: -1,
                 },
             ],
         };
-        let err = runner
-            .ensure_relation_schema(&rel, &mut PgMirrorCheckpoint::default())
-            .expect_err("a reserved source column must stop Relation handling");
-        assert!(matches!(err, DbError::InvalidArgument(_)), "got {err:?}");
-        assert!(err.to_string().contains("public.events"));
-        assert!(err.to_string().contains("_peerdb_version"));
-        assert!(sink.ddl.lock().unwrap().is_empty(), "no destination DDL before rejection");
-        assert!(sink.rows.lock().unwrap().is_empty(), "no source row before rejection");
+        runner
+            .ensure_relation_schema(&rel, &mut ck)
+            .expect("adding a colliding source column must relocate metadata columns cleanly");
+
+        let ddls = sink.ddl.lock().unwrap().clone();
+        assert_eq!(
+            ddls,
+            vec![
+                "ALTER TABLE `events` RENAME COLUMN IF EXISTS `_peerdb_version` TO `__trajectdb_cdc_version`",
+                "ALTER TABLE `events` RENAME COLUMN IF EXISTS `_peerdb_is_deleted` TO `__trajectdb_cdc_is_deleted`",
+                "ALTER TABLE `events` RENAME COLUMN IF EXISTS `_peerdb_synced_at` TO `__trajectdb_cdc_synced_at`",
+                "ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `_peerdb_version` Nullable(Int64)",
+            ],
+            "metadata columns must be renamed out of the way BEFORE adding the source column"
+        );
+        assert!(sink.rows.lock().unwrap().is_empty());
+        let resolved = ck.metadata_cols_for("public.events", PgCdcCompatColumns::PeerDb);
+        assert_eq!(resolved.version_col, "__trajectdb_cdc_version");
+        assert_eq!(resolved.is_deleted_col, "__trajectdb_cdc_is_deleted");
+        assert_eq!(resolved.synced_at_col, "__trajectdb_cdc_synced_at");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_pg_cdc_metadata_cols_and_ddl_collision_avoidance() {
+        // Non-colliding tables preserve exact compatibility mode defaults.
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(["id", "payload"], PgCdcCompatColumns::PeerDb, None),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb)
+        );
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(["id", "payload"], PgCdcCompatColumns::Native, None),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::Native)
+        );
+
+        // PeerDB collision selects internal non-colliding columns.
+        let peerdb_cols = resolve_pg_cdc_metadata_cols(
+            [
+                "_peerdb_version",
+                "_peerdb_is_deleted",
+                "_peerdb_synced_at",
+                "payload",
+            ],
+            PgCdcCompatColumns::PeerDb,
+            None,
+        );
+        assert_eq!(peerdb_cols.version_col, "__trajectdb_cdc_version");
+        assert_eq!(peerdb_cols.is_deleted_col, "__trajectdb_cdc_is_deleted");
+        assert_eq!(peerdb_cols.synced_at_col, "__trajectdb_cdc_synced_at");
+
+        // Exact-case Native collision selects internal non-colliding columns, while uppercase case
+        // variants stay separate columns so existing mirrors never silently relocate.
+        let native_cols = resolve_pg_cdc_metadata_cols(
+            ["id", "is_deleted"],
+            PgCdcCompatColumns::Native,
+            None,
+        );
+        assert_eq!(native_cols.version_col, "__trajectdb_cdc_version");
+        assert_eq!(native_cols.is_deleted_col, "__trajectdb_cdc_is_deleted");
+        assert_eq!(native_cols.synced_at_col, "__trajectdb_cdc_synced_at");
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(["id", "IS_DELETED"], PgCdcCompatColumns::Native, None),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::Native)
+        );
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(
+                ["id", "_PEERDB_IS_DELETED"],
+                PgCdcCompatColumns::PeerDb,
+                None
+            ),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb)
+        );
+
+        // Iterative suffixing when the source table ALSO defines __trajectdb_cdc_* columns.
+        let iterative = resolve_pg_cdc_metadata_cols(
+            [
+                "_peerdb_version",
+                "__trajectdb_cdc_version",
+                "__trajectdb_cdc_version_1",
+                "__trajectdb_cdc_is_deleted",
+                "__trajectdb_cdc_synced_at",
+            ],
+            PgCdcCompatColumns::PeerDb,
+            None,
+        );
+        assert_eq!(iterative.version_col, "__trajectdb_cdc_version_2");
+        assert_eq!(iterative.is_deleted_col, "__trajectdb_cdc_is_deleted_1");
+        assert_eq!(iterative.synced_at_col, "__trajectdb_cdc_synced_at_1");
+
+        // Preserves existing non-colliding metadata layout across re-copies.
+        let preserved = resolve_pg_cdc_metadata_cols(
+            ["id", "payload"],
+            PgCdcCompatColumns::PeerDb,
+            Some(&peerdb_cols),
+        );
+        assert_eq!(preserved, peerdb_cols);
+
+        // DDL configures ReplacingMergeTree with the resolved internal metadata columns while
+        // keeping user source columns (including PK `_peerdb_version`) intact.
+        let cols = vec![
+            ("_peerdb_version".to_string(), 20u32, false),
+            ("_peerdb_is_deleted".to_string(), 20u32, true),
+            ("_peerdb_synced_at".to_string(), 25u32, true),
+            ("payload".to_string(), 25u32, true),
+        ];
+        let pks = vec!["_peerdb_version".to_string()];
+        let ddl = build_create_mirror_table_ddl("t", &cols, &pks, &peerdb_cols).unwrap();
+        assert!(
+            ddl.contains("ENGINE = ReplacingMergeTree(`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`) ORDER BY (`_peerdb_version`)"),
+            "unexpected DDL: {ddl}"
+        );
+        assert!(ddl.contains("`_peerdb_version` Int64"), "missing PK col: {ddl}");
+        assert!(
+            ddl.contains("`_peerdb_is_deleted` Nullable(Int64)"),
+            "missing source _peerdb_is_deleted col: {ddl}"
+        );
+        assert!(
+            ddl.contains("`_peerdb_synced_at` Nullable(String)"),
+            "missing source _peerdb_synced_at col: {ddl}"
+        );
+        assert!(
+            ddl.contains("`__trajectdb_cdc_synced_at` String DEFAULT ''"),
+            "missing internal synced_at col: {ddl}"
+        );
+
+        // Checkpoint JSON roundtrip preserves per-table metadata overrides and validates corrupt input.
+        let mut ck = PgMirrorCheckpoint::default();
+        ck.set_table_metadata_cols("public.t", peerdb_cols.clone(), PgCdcCompatColumns::PeerDb);
+        ck.set_table_metadata_cols(
+            "public.control",
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb),
+            PgCdcCompatColumns::PeerDb,
+        );
+        assert!(!ck.table_metadata_cols.contains_key("public.control"));
+        let bytes = ck.to_json_bytes();
+        let loaded = PgMirrorCheckpoint::from_json_bytes(&bytes).unwrap();
+        assert_eq!(
+            loaded.metadata_cols_for("public.t", PgCdcCompatColumns::PeerDb),
+            peerdb_cols
+        );
+        assert_eq!(
+            loaded.metadata_cols_for("public.control", PgCdcCompatColumns::PeerDb),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb)
+        );
+        let corrupt = br#"{"table_metadata_cols":{"public.t":{"version_col":"dup","is_deleted_col":"dup","synced_at_col":"s"}}}"#;
+        assert!(PgMirrorCheckpoint::from_json_bytes(corrupt).is_err());
     }
 
     #[test]
@@ -20136,7 +20872,13 @@ mod tests {
         let cnt_cols: [(String, u32, bool); 2] =
             [("id".to_string(), 20, false), ("v".to_string(), 25, true)];
         let cnt_pks: [String; 1] = ["id".to_string()];
-        let ddl = build_create_mirror_table_ddl("cnt_ok", &cnt_cols, &cnt_pks, compat).unwrap();
+        let ddl = build_create_mirror_table_ddl(
+            "cnt_ok",
+            &cnt_cols,
+            &cnt_pks,
+            &PgCdcTableMetadataCols::for_compat(compat),
+        )
+        .unwrap();
         sink.execute_ddl(&ddl).unwrap();
         let rows: Vec<CustomRow> = [(1i64, 0i64), (2, 0), (3, 1)]
             .into_iter()
