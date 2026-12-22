@@ -4838,7 +4838,11 @@ fn dispatch_reader_request_auth_then_decompress<T>(
 
     if let Some((id, db, checkpoint)) = selected {
         let response = handle_request_auth_then_decompress(db, req, policy);
-        if !(200..300).contains(&response.status) {
+        // Stamp shard ownership and Multi-Raft checkpoint freshness headers on 2xx replies and on
+        // mounted-shard application 400/404 replies (excluding auth 401/403 and 5xx) so a
+        // coordinator enforcing `readers_only` + `reader_max_staleness_ms` can verify freshness
+        // before propagating an application 400/404.
+        if !((200..300).contains(&response.status) || matches!(response.status, 400 | 404)) {
             return response;
         }
         if let Some(cp) = checkpoint {

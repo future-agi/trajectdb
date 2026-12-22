@@ -3435,6 +3435,11 @@ pub(crate) enum ReaderCheckpoint {
 struct RaftCheckpointState {
     shard_id: u32,
     applied_index: AtomicU64,
+    // Highest `applied_index` already committed to the object-store manifest by this writer.
+    // Advances only after a manifest carrying that checkpoint commits, so an idle shard wakes
+    // the timed publisher once when a new applied index (such as a leader-election term no-op)
+    // has not yet been published, then returns to idle.
+    published_applied_index: AtomicU64,
     // Keep the last good index for validation, but do not serve a rejected mount.
     rejected: AtomicBool,
     /// [`RaftCheckpoint::captured_ns`]: on a writer, the latest time up to which its Raft group
@@ -3452,6 +3457,7 @@ impl RaftCheckpointState {
         Self {
             shard_id,
             applied_index: AtomicU64::new(applied_index),
+            published_applied_index: AtomicU64::new(0),
             rejected: AtomicBool::new(false),
             captured_ns: AtomicU64::new(captured_ns),
         }
@@ -11411,6 +11417,22 @@ impl TrajectDb {
         self.raft_checkpoint.get().map(RaftCheckpointState::checkpoint)
     }
 
+    fn has_unpublished_raft_checkpoint(&self) -> bool {
+        let Some(state) = self.raft_checkpoint.get() else {
+            return false;
+        };
+        let applied = state.applied_index.load(Ordering::Acquire);
+        applied > state.published_applied_index.load(Ordering::Acquire)
+    }
+
+    fn mark_raft_checkpoint_published(&self, applied_index: u64) {
+        if let Some(state) = self.raft_checkpoint.get() {
+            state
+                .published_applied_index
+                .fetch_max(applied_index, Ordering::AcqRel);
+        }
+    }
+
     /// Record, on a storage node whose database belongs to Raft shard `shard_id`, that it has
     /// applied every entry its group had committed as of `at_ns`: the time a follower received
     /// a leader commit index it has since applied, or the time a leader holding a quorum ended
@@ -12068,7 +12090,8 @@ impl TrajectDb {
         }
         db.config.object_store_primary
             && db.cold_store.is_some()
-            && self.custom_tables.has_unpublished_writes()
+            && (self.custom_tables.has_unpublished_writes()
+                || self.has_unpublished_raft_checkpoint())
     }
 
     /// Spawn a background thread that flushes pending writes every `interval` (at least 50 ms)
@@ -30230,6 +30253,9 @@ impl TrajectDb {
             // before the listing is published (`TRA-392`).
             self.custom_tables
                 .mark_published_generation(ct_writes_before_list);
+        }
+        if let Some(cp) = checkpoint {
+            self.mark_raft_checkpoint_published(cp.applied_index);
         }
 
         // If our CAS built on top of an external manifest commit (such as external compaction),

@@ -3450,28 +3450,139 @@ fn pgwire_tableless_cast_expressions_are_computed_not_echoed() {
 
     // Controls: a bare literal and a bare cast keep the probe path.
     let sql = "SELECT 4::int4";
-    assert_eq!(one(&pg_simple(&mut s, sql), sql), "4");
+    let r = pg_simple(&mut s, sql);
+    assert_eq!(one(&r, sql), "4");
+    assert_eq!(r.cols[0].1, 23, "{sql} must report int4 (OID 23)");
     let sql = "SELECT 1";
     assert_eq!(one(&pg_simple(&mut s, sql), sql), "1");
 
     let sql = "SELECT 4::int4 + 1";
-    assert_eq!(one(&pg_simple(&mut s, sql), sql), "5");
-    let sql = "SELECT 1.5::float8 * 2";
-    let v: f64 = one(&pg_simple(&mut s, sql), sql).parse().unwrap();
-    assert_eq!(v, 3.0, "{sql}");
-    let sql = "SELECT 5::int4 >= 4";
-    let v = one(&pg_simple(&mut s, sql), sql);
-    assert!(is_true(&v), "{sql}: {v}");
-    let sql = "SELECT 'abc'::text = 'abc'";
-    let v = one(&pg_simple(&mut s, sql), sql);
-    assert!(is_true(&v), "{sql}: {v}");
+    let r = pg_simple(&mut s, sql);
+    assert_eq!(one(&r, sql), "5");
+    assert_eq!(r.cols[0].1, 23, "{sql} must report int4 (OID 23)");
+    for (expr, expected_val, expected_oid) in [
+        ("SELECT 4::int4 - 1", "3", 23u32),
+        ("SELECT 4::int4 * 2", "8", 23u32),
+        ("SELECT 5::int4 % 3", "2", 23u32),
+        ("SELECT 1 + 4::int4", "5", 23u32),
+        ("SELECT 4::int2 + 1::int2", "5", 21u32),
+        ("SELECT 4::int2 + 1", "5", 23u32),
+        ("SELECT 4::int4 + 1::int8", "5", 20u32),
+        ("SELECT 4::int4 + 3000000000", "3000000004", 20u32),
+    ] {
+        let r = pg_simple(&mut s, expr);
+        assert_eq!(one(&r, expr), expected_val, "{expr}");
+        assert_eq!(r.cols[0].1, expected_oid, "{expr} OID mismatch");
+    }
 
-    // Extended protocol with a bound parameter, as asyncpg sends it.
+    let sql = "SELECT 1.5::float8 * 2";
+    let r = pg_simple(&mut s, sql);
+    let v: f64 = one(&r, sql).parse().unwrap();
+    assert_eq!(v, 3.0, "{sql}");
+    assert_eq!(r.cols[0].1, 701, "{sql} must report float8 (OID 701)");
+    let sql = "SELECT 5::int4 >= 4";
+    let r = pg_simple(&mut s, sql);
+    let v = one(&r, sql);
+    assert!(is_true(&v), "{sql}: {v}");
+    assert_eq!(r.cols[0].1, 16, "{sql} must report bool (OID 16)");
+    let sql = "SELECT 'abc'::text = 'abc'";
+    let r = pg_simple(&mut s, sql);
+    let v = one(&r, sql);
+    assert!(is_true(&v), "{sql}: {v}");
+    assert_eq!(r.cols[0].1, 16, "{sql} must report bool (OID 16)");
+
+    // Extended protocol with a bound parameter (text & binary result formats), verifying both
+    // Describe('S') and Execute RowDescription OIDs match PostgreSQL types.
+    let describe_stmt_oids = |stream: &mut TcpStream, sql: &str, param_oids: &[u32]| -> Vec<u32> {
+        let mut parse = Vec::new();
+        parse.push(0);
+        parse.extend_from_slice(sql.as_bytes());
+        parse.push(0);
+        parse.extend_from_slice(&(param_oids.len() as u16).to_be_bytes());
+        for &oid in param_oids {
+            parse.extend_from_slice(&oid.to_be_bytes());
+        }
+        pg_write_msg(stream, b'P', &parse);
+        pg_write_msg(stream, b'D', b"S\0");
+        pg_write_msg(stream, b'S', &[]);
+        stream.flush().unwrap();
+        let mut oids = Vec::new();
+        loop {
+            let (tag, body) = pg_read_msg(stream);
+            match tag {
+                b'T' => oids = pg_parse_row_desc(&body).into_iter().map(|c| c.1).collect(),
+                b'E' => panic!("Describe('S') failed for {sql}: {}", pg_extract_err_code(&body)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        oids
+    };
+
+    assert_eq!(
+        describe_stmt_oids(&mut s, "SELECT $1::int4 + 1", &[23]),
+        vec![23],
+        "Describe('S') for SELECT $1::int4 + 1 must report int4 (OID 23)"
+    );
+    assert_eq!(
+        describe_stmt_oids(&mut s, "SELECT $1::numeric + 1", &[1700]),
+        vec![1700],
+        "Describe('S') for SELECT $1::numeric + 1 must report numeric (OID 1700)"
+    );
+
     let r = pg_ext_query(&mut s, "SELECT $1::int4 + 1", &[23], &[0], &[Some(b"4")], &[0]);
     assert_eq!(one(&r, "SELECT $1::int4 + 1"), "5");
+    assert_eq!(r.cols[0].1, 23, "Execute for SELECT $1::int4 + 1 must report int4 (OID 23)");
+
+    // Binary result format for int4 arithmetic returns a 4-byte big-endian int32.
+    let r_bin = pg_ext_query(&mut s, "SELECT $1::int4 + 1", &[23], &[0], &[Some(b"4")], &[1]);
+    assert_eq!(r_bin.error_code, None);
+    assert_eq!(r_bin.cols[0].1, 23);
+    assert_eq!(r_bin.rows[0][0].as_deref(), Some(&5i32.to_be_bytes()[..]));
+
+    let r_lit_bin = pg_ext_query(&mut s, "SELECT 4::int4 + 1", &[], &[], &[], &[1]);
+    assert_eq!(r_lit_bin.error_code, None);
+    assert_eq!(r_lit_bin.cols[0].1, 23);
+    assert_eq!(r_lit_bin.rows[0][0].as_deref(), Some(&5i32.to_be_bytes()[..]));
+
     let r = pg_ext_query(&mut s, "SELECT $1::numeric + 1", &[1700], &[0], &[Some(b"2.5")], &[0]);
     let v: f64 = one(&r, "SELECT $1::numeric + 1").parse().unwrap();
     assert_eq!(v, 3.5);
+    assert_eq!(r.cols[0].1, 1700, "Execute for SELECT $1::numeric + 1 must report numeric (OID 1700)");
+
+    // Table-column integer arithmetic stays widened to int8 (OID 20) so Int16/Int32 column
+    // products exceeding i16/i32 range keep succeeding in binary extended protocol.
+    let ddl = pg_simple(
+        &mut s,
+        "CREATE TABLE t_int_arith (a Int16, b Int16, c Int32, d Int32) ENGINE = MergeTree ORDER BY a",
+    );
+    assert_eq!(ddl.error_code, None, "create t_int_arith");
+    let ins = pg_simple(
+        &mut s,
+        "INSERT INTO t_int_arith (a, b, c, d) VALUES (200, 200, 100000, 100000)",
+    );
+    assert_eq!(ins.error_code, None, "insert t_int_arith");
+    assert_eq!(
+        describe_stmt_oids(&mut s, "SELECT a * b, c * d FROM t_int_arith", &[]),
+        vec![20, 20],
+        "table-column Int16/Int32 arithmetic must remain described as int8 (OID 20)"
+    );
+    let r_tbl_bin = pg_ext_query(
+        &mut s,
+        "SELECT a * b, c * d FROM t_int_arith",
+        &[],
+        &[],
+        &[],
+        &[1, 1],
+    );
+    assert_eq!(r_tbl_bin.error_code, None, "binary table-column arithmetic must succeed");
+    assert_eq!(r_tbl_bin.cols[0].1, 20);
+    assert_eq!(r_tbl_bin.cols[1].1, 20);
+    assert_eq!(r_tbl_bin.rows[0][0].as_deref(), Some(&40_000i64.to_be_bytes()[..]));
+    assert_eq!(
+        r_tbl_bin.rows[0][1].as_deref(),
+        Some(&10_000_000_000i64.to_be_bytes()[..])
+    );
 
     drop(s);
     pg.stop();

@@ -10159,6 +10159,43 @@ fn find_outer_select_offset(sql: &str) -> Option<usize> {
     find_top_level_sql_keyword(sql, "SELECT")
 }
 
+/// Whether `expr` contains an explicit `CAST` / `::type` expression (excluding column references).
+fn expr_has_explicit_cast(expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match expr {
+        Expr::Cast { .. } => true,
+        Expr::UnaryNeg(inner) => expr_has_explicit_cast(inner),
+        Expr::Binary { left, right, .. } => {
+            expr_has_explicit_cast(left) || expr_has_explicit_cast(right)
+        }
+        _ => false,
+    }
+}
+
+/// Resolve the PostgreSQL OID of an arithmetic operand. Integer literals that fit in `i32`
+/// behave as `int4` inside tableless cast arithmetic (matching PostgreSQL, where `4::int4 + 1`
+/// yields `int4`, while `4::int4 + 3000000000` widens to `int8`).
+fn arithmetic_operand_oid(
+    expr: &crate::query::ast::Expr,
+    columns: &HashMap<String, PgResultType>,
+    tableless: bool,
+) -> Option<u32> {
+    use crate::query::ast::{Expr, Literal};
+    match expr {
+        Expr::Literal(Literal::Int(n)) => {
+            Some(if i32::try_from(*n).is_ok() { OID_INT4 } else { OID_INT8 })
+        }
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Int(n)) => {
+                let fits_i32 = n.checked_neg().is_some_and(|v| i32::try_from(v).is_ok());
+                Some(if fits_i32 { OID_INT4 } else { OID_INT8 })
+            }
+            _ => arithmetic_operand_oid(inner, columns, tableless),
+        },
+        _ => projected_pg_type(expr, columns, tableless).map(|ty| ty.oid),
+    }
+}
+
 fn merge_pg_branch_types(
     types: impl IntoIterator<Item = Option<PgResultType>>,
 ) -> Option<PgResultType> {
@@ -10209,9 +10246,16 @@ fn merge_pg_branch_types(
 
 /// Resolve computed projection types without executing the SELECT. In particular,
 /// aggregate aliases carry the type of the argument, not the spelling of the alias.
+///
+/// For queries with a `FROM` table, integer arithmetic widens to `OID_INT8` (matching the SQL
+/// executor's `i64` arithmetic so `Int16`/`Int32` column expressions such as `200 * 200` or
+/// `100000 * 100000` never fail binary `int2`/`int4` encoding). For tableless `SELECT`
+/// expressions containing an explicit integer cast (e.g. `4::int4 + 1`, `$1::int4 + 1`),
+/// PostgreSQL integer width promotion is preserved.
 fn projected_pg_type(
     expr: &crate::query::ast::Expr,
     columns: &HashMap<String, PgResultType>,
+    tableless: bool,
 ) -> Option<PgResultType> {
     use crate::query::ast::{BinOp, Expr, Literal};
     match expr {
@@ -10222,7 +10266,7 @@ fn projected_pg_type(
         Expr::Literal(Literal::Bool(_)) => Some(OID_BOOL.into()),
         Expr::Literal(Literal::Str(_)) => Some(OID_TEXT.into()),
         Expr::Literal(Literal::Null) => None,
-        Expr::UnaryNeg(value) => projected_pg_type(value, columns),
+        Expr::UnaryNeg(value) => projected_pg_type(value, columns, tableless),
         Expr::IsNull { .. }
         | Expr::Not(_)
         | Expr::Between { .. }
@@ -10240,16 +10284,16 @@ fn projected_pg_type(
         } => {
             let mut branch_types: Vec<Option<PgResultType>> = branches
                 .iter()
-                .map(|(_, then_expr)| projected_pg_type(then_expr, columns))
+                .map(|(_, then_expr)| projected_pg_type(then_expr, columns, tableless))
                 .collect();
             if let Some(el) = else_expr {
-                branch_types.push(projected_pg_type(el, columns));
+                branch_types.push(projected_pg_type(el, columns, tableless));
             }
             merge_pg_branch_types(branch_types)
         }
         Expr::Window { func, args, .. } => match func.to_ascii_uppercase().as_str() {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => Some(OID_INT8.into()),
-            "SUM" => match args.first().and_then(|a| projected_pg_type(a, columns)) {
+            "SUM" => match args.first().and_then(|a| projected_pg_type(a, columns, tableless)) {
                 Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_BOOL) => {
                     Some(OID_INT8.into())
                 }
@@ -10261,7 +10305,7 @@ fn projected_pg_type(
             },
             "AVG" | "PERCENT_RANK" | "CUME_DIST" => Some(OID_FLOAT8.into()),
             "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" | "LAG" | "LEAD" | "MIN" | "MAX" => {
-                projected_pg_type(args.first()?, columns)
+                projected_pg_type(args.first()?, columns, tableless)
             }
             _ => None,
         },
@@ -10270,27 +10314,29 @@ fn projected_pg_type(
             | "MINMERGE" | "MAXMERGE" | "ANY" | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF"
             | "ANY_IF" | "ANYLASTIF" | "ANY_LAST_IF" | "ARGMIN" | "ARG_MIN" | "ARGMAX"
             | "ARG_MAX" | "ARGMINIF" | "ARG_MIN_IF" | "ARGMAXIF" | "ARG_MAX_IF" | "NULLIF" => {
-                projected_pg_type(args.first()?, columns)
+                projected_pg_type(args.first()?, columns, tableless)
             }
             // Preserve v1.12.0 COALESCE/IFNULL typing (first argument type, so FLOAT4/NUMERIC/TIMESTAMPTZ stay intact).
-            "COALESCE" | "IFNULL" => args.first().and_then(|a| projected_pg_type(a, columns)),
+            "COALESCE" | "IFNULL" => {
+                args.first().and_then(|a| projected_pg_type(a, columns, tableless))
+            }
             "IF" if args.len() >= 3 => merge_pg_branch_types([
-                projected_pg_type(&args[1], columns),
-                projected_pg_type(&args[2], columns),
+                projected_pg_type(&args[1], columns, tableless),
+                projected_pg_type(&args[2], columns, tableless),
             ]),
             "MULTIIF" if args.len() >= 3 && args.len() % 2 == 1 => {
                 let mut branch_types = Vec::with_capacity(args.len() / 2 + 1);
                 let mut i = 1;
                 while i + 1 < args.len() {
-                    branch_types.push(projected_pg_type(&args[i], columns));
+                    branch_types.push(projected_pg_type(&args[i], columns, tableless));
                     i += 2;
                 }
-                branch_types.push(projected_pg_type(args.last()?, columns));
+                branch_types.push(projected_pg_type(args.last()?, columns, tableless));
                 merge_pg_branch_types(branch_types)
             }
             "SUM" | "SUMIF" | "SUM_IF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
             | "SUM_DISTINCT" | "SUM_DISTINCT_IF" | "SUMARRAY" | "SUMMERGE" => {
-                match args.first().and_then(|a| projected_pg_type(a, columns)) {
+                match args.first().and_then(|a| projected_pg_type(a, columns, tableless)) {
                     Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_BOOL) => {
                         Some(OID_INT8.into())
                     }
@@ -10301,7 +10347,7 @@ fn projected_pg_type(
                     _ => None,
                 }
             }
-            "ABS" => match args.first().and_then(|a| projected_pg_type(a, columns)) {
+            "ABS" => match args.first().and_then(|a| projected_pg_type(a, columns, tableless)) {
                 Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_INT8) => {
                     Some(OID_INT8.into())
                 }
@@ -10540,14 +10586,25 @@ fn projected_pg_type(
             match op {
                 BinOp::Div => OID_FLOAT8,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                    let lhs = projected_pg_type(left, columns)?;
-                    let rhs = projected_pg_type(right, columns)?;
-                    if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                        && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                    {
-                        OID_INT8
-                    } else if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
-                        && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
+                    let lhs = arithmetic_operand_oid(left, columns, tableless)?;
+                    let rhs = arithmetic_operand_oid(right, columns, tableless)?;
+                    let is_int = |oid: u32| matches!(oid, OID_INT2 | OID_INT4 | OID_INT8);
+                    if is_int(lhs) && is_int(rhs) {
+                        if tableless
+                            && (expr_has_explicit_cast(left) || expr_has_explicit_cast(right))
+                        {
+                            if lhs == OID_INT8 || rhs == OID_INT8 {
+                                OID_INT8
+                            } else if lhs == OID_INT4 || rhs == OID_INT4 {
+                                OID_INT4
+                            } else {
+                                OID_INT2
+                            }
+                        } else {
+                            OID_INT8
+                        }
+                    } else if (lhs == OID_NUMERIC && (rhs == OID_NUMERIC || is_int(rhs)))
+                        || (rhs == OID_NUMERIC && is_int(lhs))
                     {
                         OID_NUMERIC
                     } else {
@@ -10932,7 +10989,21 @@ fn describe_statement_columns_detailed(
             };
             (select.projections, join_star)
         }
-        _ => (Vec::new(), None),
+        _ => match parse_select_with_null_only_params(trimmed) {
+            // Parameterized statements such as `SELECT $1::int4 + 1` do not lex directly,
+            // so parse them with `$n` replaced by `NULL` to recover typed projection ASTs
+            // (never substituting `1` here, so untyped `$n` does not look like an integer literal).
+            Some(select) => {
+                has_join = !select.joins.is_empty();
+                let join_star = if expand_join_star {
+                    describe_join_star_columns(db, &select, &catalog_access)
+                } else {
+                    None
+                };
+                (select.projections, join_star)
+            }
+            None => (Vec::new(), None),
+        },
     };
     let has_star = items.iter().any(|item| {
         let it = item.trim();
@@ -11119,8 +11190,11 @@ fn describe_statement_columns_detailed(
                 }
             };
 
+        let tableless_select = from_pos.is_none() && from_tables.is_empty();
         let projected = match projections.get(index) {
-            Some(SelectItem::Expr { expr, .. }) => projected_pg_type(expr, &col_oid_map),
+            Some(SelectItem::Expr { expr, .. }) => {
+                projected_pg_type(expr, &col_oid_map, tableless_select)
+            }
             _ => None,
         };
         let col_match = col_oid_map.get(&normalize_catalog_ident(expr_clean)).copied();
@@ -11156,6 +11230,18 @@ fn describe_statement_columns_detailed(
         Some((vec!["result".into()], vec![OID_TEXT.into()], vec![false]))
     } else {
         Some((out_cols, out_oids, out_known))
+    }
+}
+
+/// Parse a parameterized `SELECT` by replacing every `$n` placeholder with `NULL` only.
+/// Unlike [`parse_select_with_null_params`], this never substitutes `1`, so an untyped `$n`
+/// cannot masquerade as an integer literal during projection type inference.
+fn parse_select_with_null_only_params(sql: &str) -> Option<crate::query::ast::SelectStmt> {
+    let count = count_sql_placeholders(sql).ok().filter(|count| *count > 0)?;
+    let bound = substitute_pg_params(sql, &vec!["NULL".to_string(); count]).ok()?;
+    match crate::query::parser::parse_query(&bound) {
+        Ok(crate::query::ast::Statement::Select(select)) => Some(select),
+        _ => None,
     }
 }
 

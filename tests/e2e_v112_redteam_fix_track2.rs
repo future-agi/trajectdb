@@ -2907,3 +2907,1177 @@ fn rt2_p1_15_dns_ssrf_filter_and_empty_dns_clear() {
     );
     coord.stop();
 }
+
+/// After a leader change on an idle Multi-Raft shard, the new leader commits a term no-op that
+/// advances the shard's commit index without changing data. The writers' timed object-store
+/// publisher wakes once to publish the new Raft checkpoint index (then goes idle again), so
+/// bounded-staleness readers stay current for `readers_only` and `prefer_readers` without manual
+/// flushes or new writes — while a reader that is actually behind a committed data entry is still
+/// discarded under the staleness bound.
+#[test]
+fn idle_multi_raft_leader_change_publishes_noop_checkpoint_for_bounded_readers() {
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+    use trajectdb::server::http::{spawn_reader_with_config, ReaderGroup};
+
+    let dir = unique_temp_dir("idle_leader_change_reader_sync");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+    // 1. Spawn a real 3-node Multi-Raft group for shard 0, each backed by object-store-primary
+    //    with its own prefix and timed publisher.
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut ncfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 240;
+        nodes.push(MultiRaftClusterNode::spawn(ncfg).expect("spawn multi-raft node"));
+    }
+
+    let mut writer_dbs = Vec::new();
+    let mut writer_http = Vec::new();
+    let mut writer_endpoints = Vec::new();
+    let mut publisher_shutdowns = Vec::new();
+    let mut publisher_handles = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        let node_id = node.node_id();
+        let prefix = format!("idle-leader/pod-{idx}");
+        let mut db_cfg = DbConfig::new(dir.join(format!("writer_db_{node_id}")));
+        db_cfg.cold_store = Some(Arc::clone(&store));
+        db_cfg.object_store_primary = true;
+        db_cfg.object_store_prefix = prefix.clone();
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+        db.set_multi_raft_replica_guard(true);
+
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|p| p.node_id() != node_id)
+            .map(|p| (p.node_id(), p.addr().to_string()))
+            .collect();
+        node.add_shard(0, peers, Arc::clone(&db), None)
+            .expect("add shard 0");
+
+        let mut hcfg = HttpServerConfig::new("127.0.0.1:0");
+        hcfg.workers = 2;
+        let srv = spawn_server_with_config((*db).clone(), hcfg).unwrap();
+        writer_endpoints.push(ShardReplicaEndpoint::new(
+            node_id,
+            0,
+            format!("http://{}", srv.addr),
+            node.addr().to_string(),
+        ));
+        writer_http.push(srv);
+
+        let pub_stop = Arc::new(AtomicBool::new(false));
+        let pub_handle =
+            db.spawn_object_store_publisher(Duration::from_millis(80), Arc::clone(&pub_stop));
+        publisher_shutdowns.push(pub_stop);
+        publisher_handles.push(pub_handle);
+        writer_dbs.push(db);
+    }
+
+    let find_leader = |nodes: &[Arc<MultiRaftClusterNode>]| -> (usize, u64, u64) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut best: Option<(usize, u64, u64)> = None;
+            for (i, n) in nodes.iter().enumerate() {
+                if let Ok(st) = n.shard_status(0)
+                    && st.role == RaftRole::Leader
+                    && best.is_none_or(|(_, t, _)| st.current_term > t)
+                {
+                    best = Some((i, st.current_term, st.commit_index));
+                }
+            }
+            if let Some(found) = best {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for shard 0 leader");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    let (leader_idx, term1, _) = find_leader(&nodes);
+
+    // 2. Propose a real span batch through the Raft leader and wait for all 3 replicas to apply
+    //    and publish via their timed publishers.
+    let spans: Vec<Span> = (0..12u64)
+        .map(|i| make_span(TraceId::new_random(), SpanId::new_random(), "gpt-4o", i))
+        .collect();
+    let leader_grp = nodes[leader_idx].shard_group(0).expect("leader group");
+    let (commit1, commit1_term, _) = leader_grp
+        .propose_cmd_local(MultiRaftCmd::from_spans(1, &spans), None)
+        .expect("propose span batch")
+        .expect("leader accepted span batch");
+    leader_grp
+        .wait_for_commit(commit1, commit1_term, spans.len(), Duration::from_secs(8))
+        .expect("commit span batch");
+    wait_until(Duration::from_secs(8), "all replicas apply commit1", || {
+        nodes
+            .iter()
+            .all(|n| n.shard_status(0).is_ok_and(|st| st.last_applied >= commit1))
+    });
+    wait_until(Duration::from_secs(8), "all prefixes publish commit1", || {
+        (0..3).all(|idx| {
+            ManifestCatalog::new(Arc::clone(&store), format!("idle-leader/pod-{idx}"))
+                .load_latest()
+                .ok()
+                .flatten()
+                .and_then(|m| m.raft_checkpoint)
+                .is_some_and(|cp| cp.applied_index >= commit1)
+        })
+    });
+
+    // 3. Mount a multi-replica stateless reader polling the 3 prefixes every 60 ms.
+    let mut reader_dbs = Vec::new();
+    let mut reader_tailers = Vec::new();
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    for idx in 0..3 {
+        let mut rcfg = DbConfig::new(dir.join(format!("reader_mount_{idx}")))
+            .with_read_only(true);
+        rcfg.cold_store = Some(Arc::clone(&store));
+        rcfg.object_store_primary = true;
+        rcfg.object_store_prefix = format!("idle-leader/pod-{idx}");
+        let rdb = Arc::new(TrajectDb::open(rcfg).unwrap());
+        let tailer = rdb.spawn_manifest_tailer(
+            Duration::from_millis(60),
+            Arc::clone(&reader_stop),
+        );
+        reader_dbs.push(rdb);
+        reader_tailers.push(tailer);
+    }
+    let mut reader_http_cfg = HttpServerConfig::new("127.0.0.1:0");
+    reader_http_cfg.workers = 2;
+    let reader_srv = spawn_reader_with_config(
+        (*reader_dbs[0]).clone(),
+        reader_http_cfg,
+        Arc::new(HashMap::from([(
+            0usize,
+            ReaderGroup {
+                replicas: reader_dbs.clone(),
+                require_checkpoint: true,
+            },
+        )])),
+    )
+    .unwrap();
+
+    // 4. Start `readers_only` and `prefer_readers` coordinators with a 400 ms staleness bound.
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(
+        0,
+        writer_endpoints.iter().map(|ep| ep.http_addr.clone()).collect(),
+    );
+    let topology = HashMap::from([(0u32, writer_endpoints.clone())]);
+    let mk_coord = |policy: ReadRoutingPolicy| {
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(policy)
+            .with_reader_pool(vec![format!("http://{}", reader_srv.addr)])
+            .with_multi_raft_router(Arc::new(ShardLeaderRouter::with_replicas(
+                topology.clone(),
+                None,
+                "localhost",
+            )))
+            .with_reader_max_staleness_ms(400);
+        spawn_coordinator_with_config(ring.clone(), cfg).unwrap()
+    };
+    let coord_ro = mk_coord(ReadRoutingPolicy::ReadersOnly);
+    let coord_pref = mk_coord(ReadRoutingPolicy::PreferReaders);
+
+    const COUNT_Q: &str = r#"{"query":"SELECT count() AS cnt FROM spans"}"#;
+    let query_cnt = |addr: &str| -> (u16, Option<i64>, String) {
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/query",
+            &[("Content-Type", "application/json")],
+            COUNT_Q,
+        );
+        let cnt = json::parse(&body)
+            .ok()
+            .and_then(|v| json_first_row_i64(&v, "cnt"));
+        (code, cnt, body)
+    };
+
+    // Wait past the 400 ms staleness bound on the idle shard: control reads must succeed via
+    // the commit-index rule.
+    thread::sleep(Duration::from_millis(550));
+    let (code, cnt, body) = query_cnt(&coord_ro.addr);
+    assert_eq!(code, 200, "idle control readers_only failed: {body}");
+    assert_eq!(cnt, Some(12));
+    let (code, cnt, body) = query_cnt(&coord_pref.addr);
+    assert_eq!(code, 200, "idle control prefer_readers failed: {body}");
+    assert_eq!(cnt, Some(12));
+    assert_eq!(coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed), 0);
+
+    // 5. Trigger a real leader transfer to a follower on the idle shard (ZERO writes, ZERO manual
+    //    flush!). The new leader commits a term no-op, advancing `commit_index` by 1.
+    let target_idx = (leader_idx + 1) % 3;
+    let prev_status = nodes[leader_idx].shard_status(0).unwrap();
+    let old_leader_grp = nodes[leader_idx].shard_group(0).unwrap();
+    let target_grp = nodes[target_idx].shard_group(0).unwrap();
+    old_leader_grp.step_down_for_transfer();
+    let (accepted, _, _) = target_grp
+        .handle_timeout_now(prev_status.current_term, prev_status.node_id)
+        .expect("transfer leadership");
+    assert!(accepted, "target follower did not accept leadership transfer");
+    wait_until(Duration::from_secs(8), "new leader commits term no-op", || {
+        nodes[target_idx]
+            .shard_status(0)
+            .is_ok_and(|st| {
+                st.role == RaftRole::Leader
+                    && st.current_term > term1
+                    && st.commit_index > commit1
+            })
+    });
+    let new_commit = nodes[target_idx].shard_status(0).unwrap().commit_index;
+    assert!(new_commit > commit1);
+
+    // 6. Wait for all replicas to apply the leader no-op and publish the new Raft checkpoint
+    //    automatically (zero writes, zero manual flushes), then wait past the 400 ms staleness
+    //    bound and verify both coordinators stay served from the reader with ZERO fallbacks and
+    //    ZERO extra manifest churn once published.
+    wait_until(Duration::from_secs(8), "all prefixes publish new_commit no-op", || {
+        (0..3).all(|idx| {
+            ManifestCatalog::new(Arc::clone(&store), format!("idle-leader/pod-{idx}"))
+                .load_latest()
+                .ok()
+                .flatten()
+                .and_then(|m| m.raft_checkpoint)
+                .is_some_and(|cp| cp.applied_index >= new_commit)
+        })
+    });
+    wait_until(Duration::from_secs(5), "all writers go idle after no-op publish", || {
+        writer_dbs.iter().all(|db| !db.has_unflushed_writes())
+    });
+    let epochs_after_noop: Vec<u64> = (0..3)
+        .map(|idx| {
+            ManifestCatalog::new(Arc::clone(&store), format!("idle-leader/pod-{idx}"))
+                .load_latest()
+                .unwrap()
+                .map_or(0, |m| m.epoch)
+        })
+        .collect();
+
+    thread::sleep(Duration::from_millis(650));
+    let fb_before = coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed);
+    let ro_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+    let pref_routed_before = coord_pref.state().reader_routed_queries.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        let (code, cnt, body) = query_cnt(&coord_ro.addr);
+        assert_eq!(code, 200, "readers_only must stay 200 after idle leader change: {body}");
+        assert_eq!(cnt, Some(12));
+        let (code, cnt, body) = query_cnt(&coord_pref.addr);
+        assert_eq!(code, 200, "prefer_readers must stay 200 after idle leader change: {body}");
+        assert_eq!(cnt, Some(12));
+    }
+    assert!(
+        coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) >= ro_before + 3,
+        "readers_only queries must hit readers"
+    );
+    assert!(
+        coord_pref.state().reader_routed_queries.load(Ordering::Relaxed) >= pref_routed_before + 3,
+        "prefer_readers queries must stay on readers"
+    );
+    assert_eq!(
+        coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed),
+        fb_before,
+        "prefer_readers fallback counter must stay flat after idle leader change"
+    );
+    let epochs_after_idle: Vec<u64> = (0..3)
+        .map(|idx| {
+            ManifestCatalog::new(Arc::clone(&store), format!("idle-leader/pod-{idx}"))
+                .load_latest()
+                .unwrap()
+                .map_or(0, |m| m.epoch)
+        })
+        .collect();
+    assert_eq!(
+        epochs_after_idle, epochs_after_noop,
+        "idle writers must not publish extra manifests once the new commit index is published"
+    );
+
+    // While the real Multi-Raft reader is caught up, mounted-shard application 404/400 replies
+    // carry `X-TrajectDB-Served-Shard` + `X-TrajectDB-Raft-Index` and pass through under
+    // `readers_only` once they satisfy the staleness bound.
+    let (code_fresh_404, body_fresh_404) = http_req(
+        &coord_ro.addr,
+        "GET",
+        &format!("/api/v1/traces/{}", TraceId::new_random().to_hex()),
+        &[],
+        "",
+    );
+    assert_eq!(
+        code_fresh_404, 404,
+        "caught-up Multi-Raft reader 404 must pass through under readers_only: {body_fresh_404}"
+    );
+    let (code_fresh_400, body_fresh_400) = http_req(
+        &coord_ro.addr,
+        "GET",
+        "/api/v1/traces/00000000000000000000000000000000",
+        &[],
+        "",
+    );
+    assert_eq!(
+        code_fresh_400, 400,
+        "caught-up Multi-Raft reader 400 must pass through under readers_only: {body_fresh_400}"
+    );
+
+    // 7. Staleness bound must NOT be weakened: stop the publishers, commit a real data write so
+    //    the leader's commit index moves ahead of the reader, wait past the 400 ms bound (and
+    //    commit-index cache TTL of 200 ms), and verify readers_only returns 503 (for both SQL
+    //    scans and a key-routed `GET /api/v1/traces/<extra_tid>` whose reader reply is a stale
+    //    404!) while prefer_readers falls back to the writers with the fresh count (13).
+    for s in &publisher_shutdowns {
+        s.store(true, Ordering::Release);
+    }
+    for h in publisher_handles {
+        let _ = h.join();
+    }
+    let extra_tid = TraceId::new_random();
+    let extra_span = make_span(extra_tid, SpanId::new_random(), "gpt-4o", 99);
+    let new_leader_grp = nodes[target_idx].shard_group(0).expect("new leader group");
+    let (commit_data, commit_data_term, _) = new_leader_grp
+        .propose_cmd_local(MultiRaftCmd::from_spans(2, &[extra_span]), None)
+        .expect("propose unpublished data span")
+        .expect("new leader accepted span");
+    new_leader_grp
+        .wait_for_commit(commit_data, commit_data_term, 1, Duration::from_secs(8))
+        .expect("commit unpublished data span");
+    assert!(commit_data > new_commit);
+    thread::sleep(Duration::from_millis(550));
+
+    let (code_stale, _, body_stale) = query_cnt(&coord_ro.addr);
+    assert_eq!(
+        code_stale, 503,
+        "readers_only must still refuse a stale reader behind a real data commit: {body_stale}"
+    );
+    let stale_404_before = coord_ro.state().reader_stale_replies.load(Ordering::Relaxed);
+    let (code_stale_trace, body_stale_trace) = http_req(
+        &coord_ro.addr,
+        "GET",
+        &format!("/api/v1/traces/{}", extra_tid.to_hex()),
+        &[],
+        "",
+    );
+    assert_eq!(
+        code_stale_trace, 503,
+        "readers_only must discard a stale reader's 404 for a freshly committed trace and return 503: {body_stale_trace}"
+    );
+    assert!(
+        body_stale_trace.contains("staleness bound"),
+        "stale 404 refusal must report staleness bound: {body_stale_trace}"
+    );
+    assert!(
+        coord_ro.state().reader_stale_replies.load(Ordering::Relaxed) > stale_404_before,
+        "discarded stale reader 404 must increment reader_stale_replies_total"
+    );
+    let fb_before_data = coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed);
+    let (code_fb, cnt_fb, body_fb) = query_cnt(&coord_pref.addr);
+    assert_eq!(code_fb, 200, "prefer_readers must fall back to writer: {body_fb}");
+    assert_eq!(cnt_fb, Some(13));
+    assert!(
+        coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed) > fb_before_data,
+        "prefer_readers must record a fallback when reader lags behind a data commit"
+    );
+
+    coord_ro.stop();
+    coord_pref.stop();
+    reader_stop.store(true, Ordering::Release);
+    for h in reader_tailers {
+        let _ = h.join();
+    }
+    reader_srv.stop();
+    for srv in writer_http {
+        srv.stop();
+    }
+    for n in nodes {
+        n.stop();
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Under `--read-routing-policy readers_only`, EVERY analytical read path — including cross-shard
+/// shuffle JOINs, self-JOINs, `users` and `conversations` entity rollups, `GET /api/v1/traces/<id>`,
+/// and Arrow `/api/v1/arrow/query` — must route strictly to stateless readers (incrementing
+/// `trajectdb_reader_routed_queries_total`) when readers are up, and fail closed with HTTP 503
+/// when every reader is down, even if the client sends `X-TrajectDB-Read-Preference: primary`.
+#[test]
+fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_closed() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+    use trajectdb::server::http::start_multi_shard_reader;
+
+    let dir = unique_temp_dir("readers_only_joins_entities_traces");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+    let mut writer_dbs = Vec::new();
+    let mut writer_srvs = Vec::new();
+    for shard in 0..2usize {
+        let mut wcfg = DbConfig::new(dir.join(format!("writer_{shard}")));
+        wcfg.cold_store = Some(Arc::clone(&store));
+        wcfg.object_store_primary = true;
+        wcfg.object_store_prefix = format!("ro-join/shard-{shard}");
+        let db = TrajectDb::open(wcfg).unwrap();
+        let mut hcfg = HttpServerConfig::new("127.0.0.1:0");
+        hcfg.workers = 2;
+        let srv = spawn_server_with_config(db.clone(), hcfg).unwrap();
+        writer_dbs.push(db);
+        writer_srvs.push(srv);
+    }
+
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", writer_srvs[0].addr)]);
+    ring.add_shard(1, vec![format!("http://{}", writer_srvs[1].addr)]);
+
+    // Seed parent + child spans (with user_id and conversation_id) and eval scores across both shards.
+    let mut sample_trace_hex = String::new();
+    let mut second_trace_hex = String::new();
+    let mut s0_traces = 0usize;
+    let mut s1_traces = 0usize;
+    let mut i = 0u64;
+    while s0_traces < 4 || s1_traces < 4 {
+        let tid = TraceId::new_random();
+        let shard = ring.route(&tid.to_hex()).unwrap().shard_id as usize;
+        if (shard == 0 && s0_traces >= 4) || (shard == 1 && s1_traces >= 4) {
+            continue;
+        }
+        if shard == 0 {
+            s0_traces += 1;
+        } else {
+            s1_traces += 1;
+        }
+        if sample_trace_hex.is_empty() {
+            sample_trace_hex = tid.to_hex();
+        } else if second_trace_hex.is_empty() {
+            second_trace_hex = tid.to_hex();
+        }
+        let parent_sid = SpanId::new_random();
+        let child_sid = SpanId::new_random();
+        let mut parent = make_span(tid, parent_sid, "gpt-4o", i * 2);
+        parent.user_id = format!("user-{}", i % 2);
+        parent.conversation_id = format!("conv-{i}");
+        parent.output_text = format!("resp-{i}");
+        let mut child = make_span(tid, child_sid, "gpt-4o", i * 2 + 1);
+        child.parent_span_id = Some(parent_sid);
+        child.user_id = format!("user-{}", i % 2);
+        child.conversation_id = format!("conv-{i}");
+        child.output_text = format!("resp-child-{i}");
+        writer_dbs[shard].ingest_spans(vec![parent, child]).unwrap();
+        let score = EvalScore {
+            score_id: format!("score-{i}"),
+            trace_id: tid,
+            span_id: None,
+            name: "accuracy".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_700_000_000_000_000_000 + i,
+            version_ns: 1_700_000_000_000_000_000 + i,
+        };
+        writer_dbs[shard].put_score(score).unwrap();
+        i += 1;
+    }
+    for db in &writer_dbs {
+        db.flush().unwrap();
+    }
+
+    // Mount a multi-shard stateless reader over both shards' object-store prefixes.
+    let mut reader_map = HashMap::new();
+    for shard in 0..2usize {
+        let mut rcfg = DbConfig::new(dir.join(format!("reader_{shard}")))
+            .with_read_only(true);
+        rcfg.cold_store = Some(Arc::clone(&store));
+        rcfg.object_store_primary = true;
+        rcfg.object_store_prefix = format!("ro-join/shard-{shard}");
+        reader_map.insert(shard, Arc::new(TrajectDb::open(rcfg).unwrap()));
+    }
+    let reader_srv = start_multi_shard_reader(reader_map, "127.0.0.1:0", 4).unwrap();
+    let reader_url = format!("http://{}", reader_srv.addr);
+
+    let mk_coord = |policy: ReadRoutingPolicy| {
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(policy)
+            .with_reader_pool(vec![reader_url.clone()]);
+        spawn_coordinator_with_config(ring.clone(), cfg).unwrap()
+    };
+    let coord_ro = mk_coord(ReadRoutingPolicy::ReadersOnly);
+    let coord_pref = mk_coord(ReadRoutingPolicy::PreferReaders);
+
+    // 8 traces * 2 spans = 16 spans; 8 scores joining 2 spans each = 16; 8 parent->child self-join rows;
+    // 2 users; 8 conversations.
+    let sql_cases: &[(&str, &str, i64)] = &[
+        ("control_spans", "SELECT count() AS cnt FROM spans", 16),
+        (
+            "late_payload_dremel",
+            "SELECT model, count() AS cnt, any(output_text) AS sample_out FROM spans GROUP BY model ORDER BY cnt DESC LIMIT 1",
+            16,
+        ),
+        (
+            "spans_join_scores",
+            "SELECT count() AS cnt FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id",
+            16,
+        ),
+        (
+            "spans_self_join",
+            "SELECT count() AS cnt FROM spans a JOIN spans b ON a.span_id = b.parent_span_id",
+            8,
+        ),
+        ("users", "SELECT count() AS cnt FROM users", 2),
+        ("conversations", "SELECT count() AS cnt FROM conversations", 8),
+    ];
+
+    // Phase 1: With readers UP, every query routes to readers (routed > 0, fallback == 0)
+    // and returns exact results — even when `X-TrajectDB-Read-Preference: primary` is passed!
+    for pref_hdr in [None, Some(("X-TrajectDB-Read-Preference", "primary"))] {
+        for &(name, sql, expected) in sql_cases {
+            let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+            let fb_before = coord_ro.state().reader_fallback_queries.load(Ordering::Relaxed);
+            let mut hdrs = vec![("Content-Type", "application/json")];
+            if let Some(h) = pref_hdr {
+                hdrs.push(h);
+            }
+            let payload = format!(r#"{{"query":"{sql}"}}"#);
+            let (code, body) = http_req(&coord_ro.addr, "POST", "/api/v1/query", &hdrs, &payload);
+            assert_eq!(code, 200, "readers up ({name}, pref={pref_hdr:?}): {body}");
+            let v = json::parse(&body).unwrap();
+            assert_eq!(
+                json_first_row_i64(&v, "cnt"),
+                Some(expected),
+                "unexpected count for {name}: {body}"
+            );
+            let routed_after = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+            let fb_after = coord_ro.state().reader_fallback_queries.load(Ordering::Relaxed);
+            let min_reader_hops = if name == "late_payload_dremel" {
+                // Pass 1 scans 2 shards + Pass 2 late-payload hydration scans 2 shards = 4 reader calls.
+                assert!(
+                    body.contains("resp-"),
+                    "late-payload pass 2 must hydrate output_text from readers: {body}"
+                );
+                4
+            } else {
+                1
+            };
+            assert!(
+                routed_after >= routed_before + min_reader_hops,
+                "{name} (pref={pref_hdr:?}) must route to readers (routed {routed_before} -> {routed_after}, need +{min_reader_hops})"
+            );
+            assert_eq!(fb_after, fb_before, "{name} must never fall back under readers_only");
+        }
+
+        // GET /api/v1/traces/<id> must also route to readers.
+        let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+        let trace_hdrs: Vec<(&str, &str)> = pref_hdr.into_iter().collect();
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "GET",
+            &format!("/api/v1/traces/{sample_trace_hex}"),
+            &trace_hdrs,
+            "",
+        );
+        assert_eq!(code, 200, "GET trace with readers up (pref={pref_hdr:?}): {body}");
+        assert!(body.contains(&sample_trace_hex), "{body}");
+        assert!(
+            coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before,
+            "GET /api/v1/traces/<id> must increment reader_routed_queries_total"
+        );
+
+        // Arrow query endpoint must also route to readers.
+        let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+        let mut arrow_hdrs = vec![("Content-Type", "application/json")];
+        if let Some(h) = pref_hdr {
+            arrow_hdrs.push(h);
+        }
+        let (code, _body) = http_req(
+            &coord_ro.addr,
+            "POST",
+            "/api/v1/arrow/query",
+            &arrow_hdrs,
+            r#"{"query":"SELECT trace_id FROM spans"}"#,
+        );
+        assert_eq!(code, 200, "Arrow scan with readers up (pref={pref_hdr:?})");
+        assert!(
+            coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before,
+            "POST /api/v1/arrow/query must increment reader_routed_queries_total"
+        );
+    }
+
+    // With healthy readers mounted for the target shard under `readers_only`, application-level
+    // 404 and 400 responses on key-routed REST reads must propagate unchanged (never rewritten to 503).
+    let absent_trace_hex = TraceId::new_random().to_hex();
+    {
+        let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "GET",
+            &format!("/api/v1/traces/{absent_trace_hex}"),
+            &[],
+            "",
+        );
+        assert_eq!(
+            code, 404,
+            "GET /api/v1/traces/<absent> under readers_only with healthy readers must return 404: {body}"
+        );
+        assert!(
+            coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before,
+            "GET /api/v1/traces/<absent> must route through readers"
+        );
+
+        let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "GET",
+            "/api/v1/datasets/does-not-exist",
+            &[],
+            "",
+        );
+        assert_eq!(
+            code, 404,
+            "GET /api/v1/datasets/<missing> under readers_only with healthy readers must return 404: {body}"
+        );
+        assert!(
+            coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before,
+            "GET /api/v1/datasets/<missing> must route through readers"
+        );
+
+        let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "GET",
+            "/api/v1/traces/00000000000000000000000000000000",
+            &[],
+            "",
+        );
+        assert_eq!(
+            code, 400,
+            "GET /api/v1/traces/<zero> under readers_only with healthy readers must return 400: {body}"
+        );
+        assert!(body.contains("invalid trace_id"), "{body}");
+        assert!(
+            coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before,
+            "GET /api/v1/traces/<zero> must route through readers"
+        );
+    }
+
+    // Phase 1b: Under a Multi-Raft router with a staleness bound, shuffle JOINs and entity queries
+    // enforce `X-TrajectDB-Served-Shard`, `X-TrajectDB-Raft-Index`, and `reader_max_staleness_ms`.
+    {
+        let mr_topology = HashMap::from([
+            (
+                0u32,
+                vec![ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    format!("http://{}", writer_srvs[0].addr),
+                    "127.0.0.1:1".to_string(),
+                )],
+            ),
+            (
+                1u32,
+                vec![ShardReplicaEndpoint::new(
+                    2,
+                    1,
+                    format!("http://{}", writer_srvs[1].addr),
+                    "127.0.0.1:1".to_string(),
+                )],
+            ),
+        ]);
+        let shuffle_age_ms = Arc::new(AtomicU64::new(60_000));
+        let shuffle_raft_idx = Arc::new(AtomicU64::new(5));
+        let shuffle_age_c = Arc::clone(&shuffle_age_ms);
+        let shuffle_idx_c = Arc::clone(&shuffle_raft_idx);
+        let stale_reader = MockHttpServer::spawn(move |_method, path, hdrs, _body| {
+            if path == "/readyz" {
+                return (200, vec![], r#"{"ready":true}"#.into());
+            }
+            let target = hdrs
+                .get("x-trajectdb-target-shard")
+                .cloned()
+                .unwrap_or_else(|| "0".into());
+            let common_hdrs = vec![
+                ("X-TrajectDB-Served-Shard".into(), target),
+                (
+                    "X-TrajectDB-Raft-Index".into(),
+                    shuffle_idx_c.load(Ordering::Relaxed).to_string(),
+                ),
+                (
+                    "X-TrajectDB-Checkpoint-Age-Ms".into(),
+                    shuffle_age_c.load(Ordering::Relaxed).to_string(),
+                ),
+            ];
+            if path.starts_with("/api/v1/traces/00000000000000000000000000000000") {
+                return (400, common_hdrs, r#"{"error":"invalid trace_id"}"#.into());
+            }
+            if path.starts_with("/api/v1/traces/") {
+                return (404, common_hdrs, r#"{"error":"trace not found"}"#.into());
+            }
+            if path.starts_with("/api/v1/datasets/") {
+                return (404, common_hdrs, r#"{"error":"dataset not found"}"#.into());
+            }
+            (200, common_hdrs, String::new())
+        });
+        let mr_cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(ReadRoutingPolicy::ReadersOnly)
+            .with_reader_pool(vec![format!("http://{}", stale_reader.addr)])
+            .with_multi_raft_router(Arc::new(ShardLeaderRouter::with_replicas(
+                mr_topology,
+                None,
+                "localhost",
+            )))
+            .with_reader_max_staleness_ms(1_000);
+        let coord_mr = spawn_coordinator_with_config(ring.clone(), mr_cfg).unwrap();
+        for sql in [
+            "SELECT count() AS cnt FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id",
+            "SELECT count() AS cnt FROM users",
+            "SELECT count() AS cnt FROM conversations",
+        ] {
+            let stale_before = coord_mr.state().reader_stale_replies.load(Ordering::Relaxed);
+            let (code, body) = http_req(
+                &coord_mr.addr,
+                "POST",
+                "/api/v1/query",
+                &[("Content-Type", "application/json")],
+                &format!(r#"{{"query":"{sql}"}}"#),
+            );
+            assert_eq!(
+                code, 503,
+                "Multi-Raft readers_only must discard stale shuffle replies for `{sql}`: {body}"
+            );
+            assert!(body.contains("staleness bound"), "{body}");
+            assert!(
+                coord_mr.state().reader_stale_replies.load(Ordering::Relaxed) > stale_before,
+                "stale shuffle reply must increment reader_stale_replies_total"
+            );
+        }
+
+        // Stale reader (age 60s > 1s bound) returning 404 must be discarded with 503.
+        let stale_before = coord_mr.state().reader_stale_replies.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_mr.addr,
+            "GET",
+            &format!("/api/v1/traces/{absent_trace_hex}"),
+            &[],
+            "",
+        );
+        assert_eq!(code, 503, "stale Multi-Raft reader 404 must fail closed 503: {body}");
+        assert!(body.contains("staleness bound"), "{body}");
+        assert!(coord_mr.state().reader_stale_replies.load(Ordering::Relaxed) > stale_before);
+
+        // Reader at raft index 0 returning 404 must also be refused with 503 even when age is fresh.
+        shuffle_age_ms.store(10, Ordering::Relaxed);
+        shuffle_raft_idx.store(0, Ordering::Relaxed);
+        let stale_before = coord_mr.state().reader_stale_replies.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_mr.addr,
+            "GET",
+            "/api/v1/datasets/does-not-exist",
+            &[],
+            "",
+        );
+        assert_eq!(code, 503, "raft-index-0 Multi-Raft reader 404 must fail closed 503: {body}");
+        assert!(body.contains("raft index 0"), "{body}");
+        assert!(coord_mr.state().reader_stale_replies.load(Ordering::Relaxed) > stale_before);
+
+        // Fresh reader (age 50ms <= 1s bound, raft index 5) returning 404/400 passes through!
+        shuffle_age_ms.store(50, Ordering::Relaxed);
+        shuffle_raft_idx.store(5, Ordering::Relaxed);
+        for (req_path, want_code) in [
+            (format!("/api/v1/traces/{absent_trace_hex}"), 404u16),
+            ("/api/v1/datasets/does-not-exist".to_string(), 404u16),
+            ("/api/v1/traces/00000000000000000000000000000000".to_string(), 400u16),
+        ] {
+            let stale_before = coord_mr.state().reader_stale_replies.load(Ordering::Relaxed);
+            let routed_before = coord_mr.state().reader_routed_queries.load(Ordering::Relaxed);
+            let (code, body) = http_req(&coord_mr.addr, "GET", &req_path, &[], "");
+            assert_eq!(
+                code, want_code,
+                "fresh Multi-Raft reader {want_code} on {req_path} must pass through under readers_only: {body}"
+            );
+            assert_eq!(coord_mr.state().reader_stale_replies.load(Ordering::Relaxed), stale_before);
+            assert!(coord_mr.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before);
+        }
+
+        coord_mr.stop();
+        stale_reader.stop();
+    }
+
+    // Phase 2: Stop the reader pod. Under `readers_only`, EVERY query must fail closed with 503
+    // (including with `X-TrajectDB-Read-Preference: primary`), never silently hitting writers!
+    reader_srv.stop();
+
+    for pref_hdr in [None, Some(("X-TrajectDB-Read-Preference", "primary"))] {
+        for &(name, sql, _) in sql_cases {
+            let fb_before = coord_ro.state().reader_fallback_queries.load(Ordering::Relaxed);
+            let mut hdrs = vec![("Content-Type", "application/json")];
+            if let Some(h) = pref_hdr {
+                hdrs.push(h);
+            }
+            let payload = format!(r#"{{"query":"{sql}"}}"#);
+            let (code, body) = http_req(&coord_ro.addr, "POST", "/api/v1/query", &hdrs, &payload);
+            assert_eq!(
+                code, 503,
+                "readers_only with readers down ({name}, pref={pref_hdr:?}) must fail closed 503: {body}"
+            );
+            assert_eq!(
+                coord_ro.state().reader_fallback_queries.load(Ordering::Relaxed),
+                fb_before,
+                "{name} must not fall back to writers under readers_only"
+            );
+        }
+
+        let trace_hdrs: Vec<(&str, &str)> = pref_hdr.into_iter().collect();
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "GET",
+            &format!("/api/v1/traces/{sample_trace_hex}"),
+            &trace_hdrs,
+            "",
+        );
+        assert_eq!(
+            code, 503,
+            "GET /api/v1/traces/<id> under readers_only with readers down (pref={pref_hdr:?}) must fail closed 503: {body}"
+        );
+
+        for (label, req_path) in [
+            ("absent_trace", format!("/api/v1/traces/{absent_trace_hex}")),
+            ("absent_dataset", "/api/v1/datasets/does-not-exist".to_string()),
+            ("invalid_trace", "/api/v1/traces/00000000000000000000000000000000".to_string()),
+        ] {
+            let (code, body) = http_req(&coord_ro.addr, "GET", &req_path, &trace_hdrs, "");
+            assert_eq!(
+                code, 503,
+                "GET {req_path} ({label}) under readers_only with readers down (pref={pref_hdr:?}) must fail closed 503: {body}"
+            );
+        }
+
+        let mut arrow_hdrs = vec![("Content-Type", "application/json")];
+        if let Some(h) = pref_hdr {
+            arrow_hdrs.push(h);
+        }
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "POST",
+            "/api/v1/arrow/query",
+            &arrow_hdrs,
+            r#"{"query":"SELECT trace_id FROM spans"}"#,
+        );
+        assert_eq!(
+            code, 503,
+            "POST /api/v1/arrow/query under readers_only with readers down (pref={pref_hdr:?}) must fail closed 503: {body}"
+        );
+    }
+
+    // Mutating `POST /api/v1/datasets/promote` performs an internal pre-read for the target dataset
+    // before writing; under `readers_only` with every reader down, promoting a brand-new dataset
+    // (writer 404 -> v1) and appending to it (v2) must still succeed against writers, while a
+    // client `GET /api/v1/datasets/<name>` still fails closed with 503.
+    let (promote_v1_code, promote_v1_body) = http_req(
+        &coord_ro.addr,
+        "POST",
+        "/api/v1/datasets/promote",
+        &[("Content-Type", "application/json")],
+        &format!(
+            r#"{{"name":"ro-promote-fresh","description":"new under readers_only","trace_ids":["{sample_trace_hex}"]}}"#
+        ),
+    );
+    assert!(
+        promote_v1_code == 200 || promote_v1_code == 201,
+        "POST /api/v1/datasets/promote for a brand-new dataset must succeed under readers_only with readers down: {promote_v1_code} {promote_v1_body}"
+    );
+    let (promote_v2_code, promote_v2_body) = http_req(
+        &coord_ro.addr,
+        "POST",
+        "/api/v1/datasets/promote",
+        &[("Content-Type", "application/json")],
+        &format!(
+            r#"{{"name":"ro-promote-fresh","description":"append under readers_only","trace_ids":["{second_trace_hex}"]}}"#
+        ),
+    );
+    assert!(
+        promote_v2_code == 200 || promote_v2_code == 201,
+        "POST /api/v1/datasets/promote update must succeed under readers_only with readers down: {promote_v2_code} {promote_v2_body}"
+    );
+    let (get_ds_ro_code, get_ds_ro_body) = http_req(
+        &coord_ro.addr,
+        "GET",
+        "/api/v1/datasets/ro-promote-fresh",
+        &[],
+        "",
+    );
+    assert_eq!(
+        get_ds_ro_code, 503,
+        "client GET /api/v1/datasets/<name> must still fail closed 503 under readers_only with readers down: {get_ds_ro_body}"
+    );
+
+    // Phase 3: Under `prefer_readers` with readers down, every shape falls back cleanly to writers
+    // and increments `trajectdb_reader_fallback_total`.
+    for &(name, sql, expected) in sql_cases {
+        let fb_before = coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed);
+        let payload = format!(r#"{{"query":"{sql}"}}"#);
+        let (code, body) = http_req(
+            &coord_pref.addr,
+            "POST",
+            "/api/v1/query",
+            &[("Content-Type", "application/json")],
+            &payload,
+        );
+        assert_eq!(code, 200, "prefer_readers fallback ({name}): {body}");
+        let v = json::parse(&body).unwrap();
+        assert_eq!(json_first_row_i64(&v, "cnt"), Some(expected), "{name}: {body}");
+        assert!(
+            coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed) > fb_before,
+            "prefer_readers fallback ({name}) must record fallback metric"
+        );
+    }
+
+    // Under `prefer_readers`, key-routed REST reads go directly to writers so single-key lookups
+    // stay fresh and never record reader fallback even when readers are down.
+    let fb_before = coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed);
+    let routed_before = coord_pref.state().reader_routed_queries.load(Ordering::Relaxed);
+    let (code, body) = http_req(
+        &coord_pref.addr,
+        "GET",
+        &format!("/api/v1/traces/{sample_trace_hex}"),
+        &[],
+        "",
+    );
+    assert_eq!(code, 200, "prefer_readers GET trace direct writer read: {body}");
+    assert!(body.contains(&sample_trace_hex));
+    assert_eq!(
+        coord_pref.state().reader_routed_queries.load(Ordering::Relaxed),
+        routed_before,
+        "prefer_readers GET trace must not route to readers"
+    );
+    assert_eq!(
+        coord_pref.state().reader_fallback_queries.load(Ordering::Relaxed),
+        fb_before,
+        "prefer_readers GET trace goes straight to writers without fallback"
+    );
+
+    coord_ro.stop();
+    coord_pref.stop();
+    for srv in writer_srvs {
+        srv.stop();
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// On a single-shard coordinator without a Multi-Raft router, mutating SQL via `POST /api/v1/query`
+/// must never fail over to a second replica after an in-flight connection drop (preserving
+/// at-most-once delivery on non-idempotent statements).
+#[test]
+fn non_multiraft_mutating_sql_does_not_failover_after_in_flight_disconnect() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let replica1_hits = Arc::new(AtomicUsize::new(0));
+    let replica2_hits = Arc::new(AtomicUsize::new(0));
+
+    // Replica 1 answers health probes cleanly, but when `POST /api/v1/query` arrives it reads the
+    // request bytes (so the mutation is in-flight) and immediately closes the socket.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let (h1_c, stop1_c) = (Arc::clone(&replica1_hits), Arc::clone(&stop1));
+    l1.set_nonblocking(true).unwrap();
+    let j1 = thread::spawn(move || {
+        while !stop1_c.load(Ordering::Acquire) {
+            match l1.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    if head.starts_with("POST /api/v1/query") {
+                        h1_c.fetch_add(1, Ordering::SeqCst);
+                        drop(s);
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Replica 2 would answer 200 OK if failover ever reached it.
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let (h2_c, stop2_c) = (Arc::clone(&replica2_hits), Arc::clone(&stop2));
+    l2.set_nonblocking(true).unwrap();
+    let j2 = thread::spawn(move || {
+        while !stop2_c.load(Ordering::Acquire) {
+            match l2.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    if head.starts_with("POST /api/v1/query") {
+                        h2_c.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"columns":["status"],"rows":[{"status":"OK"}],"row_count":1}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut ring = ConsistentHashRing::new(8);
+    ring.add_shard(0, vec![format!("http://{addr1}"), format!("http://{addr2}")]);
+    let cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::WritersOnly);
+    let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+
+    // Non-read-only SQL (`DELETE FROM spans WHERE ...`) on a single-shard non-Multi-Raft
+    // coordinator must fail with 502 after Replica 1 drops mid-flight and NEVER hit Replica 2.
+    let (code, body) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        r#"{"query":"DELETE FROM spans WHERE model = 'gpt-4o'"}"#,
+    );
+    assert_eq!(code, 502, "in-flight mutation failure must return 502: {body}");
+    assert_eq!(
+        replica1_hits.load(Ordering::SeqCst),
+        1,
+        "replica 1 must receive the mutation exactly once"
+    );
+    assert_eq!(
+        replica2_hits.load(Ordering::SeqCst),
+        0,
+        "mutating SQL must NEVER fail over to replica 2 after an in-flight disconnect"
+    );
+
+    coord.stop();
+    stop1.store(true, Ordering::Release);
+    stop2.store(true, Ordering::Release);
+    let _ = j1.join();
+    let _ = j2.join();
+}
+
+/// Under `prefer_readers`, key-routed REST reads (`GET /api/v1/traces/<id>`, etc.) must stay
+/// direct to owning writers so newly appended spans and untailed traces never receive stale
+/// 200/404 answers from stateless readers, while `/api/v1/query` reader 400/404 misses fall
+/// back cleanly to writers.
+#[test]
+fn prefer_readers_keeps_key_routed_reads_fresh_and_falls_back_on_query_400_404() {
+    use trajectdb::server::http::start_multi_shard_reader;
+
+    let dir = unique_temp_dir("prefer_readers_fresh_key_and_query_404");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut wcfg = DbConfig::new(dir.join("writer"));
+    wcfg.cold_store = Some(Arc::clone(&store));
+    wcfg.object_store_primary = true;
+    wcfg.object_store_prefix = "pref-fresh/shard-0".into();
+    let writer_db = TrajectDb::open(wcfg).unwrap();
+    let existing_tid = TraceId::new_random();
+    let first_sid = SpanId::new_random();
+    writer_db
+        .ingest_spans(vec![make_span(existing_tid, first_sid, "gpt-4o", 1)])
+        .unwrap();
+    writer_db.flush().unwrap();
+
+    let mut rcfg = DbConfig::new(dir.join("reader")).with_read_only(true);
+    rcfg.cold_store = Some(Arc::clone(&store));
+    rcfg.object_store_primary = true;
+    rcfg.object_store_prefix = "pref-fresh/shard-0".into();
+    let reader_db = Arc::new(TrajectDb::open(rcfg).unwrap());
+    let reader_srv =
+        start_multi_shard_reader(HashMap::from([(0usize, reader_db)]), "127.0.0.1:0", 2).unwrap();
+    let mut w_hcfg = HttpServerConfig::new("127.0.0.1:0");
+    w_hcfg.workers = 2;
+    let writer_srv = spawn_server_with_config(writer_db.clone(), w_hcfg).unwrap();
+
+    let mut ring = ConsistentHashRing::new(8);
+    ring.add_shard(0, vec![format!("http://{}", writer_srv.addr)]);
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+        .with_reader_pool(vec![format!("http://{}", reader_srv.addr)]);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).unwrap();
+
+    // Append a second span to `existing_tid` without flushing: the reader would return a stale
+    // 200 with only `first_sid`, whereas `prefer_readers` must serve the fresh writer state.
+    let second_sid = SpanId::new_random();
+    writer_db
+        .ingest_spans(vec![make_span(existing_tid, second_sid, "gpt-4o", 2)])
+        .unwrap();
+    let (code_existing, body_existing) = http_req(
+        &coord.addr,
+        "GET",
+        &format!("/api/v1/traces/{}", existing_tid.to_hex()),
+        &[],
+        "",
+    );
+    assert_eq!(code_existing, 200, "fresh existing trace from writer: {body_existing}");
+    assert!(
+        body_existing.contains(&first_sid.to_hex()) && body_existing.contains(&second_sid.to_hex()),
+        "prefer_readers must serve both spans fresh from writer (no stale 200 from reader): {body_existing}"
+    );
+    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 0);
+    assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 0);
+
+    // Brand-new untailed trace also reads directly from the writer -> 200.
+    let fresh_tid = TraceId::new_random();
+    writer_db
+        .ingest_spans(vec![make_span(fresh_tid, SpanId::new_random(), "gpt-4o", 3)])
+        .unwrap();
+    let (code_fresh, body_fresh) = http_req(
+        &coord.addr,
+        "GET",
+        &format!("/api/v1/traces/{}", fresh_tid.to_hex()),
+        &[],
+        "",
+    );
+    assert_eq!(code_fresh, 200, "untailed trace from writer: {body_fresh}");
+    assert!(body_fresh.contains(&fresh_tid.to_hex()), "{body_fresh}");
+    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 0);
+
+    // Meanwhile, a `/api/v1/query` against a newly created custom table that the reader has not
+    // yet tailed receives a reader 400/404 miss and falls back cleanly to the writer.
+    writer_db
+        .query("CREATE TABLE untailed_tbl (id Int64, note String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    writer_db
+        .query("INSERT INTO untailed_tbl VALUES (7, 'fresh-row')")
+        .unwrap();
+    let (code_q, body_q) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        r#"{"query":"SELECT count() AS cnt FROM untailed_tbl"}"#,
+    );
+    assert_eq!(code_q, 200, "prefer_readers query 400/404 fallback: {body_q}");
+    let vq = json::parse(&body_q).unwrap();
+    assert_eq!(json_first_row_i64(&vq, "cnt"), Some(1), "{body_q}");
+    assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 1);
+
+    coord.stop();
+    reader_srv.stop();
+    writer_srv.stop();
+    let _ = fs::remove_dir_all(dir);
+}
