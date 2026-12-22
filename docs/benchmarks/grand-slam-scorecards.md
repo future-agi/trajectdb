@@ -1,8 +1,8 @@
 # 5-Benchmark Scorecards (`c4a-standard-16`)
 
-The five benchmarks below were executed live on identical **16-vCPU ARM64 GCP `c4a-standard-16`** hardware (ARM Neoverse-V2, 64 GiB RAM, `hyperdisk-balanced`) with **`enable_query_cache = false`** (`query_cache_hits == 0` verified), per-query OS page-cache drops (`sync && echo 3 > /proc/sys/vm/drop_caches`) for cold measurements, and result-parity checks where the artifact records them (TPC-H `21 / 22` non-empty results PASS with `Q11` empty, JSONBench `5 / 5` exact, ClickBench sweep parity `UNVERIFIED`, SearchBench full-scale `NO_ORACLE`). The concurrent soak and cluster rows come from the committed `GCP n2d-standard-32` artifacts.
+The five benchmarks below were executed live on identical **16-vCPU ARM64 GCP `c4a-standard-16`** hardware (ARM Neoverse-V2, 64 GiB RAM, `hyperdisk-balanced`) with **`enable_query_cache = false`** (`query_cache_hits == 0` verified), per-query OS page-cache drops (`sync && echo 3 > /proc/sys/vm/drop_caches`) for cold measurements, and result-parity checks where the artifact records them (TPC-H `22 / 22` PASS with `Q11` `FRACTION = 0.0001 / SF` returning `8,685` rows, JSONBench `5 / 5` exact, ClickBench sweep parity `UNVERIFIED`, SearchBench full-scale `NO_ORACLE`). The concurrent soak and cluster rows come from the committed `GCP n2d-standard-32` artifacts.
 
-Figures are taken from the committed artifacts: [SearchBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md), [ClickBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/clickbench/gcp_100m_c4a_standard_16.json), [TPC-H](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/gcp_sf10_c4a_standard_16.json) ([scorecard](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/SCORECARD_SF10_GCP.md)), [JSONBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/jsonbench/gcp_100m_c4a_standard_16.json) ([scorecard](https://github.com/future-agi/trajectdb/blob/main/benchmarks/jsonbench/SCORECARD_100M_GCP.md)), [VectorDBBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/ann/gcp_cohere_1m_c4a_standard_16.json), [soak](https://github.com/future-agi/trajectdb/blob/main/benchmarks/soak/gcp_soak_64_n2d_standard_32.json) and [cluster](https://github.com/future-agi/trajectdb/blob/main/benchmarks/cluster/gcp_multinode_n2d_standard_32.json).
+Figures are taken from the committed artifacts: [SearchBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md), [ClickBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/clickbench/gcp_100m_c4a_standard_16.json), [TPC-H](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/runs/2026-12-15-c4a/documented-protocol/parity_rep1.json) ([3-repeat & fair-protocol summary](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/runs/2026-12-15-c4a/README.md), [scorecard](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/SCORECARD_SF10_GCP.md)), [JSONBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/jsonbench/gcp_100m_c4a_standard_16.json) ([scorecard](https://github.com/future-agi/trajectdb/blob/main/benchmarks/jsonbench/SCORECARD_100M_GCP.md)), [VectorDBBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/ann/gcp_cohere_1m_c4a_standard_16.json), [soak](https://github.com/future-agi/trajectdb/blob/main/benchmarks/soak/gcp_soak_64_n2d_standard_32.json) and [cluster](https://github.com/future-agi/trajectdb/blob/main/benchmarks/cluster/gcp_multinode_n2d_standard_32.json).
 
 ---
 
@@ -12,7 +12,7 @@ Figures are taken from the committed artifacts: [SearchBench](https://github.com
 |---|---:|---|---|---|
 | **SearchBench (Log / Text Search)** | **1B rows** | **57 / 57 shared queries won** (`.ctidx` + SIMD + FST) | Published Datadog BYOC 0.1.36 (AWS `m8gd.4xlarge` + S3) | **`57 / 57` Cold & Hot on the shared suite** (historical run from an unrecorded earlier commit, not re-measured; cold excludes the per-query metadata mount; full overlap `68 / 77` Cold, `72 / 77` Hot) |
 | **ClickBench (OLAP Web Analytics)** | **100M rows** | **4.206 s Hot Sum / 43.43 s Cold** | DuckDB 2.0.1, same VM (`9.627 s` Hot / `67.95 s` Cold) | **`34 / 43` Hot · `36 / 43` Cold Wins** (parity `UNVERIFIED`). The cold and hot sums and these counts include Q28, whose time comes from a build that keyed Q28's fast path on the exact benchmark regex string. |
-| **Derived from TPC-H (22Q Multi-Join)** | **SF10 (86.6M rows)** | **0.766 s Hot (`25.37 ms` geomean) / 16.075 s Cold** | DuckDB 2.0.1, same VM (`1.340 s` Hot / `22.41 s` Cold) | **`20 / 22` Hot Wins (`1.75x`) · `20 / 22` Cold Wins (`1.39x`)**; both counts include Q11, which returned 0 rows in this run: `20 / 21` hot and `19 / 21` cold among valid queries, one run per engine, not significance-tested |
+| **[Derived from TPC-H (22Q Multi-Join)](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/runs/2026-12-15-c4a/documented-protocol/parity_rep1.json)** | **SF10 (86.6M rows)** | **0.802 s Hot (`26.06 ms` geomean) / 15.651 s Cold** | DuckDB 2.0.1, same VM (`1.485 s` Hot / `22.338 s` Cold) | **`21 / 22` Hot Wins (`1.85x`) · `21 / 22` Cold Wins (`1.43x`)** across all 3 repeats (`22 / 22` PASS, `Q11 = 8,685` rows; DuckDB faster on `Q15` Hot and `Q22` Cold; documented protocol, not significance-tested) |
 | **JSONBench (Bluesky Firehose)** | **100M docs** | **0.716 s Hot / 5.25 s Cold** | DuckDB 2.0.1, same VM (`2.937 s` Hot / `43.23 s` Cold, shredded `STRUCT`); published ClickHouse 25.11 on AWS `m6i.8xlarge` (`0.810 s` Hot / `5.826 s` Cold) | **`5 / 5` vs same-VM DuckDB** · `3 / 5` Hot, `2 / 5` Cold vs published ClickHouse |
 | **VectorDBBench (Cohere 768-d)** | **1M vectors** | **9,738 QPS @ 0.958 Recall@10** (`.tivf` Block-256 FWHT, embedded in-process index) | None *(TrajectDB-only scorecard)* | **Embedded index; SQL vector / hybrid medians `5.19 ms` / `40.95 ms`** (100,000-row SQL sample) |
 | **64-Client Live Concurrent Soak** (`n2d-standard-32`) | **64 readers + 2 writers + live compactor** | **9,745 queries (`643.4 QPS`) + 280k rows + 3,850 128-d spans + 24 live compactions** | None (standalone run; `query_cache: false`, no hit count recorded) | **`0` Errors** (the artifact records `exact_consistency_verified: true` but no code revision; see section 3) |
@@ -22,42 +22,42 @@ The TPC-H row is derived from the TPC-H benchmark and is not comparable to publi
 
 ---
 
-## 2. Derived from TPC-H SF10 vs DuckDB 2.0.1 — `20 / 21` Hot and `19 / 21` Cold Wins Among Valid Queries (Q11 Returned 0 Rows)
+## 2. Derived from TPC-H SF10 vs DuckDB 2.0.1 — `21 / 22` Hot and `21 / 22` Cold Wins (15 December 2026, Repeat 1)
 
 These results are derived from the TPC-H benchmark and are not comparable to published TPC-H results: the run does not follow the TPC-H specification and was not audited. See [Deviations from the TPC-H specification](tpch.md#deviations).
 
 - **Dataset:** 86,586,082 total rows (`lineitem`: 59,986,052 rows) across all 8 TPC-H tables (`dbgen sf=10`).
-- **Storage:** TrajectDB Co-Part (`P=64`): **`2.01 GiB`** vs DuckDB 2.0.1 **`2.82 GiB`** (**28.7% smaller**).
-- **Strict Comparison:** Even against DuckDB 2.0.1's strictest persistent-connection baseline (`1.340 s` Hot Sum / `49.27 ms` Hot Geomean — zero per-query connection overhead), TrajectDB wins **`20 / 22` Hot queries** (`0.766 s` Hot Sum = **1.75x faster**, `25.37 ms` Hot Geomean = **1.94x faster**) and **`20 / 22` Cold queries** (`16.075 s` vs `22.411 s` = **1.39x faster**). Both counts, sums and geometric means include Q11, which returned 0 rows in this run; the note below the table gives the counts over the 21 valid queries.
+- **Storage:** TrajectDB Co-Part (`P=64`): **`2.01 GiB`** (`2,158,235,432` bytes) vs DuckDB 2.0.1 **`2.61 GiB`** (`2,806,001,664` bytes, **23.1% smaller**).
+- **Strict Comparison:** Against DuckDB 2.0.1's persistent-connection baseline (`1.485 s` Hot Sum / `56.02 ms` Hot Geomean — zero per-query connection overhead) in [`parity_rep1.json`](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/runs/2026-12-15-c4a/documented-protocol/parity_rep1.json), TrajectDB wins **`21 / 22` Hot queries** (`0.802 s` Hot Sum = **1.85x faster**, `26.06 ms` Hot Geomean = **2.15x faster**) and **`21 / 22` Cold queries** (`15.651 s` vs `22.338 s` = **1.43x faster**), with all 22 results matching (`Q11` uses `FRACTION = 0.0001 / SF` and returns `8,685` rows).
 
 | QID | Rows | DuckDB 2.0.1 Cold (ms) | TrajectDB Cold (ms) | Cold Ratio | DuckDB 2.0.1 Hot (ms) | TrajectDB Hot (ms) | Hot Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Q01 | 4 | 1096.09 | **572.43** | **1.91x** | 66.63 | **32.38** | **2.06x** |
-| Q02 | 100 | 86.32 | **76.72** | **1.13x** | 18.56 | **15.39** | **1.21x** |
-| Q03 | 10 | 1176.25 | **901.65** | **1.30x** | 52.66 | **16.21** | **3.25x** |
-| Q04 | 5 | 844.97 | **649.66** | **1.30x** | 61.17 | **10.27** | **5.95x** |
-| Q05 | 5 | 1298.21 | **1189.34** | **1.09x** | 53.26 | **26.47** | **2.01x** |
-| Q06 | 1 | 1040.06 | **463.29** | **2.24x** | 18.86 | **2.48** | **7.61x** |
-| Q07 | 4 | 1482.65 | **1196.62** | **1.24x** | 51.52 | **46.79** | **1.10x** |
-| Q08 | 2 | 1696.04 | **1454.64** | **1.17x** | 52.99 | **31.31** | **1.69x** |
-| Q09 | 175 | 1923.91 | **1558.58** | **1.23x** | 154.79 | **123.17** | **1.26x** |
-| Q10 | 20 | 1337.48 | **981.56** | **1.36x** | 83.85 | **44.29** | **1.89x** |
-| Q11 | 0 | 73.49 | **42.40** | **1.73x** | **10.38** | 19.55 | 0.53x |
-| Q12 | 2 | 1063.55 | **731.43** | **1.45x** | 49.49 | **26.74** | **1.85x** |
-| Q13 | 46 | 589.02 | **455.84** | **1.29x** | 166.42 | **94.62** | **1.76x** |
-| Q14 | 1 | 1195.55 | **735.97** | **1.62x** | 37.60 | **10.80** | **3.48x** |
-| Q15 | 1 | 1150.80 | **727.76** | **1.58x** | 30.30 | **22.41** | **1.35x** |
-| Q16 | 27840 | **70.19** | 80.15 | 0.88x | **52.56** | 58.40 | 0.90x |
-| Q17 | 1 | 1122.42 | **779.28** | **1.44x** | 43.05 | **12.04** | **3.57x** |
-| Q18 | 100 | 756.45 | **715.02** | **1.06x** | 129.02 | **66.95** | **1.93x** |
-| Q19 | 1 | 1665.67 | **933.86** | **1.78x** | 30.51 | **15.91** | **1.92x** |
-| Q20 | 1804 | 1410.57 | **767.61** | **1.84x** | 45.84 | **15.04** | **3.05x** |
-| Q21 | 100 | 1221.73 | **940.24** | **1.30x** | 100.17 | **44.34** | **2.26x** |
-| Q22 | 7 | **109.55** | 120.94 | 0.91x | 30.49 | **30.21** | **1.01x** |
-| **SUM** | — | 22,410.98 | **16,075.02** | **1.39x**; `19 / 21` among valid queries (`20/22` counts Q11, which returned 0 rows) | 1,340.12 | **765.77** | **1.75x**; `20 / 21` among valid queries (`20/22` counts Q11, which returned 0 rows) |
-| **GEOMEAN** | — | 729.70 | **534.63** | **1.36x** | 49.27 | **25.37** | **1.94x** |
+| Q01 | 4 | 1082.16 | **549.01** | **1.97x** | 63.92 | **31.24** | **2.05x** |
+| Q02 | 100 | 98.03 | **83.21** | **1.18x** | 19.05 | **16.47** | **1.16x** |
+| Q03 | 10 | 1148.30 | **878.66** | **1.31x** | 56.19 | **17.40** | **3.23x** |
+| Q04 | 5 | 822.69 | **647.67** | **1.27x** | 69.84 | **10.66** | **6.55x** |
+| Q05 | 5 | 1287.84 | **1171.13** | **1.10x** | 65.25 | **27.75** | **2.35x** |
+| Q06 | 1 | 1036.80 | **430.04** | **2.41x** | 19.45 | **2.65** | **7.34x** |
+| Q07 | 4 | 1464.96 | **1121.66** | **1.31x** | 57.01 | **51.37** | **1.11x** |
+| Q08 | 2 | 1698.81 | **1434.61** | **1.18x** | 63.36 | **33.91** | **1.87x** |
+| Q09 | 175 | 1906.88 | **1521.24** | **1.25x** | 165.73 | **133.13** | **1.24x** |
+| Q10 | 20 | 1316.70 | **920.73** | **1.43x** | 94.82 | **50.55** | **1.88x** |
+| Q11 | 8685 | 91.27 | **28.77** | **3.17x** | 25.57 | **6.05** | **4.23x** |
+| Q12 | 2 | 1049.46 | **692.43** | **1.52x** | 52.89 | **27.62** | **1.91x** |
+| Q13 | 46 | 597.45 | **459.38** | **1.30x** | 177.58 | **94.42** | **1.88x** |
+| Q14 | 1 | 1187.30 | **712.54** | **1.67x** | 39.73 | **16.50** | **2.41x** |
+| Q15 | 1 | 1156.98 | **715.22** | **1.62x** | **35.19** | 41.38 | 0.85x |
+| Q16 | 27840 | 94.76 | **79.63** | **1.19x** | 74.09 | **48.14** | **1.54x** |
+| Q17 | 1 | 1119.18 | **779.79** | **1.44x** | 44.92 | **12.46** | **3.61x** |
+| Q18 | 100 | 757.81 | **720.96** | **1.05x** | 138.89 | **70.30** | **1.98x** |
+| Q19 | 1 | 1664.40 | **862.73** | **1.93x** | 32.30 | **15.99** | **2.02x** |
+| Q20 | 1804 | 1411.62 | **764.34** | **1.85x** | 48.25 | **16.16** | **2.99x** |
+| Q21 | 100 | 1231.99 | **946.02** | **1.30x** | 109.45 | **47.38** | **2.31x** |
+| Q22 | 7 | **112.82** | 131.63 | 0.86x | 31.89 | **30.87** | **1.03x** |
+| **SUM** | — | 22,338.21 | **15,651.40** | **1.43x** (`21/22` wins) | 1,485.36 | **802.39** | **1.85x** (`21/22` wins) |
+| **GEOMEAN** | — | 748.86 | **517.39** | **1.45x** | 56.02 | **26.06** | **2.15x** |
 
-Q11 in this run used `FRACTION = 0.0001`, the SF1 value, at SF10 and returned 0 rows, so its row does not time the specified query. Without Q11, TrajectDB was faster on 20 of the 21 valid queries hot (slower on Q16) and on 19 of 21 cold (slower on Q16 and Q22); the counts, sums and geometric means in the table include Q11. These counts come from one run per engine and are not significance-tested: Q22 hot (`1.01x`) and Q18 cold (`1.06x`) differ by a few percent. The [`n2d-standard-32` artifact](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/gcp_sf10_n2d_standard_32.json) ran Q11 with `FRACTION = 0.0001 / SF` (`8,685` rows). New runs classify each query as described in [Decide wins, ties and losses](tpch.md#verdicts).
+All 22 queries are valid in this run: `Q11` ran with `FRACTION = 0.0001 / SF` (`1e-05`) and returned `8,685` rows matching DuckDB 2.0.1. Across all three documented-protocol repeats ([`runs/2026-12-15-c4a/README.md`](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/runs/2026-12-15-c4a/README.md)), TrajectDB was faster on `21 / 22` hot queries (slower on `Q15`) and `21 / 22` cold queries (slower on `Q22`). Under the 10-sample fair protocol in the same folder (comparing each query against the faster of dbgen-order and date-sorted DuckDB with a 95% bootstrap interval), TrajectDB wins `16 / 22` hot and `7` to `8` of `22` cold, and loses `5` hot and `14` cold. The documented-protocol counts are not significance-tested: `Q22` hot (`1.03x`) and `Q18` cold (`1.05x`) differ by a few percent. New runs classify each query as described in [Decide wins, ties and losses](tpch.md#verdicts).
 
 ---
 
@@ -77,9 +77,9 @@ Executed via `examples/concurrent_soak_bench.rs` on `n2d-standard-32` with **`en
 
 ## 4. Honest Caveats & Reproducibility
 
-- **Cold Load Time:** DuckDB 2.0.1 loads SF10 Parquet faster (`13.71 s` vs TrajectDB Co-Part `20.67 s`) because TrajectDB runs full multi-codec `.ctseg` encoding (BP128 + ALP + lex-sorted FDBP + ZDF3 + PGM) during ingest to achieve `28.7%` smaller storage and `1.39x` faster Cold queries.
-- **TPC-H Per-Query Gaps:** DuckDB 2.0.1 leads `Q11` Hot (`10.38 ms` vs `19.55 ms`), `Q16` Cold and Hot (`70.19 ms` vs `80.15 ms`, `52.56 ms` vs `58.40 ms`) and `Q22` Cold (`109.55 ms` vs `120.94 ms`). `Q22` Hot is within 1% (`30.21 ms` vs `30.49 ms`), which one run cannot separate from run-to-run noise and which is below the 5% minimum difference that the [decision rule](tpch.md#verdicts) needs for a win. `Q11` returned 0 rows on both engines in this run.
-- **Reproduce locally or on GCP** (results depend on hardware): for the TPC-H SF10 run, follow [TPC-H reproduction](tpch.md#reproduction), which exports the SF10 Parquet tables, loads and queries them with `tpch_bench`, and checks the results against DuckDB with `benchmarks/tpch/check_tpch_parity.py`; section 4 of the [TPC-H scorecard](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/SCORECARD_SF10_GCP.md) lists the same steps with the `c4a-standard-16` settings (its export step is a reconstruction, and the current runner returns Q11 rows where that run returned none). The block below reproduces only the section 3 soak, which ran for about `15 s` on `n2d-standard-32`:
+- **Cold Load Time:** On the earlier measured `c4a-standard-16` load ([`gcp_sf10_c4a_standard_16.json`](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/gcp_sf10_c4a_standard_16.json)), DuckDB 2.0.1 loaded SF10 Parquet faster (`13.71 s` vs TrajectDB Co-Part `20.67 s`) because TrajectDB runs full multi-codec `.ctseg` encoding (BP128 + ALP + lex-sorted FDBP + ZDF3 + PGM) during ingest to achieve smaller storage (`2.01 GiB` vs `2.61 GiB` in the 15 December run, `23.1%` smaller) and faster Cold queries (`1.43x`).
+- **TPC-H Per-Query Gaps:** In [`parity_rep1.json`](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/runs/2026-12-15-c4a/documented-protocol/parity_rep1.json), DuckDB 2.0.1 leads `Q15` Hot (`35.19 ms` vs `41.38 ms`) and `Q22` Cold (`112.82 ms` vs `131.63 ms`). `Q22` Hot is within 3% (`30.87 ms` vs `31.89 ms`), which is below the 5% minimum difference that the [decision rule](tpch.md#verdicts) needs for a win. Under the 10-sample fair protocol against a date-sorted DuckDB copy, DuckDB leads `14` Cold and `5` Hot queries.
+- **Reproduce locally or on GCP** (results depend on hardware): for the TPC-H SF10 run, follow [TPC-H reproduction](tpch.md#reproduction), which exports the SF10 Parquet tables, loads and queries them with `tpch_bench`, and checks the results against DuckDB with `benchmarks/tpch/check_tpch_parity.py`; section 4 of the [TPC-H scorecard](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/SCORECARD_SF10_GCP.md) lists the same steps with the `c4a-standard-16` settings (its export step is a reconstruction, and `Q11` uses `FRACTION = 0.0001 / SF` returning `8,685` rows). The block below reproduces only the section 3 soak, which ran for about `15 s` on `n2d-standard-32`:
   <!-- illustrative -->
   ```bash
   RUSTFLAGS="-C target-cpu=native" cargo build --locked --release --example concurrent_soak_bench

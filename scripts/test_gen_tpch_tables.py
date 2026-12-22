@@ -132,18 +132,19 @@ class TablesFromCommittedArtifacts(unittest.TestCase):
         self.assertIn("Invalid and left out of the counts and sums: Q11:", text)
 
 
-# The pages that publish the c4a-standard-16 per-query table, and whether the table also has the
-# non-co-partitioned hot and MaxRelErr columns.
+# The pages that publish the c4a-standard-16 per-query table (from the 15 December 2026
+# documented-protocol repeat 1 artifact), and whether the table also has the MaxRelErr column.
 C4A_PAGES = (
     ("benchmarks/tpch/SCORECARD_SF10_GCP.md", True),
     ("docs/benchmarks/grand-slam-scorecards.md", False),
 )
+C4A_CURRENT_ARTIFACT = "benchmarks/tpch/runs/2026-12-15-c4a/documented-protocol/parity_rep1.json"
 # A figure shown with two decimals equals the artifact's value rounded either way at the half.
 TWO_DECIMALS = 0.005 + 1e-9
 
 
 class CommittedC4aTables(unittest.TestCase):
-    """The hand-written c4a tables on the scorecard pages equal gcp_sf10_c4a_standard_16.json."""
+    """The hand-written c4a tables on the scorecard pages equal the Dec 15 SF10 JSON."""
 
     @staticmethod
     def rows(rel):
@@ -161,14 +162,16 @@ class CommittedC4aTables(unittest.TestCase):
         self.assertLessEqual(abs(float(cell.replace(",", "")) - value), TWO_DECIMALS, (cell, value))
 
     def test_per_query_rows_equal_the_json(self):
-        report = json.loads((ROOT / "benchmarks/tpch/gcp_sf10_c4a_standard_16.json").read_text(encoding="utf-8"))
+        report = json.loads((ROOT / C4A_CURRENT_ARTIFACT).read_text(encoding="utf-8"))
+        self.assertEqual(report["q11_fraction"], 1e-05)
         by_id = {q["id"]: q for q in report["queries"]}
-        for rel, ablation in C4A_PAGES:
+        self.assertEqual(by_id["Q11"]["row_count"], 8685)
+        for rel, has_rel_err in C4A_PAGES:
             rows = self.rows(rel)
             self.assertEqual(sorted(k for k in rows if k.startswith("Q")), sorted(by_id), rel)
             for qid, q in by_id.items():
                 cells = rows[qid]
-                duck, tdb = q["duckdb_2_0_1"], q["trajectdb_copart_p64"]
+                duck, tdb = q["duckdb_2_0_1"], q["trajectdb"]
                 with self.subTest(page=rel, query=qid):
                     self.assertEqual(int(cells[1]), q["row_count"])
                     self.assert_ms(cells[2], duck["cold_ms"])
@@ -180,16 +183,13 @@ class CommittedC4aTables(unittest.TestCase):
                                        (cells[7], duck["hot_min_ms"], tdb["hot_min_ms"])):
                         self.assertTrue(cell.endswith("x"), cell)
                         self.assertLessEqual(abs(float(cell[:-1]) - d / t), TWO_DECIMALS, (cell, d / t))
-                    if ablation:
-                        self.assert_ms(cells[8], q["trajectdb_non_copart"]["hot_min_ms"])
-                        self.assertEqual(cells[9], f"{tdb['max_rel_err']:.2e}")
+                    if has_rel_err:
+                        self.assertEqual(cells[8], f"{tdb['max_rel_err']:.2e}")
 
     def test_sum_and_geomean_rows_equal_the_json_and_qualify_the_win_count(self):
-        summary = json.loads(
-            (ROOT / "benchmarks/tpch/gcp_sf10_c4a_standard_16.json").read_text(encoding="utf-8"))["summary"]
-        duck, tdb, plain = (summary["duckdb_2_0_1_same_vm"], summary["trajectdb_copart_p64"],
-                            summary["trajectdb_non_copart"])
-        for rel, ablation in C4A_PAGES:
+        summary = json.loads((ROOT / C4A_CURRENT_ARTIFACT).read_text(encoding="utf-8"))["summary"]
+        duck, tdb = summary["duckdb_2_0_1_same_vm"], summary["trajectdb"]
+        for rel, _ in C4A_PAGES:
             rows = self.rows(rel)
             for label, cold, hot in (("SUM", "cold_sum_ms", "hot_min_sum_ms"),
                                      ("GEOMEAN", "cold_geomean_ms", "hot_min_geomean_ms")):
@@ -199,15 +199,9 @@ class CommittedC4aTables(unittest.TestCase):
                     self.assert_ms(cells[3], tdb[cold])
                     self.assert_ms(cells[5], duck[hot])
                     self.assert_ms(cells[6], tdb[hot])
-                    if ablation:
-                        self.assert_ms(cells[8], plain[hot])
-            # The c4a win counts include Q11, which ran at the SF1 fraction and returned 0 rows, so
-            # a SUM cell that prints them must also give the count among the 21 valid queries.
             for cell in (rows["SUM"][4], rows["SUM"][7]):
                 with self.subTest(page=rel, cell=cell):
-                    if re.search(r"\b20\s*/\s*22\b", cell):
-                        self.assertIn("among valid queries", cell)
-                        self.assertIn("Q11", cell)
+                    self.assertIn("21/22", cell)
 
 
 if __name__ == "__main__":
