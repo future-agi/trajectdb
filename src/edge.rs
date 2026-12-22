@@ -83,6 +83,20 @@ impl Hash32Set {
     pub(crate) fn keys(&self) -> std::collections::hash_map::Keys<'_, [u8; 32], usize> {
         self.0.keys()
     }
+
+    #[inline]
+    pub(crate) fn extend_from(&mut self, other: Self) {
+        for (k, _) in other.0 {
+            self.insert(k);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn drain_into(&mut self, dst: &mut Self) {
+        for (k, _) in self.0.drain() {
+            dst.insert(k);
+        }
+    }
 }
 #[cfg(not(target_arch = "wasm32"))]
 trait PoolMapExt<K, V> {
@@ -362,10 +376,16 @@ pub enum EdgeDistanceMetric {
 
 impl EdgeDistanceMetric {
     pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "dot" | "ip" | "inner_product" => Self::Dot,
-            "l2" | "euclidean" => Self::L2,
-            _ => Self::Cosine,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("dot")
+            || t.eq_ignore_ascii_case("ip")
+            || t.eq_ignore_ascii_case("inner_product")
+        {
+            Self::Dot
+        } else if t.eq_ignore_ascii_case("l2") || t.eq_ignore_ascii_case("euclidean") {
+            Self::L2
+        } else {
+            Self::Cosine
         }
     }
 }
@@ -2318,7 +2338,7 @@ pub struct TrajectEdgeDb {
     vectors: PoolMap<String, InternalVectorDoc>,
     memories: PoolMap<String, InternalMemory>,
     memory_edges: Vec<InternalMemoryEdge>,
-    memory_edge_index: HashSet<[u8; 32]>,
+    memory_edge_index: Hash32Set,
 
     // Temporal frame-delta store
     frames: PoolMap<[u8; 32], FrameEntry>,
@@ -2352,7 +2372,7 @@ pub struct TrajectEdgeDb {
     wal_replaying: bool,
     // Blob recipes a peer sync added with no WAL record of their own (TRA-45). put_blob logs
     // the full bytes for these instead of a reference, until a checkpoint snapshots them.
-    sync_unlogged_blobs: HashSet<[u8; 32]>,
+    sync_unlogged_blobs: Hash32Set,
     #[cfg(not(target_arch = "wasm32"))]
     native_wal: Option<NativeWalState>,
 
@@ -2504,7 +2524,7 @@ impl TrajectEdgeDb {
             vectors: PoolMap::default(),
             memories: PoolMap::default(),
             memory_edges: Vec::new(),
-            memory_edge_index: HashSet::new(),
+            memory_edge_index: Hash32Set::new(),
             frames: PoolMap::default(),
             frame_logical_bytes: 0,
             frame_stored_bytes: 0,
@@ -2527,7 +2547,7 @@ impl TrajectEdgeDb {
             wal_truncated_tail_bytes: 0,
             wal_last_error: None,
             wal_replaying: false,
-            sync_unlogged_blobs: HashSet::new(),
+            sync_unlogged_blobs: Hash32Set::new(),
             #[cfg(not(target_arch = "wasm32"))]
             native_wal: None,
             encryption_key: None,
@@ -7065,11 +7085,10 @@ impl TrajectEdgeDb {
         #[cfg(target_arch = "wasm32")]
         let retain_in_mem = true;
 
-        let mut seen_span_ids: HashSet<[u8; 32]> = self
-            .spans
-            .iter()
-            .map(|s| blake3::hash(s.span_id.as_bytes()))
-            .collect();
+        let mut seen_span_ids = Hash32Set::with_capacity(self.spans.len());
+        for s in &self.spans {
+            seen_span_ids.insert(blake3::hash(s.span_id.as_bytes()));
+        }
         let prev_replaying = self.wal_replaying;
         self.wal_replaying = true;
 
@@ -7095,7 +7114,7 @@ impl TrajectEdgeDb {
         bytes: &[u8],
         pos: &mut usize,
         retain_in_mem: bool,
-        seen_span_ids: &mut HashSet<[u8; 32]>,
+        seen_span_ids: &mut Hash32Set,
     ) -> Result<(u64, u64, usize)> {
         // ── Phase 1: Strictly read-only decrypt, Poly1305 authenticate, contiguous-sequence verify,
         // and parse ALL frames into `staged` before mutating ANY state in `self`! ──
@@ -7763,7 +7782,7 @@ impl TrajectEdgeDb {
     fn apply_staged_wal_op(
         &mut self,
         op: StagedWalOp,
-        seen_span_ids: &mut HashSet<[u8; 32]>,
+        seen_span_ids: &mut Hash32Set,
     ) -> Result<()> {
         match op {
             StagedWalOp::IngestSpan {
@@ -8129,7 +8148,7 @@ impl TrajectEdgeDb {
                 self.checkpoint_wal_seq = prev_checkpoint_wal_seq;
                 self.wal_encryption_epoch = prev_wal_encryption_epoch;
                 self.wal_pair = prev_wal_pair;
-                self.sync_unlogged_blobs.extend(snapshotted_blobs);
+                self.sync_unlogged_blobs.extend_from(snapshotted_blobs);
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.native_wal.is_some() {
                     self.wal_last_error = Some(e.to_string());
@@ -8145,7 +8164,7 @@ impl TrajectEdgeDb {
             self.recorder_dirty = false;
         }
         if let Err(e) = self.finish_checkpoint(truncate_wal) {
-            self.sync_unlogged_blobs.extend(snapshotted_blobs);
+            self.sync_unlogged_blobs.extend_from(snapshotted_blobs);
             return Err(e);
         }
         if let Some(d) = post_ckpt_digest {
@@ -8209,7 +8228,7 @@ impl TrajectEdgeDb {
         }
         heapsort_ord(&mut chunk_hashes);
 
-        let mut head_set: HashSet<[u8; 32]> = HashSet::new();
+        let mut head_set = Hash32Set::new();
         let mut span_ids = Vec::with_capacity(self.spans.len());
         let mut span_hashes = Vec::with_capacity(self.spans.len());
         for s in &self.spans {
@@ -8220,7 +8239,7 @@ impl TrajectEdgeDb {
             span_hashes.push(hex_encode(&self.canonical_span_hash(s)));
         }
         let mut merkle_heads = Vec::with_capacity(head_set.len());
-        for h in &head_set {
+        for h in head_set.keys() {
             merkle_heads.push(hex_encode(h));
         }
         heapsort_ord(&mut merkle_heads);
@@ -8490,8 +8509,8 @@ impl TrajectEdgeDb {
             node_idx.insert(nh, idx);
         }
 
-        let mut verified_acyclic: HashSet<[u8; 32]> = HashSet::with_capacity(parsed_nodes.len());
-        let mut visiting: HashSet<[u8; 32]> = HashSet::new();
+        let mut verified_acyclic = Hash32Set::with_capacity(parsed_nodes.len());
+        let mut visiting = Hash32Set::new();
         for pn in &parsed_nodes {
             if verified_acyclic.contains(&pn.hash) {
                 continue;
@@ -8518,7 +8537,7 @@ impl TrajectEdgeDb {
                     return Err(corrupt("sync Merkle node missing parent"));
                 }
             }
-            verified_acyclic.extend(visiting.drain());
+            visiting.drain_into(&mut verified_acyclic);
         }
 
         for pn in &parsed_nodes {
@@ -8722,7 +8741,7 @@ impl TrajectEdgeDb {
         drop(memory_orders);
 
         // New knowledge-graph edges, deduplicated against the store and within the delta.
-        let mut pending_edges: HashSet<[u8; 32]> = HashSet::new();
+        let mut pending_edges = Hash32Set::new();
         let mut edge_plan: Vec<usize> = Vec::new();
         let mut edge_growth = 0usize;
         for (i, e) in delta.memory_edges.iter().enumerate() {
@@ -11262,8 +11281,8 @@ impl ProllySyncTree {
     /// Return bounded node details for requested hashes (deduplicated & capped against DoS).
     #[inline(never)]
     pub fn children_for_hashes(&self, parent_hashes: &[[u8; 32]]) -> Vec<ProllyNodeDetail> {
-        let mut seen: HashSet<[u8; 32]> =
-            HashSet::with_capacity(parent_hashes.len().min(MAX_PROLLY_REQUEST_HASHES));
+        let mut seen =
+            Hash32Set::with_capacity(parent_hashes.len().min(MAX_PROLLY_REQUEST_HASHES));
         let mut out = Vec::new();
         let mut total_items_returned = 0usize;
 
@@ -11429,8 +11448,14 @@ pub fn prolly_reconcile_diff(
         }
 
         // Exact subtree hash cancellation at matching level `l_level == r_level`
-        let r_set: HashSet<[u8; 32]> = r_frontier.iter().copied().collect();
-        let l_set: HashSet<[u8; 32]> = l_frontier.iter().copied().collect();
+        let mut r_set = Hash32Set::with_capacity(r_frontier.len());
+        for &h in &r_frontier {
+            r_set.insert(h);
+        }
+        let mut l_set = Hash32Set::with_capacity(l_frontier.len());
+        for &h in &l_frontier {
+            l_set.insert(h);
+        }
         l_frontier.retain(|h| !r_set.contains(h));
         r_frontier.retain(|h| !l_set.contains(h));
 
@@ -11455,39 +11480,78 @@ pub fn prolly_reconcile_diff(
         r_level -= 1;
     }
 
-    let mut local_map: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    #[inline(never)]
+    fn sort_dedup_last(entries: &mut Vec<(String, [u8; 32], usize)>) {
+        heapsort_by(entries, |a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let mut w = 0usize;
+        for r in 0..entries.len() {
+            if w > 0 && entries[w - 1].0 == entries[r].0 {
+                entries[w - 1] = entries[r].clone();
+            } else {
+                if w != r {
+                    entries.swap(w, r);
+                }
+                w += 1;
+            }
+        }
+        entries.truncate(w);
+    }
+
+    let mut local_entries: Vec<(String, [u8; 32], usize)> = Vec::new();
     for h in &l_frontier {
         if let Some(ProllyStoredNode::Leaf { entries }) = local.get_node(h) {
             for e in entries {
-                local_map.insert(e.key.clone(), e.version_hash);
+                let seq = local_entries.len();
+                local_entries.push((e.key.clone(), e.version_hash, seq));
             }
         }
     }
+    sort_dedup_last(&mut local_entries);
 
-    let mut remote_map: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    let mut remote_entries: Vec<(String, [u8; 32], usize)> = Vec::new();
     if !r_frontier.is_empty() {
         let details = fetch_remote(&r_frontier, &mut rounds, &mut handshake_bytes);
         for d in details {
             if let ProllyNodeDetail::Leaf { entries, .. } = d {
                 for e in entries {
-                    remote_map.insert(e.key, e.version_hash);
+                    let seq = remote_entries.len();
+                    remote_entries.push((e.key, e.version_hash, seq));
                 }
             }
         }
     }
+    sort_dedup_last(&mut remote_entries);
 
     let mut missing_on_remote = Vec::new();
-    for (k, v) in &local_map {
-        if remote_map.get(k) != Some(v) {
-            missing_on_remote.push(k.clone());
+    let mut missing_on_local = Vec::new();
+    let (mut li, mut ri) = (0usize, 0usize);
+    while li < local_entries.len() && ri < remote_entries.len() {
+        match local_entries[li].0.cmp(&remote_entries[ri].0) {
+            std::cmp::Ordering::Less => {
+                missing_on_remote.push(local_entries[li].0.clone());
+                li += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                missing_on_local.push(remote_entries[ri].0.clone());
+                ri += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if local_entries[li].1 != remote_entries[ri].1 {
+                    missing_on_remote.push(local_entries[li].0.clone());
+                    missing_on_local.push(remote_entries[ri].0.clone());
+                }
+                li += 1;
+                ri += 1;
+            }
         }
     }
-
-    let mut missing_on_local = Vec::new();
-    for (k, v) in &remote_map {
-        if local_map.get(k) != Some(v) {
-            missing_on_local.push(k.clone());
-        }
+    while li < local_entries.len() {
+        missing_on_remote.push(local_entries[li].0.clone());
+        li += 1;
+    }
+    while ri < remote_entries.len() {
+        missing_on_local.push(remote_entries[ri].0.clone());
+        ri += 1;
     }
 
     ProllyDiffStats {
@@ -12922,14 +12986,8 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
         loop {
             let ident = expect_ident(&toks, &mut p, "expected column or aggregate in SELECT list")?;
             let (expr, agg, raw_label) = if eat_sym(&toks, &mut p, "(") {
-                let agg_fn = match ident.to_ascii_uppercase().as_str() {
-                    "COUNT" => SqlAgg::Count,
-                    "SUM" => SqlAgg::Sum,
-                    "AVG" => SqlAgg::Avg,
-                    "MIN" => SqlAgg::Min,
-                    "MAX" => SqlAgg::Max,
-                    _ => return Err(qparse("unsupported aggregate function")),
-                };
+                let agg_fn =
+                    parse_sql_agg(&ident).ok_or_else(|| qparse("unsupported aggregate function"))?;
                 let (arg, lbl) = parse_agg_tail(&toks, &mut p, &ident)?;
                 (arg, Some(agg_fn), lbl)
             } else {

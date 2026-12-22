@@ -67,6 +67,7 @@ pub enum JsonValue {
     Int(i64),
     /// Unsigned 64-bit integer strictly greater than `i64::MAX as u64`.
     /// Use [`JsonValue::from_u64`] to preserve canonical representation across `0..=i64::MAX`.
+    #[cfg(feature = "full")]
     UInt(u64),
     Float(f64),
     String(String),
@@ -87,6 +88,7 @@ pub(crate) fn path_may_index_array(path: &str) -> bool {
 impl JsonValue {
     /// Construct a canonical numeric JSON value from `u64`: values `<= i64::MAX` use
     /// [`JsonValue::Int`] and values `> i64::MAX` use [`JsonValue::UInt`].
+    #[cfg(feature = "full")]
     #[inline]
     pub fn from_u64(u: u64) -> Self {
         if u <= i64::MAX as u64 {
@@ -113,6 +115,7 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(i) => Some(*i),
+            #[cfg(feature = "full")]
             JsonValue::UInt(u) => i64::try_from(*u).ok(),
             JsonValue::Float(f) if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 => {
                 Some(*f as i64)
@@ -125,6 +128,7 @@ impl JsonValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+            #[cfg(feature = "full")]
             JsonValue::UInt(u) => Some(*u),
             JsonValue::Float(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= u64::MAX as f64 => {
                 Some(*f as u64)
@@ -138,6 +142,7 @@ impl JsonValue {
         match self {
             JsonValue::Float(f) => Some(*f),
             JsonValue::Int(i) => Some(*i as f64),
+            #[cfg(feature = "full")]
             JsonValue::UInt(u) => Some(*u as f64),
             JsonValue::String(s) => s.parse::<f64>().ok(),
             _ => None,
@@ -230,6 +235,7 @@ impl JsonValue {
                 JsonValue::Null => {}
                 JsonValue::Bool(b) => out.push((prefix.to_string(), b.to_string())),
                 JsonValue::Int(i) => out.push((prefix.to_string(), i.to_string())),
+                #[cfg(feature = "full")]
                 JsonValue::UInt(u) => out.push((prefix.to_string(), u.to_string())),
                 JsonValue::Float(f) => out.push((prefix.to_string(), format!("{f}"))),
                 JsonValue::String(s) => {
@@ -349,6 +355,7 @@ impl JsonValue {
 
     /// Recursively replace every non-finite IEEE-754 float (`NaN`, `+inf`, `-inf`) with
     /// `JsonValue::Null`, matching canonical RFC-8259 JSON serialization.
+    #[cfg(feature = "full")]
     pub fn canonicalize_non_finite_in_place(&mut self) {
         match self {
             JsonValue::Float(f) if !f.is_finite() => *self = JsonValue::Null,
@@ -384,7 +391,6 @@ impl JsonValue {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             JsonValue::Int(i) => push_i64(out, *i),
-            JsonValue::UInt(u) => out.push_str(&u.to_string()),
             JsonValue::Float(f) => {
                 if f.is_finite() {
                     let s = f.to_string();
@@ -738,28 +744,23 @@ pub fn parse(input: &str) -> Result<JsonValue> {
     }
     #[cfg(not(feature = "full"))]
     {
-        parse_with_mode(input, false, None)
+        parse_with_mode(input)
     }
 }
 
 /// Parse a JSON string into `JsonValue`, preserving bare unsigned 64-bit integers above
 /// `i64::MAX` (up to `u64::MAX`) as exact decimal `JsonValue::String` values instead of rounding
 /// them through lossy IEEE-754 `f64`.
+#[cfg(feature = "full")]
 pub fn parse_preserving_large_u64(input: &str) -> Result<JsonValue> {
-    #[cfg(feature = "full")]
-    {
-        parse_with_mode(input, true, None, false)
-    }
-    #[cfg(not(feature = "full"))]
-    {
-        parse_with_mode(input, true, None)
-    }
+    parse_with_mode(input, true, None, false)
 }
 
 /// Parse a top-level JSON object string into `JsonValue`, preserving bare unsigned 64-bit
 /// integers in `(i64::MAX, u64::MAX]` as exact decimal `JsonValue::String` values ONLY for
 /// top-level fields whose lowercased key is present in `u64_columns` (leaving sibling `Json`,
 /// `Dynamic`, `Variant`, and other columns parsed with standard JSON number semantics).
+#[cfg(feature = "full")]
 pub fn parse_preserving_large_u64_for_columns(
     input: &str,
     u64_columns: &std::collections::HashSet<String>,
@@ -769,14 +770,7 @@ pub fn parse_preserving_large_u64_for_columns(
     } else {
         Some(u64_columns)
     };
-    #[cfg(feature = "full")]
-    {
-        parse_with_mode(input, false, cols, false)
-    }
-    #[cfg(not(feature = "full"))]
-    {
-        parse_with_mode(input, false, cols)
-    }
+    parse_with_mode(input, false, cols, false)
 }
 
 /// Parse an internal JSON string produced by [`JsonValue::to_internal_string`], decoding
@@ -808,8 +802,8 @@ pub fn parse_tagged_internal(input: &str) -> Result<JsonValue> {
 
 fn parse_with_mode(
     input: &str,
-    preserve_large_u64: bool,
-    preserve_u64_columns: Option<&std::collections::HashSet<String>>,
+    #[cfg(feature = "full")] preserve_large_u64: bool,
+    #[cfg(feature = "full")] preserve_u64_columns: Option<&std::collections::HashSet<String>>,
     #[cfg(feature = "full")] decode_internal_floats: bool,
 ) -> Result<JsonValue> {
     let mut parser = Parser {
@@ -817,7 +811,9 @@ fn parse_with_mode(
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
+        #[cfg(feature = "full")]
         preserve_large_u64,
+        #[cfg(feature = "full")]
         preserve_u64_columns,
         #[cfg(feature = "full")]
         decode_internal_floats,
@@ -842,7 +838,9 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    #[cfg(feature = "full")]
     preserve_large_u64: bool,
+    #[cfg(feature = "full")]
     preserve_u64_columns: Option<&'a std::collections::HashSet<String>>,
     #[cfg(feature = "full")]
     decode_internal_floats: bool,
@@ -1071,18 +1069,19 @@ impl<'a> Parser<'a> {
             if let Ok(i) = s.parse::<i64>() {
                 return Ok(JsonValue::Int(i));
             }
-            if self.preserve_large_u64
-                && !s.starts_with('-')
-                && s.parse::<u64>().is_ok()
-            {
-                return Ok(JsonValue::String(s.to_string()));
-            }
             #[cfg(feature = "full")]
-            let allow_uint = !crate::cluster::apply_level::legacy_uint64_literals_and_json_active();
-            #[cfg(not(feature = "full"))]
-            let allow_uint = true;
-            if allow_uint && let Ok(u) = s.parse::<u64>() {
-                return Ok(JsonValue::from_u64(u));
+            {
+                if self.preserve_large_u64
+                    && !s.starts_with('-')
+                    && s.parse::<u64>().is_ok()
+                {
+                    return Ok(JsonValue::String(s.to_string()));
+                }
+                if !crate::cluster::apply_level::legacy_uint64_literals_and_json_active()
+                    && let Ok(u) = s.parse::<u64>()
+                {
+                    return Ok(JsonValue::from_u64(u));
+                }
             }
         }
         let f = s.parse::<f64>().map_err(|_| {
@@ -1155,15 +1154,20 @@ impl<'a> Parser<'a> {
                 return Err(DbError::Json(format!("expected ':' at {}", self.pos)));
             }
             self.pos += 1;
-            let prev_preserve = self.preserve_large_u64;
-            if self.depth == 1
-                && let Some(cols) = self.preserve_u64_columns
-            {
-                self.preserve_large_u64 = cols.contains(&key.to_ascii_lowercase());
-            }
-            let val_res = self.parse_value();
-            self.preserve_large_u64 = prev_preserve;
-            let val = val_res?;
+            #[cfg(feature = "full")]
+            let val = {
+                let prev_preserve = self.preserve_large_u64;
+                if self.depth == 1
+                    && let Some(cols) = self.preserve_u64_columns
+                {
+                    self.preserve_large_u64 = cols.contains(&key.to_ascii_lowercase());
+                }
+                let val_res = self.parse_value();
+                self.preserve_large_u64 = prev_preserve;
+                val_res?
+            };
+            #[cfg(not(feature = "full"))]
+            let val = self.parse_value()?;
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {

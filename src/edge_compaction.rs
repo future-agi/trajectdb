@@ -131,12 +131,14 @@ impl EntityRecallReport {
         crate::edge::j_int(&mut m, "dropped_count", self.dropped_entities.len() as i64);
         crate::edge::j_f64(&mut m, "entity_retention_ratio", self.entity_retention_ratio);
         crate::edge::j_f64(&mut m, "entity_drop_rate", self.entity_drop_rate);
-        m.insert(
-            "preserved_entities".into(),
+        crate::edge::j_set(
+            &mut m,
+            "preserved_entities",
             JsonValue::Array(self.preserved_entities.iter().map(ExtractedEntity::to_json).collect()),
         );
-        m.insert(
-            "dropped_entities".into(),
+        crate::edge::j_set(
+            &mut m,
+            "dropped_entities",
             JsonValue::Array(self.dropped_entities.iter().map(ExtractedEntity::to_json).collect()),
         );
         JsonValue::Object(m)
@@ -1297,7 +1299,7 @@ impl EdgeCompactionRecord {
         for h in &self.compacted_turn_hashes {
             ch_arr.push(JsonValue::String(hex_encode(h)));
         }
-        m.insert("compacted_turn_hashes".into(), JsonValue::Array(ch_arr));
+        crate::edge::j_set(&mut m, "compacted_turn_hashes", JsonValue::Array(ch_arr));
         crate::edge::j_str(
             &mut m,
             "summary_node_hash",
@@ -1322,7 +1324,7 @@ impl EdgeCompactionRecord {
         for (k, v) in &self.metadata {
             crate::edge::j_str(&mut meta, k, v);
         }
-        m.insert("metadata".into(), JsonValue::Object(meta));
+        crate::edge::j_set(&mut m, "metadata", JsonValue::Object(meta));
         JsonValue::Object(m)
     }
 }
@@ -1357,7 +1359,7 @@ impl EdgeRehydratedTrajectory {
         for t in &self.turns {
             turns_arr.push(t.to_json());
         }
-        m.insert("turns".into(), JsonValue::Array(turns_arr));
+        crate::edge::j_set(&mut m, "turns", JsonValue::Array(turns_arr));
         let mut b_arr = Vec::with_capacity(self.compaction_boundaries.len());
         for &(seq, start, end) in &self.compaction_boundaries {
             let mut b = BTreeMap::new();
@@ -1371,7 +1373,7 @@ impl EdgeRehydratedTrajectory {
             );
             b_arr.push(JsonValue::Object(b));
         }
-        m.insert("compaction_boundaries".into(), JsonValue::Array(b_arr));
+        crate::edge::j_set(&mut m, "compaction_boundaries", JsonValue::Array(b_arr));
         crate::edge::j_int(&mut m, "reconstructed_tokens", self.reconstructed_tokens as i64);
         crate::edge::j_str(&mut m, "blake3_digest", &hex_encode(&self.blake3_digest));
         crate::edge::j_int(&mut m, "compactions_traversed", self.compactions_traversed as i64);
