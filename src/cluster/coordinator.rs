@@ -8180,13 +8180,20 @@ fn route_edge_sync_push(
     use crate::cluster::route_classes::{merge_edge_sync_push, split_edge_sync_push};
     use crate::model::ids::Hash256;
     use crate::server::routes::{
-        MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_CHUNKS, MAX_EDGE_SYNC_MEDIA_FETCH_BYTES,
-        MAX_EDGE_SYNC_MEMORIES, MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES, MAX_EDGE_SYNC_SPANS,
-        MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES,
+        MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_CHUNKS, MAX_EDGE_SYNC_MANIFEST_HASHES,
+        MAX_EDGE_SYNC_MEDIA_FETCH_BYTES, MAX_EDGE_SYNC_MEMORIES, MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES,
+        MAX_EDGE_SYNC_SPANS, MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES,
     };
-    // Bounded coordinator cross-shard copy wire budget (checked atomically before sending any
-    // shard write) and bounded pre-serialized chunk cache (<= 32 MiB RAM across the request).
-    const MAX_EDGE_SYNC_COORD_COPY_BYTES: usize = 256 * 1024 * 1024;
+    // Bounded coordinator cross-shard copy budgets (checked atomically before sending any shard
+    // write) and bounded pre-serialized chunk cache (<= 32 MiB RAM across the request):
+    // - Up to 4 GiB raw across all cross-shard chunk copies (matching the 4 GiB recipe budget so
+    //   a 190–256 MiB multi-shard SDK blob or first post-upgrade v1.12.0 push succeeds while
+    //   streaming in <= 32 MiB / 2 MiB sub-batches with bounded RAM).
+    // - Tighter 512 MiB raw cap on non-SDK > 64 KiB single chunks (matching the 512 MiB large-chunk
+    //   recipe cap), rejecting multi-megabyte cross-shard copy bombs before any shard write.
+    const MAX_EDGE_SYNC_COORD_COPY_RAW_BYTES: usize = 4 * 1024 * 1024 * 1024;
+    const MAX_EDGE_SYNC_COORD_LARGE_CHUNK_COPY_BYTES: usize = 512 * 1024 * 1024;
+    const MAX_EDGE_SYNC_COORD_SDK_CHUNK_BYTES: usize = 64 * 1024;
     const MAX_EDGE_SYNC_COORD_CHUNK_CACHE_BYTES: usize = 32 * 1024 * 1024;
     if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
         return HttpResponse::error_json(413, "edge sync request body exceeds 32 MiB safety cap");
@@ -8380,9 +8387,10 @@ fn route_edge_sync_push(
         }
         Ok(None)
     };
-    // Query a shard's `/api/v1/edge/sync` manifest endpoint (in <= 100,000-hash batches) to
-    // check which chunks or derived `TEDG-BLOB\0`/`TEDG-META\0` keys are already present and
-    // readable by this caller on `sid`, without downloading chunk payloads.
+    // Query a shard's `/api/v1/edge/sync` manifest endpoint (in <= 50,000-hash batches, matching
+    // `MAX_EDGE_SYNC_MANIFEST_HASHES`) to check which chunks or derived
+    // `TEDG-BLOB\0`/`TEDG-META\0` keys are already present and readable by this caller on `sid`,
+    // without downloading chunk payloads.
     let shard_manifest_present =
         |sid: u32, hashes: &[Hash256]| -> std::result::Result<HashSet<Hash256>, (u16, String)> {
             let mut present = HashSet::new();
@@ -8394,7 +8402,7 @@ fn route_edge_sync_push(
             };
             let read_eps = leader_first_read_endpoints(state, sid, eps);
             let hdrs = derive_shard_headers(fwd_hdrs, sid);
-            for chunk_batch in hashes.chunks(100_000) {
+            for chunk_batch in hashes.chunks(MAX_EDGE_SYNC_MANIFEST_HASHES) {
                 let mut req_obj = BTreeMap::new();
                 req_obj.insert("mode".into(), JsonValue::String("manifest".into()));
                 req_obj.insert(
@@ -8529,8 +8537,9 @@ fn route_edge_sync_push(
     let mut meta_nodes_by_shard: BTreeMap<u32, Vec<JsonValue>> = BTreeMap::new();
     let mut meta_node_seen: HashSet<(u32, Hash256)> = HashSet::new();
     // Bounded pre-serialized chunk cache (<= 32 MiB) plus compact `(raw_len, wire_len)` table so
-    // the coordinator enforces `MAX_EDGE_SYNC_COORD_COPY_BYTES` atomically before any shard write
-    // and streams cross-shard chunk sub-batches in bounded memory without duplicating JSON trees.
+    // the coordinator enforces `MAX_EDGE_SYNC_COORD_COPY_RAW_BYTES` /
+    // `MAX_EDGE_SYNC_COORD_LARGE_CHUNK_COPY_BYTES` atomically before any shard write and streams
+    // cross-shard chunk sub-batches in bounded memory without duplicating JSON trees.
     let chunk_raw_wire_lens: std::cell::RefCell<HashMap<Hash256, (usize, usize)>> =
         std::cell::RefCell::new(HashMap::new());
     let stored_chunk_str_cache: std::cell::RefCell<(usize, HashMap<Hash256, Arc<String>>)> =
@@ -8902,13 +8911,14 @@ fn route_edge_sync_push(
         }
 
         // Deduplicate against each target shard's manifest BEFORE measuring, downloading, or
-        // charging `MAX_EDGE_SYNC_COORD_COPY_BYTES`, so repeated pushes extending already-synced
+        // charging the cross-shard copy budgets, so repeated pushes extending already-synced
         // chains never re-copy chunks or metadata that the target shard already holds.
         let mut all_target_sids: BTreeSet<u32> = BTreeSet::new();
         all_target_sids.extend(pending_extra_chunks_by_shard.keys().copied());
         all_target_sids.extend(meta_blobs_by_shard.keys().copied());
         all_target_sids.extend(meta_nodes_by_shard.keys().copied());
-        let mut total_coord_copy_wire_bytes: usize = 0;
+        let mut total_coord_copy_raw_bytes: usize = 0;
+        let mut total_coord_large_chunk_copy_raw_bytes: usize = 0;
         for sid in all_target_sids {
             let mut probe_hashes: Vec<Hash256> = Vec::new();
             let mut probe_seen: HashSet<Hash256> = HashSet::new();
@@ -8953,17 +8963,29 @@ fn route_edge_sync_push(
                     if present.contains(&ch) {
                         continue;
                     }
-                    let (_raw_len, wire_len) = match measure_and_cache_chunk(&ch) {
+                    let (raw_len, _wire_len) = match measure_and_cache_chunk(&ch) {
                         Ok(l) => l,
                         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
                     };
-                    total_coord_copy_wire_bytes =
-                        total_coord_copy_wire_bytes.saturating_add(wire_len);
-                    if total_coord_copy_wire_bytes > MAX_EDGE_SYNC_COORD_COPY_BYTES {
+                    total_coord_copy_raw_bytes =
+                        total_coord_copy_raw_bytes.saturating_add(raw_len);
+                    if total_coord_copy_raw_bytes > MAX_EDGE_SYNC_COORD_COPY_RAW_BYTES {
                         return HttpResponse::error_json(
                             413,
-                            "edge sync cross-shard chunk copies exceed 256 MiB safety cap",
+                            "edge sync cross-shard chunk copies exceed 4 GiB safety cap",
                         );
+                    }
+                    if raw_len > MAX_EDGE_SYNC_COORD_SDK_CHUNK_BYTES {
+                        total_coord_large_chunk_copy_raw_bytes =
+                            total_coord_large_chunk_copy_raw_bytes.saturating_add(raw_len);
+                        if total_coord_large_chunk_copy_raw_bytes
+                            > MAX_EDGE_SYNC_COORD_LARGE_CHUNK_COPY_BYTES
+                        {
+                            return HttpResponse::error_json(
+                                413,
+                                "edge sync large-chunk cross-shard copies exceed 512 MiB safety cap",
+                            );
+                        }
                     }
                     missing_for_sid.push(ch);
                 }

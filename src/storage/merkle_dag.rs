@@ -3504,6 +3504,21 @@ impl MerkleReadHandle {
         self.chunk_disk_idx.contains(&hash.0)
     }
 
+    /// Lock-free O(1) check whether a server Merkle DAG node hash (domain `0x01`) is already
+    /// persisted in RAM or in the on-disk node index.
+    pub fn contains_node_fast(&self, hash: &Hash256) -> Result<bool> {
+        let in_ram = self
+            .index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .nodes
+            .contains_key(hash);
+        if in_ram {
+            return Ok(true);
+        }
+        self.node_disk_idx.contains(&hash.0)
+    }
+
     pub fn has_remote_store(&self) -> bool {
         self.remote_store.is_some()
     }
