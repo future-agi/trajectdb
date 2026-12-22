@@ -6684,6 +6684,90 @@ fn escape_clickhouse_tsv(s: &str) -> String {
     out
 }
 
+/// Unescape ClickHouse HTTP `param_*` TabSeparated-escaped text (`\'`, `\\`, `\t`, `\n`, `\r`,
+/// `\0`, `\b`, `\f`, `\a`, `\v`, `\e`, `\"`, `\/`, `` \` ``) before typed binding.
+/// Unknown `\c` sequences keep their backslash verbatim.
+fn unescape_clickhouse_tsv(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('`') => out.push('`'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('b') => out.push('\u{08}'),
+            Some('f') => out.push('\u{0C}'),
+            Some('a') => out.push('\u{07}'),
+            Some('v') => out.push('\u{0B}'),
+            Some('e') => out.push('\u{1B}'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Syntactic context for rendering a ClickHouse `Array(T)` parameter placeholder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArrayParamContext {
+    /// Default expression context (including function calls like `has({p:Array(UInt32)}, id)`,
+    /// `arraySum({p:Array(Int64)})`, `length(...)`, `arrayJoin(...)`): render as `[elem, ...]`.
+    ArrayLiteral,
+    /// Immediately after `IN` / `NOT IN` / `GLOBAL IN` without parentheses (`x IN {p:Array(T)}`):
+    /// render as `(elem, ...)`.
+    InListTuple,
+    /// Immediately inside `IN ({p:Array(T)})`: render bare `elem, ...` inside the caller's parens.
+    InListParens,
+}
+
+fn ends_with_sql_keyword_in(s: &str) -> bool {
+    let trimmed = s.trim_end();
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    if len < 2 {
+        return false;
+    }
+    if !bytes[len - 2..].eq_ignore_ascii_case(b"IN") {
+        return false;
+    }
+    len == 2
+        || !(bytes[len - 3].is_ascii_alphanumeric()
+            || bytes[len - 3] == b'_'
+            || bytes[len - 3] == b'.')
+}
+
+/// Determine how an `Array(T)` parameter placeholder should be rendered based on surrounding SQL.
+pub(crate) fn detect_array_param_context(before: &str, after: &str) -> ArrayParamContext {
+    let trimmed = before.trim_end();
+    if let Some(before_lparen) = trimmed.strip_suffix('(') {
+        if ends_with_sql_keyword_in(before_lparen) && after.trim_start().starts_with(')') {
+            ArrayParamContext::InListParens
+        } else {
+            ArrayParamContext::ArrayLiteral
+        }
+    } else if ends_with_sql_keyword_in(trimmed) {
+        ArrayParamContext::InListTuple
+    } else {
+        ArrayParamContext::ArrayLiteral
+    }
+}
+
 fn sql_quote_string_literal(s: &str) -> String {
     // Escape backslashes FIRST so substituted ClickHouse HTTP parameters are 100% SQL-injection-proof
     // under `SqlDialect::ClickHouse` (where `\'`, `\\`, `\0` are decoded), while keeping `''` for
@@ -6761,10 +6845,18 @@ fn split_ch_http_array_elements(inner: &str) -> std::result::Result<Vec<(String,
                         match ch {
                             '\'' => val.push('\''),
                             '"' => val.push('"'),
+                            '`' => val.push('`'),
                             '\\' => val.push('\\'),
+                            '/' => val.push('/'),
                             'n' => val.push('\n'),
                             'r' => val.push('\r'),
                             't' => val.push('\t'),
+                            '0' => val.push('\0'),
+                            'b' => val.push('\u{08}'),
+                            'f' => val.push('\u{0C}'),
+                            'a' => val.push('\u{07}'),
+                            'v' => val.push('\u{0B}'),
+                            'e' => val.push('\u{1B}'),
                             other => {
                                 val.push('\\');
                                 val.push(other);
@@ -6886,15 +6978,15 @@ fn split_ch_http_array_elements(inner: &str) -> std::result::Result<Vec<(String,
 fn format_clickhouse_param_value(
     raw: &str,
     ch_type: &str,
-    inside_parens: bool,
+    array_ctx: ArrayParamContext,
 ) -> std::result::Result<String, String> {
-    format_clickhouse_param_value_depth(raw, ch_type, inside_parens, false, 0)
+    format_clickhouse_param_value_depth(raw, ch_type, array_ctx, false, 0)
 }
 
 fn format_clickhouse_param_value_depth(
     raw: &str,
     ch_type: &str,
-    inside_parens: bool,
+    array_ctx: ArrayParamContext,
     already_unquoted: bool,
     depth: usize,
 ) -> std::result::Result<String, String> {
@@ -6917,7 +7009,7 @@ fn format_clickhouse_param_value_depth(
         return format_clickhouse_param_value_depth(
             raw,
             inner,
-            inside_parens,
+            array_ctx,
             already_unquoted,
             depth + 1,
         );
@@ -6930,7 +7022,7 @@ fn format_clickhouse_param_value_depth(
         return format_clickhouse_param_value_depth(
             raw,
             inner,
-            inside_parens,
+            array_ctx,
             already_unquoted,
             depth + 1,
         );
@@ -6961,7 +7053,7 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &s,
                         inner,
-                        false,
+                        ArrayParamContext::ArrayLiteral,
                         unq,
                         depth + 1,
                     )?);
@@ -6975,7 +7067,7 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &elem,
                         inner,
-                        false,
+                        ArrayParamContext::ArrayLiteral,
                         was_quoted,
                         depth + 1,
                     )?);
@@ -6991,7 +7083,7 @@ fn format_clickhouse_param_value_depth(
                 out.push(format_clickhouse_param_value_depth(
                     &elem,
                     inner,
-                    false,
+                    ArrayParamContext::ArrayLiteral,
                     was_quoted,
                     depth + 1,
                 )?);
@@ -6999,10 +7091,10 @@ fn format_clickhouse_param_value_depth(
             out
         };
         let body = elems.join(", ");
-        return Ok(if inside_parens {
-            body
-        } else {
-            format!("({body})")
+        return Ok(match array_ctx {
+            ArrayParamContext::InListParens => body,
+            ArrayParamContext::InListTuple => format!("({body})"),
+            ArrayParamContext::ArrayLiteral => format!("[{body}]"),
         });
     }
     if t_low == "decimal"
@@ -7075,7 +7167,14 @@ fn format_clickhouse_param_value_depth(
             }
             Ok(trimmed.to_string())
         }
-        _ => Ok(sql_quote_string_literal(raw)),
+        _ => {
+            if already_unquoted {
+                Ok(sql_quote_string_literal(raw))
+            } else {
+                let unescaped = unescape_clickhouse_tsv(raw);
+                Ok(sql_quote_string_literal(&unescaped))
+            }
+        }
     }
 }
 
@@ -7133,7 +7232,7 @@ fn push_ch_http_sql_bounded(out: &mut String, piece: &str) -> std::result::Resul
 /// placeholders from `?param_*` query params ONLY outside SQL string literals & comments, using
 /// the exact same ClickHouse literal scanner (`lexer::scan_clickhouse_quoted_literal`) shared with
 /// Native TCP (`:9000`) and `SqlDialect::ClickHouse` (`TRA-21`).
-fn substitute_clickhouse_params(
+pub(crate) fn substitute_clickhouse_params(
     sql: &str,
     params: &BTreeMap<String, String>,
 ) -> std::result::Result<String, String> {
@@ -7225,9 +7324,8 @@ fn substitute_clickhouse_params(
                         let raw = params
                             .get(pname)
                             .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                        let prev_is_lparen = out.trim_end().ends_with('(');
-                        let formatted =
-                            format_clickhouse_param_value(raw, ch_type, prev_is_lparen)?;
+                        let array_ctx = detect_array_param_context(&out, &sql[k + 1..]);
+                        let formatted = format_clickhouse_param_value(raw, ch_type, array_ctx)?;
                         push_ch_http_sql_bounded(&mut out, &formatted)?;
                         i = k + 1;
                         continue;
@@ -7252,7 +7350,8 @@ fn substitute_clickhouse_params(
                 let raw = params
                     .get(pname)
                     .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                let quoted = sql_quote_string_literal(raw);
+                let unescaped = unescape_clickhouse_tsv(raw);
+                let quoted = sql_quote_string_literal(&unescaped);
                 push_ch_http_sql_bounded(&mut out, &quoted)?;
                 i = j + 2;
                 continue;
@@ -9115,7 +9214,11 @@ pub(crate) fn precheck_clickhouse_http_insert_target(
     Ok(())
 }
 
-fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
+fn format_ch_http_json_cell(
+    v: &JsonValue,
+    col_type: Option<&str>,
+    quote_64bit_ints: bool,
+) -> JsonValue {
     if let Some(date) =
         col_type.and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(v, t))
     {
@@ -9133,7 +9236,8 @@ fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue 
     {
         return JsonValue::Int(i64::from(*b));
     }
-    sanitize_public_json(v).into_owned()
+    let sanitized = sanitize_public_json(v).into_owned();
+    crate::server::ch_http_format::quote_64bit_json_value(sanitized, col_type, quote_64bit_ints)
 }
 
 fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out: &mut String) {
@@ -10738,6 +10842,15 @@ fn handle_clickhouse_http(
 
     let row_count = res.rows.len();
     let ch_col_types = resolve_clickhouse_col_types(db, &res, Some(&sql));
+    let quote_64bit_ints =
+        crate::server::ch_http_format::resolve_output_format_json_quote_64bit_integers(
+            &req.query,
+            &trailing_settings,
+        );
+    let csv_null_repr = crate::server::ch_http_format::resolve_format_csv_null_representation(
+        &req.query,
+        &trailing_settings,
+    );
     let resp = match canon_fmt {
         "Native" => {
             let (cols, row_maps): (Vec<String>, Vec<crate::server::clickhouse_tcp::RowMap>) =
@@ -10789,7 +10902,11 @@ fn handle_clickhouse_http(
                             for (idx, (c, v)) in res.columns.iter().zip(r.iter()).enumerate() {
                                 rm.insert(
                                     c.clone(),
-                                    format_ch_http_json_cell(v, ch_col_types.get(idx).map(String::as_str)),
+                                    format_ch_http_json_cell(
+                                        v,
+                                        ch_col_types.get(idx).map(String::as_str),
+                                        quote_64bit_ints,
+                                    ),
                                 );
                             }
                             JsonValue::Object(rm)
@@ -10821,6 +10938,7 @@ fn handle_clickhouse_http(
                                         format_ch_http_json_cell(
                                             v,
                                             ch_col_types.get(idx).map(String::as_str),
+                                            quote_64bit_ints,
                                         )
                                     })
                                     .collect(),
@@ -10850,7 +10968,11 @@ fn handle_clickhouse_http(
                     for (idx, (c, v)) in cols.iter().zip(r).enumerate() {
                         rm.insert(
                             c.clone(),
-                            format_ch_http_json_cell(&v, types_owned.get(idx).map(String::as_str)),
+                            format_ch_http_json_cell(
+                                &v,
+                                types_owned.get(idx).map(String::as_str),
+                                quote_64bit_ints,
+                            ),
                         );
                     }
                     buf.push_str(&JsonValue::Object(rm).to_canonical_string());
@@ -10924,7 +11046,11 @@ fn handle_clickhouse_http(
                 for (idx, (c, v)) in res.columns.iter().zip(r.iter()).enumerate() {
                     rm.insert(
                         c.clone(),
-                        format_ch_http_json_cell(v, ch_col_types.get(idx).map(String::as_str)),
+                        format_ch_http_json_cell(
+                            v,
+                            ch_col_types.get(idx).map(String::as_str),
+                            quote_64bit_ints,
+                        ),
                     );
                 }
                 out.push_str(&JsonValue::Object(rm).to_canonical_string());
@@ -10939,7 +11065,11 @@ fn handle_clickhouse_http(
                     r.iter()
                         .enumerate()
                         .map(|(idx, v)| {
-                            format_ch_http_json_cell(v, ch_col_types.get(idx).map(String::as_str))
+                            format_ch_http_json_cell(
+                                v,
+                                ch_col_types.get(idx).map(String::as_str),
+                                quote_64bit_ints,
+                            )
                         })
                         .collect(),
                 );
@@ -10965,7 +11095,11 @@ fn handle_clickhouse_http(
                     r.iter()
                         .enumerate()
                         .map(|(idx, v)| {
-                            format_ch_http_json_cell(v, ch_col_types.get(idx).map(String::as_str))
+                            format_ch_http_json_cell(
+                                v,
+                                ch_col_types.get(idx).map(String::as_str),
+                                quote_64bit_ints,
+                            )
                         })
                         .collect(),
                 );
@@ -11000,7 +11134,11 @@ fn handle_clickhouse_http(
                     r.iter()
                         .enumerate()
                         .map(|(idx, v)| {
-                            format_ch_http_json_cell(v, ch_col_types.get(idx).map(String::as_str))
+                            format_ch_http_json_cell(
+                                v,
+                                ch_col_types.get(idx).map(String::as_str),
+                                quote_64bit_ints,
+                            )
                         })
                         .collect(),
                 );
@@ -11029,8 +11167,9 @@ fn handle_clickhouse_http(
                             let cell = format_ch_http_json_cell(
                                 v,
                                 ch_col_types.get(idx).map(String::as_str),
+                                false,
                             );
-                            crate::security::escape_csv_cell(&cell)
+                            crate::security::escape_clickhouse_csv_cell(&cell, &csv_null_repr)
                         })
                         .collect::<Vec<_>>()
                         .join(","),

@@ -17836,7 +17836,16 @@ fn scatter_gather_clickhouse(
             })
             .collect()
     };
-    let ch_cell = |v: JsonValue, idx: usize| -> JsonValue {
+    let quote_64bit_ints =
+        crate::server::ch_http_format::resolve_output_format_json_quote_64bit_integers(
+            &req.query,
+            &trailing_settings,
+        );
+    let csv_null_repr = crate::server::ch_http_format::resolve_format_csv_null_representation(
+        &req.query,
+        &trailing_settings,
+    );
+    let ch_cell = |v: JsonValue, idx: usize, quote_64bit: bool| -> JsonValue {
         if let Some(date) = ch_col_types
             .get(idx)
             .and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(&v, t))
@@ -17856,7 +17865,11 @@ fn scatter_gather_clickhouse(
         {
             return JsonValue::Int(i64::from(b));
         }
-        v
+        crate::server::ch_http_format::quote_64bit_json_value(
+            v,
+            ch_col_types.get(idx).map(String::as_str),
+            quote_64bit,
+        )
     };
     let resp = match canon_fmt {
         "JSON" => {
@@ -17885,7 +17898,7 @@ fn scatter_gather_clickhouse(
                         .map(|r| {
                             let mut rm = BTreeMap::new();
                             for (idx, (c, v)) in merged.columns.iter().zip(r).enumerate() {
-                                rm.insert(c.clone(), ch_cell(v, idx));
+                                rm.insert(c.clone(), ch_cell(v, idx, quote_64bit_ints));
                             }
                             JsonValue::Object(rm)
                         })
@@ -17922,7 +17935,7 @@ fn scatter_gather_clickhouse(
                             JsonValue::Array(
                                 r.into_iter()
                                     .enumerate()
-                                    .map(|(idx, v)| ch_cell(v, idx))
+                                    .map(|(idx, v)| ch_cell(v, idx, quote_64bit_ints))
                                     .collect(),
                             )
                         })
@@ -17959,7 +17972,11 @@ fn scatter_gather_clickhouse(
                         {
                             JsonValue::Int(i64::from(b))
                         } else {
-                            v
+                            crate::server::ch_http_format::quote_64bit_json_value(
+                                v,
+                                types_owned.get(idx).map(String::as_str),
+                                quote_64bit_ints,
+                            )
                         };
                         rm.insert(c.clone(), cell);
                     }
@@ -17996,8 +18013,8 @@ fn scatter_gather_clickhouse(
                     &r.iter()
                         .enumerate()
                         .map(|(idx, v)| {
-                            let cell = ch_cell(v.clone(), idx);
-                            crate::security::escape_csv_cell(&cell)
+                            let cell = ch_cell(v.clone(), idx, false);
+                            crate::security::escape_clickhouse_csv_cell(&cell, &csv_null_repr)
                         })
                         .collect::<Vec<_>>()
                         .join(","),
@@ -18007,12 +18024,15 @@ fn scatter_gather_clickhouse(
             HttpResponse::bytes(200, "text/csv; charset=utf-8", out.into_bytes())
         }
         _ => {
-            if let Some((ct, body)) = crate::server::ch_http_format::encode_positional_rows(
-                canon_fmt,
-                &merged.columns,
-                &rows_pos,
-                &ch_col_types,
-            ) {
+            if let Some((ct, body)) =
+                crate::server::ch_http_format::encode_positional_rows_with_options(
+                    canon_fmt,
+                    &merged.columns,
+                    &rows_pos,
+                    &ch_col_types,
+                    quote_64bit_ints,
+                )
+            {
                 HttpResponse::bytes(200, ct, body)
             } else {
                 let msg = crate::server::ch_http_format::unknown_format_message(&format);
@@ -34704,6 +34724,35 @@ fn coord_mcp_tool_text(id: JsonValue, text: String, is_error: bool) -> HttpRespo
     coord_mcp_ok(id, JsonValue::Object(res))
 }
 
+const COORDINATOR_MCP_TOOL_NAMES: &[&str] = &[
+    "trajectdb_query_sql",
+    "trajectdb_recall_memory",
+    "trajectdb_store_memory",
+    "trajectdb_mcp_tool_analytics",
+    "trajectdb_mine_rl",
+];
+
+fn coordinator_mcp_tools_manifest_json() -> JsonValue {
+    let full = crate::server::routes::mcp_tools_manifest_json();
+    let filtered = full
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|t| {
+                    t.get("name")
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|name| COORDINATOR_MCP_TOOL_NAMES.contains(&name))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut m = BTreeMap::new();
+    m.insert("tools".into(), JsonValue::Array(filtered));
+    JsonValue::Object(m)
+}
+
 fn handle_coordinator_mcp(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -34724,7 +34773,7 @@ fn handle_coordinator_mcp(
         "initialize" => coord_mcp_ok(id, crate::server::routes::mcp_initialize_result_json()),
         "notifications/initialized" => HttpResponse::json(202, r#"{"ok":true}"#.into()),
         "ping" => coord_mcp_ok(id, JsonValue::Object(BTreeMap::new())),
-        "tools/list" => coord_mcp_ok(id, crate::server::routes::mcp_tools_manifest_json()),
+        "tools/list" => coord_mcp_ok(id, coordinator_mcp_tools_manifest_json()),
         "tools/call" => {
             let params = val.get("params").cloned().unwrap_or(JsonValue::Null);
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -34854,7 +34903,7 @@ fn handle_coordinator_mcp(
                         if let Some(ex) = exclude_by_shard.get(sid) {
                             sh_hdrs.push(("X-TrajectDB-Exclude-Migrated-To".into(), ex.clone()));
                         }
-                        if let Ok((200..=299, b)) = send_with_safe_failover(
+                        match send_with_safe_failover(
                             state,
                             eps,
                             "POST",
@@ -34863,9 +34912,30 @@ fn handle_coordinator_mcp(
                             &sh_hdrs,
                             true,
                             state.max_fanin_bytes,
-                        ) && let Ok(JsonValue::Array(arr)) = json::parse(&String::from_utf8_lossy(&b))
-                        {
-                            combined.extend(arr);
+                        ) {
+                            Ok((200..=299, b)) => {
+                                if let Ok(JsonValue::Array(arr)) =
+                                    json::parse(&String::from_utf8_lossy(&b))
+                                {
+                                    combined.extend(arr);
+                                }
+                            }
+                            Ok((status, b)) => {
+                                let msg = String::from_utf8_lossy(&b).into_owned();
+                                let err_text = if msg.trim().is_empty() {
+                                    format!("shard {sid} rejected RL mining with HTTP {status}")
+                                } else {
+                                    msg
+                                };
+                                return coord_mcp_tool_text(id, err_text, true);
+                            }
+                            Err(e) => {
+                                return coord_mcp_tool_text(
+                                    id,
+                                    format!("shard {sid} RL mining failed: {e}"),
+                                    true,
+                                );
+                            }
                         }
                     }
                     coord_mcp_tool_text(id, JsonValue::Array(combined).to_canonical_string(), false)
@@ -38643,10 +38713,6 @@ fn extract_json_scope_values(row: &JsonValue, col: &str) -> Vec<String> {
     vals
 }
 
-fn sql_quote_string_literal(s: &str) -> String {
-    sql_quote_string_literal_for_dialect(s, crate::query::lexer::SqlDialect::ClickHouse)
-}
-
 fn sql_quote_string_literal_for_dialect(
     s: &str,
     dialect: crate::query::lexer::SqlDialect,
@@ -38672,138 +38738,6 @@ fn sql_quote_string_literal_for_dialect(
     }
 }
 
-fn format_clickhouse_param_value(
-    raw: &str,
-    ch_type: &str,
-    inside_parens: bool,
-) -> std::result::Result<String, String> {
-    let t = ch_type.trim();
-    let t_low = t.to_ascii_lowercase();
-    if let Some(inner) = t
-        .strip_prefix("Nullable(")
-        .or_else(|| t.strip_prefix("nullable("))
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        if raw == "\\N" || raw.eq_ignore_ascii_case("null") {
-            return Ok("NULL".into());
-        }
-        return format_clickhouse_param_value(raw, inner, inside_parens);
-    }
-    if let Some(inner) = t
-        .strip_prefix("LowCardinality(")
-        .or_else(|| t.strip_prefix("lowcardinality("))
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return format_clickhouse_param_value(raw, inner, inside_parens);
-    }
-    if let Some(inner) = t
-        .strip_prefix("Array(")
-        .or_else(|| t.strip_prefix("array("))
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let trimmed = raw.trim();
-        let elems: Vec<String> = if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let parsed = json::parse(trimmed)
-                .map_err(|e| format!("invalid Array parameter '{raw}': {e}"))?;
-            let Some(arr) = parsed.as_array() else {
-                return Err(format!("invalid Array parameter '{raw}'"));
-            };
-            let mut out = Vec::with_capacity(arr.len());
-            for it in arr {
-                let s = match it {
-                    JsonValue::String(s) => s.clone(),
-                    JsonValue::Int(i) => i.to_string(),
-                    JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
-                    JsonValue::Bool(b) => b.to_string(),
-                    JsonValue::Null => "\\N".into(),
-                    o => o.to_canonical_string(),
-                };
-                out.push(format_clickhouse_param_value(&s, inner, false)?);
-            }
-            out
-        } else if trimmed.is_empty() {
-            Vec::new()
-        } else {
-            let mut out = Vec::new();
-            for part in trimmed.split(',') {
-                out.push(format_clickhouse_param_value(part.trim(), inner, false)?);
-            }
-            out
-        };
-        let body = elems.join(", ");
-        return Ok(if inside_parens {
-            body
-        } else {
-            format!("({body})")
-        });
-    }
-    match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
-            let v = raw
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
-            Ok(v.to_string())
-        }
-        "int128" | "int256" => {
-            let v = raw
-                .trim()
-                .parse::<i128>()
-                .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
-            Ok(crate::server::routes::wide_int_param_literal(v))
-        }
-        "uint8" | "uint16" | "uint32" | "uint64" => {
-            let v = raw
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
-            Ok(v.to_string())
-        }
-        "uint128" | "uint256" => {
-            let v = raw
-                .trim()
-                .parse::<u128>()
-                .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
-            Ok(crate::server::routes::wide_uint_param_literal(v))
-        }
-        "float32" | "float64" | "float" | "double" => {
-            let v = raw
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| format!("invalid float parameter value '{raw}' for type {ch_type}"))?;
-            Ok(format!("{v}"))
-        }
-        "bool" | "boolean" => match raw.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Ok("TRUE".into()),
-            "false" | "0" => Ok("FALSE".into()),
-            _ => Err(format!("invalid boolean parameter value '{raw}'")),
-        },
-        "identifier" => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || !trimmed
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-            {
-                return Err(format!("invalid Identifier parameter value '{raw}'"));
-            }
-            Ok(trimmed.to_string())
-        }
-        _ if t_low.starts_with("decimal") => {
-            let v = raw
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| format!("invalid decimal parameter value '{raw}'"))?;
-            Ok(format!("{v}"))
-        }
-        _ => Ok(sql_quote_string_literal(raw)),
-    }
-}
-
 fn extract_clickhouse_query_params(query: &str) -> BTreeMap<String, String> {
     let mut params = BTreeMap::new();
     for pair in query.split('&') {
@@ -38820,91 +38754,13 @@ fn extract_clickhouse_query_params(query: &str) -> BTreeMap<String, String> {
 }
 
 /// Safely substitute ClickHouse HTTP `{param:Type}` and `%(param)s` placeholders from `?param_*`
-/// query params ONLY outside SQL string literals & line comments (100% SQL-injection safe!).
+/// query params using the exact same ClickHouse TSV-unescaping and Array-literal rules as the
+/// single-node HTTP handler.
 fn substitute_clickhouse_params(
     sql: &str,
     params: &BTreeMap<String, String>,
 ) -> std::result::Result<String, String> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 64);
-    let mut i = 0usize;
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            while i < len && bytes[i] != b'\n' {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            let start = i;
-            let (next_i, _) = crate::query::lexer::scan_clickhouse_quoted_literal(sql, start, b);
-            out.push_str(&sql[start..next_i]);
-            i = next_i;
-            continue;
-        }
-        if b == b'{' {
-            let mut j = i + 1;
-            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            if j > i + 1 && j < len && bytes[j] == b':' {
-                let pname = &sql[i + 1..j];
-                let type_start = j + 1;
-                let mut k = type_start;
-                let mut paren_depth = 0usize;
-                while k < len {
-                    match bytes[k] {
-                        b'(' => paren_depth += 1,
-                        b')' => paren_depth = paren_depth.saturating_sub(1),
-                        b'}' if paren_depth == 0 => break,
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                if k < len && bytes[k] == b'}' && k > type_start {
-                    let ch_type = &sql[type_start..k];
-                    let raw = params
-                        .get(pname)
-                        .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                    let prev_is_lparen = out.trim_end().ends_with('(');
-                    let formatted = format_clickhouse_param_value(raw, ch_type, prev_is_lparen)?;
-                    out.push_str(&formatted);
-                    i = k + 1;
-                    continue;
-                }
-            }
-        }
-        if b == b'%' && i + 2 < len && bytes[i + 1] == b'(' {
-            let mut j = i + 2;
-            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            if j > i + 2
-                && j + 1 < len
-                && bytes[j] == b')'
-                && bytes[j + 1] == b's'
-                && (j + 2 == len
-                    || !(bytes[j + 2].is_ascii_alphanumeric() || bytes[j + 2] == b'_'))
-            {
-                let pname = &sql[i + 2..j];
-                let raw = params
-                    .get(pname)
-                    .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                out.push_str(&sql_quote_string_literal(raw));
-                i = j + 2;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Ok(out)
+    crate::server::routes::substitute_clickhouse_params(sql, params)
 }
 
 fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {

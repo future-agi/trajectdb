@@ -427,7 +427,7 @@ fn ch_http_post(addr: &str, sql: &str) -> (u16, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!(
-        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
+        "POST /?output_format_json_quote_64bit_integers=0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
         sql.len()
     );
     s.write_all(req.as_bytes()).unwrap();

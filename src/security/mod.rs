@@ -1077,6 +1077,20 @@ pub fn escape_csv_cell(v: &JsonValue) -> String {
     }
 }
 
+/// ClickHouse-compatible CSV cell encoding: emits `null_repr` (default `\N`) for `NULL`,
+/// keeps numeric and boolean values unquoted, and double-quotes strings so `NULL` (`\N`)
+/// and empty strings (`""`) stay distinguishable on round-trip.
+pub fn escape_clickhouse_csv_cell(v: &JsonValue, null_repr: &str) -> String {
+    match v {
+        JsonValue::Null => null_repr.to_string(),
+        JsonValue::Bool(b) => b.to_string(),
+        JsonValue::Int(i) => i.to_string(),
+        JsonValue::Float(f) => format!("{f}"),
+        JsonValue::String(x) => format!("\"{}\"", x.replace('"', "\"\"")),
+        other => format!("\"{}\"", other.to_canonical_string().replace('"', "\"\"")),
+    }
+}
+
 /// Parse one RFC 4180 CSV line into fields.
 pub fn parse_csv_line(line: &str) -> Vec<String> {
     let mut fields = Vec::new();

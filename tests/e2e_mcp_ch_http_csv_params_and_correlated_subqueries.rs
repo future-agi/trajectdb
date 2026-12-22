@@ -1,0 +1,1060 @@
+//! End-to-end integration tests for:
+//! 1. Coordinator MCP `tools/list` vs `tools/call` parity (admin and tenant-scoped keys) and
+//!    consistent HTTP POST JSON-RPC 2.0 transport documentation.
+//! 2. ClickHouse HTTP `FORMAT CSV` / `CSVWithNames` NULL (`\N` / `format_csv_null_representation`)
+//!    vs empty-string (`""`) encoding and round-trip parsing.
+//! 3. ClickHouse HTTP `param_*` TabSeparated unescaping (`\'`, `\\`, `\t`, `\n`, `\r`, `\0`).
+//! 4. ClickHouse HTTP `Array(T)` parameter rendering as `[...]` in function/expression positions
+//!    while preserving tuple/list syntax after `IN` / `NOT IN` / `GLOBAL IN`.
+//! 5. ClickHouse HTTP JSON formats `output_format_json_quote_64bit_integers` (default on, toggleable
+//!    on/off via query param or inline `SETTINGS`, leaving `/api/v1/query` untouched).
+//! 6. Equality-correlated `NOT EXISTS`, `EXISTS`, `IN`, and scalar subqueries over `spans`
+//!    decorrelating to linear `O(N)` execution with exact `LEFT JOIN` / `GROUP BY` parity.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+use trajectdb::cluster::sharding::ConsistentHashRing;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::engine::TrajectDb;
+use trajectdb::server::http::{HttpServerConfig, spawn_server_with_config};
+use trajectdb::{DbConfig, Span, SpanId, SpanKind, SpanStatus, TraceId};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_{prefix}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(rel) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&raw[i..i + rel])
+            .unwrap_or("0")
+            .split(';')
+            .next()
+            .unwrap_or("0")
+            .trim();
+        let Ok(sz) = usize::from_str_radix(size_str, 16) else {
+            break;
+        };
+        i += rel + 2;
+        if sz == 0 {
+            break;
+        }
+        let end = (i + sz).min(raw.len());
+        out.extend_from_slice(&raw[i..end]);
+        i = (end + 2).min(raw.len());
+    }
+    out
+}
+
+fn http_call(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(5))
+        .expect("connect tcp");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).unwrap();
+    }
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header separator");
+    let hdr_text = std::str::from_utf8(&raw[..split]).unwrap();
+    let status = hdr_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let is_chunked = hdr_text.lines().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    });
+    let body_bytes = if is_chunked {
+        decode_chunked_body(&raw[split + 4..])
+    } else {
+        raw[split + 4..].to_vec()
+    };
+    (status, String::from_utf8_lossy(&body_bytes).into_owned())
+}
+
+/// ClickHouse CSV row parser distinguishing unquoted `null_repr` (`None`) from quoted strings
+/// (`Some(...)`, including `""` -> `Some("")`) and unquoted scalars (`Some(...)`).
+fn parse_ch_csv_records(input: &str, null_repr: &str) -> Vec<Vec<Option<String>>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut chars = input.chars().peekable();
+    while chars.peek().is_some() {
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut val = String::new();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        val.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    val.push(c);
+                }
+            }
+            row.push(Some(val));
+            match chars.peek() {
+                Some(',') => {
+                    chars.next();
+                }
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    rows.push(std::mem::take(&mut row));
+                }
+                Some('\n') => {
+                    chars.next();
+                    rows.push(std::mem::take(&mut row));
+                }
+                _ => {}
+            }
+        } else {
+            let mut val = String::new();
+            let mut end_row = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    ',' => break,
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        end_row = true;
+                        break;
+                    }
+                    '\n' => {
+                        end_row = true;
+                        break;
+                    }
+                    other => val.push(other),
+                }
+            }
+            if val == null_repr {
+                row.push(None);
+            } else {
+                row.push(Some(val));
+            }
+            if end_row {
+                rows.push(std::mem::take(&mut row));
+            }
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+#[test]
+fn coordinator_mcp_tools_list_matches_callable_tools_with_admin_and_tenant_keys() {
+    let tmp = TempDirGuard::new("coord_mcp_parity");
+    let admin_key = "k_admin_coord_mcp";
+    let tenant_key = "k_tenant_a_coord_mcp";
+
+    let open_shard = |name: &str| {
+        let mut cfg = DbConfig::new(tmp.0.join(name));
+        cfg.api_keys = vec![admin_key.into()];
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(&format!("CREATE ROLE tenant_a_role API_KEY '{tenant_key}'"))
+            .unwrap();
+        db.query("GRANT SELECT ON spans TO tenant_a_role").unwrap();
+        db.query("GRANT SELECT, INSERT ON memories TO tenant_a_role")
+            .unwrap();
+        db.query(
+            "CREATE POLICY p_tenant_a ON spans FOR tenant_a_role USING (project_id = 'proj_a')",
+        )
+        .unwrap();
+        db.query(
+            "CREATE POLICY p_mem_a ON memories FOR tenant_a_role USING (project_id = 'proj_a')",
+        )
+        .unwrap();
+        spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).unwrap()
+    };
+
+    let s0 = open_shard("shard0");
+    let s1 = open_shard("shard1");
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec![format!("http://{}", s0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", s1.addr)]);
+
+    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0");
+    let admin_hash = trajectdb::crypto::blake3::hash(admin_key.as_bytes());
+    let tenant_hash = trajectdb::crypto::blake3::hash(tenant_key.as_bytes());
+    ccfg.api_key_hashes = vec![admin_hash, tenant_hash];
+    ccfg.admin_api_key_hashes = vec![admin_hash];
+    let coord = spawn_coordinator_with_config(ring, ccfg).unwrap();
+
+    // Seed spans for two different tenants through the coordinator.
+    let batch = r#"[
+        {"trace_id":"00000000000000000000000000000011","span_id":"0000000000000011","name":"tool_a","kind":"MCP","tool_name":"search_a","duration_ms":12.0,"cost_usd":0.01,"attributes":{"project_id":"proj_a"}},
+        {"trace_id":"00000000000000000000000000000022","span_id":"0000000000000022","name":"tool_b","kind":"MCP","tool_name":"search_b","duration_ms":18.0,"cost_usd":0.02,"attributes":{"project_id":"proj_b"}}
+    ]"#;
+    let (st, resp) = http_call(
+        &coord.addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[("Authorization", &format!("Bearer {admin_key}"))],
+        batch.as_bytes(),
+    );
+    assert!((200..300).contains(&st), "seed spans failed: {st} {resp}");
+
+    // 1. Coordinator `tools/list` advertises ONLY callable tools.
+    let list_req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    let (st, body) = http_call(
+        &coord.addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &format!("Bearer {admin_key}"))],
+        list_req,
+    );
+    assert_eq!(st, 200, "tools/list failed: {body}");
+    let list_json = json::parse(&body).unwrap();
+    let tools = list_json
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .expect("result.tools array");
+    let tool_names: Vec<String> = tools
+        .iter()
+        .map(|t| t.get("name").unwrap().as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        tool_names.len(),
+        5,
+        "coordinator tools/list must advertise exact 5 implemented tools: {tool_names:?}"
+    );
+    for expected in [
+        "trajectdb_query_sql",
+        "trajectdb_recall_memory",
+        "trajectdb_store_memory",
+        "trajectdb_mcp_tool_analytics",
+        "trajectdb_mine_rl",
+    ] {
+        assert!(
+            tool_names.iter().any(|n| n == expected),
+            "missing expected coordinator tool {expected}: {tool_names:?}"
+        );
+    }
+
+    let minimal_args_for = |name: &str, tenant_scoped: bool| -> String {
+        match name {
+            "trajectdb_query_sql" => {
+                r#"{"query":"SELECT name, tool_name FROM spans ORDER BY name"}"#.into()
+            }
+            "trajectdb_mcp_tool_analytics" => r#"{"min_calls":1,"limit":10}"#.into(),
+            "trajectdb_store_memory" => {
+                if tenant_scoped {
+                    r#"{"user_id":"alice","content":"tenant a note","tier":"EPISODIC","attributes":{"project_id":"proj_a"}}"#.into()
+                } else {
+                    r#"{"user_id":"alice","content":"admin note","tier":"EPISODIC"}"#.into()
+                }
+            }
+            "trajectdb_recall_memory" => r#"{"user_id":"alice","query":"note","limit":5}"#.into(),
+            "trajectdb_mine_rl" => r#"{"mode":"dpo","min_margin":0.1}"#.into(),
+            other => panic!("unexpected tool in coordinator tools/list: {other}"),
+        }
+    };
+
+    // 2. Every listed tool succeeds with admin key (zero -32601, isError == false).
+    for (idx, name) in tool_names.iter().enumerate() {
+        let args = minimal_args_for(name, false);
+        let call_body = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#,
+            idx + 10
+        );
+        let (st, resp) = http_call(
+            &coord.addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &format!("Bearer {admin_key}"))],
+            call_body.as_bytes(),
+        );
+        assert_eq!(st, 200, "admin tools/call {name} HTTP {st}: {resp}");
+        let parsed = json::parse(&resp).unwrap();
+        assert!(
+            parsed.get("error").is_none(),
+            "admin tools/call {name} returned JSON-RPC error: {resp}"
+        );
+        assert_eq!(
+            parsed
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(|v| v.as_bool()),
+            Some(false),
+            "admin tools/call {name} failed: {resp}"
+        );
+    }
+
+    // 3. Every listed tool on tenant-scoped key produces ZERO -32601 unknown-tool errors and
+    //    enforces strict tenant RLS & RBAC.
+    for (idx, name) in tool_names.iter().enumerate() {
+        let args = minimal_args_for(name, true);
+        let call_body = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#,
+            idx + 100
+        );
+        let (st, resp) = http_call(
+            &coord.addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &format!("Bearer {tenant_key}"))],
+            call_body.as_bytes(),
+        );
+        assert_eq!(st, 200, "tenant tools/call {name} HTTP {st}: {resp}");
+        let parsed = json::parse(&resp).unwrap();
+        assert!(
+            parsed.get("error").is_none(),
+            "tenant tools/call {name} must not return -32601 JSON-RPC error: {resp}"
+        );
+        let is_err = parsed
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool())
+            .unwrap();
+        let text = parsed
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|o| o.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        match name.as_str() {
+            "trajectdb_query_sql" | "trajectdb_mcp_tool_analytics" => {
+                assert!(!is_err, "tenant {name} should succeed: {resp}");
+                assert!(text.contains("search_a"), "tenant {name} missing proj_a row: {text}");
+                assert!(
+                    !text.contains("search_b"),
+                    "tenant {name} leaked proj_b row: {text}"
+                );
+            }
+            "trajectdb_store_memory" => {
+                assert!(!is_err, "tenant store_memory in own scope should succeed: {resp}");
+            }
+            "trajectdb_recall_memory" | "trajectdb_mine_rl" => {
+                assert!(
+                    is_err,
+                    "admin-only tool {name} must fail-closed for tenant-scoped key: {resp}"
+                );
+            }
+            other => panic!("unexpected tool {other}"),
+        }
+    }
+
+    // 4. Unlisted single-node tool returns JSON-RPC -32601.
+    let (st, resp) = http_call(
+        &coord.addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &format!("Bearer {admin_key}"))],
+        br#"{"jsonrpc":"2.0","id":999,"method":"tools/call","params":{"name":"verify_compliance","arguments":{}}}"#,
+    );
+    assert_eq!(st, 200);
+    let err_doc = json::parse(&resp).unwrap();
+    assert_eq!(
+        err_doc
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_i64()),
+        Some(-32601),
+        "unlisted tool must return -32601: {resp}"
+    );
+
+    // 5. Docs consistency: deploy guide and MCP reference both describe plain JSON-RPC POST
+    //    with zero conflicting "Streamable HTTP" transport claims.
+    let deploy_doc = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/DEPLOY_ANY_CLOUD.md"
+    ))
+    .unwrap();
+    let mcp_doc = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/reference/mcp.md"
+    ))
+    .unwrap();
+    assert!(
+        !deploy_doc.contains("Streamable HTTP"),
+        "docs/DEPLOY_ANY_CLOUD.md must not claim Streamable HTTP"
+    );
+    assert!(
+        !mcp_doc.contains("Streamable HTTP"),
+        "docs/reference/mcp.md must not claim Streamable HTTP"
+    );
+    assert!(
+        deploy_doc.contains("JSON-RPC 2.0 over HTTP POST"),
+        "docs/DEPLOY_ANY_CLOUD.md should document JSON-RPC 2.0 over HTTP POST"
+    );
+
+    coord.stop();
+    s0.stop();
+    s1.stop();
+}
+
+#[test]
+fn clickhouse_http_csv_distinguishes_null_and_empty_string() {
+    let tmp = TempDirGuard::new("ch_http_csv_null");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    db.query("CREATE TABLE t_csv (id Int64, s Nullable(String), n Nullable(Int64)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_csv VALUES (1, NULL, NULL), (2, '', 0), (3, 'x', 5), (4, 'a,\"b\"\nc', 9)")
+        .unwrap();
+    let srv = spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).unwrap();
+
+    // 1. FORMAT CSV exact bytes for rows 1..=3.
+    let (st, csv) = http_call(
+        &srv.addr,
+        "POST",
+        "/",
+        &[],
+        b"SELECT id, s, n FROM t_csv WHERE id <= 3 ORDER BY id ASC FORMAT CSV",
+    );
+    assert_eq!(st, 200, "CSV failed: {csv}");
+    assert_eq!(csv, "1,\\N,\\N\n2,\"\",0\n3,\"x\",5\n");
+
+    // 2. FORMAT CSVWithNames exact bytes.
+    let (st, csv_names) = http_call(
+        &srv.addr,
+        "POST",
+        "/",
+        &[],
+        b"SELECT id, s, n FROM t_csv WHERE id <= 3 ORDER BY id ASC FORMAT CSVWithNames",
+    );
+    assert_eq!(st, 200, "CSVWithNames failed: {csv_names}");
+    assert_eq!(csv_names, "id,s,n\n1,\\N,\\N\n2,\"\",0\n3,\"x\",5\n");
+
+    // 3. Round-trip parse including embedded comma, double-quote, and newline.
+    let (st, csv_all) = http_call(
+        &srv.addr,
+        "POST",
+        "/",
+        &[],
+        b"SELECT id, s, n FROM t_csv ORDER BY id ASC FORMAT CSV",
+    );
+    assert_eq!(st, 200, "CSV all failed: {csv_all}");
+    let parsed = parse_ch_csv_records(&csv_all, "\\N");
+    assert_eq!(
+        parsed,
+        vec![
+            vec![Some("1".into()), None, None],
+            vec![Some("2".into()), Some(String::new()), Some("0".into())],
+            vec![Some("3".into()), Some("x".into()), Some("5".into())],
+            vec![Some("4".into()), Some("a,\"b\"\nc".into()), Some("9".into())],
+        ]
+    );
+
+    // 4. Custom `format_csv_null_representation` query parameter.
+    let (st, csv_custom_null) = http_call(
+        &srv.addr,
+        "POST",
+        "/?format_csv_null_representation=NULL",
+        &[],
+        b"SELECT id, s, n FROM t_csv WHERE id <= 3 ORDER BY id ASC FORMAT CSV",
+    );
+    assert_eq!(st, 200, "custom null repr CSV failed: {csv_custom_null}");
+    assert_eq!(csv_custom_null, "1,NULL,NULL\n2,\"\",0\n3,\"x\",5\n");
+    let parsed_custom = parse_ch_csv_records(&csv_custom_null, "NULL");
+    assert_eq!(parsed_custom[0], vec![Some("1".into()), None, None]);
+    assert_eq!(
+        parsed_custom[1],
+        vec![Some("2".into()), Some(String::new()), Some("0".into())]
+    );
+
+    // 5. Coordinator FORMAT CSV & CSVWithNames parity.
+    let mut ring = ConsistentHashRing::new(32);
+    ring.add_shard(0, vec![format!("http://{}", srv.addr)]);
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let (st, coord_csv) = http_call(
+        &coord.addr,
+        "POST",
+        "/",
+        &[],
+        b"SELECT id, s, n FROM t_csv WHERE id <= 3 ORDER BY id ASC FORMAT CSVWithNames",
+    );
+    assert_eq!(st, 200, "coordinator CSVWithNames failed: {coord_csv}");
+    assert_eq!(coord_csv, "id,s,n\n1,\\N,\\N\n2,\"\",0\n3,\"x\",5\n");
+
+    coord.stop();
+    srv.stop();
+}
+
+#[test]
+fn clickhouse_http_param_tsv_unescaping_and_array_literals() {
+    let tmp = TempDirGuard::new("ch_http_params_arr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    db.query("CREATE TABLE pt (id UInt32, s String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    // Insert rows via standard SQL containing plain, apostrophe, backslash, tab, newline, CR.
+    db.query("INSERT INTO pt VALUES (1, 'plain')").unwrap();
+    db.query("INSERT INTO pt VALUES (2, 'it''s')").unwrap();
+    db.query("INSERT INTO pt VALUES (3, 'back\\slash')").unwrap();
+    db.query("INSERT INTO pt VALUES (4, 'a\tb')").unwrap();
+    db.query("INSERT INTO pt VALUES (5, 'a\nb')").unwrap();
+    db.query("INSERT INTO pt VALUES (6, 'a\rb')").unwrap();
+
+    let srv = spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let mut ring = ConsistentHashRing::new(32);
+    ring.add_shard(0, vec![format!("http://{}", srv.addr)]);
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+    // Part A: ClickHouse HTTP `param_*` TSV unescaping on both standalone and coordinator.
+    // Wire-encoded values (URL-encoded ClickHouse TSV escaped strings):
+    //   plain      -> plain
+    //   it\'s      -> it%5C%27s
+    //   back\\slash-> back%5C%5Cslash
+    //   a\tb       -> a%5Ctb
+    //   a\nb       -> a%5Cnb
+    //   a\rb       -> a%5Crb
+    let cases = [
+        ("plain", "1"),
+        ("it%5C%27s", "2"),
+        ("back%5C%5Cslash", "3"),
+        ("a%5Ctb", "4"),
+        ("a%5Cnb", "5"),
+        ("a%5Crb", "6"),
+    ];
+    for target_addr in [&srv.addr, &coord.addr] {
+        for (encoded_wire, want_id) in cases {
+            let path = format!("/?param_v={encoded_wire}");
+            let (st, body) = http_call(
+                target_addr,
+                "POST",
+                &path,
+                &[],
+                b"SELECT id FROM pt WHERE s = {v:String} FORMAT TabSeparated",
+            );
+            assert_eq!(st, 200, "param_v={encoded_wire} on {target_addr} failed: {body}");
+            assert_eq!(
+                body.trim(),
+                want_id,
+                "param_v={encoded_wire} on {target_addr} expected id {want_id}, got {body:?}"
+            );
+        }
+        // Non-matching control must return empty.
+        let (st, empty) = http_call(
+            target_addr,
+            "POST",
+            "/?param_v=no%5C%27match",
+            &[],
+            b"SELECT id FROM pt WHERE s = {v:String} FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200);
+        assert!(empty.trim().is_empty(), "non-matching control returned: {empty:?}");
+
+        // SQL-injection attempt stays safely quoted as data.
+        let (st, sqli_body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_v=it%5C%27s%20OR%201%3D1--",
+            &[],
+            b"SELECT id FROM pt WHERE s = {v:String} FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200);
+        assert!(sqli_body.trim().is_empty(), "SQLi payload must match 0 rows: {sqli_body:?}");
+
+        // Nullable(String) preserves `\N` as SQL NULL.
+        let (st, null_body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_v=%5CN",
+            &[],
+            b"SELECT {v:Nullable(String)} IS NULL FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "Nullable \\N failed: {null_body}");
+        assert!(
+            matches!(null_body.trim(), "1" | "true"),
+            "Nullable \\N must bind as NULL, got {null_body:?}"
+        );
+    }
+
+    // Part B: `Array(T)` parameters render as array literal `[...]` in functions/expressions
+    // while keeping tuple/list syntax after `IN` / `NOT IN` / `GLOBAL IN`.
+    for target_addr in [&srv.addr, &coord.addr] {
+        let (st, body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_p=%5B1,2%5D",
+            &[],
+            b"SELECT count() FROM pt WHERE has({p:Array(UInt32)}, id) FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "has(Array) failed on {target_addr}: {body}");
+        assert_eq!(body.trim(), "2", "has([1,2], id) count on {target_addr}");
+
+        let (st, body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_p=%5B1,2,3%5D",
+            &[],
+            b"SELECT arraySum({p:Array(Int64)}) FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "arraySum(Array) failed on {target_addr}: {body}");
+        assert_eq!(body.trim(), "6", "arraySum([1,2,3]) on {target_addr}");
+
+        let (st, body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_p=%5B10,20%5D",
+            &[],
+            b"SELECT length({p:Array(Int64)}) FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "length(Array) failed on {target_addr}: {body}");
+        assert_eq!(body.trim(), "2", "length([10,20]) on {target_addr}");
+
+        let (st, body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_p=%5B7,8,9%5D",
+            &[],
+            b"SELECT arrayJoin({p:Array(Int64)}) AS x ORDER BY x ASC FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "arrayJoin(Array) failed on {target_addr}: {body}");
+        assert_eq!(body, "7\n8\n9\n", "arrayJoin([7,8,9]) on {target_addr}");
+
+        let (st, body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_p=%5B1,3%5D",
+            &[],
+            b"SELECT id FROM pt WHERE id IN {p:Array(UInt32)} ORDER BY id ASC FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "id IN Array failed on {target_addr}: {body}");
+        assert_eq!(body, "1\n3\n", "id IN [1,3] on {target_addr}");
+
+        let (st, body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_p=%5B2,4%5D",
+            &[],
+            b"SELECT id FROM pt WHERE id IN ({p:Array(UInt32)}) ORDER BY id ASC FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "id IN (Array) failed on {target_addr}: {body}");
+        assert_eq!(body, "2\n4\n", "id IN ([2,4]) on {target_addr}");
+
+        let (st, body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_p=%5B1,2,3,4%5D",
+            &[],
+            b"SELECT id FROM pt WHERE id NOT IN {p:Array(UInt32)} ORDER BY id ASC FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "id NOT IN Array failed on {target_addr}: {body}");
+        assert_eq!(body, "5\n6\n", "id NOT IN [1,2,3,4] on {target_addr}");
+
+        let (st, body) = http_call(
+            target_addr,
+            "POST",
+            "/?param_p=%5B%5D",
+            &[],
+            b"SELECT length({p:Array(Int64)}) FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "empty array length failed on {target_addr}: {body}");
+        assert_eq!(body.trim(), "0");
+    }
+
+    coord.stop();
+    srv.stop();
+}
+
+#[test]
+fn clickhouse_http_json_quotes_64bit_integers_by_default_and_honours_setting() {
+    let tmp = TempDirGuard::new("ch_http_quote64");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    db.query("CREATE TABLE i64_tbl (id Int32, v Int64, u UInt64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO i64_tbl VALUES \
+         (1, 9007199254740993, 9007199254740993), \
+         (2, -9007199254740995, 42), \
+         (3, 1234567890123456789, 1234567890123456789)",
+    )
+    .unwrap();
+    let srv = spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let mut ring = ConsistentHashRing::new(32);
+    ring.add_shard(0, vec![format!("http://{}", srv.addr)]);
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+    let expected_v = [
+        (1i64, 9007199254740993i64, "9007199254740993"),
+        (2, -9007199254740995, "-9007199254740995"),
+        (3, 1234567890123456789, "1234567890123456789"),
+    ];
+
+    for target_addr in [&srv.addr, &coord.addr] {
+        for (path, want_quoted) in [
+            ("/", true),
+            ("/?output_format_json_quote_64bit_integers=1", true),
+            ("/?output_format_json_quote_64bit_integers=0", false),
+        ] {
+            // 1. FORMAT JSON
+            let (st, body) = http_call(
+                target_addr,
+                "POST",
+                path,
+                &[],
+                b"SELECT id, v, u FROM i64_tbl ORDER BY id ASC FORMAT JSON",
+            );
+            assert_eq!(st, 200, "JSON {path} on {target_addr} failed: {body}");
+            let doc = json::parse(&body).unwrap();
+            let rows = doc.get("data").unwrap().as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            for (row, &(exp_id, exp_i, exp_s)) in rows.iter().zip(&expected_v) {
+                // Int32 stays bare JSON integer regardless of 64-bit quoting.
+                assert_eq!(row.get("id"), Some(&JsonValue::Int(exp_id)));
+                if want_quoted {
+                    assert_eq!(
+                        row.get("v"),
+                        Some(&JsonValue::String(exp_s.into())),
+                        "FORMAT JSON {path} on {target_addr} must quote Int64: {body}"
+                    );
+                    assert!(
+                        matches!(row.get("u"), Some(JsonValue::String(_))),
+                        "FORMAT JSON {path} on {target_addr} must quote UInt64: {body}"
+                    );
+                } else {
+                    assert_eq!(
+                        row.get("v"),
+                        Some(&JsonValue::Int(exp_i)),
+                        "FORMAT JSON {path} on {target_addr} must emit bare Int64: {body}"
+                    );
+                    assert!(
+                        matches!(row.get("u"), Some(JsonValue::Int(_))),
+                        "FORMAT JSON {path} on {target_addr} must emit bare UInt64: {body}"
+                    );
+                }
+            }
+
+            // 2. FORMAT JSONEachRow
+            let (st, body) = http_call(
+                target_addr,
+                "POST",
+                path,
+                &[],
+                b"SELECT id, v FROM i64_tbl ORDER BY id ASC FORMAT JSONEachRow",
+            );
+            assert_eq!(st, 200, "JSONEachRow {path} on {target_addr} failed: {body}");
+            let lines: Vec<&str> = body.lines().collect();
+            assert_eq!(lines.len(), 3);
+            for (line, &(exp_id, exp_i, exp_s)) in lines.iter().zip(&expected_v) {
+                let obj = json::parse(line).unwrap();
+                assert_eq!(obj.get("id"), Some(&JsonValue::Int(exp_id)));
+                if want_quoted {
+                    assert_eq!(obj.get("v"), Some(&JsonValue::String(exp_s.into())));
+                    assert!(line.contains(&format!("\"{exp_s}\"")), "raw bytes: {line}");
+                } else {
+                    assert_eq!(obj.get("v"), Some(&JsonValue::Int(exp_i)));
+                    assert!(!line.contains(&format!("\"{exp_s}\"")), "raw bytes: {line}");
+                }
+            }
+
+            // 3. FORMAT JSONCompactEachRow
+            let (st, body) = http_call(
+                target_addr,
+                "POST",
+                path,
+                &[],
+                b"SELECT id, v FROM i64_tbl ORDER BY id ASC FORMAT JSONCompactEachRow",
+            );
+            assert_eq!(st, 200, "JSONCompactEachRow {path} on {target_addr} failed: {body}");
+            let lines: Vec<&str> = body.lines().collect();
+            assert_eq!(lines.len(), 3);
+            for (line, &(exp_id, exp_i, exp_s)) in lines.iter().zip(&expected_v) {
+                let arr = json::parse(line).unwrap();
+                let elems = arr.as_array().unwrap();
+                assert_eq!(elems[0], JsonValue::Int(exp_id));
+                if want_quoted {
+                    assert_eq!(elems[1], JsonValue::String(exp_s.into()));
+                } else {
+                    assert_eq!(elems[1], JsonValue::Int(exp_i));
+                }
+            }
+
+            // 4. FORMAT JSONCompact
+            let (st, body) = http_call(
+                target_addr,
+                "POST",
+                path,
+                &[],
+                b"SELECT id, v FROM i64_tbl ORDER BY id ASC FORMAT JSONCompact",
+            );
+            assert_eq!(st, 200, "JSONCompact {path} on {target_addr} failed: {body}");
+            let doc = json::parse(&body).unwrap();
+            let rows = doc.get("data").unwrap().as_array().unwrap();
+            for (row, &(exp_id, exp_i, exp_s)) in rows.iter().zip(&expected_v) {
+                let elems = row.as_array().unwrap();
+                assert_eq!(elems[0], JsonValue::Int(exp_id));
+                if want_quoted {
+                    assert_eq!(elems[1], JsonValue::String(exp_s.into()));
+                } else {
+                    assert_eq!(elems[1], JsonValue::Int(exp_i));
+                }
+            }
+        }
+    }
+
+    // Inline SETTINGS override works too.
+    let (st, body) = http_call(
+        &srv.addr,
+        "POST",
+        "/",
+        &[],
+        b"SELECT id, v FROM i64_tbl WHERE id = 1 FORMAT JSONEachRow SETTINGS output_format_json_quote_64bit_integers = 0",
+    );
+    assert_eq!(st, 200, "inline SETTINGS failed: {body}");
+    let obj = json::parse(body.trim()).unwrap();
+    assert_eq!(obj.get("v"), Some(&JsonValue::Int(9007199254740993)));
+
+    // Native REST `/api/v1/query` MUST remain unquoted JSON integers.
+    let (st, rest_body) = http_call(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        br#"{"query":"SELECT id, v FROM i64_tbl WHERE id = 1"}"#,
+    );
+    assert_eq!(st, 200, "REST /api/v1/query failed: {rest_body}");
+    let rest_doc = json::parse(&rest_body).unwrap();
+    let rest_row = &rest_doc.get("rows").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        rest_row.get("v"),
+        Some(&JsonValue::Int(9007199254740993)),
+        "/api/v1/query must keep numeric Int64 values untouched: {rest_body}"
+    );
+
+    coord.stop();
+    srv.stop();
+}
+
+#[test]
+fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
+    let tmp = TempDirGuard::new("corr_spans_decorr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    // Seed an 8,000-span tree (1,000 traces x 8 spans: 1 root + 3 mid + 4 leaf spans)
+    // and check N = 1000, 2000, 4000, 8000 via trace_id prefix filtering + full table.
+    let mut batch = Vec::with_capacity(8_000);
+    for t in 0u64..1_000 {
+        let tid = TraceId::from_hex(&format!("{:032x}", t + 1)).unwrap();
+        let sid = |local: u64| {
+            SpanId::from_hex(&format!("{:016x}", (t + 1) * 16 + local)).unwrap()
+        };
+        let root_id = sid(1);
+        let mid_ids = [sid(2), sid(3), sid(4)];
+        let leaf_ids = [sid(5), sid(6), sid(7), sid(8)];
+
+        let make_span = |span_id: SpanId, parent: Option<SpanId>, dur_ms: u64, bucket: u64| Span {
+            trace_id: tid,
+            span_id,
+            parent_span_id: parent,
+            name: format!("span_{bucket}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000 + dur_ms * 1_000_000,
+            end_ns: 1_700_000_000_000_000_000 + (dur_ms + 10) * 1_000_000,
+            model: format!("m{}", bucket % 4),
+            user_id: format!("u{}", t / 125), // 8 buckets of 1000 spans each
+            ..Span::default()
+        };
+
+        batch.push(make_span(root_id, None, 10, t));
+        for (i, &mid) in mid_ids.iter().enumerate() {
+            batch.push(make_span(mid, Some(root_id), 20 + i as u64, t));
+        }
+        // mid_ids[0] has 2 leaves, mid_ids[1] has 2 leaves, mid_ids[2] has 0 leaves (5 leaves/trace total).
+        batch.push(make_span(leaf_ids[0], Some(mid_ids[0]), 30, t));
+        batch.push(make_span(leaf_ids[1], Some(mid_ids[0]), 31, t));
+        batch.push(make_span(leaf_ids[2], Some(mid_ids[1]), 32, t));
+        batch.push(make_span(leaf_ids[3], Some(mid_ids[1]), 33, t));
+    }
+    db.ingest_spans(batch).unwrap();
+
+    // Check N = 1000, 2000, 4000, 8000: exact parity vs LEFT JOIN / GROUP BY AND fast linear time.
+    for (label, user_filter, expected_total, expected_leaves) in [
+        ("N=1000", "u0", 1_000i64, 625i64),
+        ("N=2000", "u0','u1", 2_000, 1_250),
+        ("N=4000", "u0','u1','u2','u3", 4_000, 2_500),
+        (
+            "N=8000",
+            "u0','u1','u2','u3','u4','u5','u6','u7",
+            8_000,
+            5_000,
+        ),
+    ] {
+        // 1. Correlated NOT EXISTS vs LEFT JOIN ... IS NULL control.
+        let not_exists_sql = format!(
+            "SELECT COUNT(*) FROM spans s \
+             WHERE s.user_id IN ('{user_filter}') \
+               AND NOT EXISTS (SELECT 1 FROM spans c WHERE c.parent_span_id = s.span_id)"
+        );
+        let left_join_sql = format!(
+            "SELECT COUNT(*) FROM spans s \
+             LEFT JOIN spans c ON c.parent_span_id = s.span_id \
+             WHERE s.user_id IN ('{user_filter}') AND c.span_id IS NULL"
+        );
+        let t0 = Instant::now();
+        let ne_res = db.query(&not_exists_sql).unwrap();
+        let ne_elapsed = t0.elapsed();
+        let lj_res = db.query(&left_join_sql).unwrap();
+        assert_eq!(
+            ne_res.rows[0][0].as_i64(),
+            Some(expected_leaves),
+            "{label} NOT EXISTS count mismatch"
+        );
+        assert_eq!(
+            ne_res.rows, lj_res.rows,
+            "{label} NOT EXISTS must equal LEFT JOIN control"
+        );
+        assert!(
+            ne_elapsed < Duration::from_secs(3),
+            "{label} NOT EXISTS took {ne_elapsed:?} (expected linear sub-second decorrelation)"
+        );
+
+        // 2. Correlated scalar COUNT(*) subquery in SELECT vs GROUP BY control.
+        let scalar_sql = format!(
+            "SELECT s.span_id, (SELECT COUNT(*) FROM spans c WHERE c.parent_span_id = s.span_id) AS child_cnt \
+             FROM spans s \
+             WHERE s.user_id IN ('{user_filter}') \
+             ORDER BY s.span_id ASC"
+        );
+        let t1 = Instant::now();
+        let sc_res = db.query(&scalar_sql).unwrap();
+        let sc_elapsed = t1.elapsed();
+        assert_eq!(sc_res.rows.len() as i64, expected_total);
+        let zero_cnt = sc_res
+            .rows
+            .iter()
+            .filter(|r| r[1].as_i64() == Some(0))
+            .count() as i64;
+        let two_cnt = sc_res
+            .rows
+            .iter()
+            .filter(|r| r[1].as_i64() == Some(2))
+            .count() as i64;
+        let three_cnt = sc_res
+            .rows
+            .iter()
+            .filter(|r| r[1].as_i64() == Some(3))
+            .count() as i64;
+        assert_eq!(zero_cnt, expected_leaves, "{label} leaves with 0 children");
+        assert_eq!(two_cnt, expected_total / 4, "{label} mids with 2 children");
+        assert_eq!(three_cnt, expected_total / 8, "{label} roots with 3 children");
+        assert!(
+            sc_elapsed < Duration::from_secs(3),
+            "{label} correlated scalar COUNT(*) took {sc_elapsed:?} (expected linear decorrelation)"
+        );
+    }
+
+    // 3. Exact row-by-row parity between correlated NOT EXISTS and LEFT JOIN IS NULL on a subset.
+    let ne_rows = db
+        .query(
+            "SELECT s.span_id FROM spans s \
+             WHERE s.user_id = 'u0' \
+               AND NOT EXISTS (SELECT 1 FROM spans c WHERE c.parent_span_id = s.span_id) \
+             ORDER BY s.span_id ASC",
+        )
+        .unwrap();
+    let lj_rows = db
+        .query(
+            "SELECT s.span_id FROM spans s \
+             LEFT JOIN spans c ON c.parent_span_id = s.span_id \
+             WHERE s.user_id = 'u0' AND c.span_id IS NULL \
+             ORDER BY s.span_id ASC",
+        )
+        .unwrap();
+    assert_eq!(ne_rows.rows, lj_rows.rows);
+
+    // 4. Correlated scalar subquery inside WHERE (`(SELECT COUNT(*) ...) = 0`) + EXISTS.
+    let where_scalar = db
+        .query(
+            "SELECT COUNT(*) FROM spans s \
+             WHERE s.user_id = 'u0' \
+               AND (SELECT COUNT(*) FROM spans c WHERE c.parent_span_id = s.span_id) = 0",
+        )
+        .unwrap();
+    assert_eq!(where_scalar.rows[0][0].as_i64(), Some(625));
+
+    let exists_res = db
+        .query(
+            "SELECT COUNT(*) FROM spans s \
+             WHERE s.user_id = 'u0' \
+               AND EXISTS (SELECT 1 FROM spans c WHERE c.parent_span_id = s.span_id)",
+        )
+        .unwrap();
+    assert_eq!(exists_res.rows[0][0].as_i64(), Some(375));
+
+    // 5. Non-aggregate correlated scalar subquery returns error ONLY when a matched key has >1 row.
+    let err_res = db.query(
+        "SELECT s.span_id, (SELECT c.span_id FROM spans c WHERE c.parent_span_id = s.span_id) AS only_child \
+         FROM spans s WHERE s.user_id = 'u0'",
+    );
+    assert!(
+        err_res.is_err(),
+        "non-aggregate correlated scalar subquery with multiple children must error"
+    );
+
+    // Non-aggregate correlated scalar subquery with unique match (child -> parent lookup) succeeds!
+    let parent_name_res = db
+        .query(
+            "SELECT s.span_id, (SELECT p.name FROM spans p WHERE p.span_id = s.parent_span_id) AS pname \
+             FROM spans s WHERE s.user_id = 'u0' AND s.parent_span_id IS NULL LIMIT 5",
+        )
+        .unwrap();
+    assert_eq!(parent_name_res.rows.len(), 5);
+    assert!(parent_name_res.rows.iter().all(|r| r[1] == JsonValue::Null));
+}

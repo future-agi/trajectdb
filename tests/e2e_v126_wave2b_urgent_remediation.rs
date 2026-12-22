@@ -1366,7 +1366,7 @@ fn tra21_clickhouse_string_and_like_escapes_tcp_http_vs_pgwire_standard() {
         );
     }
 
-    // 5. Parameter substitution backslash SQL-injection defense under ClickHouse dialect!
+    // 5. Parameter substitution TSV unescaping + backslash SQL-injection defense under ClickHouse dialect!
     let (st_p, body_p) = send_http(
         &http.addr,
         "GET",
@@ -1374,7 +1374,7 @@ fn tra21_clickhouse_string_and_like_escapes_tcp_http_vs_pgwire_standard() {
         &[],
         b"",
     );
-    assert_eq!(st_p, 200, "CH HTTP param backslash escaping failed: {body_p}");
+    assert_eq!(st_p, 200, "CH HTTP param TSV unescaping failed: {body_p}");
     let jp = json::parse(&body_p).unwrap();
     assert_eq!(
         jp.get("data")
@@ -1383,8 +1383,27 @@ fn tra21_clickhouse_string_and_like_escapes_tcp_http_vs_pgwire_standard() {
             .and_then(|r| r.as_array())
             .and_then(|c| c.first())
             .and_then(|v| v.as_str()),
+        Some("foo' OR 1=1--"),
+        "CH HTTP param must unescape TSV \\' safely without SQL injection"
+    );
+    let (st_p2, body_p2) = send_http(
+        &http.addr,
+        "GET",
+        "/?query=SELECT%20%7Bs%3AString%7D%20FORMAT%20JSONCompact&param_s=foo%5C%5C%5C%27%20OR%201%3D1--",
+        &[],
+        b"",
+    );
+    assert_eq!(st_p2, 200, "CH HTTP param literal backslash+quote failed: {body_p2}");
+    let jp2 = json::parse(&body_p2).unwrap();
+    assert_eq!(
+        jp2.get("data")
+            .and_then(|v| v.as_array())
+            .and_then(|r| r.first())
+            .and_then(|r| r.as_array())
+            .and_then(|c| c.first())
+            .and_then(|v| v.as_str()),
         Some(r"foo\' OR 1=1--"),
-        "CH HTTP param must preserve exact backslash+quote without SQL injection"
+        "CH HTTP param must preserve TSV-escaped backslash+quote without SQL injection"
     );
 
     // 6. PGwire (:5432) MUST keep `standard_conforming_strings`:

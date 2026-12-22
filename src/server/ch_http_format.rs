@@ -105,9 +105,159 @@ fn escape_tsv(s: &str) -> String {
     out
 }
 
-fn typed_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
+/// Unwrap `Nullable(...)` and `LowCardinality(...)` wrappers around a ClickHouse type name.
+fn unwrap_ch_nullable_lc(mut ty: &str) -> &str {
+    for _ in 0..16 {
+        let trimmed = ty.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("Nullable(")
+            .or_else(|| trimmed.strip_prefix("nullable("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            ty = inner;
+            continue;
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix("LowCardinality(")
+            .or_else(|| trimmed.strip_prefix("lowcardinality("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            ty = inner;
+            continue;
+        }
+        return trimmed;
+    }
+    ty.trim()
+}
+
+/// Returns true when the unwrapped ClickHouse type is a 64-bit (or wider) integer type
+/// subject to `output_format_json_quote_64bit_integers`.
+pub(crate) fn is_ch_64bit_int_type(col_type: &str) -> bool {
+    matches!(
+        unwrap_ch_nullable_lc(col_type).to_ascii_lowercase().as_str(),
+        "int64" | "uint64" | "int128" | "uint128" | "int256" | "uint256"
+    )
+}
+
+/// Apply ClickHouse `output_format_json_quote_64bit_integers` to a JSON cell value.
+pub(crate) fn quote_64bit_json_value(
+    v: JsonValue,
+    col_type: Option<&str>,
+    quote_64bit: bool,
+) -> JsonValue {
+    if !quote_64bit {
+        return v;
+    }
+    let Some(ty) = col_type else {
+        return v;
+    };
+    let unwrapped = unwrap_ch_nullable_lc(ty);
+    if is_ch_64bit_int_type(unwrapped) {
+        return match v {
+            JsonValue::Int(i) => JsonValue::String(i.to_string()),
+            other => other,
+        };
+    }
+    if let Some(elem_ty) = unwrapped
+        .strip_prefix("Array(")
+        .or_else(|| unwrapped.strip_prefix("array("))
+        .and_then(|s| s.strip_suffix(')'))
+        && let JsonValue::Array(arr) = v
+    {
+        return JsonValue::Array(
+            arr.into_iter()
+                .map(|elem| quote_64bit_json_value(elem, Some(elem_ty), true))
+                .collect(),
+        );
+    }
+    v
+}
+
+/// Parse a ClickHouse boolean setting value (`0`/`false`/`no` vs `1`/`true`/`yes`).
+fn parse_ch_bool_setting(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim().trim_matches('\'');
+    if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Resolve ClickHouse `output_format_json_quote_64bit_integers` from URL query parameters and
+/// inline `SETTINGS`. Defaults to `true` (`1`) to match ClickHouse and preserve 64-bit precision
+/// for IEEE-754 clients.
+pub(crate) fn resolve_output_format_json_quote_64bit_integers(
+    query: &str,
+    inline_settings: &[ClickHouseSetAssignment],
+) -> bool {
+    let mut quote = true;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && url_decode_query_component(k)
+                .eq_ignore_ascii_case("output_format_json_quote_64bit_integers")
+            && let Some(parsed) = parse_ch_bool_setting(&url_decode_query_component(v))
+        {
+            quote = parsed;
+        }
+    }
+    for assign in inline_settings {
+        if assign
+            .key
+            .eq_ignore_ascii_case("output_format_json_quote_64bit_integers")
+            && let Some(parsed) = parse_ch_bool_setting(&assign.value)
+        {
+            quote = parsed;
+        }
+    }
+    quote
+}
+
+/// Resolve ClickHouse `format_csv_null_representation` from URL query parameters and inline
+/// `SETTINGS`. Defaults to `\N` to match ClickHouse CSV output.
+pub(crate) fn resolve_format_csv_null_representation(
+    query: &str,
+    inline_settings: &[ClickHouseSetAssignment],
+) -> String {
+    let mut null_repr = "\\N".to_string();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && url_decode_query_component(k).eq_ignore_ascii_case("format_csv_null_representation")
+        {
+            null_repr = url_decode_query_component(v);
+        }
+    }
+    for assign in inline_settings {
+        if assign
+            .key
+            .eq_ignore_ascii_case("format_csv_null_representation")
+        {
+            let v = assign.value.trim();
+            let stripped = v
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or(v);
+            null_repr = stripped.to_string();
+        }
+    }
+    null_repr
+}
+
+fn typed_cell(v: &JsonValue, col_type: Option<&str>, quote_64bit: bool) -> JsonValue {
     if let Some(date) = date_text(v, col_type) {
         return JsonValue::String(date);
+    }
+    if let Some(dt) =
+        col_type.and_then(|t| crate::server::clickhouse_tcp::ch_datetime_json_text_cell(v, t))
+    {
+        return JsonValue::String(dt);
     }
     if let JsonValue::Bool(b) = v
         && col_type.is_some_and(|t| {
@@ -116,7 +266,7 @@ fn typed_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
     {
         return JsonValue::Int(i64::from(*b));
     }
-    v.clone()
+    quote_64bit_json_value(v.clone(), col_type, quote_64bit)
 }
 
 fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
@@ -150,11 +300,23 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
 
 /// Encode a merged (positional-row) result in one of the formats the cluster coordinator does not
 /// render itself. Returns `(content_type, body)`, or `None` when `canon` is not handled here.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_positional_rows(
     canon: &str,
     columns: &[String],
     rows: &[Vec<JsonValue>],
     types: &[String],
+) -> Option<(&'static str, Vec<u8>)> {
+    encode_positional_rows_with_options(canon, columns, rows, types, true)
+}
+
+/// Encode a merged (positional-row) result with explicit ClickHouse JSON formatting options.
+pub(crate) fn encode_positional_rows_with_options(
+    canon: &str,
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    types: &[String],
+    quote_64bit_ints: bool,
 ) -> Option<(&'static str, Vec<u8>)> {
     let tsv_ct = "text/tab-separated-values; charset=utf-8";
     let ndjson_ct = "application/x-ndjson; charset=utf-8";
@@ -212,7 +374,10 @@ pub(crate) fn encode_positional_rows(
             for r in rows {
                 let mut rm = BTreeMap::new();
                 for (idx, (c, v)) in columns.iter().zip(r.iter()).enumerate() {
-                    rm.insert(c.clone(), typed_cell(v, types.get(idx).map(String::as_str)));
+                    rm.insert(
+                        c.clone(),
+                        typed_cell(v, types.get(idx).map(String::as_str), quote_64bit_ints),
+                    );
                 }
                 out.push_str(&JsonValue::Object(rm).to_canonical_string());
                 out.push('\n');
@@ -233,7 +398,9 @@ pub(crate) fn encode_positional_rows(
                 let arr = JsonValue::Array(
                     r.iter()
                         .enumerate()
-                        .map(|(idx, v)| typed_cell(v, types.get(idx).map(String::as_str)))
+                        .map(|(idx, v)| {
+                            typed_cell(v, types.get(idx).map(String::as_str), quote_64bit_ints)
+                        })
                         .collect(),
                 );
                 out.push_str(&arr.to_canonical_string());

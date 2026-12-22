@@ -370,5 +370,7 @@ mod tra99_named_catalog;
 mod voice_and_multimodal_streams;
 #[path = "e2e_wire_native_params_int128_pgwire_types_and_414.rs"]
 mod e2e_wire_native_params_int128_pgwire_types_and_414;
+#[path = "e2e_mcp_ch_http_csv_params_and_correlated_subqueries.rs"]
+mod e2e_mcp_ch_http_csv_params_and_correlated_subqueries;
 #[path = "wide_attrs_and_multilevel.rs"]
 mod wide_attrs_and_multilevel;

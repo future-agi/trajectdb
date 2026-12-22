@@ -14578,6 +14578,31 @@ impl TupleSubquerySet {
     }
 }
 
+#[derive(Clone)]
+enum CorrScalarEntry {
+    Value(JsonValue),
+    TooManyRows,
+}
+
+#[derive(Clone)]
+struct CorrGenScalarTable {
+    map: FastHashMap<Vec<TypedGroupKey>, CorrScalarEntry>,
+    default_val: JsonValue,
+}
+
+#[derive(Clone)]
+struct CorrInTable {
+    /// `outer_corr_key_tuple -> (non_null_inner_values, inner_has_null)`
+    map: FastHashMap<Vec<TypedGroupKey>, (HashSet<TypedGroupKey, FastBuildHasher>, bool)>,
+}
+
+type CorrFallbackCacheKey = (usize, Option<usize>, String);
+type CorrFallbackCache =
+    Arc<std::sync::Mutex<HashMap<CorrFallbackCacheKey, Vec<Vec<JsonValue>>>>>;
+
+const MAX_CORR_FALLBACK_CACHE_ENTRIES: usize = 16_384;
+const MAX_CORR_FALLBACK_CACHE_ROWS: usize = 64;
+
 #[derive(Default, Clone)]
 struct EvalContextExtras {
     numeric_in_keys: HashMap<String, Arc<NumericInKeys>>,
@@ -14629,6 +14654,16 @@ struct EvalContextExtras {
     /// Decorrelated Pattern-3 `[NOT] EXISTS (... inner.k = outer.k AND inner.v <> outer.v)`
     /// exact algebraic `(min_v, max_v)` lookup tables (`k -> (min_v, max_v)`).
     corr_ne_tables: Vec<Arc<FastHashMap<i64, (i64, i64)>>>,
+    /// Decorrelated general equality-correlated `[NOT] EXISTS` key-tuple sets (`spans`, built-ins,
+    /// custom tables, CTEs, any key type, RBAC/RLS-preserving).
+    corr_key_sets: Vec<Arc<HashSet<Vec<TypedGroupKey>, FastBuildHasher>>>,
+    /// Decorrelated general equality-correlated scalar subquery lookup tables (both aggregates
+    /// with exact empty-group defaults like `COUNT -> 0`, and non-aggregate single-row lookups).
+    corr_gen_scalar_tables: Vec<Arc<CorrGenScalarTable>>,
+    /// Decorrelated general equality-correlated `[NOT] IN` lookup tables.
+    corr_in_tables: Vec<Arc<CorrInTable>>,
+    /// Bounded per-query memoization cache for non-decorrelated correlated subquery fallbacks.
+    corr_fallback_cache: Option<CorrFallbackCache>,
 }
 
 /// Identity of columns whose type can vary per row. A declared text column
@@ -22336,6 +22371,16 @@ fn eval_correlated_subquery_rows(
         DbError::QueryExec("correlated subquery evaluated without database context".into())
     })?;
     let extras = ctx.extras.as_deref();
+    let qctx = extras
+        .and_then(|e| e.qctx.clone())
+        .unwrap_or_default();
+    // Charge query deadline & cancellation on every correlated iteration before doing any work.
+    qctx.check()?;
+    if ctx.has_eval_error() {
+        return Err(DbError::QueryExec(
+            "aborted correlated subquery after prior evaluation error".into(),
+        ));
+    }
     let empty_ctes = CteMap::new();
     let ctes = extras
         .and_then(|e| e.ctes.as_deref())
@@ -22360,9 +22405,24 @@ fn eval_correlated_subquery_rows(
     {
         bound.limit = Some(lim);
     }
-    let qctx = extras
-        .and_then(|e| e.qctx.clone())
-        .unwrap_or_default();
+    let cache_handle = if !select_stmt_contains_volatile(&bound) {
+        extras.and_then(|e| e.corr_fallback_cache.as_ref())
+    } else {
+        None
+    };
+    let cache_key = cache_handle.map(|_| {
+        (
+            subquery as *const SelectStmt as usize,
+            short_circuit_limit,
+            format!("{bound:?}"),
+        )
+    });
+    if let (Some(cache), Some(key)) = (cache_handle, cache_key.as_ref())
+        && let Ok(guard) = cache.lock()
+        && let Some(cached_rows) = guard.get(key)
+    {
+        return Ok(cached_rows.clone());
+    }
     let res = execute_select_with_ctes_depth(
         db,
         Box::new(bound),
@@ -22373,6 +22433,13 @@ fn eval_correlated_subquery_rows(
         &qctx,
         depth + 1,
     )?;
+    if let (Some(cache), Some(key)) = (cache_handle, cache_key)
+        && res.rows.len() <= MAX_CORR_FALLBACK_CACHE_ROWS
+        && let Ok(mut guard) = cache.lock()
+        && guard.len() < MAX_CORR_FALLBACK_CACHE_ENTRIES
+    {
+        guard.insert(key, res.rows.clone());
+    }
     Ok(res.rows)
 }
 
@@ -31517,6 +31584,924 @@ fn decorrelate_where_subqueries(
     Ok(())
 }
 
+fn expr_has_nested_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. } => true,
+        Expr::Binary { left, right, .. } => {
+            expr_has_nested_subquery(left) || expr_has_nested_subquery(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::CountDistinct(e) => expr_has_nested_subquery(e),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_nested_subquery(expr)
+                || expr_has_nested_subquery(low)
+                || expr_has_nested_subquery(high)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_has_nested_subquery),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_nested_subquery)
+                || branches
+                    .iter()
+                    .any(|(c, t)| expr_has_nested_subquery(c) || expr_has_nested_subquery(t))
+                || else_expr.as_deref().is_some_and(expr_has_nested_subquery)
+        }
+        _ => false,
+    }
+}
+
+fn scalar_agg_empty_default(expr: &Expr) -> Option<JsonValue> {
+    match expr {
+        Expr::CountDistinct(_) => Some(JsonValue::Int(0)),
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if up == "COUNT" {
+                Some(JsonValue::Int(0))
+            } else if matches!(up.as_str(), "SUM" | "AVG" | "MIN" | "MAX") {
+                Some(JsonValue::Null)
+            } else if up == "COALESCE"
+                && args.len() == 2
+                && scalar_agg_empty_default(&args[0]) == Some(JsonValue::Null)
+                && let Expr::Literal(lit) = &args[1]
+            {
+                Some(match lit {
+                    Literal::Null => JsonValue::Null,
+                    Literal::Bool(b) => JsonValue::Bool(*b),
+                    Literal::Int(i) => JsonValue::Int(*i),
+                    Literal::Float(f) => JsonValue::Float(*f),
+                    Literal::Str(s) => JsonValue::String(s.clone()),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+struct GeneralCorrEqs {
+    corr_eqs: Vec<(String, String)>,
+    inner_preds: Vec<Expr>,
+    inner_aliases: HashSet<String>,
+    inner_cols: Option<HashSet<String>>,
+}
+
+/// Split `sub.where_clause` into equality correlations `(inner_col, outer_col)` and inner-only
+/// predicates. Returns `None` if any conjunct references outer columns outside simple equalities,
+/// if there are 0 or >4 equality correlations, or if any `JOIN ... ON` references outer columns.
+fn extract_general_corr_eqs(
+    db: &TrajectDb,
+    sub: &SelectStmt,
+    outer: &OuterScopeInfo,
+    ctes: &CteMap,
+) -> Option<GeneralCorrEqs> {
+    let sub_where = sub.where_clause.as_ref()?;
+    let inner_aliases = collect_stmt_table_aliases(sub);
+    let inner_cols = resolve_known_inner_cols(db, sub, ctes);
+    let join_on_has_outer = sub.joins.iter().any(|j| {
+        j.on.as_ref().is_some_and(|on_e| {
+            expr_refs_any_outer_col(on_e, &inner_aliases, inner_cols.as_ref(), outer)
+        })
+    });
+    if join_on_has_outer {
+        return None;
+    }
+    let mut corr_eqs: Vec<(String, String)> = Vec::new();
+    let mut inner_preds: Vec<Expr> = Vec::new();
+    for sc in split_and_conjuncts_vec(sub_where) {
+        if let Some((ic, oc)) = match_corr_col_cmp(
+            &sc,
+            BinOp::Eq,
+            &inner_aliases,
+            inner_cols.as_ref(),
+            outer,
+        ) {
+            corr_eqs.push((ic, oc));
+        } else if expr_refs_any_outer_col(&sc, &inner_aliases, inner_cols.as_ref(), outer) {
+            return None;
+        } else {
+            inner_preds.push(sc);
+        }
+    }
+    if corr_eqs.is_empty() || corr_eqs.len() > 4 {
+        return None;
+    }
+    Some(GeneralCorrEqs {
+        corr_eqs,
+        inner_preds,
+        inner_aliases,
+        inner_cols,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_decorrelate_general_exists(
+    db: &TrajectDb,
+    sub: &SelectStmt,
+    negated: bool,
+    outer: &OuterScopeInfo,
+    ctes: &CteMap,
+    ctx: &mut EvalContext,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<Option<Expr>> {
+    if !(subquery_is_correlated(db, sub, ctes)
+        && sub.array_joins.is_empty()
+        && sub.ctes.is_empty()
+        && sub.set_ops.is_empty()
+        && sub.group_by.is_empty()
+        && sub.group_by_exprs.is_empty()
+        && sub.having.is_none()
+        && sub.offset == 0
+        && sub.limit.is_none_or(|l| l > 0)
+        && !sub.projections.iter().any(|p| {
+            matches!(
+                p,
+                SelectItem::Expr { expr, .. } if expr_contains_agg(expr) || expr_contains_window(expr)
+            )
+        }))
+    {
+        return Ok(None);
+    }
+    let Some(GeneralCorrEqs {
+        corr_eqs,
+        inner_preds,
+        ..
+    }) = extract_general_corr_eqs(db, sub, outer, ctes)
+    else {
+        return Ok(None);
+    };
+    let mut inner_q = sub.clone();
+    inner_q.projections = corr_eqs
+        .iter()
+        .enumerate()
+        .map(|(i, (ic, _))| SelectItem::Expr {
+            expr: Expr::Column(ic.clone()),
+            alias: Some(format!("__corr_ek{i}")),
+        })
+        .collect();
+    inner_q.distinct = true;
+    inner_q.order_by.clear();
+    inner_q.limit = None;
+    inner_q.where_clause = combine_predicates(BinOp::And, inner_preds);
+
+    let res = execute_select_with_ctes_depth(
+        db,
+        Box::new(inner_q),
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth + 1,
+    )?;
+    let n_keys = corr_eqs.len();
+    let mut set: HashSet<Vec<TypedGroupKey>, FastBuildHasher> =
+        HashSet::with_capacity_and_hasher(res.rows.len(), FastBuildHasher::new());
+    for row in res.rows {
+        qctx.check()?;
+        if row.len() != n_keys || row.iter().any(|v| matches!(v, JsonValue::Null)) {
+            continue;
+        }
+        set.insert(row.iter().map(to_group_key).collect());
+    }
+    if set.is_empty() {
+        return Ok(Some(Expr::Literal(Literal::Bool(negated))));
+    }
+    let ex = ctx
+        .extras
+        .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+    let slot_id = ex.corr_key_sets.len();
+    ex.corr_key_sets.push(Arc::new(set));
+    let mut args = Vec::with_capacity(2 + n_keys);
+    args.push(Expr::Literal(Literal::Int(slot_id as i64)));
+    args.push(Expr::Literal(Literal::Bool(negated)));
+    for (_, oc) in corr_eqs {
+        args.push(Expr::Column(oc));
+    }
+    Ok(Some(Expr::Function {
+        name: "__CORR_KEY_SET_MATCH".into(),
+        args,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_decorrelate_general_scalar(
+    db: &TrajectDb,
+    sub: &SelectStmt,
+    outer: &OuterScopeInfo,
+    ctes: &CteMap,
+    ctx: &mut EvalContext,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<Option<Expr>> {
+    if !(subquery_is_correlated(db, sub, ctes)
+        && sub.projections.len() == 1
+        && sub.group_by.is_empty()
+        && sub.group_by_exprs.is_empty()
+        && sub.having.is_none()
+        && sub.array_joins.is_empty()
+        && sub.ctes.is_empty()
+        && sub.set_ops.is_empty()
+        && sub.offset == 0)
+    {
+        return Ok(None);
+    }
+    let SelectItem::Expr {
+        expr: ref proj_expr,
+        ..
+    } = sub.projections[0]
+    else {
+        return Ok(None);
+    };
+    if expr_contains_window(proj_expr) || expr_has_nested_subquery(proj_expr) {
+        return Ok(None);
+    }
+    let Some(GeneralCorrEqs {
+        corr_eqs,
+        inner_preds,
+        inner_aliases,
+        inner_cols,
+    }) = extract_general_corr_eqs(db, sub, outer, ctes)
+    else {
+        return Ok(None);
+    };
+    if expr_refs_any_outer_col(proj_expr, &inner_aliases, inner_cols.as_ref(), outer) {
+        return Ok(None);
+    }
+
+    let n_keys = corr_eqs.len();
+    let is_agg = expr_contains_agg(proj_expr);
+    let mut map: FastHashMap<Vec<TypedGroupKey>, CorrScalarEntry> =
+        FastHashMap::with_hasher(FastBuildHasher::new());
+
+    let default_val = if is_agg {
+        if sub.distinct || sub.limit == Some(0) {
+            return Ok(None);
+        }
+        let Some(def) = scalar_agg_empty_default(proj_expr) else {
+            return Ok(None);
+        };
+        let mut grouped = sub.clone();
+        let mut projs = Vec::with_capacity(n_keys + 1);
+        let mut gb = Vec::with_capacity(n_keys);
+        let mut gb_exprs = Vec::with_capacity(n_keys);
+        for (i, (ic, _)) in corr_eqs.iter().enumerate() {
+            projs.push(SelectItem::Expr {
+                expr: Expr::Column(ic.clone()),
+                alias: Some(format!("__corr_sk{i}")),
+            });
+            gb.push(ic.clone());
+            gb_exprs.push(Expr::Column(ic.clone()));
+        }
+        projs.push(SelectItem::Expr {
+            expr: proj_expr.clone(),
+            alias: Some("__corr_sval".into()),
+        });
+        grouped.projections = projs;
+        grouped.group_by = gb;
+        grouped.group_by_exprs = gb_exprs;
+        grouped.order_by.clear();
+        grouped.limit = None;
+        grouped.where_clause = combine_predicates(BinOp::And, inner_preds);
+
+        let res = execute_select_with_ctes_depth(
+            db,
+            Box::new(grouped),
+            ctes,
+            start,
+            active_role,
+            session_id,
+            qctx,
+            depth + 1,
+        )?;
+        map.reserve(res.rows.len());
+        for row in res.rows {
+            qctx.check()?;
+            if row.len() != n_keys + 1
+                || row[..n_keys].iter().any(|v| matches!(v, JsonValue::Null))
+            {
+                continue;
+            }
+            let key: Vec<TypedGroupKey> = row[..n_keys].iter().map(to_group_key).collect();
+            map.insert(key, CorrScalarEntry::Value(row[n_keys].clone()));
+        }
+        def
+    } else {
+        if !sub.order_by.is_empty() || !matches!(sub.limit, None | Some(1)) {
+            return Ok(None);
+        }
+        let keep_first = sub.limit == Some(1);
+        let mut inner_q = sub.clone();
+        let mut projs = Vec::with_capacity(n_keys + 1);
+        for (i, (ic, _)) in corr_eqs.iter().enumerate() {
+            projs.push(SelectItem::Expr {
+                expr: Expr::Column(ic.clone()),
+                alias: Some(format!("__corr_sk{i}")),
+            });
+        }
+        projs.push(SelectItem::Expr {
+            expr: proj_expr.clone(),
+            alias: Some("__corr_sval".into()),
+        });
+        inner_q.projections = projs;
+        inner_q.order_by.clear();
+        inner_q.limit = None;
+        inner_q.where_clause = combine_predicates(BinOp::And, inner_preds);
+
+        let res = execute_select_with_ctes_depth(
+            db,
+            Box::new(inner_q),
+            ctes,
+            start,
+            active_role,
+            session_id,
+            qctx,
+            depth + 1,
+        )?;
+        map.reserve(res.rows.len());
+        for row in res.rows {
+            qctx.check()?;
+            if row.len() != n_keys + 1
+                || row[..n_keys].iter().any(|v| matches!(v, JsonValue::Null))
+            {
+                continue;
+            }
+            let key: Vec<TypedGroupKey> = row[..n_keys].iter().map(to_group_key).collect();
+            match map.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(CorrScalarEntry::Value(row[n_keys].clone()));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    if !keep_first {
+                        *o.get_mut() = CorrScalarEntry::TooManyRows;
+                    }
+                }
+            }
+        }
+        JsonValue::Null
+    };
+
+    let ex = ctx
+        .extras
+        .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+    let slot_id = ex.corr_gen_scalar_tables.len();
+    ex.corr_gen_scalar_tables
+        .push(Arc::new(CorrGenScalarTable { map, default_val }));
+    let mut args = Vec::with_capacity(1 + n_keys);
+    args.push(Expr::Literal(Literal::Int(slot_id as i64)));
+    for (_, oc) in corr_eqs {
+        args.push(Expr::Column(oc));
+    }
+    Ok(Some(Expr::Function {
+        name: "__CORR_GEN_SCALAR_LOOKUP".into(),
+        args,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_decorrelate_general_in(
+    db: &TrajectDb,
+    lhs: &Expr,
+    sub: &SelectStmt,
+    negated: bool,
+    outer: &OuterScopeInfo,
+    ctes: &CteMap,
+    ctx: &mut EvalContext,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<Option<Expr>> {
+    if is_tuple_expr(lhs)
+        || !(subquery_is_correlated(db, sub, ctes)
+            && sub.projections.len() == 1
+            && sub.group_by.is_empty()
+            && sub.group_by_exprs.is_empty()
+            && sub.having.is_none()
+            && sub.array_joins.is_empty()
+            && sub.ctes.is_empty()
+            && sub.set_ops.is_empty()
+            && sub.limit.is_none()
+            && sub.offset == 0)
+    {
+        return Ok(None);
+    }
+    let SelectItem::Expr {
+        expr: ref proj_expr,
+        ..
+    } = sub.projections[0]
+    else {
+        return Ok(None);
+    };
+    if expr_contains_agg(proj_expr)
+        || expr_contains_window(proj_expr)
+        || expr_has_nested_subquery(proj_expr)
+    {
+        return Ok(None);
+    }
+    let Some(GeneralCorrEqs {
+        corr_eqs,
+        inner_preds,
+        inner_aliases,
+        inner_cols,
+    }) = extract_general_corr_eqs(db, sub, outer, ctes)
+    else {
+        return Ok(None);
+    };
+    if expr_refs_any_outer_col(proj_expr, &inner_aliases, inner_cols.as_ref(), outer) {
+        return Ok(None);
+    }
+    let n_keys = corr_eqs.len();
+    let mut inner_q = sub.clone();
+    let mut projs = Vec::with_capacity(n_keys + 1);
+    for (i, (ic, _)) in corr_eqs.iter().enumerate() {
+        projs.push(SelectItem::Expr {
+            expr: Expr::Column(ic.clone()),
+            alias: Some(format!("__corr_ik{i}")),
+        });
+    }
+    projs.push(SelectItem::Expr {
+        expr: proj_expr.clone(),
+        alias: Some("__corr_ival".into()),
+    });
+    inner_q.projections = projs;
+    inner_q.distinct = true;
+    inner_q.order_by.clear();
+    inner_q.limit = None;
+    inner_q.where_clause = combine_predicates(BinOp::And, inner_preds);
+
+    let res = execute_select_with_ctes_depth(
+        db,
+        Box::new(inner_q),
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth + 1,
+    )?;
+    let mut map: FastHashMap<Vec<TypedGroupKey>, (HashSet<TypedGroupKey, FastBuildHasher>, bool)> =
+        FastHashMap::with_hasher(FastBuildHasher::new());
+    for row in res.rows {
+        qctx.check()?;
+        if row.len() != n_keys + 1 || row[..n_keys].iter().any(|v| matches!(v, JsonValue::Null)) {
+            continue;
+        }
+        let key: Vec<TypedGroupKey> = row[..n_keys].iter().map(to_group_key).collect();
+        let entry = map
+            .entry(key)
+            .or_insert_with(|| (HashSet::with_hasher(FastBuildHasher::new()), false));
+        if matches!(row[n_keys], JsonValue::Null) {
+            entry.1 = true;
+        } else {
+            entry.0.insert(to_group_key(&row[n_keys]));
+        }
+    }
+    if map.is_empty() {
+        return Ok(Some(Expr::Literal(Literal::Bool(negated))));
+    }
+    let ex = ctx
+        .extras
+        .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+    let slot_id = ex.corr_in_tables.len();
+    ex.corr_in_tables.push(Arc::new(CorrInTable { map }));
+    let mut args = Vec::with_capacity(3 + n_keys);
+    args.push(Expr::Literal(Literal::Int(slot_id as i64)));
+    args.push(Expr::Literal(Literal::Bool(negated)));
+    args.push(lhs.clone());
+    for (_, oc) in corr_eqs {
+        args.push(Expr::Column(oc));
+    }
+    Ok(Some(Expr::Function {
+        name: "__CORR_IN_LOOKUP".into(),
+        args,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_general_corr_expr(
+    db: &TrajectDb,
+    expr: &mut Expr,
+    outer: &OuterScopeInfo,
+    ctes: &CteMap,
+    ctx: &mut EvalContext,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<bool> {
+    qctx.check()?;
+    match expr {
+        Expr::Not(inner) => {
+            if let Expr::Exists(sub) = inner.as_ref()
+                && let Some(repl) = try_decorrelate_general_exists(
+                    db,
+                    sub,
+                    true,
+                    outer,
+                    ctes,
+                    ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    qctx,
+                    depth,
+                )?
+            {
+                *expr = repl;
+                return Ok(true);
+            }
+            rewrite_general_corr_expr(
+                db,
+                inner,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )
+        }
+        Expr::Exists(sub) => {
+            if let Some(repl) = try_decorrelate_general_exists(
+                db,
+                sub,
+                false,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )? {
+                *expr = repl;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        Expr::ScalarSubquery(sub) => {
+            if let Some(repl) = try_decorrelate_general_scalar(
+                db,
+                sub,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )? {
+                *expr = repl;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        Expr::InSubquery { expr: lhs, subquery } => {
+            let mut ch = rewrite_general_corr_expr(
+                db,
+                lhs,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )?;
+            if let Some(repl) = try_decorrelate_general_in(
+                db,
+                lhs,
+                subquery,
+                false,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )? {
+                *expr = repl;
+                ch = true;
+            }
+            Ok(ch)
+        }
+        Expr::NotInSubquery { expr: lhs, subquery } => {
+            let mut ch = rewrite_general_corr_expr(
+                db,
+                lhs,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )?;
+            if let Some(repl) = try_decorrelate_general_in(
+                db,
+                lhs,
+                subquery,
+                true,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )? {
+                *expr = repl;
+                ch = true;
+            }
+            Ok(ch)
+        }
+        Expr::Binary { left, right, .. } => {
+            let a = rewrite_general_corr_expr(
+                db,
+                left,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )?;
+            let b = rewrite_general_corr_expr(
+                db,
+                right,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )?;
+            Ok(a || b)
+        }
+        Expr::UnaryNeg(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::CountDistinct(e) => rewrite_general_corr_expr(
+            db,
+            e,
+            outer,
+            ctes,
+            ctx,
+            start,
+            active_role,
+            session_id,
+            qctx,
+            depth,
+        ),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            let a = rewrite_general_corr_expr(
+                db,
+                e,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )?;
+            let b = rewrite_general_corr_expr(
+                db,
+                low,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )?;
+            let c = rewrite_general_corr_expr(
+                db,
+                high,
+                outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )?;
+            Ok(a || b || c)
+        }
+        Expr::Function { args, .. } => {
+            let mut ch = false;
+            for a in args {
+                ch |= rewrite_general_corr_expr(
+                    db,
+                    a,
+                    outer,
+                    ctes,
+                    ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    qctx,
+                    depth,
+                )?;
+            }
+            Ok(ch)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut ch = false;
+            if let Some(op) = operand {
+                ch |= rewrite_general_corr_expr(
+                    db,
+                    op,
+                    outer,
+                    ctes,
+                    ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    qctx,
+                    depth,
+                )?;
+            }
+            for (c, t) in branches {
+                ch |= rewrite_general_corr_expr(
+                    db,
+                    c,
+                    outer,
+                    ctes,
+                    ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    qctx,
+                    depth,
+                )?;
+                ch |= rewrite_general_corr_expr(
+                    db,
+                    t,
+                    outer,
+                    ctes,
+                    ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    qctx,
+                    depth,
+                )?;
+            }
+            if let Some(el) = else_expr {
+                ch |= rewrite_general_corr_expr(
+                    db,
+                    el,
+                    outer,
+                    ctes,
+                    ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    qctx,
+                    depth,
+                )?;
+            }
+            Ok(ch)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// General equality-correlated subquery decorrelator over `WHERE`, `SELECT` projections, and
+/// `HAVING` for all tables (including `spans`, built-in tables, custom tables, CTEs, and
+/// tenant-scoped roles). Turns `O(N^2)` per-row nested execution into `O(N)` single-pass hash
+/// semi-join / anti-join / grouped lookup tables.
+#[allow(clippy::too_many_arguments)]
+fn decorrelate_general_subqueries(
+    db: &TrajectDb,
+    stmt: &mut SelectStmt,
+    ctes: &CteMap,
+    ctx: &mut EvalContext,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<()> {
+    let outer = build_outer_scope_info(db, stmt, ctes);
+    let mut changed = false;
+
+    if let Some(ref mut w) = stmt.where_clause
+        && rewrite_general_corr_expr(
+            db,
+            w,
+            &outer,
+            ctes,
+            ctx,
+            start,
+            active_role,
+            session_id,
+            qctx,
+            depth,
+        )?
+    {
+        changed = true;
+    }
+
+    for item in &mut stmt.projections {
+        if let SelectItem::Expr { expr, alias } = item {
+            let orig_name = if alias.is_none() {
+                Some(default_expr_name(expr))
+            } else {
+                None
+            };
+            if rewrite_general_corr_expr(
+                db,
+                expr,
+                &outer,
+                ctes,
+                ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )? {
+                if alias.is_none() {
+                    *alias = orig_name;
+                }
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(ref mut h) = stmt.having
+        && rewrite_general_corr_expr(
+            db,
+            h,
+            &outer,
+            ctes,
+            ctx,
+            start,
+            active_role,
+            session_id,
+            qctx,
+            depth,
+        )?
+    {
+        changed = true;
+    }
+
+    if changed && !stmt_has_any_correlated_subquery(db, stmt, ctes) {
+        ctx.has_correlated_subqueries = false;
+    }
+    Ok(())
+}
+
 /// Tiny recursive CTE / set-op / `FROM (subquery)` dispatcher (keeps debug stack frames tiny so
 /// up to `MAX_SELECT_DEPTH` nested CTEs & subqueries execute cleanly on 2 MiB debug stacks!).
 #[inline(never)]
@@ -32185,6 +33170,19 @@ fn execute_select_leaf_inner(
             depth,
             &caller_id,
         )?;
+        if ctx.has_correlated_subqueries {
+            decorrelate_general_subqueries(
+                db,
+                &mut stmt,
+                ctes,
+                &mut ctx,
+                start,
+                active_role,
+                session_id,
+                qctx,
+                depth,
+            )?;
+        }
     }
 
     // For all-INNER multi-table joins over physical custom `.ctseg` tables with qualified aliases,
@@ -32205,8 +33203,12 @@ fn execute_select_leaf_inner(
         let ex = ctx
             .extras
             .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
-        if ctx.has_correlated_subqueries && !ctes.is_empty() {
-            ex.ctes = Some(Arc::new(ctes.clone()));
+        if ctx.has_correlated_subqueries {
+            if !ctes.is_empty() {
+                ex.ctes = Some(Arc::new(ctes.clone()));
+            }
+            ex.corr_fallback_cache
+                .get_or_insert_with(|| Arc::new(std::sync::Mutex::new(HashMap::new())));
         }
         ex.session_id = session_id.to_string();
         ex.depth = depth;
@@ -44893,6 +45895,114 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     .and_then(|map| map.get(&k))
                     .is_some_and(|&(mn, mx)| mn != v || mx != v);
                 JsonValue::Bool(if negated { !exists } else { exists })
+            }
+            "__CORR_KEY_SET_MATCH" => {
+                if args.len() < 3 {
+                    return JsonValue::Null;
+                }
+                let negated = matches!(eval_expr(&args[1], row, ctx), JsonValue::Bool(true));
+                let Some(slot_id) = eval_expr(&args[0], row, ctx)
+                    .as_i64()
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    return JsonValue::Bool(negated);
+                };
+                let Some(set) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.corr_key_sets.get(slot_id))
+                else {
+                    return JsonValue::Bool(negated);
+                };
+                let mut key: Vec<TypedGroupKey> = Vec::with_capacity(args.len() - 2);
+                for a in &args[2..] {
+                    let v = eval_expr(a, row, ctx);
+                    if matches!(v, JsonValue::Null) {
+                        return JsonValue::Bool(negated);
+                    }
+                    key.push(to_group_key(&v));
+                }
+                let exists = set.contains(&key);
+                JsonValue::Bool(if negated { !exists } else { exists })
+            }
+            "__CORR_GEN_SCALAR_LOOKUP" => {
+                if args.len() < 2 {
+                    return JsonValue::Null;
+                }
+                let Some(slot_id) = eval_expr(&args[0], row, ctx)
+                    .as_i64()
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    return JsonValue::Null;
+                };
+                let Some(table) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.corr_gen_scalar_tables.get(slot_id))
+                else {
+                    return JsonValue::Null;
+                };
+                let mut key: Vec<TypedGroupKey> = Vec::with_capacity(args.len() - 1);
+                for a in &args[1..] {
+                    let v = eval_expr(a, row, ctx);
+                    if matches!(v, JsonValue::Null) {
+                        return table.default_val.clone();
+                    }
+                    key.push(to_group_key(&v));
+                }
+                match table.map.get(&key) {
+                    None => table.default_val.clone(),
+                    Some(CorrScalarEntry::Value(v)) => v.clone(),
+                    Some(CorrScalarEntry::TooManyRows) => {
+                        let msg = "scalar subquery returned more than one row".to_string();
+                        if let Some(ex) = ctx.extras.as_deref() {
+                            let _ = ex.scalar_subquery_error.set(msg.clone());
+                        }
+                        ctx.record_eval_error(DbError::InvalidArgument(msg));
+                        JsonValue::Null
+                    }
+                }
+            }
+            "__CORR_IN_LOOKUP" => {
+                if args.len() < 4 {
+                    return JsonValue::Null;
+                }
+                let negated = matches!(eval_expr(&args[1], row, ctx), JsonValue::Bool(true));
+                let Some(slot_id) = eval_expr(&args[0], row, ctx)
+                    .as_i64()
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    return JsonValue::Bool(negated);
+                };
+                let Some(table) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.corr_in_tables.get(slot_id))
+                else {
+                    return JsonValue::Bool(negated);
+                };
+                let mut key: Vec<TypedGroupKey> = Vec::with_capacity(args.len() - 3);
+                for a in &args[3..] {
+                    let v = eval_expr(a, row, ctx);
+                    if matches!(v, JsonValue::Null) {
+                        return JsonValue::Bool(negated);
+                    }
+                    key.push(to_group_key(&v));
+                }
+                let Some((inner_set, has_null)) = table.map.get(&key) else {
+                    return JsonValue::Bool(negated);
+                };
+                let lhs_val = eval_expr(&args[2], row, ctx);
+                if matches!(lhs_val, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
+                if inner_set.contains(&to_group_key(&lhs_val)) {
+                    JsonValue::Bool(!negated)
+                } else if *has_null {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Bool(negated)
+                }
             }
             "INTERVAL" => {
                 if args.len() < 2 {

@@ -299,7 +299,7 @@ fn test_tra21_flushed_like_needles_dml_views_database_rewrite_and_cluster() {
     let (st, b) = http_req(
         &coord_addr,
         "POST",
-        "/?param_s=a%5Cb",
+        "/?param_s=a%5C%5Cb",
         b"SELECT {s:String} AS s FORMAT JSONCompact",
     )
     .unwrap();

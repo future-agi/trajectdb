@@ -692,9 +692,9 @@ fn test_02_clickhouse_http_all_new_formats_and_dbt_comments_settings() {
     assert_eq!(types1.as_array().unwrap()[0].as_str(), Some("Int64"));
     assert_eq!(types1.as_array().unwrap()[1].as_str(), Some("String"));
     assert_eq!(types1.as_array().unwrap()[2].as_str(), Some("Float64"));
-    assert_eq!(row1_0.as_array().unwrap()[0], JsonValue::Int(1));
+    assert_eq!(row1_0.as_array().unwrap()[0], JsonValue::String("1".into()));
     assert_eq!(row1_0.as_array().unwrap()[1], JsonValue::String("alpha\tbeta".into()));
-    assert_eq!(row1_1.as_array().unwrap()[0], JsonValue::Int(2));
+    assert_eq!(row1_1.as_array().unwrap()[0], JsonValue::String("2".into()));
     assert_eq!(row1_1.as_array().unwrap()[3], JsonValue::Null);
 
     // 2. `SETTINGS max_threads = 4 FORMAT JSONCompactEachRow`
@@ -706,11 +706,11 @@ fn test_02_clickhouse_http_all_new_formats_and_dbt_comments_settings() {
     assert_eq!(lines2.len(), 2);
     assert_eq!(
         json::parse(lines2[0]).unwrap().as_array().unwrap(),
-        &vec![JsonValue::Int(1), JsonValue::Float(1.5)]
+        &vec![JsonValue::String("1".into()), JsonValue::Float(1.5)]
     );
     assert_eq!(
         json::parse(lines2[1]).unwrap().as_array().unwrap(),
-        &vec![JsonValue::Int(2), JsonValue::Float(2.25)]
+        &vec![JsonValue::String("2".into()), JsonValue::Float(2.25)]
     );
 
     // 3. `FORMAT JSONEachRowWithNamesAndTypes`
@@ -733,7 +733,7 @@ fn test_02_clickhouse_http_all_new_formats_and_dbt_comments_settings() {
         Some("Int64")
     );
     let obj3_0 = json::parse(lines3[2]).unwrap();
-    assert_eq!(obj3_0.get("id"), Some(&JsonValue::Int(1)));
+    assert_eq!(obj3_0.get("id"), Some(&JsonValue::String("1".into())));
     assert_eq!(obj3_0.get("label"), Some(&JsonValue::String("alpha\tbeta".into())));
 
     // 4. `FORMAT TabSeparatedWithNames`
@@ -785,7 +785,7 @@ fn test_02_clickhouse_http_all_new_formats_and_dbt_comments_settings() {
         "parenthesized WHERE before FORMAT failed: {}",
         String::from_utf8_lossy(&r_paren.body)
     );
-    assert_eq!(String::from_utf8_lossy(&r_paren.body).trim(), "[1]");
+    assert_eq!(String::from_utf8_lossy(&r_paren.body).trim(), "[\"1\"]");
 
     srv.stop();
     let _ = std::fs::remove_dir_all(&dir);
@@ -1283,11 +1283,11 @@ fn test_04_clickhouse_http_query_auth_database_context_and_param_hardening() {
     );
     assert_eq!(
         json::parse(sub_lines[0]).unwrap().as_array().unwrap(),
-        &vec![JsonValue::Int(1), JsonValue::String("a, b".into())]
+        &vec![JsonValue::String("1".into()), JsonValue::String("a, b".into())]
     );
     assert_eq!(
         json::parse(sub_lines[1]).unwrap().as_array().unwrap(),
-        &vec![JsonValue::Int(3), JsonValue::String("c'd".into())]
+        &vec![JsonValue::String("3".into()), JsonValue::String("c'd".into())]
     );
 
     // Empty `[]` array parameter

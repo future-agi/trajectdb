@@ -42,7 +42,7 @@ Open **`http://127.0.0.1:4318/ui`** for the built-in interactive SQL/ATQL consol
 | **OpenTelemetry (OTLP/HTTP JSON & Protobuf)** | `export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` |
 | **ClickHouse HTTP (`clickhouse-connect` / curl)** | `curl "http://127.0.0.1:4318/?query=SELECT+model,COUNT(*)+FROM+observations+GROUP+BY+model"` |
 | **REST SQL / Autocomplete** | `curl "http://127.0.0.1:4318/api/v1/autocomplete?prefix=pro"` |
-| **Claude Code / Cursor / Windsurf MCP** | `POST http://127.0.0.1:4318/mcp` (JSON-RPC 2.0 Streamable HTTP) |
+| **Claude Code / Cursor / Windsurf MCP** | `POST http://127.0.0.1:4318/mcp` (JSON-RPC 2.0 over HTTP POST) |
 | **Python (Zero Deps)** | `from trajectdb import TrajectClient; db = TrajectClient("http://127.0.0.1:4318")` |
 | **TypeScript / Node.js 20+ (Zero Deps)** | `import { TrajectClient } from "./sdk/typescript/dist/trajectdb.js"` (Node.js 22.6+ with `--experimental-strip-types` to import `./sdk/typescript/trajectdb.ts` directly) |
 | **Go (Zero Deps)** | `client, _ := trajectdb.NewClient(trajectdb.ClientConfig{BaseURL: "http://127.0.0.1:4318"})` |
