@@ -8205,7 +8205,7 @@ impl TrajectDb {
                         && ep > prev_table_epoch
                     {
                         self.span_clear_epoch.store(ep, Ordering::Release);
-                        Some(ep)
+                        Some((prev_table_epoch, ep))
                     } else {
                         None
                     };
@@ -8242,11 +8242,11 @@ impl TrajectDb {
                 }
             }
         };
-        if let Some(ep) = advanced_spans_epoch {
-            self.purge_epoch_value_from_fulltext(ep)?;
-        }
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
+        if let Some((prev_ep, next_ep)) = advanced_spans_epoch {
+            self.purge_epoch_range_from_fulltext(prev_ep, next_ep)?;
+        }
         Ok(())
     }
 
@@ -8338,13 +8338,11 @@ impl TrajectDb {
                 .store(next_span_epoch, Ordering::Release);
             (bytes, prev_ep)
         };
-        if next_span_epoch > prev_span_epoch && next_span_epoch - prev_span_epoch <= 1024 {
-            for ep in (prev_span_epoch + 1)..=next_span_epoch {
-                self.purge_epoch_value_from_fulltext(ep)?;
-            }
-        }
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.bump_data_generation();
+        if next_span_epoch > prev_span_epoch {
+            self.purge_epoch_range_from_fulltext(prev_span_epoch, next_span_epoch)?;
+        }
         Ok(())
     }
 
@@ -8354,16 +8352,19 @@ impl TrajectDb {
         self.span_clear_epoch.load(Ordering::Acquire)
     }
 
-    /// Re-index any live span in the in-memory full-text index that carries a legacy
-    /// `__trajectdb_write_epoch = ep` integer attribute once `span_clear_epoch` advances across
-    /// `ep`, so a live replica immediately matches a restarted or snapshot-installed replica.
-    /// Runs in O(1) when no indexed span carries `jp:__trajectdb_write_epoch=<ep>`.
-    fn purge_epoch_value_from_fulltext(&self, ep: u64) -> Result<()> {
-        if ep == 0 {
+    /// Re-index any live span in the in-memory full-text index that carries a legacy integer
+    /// `__trajectdb_write_epoch` in `(min_exclusive, max_inclusive]` once `span_clear_epoch`
+    /// advances across that range, so a live replica immediately matches a restarted or
+    /// snapshot-installed replica for arbitrarily large epoch jumps.
+    fn purge_epoch_range_from_fulltext(
+        &self,
+        min_exclusive: u64,
+        max_inclusive: u64,
+    ) -> Result<()> {
+        if max_inclusive <= min_exclusive {
             return Ok(());
         }
         self.sync_secondary_indexes();
-        let exact_query = format!("{}={ep}", crate::model::ids::ATTR_WRITE_EPOCH);
         let candidates = {
             let db = self
                 .inner
@@ -8373,7 +8374,11 @@ impl TrajectDb {
                 .indexes
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            idx.fulltext.matching_docs(&exact_query)
+            idx.fulltext.matching_docs_for_attr_u64_range(
+                crate::model::ids::ATTR_WRITE_EPOCH,
+                min_exclusive,
+                max_inclusive,
+            )
         };
         if candidates.is_empty() {
             return Ok(());
@@ -8395,7 +8400,7 @@ impl TrajectDb {
                         .attributes
                         .get(crate::model::ids::ATTR_WRITE_EPOCH)
                         .and_then(|v| v.as_u64())
-                        == Some(ep)
+                        .is_some_and(|e| e > min_exclusive && e <= max_inclusive)
                 {
                     to_reindex.push(sp);
                 }
@@ -28061,6 +28066,11 @@ impl TrajectDb {
         if spans.is_empty() {
             return Ok(());
         }
+        // Only materialize level-2 epoch-cleared columns (`cleared_at_epoch > 0`) and strip
+        // source server-stamped `__trajectdb_write_epoch`. Never mask level-1 wall-clock
+        // `cleared_before_ns` cutoffs (`cleared_at_epoch == 0`) during rebalance export because
+        // each shard/replica records a distinct local `now_unix_nanos()` cutoff and masking on
+        // export would cause `PartitionDigest` mismatches between source and target.
         let (cleared_exts, clear_epoch) = {
             let guard = self
                 .builtin_extensions
@@ -28069,7 +28079,12 @@ impl TrajectDb {
             let exts: Vec<BuiltinColumnExtension> = guard
                 .tables
                 .get("spans")
-                .map(|cols| cols.iter().filter(|e| e.is_cleared()).cloned().collect())
+                .map(|cols| {
+                    cols.iter()
+                        .filter(|e| e.cleared_at_epoch > 0)
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default();
             let ep = self.span_clear_epoch.load(Ordering::Acquire);
             (exts, ep)
@@ -28079,16 +28094,9 @@ impl TrajectDb {
         }
         for sp in spans.iter_mut() {
             if !cleared_exts.is_empty() {
-                let row_ts = sp.start_ns.max(sp.end_ns) as i64;
                 let write_epoch = sp.write_epoch();
                 for ext in &cleared_exts {
-                    let cleared = if ext.cleared_at_epoch > 0 {
-                        write_epoch < ext.cleared_at_epoch
-                    } else {
-                        ext.cleared_before_ns
-                            .is_some_and(|cutoff| row_ts < cutoff)
-                    };
-                    if cleared {
+                    if write_epoch < ext.cleared_at_epoch {
                         sp.attributes.remove(&ext.attr_key);
                         if ext.attr_key != ext.name {
                             sp.attributes.remove(&ext.name);
@@ -28393,7 +28401,14 @@ impl TrajectDb {
             let ep = self.write_epoch_for_current_apply();
             if ep > 0 {
                 for sp in &mut spans {
-                    if !sp.is_lww_deleted() {
+                    // Only stamp rows that do not already carry a preserved legacy user
+                    // `__trajectdb_write_epoch` attribute (all source server stamps were stripped
+                    // during rebalance export).
+                    if !sp.is_lww_deleted()
+                        && !sp
+                            .attributes
+                            .contains_key(crate::model::ids::ATTR_WRITE_EPOCH)
+                    {
                         sp.stamp_write_epoch(ep);
                     }
                 }
@@ -50923,6 +50938,132 @@ mod tests {
                     .unwrap()
                     .rows,
                 vec![vec![JsonValue::Int(-1)]]
+            );
+        }
+
+        // Part A3: Unbounded snapshot epoch jump (`0 -> 2000`, exceeding 1024) must still purge a
+        // legacy level-1 user `__trajectdb_write_epoch = 1500` from live fulltext so live and
+        // reopened replicas match bit-for-bit.
+        {
+            let dir_jump = base.join("legacy_snapshot_jump_2000");
+            let mut leg_hi = Span {
+                trace_id: tid,
+                span_id: sid_a,
+                name: "leg_hi_a".into(),
+                kind: SpanKind::Agent,
+                start_ns: t0,
+                end_ns: t0 + 1_000,
+                output_text: "horizon".into(),
+                ..Default::default()
+            };
+            leg_hi.attributes.insert(
+                crate::model::ids::ATTR_WRITE_EPOCH.into(),
+                JsonValue::Int(1500),
+            );
+            let leg_hi2 = Span {
+                trace_id: tid,
+                span_id: sid_b,
+                name: "leg_hi_b".into(),
+                kind: SpanKind::Agent,
+                start_ns: t0 + 2_000,
+                end_ns: t0 + 3_000,
+                output_text: "horizon sunset twilight dusk".into(),
+                ..Default::default()
+            };
+            let live_bm25 = {
+                let db_j = TrajectDb::open(DbConfig::new(&dir_jump)).unwrap();
+                {
+                    let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                    db_j.ingest_spans(vec![leg_hi, leg_hi2]).unwrap();
+                }
+                assert_eq!(db_j.search_fulltext("1500", 10).unwrap().len(), 1);
+                let snap_json = r#"{"format":"trajectdb_builtin_schema_extensions_v1","tables":{},"table_clear_epochs":{"spans":2000}}"#;
+                db_j.replace_builtin_schema_extensions_bytes(snap_json.as_bytes())
+                    .unwrap();
+                assert_eq!(db_j.span_clear_epoch(), 2000);
+                assert_eq!(
+                    db_j.search_fulltext("1500", 10).unwrap().len(),
+                    0,
+                    "snapshot epoch jump 0->2000 must purge legacy __trajectdb_write_epoch=1500 live"
+                );
+                db_j.search_fulltext("horizon", 10).unwrap()
+            };
+            let db_j_reopen = TrajectDb::open(DbConfig::new(&dir_jump)).unwrap();
+            assert_eq!(db_j_reopen.search_fulltext("1500", 10).unwrap().len(), 0);
+            let reopen_bm25 = db_j_reopen.search_fulltext("horizon", 10).unwrap();
+            assert_eq!(live_bm25.len(), reopen_bm25.len());
+            assert_eq!(live_bm25.len(), 2);
+            for (lh, rh) in live_bm25.iter().zip(reopen_bm25.iter()) {
+                assert_eq!(lh.doc_ref.span_id, rh.doc_ref.span_id);
+                assert!((lh.score - rh.score).abs() < 1e-12);
+            }
+        }
+
+        // Part D: Rebalance digest parity when shards hold distinct level-1 wall-clock
+        // `cleared_before_ns` cutoffs (`Ts < Tt`, `cleared_at_epoch == 0`) or mixed level-2 ->
+        // level-1 history: export does not mask `cleared_at_epoch == 0` columns, so
+        // `PartitionDigest` matches bit-for-bit instead of aborting rebalance.
+        {
+            let dir_l1_src = base.join("l1_clock_src");
+            let dir_l1_dst = base.join("l1_clock_dst");
+            let l1_src = Arc::new(TrajectDb::open(DbConfig::new(&dir_l1_src)).unwrap());
+            let l1_dst = Arc::new(TrajectDb::open(DbConfig::new(&dir_l1_dst)).unwrap());
+            for db in [&l1_src, &l1_dst] {
+                let mut ext_c = BuiltinColumnExtension::new("c", CustomColType::Int64);
+                ext_c.default_value = Some(JsonValue::Int(-1));
+                db.alter_builtin_add_column("spans", ext_c, false, None)
+                    .unwrap();
+            }
+            // Level-1 CLEAR on source at Ts, then span written between Ts and Tt, then level-1
+            // CLEAR on target at Tt > Ts.
+            {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                l1_src
+                    .alter_builtin_clear_column("spans", "c", false, None)
+                    .unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let mid_ts = now_unix_nanos();
+            let mut sp_mid = Span {
+                trace_id: tid,
+                span_id: sid_a,
+                name: "l1_mid_span".into(),
+                kind: SpanKind::Agent,
+                start_ns: mid_ts,
+                end_ns: mid_ts + 100,
+                ..Default::default()
+            };
+            sp_mid.attributes.insert("c".into(), JsonValue::Int(55));
+            {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                l1_src.ingest_spans(vec![sp_mid]).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                l1_dst
+                    .alter_builtin_clear_column("spans", "c", false, None)
+                    .unwrap();
+            }
+            let transport = InProcessTrajectDbTransport::new();
+            transport.register_shard(0, l1_src.clone()).unwrap();
+            transport.register_shard(1, l1_dst.clone()).unwrap();
+            let src_page = transport
+                .export_spans_page(0, &[], "l1-clock-export", 0, 100)
+                .unwrap();
+            let src_b3 = compute_span_batch_blake3(&src_page.spans);
+            {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                transport
+                    .import_spans_verified(1, &[], src_page.spans, &src_b3)
+                    .unwrap();
+            }
+            let dst_page = transport
+                .export_spans_page(1, &[], "l1-clock-verify", 0, 100)
+                .unwrap();
+            assert_eq!(
+                src_b3, dst_page.batch_blake3,
+                "level-1 skewed wall-clock CLEAR cutoffs must not cause rebalance digest mismatch"
             );
         }
 
