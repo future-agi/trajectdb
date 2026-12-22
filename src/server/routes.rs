@@ -1809,7 +1809,7 @@ fn dispatch_http_route(
 
         // Datasets
         ("POST", "/api/v1/datasets") => handle_put_dataset(db, req),
-        ("POST", "/api/v1/datasets/promote") => handle_promote_dataset(db, req),
+        ("POST", "/api/v1/datasets/promote") => handle_promote_dataset(db, req, principal),
 
         // Experiments & Statistical Diffing
         ("POST", "/api/v1/experiments") => handle_put_experiment(db, req),
@@ -12827,7 +12827,11 @@ fn handle_put_dataset(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
     }
 }
 
-fn handle_promote_dataset(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
+fn handle_promote_dataset(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
     };
@@ -12835,17 +12839,129 @@ fn handle_promote_dataset(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
+    // A committed Multi-Raft entry must replay identically across replicas at every apply level,
+    // so replicated apply preserves the baseline `trace_ids` parsing behavior verbatim.
+    let strict = crate::cluster::multi_raft::current_raft_apply_entry().is_none();
     let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("golden");
     let desc = val.get("description").and_then(|v| v.as_str()).unwrap_or("");
-    let tids = val.get("trace_ids")
-        .and_then(JsonValue::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(JsonValue::as_str)
-        .map(TraceId::parse_lossless);
+    if !strict {
+        let tids = val
+            .get("trace_ids")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(JsonValue::as_str)
+            .map(TraceId::parse_lossless);
+        return match db.promote_dataset_with_ids(name, tids, desc) {
+            Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
+            Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+        };
+    }
+    if val.as_object().is_none() {
+        return HttpResponse::error_json(400, "request body must be a JSON object");
+    }
+
+    let selector_sql = val
+        .get("filter")
+        .or_else(|| val.get("where"))
+        .or_else(|| val.get("query"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if val.get("trace_ids").is_none() && selector_sql.is_none() {
+        return HttpResponse::error_json(
+            400,
+            "either 'trace_ids' or a trace selector ('filter', 'where', or 'query') is required",
+        );
+    }
+
+    let mut tids: Vec<(TraceId, Option<String>)> = Vec::new();
+    let mut seen: std::collections::HashSet<TraceId> = std::collections::HashSet::new();
+
+    if let Some(raw_arr) = val.get("trace_ids") {
+        match raw_arr.as_array() {
+            Some(arr) => {
+                for item in arr {
+                    match item.as_str().filter(|x| !x.trim().is_empty()) {
+                        Some(st) => {
+                            let (tid, raw_tid) = TraceId::parse_lossless(st);
+                            if seen.insert(tid) {
+                                tids.push((tid, raw_tid));
+                            }
+                        }
+                        None => {
+                            return HttpResponse::error_json(
+                                400,
+                                "every entry in 'trace_ids' must be a non-empty string",
+                            );
+                        }
+                    }
+                }
+            }
+            None => {
+                return HttpResponse::error_json(
+                    400,
+                    "'trace_ids' must be an array of trace ID strings",
+                );
+            }
+        }
+    }
+
+    if let Some(sel) = selector_sql {
+        let upper = sel.to_ascii_uppercase();
+        let sql = if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
+            sel.to_string()
+        } else {
+            let limit = val
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10_000)
+                .clamp(1, 100_000);
+            format!("SELECT DISTINCT trace_id FROM spans WHERE ({sel}) LIMIT {limit}")
+        };
+        // Ensure the selector parses as a single read-only query statement before executing it
+        // under the authenticated caller's role and RLS policies.
+        match crate::query::parser::parse_query(&sql) {
+            Ok(ref stmt) if crate::query::executor::is_read_only_sql_stmt(stmt) => {}
+            Ok(_) => {
+                return HttpResponse::error_json(
+                    400,
+                    "promote selector must be a read-only SELECT query or WHERE filter expression",
+                );
+            }
+            Err(e) => {
+                return HttpResponse::error_json(400, &format!("invalid promote selector: {e}"));
+            }
+        }
+        let _ro_guard = crate::engine::ReadOnlyKeyMaterialScope::enter();
+        let qres = match db.query_as_role(&sql, principal.resolved_role.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return db_err_to_http_resp(e),
+        };
+        let tid_col = qres
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("trace_id"))
+            .unwrap_or(0);
+        let mut matched = 0usize;
+        for row in &qres.rows {
+            if let Some(st) = row.get(tid_col).and_then(|v| v.as_str()) {
+                matched += 1;
+                let (tid, raw_tid) = TraceId::parse_lossless(st);
+                if seen.insert(tid) {
+                    tids.push((tid, raw_tid));
+                }
+            }
+        }
+        if strict && matched == 0 && tids.is_empty() {
+            return HttpResponse::error_json(404, "no matching traces found to promote");
+        }
+    }
+
     match db.promote_dataset_with_ids(name, tids, desc) {
         Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
-        Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+        Err(e) => db_err_to_http_resp(e),
     }
 }
 
@@ -21582,40 +21698,63 @@ fn validate_dlpack_ring_path(
         return Err("ring_path cannot target hidden dotfiles".into());
     }
 
-    let base_allowed_dir = {
+    let (explicit_copy_dir, data_dir) = {
         let guard = db
             .inner
             .read()
             .map_err(|e| format!("engine lock poisoned: {e}"))?;
-        guard
-            .config
-            .copy_allowed_dir
-            .clone()
-            .unwrap_or_else(|| guard.config.data_dir.join("dlpack"))
-    };
-
-    // RT2-13: Confine non-superuser `can_admin` DLPack exports strictly inside a sanitized
-    // per-tenant subdirectory (`allowed_dir/<tenant>`) so tenant admins cannot clobber each other!
-    let allowed_dir = if principal.is_superuser {
-        base_allowed_dir
-    } else {
-        let tenant_sub = sanitize_tenant_dir_component(eff_tenant);
-        let dir = base_allowed_dir.join(tenant_sub);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to prepare tenant dlpack directory: {e}"))?;
-        dir
-    };
-
-    // Enforce strict confinement inside `allowed_dir` (rejects `/etc/...`, arbitrary absolute
-    // paths outside allowed_dir, `..` traversal, and existing or dangling symlinks!).
-    // A rejected path names the two ways to get a usable ring location.
-    let canonical = crate::security::validate_copy_path(path, &allowed_dir).map_err(|e| {
-        format!(
-            "{e} (pass a relative ring_path to place the ring under the server's DLPack directory, \
-             or start trajectdb serve with --copy-allowed-dir <dir>, e.g. --copy-allowed-dir /dev/shm \
-             for shared-memory rings)"
+        (
+            guard.config.copy_allowed_dir.clone(),
+            guard.config.data_dir.clone(),
         )
-    })?;
+    };
+    // A relative ring path always lands under `<data_dir>/dlpack`, so a rejected name there is
+    // never retried elsewhere. An absolute path may also target `<data_dir>/exports` by default.
+    let candidate_bases: Vec<std::path::PathBuf> = match explicit_copy_dir {
+        Some(dir) => vec![dir],
+        None if path.is_absolute() => vec![data_dir.join("dlpack"), data_dir.join("exports")],
+        None => vec![data_dir.join("dlpack")],
+    };
+
+    // Enforce strict confinement inside each allowed directory (rejects arbitrary absolute paths
+    // outside allowed directories, `..` traversal, and existing or dangling symlinks).
+    let mut last_err = String::new();
+    let mut validated: Option<std::path::PathBuf> = None;
+    for base_allowed_dir in candidate_bases {
+        // Confine non-superuser `can_admin` DLPack exports inside a sanitized per-tenant
+        // subdirectory (`allowed_dir/<tenant>`).
+        let allowed_dir = if principal.is_superuser {
+            base_allowed_dir
+        } else {
+            let tenant_sub = sanitize_tenant_dir_component(eff_tenant);
+            let dir = base_allowed_dir.join(tenant_sub);
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("failed to prepare tenant dlpack directory: {e}"))?;
+            dir
+        };
+        match crate::security::validate_copy_path(path, &allowed_dir) {
+            Ok(canonical) => {
+                validated = Some(canonical);
+                break;
+            }
+            Err(e) => {
+                if last_err.is_empty() {
+                    last_err = e.to_string();
+                }
+            }
+        }
+    }
+    // A rejected path names the two ways to get a usable ring location.
+    let canonical = match validated {
+        Some(c) => c,
+        None => {
+            return Err(format!(
+                "{last_err} (pass a relative ring_path to place the ring under the server's DLPack directory, \
+                 or start trajectdb serve with --copy-allowed-dir <dir>, e.g. --copy-allowed-dir /dev/shm \
+                 for shared-memory rings)"
+            ));
+        }
+    };
     crate::storage::dlpack_feeder::validate_ring_path(&canonical).map_err(|e| e.to_string())?;
     Ok(canonical)
 }
@@ -26107,6 +26246,34 @@ mod edge_sync_tests {
     }
 
     #[test]
+    fn test_web_ui_serves_structured_trace_waterfall() {
+        assert!(WEB_UI_HTML.contains("renderTraceView"));
+        assert!(WEB_UI_HTML.contains("flattenTreeNodes"));
+        assert!(WEB_UI_HTML.contains("visibleFlatNodes"));
+        assert!(WEB_UI_HTML.contains("wf-bar-track"));
+        assert!(WEB_UI_HTML.contains("toggleTraceNode"));
+        assert!(WEB_UI_HTML.contains("Span Attributes"));
+        assert!(WEB_UI_HTML.contains("data-wf-mode=\"json\""));
+        assert!(WEB_UI_HTML.contains("data-wf-toggle="));
+        assert!(WEB_UI_HTML.contains("data-wf-select="));
+        assert!(WEB_UI_HTML.contains("WF_MAX_RENDER_LIMIT"));
+        assert!(WEB_UI_HTML.contains("WF_MAX_ANOMALY_CHIPS"));
+        assert!(WEB_UI_HTML.contains("anomalies.slice(0, WF_MAX_ANOMALY_CHIPS)"));
+        assert!(WEB_UI_HTML.contains("attrs.slice(0, WF_MAX_RENDER_LIMIT)"));
+        assert!(WEB_UI_HTML.contains("cacheRenderLimit"));
+        assert!(WEB_UI_HTML.contains("steps.slice(0, effectiveLimit)"));
+        assert!(WEB_UI_HTML.contains("data-wf-action=\"cache-more\""));
+        assert!(WEB_UI_HTML.contains("'input_messages'"));
+        assert!(WEB_UI_HTML.contains("'output_text'"));
+        assert!(!WEB_UI_HTML.contains("Number.MAX_SAFE_INTEGER"));
+        assert!(!WEB_UI_HTML.contains("<h3>Execution Tree &amp; Critical Path</h3><pre>"));
+        assert!(!WEB_UI_HTML.contains("Math.max(1, ...flat.map("));
+        assert!(!WEB_UI_HTML.contains("onclick=\"toggleTraceNode"));
+        assert!(!WEB_UI_HTML.contains("onclick=\"selectTraceSpan"));
+        assert!(WEB_UI_HTML.contains("apiFetch(`/api/v1/traces/${enc}/tree`)"));
+    }
+
+    #[test]
     fn web_ui_uses_delegated_data_attributes_without_inline_interpolated_onclick() {
         // Guard against DOM-based XSS: never interpolate dynamic values into inline onclick="..."
         // attributes (HTML entities decode before JS parses the handler).
@@ -28145,6 +28312,14 @@ mod edge_sync_tests {
         assert!(err.contains("relative ring_path"), "{err}");
         assert!(err.contains("--copy-allowed-dir"), "{err}");
         assert!(!outside.exists(), "a rejected ring path must not be created");
+
+        // Absolute paths under `<data_dir>/exports` are accepted by default alongside `dlpack/`.
+        let exports_dir = dir.join("exports");
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        let in_exports = exports_dir.join("ring.tdbshm");
+        let ok_path = validate_dlpack_ring_path(&db, in_exports.to_str().unwrap(), &principal, "default")
+            .expect("absolute ring path under <data_dir>/exports must be accepted by default");
+        assert!(ok_path.ends_with("ring.tdbshm"));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

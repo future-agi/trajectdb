@@ -899,7 +899,7 @@ impl TrajectDb {
     /// traces and `(trace_id, span_id)` pairs BEFORE planning or writing the atomic GDPR WAL
     /// batch (so planning or WAL failures never leave remote S3 spans mutated).
     pub(super) fn scan_remote_user_links(&self, uid: &str) -> Result<RemoteUserLinks> {
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return Ok(RemoteUserLinks::default());
         };
         let target = SpanUserMatch::purge(uid);
@@ -944,7 +944,7 @@ impl TrajectDb {
         mut wan_targets: Option<&mut Vec<crate::cluster::geo_replication::WanSpanDeleteTarget>>,
     ) -> Result<usize> {
         let target = SpanUserMatch::purge(uid);
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return self.begin_span_erasure(db, |sp| Ok(target.matches(sp)));
         };
         // In stateless mode the local columnar store never sees the spans.

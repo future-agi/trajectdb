@@ -5142,7 +5142,7 @@ pub(crate) fn pre_check_container_text_for_columns(
 }
 
 /// Check table-level RBAC grants AND fetch all Row-Level Security (RLS) policies for DML (`INSERT`/`UPDATE`/`DELETE`).
-fn check_dml_table_and_rls(
+pub(crate) fn check_dml_table_and_rls(
     db: &TrajectDb,
     active_role: Option<&str>,
     table_name: &str,
@@ -8577,14 +8577,60 @@ fn execute_statement_inner_body(
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
-            if !database.eq_ignore_ascii_case("default") {
+            let legacy_builtin_insert = crate::cluster::apply_level::replicated_apply_below(2);
+            let norm_table = table
+                .trim()
+                .trim_matches('"')
+                .trim_matches('`')
+                .to_ascii_lowercase();
+            let base_table = if legacy_builtin_insert {
+                norm_table.as_str()
+            } else {
+                norm_table
+                    .strip_prefix("public.")
+                    .or_else(|| norm_table.strip_prefix("default."))
+                    .unwrap_or(&norm_table)
+            };
+            // Built-in span and score SQL inserts enforce role-aware RBAC and per-tenant RLS write
+            // scope via `validate_span_write_scope` / `ingest_spans_*_as_role` and
+            // `check_score_write_rbac` / `validate_score_json_write_scope` / `ingest_scores_as_role`.
+            let builtin_canonical = if legacy_builtin_insert {
+                None
+            } else {
+                match base_table {
+                    "spans"
+                    | "observations"
+                    | "tracer_observation_span"
+                    | "tracer_observation_span_v2" => Some("spans"),
+                    "scores" | "annotations" | "tracer_eval_logger" => Some("scores"),
+                    _ => None,
+                }
+            };
+            let is_builtin_db = database.eq_ignore_ascii_case("default")
+                || (!legacy_builtin_insert
+                    && database.eq_ignore_ascii_case("public")
+                    && builtin_canonical.is_some());
+            if !is_builtin_db {
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
             }
-            if table.eq_ignore_ascii_case("spans")
-                || table.eq_ignore_ascii_case("observations")
-                || table.eq_ignore_ascii_case("tracer_observation_span")
-            {
+            if let Some(canonical) = builtin_canonical {
+                let _ = check_dml_table_and_rls(db, active_role, canonical)?;
+            }
+            let is_builtin_spans = if legacy_builtin_insert {
+                table.eq_ignore_ascii_case("spans")
+                    || table.eq_ignore_ascii_case("observations")
+                    || table.eq_ignore_ascii_case("tracer_observation_span")
+            } else {
+                matches!(
+                    base_table,
+                    "spans"
+                        | "observations"
+                        | "tracer_observation_span"
+                        | "tracer_observation_span_v2"
+                )
+            };
+            if is_builtin_spans {
                 let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
                 let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
@@ -8602,8 +8648,14 @@ fn execute_statement_inner_body(
                 } else {
                     columns.clone()
                 };
+                let raft_step = if legacy_builtin_insert {
+                    None
+                } else {
+                    crate::cluster::multi_raft::next_raft_apply_step()
+                };
                 let mut spans = Vec::with_capacity(values.len());
-                for tuple in values {
+                let mut has_lww_cols = false;
+                for (row_idx, tuple) in values.into_iter().enumerate() {
                     if tuple.len() > target_cols.len() {
                         return Err(DbError::InvalidArgument(format!(
                             "INSERT INTO {table}: row has {} values for {} columns",
@@ -8613,20 +8665,100 @@ fn execute_statement_inner_body(
                     }
                     let mut obj = BTreeMap::new();
                     for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+                        let col_key = if legacy_builtin_insert {
+                            col.clone()
+                        } else {
+                            let low = col.to_ascii_lowercase();
+                            if matches!(
+                                low.as_str(),
+                                "_version"
+                                    | "_peerdb_version"
+                                    | "is_deleted"
+                                    | "_peerdb_is_deleted"
+                            ) {
+                                has_lww_cols = true;
+                            }
+                            low
+                        };
                         let val = eval_expr(expr, &empty_row, &empty_ctx);
-                        obj.insert(col.clone(), val);
+                        obj.insert(col_key, val);
                     }
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
                     }
-                    let span = crate::model::span::Span::from_json(&JsonValue::Object(obj))?;
+                    // Keep replicated Multi-Raft SQL span inserts deterministic when IDs or
+                    // timestamps are omitted or non-string so every replica stores identical rows,
+                    // including across multiple statements in a single Raft entry.
+                    let span = if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
+                        let tid_h = crate::crypto::blake3::hash(
+                            format!(
+                                "raft-sql-span-tid:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                            )
+                            .as_bytes(),
+                        );
+                        let mut tid_bytes = [0u8; 16];
+                        tid_bytes.copy_from_slice(&tid_h[..16]);
+                        let sid_h = crate::crypto::blake3::hash(
+                            format!(
+                                "raft-sql-span-sid:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                            )
+                            .as_bytes(),
+                        );
+                        let mut sid_bytes = [0u8; 8];
+                        sid_bytes.copy_from_slice(&sid_h[..8]);
+                        crate::model::span::Span::from_json_with_defaults(
+                            &JsonValue::Object(obj),
+                            crate::model::ids::TraceId(tid_bytes),
+                            crate::model::ids::SpanId(sid_bytes),
+                            crate::engine::replicated_apply_or_local_ns(),
+                        )?
+                    } else {
+                        crate::model::span::Span::from_json(&JsonValue::Object(obj))?
+                    };
                     spans.push(span);
+                }
+                let span_count = spans.len();
+                let staged = if legacy_builtin_insert || !db.in_transaction_in(session_id) {
+                    false
+                } else {
+                    // Validate RBAC and per-tenant RLS write scope BEFORE staging so an
+                    // unauthorized or cross-tenant insert fails immediately and never leaves a
+                    // partial transaction commit.
+                    db.check_span_write_rbac(active_role)?;
+                    db.validate_span_write_scope(&mut spans, active_role)?;
+                    if let Some(br) = eff_branch
+                        && br != crate::storage::branching::MAIN_BRANCH
+                    {
+                        db.stage_tx_builtin_write_in(
+                            session_id,
+                            crate::storage::relations::StagedBuiltinWrite::BranchSpans {
+                                branch: br.to_string(),
+                                tenant: eff_tenant.clone(),
+                                spans: spans.clone(),
+                                role: active_role.map(str::to_string),
+                            },
+                        )?
+                    } else {
+                        db.stage_tx_builtin_write_in(
+                            session_id,
+                            crate::storage::relations::StagedBuiltinWrite::Spans {
+                                spans: spans.clone(),
+                                lww: has_lww_cols,
+                                role: active_role.map(str::to_string),
+                            },
+                        )?
+                    }
+                };
+                if staged {
+                    return Ok(ok_status_res("INSERT", span_count as i64, start));
                 }
                 let written = if let Some(br) = eff_branch
                     && br != crate::storage::branching::MAIN_BRANCH
                 {
                     db.write_spans_to_branch_as_role(br, &eff_tenant, spans, active_role)?
                         .len()
+                } else if has_lww_cols {
+                    db.ingest_spans_lww_as_role(spans, active_role)?
                 } else {
                     db.ingest_spans_dedup_as_role(spans, active_role)?.len()
                 };
@@ -8637,6 +8769,85 @@ fn execute_statement_inner_body(
                 return Err(DbError::InvalidArgument(format!(
                     "INSERT INTO ... BRANCH is currently supported on 'spans' (got '{table}')"
                 )));
+            }
+            if !legacy_builtin_insert
+                && matches!(base_table, "scores" | "annotations" | "tracer_eval_logger")
+            {
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    vec![
+                        "trace_id".into(),
+                        "span_id".into(),
+                        "name".into(),
+                        "value".into(),
+                        "label".into(),
+                        "comment".into(),
+                    ]
+                } else {
+                    columns
+                };
+                let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+                let mut scores = Vec::with_capacity(values.len());
+                let mut raw_rows = Vec::with_capacity(values.len());
+                for (row_idx, tuple) in values.into_iter().enumerate() {
+                    if tuple.len() > target_cols.len() {
+                        return Err(DbError::InvalidArgument(format!(
+                            "INSERT INTO {table}: row has {} values for {} columns",
+                            tuple.len(),
+                            target_cols.len()
+                        )));
+                    }
+                    let mut m = BTreeMap::new();
+                    for (c, expr) in target_cols.iter().zip(tuple.iter()) {
+                        m.insert(
+                            c.to_ascii_lowercase(),
+                            eval_expr(expr, &empty_row, &empty_ctx),
+                        );
+                    }
+                    if let Some(err) = empty_ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    let row_json = JsonValue::Object(m);
+                    let score = if let Some((shard_id, raft_index, step_ordinal)) = raft_step {
+                        let h = crate::crypto::blake3::hash(
+                            format!(
+                                "raft-sql-score-id:{shard_id}:{raft_index}:{step_ordinal}:{row_idx}"
+                            )
+                            .as_bytes(),
+                        );
+                        let mut sid_bytes = [0u8; 8];
+                        sid_bytes.copy_from_slice(&h[..8]);
+                        let default_score_id = format!(
+                            "sc_{}",
+                            crate::model::ids::SpanId(sid_bytes).to_hex()
+                        );
+                        crate::model::eval::EvalScore::from_json_with_defaults(
+                            &row_json,
+                            crate::engine::replicated_apply_or_local_ns(),
+                            &default_score_id,
+                        )?
+                    } else {
+                        crate::model::eval::EvalScore::from_json(&row_json)?
+                    };
+                    raw_rows.push(row_json);
+                    scores.push(score);
+                }
+                // Enforce the exact same role RBAC, raw JSON metadata scope, and trace-linked
+                // cross-tenant ownership checks as REST `POST /api/v1/scores` before staging or writing.
+                db.check_score_write_rbac(active_role)?;
+                db.validate_score_json_write_scope(&raw_rows, &mut scores, active_role)?;
+                let inserted = scores.len();
+                if db.stage_tx_builtin_write_in(
+                    session_id,
+                    crate::storage::relations::StagedBuiltinWrite::Scores {
+                        scores: scores.clone(),
+                        role: active_role.map(str::to_string),
+                    },
+                )? {
+                    return Ok(ok_status_res("INSERT", inserted as i64, start));
+                }
+                db.put_scores(scores)?;
+                db.bump_data_generation();
+                return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
             if let Some(dict_def) = db
                 .dictionaries()
@@ -115995,6 +116206,7 @@ fn ensure_tx_writable_if_mutating(
     let is_staged_relational_op = match stmt {
         Statement::CreateTable { name, .. } => !name.eq_ignore_ascii_case("traces"),
         Statement::InsertInto { table, .. } => {
+            let legacy_builtin_insert = crate::cluster::apply_level::replicated_apply_below(2);
             let dict_opt = db
                 .dictionaries()
                 .get_dictionary(table)
@@ -116019,7 +116231,12 @@ fn ensure_tx_writable_if_mutating(
                                 .is_ok()
                     })
             });
-            !table.eq_ignore_ascii_case("spans")
+            // At apply level >= 2 (and outside replicated apply), built-in span/score inserts and
+            // relational `UserTable` inserts are both staged in `TransactionState` until `COMMIT`
+            // (and discarded cleanly on `ROLLBACK` / savepoint rollback). Level-1 replicated apply
+            // keeps the baseline `spans` refusal (`0A000`). Custom columnar `.ctseg` tables and
+            // dictionaries remain non-transactional at all levels.
+            (!legacy_builtin_insert || !table.eq_ignore_ascii_case("spans"))
                 && resolve_custom_table_name(db, table).is_none()
                 && !is_accessible_dict
         }

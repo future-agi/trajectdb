@@ -6606,9 +6606,11 @@ impl StatelessS3ServerEngine {
 
     /// Load a named control-plane/catalog state blob from `<prefix>/stateless_state/{name}`,
     /// returning `Ok(None)` cleanly if the object does not yet exist.
+    /// Reads through `uncached_store` because state blobs (such as `rbac_state.json` and
+    /// `scores_state.json`) are mutable keys overwritten in place by writers.
     pub fn get_state_object(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let key = stateless_state_key(&self.config.prefix, name)?;
-        match self.store.get(&key) {
+        match self.uncached_store.get(&key) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(DbError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),

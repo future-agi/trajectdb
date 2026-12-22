@@ -339,8 +339,7 @@ fn a_large_stateless_fill_feeds_each_segment_in_slices() {
             .unwrap();
     }
     let largest = db
-        .stateless_s3
-        .as_ref()
+        .stateless_s3()
         .expect("a stateless engine")
         .refresh_manifest()
         .unwrap()

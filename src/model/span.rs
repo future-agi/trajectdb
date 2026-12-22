@@ -1643,6 +1643,30 @@ impl Span {
 
     #[allow(clippy::field_reassign_with_default)]
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        Self::from_json_inner(v, None, None, None)
+    }
+
+    pub fn from_json_with_defaults(
+        v: &JsonValue,
+        default_trace_id: TraceId,
+        default_span_id: SpanId,
+        default_now_ns: u64,
+    ) -> Result<Self> {
+        Self::from_json_inner(
+            v,
+            Some(default_trace_id),
+            Some(default_span_id),
+            Some(default_now_ns),
+        )
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    fn from_json_inner(
+        v: &JsonValue,
+        default_trace_id: Option<TraceId>,
+        default_span_id: Option<SpanId>,
+        default_now_ns: Option<u64>,
+    ) -> Result<Self> {
         let mut s = Span::default();
         let first_non_empty_str = |keys: &[&str]| -> Option<&str> {
             keys.iter()
@@ -1656,12 +1680,12 @@ impl Span {
         };
         let (trace_id, raw_trace_id) = match first_non_empty_str(&["trace_id"]) {
             Some(ts) => TraceId::parse_lossless(ts),
-            None => (TraceId::new_random(), None),
+            None => (default_trace_id.unwrap_or_else(TraceId::new_random), None),
         };
         s.trace_id = trace_id;
         let (span_id, raw_span_id) = match first_non_empty_str(&["span_id", "id"]) {
             Some(ss) => SpanId::parse_lossless(ss),
-            None => (SpanId::new_random(), None),
+            None => (default_span_id.unwrap_or_else(SpanId::new_random), None),
         };
         s.span_id = span_id;
         let mut raw_parent_span_id: Option<String> = None;
@@ -1722,7 +1746,7 @@ impl Span {
             v,
             &["start_ns", "start_time", "start_time_unix_nano", "timestamp"],
         )?
-        .unwrap_or_else(crate::model::ids::now_unix_nanos);
+        .unwrap_or_else(|| default_now_ns.unwrap_or_else(crate::model::ids::now_unix_nanos));
         s.end_ns = parse_span_time(v, &["end_ns", "end_time", "end_time_unix_nano"])?
             .or_else(|| {
                 first_non_null(&["latency_ms", "duration_ms"])

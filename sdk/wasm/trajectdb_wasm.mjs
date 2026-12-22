@@ -10,6 +10,34 @@ const textDecoder = new TextDecoder("utf-8");
 
 let _defaultRuntime = null;
 let _nodeWebCrypto = null;
+const _activeOpfsWalOwners = new Map();
+const _pendingOpfsWalFlushes = new Map();
+const _WAL_MUTATING_OPS = new Set([
+  "ingest_span",
+  "ingest_messages",
+  "put_blob",
+  "put_frame",
+  "upsert_vector",
+  "remember",
+  "invalidate_memory",
+  "add_memory_edge",
+  "ingest_sensor_frame",
+  "import_ndjson",
+  "apply_sync_delta",
+  "compaction_apply_delta",
+  "flight_configure",
+  "flight_flush_clips",
+]);
+
+function isWalMutatingOp(opObj) {
+  if (!opObj || typeof opObj.op !== "string") return false;
+  if (_WAL_MUTATING_OPS.has(opObj.op)) return true;
+  if (opObj.op === "query_sql" && typeof opObj.sql === "string") {
+    const lead = opObj.sql.trim().split(/\s+/, 1)[0].toUpperCase();
+    return lead !== "SELECT" && lead !== "EXPLAIN" && lead !== "SHOW" && lead !== "WITH";
+  }
+  return false;
+}
 
 /**
  * Error thrown when an OPFS database filename is already open by another handle or tab/worker,
@@ -550,6 +578,10 @@ export class TrajectEdgeWasm {
     const lock = await acquireOpfsLock(normName);
     let db = null;
     try {
+      const pendingWalFlush = _pendingOpfsWalFlushes.get(normName);
+      if (pendingWalFlush) {
+        await pendingWalFlush;
+      }
       const root = await navigator.storage.getDirectory();
       const snapBuf = await readOpfsFileBytesIfExists(root, normName);
       const prevBuf = await readOpfsFileBytesIfExists(root, `${normName}.prev`);
@@ -619,6 +651,32 @@ export class TrajectEdgeWasm {
         }
         db._opfsExpectedWalFp = walFp;
         db.exec({ op: "enable_wal", enabled: true, bind_identity: true });
+        const prevOwner = _activeOpfsWalOwners.get(normName);
+        if (prevOwner && prevOwner !== db) {
+          prevOwner._detachOpfsAutoFlush();
+        }
+        _activeOpfsWalOwners.set(normName, db);
+        db._opfsWalFilename = normName;
+        db._autoFlushOnWrite = options?.autoFlushOnWrite !== false;
+        try {
+          db._lastSavedWalBytes = new Uint8Array(db.exportWalBytes());
+        } catch (_) {
+          db._lastSavedWalBytes = null;
+        }
+        db._autoFlushTimer = null;
+        db._opfsWriteChain = Promise.resolve();
+        if (
+          options?.autoFlushOnPageHide !== false &&
+          typeof globalThis !== "undefined" &&
+          typeof globalThis.addEventListener === "function"
+        ) {
+          const onPageHide = () => {
+            db._cancelAutoFlushTimer();
+            db._enqueueWalAutoFlush();
+          };
+          db._onPageHide = onPageHide;
+          globalThis.addEventListener("pagehide", onPageHide);
+        }
       } else {
         db.exec({ op: "enable_wal", enabled: false, bind_identity: true });
       }
@@ -649,6 +707,10 @@ export class TrajectEdgeWasm {
     const normName = normalizeOpfsFilename(filename);
     const lock = await acquireOpfsLock(normName);
     try {
+      const pendingWalFlush = _pendingOpfsWalFlushes.get(normName);
+      if (pendingWalFlush) {
+        await pendingWalFlush;
+      }
       const root = await navigator.storage.getDirectory();
       for (const entry of [normName, `${normName}.wal`, `${normName}.prev`, `${normName}.tmp`]) {
         await removeOpfsEntryBestEffort(root, entry);
@@ -662,6 +724,11 @@ export class TrajectEdgeWasm {
    * Load a `.tedge` snapshot + replay any sibling `<filename>.wal` micro-WAL from Browser OPFS,
    * automatically healing any torn trailing WAL bytes and enabling WAL recording for new writes.
    * Acquires an exclusive in-page and Web Lock for `filename` until `close()` / `free()` is called.
+   * Schedules a coalesced, serialized background OPFS WAL flush on writes (disable with
+   * `{ autoFlushOnWrite: false }`) and registers a `pagehide` flush fallback (disable with
+   * `{ autoFlushOnPageHide: false }`) so writes persist to OPFS before page reload.
+   * For immediate programmatic navigation right after a write, callers may also
+   * `await db.saveWalToOpfs(filename)`.
    */
   async openFromOpfsWithWal(filename = "trajectdb.tedge", options = {}) {
     return this._openFromOpfsInternal(filename, options, true);
@@ -764,6 +831,7 @@ export class TrajectEdgeInstance {
       after.totalCheckpoints > before.totalCheckpoints ||
       (before.bytesSinceCheckpoint > 0 && after.bytesSinceCheckpoint === 0)
     ) {
+      this._cancelAutoFlushTimer();
       this._opfsCheckpointPending = true;
       this._opfsCheckpointSavedFiles.clear();
     }
@@ -870,16 +938,21 @@ export class TrajectEdgeInstance {
         this._rt._exports.traject_edge_exec_json(handle, inPtr, encoded.length)
       );
       if (!outPtr) throw new Error(this._rt._lastError());
+      let parsed;
       try {
-        const res = JSON.parse(this._rt._readCString(outPtr));
-        if (opObj && opObj.op === "checkpoint") {
-          this._opfsCheckpointPending = true;
-          this._opfsCheckpointSavedFiles.clear();
-        }
-        return res;
+        parsed = JSON.parse(this._rt._readCString(outPtr));
       } finally {
         this._rt._exports.traject_edge_free_str(outPtr);
       }
+      if (opObj && opObj.op === "checkpoint") {
+        this._cancelAutoFlushTimer();
+        this._opfsCheckpointPending = true;
+        this._opfsCheckpointSavedFiles.clear();
+      }
+      if (isWalMutatingOp(opObj)) {
+        this._scheduleOpfsWalAutoFlush();
+      }
+      return parsed;
     } finally {
       this._rt._exports.traject_edge_dealloc(inPtr, encoded.length);
     }
@@ -921,6 +994,10 @@ export class TrajectEdgeInstance {
   }
 
   async saveToOpfs(filename = "trajectdb.tedge") {
+    this._cancelAutoFlushTimer();
+    if (this._opfsWriteChain) {
+      await this._opfsWriteChain;
+    }
     const normName = normalizeOpfsFilename(filename);
     const transientLock =
       this._opfsFilename === normName ? null : await acquireOpfsLock(normName);
@@ -1111,11 +1188,16 @@ export class TrajectEdgeInstance {
    * Returns `{ ok, snapshot_bytes, wal_bytes_cleared, wal_frames_cleared, total_checkpoints }`.
    */
   checkpoint() {
+    this._cancelAutoFlushTimer();
     return this.exec({ op: "checkpoint" });
   }
 
   /** Persist only uncommitted micro-WAL bytes to Browser OPFS (`<filename>.wal`). */
   async saveWalToOpfs(filename = "trajectdb.tedge") {
+    this._cancelAutoFlushTimer();
+    if (this._opfsWriteChain) {
+      await this._opfsWriteChain;
+    }
     const normName = normalizeOpfsFilename(filename);
     if (this._opfsCheckpointPending && !this._opfsCheckpointSavedFiles.has(normName)) {
       throw new OpfsCheckpointError(
@@ -1150,6 +1232,9 @@ export class TrajectEdgeInstance {
       }
       if (this._opfsFilename === normName) {
         this._opfsExpectedWalFp = fingerprintBytes(walBytes);
+      }
+      if (this._opfsWalFilename === normName) {
+        this._lastSavedWalBytes = new Uint8Array(walBytes);
       }
       return walBytes.length;
     } finally {
@@ -1632,7 +1717,169 @@ export class TrajectEdgeInstance {
     return this.exec({ op: "stats" });
   }
 
+  _cancelAutoFlushTimer() {
+    if (this._autoFlushTimer !== null && this._autoFlushTimer !== undefined) {
+      clearTimeout(this._autoFlushTimer);
+      this._autoFlushTimer = null;
+    }
+  }
+
+  _scheduleOpfsWalAutoFlush() {
+    if (
+      !this._handle ||
+      !this._opfsWalFilename ||
+      !this._autoFlushOnWrite ||
+      this._opfsCheckpointPending ||
+      this._autoFlushTimer !== null
+    ) {
+      return;
+    }
+    if (typeof setTimeout !== "function") {
+      return;
+    }
+    this._autoFlushTimer = setTimeout(() => {
+      this._autoFlushTimer = null;
+      this._enqueueWalAutoFlush();
+    }, 0);
+  }
+
+  _enqueueWalAutoFlush() {
+    if (
+      !this._handle ||
+      !this._opfsWalFilename ||
+      this._opfsCheckpointPending ||
+      _activeOpfsWalOwners.get(this._opfsWalFilename) !== this
+    ) {
+      return this._opfsWriteChain || Promise.resolve();
+    }
+    const filename = this._opfsWalFilename;
+    let walBytes;
+    try {
+      walBytes = this.exportWalBytes();
+    } catch (_) {
+      return this._opfsWriteChain || Promise.resolve();
+    }
+    if (!walBytes || walBytes.length === 0 || this._walBytesMatchLastSaved(walBytes)) {
+      return this._opfsWriteChain || Promise.resolve();
+    }
+    const snapshot = new Uint8Array(walBytes);
+    const chain = this._opfsWriteChain || Promise.resolve();
+    const next = chain.then(async () => {
+      if (
+        _activeOpfsWalOwners.get(filename) !== this ||
+        this._opfsCheckpointPending ||
+        this._walBytesMatchLastSaved(snapshot)
+      ) {
+        return 0;
+      }
+      const written = await this._writeWalBytesToOpfs(filename, snapshot, this._opfsExpectedWalFp);
+      this._opfsExpectedWalFp = fingerprintBytes(snapshot);
+      if (this._opfsWalFilename === filename) {
+        this._lastSavedWalBytes = snapshot;
+      }
+      return written;
+    });
+    this._opfsWriteChain = next.catch(() => {});
+    return this._opfsWriteChain;
+  }
+
+  _detachOpfsAutoFlush() {
+    this._cancelAutoFlushTimer();
+    if (
+      this._onPageHide &&
+      typeof globalThis !== "undefined" &&
+      typeof globalThis.removeEventListener === "function"
+    ) {
+      globalThis.removeEventListener("pagehide", this._onPageHide);
+      this._onPageHide = null;
+    }
+    if (this._opfsWalFilename && _activeOpfsWalOwners.get(this._opfsWalFilename) === this) {
+      _activeOpfsWalOwners.delete(this._opfsWalFilename);
+    }
+  }
+
+  _walBytesMatchLastSaved(walBytes) {
+    const prev = this._lastSavedWalBytes;
+    if (!prev || prev.length !== walBytes.length) {
+      return false;
+    }
+    for (let i = 0; i < prev.length; i++) {
+      if (prev[i] !== walBytes[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async _writeWalBytesToOpfs(filename, walBytes, expectedWalFp = undefined) {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.storage ||
+      typeof navigator.storage.getDirectory !== "function"
+    ) {
+      return 0;
+    }
+    const root = await navigator.storage.getDirectory();
+    const walName = `${filename}.wal`;
+    if (expectedWalFp !== undefined) {
+      const diskBytes = await readOpfsFileBytesIfExists(root, walName);
+      if (fingerprintBytes(diskBytes) !== expectedWalFp) {
+        throw new OpfsLockError(
+          filename,
+          `OPFS WAL '${walName}' was modified externally since this handle opened or last saved it; refusing to overwrite concurrent writes.`,
+          { code: "OPFS_CONCURRENT_WRITE" }
+        );
+      }
+    }
+    const fh = await root.getFileHandle(walName, { create: true });
+    const writable = await fh.createWritable();
+    try {
+      await writable.write(walBytes);
+      await writable.close();
+    } catch (err) {
+      await writable.abort().catch(() => {});
+      throw err;
+    }
+    return walBytes.length;
+  }
+
   close() {
+    const isOwner =
+      Boolean(this._opfsWalFilename) &&
+      _activeOpfsWalOwners.get(this._opfsWalFilename) === this;
+    this._detachOpfsAutoFlush();
+    const filename = this._opfsWalFilename;
+    if (this._handle && filename) {
+      const pendingCheckpoint = Boolean(this._opfsCheckpointPending);
+      this._opfsWalFilename = null;
+      if (isOwner && !pendingCheckpoint) {
+        try {
+          const walBytes = this.exportWalBytes();
+          if (walBytes && walBytes.length > 0 && !this._walBytesMatchLastSaved(walBytes)) {
+            const snapshot = new Uint8Array(walBytes);
+            const chain = this._opfsWriteChain || Promise.resolve();
+            this._opfsWriteChain = chain
+              .then(async () => {
+                await this._writeWalBytesToOpfs(filename, snapshot, this._opfsExpectedWalFp);
+                this._opfsExpectedWalFp = fingerprintBytes(snapshot);
+              })
+              .catch(() => {});
+          }
+        } catch (_) {}
+      }
+      if (this._opfsWriteChain) {
+        const prev = _pendingOpfsWalFlushes.get(filename);
+        const cur = this._opfsWriteChain;
+        const tracked = prev ? prev.then(() => cur, () => cur) : cur;
+        _pendingOpfsWalFlushes.set(filename, tracked);
+        tracked.finally(() => {
+          if (_pendingOpfsWalFlushes.get(filename) === tracked) {
+            _pendingOpfsWalFlushes.delete(filename);
+          }
+        });
+      }
+      this._lastSavedWalBytes = null;
+    }
     this._releaseOpfsLock();
     if (this._handle) {
       this._rt._exports.traject_edge_close(this._handle);

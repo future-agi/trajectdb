@@ -18,6 +18,8 @@ mod e2e_alerts_cdc_atql_pgwire_pricing;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_stateless_reader_sql_insert_promote_and_ui.rs"]
+mod e2e_stateless_reader_sql_insert_promote_and_ui;
 #[path = "e2e_branch_writes_lake_refresh_retention.rs"]
 mod e2e_branch_writes_lake_refresh_retention;
 #[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]

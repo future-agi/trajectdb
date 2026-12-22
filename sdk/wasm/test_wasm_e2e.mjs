@@ -360,6 +360,129 @@ async function testOpfsPersistence(runtime) {
     assert.equal(s5.walStats().frames_since_checkpoint, 1);
     s5.close();
 
+    // Session 6a: writes auto-flush to OPFS on the next event-loop tick while the page is still
+    // alive (surviving reload even without pagehide or close()), while exclusive OPFS locks still
+    // reject concurrent opens on the same filename until the active handle closes.
+    const writeFlushFile = "e2e-opfs-autowrite.tedge";
+    const writeFlushWal = `${writeFlushFile}.wal`;
+    const s6w = await runtime.openFromOpfsWithWal(writeFlushFile, { autoFlushOnPageHide: false });
+    ingest(s6w, "opfs_auto_write_1");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Verify WAL bytes were already flushed to OPFS BEFORE close() or pagehide ever fired.
+    const flushedBeforeClose = committed(writeFlushWal);
+    assert.ok(
+      flushedBeforeClose && flushedBeforeClose.length > 5,
+      "writes must auto-flush to OPFS before reload even when pagehide/close do not fire"
+    );
+    const probeFlush1 = runtime.open();
+    probeFlush1.applyWalBytes(flushedBeforeClose);
+    assert.deepEqual(
+      spanIds(probeFlush1),
+      ["opfs_auto_write_1"],
+      "auto-flushed WAL on disk must already contain opfs_auto_write_1 before close()"
+    );
+    probeFlush1.close();
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(writeFlushFile, null),
+      (err) => err instanceof OpfsLockError && err.code === "OPFS_LOCK_HELD",
+      "second open while handle is still open must reject with OpfsLockError"
+    );
+    s6w.close();
+    const s6wReopen = await runtime.openFromOpfsWithWal(writeFlushFile, null);
+    assert.deepEqual(
+      spanIds(s6wReopen),
+      ["opfs_auto_write_1"],
+      "reopen after close must recover auto-flushed writes"
+    );
+    ingest(s6wReopen, "opfs_auto_write_2");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Firing pagehide after the closed handle (s6w) was detached MUST NOT overwrite s6wReopen's WAL.
+    await firePageHide();
+    s6wReopen.close();
+    const s6wVerify = await runtime.openFromOpfsWithWal(writeFlushFile, null);
+    assert.deepEqual(
+      spanIds(s6wVerify),
+      ["opfs_auto_write_1", "opfs_auto_write_2"],
+      "reopening after second write + pagehide must preserve all auto-flushed spans"
+    );
+    s6wVerify.close();
+
+    // Session 6b: uncommitted WAL frames flush automatically on pagehide and close() even when
+    // write-triggered auto-flush is disabled, surviving a reopen on the same origin.
+    const autoFile = "e2e-opfs-autoflush.tedge";
+    const autoWal = `${autoFile}.wal`;
+    const s6 = await runtime.openFromOpfsWithWal(autoFile, { autoFlushOnWrite: false });
+    ingest(s6, "opfs_auto_pagehide");
+    assert.equal(opfs.files.has(autoWal), false, "autoFlushOnWrite:false must not flush before pagehide");
+    await firePageHide();
+    const pageHideFlushed = committed(autoWal);
+    assert.ok(
+      pageHideFlushed && pageHideFlushed.length > 5,
+      "uncommitted WAL frames must flush on pagehide before close()"
+    );
+    s6.close();
+    const s6Reopen = await runtime.openFromOpfsWithWal(autoFile, null);
+    assert.deepEqual(
+      spanIds(s6Reopen),
+      ["opfs_auto_pagehide"],
+      "uncommitted WAL frames must flush on pagehide and survive reload"
+    );
+    s6Reopen.close();
+
+    const closeFile = "e2e-opfs-autoclose.tedge";
+    const s7 = await runtime.openFromOpfsWithWal(closeFile, {
+      autoFlushOnWrite: false,
+      autoFlushOnPageHide: false,
+    });
+    ingest(s7, "opfs_auto_close");
+    assert.equal(s7.close(), undefined, "close() must stay synchronous while scheduling OPFS WAL flush");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const s7Reopen = await runtime.openFromOpfsWithWal(closeFile, { autoFlushOnPageHide: false });
+    assert.deepEqual(
+      spanIds(s7Reopen),
+      ["opfs_auto_close"],
+      "uncommitted WAL frames must flush on close() and survive reopen"
+    );
+    s7Reopen.close();
+
+    // Session 7: after checkpoint() before saveToOpfs() finishes, a post-checkpoint write followed
+    // by pagehide or close() MUST NOT overwrite the previously saved pre-checkpoint WAL frames.
+    const ckptFile = "e2e-opfs-ckpt-guard.tedge";
+    const ckptWalFile = `${ckptFile}.wal`;
+    const s8 = await runtime.openFromOpfsWithWal(ckptFile, null);
+    ingest(s8, "ckpt_a");
+    ingest(s8, "ckpt_b");
+    assert.ok((await s8.saveWalToOpfs(ckptFile)) > 5);
+    const savedAB = committed(ckptWalFile);
+    assert.equal(s8.checkpoint().wal_frames_cleared, 2);
+    ingest(s8, "ckpt_c_after_checkpoint");
+    const opensBeforeGuard = opfs.counters.writablesOpened;
+    await firePageHide();
+    assert.equal(
+      opfs.counters.writablesOpened,
+      opensBeforeGuard,
+      "pagehide after checkpoint() before saveToOpfs() must not overwrite saved WAL"
+    );
+    assert.deepEqual(
+      committed(ckptWalFile),
+      savedAB,
+      "saved pre-checkpoint WAL [a,b] must remain intact after post-checkpoint write + pagehide"
+    );
+    assert.equal(s8.close(), undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(
+      committed(ckptWalFile),
+      savedAB,
+      "close() after checkpoint() before saveToOpfs() must not overwrite saved pre-checkpoint WAL"
+    );
+    const s8Reopen = await runtime.openFromOpfsWithWal(ckptFile, null);
+    assert.deepEqual(
+      spanIds(s8Reopen),
+      ["ckpt_a", "ckpt_b"],
+      "reopen must still recover saved pre-checkpoint frames [a,b]"
+    );
+    s8Reopen.close();
+
     // An existing 0-byte snapshot without a `.prev` fallback must fail closed (never silently
     // return an empty database after a mid-write SIGKILL truncated the snapshot to 0 bytes).
     const emptyFile = "e2e-opfs-empty.tedge";

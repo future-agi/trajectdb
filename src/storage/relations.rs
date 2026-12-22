@@ -1304,6 +1304,26 @@ impl ColumnStat {
     }
 }
 
+/// Built-in span/score writes buffered inside an explicit session transaction until `COMMIT`.
+#[derive(Debug, Clone)]
+pub enum StagedBuiltinWrite {
+    Spans {
+        spans: Vec<crate::model::span::Span>,
+        lww: bool,
+        role: Option<String>,
+    },
+    BranchSpans {
+        branch: String,
+        tenant: String,
+        spans: Vec<crate::model::span::Span>,
+        role: Option<String>,
+    },
+    Scores {
+        scores: Vec<crate::model::eval::EvalScore>,
+        role: Option<String>,
+    },
+}
+
 /// Stable row identity inside an active transaction, decoupling staged inserts from committed
 /// rows and remaining invariant under concurrent autocommit deletes, row shifts, `_rowid`
 /// mutations, and duplicate or non-integer `_rowid` values.
@@ -1809,8 +1829,10 @@ pub struct TransactionState {
     pub overlays: HashMap<String, StagedTableOverlay>,
     /// Ordered list of in-memory transaction deltas lowered to O(1) WAL records at `COMMIT`.
     pub deltas: Vec<TxDelta>,
-    /// Stack of `(savepoint_name, delta_len, overlays_snapshot)` for `ROLLBACK TO SAVEPOINT`.
-    pub savepoints: Vec<(String, usize, HashMap<String, StagedTableOverlay>)>,
+    /// Built-in `spans` / `scores` SQL inserts buffered until `COMMIT` (discarded on `ROLLBACK`).
+    pub staged_builtin_writes: Vec<StagedBuiltinWrite>,
+    /// Stack of `(savepoint_name, delta_len, overlays_snapshot, staged_builtin_writes_len)` for `ROLLBACK TO SAVEPOINT`.
+    pub savepoints: Vec<(String, usize, HashMap<String, StagedTableOverlay>, usize)>,
 }
 
 impl TransactionState {
@@ -1825,13 +1847,14 @@ impl TransactionState {
             read_only,
             overlays: HashMap::new(),
             deltas: Vec::new(),
+            staged_builtin_writes: Vec::new(),
             savepoints: Vec::new(),
         }
     }
 
     #[inline]
     pub fn has_writes(&self) -> bool {
-        !self.deltas.is_empty()
+        !self.deltas.is_empty() || !self.staged_builtin_writes.is_empty()
     }
 
     pub fn savepoint(&mut self, name: &str) {
@@ -1839,12 +1862,13 @@ impl TransactionState {
             name.to_ascii_lowercase(),
             self.deltas.len(),
             self.overlays.clone(),
+            self.staged_builtin_writes.len(),
         ));
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
         let target = name.to_ascii_lowercase();
-        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _)| n == &target) {
+        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _)| n == &target) {
             self.savepoints.truncate(pos);
             Ok(())
         } else {
@@ -1854,11 +1878,13 @@ impl TransactionState {
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
         let target = name.to_ascii_lowercase();
-        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _)| n == &target) {
+        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _)| n == &target) {
             let delta_len = self.savepoints[pos].1;
             let ov = self.savepoints[pos].2.clone();
+            let builtin_len = self.savepoints[pos].3;
             self.deltas.truncate(delta_len);
             self.overlays = ov;
+            self.staged_builtin_writes.truncate(builtin_len);
             self.savepoints.truncate(pos + 1);
             Ok(())
         } else {
