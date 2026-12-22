@@ -279,14 +279,15 @@ std::thread_local! {
     static CURRENT_APPLY_LEVEL: Cell<Option<u32>> = const { Cell::new(None) };
     /// Dedicated worker-side flags forwarding only the apply-level behaviors needed on pool
     /// workers (`legacy_order_by_window_active`, `legacy_tuple_in_active`,
-    /// `legacy_double_precision_json_coerce_active`, `legacy_quoted_tuple_fields_active`, and
-    /// `legacy_uint64_literals_and_json_active`) so unrelated apply-level gates on worker threads
-    /// keep dev's exact level-1 behavior.
+    /// `legacy_double_precision_json_coerce_active`, `legacy_quoted_tuple_fields_active`,
+    /// `legacy_uint64_literals_and_json_active`, and `legacy_cast_target_widening_active`) so
+    /// unrelated apply-level gates on worker threads keep dev's exact level-1 behavior.
     static WORKER_LEGACY_ORDER_BY_WINDOW: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_TUPLE_IN: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_QUOTED_TUPLE_FIELDS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_UINT64_LITERALS_AND_JSON: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_CAST_TARGET_WIDENING: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -312,6 +313,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_double_precision_json_coerce: bool,
     legacy_quoted_tuple_fields: bool,
     legacy_uint64_literals_and_json: bool,
+    legacy_cast_target_widening: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -322,6 +324,7 @@ impl ApplyContextSnapshot {
             || self.legacy_double_precision_json_coerce
             || self.legacy_quoted_tuple_fields
             || self.legacy_uint64_literals_and_json
+            || self.legacy_cast_target_widening
     }
 }
 
@@ -364,6 +367,14 @@ pub(crate) fn legacy_uint64_literals_and_json_active() -> bool {
         || WORKER_LEGACY_UINT64_LITERALS_AND_JSON.with(Cell::get)
 }
 
+/// Returns `true` when `CAST` target-type widening (`pg_catalog.<type>`, `oid`/`name`/`reg*`)
+/// must keep level-1 legacy rules on this thread or on a scoped worker executing on its behalf.
+#[inline]
+pub(crate) fn legacy_cast_target_widening_active() -> bool {
+    replicated_apply_below(LEVEL_CAST_TARGET_WIDENING)
+        || WORKER_LEGACY_CAST_TARGET_WIDENING.with(Cell::get)
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]
@@ -374,6 +385,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_double_precision_json_coerce: legacy_double_precision_json_coerce_active(),
         legacy_quoted_tuple_fields: legacy_quoted_tuple_fields_active(),
         legacy_uint64_literals_and_json: legacy_uint64_literals_and_json_active(),
+        legacy_cast_target_widening: legacy_cast_target_widening_active(),
     }
 }
 
@@ -386,6 +398,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_dp_json: bool,
         prev_quoted_tuple_fields: bool,
         prev_uint64_literals_and_json: bool,
+        prev_cast_target_widening: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -395,6 +408,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_QUOTED_TUPLE_FIELDS.with(|c| c.set(self.prev_quoted_tuple_fields));
             WORKER_LEGACY_UINT64_LITERALS_AND_JSON
                 .with(|c| c.set(self.prev_uint64_literals_and_json));
+            WORKER_LEGACY_CAST_TARGET_WIDENING.with(|c| c.set(self.prev_cast_target_widening));
         }
     }
     let _restore = Restore {
@@ -406,6 +420,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_quoted_tuple_fields)),
         prev_uint64_literals_and_json: WORKER_LEGACY_UINT64_LITERALS_AND_JSON
             .with(|c| c.replace(ctx.legacy_uint64_literals_and_json)),
+        prev_cast_target_widening: WORKER_LEGACY_CAST_TARGET_WIDENING
+            .with(|c| c.replace(ctx.legacy_cast_target_widening)),
     };
     f()
 }
@@ -1115,6 +1131,42 @@ mod tests {
                 assert!(
                     crate::query::parser::parse_query("SELECT 18446744073709551615").is_err(),
                     "level-1 worker must reject >i64::MAX SQL integer literals"
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l1.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(
+            helper_checked_l1.load(Ordering::SeqCst),
+            "regression test must execute on a ScopedWorkerPool helper thread at level 1"
+        );
+    }
+
+    #[test]
+    fn worker_pool_forwards_legacy_cast_target_widening() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+        let helper_checked_l1 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 14, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            assert!(legacy_cast_target_widening_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(legacy_cast_target_widening_active());
+                assert_eq!(
+                    crate::query::executor::normalize_cast_target_type("pg_catalog.int4"),
+                    "pg_catalog.int4",
+                    "level-1 worker must preserve raw pg_catalog.int4 cast target"
+                );
+                assert_eq!(
+                    crate::query::executor::normalize_cast_target_type("regclass"),
+                    "regclass",
+                    "level-1 worker must preserve raw regclass cast target"
                 );
                 if std::thread::current().id() != caller_tid {
                     helper_checked_l1.store(true, Ordering::SeqCst);

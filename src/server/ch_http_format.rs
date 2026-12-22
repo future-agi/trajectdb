@@ -114,6 +114,99 @@ fn split_ch_map_kv_types(col_type: Option<&str>) -> Option<(&str, &str)> {
     None
 }
 
+/// Split `Tuple(T1, T2, ...)` or `Tuple(name1 T1, name2 T2, ...)` -> `Some(vec![T1, T2, ...])`,
+/// respecting nested parentheses and quoted field names.
+fn split_ch_tuple_elem_types(col_type: Option<&str>) -> Option<Vec<&str>> {
+    let t = unwrap_ch_type_wrapper(col_type?);
+    let inner = t.strip_prefix("Tuple(")?.strip_suffix(')')?;
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'`' => in_backtick = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(strip_ch_tuple_field_name(inner[start..i].trim()));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    parts.push(strip_ch_tuple_field_name(inner[start..].trim()));
+    Some(parts)
+}
+
+/// Strip an optional named-tuple field prefix (`field_name Type`, `` `field name` Type ``, or
+/// `"field name" Type`), leaving the ClickHouse element type intact.
+fn strip_ch_tuple_field_name(spec: &str) -> &str {
+    let s = spec.trim();
+    if let Some(rest) = s.strip_prefix('`')
+        && let Some(end) = rest.find('`')
+    {
+        let tail = rest[end + 1..].trim();
+        if !tail.is_empty() {
+            return tail;
+        }
+    }
+    if let Some(rest) = s.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        let tail = rest[end + 1..].trim();
+        if !tail.is_empty() {
+            return tail;
+        }
+    }
+    // Unquoted named tuple element: `<ident> <Type>` where `<ident>` has no '(' before whitespace.
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        let tail = s[i..].trim();
+        if !tail.is_empty() {
+            return tail;
+        }
+    }
+    s
+}
+
 fn is_ch_int_key_type(key_type: Option<&str>) -> bool {
     let Some(t) = key_type.map(unwrap_ch_type_wrapper) else {
         return false;
@@ -195,15 +288,26 @@ fn write_ch_text_element(v: &JsonValue, col_type: Option<&str>, out: &mut String
             }
         }
         JsonValue::Array(items) => {
-            let elem_ty = split_ch_array_elem_type(col_type);
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
+            if let Some(tuple_tys) = split_ch_tuple_elem_types(col_type) {
+                out.push('(');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_ch_text_element(item, tuple_tys.get(idx).copied(), out);
                 }
-                write_ch_text_element(item, elem_ty, out);
+                out.push(')');
+            } else {
+                let elem_ty = split_ch_array_elem_type(col_type);
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_ch_text_element(item, elem_ty, out);
+                }
+                out.push(']');
             }
-            out.push(']');
         }
         JsonValue::Object(map) => {
             let kv_ty = split_ch_map_kv_types(col_type);

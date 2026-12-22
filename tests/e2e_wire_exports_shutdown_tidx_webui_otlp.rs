@@ -713,11 +713,31 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
         assert_eq!(st_sp, 503, "spans OPTIMIZE FINAL during shutdown must return 503: {body_sp}");
         assert!(body_sp.contains("server_shutdown") || body_sp.contains("shutting down"), "{body_sp}");
 
-        // Direct call to `reconcile_lww_full` and `compact_table_with_cancel` also return `server_shutdown`.
+        // Direct call to `reconcile_lww_full`, `compact()`, and `OPTIMIZE TABLE scores FINAL`
+        // (via `merge_eval_ssts` -> `build_cancellable`) also return `server_shutdown`.
         assert!(matches!(
             db.reconcile_lww_full(),
             Err(DbError::Unavailable { reason: "server_shutdown", .. })
         ));
+        assert!(matches!(
+            db.compact(),
+            Err(DbError::Unavailable { reason: "server_shutdown", .. })
+        ));
+        let (st_sc, body_sc) = http_request(
+            &http_addr,
+            "POST",
+            "/api/v1/query",
+            "application/json",
+            br#"{"query":"OPTIMIZE TABLE scores FINAL"}"#,
+        );
+        assert_eq!(
+            st_sc, 503,
+            "scores OPTIMIZE FINAL during shutdown must return 503: {body_sc}"
+        );
+        assert!(
+            body_sc.contains("server_shutdown") || body_sc.contains("shutting down"),
+            "{body_sc}"
+        );
         // Long SELECT scan over SQL/HTTP also cancels cooperatively on shutdown.
         let (st_sel, body_sel) = http_request(
             &http_addr,
@@ -843,8 +863,9 @@ fn clickhouse_native_insert_missing_table_returns_code_60() {
         "legacy relational NUMERIC/FLOAT8/DOUBLE PRECISION columns must keep Float64 in header"
     );
 
-    // Control 3: DESCRIBE succeeds on EVERY built-in table listed by SHOW TABLES, fails cleanly
-    // with NotFound on missing tables, and enforces owner/tenant access on dictionaries.
+    // Control 3: DESCRIBE succeeds on EVERY built-in table listed by SHOW TABLES AND every
+    // parser-accepted table alias, fails cleanly with NotFound on missing tables, and enforces
+    // owner/tenant access on dictionaries.
     let show_tbls = db.query("SHOW TABLES").unwrap();
     for row in &show_tbls.rows {
         let tname = row[0].as_str().unwrap();
@@ -854,6 +875,23 @@ fn clickhouse_native_insert_missing_table_returns_code_60() {
         assert!(
             !desc.rows.is_empty(),
             "DESCRIBE {tname} must return non-empty schema"
+        );
+    }
+    for alias in [
+        "media",
+        "calls",
+        "streams",
+        "tiers",
+        "computer_use",
+        "pg_stats",
+        "rollout_forest",
+    ] {
+        let desc = db
+            .query(&format!("DESCRIBE {alias}"))
+            .unwrap_or_else(|e| panic!("DESCRIBE {alias} failed for parser alias: {e}"));
+        assert!(
+            !desc.rows.is_empty(),
+            "DESCRIBE {alias} must return non-empty schema"
         );
     }
     assert!(matches!(
@@ -897,6 +935,7 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
          arr2 Array(Array(String)), \
          mp_arr Map(String, Array(String)), \
          arr_mp Array(Map(String, String)), \
+         tup Tuple(String, Int64), \
          meta JSON\
          ) ENGINE = MergeTree ORDER BY id",
     )
@@ -944,6 +983,10 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
         "arr_mp".into(),
         JsonValue::Array(vec![JsonValue::Object(inner_m)]),
     );
+    row.insert(
+        "tup".into(),
+        JsonValue::Array(vec![JsonValue::String("a'b".into()), JsonValue::Int(42)]),
+    );
     let mut meta_obj = BTreeMap::new();
     meta_obj.insert("a".into(), JsonValue::Int(1));
     meta_obj.insert("b".into(), JsonValue::String("x".into()));
@@ -953,9 +996,9 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     let addr = free_addr();
     let srv = spawn_server(db.clone(), &addr, 2).unwrap();
 
-    let q_base = "SELECT arr, mp, nums, arr2, mp_arr, arr_mp, meta FROM comp ORDER BY id";
+    let q_base = "SELECT arr, mp, nums, arr2, mp_arr, arr_mp, tup, meta FROM comp ORDER BY id";
 
-    // 1. TabSeparated — Array/Map (including nested) use ClickHouse single-quoted syntax; JSON stays JSON.
+    // 1. TabSeparated — Array/Map/Tuple (including nested) use ClickHouse syntax; JSON stays JSON.
     let (st, tsv) = http_request(
         &addr,
         "POST",
@@ -966,7 +1009,7 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     assert_eq!(st, 200, "TSV failed: {tsv}");
     assert_eq!(
         tsv,
-        "['a','b\\'c','d\\\\e']\t{'k\\'2':'v,2','k1':'v1'}\t[10,20]\t[['x','y\\'z'],['w']]\t{'g1':['p','q']}\t[{'mk':'mv'}]\t{\"a\":1,\"b\":\"x\"}\n"
+        "['a','b\\'c','d\\\\e']\t{'k\\'2':'v,2','k1':'v1'}\t[10,20]\t[['x','y\\'z'],['w']]\t{'g1':['p','q']}\t[{'mk':'mv'}]\t('a\\'b',42)\t{\"a\":1,\"b\":\"x\"}\n"
     );
 
     // 2. TabSeparatedWithNamesAndTypes
@@ -980,10 +1023,10 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     assert_eq!(st, 200);
     let lines: Vec<&str> = tsv_nt.lines().collect();
     assert_eq!(lines.len(), 3);
-    assert_eq!(lines[0], "arr\tmp\tnums\tarr2\tmp_arr\tarr_mp\tmeta");
+    assert_eq!(lines[0], "arr\tmp\tnums\tarr2\tmp_arr\tarr_mp\ttup\tmeta");
     assert_eq!(
         lines[2],
-        "['a','b\\'c','d\\\\e']\t{'k\\'2':'v,2','k1':'v1'}\t[10,20]\t[['x','y\\'z'],['w']]\t{'g1':['p','q']}\t[{'mk':'mv'}]\t{\"a\":1,\"b\":\"x\"}"
+        "['a','b\\'c','d\\\\e']\t{'k\\'2':'v,2','k1':'v1'}\t[10,20]\t[['x','y\\'z'],['w']]\t{'g1':['p','q']}\t[{'mk':'mv'}]\t('a\\'b',42)\t{\"a\":1,\"b\":\"x\"}"
     );
 
     // 3. CSV and CSVWithNames
@@ -997,7 +1040,7 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     assert_eq!(st, 200, "CSV failed: {csv}");
     assert_eq!(
         csv,
-        "\"['a','b\\'c','d\\\\e']\",\"{'k\\'2':'v,2','k1':'v1'}\",\"[10,20]\",\"[['x','y\\'z'],['w']]\",\"{'g1':['p','q']}\",[{'mk':'mv'}],\"{\"\"a\"\":1,\"\"b\"\":\"\"x\"\"}\"\n"
+        "\"['a','b\\'c','d\\\\e']\",\"{'k\\'2':'v,2','k1':'v1'}\",\"[10,20]\",\"[['x','y\\'z'],['w']]\",\"{'g1':['p','q']}\",[{'mk':'mv'}],\"('a\\'b',42)\",\"{\"\"a\"\":1,\"\"b\"\":\"\"x\"\"}\"\n"
     );
     let (st, csv_n) = http_request(
         &addr,
@@ -1007,7 +1050,7 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
         format!("{q_base} FORMAT CSVWithNames").as_bytes(),
     );
     assert_eq!(st, 200);
-    assert!(csv_n.starts_with("arr,mp,nums,arr2,mp_arr,arr_mp,meta\n\"['a','b\\'c','d\\\\e']\""));
+    assert!(csv_n.starts_with("arr,mp,nums,arr2,mp_arr,arr_mp,tup,meta\n\"['a','b\\'c','d\\\\e']\""));
 
     // 4. JSONStringsEachRow
     let (st, jstr) = http_request(
@@ -1042,6 +1085,10 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     assert_eq!(
         parsed.get("arr_mp").and_then(JsonValue::as_str),
         Some("[{'mk':'mv'}]")
+    );
+    assert_eq!(
+        parsed.get("tup").and_then(JsonValue::as_str),
+        Some("('a\\'b',42)")
     );
     assert_eq!(
         parsed.get("meta").and_then(JsonValue::as_str),
@@ -1145,11 +1192,21 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     } else {
         None
     };
+    if std::env::var("TRAJECTDB_REQUIRE_CLICKHOUSE_LOCAL")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        assert!(
+            ch_bin.is_some(),
+            "TRAJECTDB_REQUIRE_CLICKHOUSE_LOCAL=1 set but neither clickhouse-local nor `clickhouse local` was found on PATH"
+        );
+    }
     if let Some((bin, prefix_args)) = ch_bin {
-        let q_nested = "SELECT arr, mp, nums, arr2, mp_arr, arr_mp FROM comp ORDER BY id";
-        let structure = "arr Array(String), mp Map(String, String), nums Array(Int64), arr2 Array(Array(String)), mp_arr Map(String, Array(String)), arr_mp Array(Map(String, String))";
+        let q_nested = "SELECT arr, mp, nums, arr2, mp_arr, arr_mp, tup FROM comp ORDER BY id";
+        let structure = "arr Array(String), mp Map(String, String), nums Array(Int64), arr2 Array(Array(String)), mp_arr Map(String, Array(String)), arr_mp Array(Map(String, String)), tup Tuple(String, Int64)";
         let expected_comp = json::parse(
-            r#"{"arr":["a","b'c","d\\e"],"mp":{"k'2":"v,2","k1":"v1"},"nums":["10","20"],"arr2":[["x","y'z"],["w"]],"mp_arr":{"g1":["p","q"]},"arr_mp":[{"mk":"mv"}]}"#,
+            r#"{"arr":["a","b'c","d\\e"],"mp":{"k'2":"v,2","k1":"v1"},"nums":[10,20],"arr2":[["x","y'z"],["w"]],"mp_arr":{"g1":["p","q"]},"arr_mp":[{"mk":"mv"}],"tup":["a'b",42]}"#,
         )
         .unwrap();
         for fmt in [
@@ -1174,11 +1231,20 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
             if fmt != "TabSeparatedWithNamesAndTypes" {
                 cmd.args(["--structure", structure]);
             }
+            // ClickHouse's CSV reader flattens top-level Tuple columns into separate CSV columns
+            // by default (`input_format_csv_deserialize_separate_columns_into_tuple=1`), whereas
+            // TrajectDB emits one RFC 4180 CSV cell per SQL column (`('a\'b',42)`). We test both:
+            // all 7 columns including top-level `tup` (with `...=0` for CSV), plus the 6 Array/Map
+            // columns + real `spans.attributes`/`spans.events` below with zero extra CSV flags.
+            if matches!(fmt, "CSV" | "CSVWithNames") {
+                cmd.arg("--input_format_csv_deserialize_separate_columns_into_tuple=0");
+            }
             cmd.args([
                 "--input-format",
                 fmt,
+                "--output_format_json_quote_64bit_integers=0",
                 "--query",
-                "SELECT arr, mp, nums, arr2, mp_arr, arr_mp FROM table FORMAT JSONEachRow",
+                "SELECT arr, mp, nums, arr2, mp_arr, arr_mp, tup FROM table FORMAT JSONEachRow",
             ]);
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -1201,6 +1267,59 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
                 loaded, expected_comp,
                 "clickhouse-local {fmt} loaded row did not equal inserted source row"
             );
+
+            if matches!(fmt, "CSV" | "CSVWithNames") {
+                let (st_c6, c6_payload) = http_request(
+                    &addr,
+                    "POST",
+                    "/",
+                    "text/plain",
+                    format!(
+                        "SELECT arr, mp, nums, arr2, mp_arr, arr_mp FROM comp ORDER BY id FORMAT {fmt}"
+                    )
+                    .as_bytes(),
+                );
+                assert_eq!(st_c6, 200, "comp 6-col {fmt} failed: {c6_payload}");
+                let mut c6 = Command::new(bin);
+                for a in &prefix_args {
+                    c6.arg(a);
+                }
+                c6.args([
+                    "--structure",
+                    "arr Array(String), mp Map(String, String), nums Array(Int64), arr2 Array(Array(String)), mp_arr Map(String, Array(String)), arr_mp Array(Map(String, String))",
+                    "--input-format",
+                    fmt,
+                    "--output_format_json_quote_64bit_integers=0",
+                    "--query",
+                    "SELECT arr, mp, nums, arr2, mp_arr, arr_mp FROM table FORMAT JSONEachRow",
+                ]);
+                c6.stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut c6_child = c6.spawn().unwrap();
+                c6_child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(c6_payload.as_bytes())
+                    .unwrap();
+                let c6_out = c6_child.wait_with_output().unwrap();
+                assert!(
+                    c6_out.status.success(),
+                    "clickhouse-local default-flag {fmt} failed: stderr={}",
+                    String::from_utf8_lossy(&c6_out.stderr)
+                );
+                let c6_loaded =
+                    json::parse(String::from_utf8_lossy(&c6_out.stdout).trim()).unwrap();
+                let mut expected_c6 = expected_comp.clone();
+                if let JsonValue::Object(ref mut m) = expected_c6 {
+                    m.remove("tup");
+                }
+                assert_eq!(
+                    c6_loaded, expected_c6,
+                    "clickhouse-local default-flag {fmt} loaded row mismatch"
+                );
+            }
 
             // Also verify real `spans.attributes` + `spans.events` load equal in ClickHouse.
             let (st_s, sp_payload) = http_request(
@@ -1817,6 +1936,69 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
     assert_eq!(coerced.rows[0][3], JsonValue::Bool(true), "Bool must coerce non-zero u64 to true");
     assert_eq!(coerced.rows[0][4], JsonValue::String("18446744073709551615".into()));
 
+    // Verify ReplacingMergeTree(v UInt64) orders UInt64 versions numerically (NOT lexicographically).
+    db2.query("CREATE TABLE u64_rmt (k UInt8, v UInt64, x String) ENGINE = ReplacingMergeTree(v) ORDER BY k")
+        .unwrap();
+    db2.query("INSERT INTO u64_rmt VALUES (1, 18446744073709551615, 'new')")
+        .unwrap();
+    db2.query("INSERT INTO u64_rmt VALUES (1, 9223372036854775808, 'old')")
+        .unwrap();
+    let rmt_final = db2.query("SELECT v, x FROM u64_rmt FINAL").unwrap();
+    assert_eq!(
+        rmt_final.rows,
+        vec![vec![
+            JsonValue::UInt(18_446_744_073_709_551_615),
+            JsonValue::String("new".into()),
+        ]],
+        "ReplacingMergeTree(v UInt64) FINAL must pick u64::MAX over i64::MAX+1"
+    );
+    db2.query("OPTIMIZE TABLE u64_rmt FINAL").unwrap();
+    let rmt_after = db2.query("SELECT v, x FROM u64_rmt").unwrap();
+    assert_eq!(rmt_after.rows, rmt_final.rows);
+
+    // Verify SummingMergeTree(c UInt64) sums UInt64 values above i64::MAX with exact integer
+    // arithmetic (ZERO f64 rounding).
+    db2.query("CREATE TABLE u64_sum (k UInt8, c UInt64) ENGINE = SummingMergeTree(c) ORDER BY k")
+        .unwrap();
+    db2.query("INSERT INTO u64_sum VALUES (1, 9223372036854775809)")
+        .unwrap();
+    db2.query("INSERT INTO u64_sum VALUES (1, 1)").unwrap();
+    let sum_final = db2.query("SELECT c FROM u64_sum FINAL").unwrap();
+    assert_eq!(
+        sum_final.rows,
+        vec![vec![JsonValue::UInt(9_223_372_036_854_775_810)]],
+        "SummingMergeTree(c UInt64) FINAL must sum 2^63+1 + 1 == 2^63+2 without f64 rounding"
+    );
+    db2.query("OPTIMIZE TABLE u64_sum FINAL").unwrap();
+    let sum_after = db2.query("SELECT c FROM u64_sum").unwrap();
+    assert_eq!(sum_after.rows, sum_final.rows);
+
+    // Verify node-local compaction on a level-1 Multi-Raft replica preserves level-1 Float->UInt64
+    // saturation parity (never applies level-2 coercion on a level-1 shard).
+    db2.query("CREATE TABLE u64_l1_sum (k UInt8, c UInt64) ENGINE = SummingMergeTree(c) ORDER BY k")
+        .unwrap();
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        db2.query("INSERT INTO u64_l1_sum VALUES (1, '18446744073709551615')")
+            .unwrap();
+        db2.query("INSERT INTO u64_l1_sum VALUES (1, 1)").unwrap();
+    }
+    db2.custom_tables().set_multi_raft_member(true);
+    db2.custom_tables().set_multi_raft_apply_level(1);
+    db2.custom_tables()
+        .compact_table_with(
+            "u64_l1_sum",
+            trajectdb::storage::custom_tables::CompactionOptions::layout_only(),
+        )
+        .unwrap();
+    db2.custom_tables().set_multi_raft_member(false);
+    let l1_compacted = db2.query("SELECT c FROM u64_l1_sum").unwrap();
+    assert_eq!(
+        l1_compacted.rows,
+        vec![vec![JsonValue::Int(i64::MAX)]],
+        "node-local compaction on level-1 Multi-Raft shard must keep level-1 Float->UInt64 saturation"
+    );
+
     // Verify apply-level-1 parity: inside level-1 replicated apply, JSON > i64::MAX parses as Float
     // and SQL literal > i64::MAX is rejected.
     {
@@ -2025,30 +2207,31 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
         "pg_class LEFT JOIN pg_partitioned_table must return actual tables, got {left_join_rows:?}"
     );
 
-    // Exact `psql` 15, 16, and 17 `\d` and `\d+` describe query texts against `spans` and `desc_tbl`.
+    // Verbatim `psql` 15, 16, and 17 `\d` and `\d+` queries from PostgreSQL
+    // `src/bin/psql/describe.c` (`describeOneTableDetails`, against `server_version_num = 150000`,
+    // which `REL_15_STABLE`, `REL_16_STABLE`, and `REL_17_STABLE` emit identically for a regular
+    // table `RELKIND_RELATION`).
     for tbl in ["spans", "desc_tbl"] {
-        // 1. Relation lookup using exact psql OPERATOR(pg_catalog.~) + COLLATE pg_catalog.default form.
+        // 1. Relation lookup (`processSQLNamePattern`)
         let lookup = format!(
-            "SELECT c.oid, n.nspname, c.relname \
-             FROM pg_catalog.pg_class c \
-             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relname OPERATOR(pg_catalog.~) '^({tbl})$' COLLATE pg_catalog.default \
-             AND pg_catalog.pg_table_is_visible(c.oid) \
-             ORDER BY 2, 3"
+            "SELECT c.oid,\n  n.nspname,\n  c.relname\n\
+             FROM pg_catalog.pg_class c\n\
+                  LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\
+             WHERE c.relname OPERATOR(pg_catalog.~) '^({tbl})$' COLLATE pg_catalog.default\n\
+               AND pg_catalog.pg_table_is_visible(c.oid)\n\
+             ORDER BY 2, 3;"
         );
         let rel_rows = pg_query(&mut s, &lookup).unwrap();
         assert_eq!(
             rel_rows.len(),
             1,
-            "exact psql OPERATOR(pg_catalog.~) lookup must find exactly `{tbl}`, got {rel_rows:?}"
+            "psql OPERATOR(pg_catalog.~) lookup must find exactly `{tbl}`, got {rel_rows:?}"
         );
         assert_eq!(rel_rows[0][2].as_deref(), Some(tbl));
         let oid = rel_rows[0][0].as_deref().unwrap().to_string();
 
-        // Verbatim per-version `psql` 15, 16, and 17 `\d` and `\d+` queries from PostgreSQL
-        // `src/bin/psql/describe.c` (`describeOneTableDetails`).
         let describe_queries: Vec<(&str, String)> = vec![
-            // Table metadata (`\d`, non-verbose, psql 15/16/17)
+            // Table metadata (`\d`, non-verbose)
             (
                 "psql15-17 \\d table meta",
                 format!(
@@ -2056,233 +2239,253 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, \
                      '', c.reltablespace, \
                      CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, \
-                     c.relpersistence, c.relreplident, am.amname \
-                     FROM pg_catalog.pg_class c \
-                     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) \
-                     LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) \
-                     WHERE c.oid = '{oid}'"
+                     c.relpersistence, c.relreplident, am.amname\n\
+                     FROM pg_catalog.pg_class c\n \
+                     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\
+                     LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\
+                     WHERE c.oid = '{oid}';"
                 ),
             ),
-            // Table metadata (`\d+`, verbose with `array_to_string(c.reloptions || array(...))`, psql 15/16/17)
+            // Table metadata (`\d+`, verbose)
             (
                 "psql15-17 \\d+ table meta verbose",
                 format!(
                     "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, \
                      c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, \
-                     pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', '), \
-                     c.reltablespace, \
+                     pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ')\n\
+                     , c.reltablespace, \
                      CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, \
-                     c.relpersistence, c.relreplident, am.amname \
-                     FROM pg_catalog.pg_class c \
-                     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) \
-                     LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) \
-                     WHERE c.oid = '{oid}'"
+                     c.relpersistence, c.relreplident, am.amname\n\
+                     FROM pg_catalog.pg_class c\n \
+                     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\
+                     LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\
+                     WHERE c.oid = '{oid}';"
                 ),
             ),
-            // `\d` columns query (psql 15/16/17)
+            // Columns (`\d`, non-verbose)
             (
                 "psql15-17 \\d columns",
                 format!(
-                    "SELECT a.attname, \
-                     pg_catalog.format_type(a.atttypid, a.atttypmod), \
-                     (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
-                      FROM pg_catalog.pg_attrdef d \
-                      WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), \
-                     a.attnotnull, \
-                     (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
-                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, \
-                     a.attidentity, \
-                     a.attgenerated \
-                     FROM pg_catalog.pg_attribute a \
-                     WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped \
-                     ORDER BY a.attnum"
+                    "SELECT a.attname,\n  \
+                     pg_catalog.format_type(a.atttypid, a.atttypmod),\n  \
+                     (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n   \
+                      FROM pg_catalog.pg_attrdef d\n   \
+                      WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n  \
+                     a.attnotnull,\n  \
+                     (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n   \
+                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n  \
+                     a.attidentity,\n  \
+                     a.attgenerated\n\
+                     FROM pg_catalog.pg_attribute a\n\
+                     WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped\n\
+                     ORDER BY a.attnum;"
                 ),
             ),
-            // `\d+` columns query (psql 15 & 16: includes attstorage, pglz/lz4 attcompression, CASE attstattarget=-1, col_description)
+            // Columns (`\d+`, verbose)
             (
-                "psql15-16 \\d+ columns",
+                "psql15-17 \\d+ columns",
                 format!(
-                    "SELECT a.attname, \
-                     pg_catalog.format_type(a.atttypid, a.atttypmod), \
-                     (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
-                      FROM pg_catalog.pg_attrdef d \
-                      WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), \
-                     a.attnotnull, \
-                     (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
-                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, \
-                     a.attidentity, \
-                     a.attgenerated, \
-                     a.attstorage, \
-                     CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END AS attcompression, \
-                     CASE WHEN a.attstattarget=-1 THEN NULL ELSE a.attstattarget END AS attstattarget, \
-                     pg_catalog.col_description(a.attrelid, a.attnum) \
-                     FROM pg_catalog.pg_attribute a \
-                     WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped \
-                     ORDER BY a.attnum"
+                    "SELECT a.attname,\n  \
+                     pg_catalog.format_type(a.atttypid, a.atttypmod),\n  \
+                     (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n   \
+                      FROM pg_catalog.pg_attrdef d\n   \
+                      WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n  \
+                     a.attnotnull,\n  \
+                     (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n   \
+                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n  \
+                     a.attidentity,\n  \
+                     a.attgenerated,\n  \
+                     a.attstorage,\n  \
+                     a.attcompression AS attcompression,\n  \
+                     CASE WHEN a.attstattarget=-1 THEN NULL ELSE a.attstattarget END AS attstattarget,\n  \
+                     pg_catalog.col_description(a.attrelid, a.attnum)\n\
+                     FROM pg_catalog.pg_attribute a\n\
+                     WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped\n\
+                     ORDER BY a.attnum;"
                 ),
             ),
-            // `\d+` columns query (psql 17: nullable `a.attstattarget` directly without `-1` CASE)
-            (
-                "psql17 \\d+ columns",
-                format!(
-                    "SELECT a.attname, \
-                     pg_catalog.format_type(a.atttypid, a.atttypmod), \
-                     (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
-                      FROM pg_catalog.pg_attrdef d \
-                      WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), \
-                     a.attnotnull, \
-                     (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
-                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, \
-                     a.attidentity, \
-                     a.attgenerated, \
-                     a.attstorage, \
-                     CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END AS attcompression, \
-                     a.attstattarget, \
-                     pg_catalog.col_description(a.attrelid, a.attnum) \
-                     FROM pg_catalog.pg_attribute a \
-                     WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped \
-                     ORDER BY a.attnum"
-                ),
-            ),
-            // Indexes query (psql 15/16/17: includes indisprimary, indisunique, indisclustered, indisvalid, indisreplident)
+            // Indexes (`\d` & `\d+`)
             (
                 "psql15-17 indexes",
                 format!(
                     "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, \
-                     pg_catalog.pg_get_indexdef(i.indexrelid, 0, true), \
+                     pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),\n  \
                      pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, \
-                     i.indisreplident, c2.reltablespace \
-                     FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i \
-                     LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x')) \
-                     WHERE c.oid = '{oid}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid \
-                     ORDER BY i.indisprimary DESC, c2.relname"
+                     i.indisreplident, c2.reltablespace\n\
+                     FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i\n  \
+                     LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))\n\
+                     WHERE c.oid = '{oid}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid\n\
+                     ORDER BY i.indisprimary DESC, c2.relname;"
                 ),
             ),
-            // Check constraints (psql 15/16/17)
+            // Check constraints (`\d` & `\d+`)
             (
-                "psql15-17 constraints",
+                "psql15-17 check constraints",
                 format!(
-                    "SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true) \
-                     FROM pg_catalog.pg_constraint r \
-                     WHERE r.conrelid = '{oid}' AND r.contype = 'c' \
-                     ORDER BY 1"
+                    "SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true)\n\
+                     FROM pg_catalog.pg_constraint r\n\
+                     WHERE r.conrelid = '{oid}' AND r.contype = 'c'\n\
+                     ORDER BY 1;"
                 ),
             ),
-            // Policies (psql 15/16/17)
+            // Foreign-key constraints (`\d` & `\d+`)
+            (
+                "psql15-17 foreign keys",
+                format!(
+                    "SELECT true as sametable, conname,\n  \
+                     pg_catalog.pg_get_constraintdef(r.oid, true) as condef,\n  \
+                     conrelid::pg_catalog.regclass AS ontable\n\
+                     FROM pg_catalog.pg_constraint r\n\
+                     WHERE r.conrelid = '{oid}' AND r.contype = 'f'\n     \
+                     AND conparentid = 0\n\
+                     ORDER BY conname"
+                ),
+            ),
+            // Referenced-by constraints (`\d` & `\d+`)
+            (
+                "psql15-17 referenced by",
+                format!(
+                    "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n       \
+                     pg_catalog.pg_get_constraintdef(oid, true) AS condef\n  \
+                     FROM pg_catalog.pg_constraint\n \
+                     WHERE confrelid = {oid} AND contype = 'f'\n\
+                     ORDER BY conname;"
+                ),
+            ),
+            // Policies (`\d` & `\d+`)
             (
                 "psql15-17 policies",
                 format!(
-                    "SELECT pol.polname, pol.polpermissive, \
-                     CASE WHEN pol.polroles = '{{0}}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END, \
-                     pg_catalog.pg_get_expr(pol.polqual, pol.polrelid), \
-                     pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid), \
-                     CASE pol.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' END AS cmd \
-                     FROM pg_catalog.pg_policy pol \
-                     WHERE pol.polrelid = '{oid}' ORDER BY 1"
+                    "SELECT pol.polname, pol.polpermissive,\n  \
+                     CASE WHEN pol.polroles = '{{0}}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n  \
+                     pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n  \
+                     pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n  \
+                     CASE pol.polcmd\n    \
+                     WHEN 'r' THEN 'SELECT'\n    \
+                     WHEN 'a' THEN 'INSERT'\n    \
+                     WHEN 'w' THEN 'UPDATE'\n    \
+                     WHEN 'd' THEN 'DELETE'\n    \
+                     END AS cmd\n\
+                     FROM pg_catalog.pg_policy pol\n\
+                     WHERE pol.polrelid = '{oid}' ORDER BY 1;"
                 ),
             ),
-            // Extended statistics (psql 15: no stxexprs expression check)
+            // Extended statistics (`\d` & `\d+`)
             (
-                "psql15 pg_statistic_ext",
+                "psql15-17 pg_statistic_ext",
                 format!(
                     "SELECT oid, stxrelid::pg_catalog.regclass, \
-                     stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, \
-                     pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns, \
-                     'd' = any(stxkind) AS ndist_enabled, \
-                     'f' = any(stxkind) AS deps_enabled, \
-                     'm' = any(stxkind) AS mcv_enabled, \
-                     stxstattarget \
-                     FROM pg_catalog.pg_statistic_ext \
-                     WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
+                     stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\n\
+                     pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n  \
+                     'd' = any(stxkind) AS ndist_enabled,\n  \
+                     'f' = any(stxkind) AS deps_enabled,\n  \
+                     'm' = any(stxkind) AS mcv_enabled,\n\
+                     stxstattarget\n\
+                     FROM pg_catalog.pg_statistic_ext\n\
+                     WHERE stxrelid = '{oid}'\n\
+                     ORDER BY nsp, stxname;"
                 ),
             ),
-            // Extended statistics (psql 16: includes `stxexprs IS NOT NULL` check + `-1` target handling)
-            (
-                "psql16 pg_statistic_ext",
-                format!(
-                    "SELECT oid, stxrelid::pg_catalog.regclass, \
-                     stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, \
-                     pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns, \
-                     'd' = any(stxkind) AS ndist_enabled, \
-                     'f' = any(stxkind) AS deps_enabled, \
-                     'm' = any(stxkind) AS mcv_enabled, \
-                     CASE WHEN stxexprs IS NOT NULL THEN true ELSE false END AS exprs_enabled, \
-                     CASE WHEN stxstattarget = -1 THEN NULL ELSE stxstattarget END AS stxstattarget \
-                     FROM pg_catalog.pg_statistic_ext \
-                     WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
-                ),
-            ),
-            // Extended statistics (psql 17: nullable `stxstattarget` + `stxexprs IS NOT NULL` check)
-            (
-                "psql17 pg_statistic_ext",
-                format!(
-                    "SELECT oid, stxrelid::pg_catalog.regclass, \
-                     stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, \
-                     pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns, \
-                     'd' = any(stxkind) AS ndist_enabled, \
-                     'f' = any(stxkind) AS deps_enabled, \
-                     'm' = any(stxkind) AS mcv_enabled, \
-                     stxexprs IS NOT NULL AS exprs_enabled, \
-                     stxstattarget \
-                     FROM pg_catalog.pg_statistic_ext \
-                     WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
-                ),
-            ),
-            // Publications query (psql 15/16/17: includes PG15+ `pg_publication_namespace` branch)
+            // Publications (`\d` & `\d+`, PG 15+ UNION branch order)
             (
                 "psql15-17 publications",
                 format!(
-                    "SELECT pubname, NULL, NULL FROM pg_catalog.pg_publication p \
-                     WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid}') \
-                     UNION ALL \
-                     SELECT pubname, NULL, NULL FROM pg_catalog.pg_publication p \
-                     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid \
-                     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid \
-                     WHERE pc.oid = '{oid}' AND pg_catalog.pg_relation_is_publishable('{oid}') \
-                     UNION ALL \
-                     SELECT pubname, pg_catalog.pg_get_expr(pr.prqual, c.oid), \
-                     (CASE WHEN pr.prattrs IS NOT NULL THEN (SELECT string_agg(attname, ', ') FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s, pg_catalog.pg_attribute WHERE attrelid = pr.prrelid AND attnum = pr.prattrs[s]) ELSE NULL END) \
-                     FROM pg_catalog.pg_publication p \
-                     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid \
-                     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid \
-                     WHERE pr.prrelid = '{oid}' \
-                     ORDER BY 1"
+                    "SELECT pubname\n     , NULL\n     , NULL\n\
+                     FROM pg_catalog.pg_publication p\n     \
+                     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n     \
+                     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\n\
+                     WHERE pc.oid ='{oid}' and pg_catalog.pg_relation_is_publishable('{oid}')\n\
+                     UNION\n\
+                     SELECT pubname\n     , pg_get_expr(pr.prqual, c.oid)\n     , \
+                     (CASE WHEN pr.prattrs IS NOT NULL THEN\n         \
+                     (SELECT string_agg(attname, ', ')\n           \
+                     FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n                \
+                     pg_catalog.pg_attribute\n          \
+                     WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n        \
+                     ELSE NULL END) FROM pg_catalog.pg_publication p\n     \
+                     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n     \
+                     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\n\
+                     WHERE pr.prrelid = '{oid}'\n\
+                     UNION\n\
+                     SELECT pubname\n     , NULL\n     , NULL\n\
+                     FROM pg_catalog.pg_publication p\n\
+                     WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid}')\n\
+                     ORDER BY 1;"
                 ),
             ),
-            // Triggers (psql 15/16/17)
+            // Triggers (`\d` & `\d+`, with tgparentid parent subquery)
             (
                 "psql15-17 triggers",
                 format!(
-                    "SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal \
-                     FROM pg_catalog.pg_trigger t \
-                     WHERE t.tgrelid = '{oid}' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D')) \
-                     ORDER BY 1"
+                    "SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,\n  \
+                     CASE WHEN t.tgparentid != 0 THEN\n    \
+                     (SELECT u.tgrelid::pg_catalog.regclass\n     \
+                     FROM pg_catalog.pg_trigger AS u,\n          \
+                     pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)\n     \
+                     WHERE u.tgname = t.tgname AND u.tgrelid = a.relid\n           \
+                     AND u.tgparentid = 0\n     \
+                     ORDER BY a.depth LIMIT 1)\n  \
+                     END AS parent\n\
+                     FROM pg_catalog.pg_trigger t\n\
+                     WHERE t.tgrelid = '{oid}' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))\n\
+                     ORDER BY 1;"
                 ),
             ),
-            // Inherits (`\d+`, psql 15/16/17)
+            // Parent tables (`Inherits`, `\d` & `\d+`)
             (
-                "psql15-17 inherits",
+                "psql15-17 inherits parents",
                 format!(
-                    "SELECT c.oid::pg_catalog.regclass FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i \
-                     WHERE c.oid=i.inhrelid AND i.inhparent = '{oid}' AND c.relispartition = false \
-                     ORDER BY c.oid::pg_catalog.regclass::pg_catalog.text"
+                    "SELECT c.oid::pg_catalog.regclass\n\
+                     FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n\
+                     WHERE c.oid = i.inhparent AND i.inhrelid = '{oid}'\n  \
+                     AND c.relkind != 'p' AND c.relkind != 'I'\n\
+                     ORDER BY inhseqno;"
                 ),
             ),
-            // Table size & description (`\d+`, psql 15/16/17)
+            // Child tables (`\d` & `\d+`)
             (
-                "psql15-17 \\d+ reloptions/size",
+                "psql15-17 child tables",
                 format!(
-                    "SELECT c.reloptions, pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)), \
-                     pg_catalog.obj_description(c.oid, 'pg_class') \
-                     FROM pg_catalog.pg_class c WHERE c.oid = '{oid}'"
+                    "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, \
+                     pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n\
+                     FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n\
+                     WHERE c.oid = i.inhrelid AND i.inhparent = '{oid}'\n\
+                     ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', \
+                     c.oid::pg_catalog.regclass::pg_catalog.text;"
                 ),
             ),
         ];
 
         for (label, q) in &describe_queries {
             pg_query(&mut s, q).unwrap_or_else(|e| {
-                panic!("exact {label} query for `{tbl}` failed: {e:?}\nSQL: {q}")
+                panic!("{label} query for `{tbl}` failed: {e:?}\nSQL: {q}")
             });
+        }
+    }
+
+    // If the real `psql` binary is installed on the host, also execute live `\d` and `\d+`
+    // against both `spans` and `desc_tbl` over PGwire and verify exit status 0.
+    if Command::new("psql")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let (host, port) = pg_addr.rsplit_once(':').unwrap();
+        for cmd_str in ["\\d spans", "\\d+ spans", "\\d desc_tbl", "\\d+ desc_tbl"] {
+            let out = Command::new("psql")
+                .env("PGSSLMODE", "disable")
+                .args([
+                    "-h", host, "-p", port, "-U", "postgres", "-d", "default",
+                    "-v", "ON_ERROR_STOP=1", "-c", cmd_str,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "live `psql -c \"{cmd_str}\"` failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
 

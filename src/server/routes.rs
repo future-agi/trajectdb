@@ -8872,24 +8872,48 @@ pub(crate) fn clickhouse_http_insert_readonly_info(
 }
 
 /// If `(q_param, body_bytes)` is a ClickHouse `INSERT ... FORMAT Native|JSONEachRow` request,
-/// return `Some((targets_scores, is_native, ndjson_payload))` so Multi-Raft classification inspects
-/// the exact target table and payload that `handle_clickhouse_http` parses.
-pub(crate) fn clickhouse_http_insert_scores_info(
+/// return `Some(uses_extended_score_source)` by resolving the exact target table (respecting
+/// user-created custom tables on `db` when provided, and only matching reserved `"scores"` /
+/// `"annotations"` when `db` is `None`) and inspecting ONLY the `"source"` / `"score_source"` /
+/// `"eval_source"` column values (including decoded Native blocks).
+pub(crate) fn clickhouse_http_insert_scores_uses_extended_source(
+    db: Option<&TrajectDb>,
     q_param: &str,
     body_bytes: &[u8],
-) -> Option<(bool, bool, Option<String>)> {
+) -> Option<bool> {
     let parsed = parse_clickhouse_http_insert(q_param, body_bytes)?;
-    let targets_scores = matches!(
-        parsed.target.as_str(),
-        "scores"
-            | "eval_results"
-            | "annotations"
-            | "tracer_eval_logger"
-            | "tracer_eval_logger_v2"
-            | "model_hub_score"
-    );
+    let targets_scores = match db {
+        Some(db_ref) => matches!(
+            resolve_clickhouse_http_insert_target(db_ref, &parsed.target, &parsed.table_name).0,
+            Some(ClickHouseHttpInsertTarget::Scores)
+        ),
+        None => matches!(parsed.target.as_str(), "scores" | "annotations"),
+    };
+    if !targets_scores {
+        return Some(false);
+    }
+    let row_has_ext_source = |row: &BTreeMap<String, JsonValue>| {
+        ["source", "score_source", "eval_source"].iter().any(|k| {
+            row.get(*k)
+                .and_then(JsonValue::as_str)
+                .and_then(|s| crate::model::eval::ScoreSource::from_str_strict(s).ok())
+                .is_some_and(|src| src.uses_extended_source_code())
+        })
+    };
     match parsed.format {
-        ClickHouseHttpInsertFormat::Native => Some((targets_scores, true, None)),
+        ClickHouseHttpInsertFormat::Native => {
+            let Ok((decoded_cols, mut decoded_rows)) =
+                crate::server::clickhouse_tcp::decode_http_native_blocks(parsed.payload_bytes)
+            else {
+                return Some(false);
+            };
+            remap_native_rows_to_explicit_cols(
+                &decoded_cols,
+                &parsed.explicit_cols,
+                &mut decoded_rows,
+            );
+            Some(decoded_rows.iter().any(row_has_ext_source))
+        }
         ClickHouseHttpInsertFormat::JsonEachRow => {
             let mut text = String::new();
             if let Some(inline) = parsed.inline_ndjson {
@@ -8899,7 +8923,9 @@ pub(crate) fn clickhouse_http_insert_scores_info(
             if let Ok(body_str) = std::str::from_utf8(parsed.payload_bytes) {
                 text.push_str(body_str);
             }
-            Some((targets_scores, false, Some(text)))
+            Some(crate::cluster::multi_raft::score_json_uses_extended_source(
+                &text,
+            ))
         }
     }
 }

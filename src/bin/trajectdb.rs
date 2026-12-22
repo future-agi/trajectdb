@@ -538,6 +538,8 @@ fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
     // applying TTL or dropping delete rows, so this node keeps the rows its peers keep.
     if data_dir_is_multi_raft_member(data_dir) {
         db.custom_tables().set_multi_raft_member(true);
+        db.custom_tables()
+            .set_multi_raft_apply_level(offline_multi_raft_apply_level(data_dir));
     }
     Ok(db)
 }
@@ -546,6 +548,29 @@ fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
 /// (`<data_dir>/multi_raft/shard_<id>/`, written by `serve` on every group member).
 fn data_dir_is_multi_raft_member(data_dir: &Path) -> bool {
     data_dir.join("multi_raft").is_dir()
+}
+
+/// Read the lowest recorded Multi-Raft `apply_level.state` across shard directories in `data_dir`
+/// (defaulting to `APPLY_LEVEL_MIN` when no shard state is found), so offline node-local
+/// compaction matches the shard's active apply level.
+fn offline_multi_raft_apply_level(data_dir: &Path) -> u32 {
+    let mr_dir = data_dir.join("multi_raft");
+    let Ok(entries) = std::fs::read_dir(&mr_dir) else {
+        return trajectdb::cluster::apply_level::APPLY_LEVEL_MIN;
+    };
+    let mut min_level: Option<u32> = None;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let state_path = p.join(trajectdb::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+        if let Ok(Some(lvl)) = trajectdb::cluster::apply_level::load_apply_level_state(&state_path)
+        {
+            min_level = Some(min_level.map_or(lvl, |cur| cur.min(lvl)));
+        }
+    }
+    min_level.unwrap_or(trajectdb::cluster::apply_level::APPLY_LEVEL_MIN)
 }
 
 /// Compact one custom table from an offline CLI command. On a Multi-Raft replica's directory
@@ -9894,9 +9919,11 @@ fn cmd_compact(args: &[String]) -> Result<()> {
             return Ok(());
         }
         let multi_raft_member = data_dir_is_multi_raft_member(&data_dir);
-        let db = TrajectDb::open_path(data_dir)?;
+        let db = TrajectDb::open_path(data_dir.clone())?;
         if multi_raft_member {
             db.custom_tables().set_multi_raft_member(true);
+            db.custom_tables()
+                .set_multi_raft_apply_level(offline_multi_raft_apply_level(&data_dir));
         }
         if let Some(tbl) = table_opt
             && !tbl.eq_ignore_ascii_case("spans")

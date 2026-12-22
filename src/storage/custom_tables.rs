@@ -11122,6 +11122,9 @@ pub struct CustomTableStore {
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
     /// cannot remove rows the other replicas keep. See [`Self::set_multi_raft_member`].
     multi_raft_member: std::sync::atomic::AtomicBool,
+    /// Active Multi-Raft apply level of this replica's shard (used by node-local compaction so
+    /// level-1 shards preserve legacy coercion semantics outside a Raft apply entry).
+    multi_raft_apply_level: std::sync::atomic::AtomicU32,
     tables: ct_registry::Registry,
     /// `tables.write_count()` covered by the last object-store publish (`TRA-392`).
     published_writes: AtomicU64,
@@ -12104,6 +12107,9 @@ impl CustomTableStore {
             retired_named_keys: RwLock::new(retired_named_keys),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
+            multi_raft_apply_level: std::sync::atomic::AtomicU32::new(
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
+            ),
             catalog_log,
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
@@ -12728,6 +12734,9 @@ impl CustomTableStore {
             retired_named_keys: RwLock::new(HashSet::new()),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
+            multi_raft_apply_level: std::sync::atomic::AtomicU32::new(
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
+            ),
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
             corrupt_unavailable_tables: RwLock::new(HashMap::new()),
@@ -27736,6 +27745,30 @@ impl CustomTableStore {
     pub fn set_multi_raft_member(&self, enabled: bool) {
         self.multi_raft_member
             .store(enabled, std::sync::atomic::Ordering::Release);
+        if enabled {
+            self.multi_raft_apply_level.store(
+                crate::cluster::apply_level::APPLY_LEVEL_MIN,
+                std::sync::atomic::Ordering::Release,
+            );
+        } else {
+            self.multi_raft_apply_level.store(
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+
+    /// Record the shard's active Multi-Raft apply level so node-local compaction on a replica
+    /// matches the shard's apply semantics (preserving level-1 behavior until level 2 is adopted).
+    pub fn set_multi_raft_apply_level(&self, level: u32) {
+        self.multi_raft_apply_level
+            .store(level, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Active Multi-Raft apply level recorded for node-local compaction on this store.
+    pub fn multi_raft_apply_level(&self) -> u32 {
+        self.multi_raft_apply_level
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// `true` when [`Self::set_multi_raft_member`] marked this store as a Multi-Raft replica's.
@@ -27767,13 +27800,16 @@ impl CustomTableStore {
         opts: CompactionOptions,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<CustomTableCompactionReport> {
-        let opts = if self.is_multi_raft_member()
-            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
-        {
+        let is_node_local_replica = self.is_multi_raft_member()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
+        let opts = if is_node_local_replica {
             CompactionOptions::layout_only()
         } else {
             opts
         };
+        let _node_local_level_guard = is_node_local_replica.then(|| {
+            crate::cluster::apply_level::ApplyLevelScope::enter(self.multi_raft_apply_level())
+        });
         let lease = self.tables.lease(table, false)?;
         let report = lease.rewrite(
             table,
@@ -98688,6 +98724,43 @@ impl TopKKey {
 
 impl Eq for TopKKey {}
 
+/// Exact mathematical ordering between an `i128` (covering all `i64` and `u64` values) and an
+/// `f64`, with zero precision loss above `2^53` and `total_cmp`-consistent handling for NaN/Inf.
+#[inline]
+fn cmp_i128_f64_exact(a: i128, b: f64) -> Ordering {
+    if b.is_nan() {
+        return 0.0_f64.total_cmp(&b);
+    }
+    if b.is_infinite() {
+        return if b.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    // 2^127 = 1.7014118346046923e38 is representable exactly in f64 (`i128::MIN` = -2^127).
+    const TWO_POW_127: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    if b < -TWO_POW_127 {
+        return Ordering::Greater;
+    }
+    if b >= TWO_POW_127 {
+        return Ordering::Less;
+    }
+    let bf = b.floor();
+    let bi = bf as i128;
+    match a.cmp(&bi) {
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
+        Ordering::Equal => {
+            if b > bf {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+
 impl Ord for TopKKey {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
@@ -98698,10 +98771,10 @@ impl Ord for TopKKey {
             (TopKKey::Int(a), TopKKey::UInt(b)) => i128::from(*a).cmp(&i128::from(*b)),
             (TopKKey::UInt(a), TopKKey::Int(b)) => i128::from(*a).cmp(&i128::from(*b)),
             (TopKKey::Num(a), TopKKey::Num(b)) => a.total_cmp(b),
-            (TopKKey::Int(a), TopKKey::Num(b)) => (*a as f64).total_cmp(b),
-            (TopKKey::Num(a), TopKKey::Int(b)) => a.total_cmp(&(*b as f64)),
-            (TopKKey::UInt(a), TopKKey::Num(b)) => (*a as f64).total_cmp(b),
-            (TopKKey::Num(a), TopKKey::UInt(b)) => a.total_cmp(&(*b as f64)),
+            (TopKKey::Int(a), TopKKey::Num(b)) => cmp_i128_f64_exact(i128::from(*a), *b),
+            (TopKKey::Num(a), TopKKey::Int(b)) => cmp_i128_f64_exact(i128::from(*b), *a).reverse(),
+            (TopKKey::UInt(a), TopKKey::Num(b)) => cmp_i128_f64_exact(i128::from(*a), *b),
+            (TopKKey::Num(a), TopKKey::UInt(b)) => cmp_i128_f64_exact(i128::from(*b), *a).reverse(),
             (TopKKey::TsNs(a), TopKKey::TsNs(b)) => a.cmp(b),
             (TopKKey::Str(a), TopKKey::Str(b)) => a.cmp(b),
             _ => self.tag_rank().cmp(&other.tag_rank()),
@@ -101179,6 +101252,7 @@ impl VersionKey {
         match v {
             None | Some(JsonValue::Null) => VersionKey::Missing,
             Some(JsonValue::Int(i)) => VersionKey::Int(*i as i128),
+            Some(JsonValue::UInt(u)) => VersionKey::Int(i128::from(*u)),
             Some(JsonValue::Bool(b)) => VersionKey::Int(if *b { 1 } else { 0 }),
             Some(JsonValue::Float(f)) if f.is_finite() => {
                 if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
@@ -101767,28 +101841,50 @@ fn is_float_col_type(ty: &CustomColType) -> bool {
 }
 
 fn add_json_numeric(a: Option<&JsonValue>, b: Option<&JsonValue>, force_float: bool) -> JsonValue {
-    match (a, b) {
-        (Some(JsonValue::Int(x)), Some(JsonValue::Int(y))) if !force_float => {
-            JsonValue::Int(x.saturating_add(*y))
-        }
-        (Some(JsonValue::Int(x)), None | Some(JsonValue::Null)) if !force_float => {
-            JsonValue::Int(*x)
-        }
-        (None | Some(JsonValue::Null), Some(JsonValue::Int(y))) if !force_float => {
-            JsonValue::Int(*y)
-        }
-        _ => {
-            let xf = a.and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let yf = b.and_then(|v| v.as_f64()).unwrap_or(0.0);
-            JsonValue::Float(xf + yf)
+    if !force_float {
+        match (a, b) {
+            (Some(JsonValue::Int(x)), Some(JsonValue::Int(y))) => {
+                return JsonValue::Int(x.saturating_add(*y));
+            }
+            (Some(JsonValue::Int(x)), None | Some(JsonValue::Null)) => {
+                return JsonValue::Int(*x);
+            }
+            (None | Some(JsonValue::Null), Some(JsonValue::Int(y))) => {
+                return JsonValue::Int(*y);
+            }
+            (Some(JsonValue::UInt(x)), None | Some(JsonValue::Null)) => {
+                return JsonValue::from_u64(*x);
+            }
+            (None | Some(JsonValue::Null), Some(JsonValue::UInt(y))) => {
+                return JsonValue::from_u64(*y);
+            }
+            (Some(JsonValue::UInt(x)), Some(JsonValue::UInt(y))) => {
+                return JsonValue::from_u64(x.saturating_add(*y));
+            }
+            (Some(JsonValue::UInt(x)), Some(JsonValue::Int(y)))
+            | (Some(JsonValue::Int(y)), Some(JsonValue::UInt(x))) => {
+                let sum = i128::from(*x) + i128::from(*y);
+                if sum <= 0 {
+                    return JsonValue::Int(sum.clamp(i64::MIN as i128, 0) as i64);
+                }
+                if sum >= u64::MAX as i128 {
+                    return JsonValue::UInt(u64::MAX);
+                }
+                return JsonValue::from_u64(sum as u64);
+            }
+            _ => {}
         }
     }
+    let xf = a.and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let yf = b.and_then(|v| v.as_f64()).unwrap_or(0.0);
+    JsonValue::Float(xf + yf)
 }
 
 fn is_json_zero(v: Option<&JsonValue>) -> bool {
     match v {
         None | Some(JsonValue::Null) => true,
         Some(JsonValue::Int(i)) => *i == 0,
+        Some(JsonValue::UInt(u)) => *u == 0,
         Some(JsonValue::Float(f)) => *f == 0.0,
         _ => false,
     }
@@ -117597,5 +117693,44 @@ mod scan_perf_tests {
         }
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topk_key_orders_uint_and_int_vs_float_exactly() {
+        let two_pow_63: u64 = 1u64 << 63;
+        let two_pow_63_f: f64 = 9_223_372_036_854_775_808.0;
+        assert_eq!(
+            TopKKey::UInt(two_pow_63).cmp(&TopKKey::Num(two_pow_63_f)),
+            Ordering::Equal
+        );
+        assert_eq!(
+            TopKKey::UInt(two_pow_63 + 1).cmp(&TopKKey::Num(two_pow_63_f)),
+            Ordering::Greater,
+            "2^63 + 1 must compare strictly greater than 2^63 as f64 (no f64 rounding)"
+        );
+        assert_eq!(
+            TopKKey::Num(two_pow_63_f).cmp(&TopKKey::UInt(two_pow_63 + 1)),
+            Ordering::Less
+        );
+        assert_eq!(
+            TopKKey::Int(i64::MAX).cmp(&TopKKey::Num(two_pow_63_f)),
+            Ordering::Less
+        );
+        assert_eq!(
+            TopKKey::UInt(u64::MAX).cmp(&TopKKey::Num(18_446_744_073_709_551_616.0)),
+            Ordering::Less
+        );
+        assert_eq!(
+            TopKKey::Int(5).cmp(&TopKKey::Num(5.5)),
+            Ordering::Less
+        );
+        assert_eq!(
+            TopKKey::Int(-5).cmp(&TopKKey::Num(-5.5)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            TopKKey::Int(-6).cmp(&TopKKey::Num(-5.5)),
+            Ordering::Less
+        );
     }
 }

@@ -27219,12 +27219,27 @@ impl TrajectDb {
 
     pub fn compact(&self) -> Result<(usize, usize)> {
         self.ensure_writable()?;
+        let check_shutdown = || -> Result<()> {
+            if self.is_shutting_down() {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         self.flush_internal(false, false)?;
+        check_shutdown()?;
         if self.merges_paused() {
             return Ok((0, 0));
         }
         let (remote, _) = self.maintain_stateless_segments()?;
+        check_shutdown()?;
         let local = self.merge_hot_segments()?;
+        check_shutdown()?;
         Ok((remote.saturating_add(local), self.merge_eval_ssts(true, true)?))
     }
 

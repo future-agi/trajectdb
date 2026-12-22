@@ -9808,6 +9808,13 @@ pub(crate) fn execute_statement_inner(
                     "observed_attribute_keys" | "property_definition_catalog" => {
                         "attribute_catalog"
                     }
+                    "media" => "media_assets",
+                    "computer_use" => "computer_actions",
+                    "calls" => "voice_sessions",
+                    "streams" => "media_tracks",
+                    "tiers" => "storage_tiers",
+                    "pg_stats" => "table_stats",
+                    "system.query_log" => "query_log",
                     other => other,
                 }
             };
@@ -10316,6 +10323,25 @@ pub(crate) fn execute_statement_inner(
                     ("step_count", "UInt64"),
                     ("mean_prediction_error", "Float64"),
                     ("goal", "String"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+                "rollout_forest" => vec![
+                    ("node_hash", "String"),
+                    ("parent_hash", "Nullable(String)"),
+                    ("depth", "Int64"),
+                    ("rollout_count", "Int64"),
+                    ("terminal_rollout_count", "Int64"),
+                    ("value", "Float64"),
+                    ("delta_v", "Float64"),
+                    ("advantage", "Float64"),
+                    ("reward_variance", "Float64"),
+                    ("divergence_score", "Float64"),
+                    ("is_fork_point", "Bool"),
+                    ("approx_tokens", "Int64"),
+                    ("method", "String"),
+                    ("hydrated_step", "Nullable(String)"),
                 ]
                 .into_iter()
                 .map(|(a, b)| (a.into(), b.into()))
@@ -49289,9 +49315,7 @@ pub fn sql_function_kind(name: &str, window: bool) -> Option<&'static str> {
 /// level-1 replicas keep baseline cast target validation.
 pub(crate) fn normalize_cast_target_type(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_CAST_TARGET_WIDENING,
-    ) {
+    if crate::cluster::apply_level::legacy_cast_target_widening_active() {
         return trimmed;
     }
     const PG_CATALOG_PREFIX: &str = "pg_catalog.";
