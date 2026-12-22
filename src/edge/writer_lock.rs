@@ -65,7 +65,13 @@ impl WriterLock {
 impl Drop for WriterLock {
     fn drop(&mut self) {
         if let Ok(mut held) = WRITERS.lock() {
+            // Release the OS lock explicitly before making the path re-acquirable:
+            // closing the fd alone leaves flock held if a concurrent fork() child
+            // has not yet executed execve(), and drop() runs before _file closes.
+            release_exclusive(&self._file);
             held.remove(&self.path);
+        } else {
+            release_exclusive(&self._file);
         }
     }
 }
@@ -89,6 +95,17 @@ fn try_exclusive(file: &File) -> io::Result<bool> {
     } else {
         Err(err)
     }
+}
+
+#[cfg(unix)]
+fn release_exclusive(file: &File) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_UN: i32 = 8;
+    // SAFETY: the borrowed file keeps the descriptor open throughout the call.
+    let _ = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
 }
 
 #[cfg(windows)]
@@ -137,10 +154,46 @@ fn try_exclusive(file: &File) -> io::Result<bool> {
     }
 }
 
+#[cfg(windows)]
+fn release_exclusive(file: &File) {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: RawHandle,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn UnlockFileEx(
+            file: RawHandle,
+            reserved: u32,
+            len_low: u32,
+            len_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    let mut offset = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        event: std::ptr::null_mut(),
+    };
+    // SAFETY: the handle is synchronous and live, and the zeroed OVERLAPPED
+    // remains valid for the call. All writers lock byte zero.
+    let _ = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut offset) };
+}
+
 #[cfg(not(any(unix, windows)))]
 fn try_exclusive(_file: &File) -> io::Result<bool> {
     Err(io::ErrorKind::Unsupported.into())
 }
+
+#[cfg(not(any(unix, windows)))]
+fn release_exclusive(_file: &File) {}
 
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
