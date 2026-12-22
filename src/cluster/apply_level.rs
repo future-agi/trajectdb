@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The baseline apply semantics used before a shard adopts level 2 (including during a mixed-version rolling upgrade from `v1.12.0` or while `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is set). Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`]). |
-//! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), backtick-quoted SQL text as `Token::QuotedIdent` with backtick stripping on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)` headers ([`LEVEL_BACKTICK_QUOTED_IDENT`]), per-model automatic span cost estimation rates ([`LEVEL_PER_MODEL_PRICING`]), quoted field names in `Tuple(...)` DDL column types ([`LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES`]), scoping `TRAJECTORY` evaluation strictly to RLS-visible sibling spans across segments/memtable with `trace_id`-only prefiltering, `>64` distinct pattern names, and exact `{==0}`/`{>=0}` repeat quantifiers ([`LEVEL_TRAJECTORY_PREFILTER_ORDER`]), RBAC, ownership, source-table identity, and row-policy enforcement on dictionary lookup functions inside replicated DML/DDL along with strict non-default-database `DROP DICTIONARY` replay checks ([`LEVEL_DICTIONARY_READ_ACCESS_CONTROL`]), erasing trace-linked Eval LSM records on GDPR user/trace erasure ([`LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`]), skipping the non-replicated process-local HTTP `Idempotency-Key` receipt cache during replicated apply ([`LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`]), replicated `SHRED ENCRYPTION KEY` with idempotent replay ([`LEVEL_REPLICATED_KMS_SHRED`]), strict unknown-trace/span refusal on score writes under active span RLS ([`LEVEL_STRICT_SCORE_TRACE_RLS`]), custom-table flush/compaction maintenance omitting retired named-key columns ([`LEVEL_RETIRED_KEY_MAINTENANCE`]), and write-order `cleared_at_epoch` masking, `__trajectdb_write_epoch` stamping and client-value stripping, and built-in extension resolution in compact span joins for `ALTER TABLE spans CLEAR COLUMN` ([`LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`]). |
+//! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), backtick-quoted SQL text as `Token::QuotedIdent` with backtick stripping on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)` headers ([`LEVEL_BACKTICK_QUOTED_IDENT`]), per-model automatic span cost estimation rates ([`LEVEL_PER_MODEL_PRICING`]), quoted field names in `Tuple(...)` DDL column types ([`LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES`]), scoping `TRAJECTORY` evaluation strictly to RLS-visible sibling spans across segments/memtable with `trace_id`-only prefiltering, `>64` distinct pattern names, and exact `{==0}`/`{>=0}` repeat quantifiers ([`LEVEL_TRAJECTORY_PREFILTER_ORDER`]), RBAC, ownership, source-table identity, and row-policy enforcement on dictionary lookup functions inside replicated DML/DDL along with strict non-default-database `DROP DICTIONARY` replay checks ([`LEVEL_DICTIONARY_READ_ACCESS_CONTROL`]), erasing trace-linked Eval LSM records on GDPR user/trace erasure ([`LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`]), skipping the non-replicated process-local HTTP `Idempotency-Key` receipt cache during replicated apply ([`LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`]), replicated `SHRED ENCRYPTION KEY` with idempotent replay ([`LEVEL_REPLICATED_KMS_SHRED`]), strict unknown-trace/span refusal on score writes under active span RLS ([`LEVEL_STRICT_SCORE_TRACE_RLS`]), custom-table flush/compaction maintenance omitting retired named-key columns ([`LEVEL_RETIRED_KEY_MAINTENANCE`]), case-sensitive `hasToken` evaluation and `hasTokenCaseInsensitive` ([`LEVEL_HASTOKEN_CASE_SENSITIVE`]), geo-residency enforcement across structured write routes plus policy-drop deactivation ([`LEVEL_GEO_RESIDENCY_ENFORCEMENT`]), and write-order `cleared_at_epoch` masking, `__trajectdb_write_epoch` stamping and client-value stripping, and built-in extension resolution in compact span joins for `ALTER TABLE spans CLEAR COLUMN` ([`LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -185,6 +185,15 @@ pub const LEVEL_BACKTICK_QUOTED_IDENT: u32 = 2;
 /// (`estimate_cost_usd_v1`) for level-1 entries rather than adopting the level-2 per-model rates.
 pub const LEVEL_PER_MODEL_PRICING: u32 = 2;
 
+/// First level at which Multi-Raft leader pre-proposal checks and replicated apply enforce
+/// deterministic geo-residency checks (and map engine errors to HTTP 403) across computer-use,
+/// voice session/turn, media track/chunk, HTTP/MCP memory, RL signal, and robotics frame/plan
+/// writes without consulting the node-local trace-tenant cache, and deactivate geo-residency
+/// enforcement once the last policy is dropped when default-deny for unregistered tenants is off.
+/// Below this level, Multi-Raft apply and leader pre-proposal checks keep the baseline level-1
+/// route and disk-backed predicate behavior.
+pub const LEVEL_GEO_RESIDENCY_ENFORCEMENT: u32 = 2;
+
 /// First level at which Multi-Raft apply scopes `TRAJECTORY` evaluation strictly to RLS-visible
 /// sibling spans across all trace-matching segments and memtable using a `trace_id`-only prefilter
 /// (before span-level segment, FST, and time-bound pruning), evaluates exact `{==0}` and `{>=0}`
@@ -231,6 +240,13 @@ pub const LEVEL_STRICT_SCORE_TRACE_RLS: u32 = 2;
 /// Below it, flush and compaction keep failing with `Corruption`/`PermissionDenied` on retired
 /// keys without rewriting segments.
 pub const LEVEL_RETIRED_KEY_MAINTENANCE: u32 = 2;
+
+/// First level at which Multi-Raft apply evaluates `hasToken(haystack, token)` case-sensitively
+/// and accepts `hasTokenCaseInsensitive(haystack, token)`, as a direct statement does. Below it,
+/// `hasToken` keeps its earlier case-folded matching and `hasTokenCaseInsensitive` is rejected as
+/// an unknown function so committed replicated DML and materialized views never diverge during
+/// rolling upgrades.
+pub const LEVEL_HASTOKEN_CASE_SENSITIVE: u32 = 2;
 
 /// First level at which Multi-Raft apply masks `ALTER TABLE spans CLEAR COLUMN` by monotonic
 /// commit write epoch (`cleared_at_epoch`), stamps newly committed spans with and strips
@@ -289,7 +305,40 @@ std::thread_local! {
     /// Worker-side flag forwarding only "skip eval memory budget during replicated apply" onto
     /// scoped morsel workers so node-local `max_query_memory_bytes` never diverges replicas.
     static WORKER_SKIP_EVAL_BUDGET: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side copy of whether the calling thread keeps pre-`LEVEL_HASTOKEN_CASE_SENSITIVE`
+    /// `hasToken` semantics (case-folded matching, `Bool` ClickHouse type name,
+    /// `hasTokenCaseInsensitive` unavailable). Scoped exclusively to `hasToken` so forwarding to
+    /// pool/scoped worker threads never alters level-1 behaviour of unrelated existing apply-level
+    /// gates on helper threads.
+    static INHERITED_HASTOKEN_LEGACY: Cell<bool> = const { Cell::new(false) };
 }
+
+/// `true` while this thread must evaluate `hasToken` with pre-`LEVEL_HASTOKEN_CASE_SENSITIVE`
+/// semantics (case-folded matching, `Bool` ClickHouse type name, `hasTokenCaseInsensitive`
+/// unavailable): inside a Multi-Raft entry below `LEVEL_HASTOKEN_CASE_SENSITIVE`, inside a
+/// `ReplicatedApplyGuard`, or on a scoped worker thread running on behalf of such a caller.
+#[inline]
+pub(crate) fn hastoken_legacy_for_current_thread() -> bool {
+    match scoped_apply_level() {
+        Some(l) => l < LEVEL_HASTOKEN_CASE_SENSITIVE,
+        None => INHERITED_HASTOKEN_LEGACY.with(Cell::get) || crate::engine::in_replicated_apply(),
+    }
+}
+
+/// Run `f` with this thread's inherited `hasToken` legacy worker flag set to `legacy`, restoring
+/// the previous value on return or unwind.
+#[inline]
+pub(crate) fn with_inherited_hastoken_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INHERITED_HASTOKEN_LEGACY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(INHERITED_HASTOKEN_LEGACY.with(|c| c.replace(legacy)));
+    f()
+}
+
 
 /// Snapshot of the calling thread's dedicated worker-forwarded flags for propagation into scoped
 /// worker threads (e.g. `query::morsel::ScopedWorkerPool`).
@@ -298,6 +347,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_order_by_window: bool,
     legacy_tuple_in: bool,
     legacy_double_precision_json_coerce: bool,
+    hastoken_legacy: bool,
     legacy_quoted_tuple_fields: bool,
     legacy_spans_clear_epoch: bool,
 }
@@ -308,6 +358,7 @@ impl ApplyContextSnapshot {
         self.legacy_order_by_window
             || self.legacy_tuple_in
             || self.legacy_double_precision_json_coerce
+            || self.hastoken_legacy
             || self.legacy_quoted_tuple_fields
             || self.legacy_spans_clear_epoch
     }
@@ -361,6 +412,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_order_by_window: legacy_order_by_window_active(),
         legacy_tuple_in: legacy_tuple_in_active(),
         legacy_double_precision_json_coerce: legacy_double_precision_json_coerce_active(),
+        hastoken_legacy: hastoken_legacy_for_current_thread(),
         legacy_quoted_tuple_fields: legacy_quoted_tuple_fields_active(),
         legacy_spans_clear_epoch: legacy_spans_clear_epoch_active(),
     }
@@ -373,6 +425,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_window: bool,
         prev_tuple_in: bool,
         prev_dp_json: bool,
+        prev_hastoken: bool,
         prev_quoted_tuple_fields: bool,
         prev_spans_clear_epoch: bool,
     }
@@ -381,6 +434,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_ORDER_BY_WINDOW.with(|c| c.set(self.prev_window));
             WORKER_LEGACY_TUPLE_IN.with(|c| c.set(self.prev_tuple_in));
             WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE.with(|c| c.set(self.prev_dp_json));
+            INHERITED_HASTOKEN_LEGACY.with(|c| c.set(self.prev_hastoken));
             WORKER_LEGACY_QUOTED_TUPLE_FIELDS.with(|c| c.set(self.prev_quoted_tuple_fields));
             WORKER_LEGACY_SPANS_CLEAR_EPOCH.with(|c| c.set(self.prev_spans_clear_epoch));
         }
@@ -390,6 +444,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_tuple_in: WORKER_LEGACY_TUPLE_IN.with(|c| c.replace(ctx.legacy_tuple_in)),
         prev_dp_json: WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE
             .with(|c| c.replace(ctx.legacy_double_precision_json_coerce)),
+        prev_hastoken: INHERITED_HASTOKEN_LEGACY.with(|c| c.replace(ctx.hastoken_legacy)),
         prev_quoted_tuple_fields: WORKER_LEGACY_QUOTED_TUPLE_FIELDS
             .with(|c| c.replace(ctx.legacy_quoted_tuple_fields)),
         prev_spans_clear_epoch: WORKER_LEGACY_SPANS_CLEAR_EPOCH
@@ -606,6 +661,12 @@ fn scoped_apply_level() -> Option<u32> {
     CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
         crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
     })
+}
+
+/// `true` while executing inside a Multi-Raft apply scope ([`ApplyLevelScope`] or an active Raft
+/// apply entry) or the replicated-apply entry point (`in_replicated_apply()`).
+pub(crate) fn is_in_replicated_apply_scope() -> bool {
+    scoped_apply_level().is_some() || crate::engine::in_replicated_apply()
 }
 
 /// Apply level of the Multi-Raft entry applied on this thread, or [`APPLY_LEVEL_MAX`] outside
@@ -1008,6 +1069,86 @@ mod tests {
                 "an unstamped entry must record migration statement errors"
             );
         });
+    }
+
+    #[test]
+    fn hastoken_legacy_forwards_to_pool_helpers_without_changing_other_gates() {
+        use std::sync::{Arc, Barrier};
+
+        let caller_tid = std::thread::current().id();
+        let observe_helper = || {
+            // Barrier(2) over 2 workers / 2 tasks forces exactly one task onto a pool helper
+            // thread and one onto the caller thread, proving helper-thread execution even on a
+            // 1-vCPU runner (ScopedWorkerPool::global() clamps to >= 2 helper threads).
+            let barrier = Arc::new(Barrier::new(2));
+            let rows = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                (
+                    std::thread::current().id(),
+                    hastoken_legacy_for_current_thread(),
+                    current_apply_level(),
+                    apply_semantics_at_least(LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP),
+                    replicated_apply_below(LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP),
+                    replicated_apply_below(LEVEL_INTERVAL_COUNT_CHECKS),
+                    replicated_apply_below(LEVEL_EXACT_INTERVAL_MULTIPLIER),
+                    replicated_apply_below(LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX),
+                    replicated_apply_below(LEVEL_STRICT_CONTAINER_TEXT),
+                )
+            });
+            let helper_rows: Vec<_> = rows.into_iter().filter(|r| r.0 != caller_tid).collect();
+            assert_eq!(
+                helper_rows.len(),
+                1,
+                "expected exactly one task to execute on a helper thread"
+            );
+            let r = helper_rows[0];
+            (r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8)
+        };
+
+        // Outside any entry: helper sees default semantics for hasToken and all other gates.
+        assert_eq!(
+            observe_helper(),
+            (false, APPLY_LEVEL_MAX, true, false, false, false, false, false)
+        );
+
+        // Migration statement outside Raft: helper inherits hasToken legacy ONLY; every other
+        // apply-level gate keeps its existing dev helper-thread behaviour.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                observe_helper(),
+                (true, APPLY_LEVEL_MAX, true, false, false, false, false, false)
+            );
+        }
+
+        // Multi-Raft entry: unstamped and level 1 forward hasToken legacy to helper threads
+        // without changing any other level-2 gate on helpers; level 2 turns hasToken legacy off.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            assert_eq!(
+                observe_helper(),
+                (true, APPLY_LEVEL_MAX, true, false, false, false, false, false)
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                assert_eq!(
+                    observe_helper(),
+                    (true, APPLY_LEVEL_MAX, true, false, false, false, false, false)
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                assert_eq!(
+                    observe_helper(),
+                    (false, APPLY_LEVEL_MAX, true, false, false, false, false, false)
+                );
+            }
+        });
+
+        // After leaving all scopes, pooled helpers are cleanly restored to default semantics.
+        assert_eq!(
+            observe_helper(),
+            (false, APPLY_LEVEL_MAX, true, false, false, false, false, false)
+        );
     }
 
     #[test]
