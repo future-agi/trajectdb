@@ -43624,6 +43624,8 @@ mod tests {
 
         drop(leader);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn file_dict_pre_check_preserves_if_not_exists_and_non_admin_403() {

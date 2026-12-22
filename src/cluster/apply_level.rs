@@ -601,6 +601,7 @@ pub(crate) fn legacy_dict_missing_source_reload_active() -> bool {
 pub(crate) fn legacy_attribute_catalog_active() -> bool {
     replicated_apply_below(LEVEL_ATTRIBUTE_CATALOG_LWW_AND_TAIL)
         || WORKER_LEGACY_ATTRIBUTE_CATALOG.with(Cell::get)
+}
 
 /// Returns `true` when `ALTER TABLE spans CLEAR COLUMN` epoch masking, `__trajectdb_write_epoch`
 /// stamping/stripping, and compact span-join extension resolution must use level-1 legacy rules

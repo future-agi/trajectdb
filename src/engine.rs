@@ -26057,7 +26057,7 @@ impl TrajectDb {
     ) -> Result<Vec<Span>> {
         qctx.check()?;
         self.maybe_inject_test_fault()?;
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             let mut spans = s3_eng.read_trace_spans(*trace_id)?;
             for (idx, sp) in spans.iter_mut().enumerate() {
                 if idx.is_multiple_of(256) {
@@ -26083,7 +26083,7 @@ impl TrajectDb {
     ) -> Result<Vec<Span>> {
         qctx.check()?;
         self.maybe_inject_test_fault()?;
-        if self.stateless_s3.is_some() {
+        if self.is_stateless_s3() {
             return self.get_trace_spans_with_ctx(trace_id, qctx);
         }
         let db = self
@@ -43691,7 +43691,7 @@ impl TrajectDb {
         trace_id: &TraceId,
         caller_qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Vec<Span>> {
-        if let Some(ref s3_eng) = self.stateless_s3 {
+        if let Some(s3_eng) = self.stateless_s3() {
             return s3_eng.read_trace_spans_for_proof_with_ctx(*trace_id, caller_qctx);
         }
         let (segments, memtable, trace_tombstones) = {
@@ -44201,7 +44201,7 @@ impl TrajectDb {
             ))
         };
 
-        if self.stateless_s3.is_none() {
+        if !self.is_stateless_s3() {
             // Fast quiescent full-cache probe: on warm hits we resolve directly from the cached
             // tenant Merkle tree with ZERO segment reads and ZERO row decodes.
             let cached_hit = {
