@@ -582,16 +582,16 @@ fn test_join_exact_uint64_large_scale_sum_and_aggs_memtable_and_flushed() {
         let meta_types: Vec<&str> = meta.iter().map(|(_, t)| t.as_str()).collect();
         assert_eq!(meta_types, expected_ungrp_types, "ungrouped JSON meta types ({stage})");
         assert_eq!(data.len(), 1);
-        assert_eq!(data[0]["cnt"], JsonValue::Int((N_KEYS * 2) as i64));
-        assert_eq!(data[0]["total_h"], JsonValue::Int(exact_join_sum as i64));
-        assert_eq!(data[0]["g0_h"], JsonValue::Int(g_sums[0] as i64));
-        assert_eq!(data[0]["empty_h"], JsonValue::Int(0));
+        assert_eq!(json_cell_exact_str(&data[0]["cnt"]), (N_KEYS * 2).to_string());
+        assert_eq!(json_cell_exact_str(&data[0]["total_h"]), exact_join_sum.to_string());
+        assert_eq!(json_cell_exact_str(&data[0]["g0_h"]), g_sums[0].to_string());
+        assert_eq!(json_cell_exact_str(&data[0]["empty_h"]), "0");
         assert_avg_close(data[0]["avg_h"].as_f64().unwrap(), expected_avg, &format!("json avg ({stage})"));
         assert_avg_close(data[0]["g0_avg_h"].as_f64().unwrap(), expected_g0_avg, &format!("json avgIf ({stage})"));
-        assert_eq!(data[0]["min_h"], JsonValue::Int(exact_min));
-        assert_eq!(data[0]["max_h"], JsonValue::Int(exact_max));
-        assert_eq!(data[0]["g0_min_h"], JsonValue::Int(g_mins[0]));
-        assert_eq!(data[0]["g0_max_h"], JsonValue::Int(g_maxs[0]));
+        assert_eq!(json_cell_exact_str(&data[0]["min_h"]), exact_min.to_string());
+        assert_eq!(json_cell_exact_str(&data[0]["max_h"]), exact_max.to_string());
+        assert_eq!(json_cell_exact_str(&data[0]["g0_min_h"]), g_mins[0].to_string());
+        assert_eq!(json_cell_exact_str(&data[0]["g0_max_h"]), g_maxs[0].to_string());
 
         // 3. Ungrouped JOIN via HTTP FORMAT Native
         let (nst, nbody) = http_query(&http_addr, &format!("{ungrouped_sql} FORMAT Native"));
@@ -651,10 +651,10 @@ fn test_join_exact_uint64_large_scale_sum_and_aggs_memtable_and_flushed() {
             assert_eq!(g_tsv_rows[g][5], g_mins[g].to_string());
             assert_eq!(g_tsv_rows[g][6], g_maxs[g].to_string());
 
-            assert_eq!(g_data[g]["s"], JsonValue::Int(g_sums[g] as i64));
-            assert_eq!(g_data[g]["even_s"], JsonValue::Int(g_even_sums[g] as i64));
-            assert_eq!(g_data[g]["mn"], JsonValue::Int(g_mins[g]));
-            assert_eq!(g_data[g]["mx"], JsonValue::Int(g_maxs[g]));
+            assert_eq!(json_cell_exact_str(&g_data[g]["s"]), g_sums[g].to_string());
+            assert_eq!(json_cell_exact_str(&g_data[g]["even_s"]), g_even_sums[g].to_string());
+            assert_eq!(json_cell_exact_str(&g_data[g]["mn"]), g_mins[g].to_string());
+            assert_eq!(json_cell_exact_str(&g_data[g]["mx"]), g_maxs[g].to_string());
 
             assert_eq!(g_tcp_rows[g][2], g_sums[g].to_string(), "grouped TCP sum g={g} ({stage})");
             assert_eq!(g_tcp_rows[g][3], g_even_sums[g].to_string(), "grouped TCP sumIf g={g} ({stage})");

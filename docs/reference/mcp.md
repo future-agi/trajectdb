@@ -2,6 +2,8 @@
 
 The standalone [JSON-RPC dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) accepts JSON at `POST /mcp` and advertises protocol version `2024-11-05`. Use an HTTP host that accepts ordinary JSON responses. A host that requires SSE or stdio needs an adapter.
 
+On a distributed cluster, the coordinator's `POST /mcp` endpoint advertises and executes the 5 cluster-routed tools (`trajectdb_query_sql`, `trajectdb_recall_memory`, `trajectdb_store_memory`, `trajectdb_mcp_tool_analytics`, and `trajectdb_mine_rl`), enforcing the same authentication, role, and tenant isolation checks as single-node shards.
+
 ## Configure a client
 
 Set the local URL to `http://127.0.0.1:4318/mcp`, method to `POST`, `Content-Type` to `application/json` and `Authorization` to `Bearer` followed by the API key. For remote hosts use HTTPS and verify the certificate. Use [authentication](../getting-started/quickstart.md#enable-authentication) even on loopback. These examples assume a key in `TRAJECTDB_API_KEY`.

@@ -7890,15 +7890,15 @@ fn split_ch_array_elements(inner: &str) -> std::result::Result<Vec<(String, bool
 fn format_clickhouse_param_value(
     raw: &str,
     ch_type: &str,
-    inside_parens: bool,
+    array_ctx: crate::server::routes::ArrayParamContext,
 ) -> std::result::Result<String, String> {
-    format_clickhouse_param_value_depth(raw, ch_type, inside_parens, false, 0)
+    format_clickhouse_param_value_depth(raw, ch_type, array_ctx, false, 0)
 }
 
 fn format_clickhouse_param_value_depth(
     raw: &str,
     ch_type: &str,
-    inside_parens: bool,
+    array_ctx: crate::server::routes::ArrayParamContext,
     already_unquoted: bool,
     depth: usize,
 ) -> std::result::Result<String, String> {
@@ -7924,7 +7924,7 @@ fn format_clickhouse_param_value_depth(
         return format_clickhouse_param_value_depth(
             raw,
             inner,
-            inside_parens,
+            array_ctx,
             already_unquoted,
             depth + 1,
         );
@@ -7937,7 +7937,7 @@ fn format_clickhouse_param_value_depth(
         return format_clickhouse_param_value_depth(
             raw,
             inner,
-            inside_parens,
+            array_ctx,
             already_unquoted,
             depth + 1,
         );
@@ -7973,7 +7973,7 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &s,
                         inner,
-                        false,
+                        crate::server::routes::ArrayParamContext::ArrayLiteral,
                         unq,
                         depth + 1,
                     )?);
@@ -7987,7 +7987,7 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &elem,
                         inner,
-                        false,
+                        crate::server::routes::ArrayParamContext::ArrayLiteral,
                         was_quoted,
                         depth + 1,
                     )?);
@@ -8003,7 +8003,7 @@ fn format_clickhouse_param_value_depth(
                 out.push(format_clickhouse_param_value_depth(
                     &elem,
                     inner,
-                    false,
+                    crate::server::routes::ArrayParamContext::ArrayLiteral,
                     was_quoted,
                     depth + 1,
                 )?);
@@ -8011,10 +8011,10 @@ fn format_clickhouse_param_value_depth(
             out
         };
         let body = elems.join(", ");
-        return Ok(if inside_parens {
-            body
-        } else {
-            format!("({body})")
+        return Ok(match array_ctx {
+            crate::server::routes::ArrayParamContext::InListParens => body,
+            crate::server::routes::ArrayParamContext::InListTuple => format!("({body})"),
+            crate::server::routes::ArrayParamContext::ArrayLiteral => format!("[{body}]"),
         });
     }
 
@@ -8238,9 +8238,9 @@ pub fn substitute_clickhouse_params(
                         let raw = params
                             .get(pname)
                             .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                        let prev_is_lparen = out.trim_end().ends_with('(');
-                        let formatted =
-                            format_clickhouse_param_value(raw, ch_type, prev_is_lparen)?;
+                        let array_ctx =
+                            crate::server::routes::detect_array_param_context(&out, &sql[k + 1..]);
+                        let formatted = format_clickhouse_param_value(raw, ch_type, array_ctx)?;
                         push_ch_sql_bounded(&mut out, &formatted)?;
                         i = k + 1;
                         continue;
