@@ -888,6 +888,7 @@ LIMITS = [
     ("engine", "max_query_ms", "Query deadline", "ms", "Cooperative cancellation at a deadline check."),
     ("engine", "max_query_memory_bytes", "Query memory budget", "MiB", "Accounted operators can fail. This is not an RSS cap."),
     ("cluster/coordinator", "max_fanin_bytes", "Coordinator fan-in", "MiB", "Reduce the gathered result or review --max-fanin-mb."),
+    ("cluster/coordinator", "coordinator_memory_limit_bytes", "Coordinator query memory budget", "MiB", "Distributed aggregate merge, shuffle, and spill operators charge working memory against --coordinator-memory-limit-mb. Array and string aggregates (groupArray, groupArray(N), groupUniqArray, groupArraySorted, string_agg) honour any explicit N up to this budget and fail with HTTP 429 instead of truncating when exceeded."),
     ("storage/wal", "DEFAULT_WAL_ARCHIVE_MAX_SEGMENTS", "WAL archive count", "segments", "The oldest history is pruned."),
     ("storage/wal", "DEFAULT_WAL_ARCHIVE_MAX_BYTES", "WAL archive size", "MiB", "Byte pressure also prunes history."),
     ("streaming/pg_cdc", "max_tx_buffer_bytes", "pg-mirror without spill", "MiB", "Buffered transaction exceeding the budget fails."),

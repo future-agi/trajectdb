@@ -78,7 +78,7 @@ kubectl -n trajectdb-sandbox create secret generic trajectdb-sandbox-auth \
   --dry-run=client -o yaml | kubectl apply -f -
 
 kubectl -n trajectdb-sandbox create secret generic trajectdb-sandbox-kms \
-  --from-literal=kms-keys="v1:${SANDBOX_KMS_KEY}" \
+  --from-literal=kms-keys="${SANDBOX_KMS_KEY}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 kubectl -n trajectdb-sandbox create secret generic trajectdb-sandbox-s3-creds \
@@ -92,7 +92,7 @@ kubectl -n trajectdb-sandbox create secret generic clickhouse-sandbox-creds \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-For TLS secrets (`trajectdb-sandbox-public-tls`, `trajectdb-sandbox-coordinator-mesh-tls`, `trajectdb-sandbox-readers-mesh-tls`, `trajectdb-sandbox-backup-mesh-tls`, `trajectdb-sandbox-raft-tls`, `trajectdb-sandbox-raft-client-tls`) and the `trajectdb-sandbox-mesh-ca` `cert-manager` Issuer (used by `cert-manager-csi-driver` for per-pod shard mTLS keys), issue exact non-wildcard per-pod FQDN SANs (for example `trajectdb-sandbox-shard-{0,1,2}.trajectdb-sandbox-shards.trajectdb-sandbox.svc.cluster.local`, `trajectdb-sandbox-coordinator.trajectdb-sandbox.svc.cluster.local`, and `trajectdb-sandbox-raft-{0,1,2}.trajectdb-sandbox-raft.trajectdb-sandbox.svc.cluster.local`). Wildcard SANs (`*.trajectdb-sandbox-shards...`, `*.trajectdb-sandbox-raft...`) are rejected by Multi-Raft and Raft peer identity verification. On local `kind` without TLS/S3/KMS, you can also override `--set tls.enabled=false --set kms.enabled=false --set objectStore.primary=false --set raft.enabled=false --set serviceMonitor.enabled=false`.
+For TLS secrets (`trajectdb-sandbox-public-tls`, `trajectdb-sandbox-coordinator-mesh-tls`, `trajectdb-sandbox-readers-mesh-tls`, `trajectdb-sandbox-backup-mesh-tls`, `trajectdb-sandbox-raft-tls`, `trajectdb-sandbox-raft-client-tls`) and the `trajectdb-sandbox-mesh-ca` `cert-manager` Issuer (used by `cert-manager-csi-driver` for per-pod shard mTLS keys), issue exact non-wildcard per-pod FQDN SANs (for example `trajectdb-sandbox-shard-{0,1,2}.trajectdb-sandbox-shards.trajectdb-sandbox.svc.cluster.local`, `trajectdb-sandbox-coordinator.trajectdb-sandbox.svc.cluster.local`, and `trajectdb-sandbox-raft-{0,1,2}.trajectdb-sandbox-raft.trajectdb-sandbox.svc.cluster.local`). Wildcard SANs (`*.trajectdb-sandbox-shards...`, `*.trajectdb-sandbox-raft...`) are rejected by Multi-Raft and Raft peer identity verification. On local `kind` without TLS/S3/KMS, you can also override `--set tls.enabled=false --set allowInsecureBind=true --set kms.enabled=false --set objectStore.primary=false --set readers.enabled=false --set compactor.enabled=false --set raft.enabled=false --set serviceMonitor.enabled=false` (isolated local development clusters only; never enable `allowInsecureBind` outside local dev).
 
 ### 3. Mount Script ConfigMaps & Apply the Kustomize Sandbox Overlay
 

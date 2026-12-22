@@ -16062,17 +16062,21 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         None
     };
     if let (Some(plan), Some(sel)) = (dremel_plan.as_mut(), parsed_select.as_ref()) {
+        plan.mem_budget = DremelMemBudget::new(state.coordinator_memory_limit_bytes);
         resolve_dremel_sum_or_zero_int_types(state, sel, fwd_hdrs, plan);
     }
 
-    // Inject hidden trailing `ORDER BY` expressions when a non-grouped, non-DISTINCT multi-shard
-    // query sorts by a column not present in its `SELECT` list so global Top-K merge is 100% exact!
+    // Inject hidden trailing `ORDER BY` and `LIMIT N BY` expressions when a non-grouped,
+    // non-DISTINCT multi-shard query sorts or caps by a column not present in its `SELECT` list
+    // so global Top-K merge and cross-shard `LIMIT N BY` are 100% exact!
     let mut hidden_order_aliases: Vec<(usize, String)> = Vec::new();
+    let mut hidden_limit_by_aliases: Vec<(usize, String)> = Vec::new();
+    let mut injected_hidden_col_count: usize = 0;
     let sql_with_hidden_ord = if dremel_plan.is_none()
         && shards.len() > 1
         && let Some(ref sel) = parsed_select
         && !sel.distinct
-        && !sel.order_by.is_empty()
+        && (!sel.order_by.is_empty() || sel.limit_by.is_some())
         && sel.group_by.is_empty()
         && sel.group_by_exprs.is_empty()
         && !sel
@@ -16100,6 +16104,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             })
             .collect();
         let mut extras: Vec<String> = Vec::new();
+        let mut extra_expr_aliases: Vec<(String, String)> = Vec::new();
         for (ob_idx, ob) in sel.order_by.iter().enumerate() {
             if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
                 &ob.expr
@@ -16132,12 +16137,59 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             };
             let alias = format!("__tdb_ord_{ob_idx}");
             extras.push(format!("{expr_sql} AS {alias}"));
+            extra_expr_aliases.push((expr_sql.to_ascii_lowercase(), alias.clone()));
             hidden_order_aliases.push((ob_idx, alias));
+        }
+        if let Some((_, ref by_exprs)) = sel.limit_by {
+            for (lb_idx, be) in by_exprs.iter().enumerate() {
+                if let Some(key_name) = format_expr_label(be)
+                    && (projected_names
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&key_name))
+                        || key_name.rsplit('.').next().is_some_and(|bare| {
+                            projected_names.iter().any(|c| c.eq_ignore_ascii_case(bare))
+                        }))
+                {
+                    continue;
+                }
+                if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
+                    && projected_expr_sqls
+                        .iter()
+                        .any(|pe| pe.as_deref() == Some(be_sql.as_str()))
+                {
+                    continue;
+                }
+                let Some(expr_sql) = format_expr_sql_with_dialect(be, sql_dialect) else {
+                    continue;
+                };
+                let expr_low = expr_sql.to_ascii_lowercase();
+                if let Some((_, existing_alias)) =
+                    extra_expr_aliases.iter().find(|(s, _)| s == &expr_low)
+                {
+                    hidden_limit_by_aliases.push((lb_idx, existing_alias.clone()));
+                    continue;
+                }
+                let alias = format!("__tdb_lb_{lb_idx}");
+                extras.push(format!("{expr_sql} AS {alias}"));
+                extra_expr_aliases.push((expr_low, alias.clone()));
+                hidden_limit_by_aliases.push((lb_idx, alias));
+            }
         }
         if extras.is_empty() {
             None
-        } else {
+        } else if let Some(rewritten) =
             inject_extra_select_items_with_dialect(sql_text, &extras, sql_dialect)
+        {
+            injected_hidden_col_count = extras.len();
+            Some(rewritten)
+        } else {
+            hidden_order_aliases.clear();
+            hidden_limit_by_aliases.clear();
+            return Err((
+                400,
+                "distributed scatter-gather could not inject hidden ORDER BY or LIMIT BY projection (fail-closed)"
+                    .into(),
+            ));
         }
     } else {
         None
@@ -16238,22 +16290,25 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     } else if shards.len() > 1
         && let Some(ref sel) = parsed_select
         && simple_agg_col_kinds.is_some()
-        && sel.limit_by.is_none()
         && sel.having.is_none()
         && sel.ctes.is_empty()
         && sel.set_ops.is_empty()
-        && (!sel.order_by.is_empty() || sel.limit.is_some() || sel.offset > 0)
+        && (!sel.order_by.is_empty()
+            || sel.limit_by.is_some()
+            || sel.limit.is_some()
+            || sel.offset > 0)
     {
         // Non-colocated multi-shard grouped/scalar simple-agg query (e.g. C7 `GROUP BY end_user_id`):
-        // Coordinator performs global merge + `ORDER BY` + `OFFSET`/`LIMIT`, so strip redundant
-        // shard-side `ORDER BY` + `LIMIT`/`OFFSET` (avoids sorting 4,000 partial groups on every shard!).
+        // Coordinator performs global merge + `ORDER BY` + `LIMIT N BY` + `OFFSET`/`LIMIT`, so
+        // strip shard-side `ORDER BY` + `LIMIT N BY` + `LIMIT`/`OFFSET` (avoids sorting or
+        // prematurely capping partial groups on each shard!).
         Some(strip_trailing_order_limit_offset_with_dialect(
             effective_base_sql,
             sql_dialect,
         ))
     } else if shards.len() > 1
         && let Some(ref sel) = parsed_select
-        && (sel.limit.is_some() || sel.offset > 0)
+        && (sel.limit.is_some() || sel.offset > 0 || sel.limit_by.is_some())
     {
         let has_agg = sel.projections.iter().any(|p| match p {
             crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
@@ -16266,19 +16321,26 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 let top_k = sel.offset.saturating_add(lim);
                 Some(format!(
                     "{} LIMIT {}",
-                    strip_trailing_limit_offset_with_dialect(effective_base_sql, sql_dialect),
+                    strip_trailing_limit_offset_opts(effective_base_sql, sql_dialect, true),
                     top_k
                 ))
-            } else {
-                Some(strip_trailing_limit_offset_with_dialect(
+            } else if sel.offset > 0 {
+                Some(strip_trailing_limit_offset_opts(
                     effective_base_sql,
                     sql_dialect,
+                    true,
                 ))
+            } else {
+                // Plain `LIMIT n BY <exprs>` without outer `LIMIT`/`OFFSET`: forward unchanged
+                // so shards apply per-key cap after their local sort and coordinator re-applies
+                // global `LIMIT n BY` after merging.
+                sql_with_hidden_ord.clone()
             }
         } else {
-            Some(strip_trailing_limit_offset_with_dialect(
+            Some(strip_trailing_limit_offset_opts(
                 effective_base_sql,
                 sql_dialect,
+                false,
             ))
         }
     } else {
@@ -17053,6 +17115,9 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         if plan.numeric.invalid.load(Ordering::Relaxed) {
             return Err((400, crate::query::executor::invalid_numeric_comparison().to_string()));
         }
+        if let Some(err) = plan.mem_budget.error_message() {
+            return Err((429, err.to_string()));
+        }
         if let Some(err) = plan.merge_error.get() {
             return Err((502, err.clone()));
         }
@@ -17234,18 +17299,19 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         });
     }
 
-    // Re-apply global ORDER BY (supports aliases, columns, expressions, 1-based ordinals, AND hidden unprojected ORDER BY!), OFFSET & LIMIT
+    // Re-apply global ORDER BY (supports aliases, columns, expressions, 1-based ordinals,
+    // `NULLS FIRST`/`NULLS LAST`, AND hidden unprojected ORDER BY!), `LIMIT N BY`, OFFSET & LIMIT
     if let Some(ref sel) = parsed_select {
         if !sel.order_by.is_empty() {
             let specs = resolve_select_order_by_specs(sel, &columns, &hidden_order_aliases);
             if !specs.is_empty() {
                 let cmp_rows = |ra: &Vec<JsonValue>, rb: &Vec<JsonValue>| {
-                    for &(idx, desc) in &specs {
+                    for &(idx, desc, nulls_first) in &specs {
                         let va = ra.get(idx).unwrap_or(&JsonValue::Null);
                         let vb = rb.get(idx).unwrap_or(&JsonValue::Null);
-                        let ord = cell_sort_cmp(va, vb);
+                        let ord = cell_sort_cmp_with_nulls(va, vb, desc, nulls_first);
                         if ord != std::cmp::Ordering::Equal {
-                            return if desc { ord.reverse() } else { ord };
+                            return ord;
                         }
                     }
                     std::cmp::Ordering::Equal
@@ -17277,39 +17343,85 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         if shards.len() > 1
             && let Some((lim_n, ref by_exprs)) = sel.limit_by
         {
-            let by_indices: Vec<Option<usize>> = by_exprs
+            let proj_expr_sqls: Vec<Option<String>> = sel
+                .projections
                 .iter()
-                .map(|be| {
-                    let key_name = format_expr_label(be)?;
-                    columns
-                        .iter()
-                        .position(|c| c.eq_ignore_ascii_case(&key_name))
-                        .or_else(|| {
-                            let bare = key_name.rsplit('.').next()?;
-                            columns.iter().position(|c| c.eq_ignore_ascii_case(bare))
-                        })
+                .map(|p| match p {
+                    crate::query::ast::SelectItem::Expr { expr, .. } => {
+                        format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
+                    }
+                    _ => None,
                 })
                 .collect();
-            let mut by_counts: HashMap<Vec<String>, usize> = HashMap::new();
-            let mut kept = Vec::with_capacity(merged_rows.len());
-            for row in merged_rows {
-                let gkey: Vec<String> = by_indices
-                    .iter()
-                    .map(|opt| match opt {
-                        Some(idx) => row
-                            .get(*idx)
-                            .map(|v| v.to_canonical_string())
-                            .unwrap_or_default(),
-                        None => String::new(),
-                    })
-                    .collect();
-                let entry = by_counts.entry(gkey).or_insert(0);
-                if *entry < lim_n {
-                    *entry += 1;
-                    kept.push(row);
+            let by_indices: Vec<Option<usize>> = by_exprs
+                .iter()
+                .enumerate()
+                .map(|(lb_idx, be)| {
+                    if let Some((_, alias)) =
+                        hidden_limit_by_aliases.iter().find(|(i, _)| *i == lb_idx)
+                        && let Some(idx) = columns.iter().position(|c| c == alias)
+                    {
+                        return Some(idx);
+                    }
+                    if let Some(key_name) = format_expr_label(be) {
+                        if let Some(idx) = columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(&key_name))
+                        {
+                            return Some(idx);
+                        }
+                        if let Some(bare) = key_name.rsplit('.').next()
+                            && let Some(idx) =
+                                columns.iter().position(|c| c.eq_ignore_ascii_case(bare))
+                        {
+                            return Some(idx);
+                        }
+                    }
+                    if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
+                        && let Some(idx) = proj_expr_sqls
+                            .iter()
+                            .position(|pe| pe.as_deref() == Some(be_sql.as_str()))
+                        && idx < columns.len()
+                    {
+                        return Some(idx);
+                    }
+                    None
+                })
+                .collect();
+            let resolved_by_indices: Vec<usize> =
+                match by_indices.into_iter().collect::<Option<Vec<usize>>>() {
+                    Some(v) => v,
+                    None => {
+                        if !merged_rows.is_empty() || !columns.is_empty() {
+                            return Err((
+                                400,
+                                "distributed scatter-gather cannot evaluate unprojected LIMIT BY expression across shards (fail-closed)"
+                                    .into(),
+                            ));
+                        }
+                        Vec::new()
+                    }
+                };
+            if !merged_rows.is_empty() {
+                let mut by_counts: HashMap<Vec<String>, usize> = HashMap::new();
+                let mut kept = Vec::with_capacity(merged_rows.len());
+                for row in merged_rows {
+                    let gkey: Vec<String> = resolved_by_indices
+                        .iter()
+                        .map(|&idx| {
+                            row.get(idx)
+                                .map(|v| v.to_canonical_string())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    let entry = by_counts.entry(gkey).or_insert(0);
+                    if *entry < lim_n {
+                        *entry += 1;
+                        kept.push(row);
+                    }
                 }
+                merged_rows = kept;
             }
-            merged_rows = kept;
         }
         // With a single target shard the forwarded SQL still carries the user's
         // `OFFSET`, so the shard already skipped those rows; skipping again here
@@ -17346,9 +17458,9 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         total_pruned += p2_pruned;
     }
 
-    // Strip any synthetic `__tdb_ord_*` columns injected for unprojected global Top-K sorting.
-    if !hidden_order_aliases.is_empty() && columns.len() >= hidden_order_aliases.len() {
-        let keep_len = columns.len() - hidden_order_aliases.len();
+    // Strip any synthetic `__tdb_ord_*` / `__tdb_lb_*` columns injected for unprojected sorting / LIMIT BY.
+    if injected_hidden_col_count > 0 && columns.len() >= injected_hidden_col_count {
+        let keep_len = columns.len() - injected_hidden_col_count;
         columns.truncate(keep_len);
         for row in &mut merged_rows {
             row.truncate(keep_len);
@@ -24894,6 +25006,7 @@ fn is_trace_colocated_join(sel: &crate::query::ast::SelectStmt) -> bool {
 fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool {
     use crate::query::ast::Expr;
     if sel.limit.is_none()
+        || sel.limit_by.is_some()
         || !sel.joins.is_empty()
         || !sel.ctes.is_empty()
         || sel.distinct
@@ -25029,6 +25142,34 @@ fn select_has_unmergeable_cross_shard_ops_ex(
             return true;
         }
     }
+    if !has_star
+        && let Some((_, ref by_exprs)) = sel.limit_by
+    {
+        for be in by_exprs {
+            if let Some(key_name) = format_expr_label(be)
+                && (projected_names
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&key_name))
+                    || key_name.rsplit('.').next().is_some_and(|bare| {
+                        projected_names.iter().any(|c| c.eq_ignore_ascii_case(bare))
+                    }))
+            {
+                continue;
+            }
+            if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
+                && projected_expr_sqls.iter().any(|pe| pe == &be_sql)
+            {
+                continue;
+            }
+            // Allow unprojected `LIMIT n BY` keys on non-grouped, non-DISTINCT scans via hidden
+            // `__tdb_lb_*` projection injection (same eligibility as hidden `__tdb_ord_*`).
+            if can_inject_hidden_order && !expr_contains_any_agg(be) && format_expr_sql(be).is_some()
+            {
+                continue;
+            }
+            return true;
+        }
+    }
     false
 }
 
@@ -25121,17 +25262,54 @@ fn dremel_expr_supported_ex(e: &crate::query::ast::Expr, allow_mv_state: bool) -
     }
 }
 
-/// Strip top-level trailing `LIMIT ...` and/or `OFFSET ...` clauses (ignoring quoted literals and
-/// nested parentheses) so individual shards never truncate partial GROUP BY/ORDER BY results before
-/// the coordinator performs the global merge!
+/// Advance `i` past ASCII whitespace, `-- ...` line comments, and `/* ... */` block comments.
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        return i;
+    }
+}
+
+/// Strip top-level trailing `LIMIT ...` and/or `OFFSET ...` clauses (ignoring quoted literals,
+/// SQL comments, and nested parentheses) so individual shards never truncate partial results
+/// before the coordinator performs the global merge.
+///
+/// Preserves ClickHouse `LIMIT <n> BY <exprs>` when followed by an outer `LIMIT`/`OFFSET` so
+/// per-key limiting stays intact while only the outer pagination clause is rewritten.
 #[allow(dead_code)]
 fn strip_trailing_limit_offset(sql: &str) -> String {
     strip_trailing_limit_offset_with_dialect(sql, crate::query::lexer::SqlDialect::Standard)
 }
 
+#[allow(dead_code)]
 fn strip_trailing_limit_offset_with_dialect(
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
+) -> String {
+    strip_trailing_limit_offset_opts(sql, dialect, true)
+}
+
+fn strip_trailing_limit_offset_opts(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+    preserve_limit_by: bool,
 ) -> String {
     let ch_bs = dialect == crate::query::lexer::SqlDialect::ClickHouse;
     let trimmed = sql.trim().trim_end_matches(';');
@@ -25142,6 +25320,7 @@ fn strip_trailing_limit_offset_with_dialect(
     let mut depth = 0usize;
     let mut cut_at: Option<usize> = None;
     let mut i = 0usize;
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
@@ -25181,6 +25360,21 @@ fn strip_trailing_limit_offset_with_dialect(
             i += 1;
             continue;
         }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
@@ -25188,16 +25382,41 @@ fn strip_trailing_limit_offset_with_dialect(
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
-                let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
-                if prev_ws {
+                let prev_delim =
+                    i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.');
+                if prev_delim {
                     let rem = &trimmed[i..];
-                    if (rem.len() >= 6
+                    let is_limit = rem.len() >= 6
                         && rem[..5].eq_ignore_ascii_case("LIMIT")
-                        && rem.as_bytes()[5].is_ascii_whitespace())
-                        || (rem.len() >= 7
-                            && rem[..6].eq_ignore_ascii_case("OFFSET")
-                            && rem.as_bytes()[6].is_ascii_whitespace())
-                    {
+                        && !is_ident_char(rem.as_bytes()[5]);
+                    if is_limit {
+                        if preserve_limit_by {
+                            let j = skip_ws_and_comments(bytes, i + 5);
+                            let mut k = j;
+                            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                                k += 1;
+                            }
+                            if k > j && (k == bytes.len() || !is_ident_char(bytes[k])) {
+                                let after_n = skip_ws_and_comments(bytes, k);
+                                if after_n + 2 <= bytes.len()
+                                    && trimmed[after_n..after_n + 2].eq_ignore_ascii_case("BY")
+                                    && (after_n + 2 == bytes.len()
+                                        || !is_ident_char(bytes[after_n + 2]))
+                                {
+                                    // Preserve `LIMIT <n> BY <exprs>` and keep scanning for
+                                    // any trailing outer `LIMIT` or `OFFSET`.
+                                    i = after_n + 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        cut_at = Some(i);
+                        break;
+                    }
+                    let is_offset = rem.len() >= 7
+                        && rem[..6].eq_ignore_ascii_case("OFFSET")
+                        && !is_ident_char(rem.as_bytes()[6]);
+                    if is_offset {
                         cut_at = Some(i);
                         break;
                     }
@@ -25336,7 +25555,121 @@ fn strip_trailing_order_limit_offset_with_dialect(
 // PASS_AT_K/PASS_POW_K, general post-aggregate CASE WHEN / Cast / Between / scalar expressions,
 // leaf map-expression deduplication, and post-reduce HAVING!
 
-const DREMEL_MAX_ARRAY_ELEMS: usize = 100_000;
+/// Working-memory accounting for distributed coordinator aggregate merges (charged against
+/// [`CoordinatorConfig::coordinator_memory_limit_bytes`]). Exceeding the budget stops reduction
+/// and returns HTTP `429` instead of silently truncating array or string aggregates.
+struct DremelMemBudget {
+    limit_bytes: usize,
+    used_bytes: AtomicUsize,
+    exceeded: std::sync::OnceLock<String>,
+}
+
+impl DremelMemBudget {
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes,
+            used_bytes: AtomicUsize::new(0),
+            exceeded: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn reserve(&self, bytes: usize) -> bool {
+        if self.exceeded.get().is_some() {
+            return false;
+        }
+        if bytes == 0 || self.limit_bytes == 0 {
+            return true;
+        }
+        let prev = self.used_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let total = prev.saturating_add(bytes);
+        if total > self.limit_bytes {
+            let _ = self.exceeded.set(format!(
+                "query exceeded coordinator_memory_limit_bytes budget ({total} > {} bytes)",
+                self.limit_bytes
+            ));
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn is_exceeded(&self) -> bool {
+        self.exceeded.get().is_some()
+    }
+
+    fn error_message(&self) -> Option<&str> {
+        self.exceeded.get().map(String::as_str)
+    }
+}
+
+/// Estimated retained memory in bytes for a `JsonValue` (slot + heap payloads), iterative so
+/// arbitrarily nested values never overflow the stack.
+#[inline]
+fn dremel_json_value_mem_bytes(v: &JsonValue) -> usize {
+    const SLOT: usize = std::mem::size_of::<JsonValue>();
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => SLOT,
+        JsonValue::String(s) => SLOT.saturating_add(s.len()),
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            let mut total = 0usize;
+            let mut stack = vec![v];
+            while let Some(cur) = stack.pop() {
+                total = total.saturating_add(SLOT);
+                match cur {
+                    JsonValue::Null
+                    | JsonValue::Bool(_)
+                    | JsonValue::Int(_)
+                    | JsonValue::Float(_) => {}
+                    JsonValue::String(s) => total = total.saturating_add(s.len()),
+                    JsonValue::Array(items) => {
+                        for item in items {
+                            stack.push(item);
+                        }
+                    }
+                    JsonValue::Object(map) => {
+                        for (k, val) in map {
+                            total = total
+                                .saturating_add(std::mem::size_of::<String>())
+                                .saturating_add(k.len());
+                            stack.push(val);
+                        }
+                    }
+                }
+            }
+            total
+        }
+    }
+}
+
+#[inline]
+fn dremel_distinct_key_mem_bytes(k: &DistinctValKey) -> usize {
+    let base = std::mem::size_of::<DistinctValKey>();
+    match k {
+        DistinctValKey::Str(s) => base.saturating_add(s.len()),
+        _ => base,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum BivarKind {
@@ -25860,7 +26193,7 @@ enum DremelAcc {
     Array(Vec<JsonValue>),
     ArrayUniq {
         vals: Vec<JsonValue>,
-        seen: HashSet<String>,
+        seen: HashSet<DistinctValKey>,
     },
     ForEachCells(Vec<JsonValue>),
     FreqMap(HashMap<String, u64>),
@@ -25875,7 +26208,14 @@ enum DremelAcc {
 }
 
 impl DremelAcc {
-    fn from_cell_owned(kind: DremelAggKind, v: JsonValue) -> Self {
+    fn from_cell_owned(
+        kind: DremelAggKind,
+        v: JsonValue,
+        budget: Option<&DremelMemBudget>,
+    ) -> Self {
+        if budget.is_some_and(DremelMemBudget::is_exceeded) {
+            return Self::zero_for_kind(kind);
+        }
         match kind {
             DremelAggKind::Hll => {
                 let sk = v
@@ -25886,13 +26226,43 @@ impl DremelAcc {
             }
             DremelAggKind::ExactDistinct => match v {
                 JsonValue::Array(arr) => {
-                    let mut set = HashSet::with_capacity(arr.len());
+                    let mut set = HashSet::with_capacity(arr.len().min(16_384));
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in arr {
-                        if let JsonValue::String(s) = item {
+                        let s = match item {
+                            JsonValue::String(s) => s,
+                            JsonValue::Null => continue,
+                            other => other.to_canonical_string(),
+                        };
+                        if !set.contains(s.as_str()) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(std::mem::size_of::<String>())
+                                .saturating_add(s.len());
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return DremelAcc::ExactDistinct {
+                                        set: HashSet::new(),
+                                        hll: None,
+                                    };
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
                             set.insert(s);
-                        } else if !matches!(item, JsonValue::Null) {
-                            set.insert(item.to_canonical_string());
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::ExactDistinct {
+                            set: HashSet::new(),
+                            hll: None,
+                        };
                     }
                     DremelAcc::ExactDistinct { set, hll: None }
                 }
@@ -25912,13 +26282,42 @@ impl DremelAcc {
                 let mut vals = Vec::new();
                 let mut seen = HashSet::new();
                 if let JsonValue::Array(arr) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in arr {
                         if matches!(item, JsonValue::Null) {
                             continue;
                         }
-                        if seen.insert(distinct_val_key(&item)) {
+                        let key = distinct_val_key(&item);
+                        if !seen.contains(&key) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(dremel_distinct_key_mem_bytes(&key))
+                                .saturating_add(dremel_json_value_mem_bytes(&item));
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return DremelAcc::ExactUniqValues {
+                                        vals: Vec::new(),
+                                        seen: HashSet::new(),
+                                    };
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
+                            seen.insert(key);
                             vals.push(item);
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::ExactUniqValues {
+                            vals: Vec::new(),
+                            seen: HashSet::new(),
+                        };
                     }
                 }
                 DremelAcc::ExactUniqValues { vals, seen }
@@ -25956,82 +26355,232 @@ impl DremelAcc {
                 DremelAcc::WeightedPairs(map)
             }
             DremelAggKind::ArrayConcat { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
-                let mut vals = match v {
-                    JsonValue::Array(a) => a,
-                    _ => Vec::new(),
-                };
-                if vals.len() > cap {
-                    vals.truncate(cap);
-                }
-                DremelAcc::Array(vals)
-            }
-            DremelAggKind::ExactUnboundedArray => {
-                let vals = match v {
-                    JsonValue::Array(a) => a
-                        .into_iter()
-                        .filter(|item| {
-                            !matches!(item, JsonValue::Null)
-                                && !matches!(item, JsonValue::Float(f) if !f.is_finite())
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                DremelAcc::Array(vals)
-            }
-            DremelAggKind::ArraySorted { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
-                let mut vals = match v {
-                    JsonValue::Array(a) => a,
-                    _ => Vec::new(),
-                };
-                vals.sort_by(cell_sort_cmp);
-                if vals.len() > cap {
-                    vals.truncate(cap);
-                }
-                DremelAcc::Array(vals)
-            }
-            DremelAggKind::ForEach(_) => {
-                let cells = match v {
-                    JsonValue::Array(a) => a,
-                    _ => Vec::new(),
-                };
-                DremelAcc::ForEachCells(cells)
-            }
-            DremelAggKind::ArrayUniq { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
                 let mut vals = Vec::new();
-                let mut seen = HashSet::new();
-                if let JsonValue::Array(arr) = v {
-                    for item in arr {
-                        if vals.len() >= cap {
+                if let JsonValue::Array(a) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in a {
+                        if let Some(cap) = limit
+                            && vals.len() >= cap
+                        {
                             break;
                         }
                         if matches!(item, JsonValue::Null) {
                             continue;
                         }
-                        if seen.insert(item.to_canonical_string()) {
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(&item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return DremelAcc::Array(Vec::new());
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        vals.push(item);
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::Array(Vec::new());
+                    }
+                }
+                DremelAcc::Array(vals)
+            }
+            DremelAggKind::ExactUnboundedArray => {
+                let mut vals = Vec::new();
+                if let JsonValue::Array(a) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in a {
+                        if matches!(item, JsonValue::Null)
+                            || matches!(item, JsonValue::Float(f) if !f.is_finite())
+                        {
+                            continue;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(&item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return DremelAcc::Array(Vec::new());
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        vals.push(item);
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::Array(Vec::new());
+                    }
+                }
+                DremelAcc::Array(vals)
+            }
+            DremelAggKind::ArraySorted { limit } => {
+                let mut vals = Vec::new();
+                if let JsonValue::Array(a) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in a {
+                        if matches!(item, JsonValue::Null) {
+                            continue;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(&item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return DremelAcc::Array(Vec::new());
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        vals.push(item);
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::Array(Vec::new());
+                    }
+                }
+                vals.sort_by(cell_sort_cmp);
+                if let Some(cap) = limit
+                    && vals.len() > cap
+                {
+                    if let Some(b) = budget {
+                        let mut dropped_bytes = 0usize;
+                        for dropped in &vals[cap..] {
+                            dropped_bytes =
+                                dropped_bytes.saturating_add(dremel_json_value_mem_bytes(dropped));
+                        }
+                        b.release(dropped_bytes);
+                    }
+                    vals.truncate(cap);
+                }
+                DremelAcc::Array(vals)
+            }
+            DremelAggKind::ForEach(op) => {
+                let mut cells = match v {
+                    JsonValue::Array(a) => a,
+                    _ => Vec::new(),
+                };
+                if let ForEachOp::Sorted { limit } = op {
+                    for cell in &mut cells {
+                        if let JsonValue::Array(arr) = cell {
+                            arr.retain(|item| !matches!(item, JsonValue::Null));
+                            arr.sort_by(cell_sort_cmp);
+                            if let Some(cap) = limit
+                                && arr.len() > cap
+                            {
+                                arr.truncate(cap);
+                            }
+                        }
+                    }
+                }
+                if let Some(b) = budget {
+                    let mut total = 0usize;
+                    for cell in &cells {
+                        total = total.saturating_add(dremel_json_value_mem_bytes(cell));
+                    }
+                    if !b.reserve(total) {
+                        return DremelAcc::ForEachCells(Vec::new());
+                    }
+                }
+                DremelAcc::ForEachCells(cells)
+            }
+            DremelAggKind::ArrayUniq { limit } => {
+                let mut vals = Vec::new();
+                let mut seen = HashSet::new();
+                if let JsonValue::Array(arr) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
+                    for item in arr {
+                        if let Some(cap) = limit
+                            && vals.len() >= cap
+                        {
+                            break;
+                        }
+                        if matches!(item, JsonValue::Null) {
+                            continue;
+                        }
+                        let key = distinct_val_key(&item);
+                        if !seen.contains(&key) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(dremel_distinct_key_mem_bytes(&key))
+                                .saturating_add(dremel_json_value_mem_bytes(&item));
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return DremelAcc::ArrayUniq {
+                                        vals: Vec::new(),
+                                        seen: HashSet::new(),
+                                    };
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
+                            seen.insert(key);
                             vals.push(item);
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::ArrayUniq {
+                            vals: Vec::new(),
+                            seen: HashSet::new(),
+                        };
                     }
                 }
                 DremelAcc::ArrayUniq { vals, seen }
             }
             DremelAggKind::FreqMap => {
-                let mut freq = HashMap::new();
+                let mut freq: HashMap<String, u64> = HashMap::new();
                 if let JsonValue::Object(map) = v {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for (k, cnt_v) in map {
                         if let Some(c) = cnt_v.as_i64()
                             && c > 0
                         {
-                            *freq.entry(k).or_insert(0) += c as u64;
+                            if let Some(cur) = freq.get_mut(k.as_str()) {
+                                *cur = cur.saturating_add(c as u64);
+                            } else {
+                                batch_bytes = batch_bytes
+                                    .saturating_add(std::mem::size_of::<String>())
+                                    .saturating_add(k.len())
+                                    .saturating_add(16);
+                                batch_cnt += 1;
+                                if batch_cnt >= 256 {
+                                    if let Some(b) = budget
+                                        && !b.reserve(batch_bytes)
+                                    {
+                                        return DremelAcc::FreqMap(HashMap::new());
+                                    }
+                                    batch_bytes = 0;
+                                    batch_cnt = 0;
+                                }
+                                freq.insert(k, c as u64);
+                            }
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return DremelAcc::FreqMap(HashMap::new());
                     }
                 }
                 DremelAcc::FreqMap(freq)
@@ -26040,7 +26589,11 @@ impl DremelAcc {
         }
     }
 
-    fn from_dremel_cell_owned(kind: DremelAggKind, cell: DremelCell) -> Self {
+    fn from_dremel_cell_owned(
+        kind: DremelAggKind,
+        cell: DremelCell,
+        budget: Option<&DremelMemBudget>,
+    ) -> Self {
         match (kind, cell) {
             (DremelAggKind::Hll, DremelCell::Hll(sk)) => DremelAcc::Hll(sk),
             (DremelAggKind::DdSketch, DremelCell::Dd(sk)) => DremelAcc::Dd(sk),
@@ -26048,7 +26601,7 @@ impl DremelAcc {
                 set: HashSet::new(),
                 hll: Some(sk),
             },
-            (k, DremelCell::Json(v)) => Self::from_cell_owned(k, v),
+            (k, DremelCell::Json(v)) => Self::from_cell_owned(k, v, budget),
             (k, _) => Self::zero_for_kind(k),
         }
     }
@@ -26452,6 +27005,7 @@ struct NumericComparisons {
 
 struct DremelPlan {
     numeric: NumericComparisons,
+    mem_budget: DremelMemBudget,
     merge_error: std::sync::OnceLock<String>,
     uses_internal_mv_state_merge: bool,
     map_sql: String,
@@ -26823,6 +27377,21 @@ fn inject_extra_select_items_with_dialect(
             i += 1;
             continue;
         }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
@@ -26830,12 +27399,13 @@ fn inject_extra_select_items_with_dialect(
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
-                let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
-                if prev_ws {
+                let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+                let prev_ok = i == 0 || (!is_ident(bytes[i - 1]) && bytes[i - 1] != b'.');
+                if prev_ok {
                     let rem = &trimmed[i..];
                     if rem.len() > 4
                         && rem[..4].eq_ignore_ascii_case("FROM")
-                        && rem.as_bytes()[4].is_ascii_whitespace()
+                        && !is_ident(rem.as_bytes()[4])
                     {
                         from_pos = Some(i);
                         break;
@@ -26847,12 +27417,22 @@ fn inject_extra_select_items_with_dialect(
         i += 1;
     }
     let pos = from_pos?;
-    Some(format!(
-        "{}, {} {}",
-        trimmed[..pos].trim_end(),
-        extras.join(", "),
-        &trimmed[pos..]
-    ))
+    let prefix = &trimmed[..pos];
+    let trimmed_prefix = prefix.trim_end();
+    let has_trailing_nl = prefix[trimmed_prefix.len()..].contains('\n');
+    if has_trailing_nl {
+        Some(format!(
+            "{trimmed_prefix}\n, {} {}",
+            extras.join(", "),
+            &trimmed[pos..]
+        ))
+    } else {
+        Some(format!(
+            "{trimmed_prefix}, {} {}",
+            extras.join(", "),
+            &trimmed[pos..]
+        ))
+    }
 }
 
 /// Canonicalize an AST expression into a deterministic lookup key that lowercases SQL identifiers
@@ -29142,7 +29722,7 @@ fn detect_late_payload_plan(
 ) -> Option<(String, usize, HashSet<usize>)> {
     use crate::query::ast::{Expr, SelectItem};
     let lim = sel.limit?;
-    if lim == 0 || lim > 2000 || !sel.joins.is_empty() || sel.distinct {
+    if lim == 0 || lim > 2000 || !sel.joins.is_empty() || sel.distinct || sel.limit_by.is_some() {
         return None;
     }
     let raw_gbs: Vec<Expr> = if !sel.group_by_exprs.is_empty() {
@@ -29513,6 +30093,7 @@ fn build_dremel_plan_with_dialect_full(
             sources: crate::query::executor::ComparisonSources::for_select(sel),
             ..Default::default()
         },
+        mem_budget: DremelMemBudget::new(256 * 1024 * 1024),
         merge_error: std::sync::OnceLock::new(),
         uses_internal_mv_state_merge,
         map_sql,
@@ -30039,6 +30620,7 @@ fn seed_dremel_acc_cells(
     mut row: Vec<DremelCell>,
     col_kinds: &[DremelAggKind],
     has_cross_col_ref: bool,
+    budget: Option<&DremelMemBudget>,
 ) -> Vec<DremelAcc> {
     if row.len() < col_kinds.len() {
         row.resize_with(col_kinds.len(), || DremelCell::Json(JsonValue::Null));
@@ -30047,7 +30629,7 @@ fn seed_dremel_acc_cells(
         return row
             .into_iter()
             .zip(col_kinds.iter())
-            .map(|(cell, &k)| DremelAcc::from_dremel_cell_owned(k, cell))
+            .map(|(cell, &k)| DremelAcc::from_dremel_cell_owned(k, cell, budget))
             .collect();
     }
     // Pass 1: evaluate cross-column accumulators (`ChanVar`, `ArgExtreme`, `PebayCov`) on untouched `&row`.
@@ -30062,7 +30644,7 @@ fn seed_dremel_acc_cells(
         .zip(prebuilt.iter_mut())
         .map(|((cell, &k), slot)| {
             slot.take()
-                .unwrap_or_else(|| DremelAcc::from_dremel_cell_owned(k, cell))
+                .unwrap_or_else(|| DremelAcc::from_dremel_cell_owned(k, cell, budget))
         })
         .collect()
 }
@@ -30099,13 +30681,20 @@ fn merge_row_into_dremel_acc_cells(
     acc: &mut [DremelAcc],
     row: &[DremelCell],
     col_kinds: &[DremelAggKind],
+    budget: Option<&DremelMemBudget>,
 ) {
+    if budget.is_some_and(DremelMemBudget::is_exceeded) {
+        return;
+    }
     let cell_json = |idx: usize| -> &JsonValue {
         row.get(idx)
             .and_then(DremelCell::as_json)
             .unwrap_or(&JsonValue::Null)
     };
     for (ci, &k) in col_kinds.iter().enumerate() {
+        if budget.is_some_and(DremelMemBudget::is_exceeded) {
+            return;
+        }
         match k {
             DremelAggKind::GroupKey => continue,
             DremelAggKind::Hll => {
@@ -30158,6 +30747,8 @@ fn merge_row_into_dremel_acc_cells(
                             sk.merge(src);
                         }
                         Some(DremelCell::Json(JsonValue::Array(arr))) => {
+                            let mut batch_bytes = 0usize;
+                            let mut batch_cnt = 0usize;
                             for item in arr {
                                 let key: std::borrow::Cow<'_, str> = match item {
                                     JsonValue::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
@@ -30167,8 +30758,27 @@ fn merge_row_into_dremel_acc_cells(
                                 if let Some(ref mut sk) = *hll {
                                     sk.insert_bytes(key.as_bytes());
                                 } else if !set.contains(key.as_ref()) {
+                                    batch_bytes = batch_bytes
+                                        .saturating_add(std::mem::size_of::<String>())
+                                        .saturating_add(key.len());
+                                    batch_cnt += 1;
+                                    if batch_cnt >= 256 {
+                                        if let Some(b) = budget
+                                            && !b.reserve(batch_bytes)
+                                        {
+                                            return;
+                                        }
+                                        batch_bytes = 0;
+                                        batch_cnt = 0;
+                                    }
                                     set.insert(key.into_owned());
                                 }
+                            }
+                            if batch_bytes > 0
+                                && let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return;
                             }
                         }
                         Some(DremelCell::Json(JsonValue::String(s))) => {
@@ -30408,44 +31018,109 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::ArrayConcat { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
                 if let (DremelAcc::Array(dst), JsonValue::Array(src)) = (&mut acc[ci], incoming) {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
-                        if dst.len() >= cap {
+                        if let Some(cap) = limit
+                            && dst.len() >= cap
+                        {
                             break;
                         }
-                        if !matches!(item, JsonValue::Null) {
-                            dst.push(item.clone());
+                        if matches!(item, JsonValue::Null) {
+                            continue;
                         }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return;
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        dst.push(item.clone());
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                 }
             }
             DremelAggKind::ExactUnboundedArray => {
                 if let (DremelAcc::Array(dst), JsonValue::Array(src)) = (&mut acc[ci], incoming) {
-                    dst.reserve(src.len());
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
-                        if !matches!(item, JsonValue::Null)
-                            && !matches!(item, JsonValue::Float(f) if !f.is_finite())
+                        if matches!(item, JsonValue::Null)
+                            || matches!(item, JsonValue::Float(f) if !f.is_finite())
                         {
-                            dst.push(item.clone());
+                            continue;
                         }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return;
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        dst.push(item.clone());
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                 }
             }
             DremelAggKind::ArraySorted { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
                 if let (DremelAcc::Array(dst), JsonValue::Array(src)) = (&mut acc[ci], incoming) {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
-                        if !matches!(item, JsonValue::Null) {
-                            dst.push(item.clone());
+                        if matches!(item, JsonValue::Null) {
+                            continue;
                         }
+                        batch_bytes = batch_bytes.saturating_add(dremel_json_value_mem_bytes(item));
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if let Some(b) = budget
+                                && !b.reserve(batch_bytes)
+                            {
+                                return;
+                            }
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        dst.push(item.clone());
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                     dst.sort_by(cell_sort_cmp);
-                    if dst.len() > cap {
+                    if let Some(cap) = limit
+                        && dst.len() > cap
+                    {
+                        if let Some(b) = budget {
+                            let mut dropped_bytes = 0usize;
+                            for dropped in &dst[cap..] {
+                                dropped_bytes = dropped_bytes
+                                    .saturating_add(dremel_json_value_mem_bytes(dropped));
+                            }
+                            b.release(dropped_bytes);
+                        }
                         dst.truncate(cap);
                     }
                 }
@@ -30493,9 +31168,6 @@ fn merge_row_into_dremel_acc_cells(
                                 }
                             }
                             ForEachOp::Sorted { limit } => {
-                                let cap = limit
-                                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                                    .min(DREMEL_MAX_ARRAY_ELEMS);
                                 let mut cur = match std::mem::replace(
                                     &mut cells[pos],
                                     JsonValue::Null,
@@ -30504,14 +31176,48 @@ fn merge_row_into_dremel_acc_cells(
                                     _ => Vec::new(),
                                 };
                                 if let JsonValue::Array(more) = item {
-                                    cur.extend(
-                                        more.iter()
-                                            .filter(|v| !matches!(v, JsonValue::Null))
-                                            .cloned(),
-                                    );
+                                    let mut batch_bytes = 0usize;
+                                    let mut batch_cnt = 0usize;
+                                    for v in more {
+                                        if matches!(v, JsonValue::Null) {
+                                            continue;
+                                        }
+                                        batch_bytes = batch_bytes
+                                            .saturating_add(dremel_json_value_mem_bytes(v));
+                                        batch_cnt += 1;
+                                        if batch_cnt >= 256 {
+                                            if let Some(b) = budget
+                                                && !b.reserve(batch_bytes)
+                                            {
+                                                cells[pos] = JsonValue::Array(cur);
+                                                return;
+                                            }
+                                            batch_bytes = 0;
+                                            batch_cnt = 0;
+                                        }
+                                        cur.push(v.clone());
+                                    }
+                                    if batch_bytes > 0
+                                        && let Some(b) = budget
+                                        && !b.reserve(batch_bytes)
+                                    {
+                                        cells[pos] = JsonValue::Array(cur);
+                                        return;
+                                    }
                                 }
                                 cur.sort_by(cell_sort_cmp);
-                                if cur.len() > cap {
+                                if let Some(cap) = limit
+                                    && cur.len() > cap
+                                {
+                                    if let Some(b) = budget {
+                                        let mut dropped_bytes = 0usize;
+                                        for dropped in &cur[cap..] {
+                                            dropped_bytes = dropped_bytes.saturating_add(
+                                                dremel_json_value_mem_bytes(dropped),
+                                            );
+                                        }
+                                        b.release(dropped_bytes);
+                                    }
                                     cur.truncate(cap);
                                 }
                                 cells[pos] = JsonValue::Array(cur);
@@ -30521,22 +31227,44 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::ArrayUniq { limit } => {
-                let cap = limit
-                    .unwrap_or(DREMEL_MAX_ARRAY_ELEMS)
-                    .min(DREMEL_MAX_ARRAY_ELEMS);
                 if let (DremelAcc::ArrayUniq { vals, seen }, JsonValue::Array(src)) =
                     (&mut acc[ci], incoming)
                 {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
-                        if vals.len() >= cap {
+                        if let Some(cap) = limit
+                            && vals.len() >= cap
+                        {
                             break;
                         }
                         if matches!(item, JsonValue::Null) {
                             continue;
                         }
-                        if seen.insert(item.to_canonical_string()) {
+                        let key = distinct_val_key(item);
+                        if !seen.contains(&key) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(dremel_distinct_key_mem_bytes(&key))
+                                .saturating_add(dremel_json_value_mem_bytes(item));
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return;
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
+                            seen.insert(key);
                             vals.push(item.clone());
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                 }
             }
@@ -30544,16 +31272,38 @@ fn merge_row_into_dremel_acc_cells(
                 if let (DremelAcc::FreqMap(dst), JsonValue::Object(src)) =
                     (&mut acc[ci], incoming)
                 {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for (k, v) in src {
                         if let Some(c) = v.as_i64()
                             && c > 0
                         {
                             if let Some(cur) = dst.get_mut(k.as_str()) {
                                 *cur = cur.saturating_add(c as u64);
-                            } else if dst.len() < DREMEL_MAX_ARRAY_ELEMS {
+                            } else {
+                                batch_bytes = batch_bytes
+                                    .saturating_add(std::mem::size_of::<String>())
+                                    .saturating_add(k.len())
+                                    .saturating_add(16);
+                                batch_cnt += 1;
+                                if batch_cnt >= 256 {
+                                    if let Some(b) = budget
+                                        && !b.reserve(batch_bytes)
+                                    {
+                                        return;
+                                    }
+                                    batch_bytes = 0;
+                                    batch_cnt = 0;
+                                }
                                 dst.insert(k.clone(), c as u64);
                             }
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                 }
             }
@@ -30563,13 +31313,36 @@ fn merge_row_into_dremel_acc_cells(
                     JsonValue::Array(src),
                 ) = (&mut acc[ci], incoming)
                 {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_cnt = 0usize;
                     for item in src {
                         if matches!(item, JsonValue::Null) {
                             continue;
                         }
-                        if seen.insert(distinct_val_key(item)) {
+                        let key = distinct_val_key(item);
+                        if !seen.contains(&key) {
+                            batch_bytes = batch_bytes
+                                .saturating_add(dremel_distinct_key_mem_bytes(&key))
+                                .saturating_add(dremel_json_value_mem_bytes(item));
+                            batch_cnt += 1;
+                            if batch_cnt >= 256 {
+                                if let Some(b) = budget
+                                    && !b.reserve(batch_bytes)
+                                {
+                                    return;
+                                }
+                                batch_bytes = 0;
+                                batch_cnt = 0;
+                            }
+                            seen.insert(key);
                             vals.push(item.clone());
                         }
+                    }
+                    if batch_bytes > 0
+                        && let Some(b) = budget
+                        && !b.reserve(batch_bytes)
+                    {
+                        return;
                     }
                 }
             }
@@ -30666,10 +31439,11 @@ fn reduce_single_key_chunks(
     gci: usize,
     col_kinds: &[DremelAggKind],
     has_cross_col_ref: bool,
+    budget: Option<&DremelMemBudget>,
 ) -> Vec<Vec<DremelAcc>> {
     use crate::query::executor::{FastBuildHasher, FastHashMap};
     let total_rows: usize = chunks.iter().map(Vec::len).sum();
-    if total_rows == 0 {
+    if total_rows == 0 || budget.is_some_and(DremelMemBudget::is_exceeded) {
         return Vec::new();
     }
     let est_cap = (total_rows / 4).clamp(16, 16_384);
@@ -30692,6 +31466,9 @@ fn reduce_single_key_chunks(
     }
     for rows in chunks {
         for row in rows {
+            if budget.is_some_and(DremelMemBudget::is_exceeded) {
+                return Vec::new();
+            }
             match row
                 .get(gci)
                 .and_then(DremelCell::as_json)
@@ -30699,28 +31476,28 @@ fn reduce_single_key_chunks(
             {
                 JsonValue::String(s) => {
                     if let Some(acc) = str_groups.get_mut(s.as_str()) {
-                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds, budget);
                     } else {
                         let key = s.clone();
-                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref);
+                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, budget);
                         str_groups.insert(key, seed);
                     }
                 }
                 JsonValue::Int(k) => {
                     let k = *k;
                     if let Some(acc) = int_groups.get_mut(&k) {
-                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds, budget);
                     } else {
-                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref);
+                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, budget);
                         int_groups.insert(k, seed);
                     }
                 }
                 other => {
                     let key = other.to_canonical_string();
                     if let Some(acc) = other_groups.get_mut(key.as_str()) {
-                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                        merge_row_into_dremel_acc_cells(acc, &row, col_kinds, budget);
                     } else {
-                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref);
+                        let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, budget);
                         other_groups.insert(key, seed);
                     }
                 }
@@ -30739,11 +31516,12 @@ fn reduce_single_key_partition(
     gci: usize,
     col_kinds: &[DremelAggKind],
     has_cross_col_ref: bool,
+    budget: Option<&DremelMemBudget>,
 ) -> Vec<Vec<DremelAcc>> {
     if rows.is_empty() {
         return Vec::new();
     }
-    reduce_single_key_chunks(vec![rows], gci, col_kinds, has_cross_col_ref)
+    reduce_single_key_chunks(vec![rows], gci, col_kinds, has_cross_col_ref, budget)
 }
 
 /// Zero-copy transpose of `S` shards × `P` pre-partitioned buckets into `P` partition chunk lists
@@ -30814,10 +31592,11 @@ fn reduce_and_finalize_prepartitioned_dremel_plan(
     if dremel_partition_count(total_rows, has_heavy_sketch) <= 1 {
         let mut out = Vec::new();
         for chunks in part_chunks {
-            if chunks.is_empty() {
+            if chunks.is_empty() || plan.mem_budget.is_exceeded() {
                 continue;
             }
-            let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false);
+            let local_groups =
+                reduce_single_key_chunks(chunks, gci, col_kinds, false, Some(&plan.mem_budget));
             out.extend(finalize_dremel_groups(local_groups, plan));
         }
         return out;
@@ -30828,7 +31607,13 @@ fn reduce_and_finalize_prepartitioned_dremel_plan(
             .filter(|c| !c.is_empty())
             .map(|chunks| {
                 scope.spawn(move || {
-                    let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false);
+                    let local_groups = reduce_single_key_chunks(
+                        chunks,
+                        gci,
+                        col_kinds,
+                        false,
+                        Some(&plan.mem_budget),
+                    );
                     finalize_dremel_groups(local_groups, plan)
                 })
             })
@@ -30863,7 +31648,7 @@ fn reduce_prepartitioned_simple_agg(
             if chunks.is_empty() {
                 continue;
             }
-            let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false);
+            let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false, None);
             out.extend(
                 local_groups
                     .into_iter()
@@ -30878,7 +31663,8 @@ fn reduce_prepartitioned_simple_agg(
             .filter(|c| !c.is_empty())
             .map(|chunks| {
                 scope.spawn(move || {
-                    let local_groups = reduce_single_key_chunks(chunks, gci, col_kinds, false);
+                    let local_groups =
+                        reduce_single_key_chunks(chunks, gci, col_kinds, false, None);
                     local_groups
                         .into_iter()
                         .map(|accs| accs.into_iter().map(|a| a.into_json()).collect())
@@ -30899,13 +31685,13 @@ fn reduce_prepartitioned_simple_agg(
     out
 }
 
-/// Resolve `SELECT ... ORDER BY` clauses to `(column_idx, desc)` pairs matching ordinals,
-/// hidden order aliases, column names/aliases, and projected expression SQL.
+/// Resolve `SELECT ... ORDER BY` clauses to `(column_idx, desc, nulls_first)` tuples matching
+/// ordinals, hidden order aliases, column names/aliases, and projected expression SQL.
 fn resolve_select_order_by_specs(
     sel: &crate::query::ast::SelectStmt,
     columns: &[String],
     hidden_order_aliases: &[(usize, String)],
-) -> Vec<(usize, bool)> {
+) -> Vec<(usize, bool, Option<bool>)> {
     let proj_expr_sqls: Vec<Option<String>> = sel
         .projections
         .iter()
@@ -30926,19 +31712,19 @@ fn resolve_select_order_by_specs(
             {
                 let idx = (*ord - 1) as usize;
                 if idx < columns.len() {
-                    return Some((idx, ob.desc));
+                    return Some((idx, ob.desc, ob.nulls_first));
                 }
             }
             if let Some((_, alias)) = hidden_order_aliases.iter().find(|(i, _)| *i == ob_idx)
                 && let Some(idx) = columns.iter().position(|c| c == alias)
             {
-                return Some((idx, ob.desc));
+                return Some((idx, ob.desc, ob.nulls_first));
             }
             if let Some(idx) = columns
                 .iter()
                 .position(|c| c.eq_ignore_ascii_case(&ob.column))
             {
-                return Some((idx, ob.desc));
+                return Some((idx, ob.desc, ob.nulls_first));
             }
             if let Some(ob_sql) = ob
                 .expr
@@ -30950,7 +31736,7 @@ fn resolve_select_order_by_specs(
                     .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
                 && idx < columns.len()
             {
-                return Some((idx, ob.desc));
+                return Some((idx, ob.desc, ob.nulls_first));
             }
             None
         })
@@ -31766,6 +32552,45 @@ fn reduce_raw_tdbr_int_partition<'a>(
     Ok((InlineKeys::Int(keys), scalars, hlls))
 }
 
+#[inline]
+fn inline_sort_cmp_with_nulls(
+    a: InlineSortVal<'_>,
+    b: InlineSortVal<'_>,
+    desc: bool,
+    nulls_first: Option<bool>,
+) -> std::cmp::Ordering {
+    match (
+        matches!(a, InlineSortVal::Null),
+        matches!(b, InlineSortVal::Null),
+    ) {
+        (true, true) => return std::cmp::Ordering::Equal,
+        (true, false) => {
+            if let Some(nf) = nulls_first {
+                return if nf {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+        }
+        (false, true) => {
+            if let Some(nf) = nulls_first {
+                return if nf {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                };
+            }
+        }
+        (false, false) => {}
+    }
+    let ord = inline_sort_cmp(a, b);
+    if desc { ord.reverse() } else { ord }
+}
+
+type InlineOrderSpec = (usize, bool, Option<bool>);
+type InlineTopK<'a> = (usize, &'a [InlineOrderSpec]);
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_inline_partition<'a>(
     keys: InlineKeys<'a>,
@@ -31778,7 +32603,7 @@ fn materialize_inline_partition<'a>(
     num_scalars: usize,
     num_hlls: usize,
     final_mode: InlineFinalMode<'_>,
-    top_k_opt: Option<(usize, &[(usize, bool)])>,
+    top_k_opt: Option<InlineTopK<'_>>,
 ) -> Vec<Vec<JsonValue>> {
     let n_groups = keys.len();
     if n_groups == 0 {
@@ -31806,13 +32631,15 @@ fn materialize_inline_partition<'a>(
                     indices.select_nth_unstable_by(keep - 1, |&ia, &ib| {
                         let ga = ia as usize;
                         let gb = ib as usize;
-                        for &(ci, desc) in order_specs {
-                            let ord = inline_sort_cmp(
+                        for &(ci, desc, nulls_first) in order_specs {
+                            let ord = inline_sort_cmp_with_nulls(
                                 sort_val_simple(ga, ci),
                                 sort_val_simple(gb, ci),
+                                desc,
+                                nulls_first,
                             );
                             if ord != std::cmp::Ordering::Equal {
-                                return if desc { ord.reverse() } else { ord };
+                                return ord;
                             }
                         }
                         std::cmp::Ordering::Equal
@@ -31919,7 +32746,7 @@ fn materialize_inline_partition<'a>(
                         return Vec::new();
                     }
                     if n_groups > keep && !order_specs.is_empty() {
-                        let order_uses_hll = order_specs.iter().any(|&(ci, _)| {
+                        let order_uses_hll = order_specs.iter().any(|&(ci, _, _)| {
                             matches!(plan.final_specs.get(ci), Some(FinalColSpec::HllCount { .. }))
                         });
                         let cached_ests: Option<Vec<u64>> = if order_uses_hll && num_hlls > 0 {
@@ -31935,14 +32762,16 @@ fn materialize_inline_partition<'a>(
                         indices.select_nth_unstable_by(keep - 1, |&ia, &ib| {
                             let ga = ia as usize;
                             let gb = ib as usize;
-                            for &(ci, desc) in order_specs {
+                            for &(ci, desc, nulls_first) in order_specs {
                                 let sp = &plan.final_specs[ci];
-                                let ord = inline_sort_cmp(
+                                let ord = inline_sort_cmp_with_nulls(
                                     eval_spec_sort(ga, sp, cached_ests.as_deref()),
                                     eval_spec_sort(gb, sp, cached_ests.as_deref()),
+                                    desc,
+                                    nulls_first,
                                 );
                                 if ord != std::cmp::Ordering::Equal {
-                                    return if desc { ord.reverse() } else { ord };
+                                    return ord;
                                 }
                             }
                             std::cmp::Ordering::Equal
@@ -32073,7 +32902,7 @@ fn reduce_raw_tdbr_single_key(
     gci: usize,
     col_kinds: &[DremelAggKind],
     final_mode: InlineFinalMode<'_>,
-    top_k_opt: Option<(usize, &[(usize, bool)])>,
+    top_k_opt: Option<InlineTopK<'_>>,
 ) -> std::result::Result<Vec<Vec<JsonValue>>, RawTdbrErr> {
     let key_tag_opt = detect_raw_tdbr_key_tag(frames, gci)?;
     let Some(key_tag) = key_tag_opt else {
@@ -32252,9 +33081,10 @@ fn reduce_multi_key_partition(
     gk_indices: &[usize],
     col_kinds: &[DremelAggKind],
     has_cross_col_ref: bool,
+    budget: Option<&DremelMemBudget>,
 ) -> Vec<Vec<DremelAcc>> {
     use crate::query::executor::{FastBuildHasher, FastHashMap};
-    if rows.is_empty() {
+    if rows.is_empty() || budget.is_some_and(DremelMemBudget::is_exceeded) {
         return Vec::new();
     }
     let est_cap = (rows.len() / 4).clamp(16, 16_384);
@@ -32262,6 +33092,9 @@ fn reduce_multi_key_partition(
         HashMap::with_capacity_and_hasher(est_cap, FastBuildHasher::new());
     let mut gkey_scratch: Vec<String> = Vec::with_capacity(gk_indices.len());
     for row in rows {
+        if budget.is_some_and(DremelMemBudget::is_exceeded) {
+            return Vec::new();
+        }
         gkey_scratch.clear();
         for &ci in gk_indices {
             let s = row
@@ -32272,10 +33105,10 @@ fn reduce_multi_key_partition(
             gkey_scratch.push(s);
         }
         if let Some(acc) = groups.get_mut(&gkey_scratch) {
-            merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+            merge_row_into_dremel_acc_cells(acc, &row, col_kinds, budget);
         } else {
             let key = gkey_scratch.clone();
-            let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref);
+            let seed = seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, budget);
             groups.insert(key, seed);
         }
     }
@@ -32359,6 +33192,9 @@ fn finalize_dremel_groups(
     groups: Vec<Vec<DremelAcc>>,
     plan: &DremelPlan,
 ) -> Vec<Vec<JsonValue>> {
+    if plan.mem_budget.is_exceeded() {
+        return Vec::new();
+    }
     let has_post_expr = plan
         .final_specs
         .iter()
@@ -32370,6 +33206,9 @@ fn finalize_dremel_groups(
     };
     let mut out_rows = Vec::with_capacity(groups.len());
     for acc in groups {
+        if plan.mem_budget.is_exceeded() {
+            return Vec::new();
+        }
         if let Some(ref hav) = plan.having
             && !eval_dremel_having(hav, &acc, plan)
         {
@@ -32377,6 +33216,9 @@ fn finalize_dremel_groups(
         }
         let mut vals: Vec<JsonValue> = Vec::with_capacity(plan.final_specs.len());
         for (idx, sp) in plan.final_specs.iter().enumerate() {
+            if plan.mem_budget.is_exceeded() {
+                return Vec::new();
+            }
             if has_post_expr {
                 active_specs.clear();
             }
@@ -32421,9 +33263,9 @@ fn reduce_dremel_rows_with_parts(
         let mut single: Option<Vec<DremelAcc>> = None;
         for row in rows {
             if let Some(ref mut acc) = single {
-                merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                merge_row_into_dremel_acc_cells(acc, &row, col_kinds, None);
             } else {
-                single = Some(seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref));
+                single = Some(seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref, None));
             }
         }
         return single.into_iter().collect();
@@ -32439,9 +33281,9 @@ fn reduce_dremel_rows_with_parts(
 
     if num_parts <= 1 {
         return if gk_indices.len() == 1 {
-            reduce_single_key_partition(rows, gk_indices[0], col_kinds, has_cross_col_ref)
+            reduce_single_key_partition(rows, gk_indices[0], col_kinds, has_cross_col_ref, None)
         } else {
-            reduce_multi_key_partition(rows, &gk_indices, col_kinds, has_cross_col_ref)
+            reduce_multi_key_partition(rows, &gk_indices, col_kinds, has_cross_col_ref, None)
         };
     }
 
@@ -32460,6 +33302,7 @@ fn reduce_dremel_rows_with_parts(
                             gk_ref[0],
                             col_kinds,
                             has_cross_col_ref,
+                            None,
                         )
                     } else {
                         reduce_multi_key_partition(
@@ -32467,6 +33310,7 @@ fn reduce_dremel_rows_with_parts(
                             gk_ref,
                             col_kinds,
                             has_cross_col_ref,
+                            None,
                         )
                     }
                 })
@@ -32528,10 +33372,18 @@ fn reduce_and_finalize_dremel_plan(
     if gk_indices.is_empty() {
         let mut single: Option<Vec<DremelAcc>> = None;
         for row in rows {
+            if plan.mem_budget.is_exceeded() {
+                return Vec::new();
+            }
             if let Some(ref mut acc) = single {
-                merge_row_into_dremel_acc_cells(acc, &row, col_kinds);
+                merge_row_into_dremel_acc_cells(acc, &row, col_kinds, Some(&plan.mem_budget));
             } else {
-                single = Some(seed_dremel_acc_cells(row, col_kinds, has_cross_col_ref));
+                single = Some(seed_dremel_acc_cells(
+                    row,
+                    col_kinds,
+                    has_cross_col_ref,
+                    Some(&plan.mem_budget),
+                ));
             }
         }
         let mut groups: Vec<Vec<DremelAcc>> = single.into_iter().collect();
@@ -32556,9 +33408,21 @@ fn reduce_and_finalize_dremel_plan(
 
     if num_parts <= 1 {
         let groups = if gk_indices.len() == 1 {
-            reduce_single_key_partition(rows, gk_indices[0], col_kinds, has_cross_col_ref)
+            reduce_single_key_partition(
+                rows,
+                gk_indices[0],
+                col_kinds,
+                has_cross_col_ref,
+                Some(&plan.mem_budget),
+            )
         } else {
-            reduce_multi_key_partition(rows, &gk_indices, col_kinds, has_cross_col_ref)
+            reduce_multi_key_partition(
+                rows,
+                &gk_indices,
+                col_kinds,
+                has_cross_col_ref,
+                Some(&plan.mem_budget),
+            )
         };
         return finalize_dremel_groups(groups, plan);
     }
@@ -32577,6 +33441,7 @@ fn reduce_and_finalize_dremel_plan(
                             gk_ref[0],
                             col_kinds,
                             has_cross_col_ref,
+                            Some(&plan.mem_budget),
                         )
                     } else {
                         reduce_multi_key_partition(
@@ -32584,6 +33449,7 @@ fn reduce_and_finalize_dremel_plan(
                             gk_ref,
                             col_kinds,
                             has_cross_col_ref,
+                            Some(&plan.mem_budget),
                         )
                     };
                     finalize_dremel_groups(local_groups, plan)
@@ -32780,21 +33646,75 @@ fn eval_final_spec_guarded(
         },
         FinalColSpec::StringJoinDistinct { map_idx, sep, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::ExactUniqValues { vals, .. }) => {
-                let mut seen: HashSet<String> = HashSet::new();
-                let mut parts: Vec<String> = Vec::new();
+                use std::borrow::Cow;
+                let mut seen: HashSet<Cow<'_, str>> = HashSet::new();
+                let mut parts: Vec<Cow<'_, str>> = Vec::new();
+                let mut raw_len = 0usize;
+                let mut dedup_reserved = 0usize;
+                let mut batch_bytes = 0usize;
+                let mut batch_cnt = 0usize;
                 for v in vals {
                     if matches!(v, JsonValue::Null) {
                         continue;
                     }
-                    let s = json_val_to_string(v);
-                    if seen.insert(s.clone()) {
+                    let s: Cow<'_, str> = match v {
+                        JsonValue::String(st) => Cow::Borrowed(st.as_str()),
+                        other => Cow::Owned(json_val_to_string(other)),
+                    };
+                    if !seen.contains(&s) {
+                        let owned_extra = match &s {
+                            Cow::Owned(st) => st.len(),
+                            Cow::Borrowed(_) => 0,
+                        };
+                        batch_bytes = batch_bytes
+                            .saturating_add(std::mem::size_of::<Cow<'_, str>>() * 2)
+                            .saturating_add(owned_extra)
+                            .saturating_add(16);
+                        batch_cnt += 1;
+                        if batch_cnt >= 256 {
+                            if !plan.mem_budget.reserve(batch_bytes) {
+                                plan.mem_budget.release(dedup_reserved);
+                                return JsonValue::Null;
+                            }
+                            dedup_reserved = dedup_reserved.saturating_add(batch_bytes);
+                            batch_bytes = 0;
+                            batch_cnt = 0;
+                        }
+                        raw_len = raw_len.saturating_add(s.len());
+                        seen.insert(s.clone());
                         parts.push(s);
                     }
                 }
+                if batch_bytes > 0 {
+                    if !plan.mem_budget.reserve(batch_bytes) {
+                        plan.mem_budget.release(dedup_reserved);
+                        return JsonValue::Null;
+                    }
+                    dedup_reserved = dedup_reserved.saturating_add(batch_bytes);
+                }
+                drop(seen);
                 if parts.is_empty() {
+                    plan.mem_budget.release(dedup_reserved);
                     JsonValue::Null
                 } else {
-                    JsonValue::String(parts.join(sep))
+                    let joined_len = raw_len.saturating_add(
+                        parts.len().saturating_sub(1).saturating_mul(sep.len()),
+                    );
+                    if !plan.mem_budget.reserve(joined_len) {
+                        plan.mem_budget.release(dedup_reserved);
+                        JsonValue::Null
+                    } else {
+                        let mut out = String::with_capacity(joined_len);
+                        for (idx, p) in parts.iter().enumerate() {
+                            if idx > 0 {
+                                out.push_str(sep);
+                            }
+                            out.push_str(p);
+                        }
+                        drop(parts);
+                        plan.mem_budget.release(dedup_reserved);
+                        JsonValue::String(out)
+                    }
                 }
             }
             _ => JsonValue::Null,
@@ -32949,12 +33869,43 @@ fn eval_final_spec_guarded(
         }
         FinalColSpec::StringJoin { map_idx, sep, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::Array(vals)) => {
-                let parts: Vec<String> = vals
-                    .iter()
-                    .filter(|v| !matches!(v, JsonValue::Null))
-                    .map(json_val_to_string)
-                    .collect();
-                JsonValue::String(parts.join(sep))
+                use std::borrow::Cow;
+                let mut raw_len = 0usize;
+                let mut non_null_cnt = 0usize;
+                for v in vals {
+                    if matches!(v, JsonValue::Null) {
+                        continue;
+                    }
+                    non_null_cnt += 1;
+                    let piece_len = match v {
+                        JsonValue::String(s) => s.len(),
+                        other => json_val_to_string(other).len(),
+                    };
+                    raw_len = raw_len.saturating_add(piece_len);
+                }
+                let joined_len = raw_len
+                    .saturating_add(non_null_cnt.saturating_sub(1).saturating_mul(sep.len()));
+                if !plan.mem_budget.reserve(joined_len) {
+                    JsonValue::Null
+                } else {
+                    let mut out = String::with_capacity(joined_len);
+                    let mut first = true;
+                    for v in vals {
+                        if matches!(v, JsonValue::Null) {
+                            continue;
+                        }
+                        if !first {
+                            out.push_str(sep);
+                        }
+                        first = false;
+                        let s: Cow<'_, str> = match v {
+                            JsonValue::String(st) => Cow::Borrowed(st.as_str()),
+                            other => Cow::Owned(json_val_to_string(other)),
+                        };
+                        out.push_str(&s);
+                    }
+                    JsonValue::String(out)
+                }
             }
             _ => JsonValue::String(String::new()),
         },
@@ -36401,16 +37352,20 @@ fn eval_select_over_derived_table_with_dialect(
         return Err((400, crate::query::executor::invalid_numeric_comparison().to_string()));
     }
 
-    // Apply outer `ORDER BY`.
+    // Apply outer `ORDER BY` (honoring `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST`).
     if !sel.order_by.is_empty() {
-        let descs: Vec<bool> = sel.order_by.iter().map(|ob| ob.desc).collect();
+        let order_specs: Vec<(bool, Option<bool>)> = sel
+            .order_by
+            .iter()
+            .map(|ob| (ob.desc, ob.nulls_first))
+            .collect();
         rows_with_sort.sort_by(|(_, ka), (_, kb)| {
-            for (i, &desc) in descs.iter().enumerate() {
+            for (i, &(desc, nulls_first)) in order_specs.iter().enumerate() {
                 let va = ka.get(i).unwrap_or(&JsonValue::Null);
                 let vb = kb.get(i).unwrap_or(&JsonValue::Null);
-                let ord = cell_sort_cmp(va, vb);
+                let ord = cell_sort_cmp_with_nulls(va, vb, desc, nulls_first);
                 if ord != std::cmp::Ordering::Equal {
-                    return if desc { ord.reverse() } else { ord };
+                    return ord;
                 }
             }
             std::cmp::Ordering::Equal
@@ -43198,7 +44153,7 @@ mod tests {
             DremelCell::Json(JsonValue::Float(1_733_900_000_123_457_024.0)),
             DremelCell::Json(JsonValue::Float(1_733_900_000_123_456_768.0)),
         ];
-        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds);
+        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
         assert_eq!(acc[0].as_cell(), &JsonValue::Int(1_733_900_000_123_456_789));
         assert_eq!(acc[1].as_cell(), &JsonValue::Int(1_733_900_000_123_456_900));
 
@@ -43211,7 +44166,7 @@ mod tests {
             DremelCell::Json(JsonValue::Int(1_733_900_000_123_456_789)),
             DremelCell::Json(JsonValue::Int(1_733_900_000_123_456_900)),
         ];
-        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds);
+        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
         assert_eq!(acc[0].as_cell(), &JsonValue::Int(1_733_900_000_123_456_789));
         assert_eq!(acc[1].as_cell(), &JsonValue::Int(1_733_900_000_123_456_900));
 
@@ -43244,7 +44199,7 @@ mod tests {
                 .map(|i| JsonValue::String(format!("k{i:07}")))
                 .collect();
             let row = [DremelCell::Json(JsonValue::Array(keys))];
-            merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds);
+            merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
         }
         assert_eq!(
             acc[0].to_final_json(),
@@ -43262,9 +44217,9 @@ mod tests {
             JsonValue::String("a".into()),
             JsonValue::String("b".into()),
         ]))];
-        merge_row_into_dremel_acc_cells(&mut acc, &exact_row, &kinds);
+        merge_row_into_dremel_acc_cells(&mut acc, &exact_row, &kinds, None);
         let legacy_row = [DremelCell::Json(JsonValue::String(legacy.to_wire_b64()))];
-        merge_row_into_dremel_acc_cells(&mut acc, &legacy_row, &kinds);
+        merge_row_into_dremel_acc_cells(&mut acc, &legacy_row, &kinds, None);
         assert_eq!(acc[0].to_final_json(), JsonValue::Int(102));
     }
 
@@ -44517,7 +45472,7 @@ mod tests {
         assert_eq!(norm_c7(got_full_c7), norm_c7(ref_full_c7.clone()));
 
         // Verify per-partition Top-50 (allocating <= 200 Strings instead of 4,000!) matches global Top-50 bit-for-bit!
-        let order_c7 = [(2usize, true), (0usize, false)];
+        let order_c7 = [(2usize, true, None), (0usize, false, None)];
         let mut got_topk_c7 = reduce_raw_tdbr_single_key(
             &frame_refs_c7,
             16_000,
@@ -44578,7 +45533,7 @@ mod tests {
             raw_frames_c8.push(make_raw_frame(&map_cols_c8, &srows));
         }
         let frame_refs_c8: Vec<&RawTdbrFrame> = raw_frames_c8.iter().collect();
-        let order_c8 = [(2usize, true), (0usize, false)];
+        let order_c8 = [(2usize, true, None), (0usize, false, None)];
         let mut got_c8 = reduce_raw_tdbr_single_key(
             &frame_refs_c8,
             2_400,
@@ -50120,5 +51075,282 @@ mod route_fence_cutover_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn strip_trailing_limit_offset_preserves_limit_by_and_strips_outer_pagination() {
+        let base = "SELECT trace_id, span_id FROM spans ORDER BY trace_id, span_id LIMIT 2 BY trace_id";
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} LIMIT 6")),
+            base
+        );
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} LIMIT 6 OFFSET 20")),
+            base
+        );
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} LIMIT 20, 6")),
+            base
+        );
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} OFFSET 20 LIMIT 6")),
+            base
+        );
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{base} OFFSET 20")),
+            base
+        );
+        assert_eq!(strip_trailing_limit_offset(base), base);
+
+        let multi_expr = "SELECT trace_id, name FROM spans WHERE name != 'LIMIT 9 BY x LIMIT 1' /* LIMIT 3 */ ORDER BY trace_id LIMIT 2 BY trace_id, lower(name)";
+        assert_eq!(
+            strip_trailing_limit_offset(&format!("{multi_expr} LIMIT 10 OFFSET 4")),
+            multi_expr
+        );
+
+        // Non-colocated grouped queries can strip `LIMIT n BY` too when `preserve_limit_by = false`.
+        assert_eq!(
+            strip_trailing_limit_offset_opts(
+                "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp LIMIT 2 BY grp LIMIT 6",
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+            ),
+            "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp"
+        );
+    }
+
+    #[test]
+    fn dremel_array_and_string_aggs_exceed_100k_and_enforce_memory_budget() {
+        use crate::query::ast::Statement;
+
+        // 3 shards * 40,000 rows = 120,000 rows (> old silent 100,000 clamp).
+        let per_shard = 40_000i64;
+        let total_rows = (per_shard * 3) as usize;
+
+        for (sql, expected_len) in [
+            ("SELECT length(groupArray(id)) AS n FROM t", total_rows as i64),
+            (
+                "SELECT length(groupArray(150000)(id)) AS n FROM t",
+                total_rows as i64,
+            ),
+            ("SELECT length(groupArray(50)(id)) AS n FROM t", 50),
+            (
+                "SELECT length(groupUniqArray(id)) AS n FROM t",
+                total_rows as i64,
+            ),
+            (
+                "SELECT length(groupArraySorted(150000)(id)) AS n FROM t",
+                total_rows as i64,
+            ),
+            (
+                "SELECT length(string_agg(s, ',')) AS n FROM t",
+                (total_rows as i64) * 9 - 1,
+            ),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select");
+            };
+            let plan = build_dremel_plan(sql, &sel).expect("dremel plan");
+            let is_str = sql.contains("string_agg");
+            let shard_rows: Vec<Vec<DremelCell>> = (0..3i64)
+                .map(|s_idx| {
+                    let start = s_idx * per_shard;
+                    let arr: Vec<JsonValue> = (start..start + per_shard)
+                        .map(|id| {
+                            if is_str {
+                                JsonValue::String(format!("r{id:07}"))
+                            } else {
+                                JsonValue::Int(id)
+                            }
+                        })
+                        .collect();
+                    vec![DremelCell::Json(JsonValue::Array(arr))]
+                })
+                .collect();
+
+            let out = reduce_and_finalize_dremel_plan(shard_rows.clone(), &plan);
+            assert!(
+                plan.mem_budget.error_message().is_none(),
+                "default 256 MiB budget must succeed for `{sql}`: {:?}",
+                plan.mem_budget.error_message()
+            );
+            assert_eq!(out.len(), 1);
+            assert_eq!(
+                out[0][0].as_i64(),
+                Some(expected_len),
+                "exact merged length for `{sql}`"
+            );
+
+            // Tight 512 KiB budget must fail with a budget error for >100k arrays/strings,
+            // while an explicit small `N = 50` must still succeed.
+            let mut tight_plan = build_dremel_plan(sql, &sel).expect("dremel plan");
+            tight_plan.mem_budget = DremelMemBudget::new(512 * 1024);
+            let tight_out = reduce_and_finalize_dremel_plan(shard_rows, &tight_plan);
+            if expected_len == 50 {
+                assert!(tight_plan.mem_budget.error_message().is_none());
+                assert_eq!(tight_out[0][0].as_i64(), Some(50));
+            } else {
+                let err = tight_plan
+                    .mem_budget
+                    .error_message()
+                    .unwrap_or_else(|| panic!("expected budget error for `{sql}`, got {tight_out:?}"));
+                assert!(
+                    err.contains("coordinator_memory_limit_bytes"),
+                    "unexpected error for `{sql}`: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_order_by_specs_and_raw_tdbr_topk_honor_nulls_first_last() {
+        use crate::query::ast::Statement;
+
+        let cols = vec!["nk".to_string(), "cnt".to_string()];
+        for (sql, want_desc, want_nf) in [
+            ("SELECT nk, cnt FROM t ORDER BY nk ASC NULLS LAST", false, Some(false)),
+            ("SELECT nk, cnt FROM t ORDER BY nk ASC NULLS FIRST", false, Some(true)),
+            ("SELECT nk, cnt FROM t ORDER BY nk DESC NULLS FIRST", true, Some(true)),
+            ("SELECT nk, cnt FROM t ORDER BY nk DESC NULLS LAST", true, Some(false)),
+            ("SELECT nk, cnt FROM t ORDER BY nk DESC", true, None),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select");
+            };
+            let specs = resolve_select_order_by_specs(&sel, &cols, &[]);
+            assert_eq!(specs, vec![(0, want_desc, want_nf)], "specs for `{sql}`");
+        }
+
+        // Verify raw TDBR inline Top-K honors `NULLS LAST` and `DESC NULLS FIRST` on nullable
+        // aggregate columns (`MIN(val)` where some groups have all-NULL values).
+        let tdbr_cols = vec!["g".to_string(), "mv".to_string()];
+        let kinds = vec![DremelAggKind::GroupKey, DremelAggKind::Min];
+        let rows = vec![
+            vec![JsonValue::String("g_null_1".into()), JsonValue::Null],
+            vec![JsonValue::String("g_null_2".into()), JsonValue::Null],
+            vec![JsonValue::String("g_10".into()), JsonValue::Int(10)],
+            vec![JsonValue::String("g_20".into()), JsonValue::Int(20)],
+            vec![JsonValue::String("g_30".into()), JsonValue::Int(30)],
+        ];
+        let buf = encode_tdbr(&tdbr_cols, &rows, 0.0, 0, 0).unwrap();
+        let (_, _, _, _, rows_offset, _, num_rows) =
+            validate_tdbr_header_only(&buf, usize::MAX).unwrap();
+        let frame = RawTdbrFrame {
+            bytes: buf,
+            rows_offset,
+            num_rows,
+        };
+
+        // ASC NULLS LAST LIMIT 2 -> must select {g_10, g_20}, NOT NULLs.
+        let spec_asc_nl = [(1usize, false, Some(false)), (0usize, false, None)];
+        let mut got_nl = reduce_raw_tdbr_single_key(
+            &[&frame],
+            rows.len(),
+            0,
+            &kinds,
+            InlineFinalMode::SimpleAgg,
+            Some((2, &spec_asc_nl)),
+        )
+        .unwrap();
+        got_nl.sort_by(|a, b| cell_sort_cmp_with_nulls(&a[1], &b[1], false, Some(false)));
+        assert_eq!(
+            got_nl.iter().map(|r| r[0].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["g_10", "g_20"]
+        );
+
+        // DESC NULLS FIRST LIMIT 2 -> must select both NULL groups first.
+        let spec_desc_nf = [(1usize, true, Some(true)), (0usize, false, None)];
+        let got_nf = reduce_raw_tdbr_single_key(
+            &[&frame],
+            rows.len(),
+            0,
+            &kinds,
+            InlineFinalMode::SimpleAgg,
+            Some((2, &spec_desc_nf)),
+        )
+        .unwrap();
+        assert!(
+            got_nf.iter().all(|r| matches!(r[1], JsonValue::Null)),
+            "DESC NULLS FIRST LIMIT 2 must return the 2 NULL groups, got {got_nf:?}"
+        );
+    }
+
+    #[test]
+    fn inject_extra_select_items_handles_comments_and_unprojected_limit_by_fail_closed() {
+        use crate::query::ast::Statement;
+
+        let extras = vec!["start_time AS __tdb_ord_0".to_string()];
+        // Block comment directly touching `FROM` must still locate `FROM` cleanly.
+        let rewritten_block = inject_extra_select_items_with_dialect(
+            "SELECT span_id/*c*/FROM spans ORDER BY start_time DESC LIMIT 5",
+            &extras,
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("block comment before FROM must rewrite");
+        assert_eq!(
+            rewritten_block,
+            "SELECT span_id/*c*/, start_time AS __tdb_ord_0 FROM spans ORDER BY start_time DESC LIMIT 5"
+        );
+
+        // Line comment before newline + `FROM` must not comment out the injected projection.
+        let rewritten_line = inject_extra_select_items_with_dialect(
+            "SELECT span_id -- keep\nFROM spans ORDER BY start_time DESC LIMIT 5",
+            &extras,
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("line comment before FROM must rewrite");
+        assert_eq!(
+            rewritten_line,
+            "SELECT span_id -- keep\n, start_time AS __tdb_ord_0 FROM spans ORDER BY start_time DESC LIMIT 5"
+        );
+
+        // `FROM` inside a comment must be skipped in favor of the real `FROM`.
+        let rewritten_from_in_comment = inject_extra_select_items_with_dialect(
+            "SELECT span_id /* FROM fake */ FROM spans ORDER BY start_time DESC LIMIT 5",
+            &extras,
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("FROM inside comment must be ignored");
+        assert_eq!(
+            rewritten_from_in_comment,
+            "SELECT span_id /* FROM fake */, start_time AS __tdb_ord_0 FROM spans ORDER BY start_time DESC LIMIT 5"
+        );
+
+        // Queries without `FROM` return `None`.
+        assert!(
+            inject_extra_select_items_with_dialect(
+                "SELECT 1",
+                &extras,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .is_none()
+        );
+
+        // Unprojected `LIMIT n BY` on DISTINCT or GROUP BY must be rejected (fail-closed)
+        // instead of collapsing into a single bucket; non-grouped scans remain allowed.
+        for (sql, want_unmergeable) in [
+            ("SELECT DISTINCT grp FROM events ORDER BY grp LIMIT 1 BY sub", true),
+            ("SELECT grp, count(*) AS c FROM events GROUP BY grp ORDER BY grp LIMIT 1 BY sub", true),
+            ("SELECT grp, sub, count(*) AS c FROM events GROUP BY grp, sub ORDER BY grp LIMIT 1 BY grp", false),
+            ("SELECT seq FROM events ORDER BY seq LIMIT 1 BY k", false),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops(&sel),
+                want_unmergeable,
+                "unmergeable check for `{sql}`"
+            );
+        }
+
+        // Late-payload hydration must opt out when `LIMIT n BY` is present.
+        let Statement::Select(sel_lp) = crate::query::parser::parse_query(
+            "SELECT trace_id, ANY(input) AS inp FROM spans GROUP BY trace_id ORDER BY trace_id LIMIT 1 BY trace_id LIMIT 5",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        assert!(detect_late_payload_plan(&sel_lp).is_none());
     }
 }

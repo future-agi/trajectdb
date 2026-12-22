@@ -8,7 +8,8 @@ metadata:
     app: {{ include "trajectdb.fullname" . }}-shard
 spec:
   clusterIP: None
-  publishNotReadyAddresses: {{ .Values.multiRaft.enabled }}
+  # Keep per-pod FQDN DNS records resolvable during startup, Multi-Raft bootstrap, and preStop flush
+  publishNotReadyAddresses: true
   selector:
     app: {{ include "trajectdb.fullname" . }}-shard
   ports:
