@@ -81,7 +81,7 @@ enum Delta {
     Spans(Vec<Span>),
     Scores(Vec<EvalScore>),
     ScoreDeletes(Vec<(String, u64)>),
-    Rows(Vec<CustomRow>),
+    Rows(Vec<CustomRow>, Option<(u64, u64)>, Option<String>),
 }
 
 struct Queue {
@@ -272,8 +272,15 @@ impl Populations {
         );
     }
 
-    pub(super) fn capture_rows<R: std::borrow::Borrow<CustomRow>>(&self, table: &str, rows: &[R]) {
+    pub(super) fn capture_rows_with_seq<R: std::borrow::Borrow<CustomRow>>(
+        &self,
+        table: &str,
+        rows: &[R],
+        seq_range: Option<(u64, u64)>,
+        table_uuid: Option<&str>,
+    ) {
         if self.active.load(AtomicOrdering::Acquire) {
+            let uid = table_uuid.map(str::to_string);
             self.capture(
                 &MvSourceTable::Custom(table.into()),
                 || {
@@ -286,7 +293,13 @@ impl Populations {
                         })
                         .sum()
                 },
-                || Delta::Rows(rows.iter().map(|r| r.borrow().clone()).collect()),
+                || {
+                    Delta::Rows(
+                        rows.iter().map(|r| r.borrow().clone()).collect(),
+                        seq_range,
+                        uid,
+                    )
+                },
             );
         }
     }
@@ -554,6 +567,12 @@ impl<'a> Population<'a> {
         Ok(matched)
     }
 
+    pub(crate) fn set_custom_applied_cursor(&mut self, seq: u64, table_uuid: Option<String>) {
+        if let Some(mv) = self.mv.as_mut() {
+            mv.init_custom_cursor(seq, table_uuid);
+        }
+    }
+
     pub(crate) fn rows(&mut self, rows: &[CustomRow]) -> Result<usize> {
         #[cfg(test)]
         fold_hook(self.ctx);
@@ -598,7 +617,19 @@ impl<'a> Population<'a> {
                 Delta::Spans(rows) => self.spans(&rows, false)?,
                 Delta::Scores(rows) => self.scores(&rows)?,
                 Delta::ScoreDeletes(deletes) => self.score_deletes(&deletes)?,
-                Delta::Rows(rows) => self.rows(&rows)?,
+                Delta::Rows(rows, seq_range, table_uuid) => {
+                    let count = self.rows(&rows)?;
+                    if let Some((start_seq, end_seq)) = seq_range
+                        && let Some(mv) = self.mv.as_mut()
+                    {
+                        mv.advance_custom_cursor_for_batch(
+                            start_seq,
+                            end_seq,
+                            table_uuid.as_deref(),
+                        );
+                    }
+                    count
+                }
             };
         }
         self.spill()?;

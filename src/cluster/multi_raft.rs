@@ -10619,77 +10619,25 @@ impl ShardRaftGroup {
 
         // Migration endpoints execute statements via replicated apply, which takes the legacy
         // dictionary path below `LEVEL_DICTIONARY_READ_ACCESS_CONTROL`. Split multi-statement
-        // `sql` scripts the same way the handler does and refuse unparseable statements or
-        // unauthorized dictionary reads on the leader before proposing.
+        // `sql` scripts using the shard's effective apply level and refuse unauthorized dictionary
+        // reads (and, at or above `LEVEL_NESTED_MIGRATION_COMMENTS`, unparseable statements) on
+        // the leader before proposing.
         if method == "POST"
             && matches!(
                 path,
                 "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
             )
-            && let Ok(body_text) = std::str::from_utf8(&req.body)
-            && let Ok(body_json) = json::parse(body_text)
         {
-            let already_applied = path == "/api/v1/admin/migrations/record"
-                && body_json
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|ver| matches!(self.db.migrations().get_applied(ver), Ok(Some(_))))
-                && self.leader_ready_for_catalog_check()?;
-            if !already_applied {
-                let require_no_row_policies = self.apply_level()
-                    < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
-                let mut sql_pieces: Vec<String> = Vec::new();
-                if path == "/api/v1/admin/migrations/record" {
-                    if let Some(arr) = body_json.get("statements").and_then(|v| v.as_array()) {
-                        for item in arr {
-                            if let Some(s) = item.as_str() {
-                                let t = s.trim();
-                                if !t.is_empty() {
-                                    sql_pieces.push(t.to_string());
-                                }
-                            }
-                        }
-                    } else if let Some(sql) = body_json.get("sql").and_then(|v| v.as_str()) {
-                        sql_pieces.extend(crate::storage::migrations::split_sql_statements(sql));
-                    }
-                    if let Some(down_arr) = body_json.get("down").and_then(|v| v.as_array()) {
-                        for item in down_arr {
-                            if let Some(s) = item.as_str() {
-                                let t = s.trim();
-                                if !t.is_empty() {
-                                    sql_pieces.push(t.to_string());
-                                }
-                            }
-                        }
-                    }
-                } else if let Some(inv_arr) =
-                    body_json.get("inverse_sqls").and_then(|v| v.as_array())
-                {
-                    for item in inv_arr {
-                        if let Some(s) = item.as_str() {
-                            let t = s.trim();
-                            if !t.is_empty() {
-                                sql_pieces.push(t.to_string());
-                            }
-                        }
-                    }
-                }
-                let mut parsed_stmts = Vec::with_capacity(sql_pieces.len());
-                for sql in &sql_pieces {
-                    parsed_stmts.push(crate::query::parser::parse_query(sql)?);
-                }
-                crate::query::executor::pre_check_statements_dict_reads_batch(
-                    &self.db,
-                    &parsed_stmts,
-                    principal.resolved_role.as_deref(),
-                    crate::query::executor::DictPrecheckMode::ReplicatedWrite {
-                        require_no_row_policies,
-                    },
-                    crate::query::lexer::SqlDialect::Standard,
-                )?;
-            }
+            let effective_level = self
+                .runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .effective_apply_level();
+            self.pre_check_migration_dict_reads(
+                req,
+                principal.resolved_role.as_deref(),
+                effective_level,
+            )?;
         }
 
         // Any remaining mutating REST method/path requires `can_write`.
@@ -11493,6 +11441,11 @@ impl ShardRaftGroup {
         // leadership check, so a follower still answers `NotLeader`. Committing it would make
         // every replica fail it at apply, and that failure halts apply instead of being recorded.
         let mut writes_spans = false;
+        // For `POST /api/v1/admin/migrations/record`, keep the request, caller identity, and the
+        // `effective_apply_level()` passed to the leader-side migration SQL readers so that if
+        // `adopt_apply_level` advances `effective_apply_level()` before the append lock is taken,
+        // those readers are re-run at the exact `stamp_level` written on the log entry.
+        let mut migration_precheck: Option<(u32, HttpRequest, Option<String>, bool)> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -11792,7 +11745,11 @@ impl ShardRaftGroup {
                     }
                 };
                 self.pre_authorize_local_http_write(&auth_req, &verified)?;
-                erasure = replicated_request_is_erasure(&auth_req);
+                let effective_level = self
+                    .runtime
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                    .effective_apply_level();
                 writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
                 // Resolve a raw image's owner here, from the body and the caller's scope, and
                 // write the resolved `user_id` into the body. The entry is marked as owned in the
@@ -11829,113 +11786,144 @@ impl ShardRaftGroup {
                         _ => DbError::InvalidArgument(msg),
                     })?;
                 }
-                // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
-                // apply path keeps the legacy coercion for every replica.
-                pre_check_http_write_container_text(
-                    &self.db,
-                    auth_req.method.as_str(),
-                    auth_req.path.as_str(),
-                    auth_req.query.as_str(),
-                    &auth_req.body,
-                )?;
-                unverified_vector = unverified_http_write_vector_assignment(
-                    &self.db,
-                    auth_req.method.as_str(),
-                    auth_req.path.as_str(),
-                    auth_req.query.as_str(),
-                    &auth_req.body,
-                )?;
-                // TRA-21: a ClickHouse literal must decode the same under the escape rules
-                // replicas apply with; TRA-181: refuse correlated DML subqueries before the log.
-                pre_check_http_write_clickhouse_escapes(&auth_req)?;
-                let dml_role = verified
-                    .resolved_role
-                    .as_deref()
-                    .filter(|_| !verified.is_admin)
-                    .map(str::to_ascii_lowercase);
-                pre_check_http_write_dml_correlation(&self.db, &auth_req, dml_role.as_deref())?;
-                // A replayed SQL request runs on every replica; refuse volatile functions here
-                // exactly as the `ExecuteDdl` arm does (TRA-290).
                 if method.eq_ignore_ascii_case("POST")
-                    && path == "/api/v1/query"
-                    && replicated_query_body_evaluates_volatile_function(&auth_req)
+                    && path == "/api/v1/admin/migrations/record"
                 {
-                    return Err(DbError::InvalidArgument(
-                        crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                    let (mig_erasure, mig_unverified, mig_compaction) =
+                        self.pre_check_replicated_migration_http_write(
+                            &auth_req,
+                            verified.resolved_role.as_deref(),
+                            verified.is_admin,
+                            effective_level,
+                        )?;
+                    erasure = mig_erasure;
+                    unverified_vector = mig_unverified;
+                    compaction_stmt = mig_compaction;
+                    migration_precheck = Some((
+                        effective_level,
+                        auth_req.clone(),
+                        verified.resolved_role.clone(),
+                        verified.is_admin,
                     ));
-                }
-                // An `INSERT ... VALUES` replayed as SQL (the coordinator's fallback for values
-                // it cannot fold, e.g. `now() - INTERVAL 1 HOUR` or `concat(...)`) leaves each
-                // replica to fill omitted dynamic-DEFAULT columns with its own clock and random
-                // generator (TRA-290). Refuse it here, before the log; committed entries from
-                // older leaders still apply unchanged.
-                if method.eq_ignore_ascii_case("POST") && path == "/api/v1/query" {
-                    let omitted =
-                        replicated_query_body_omitted_dynamic_defaults(&self.db, &auth_req);
-                    if !omitted.is_empty() {
-                        return Err(DbError::InvalidArgument(format!(
-                            "{}: {}",
-                            crate::query::executor::REPLICATED_OMITTED_DYNAMIC_DEFAULT_MSG,
-                            omitted.join(", ")
-                        )));
-                    }
-                }
-                // Compaction SQL replayed from HTTP gets the stamped compaction op like
-                // `ExecuteDdl`, so its TTL cutoff and delete-row rule come from the entry on
-                // every replica. The SQL is read the way the replica's handler reads it (raw
-                // text bodies, a trailing ClickHouse `FORMAT`, leading comments, migration
-                // statements); stamping a write that turns out not to compact changes nothing.
-                for (stmt, check_now) in
-                    replicated_http_write_compaction_statements(&self.db, &auth_req)
-                {
-                    if let Some(cleanup) =
-                        crate::query::executor::compaction_statement_cleanup(&stmt)
+                } else {
+                    erasure = replicated_request_is_erasure(&auth_req, effective_level);
+                    // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
+                    // apply path keeps the legacy coercion for every replica.
+                    pre_check_http_write_container_text(
+                        &self.db,
+                        auth_req.method.as_str(),
+                        auth_req.path.as_str(),
+                        auth_req.query.as_str(),
+                        &auth_req.body,
+                        effective_level,
+                    )?;
+                    unverified_vector = unverified_http_write_vector_assignment(
+                        &self.db,
+                        auth_req.method.as_str(),
+                        auth_req.path.as_str(),
+                        auth_req.query.as_str(),
+                        &auth_req.body,
+                        effective_level,
+                    )?;
+                    // TRA-21: a ClickHouse literal must decode the same under the escape rules
+                    // replicas apply with; TRA-181: refuse correlated DML subqueries before the
+                    // log.
+                    pre_check_http_write_clickhouse_escapes(&auth_req)?;
+                    let dml_role = verified
+                        .resolved_role
+                        .as_deref()
+                        .filter(|_| !verified.is_admin)
+                        .map(str::to_ascii_lowercase);
+                    pre_check_http_write_dml_correlation(
+                        &self.db,
+                        &auth_req,
+                        dml_role.as_deref(),
+                        effective_level,
+                    )?;
+                    // A replayed SQL request runs on every replica; refuse volatile functions here
+                    // exactly as the `ExecuteDdl` arm does (TRA-290).
+                    if method.eq_ignore_ascii_case("POST")
+                        && path == "/api/v1/query"
+                        && replicated_query_body_evaluates_volatile_function(&auth_req)
                     {
-                        compaction_stmt = Some(compaction_stmt.unwrap_or(false) || cleanup);
+                        return Err(DbError::InvalidArgument(
+                            crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                        ));
                     }
-                    if check_now {
-                        crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
-                    }
-                }
-                // Same rule as the `ExecuteDdl` arm for the stored `media_tracks` storage
-                // statistics, for replayed SQL and for migration statements, which every replica
-                // runs as a replicated apply.
-                if method.eq_ignore_ascii_case("POST")
-                    && (path == "/api/v1/query" || path == "/api/v1/admin/migrations/record")
-                {
-                    let stmts: Vec<crate::query::ast::Statement> = if path == "/api/v1/query" {
-                        replicated_query_body_sql(&auth_req)
-                            .and_then(|(sql, dialect)| {
-                                crate::query::parser::parse_query_with_dialect(&sql, dialect).ok()
-                            })
-                            .into_iter()
-                            .collect()
-                    } else {
-                        replicated_migration_body_statements(&auth_req)
-                    };
-                    if stmts
-                        .iter()
-                        .any(|s| crate::query::executor::statement_reads_media_tracks(&self.db, s))
-                    {
-                        let mut masked = match verified.resolved_role.as_deref() {
-                            Some(role) => crate::query::executor::caller_masks_media_track_stats(
-                                &self.db,
-                                Some(role),
-                            )?,
-                            None => !verified.is_admin,
-                        };
-                        // A refresh runs the view's query as the view's owner, whoever asks.
-                        for s in &stmts {
-                            if !masked {
-                                masked = crate::query::executor::refresh_runs_as_masked_owner(
-                                    &self.db, s,
-                                )?;
-                            }
+                    // An `INSERT ... VALUES` replayed as SQL (the coordinator's fallback for
+                    // values it cannot fold, e.g. `now() - INTERVAL 1 HOUR` or `concat(...)`)
+                    // leaves each replica to fill omitted dynamic-DEFAULT columns with its own
+                    // clock and random generator (TRA-290). Refuse it here, before the log;
+                    // committed entries from older leaders still apply unchanged.
+                    if method.eq_ignore_ascii_case("POST") && path == "/api/v1/query" {
+                        let omitted =
+                            replicated_query_body_omitted_dynamic_defaults(&self.db, &auth_req);
+                        if !omitted.is_empty() {
+                            return Err(DbError::InvalidArgument(format!(
+                                "{}: {}",
+                                crate::query::executor::REPLICATED_OMITTED_DYNAMIC_DEFAULT_MSG,
+                                omitted.join(", ")
+                            )));
                         }
-                        if masked {
-                            return Err(DbError::PermissionDenied(
-                                crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG.into(),
-                            ));
+                    }
+                    // Compaction SQL replayed from HTTP gets the stamped compaction op like
+                    // `ExecuteDdl`, so its TTL cutoff and delete-row rule come from the entry on
+                    // every replica. The SQL is read the way the replica's handler reads it (raw
+                    // text bodies, a trailing ClickHouse `FORMAT`, leading comments, migration
+                    // statements); stamping a write that turns out not to compact changes nothing.
+                    for (stmt, check_now) in replicated_http_write_compaction_statements(
+                        &self.db,
+                        &auth_req,
+                        effective_level,
+                    )? {
+                        if let Some(cleanup) =
+                            crate::query::executor::compaction_statement_cleanup(&stmt)
+                        {
+                            compaction_stmt = Some(compaction_stmt.unwrap_or(false) || cleanup);
+                        }
+                        if check_now {
+                            crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
+                        }
+                    }
+                    // Same rule as the `ExecuteDdl` arm for the stored `media_tracks` storage
+                    // statistics, for replayed SQL, which every replica runs as a replicated
+                    // apply.
+                    if method.eq_ignore_ascii_case("POST") && path == "/api/v1/query" {
+                        let stmts: Vec<crate::query::ast::Statement> =
+                            replicated_query_body_sql(&auth_req)
+                                .and_then(|(sql, dialect)| {
+                                    crate::query::parser::parse_query_with_dialect(&sql, dialect)
+                                        .ok()
+                                })
+                                .into_iter()
+                                .collect();
+                        if stmts.iter().any(|s| {
+                            crate::query::executor::statement_reads_media_tracks(&self.db, s)
+                        }) {
+                            let mut masked = match verified.resolved_role.as_deref() {
+                                Some(role) => {
+                                    crate::query::executor::caller_masks_media_track_stats(
+                                        &self.db,
+                                        Some(role),
+                                    )?
+                                }
+                                None => !verified.is_admin,
+                            };
+                            // A refresh runs the view's query as the view's owner, whoever asks.
+                            for s in &stmts {
+                                if !masked {
+                                    masked =
+                                        crate::query::executor::refresh_runs_as_masked_owner(
+                                            &self.db, s,
+                                        )?;
+                                }
+                            }
+                            if masked {
+                                return Err(DbError::PermissionDenied(
+                                    crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG
+                                        .into(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -12016,7 +12004,7 @@ impl ShardRaftGroup {
 
         run_before_append_test_hook();
 
-        let (idx, term, is_single_node, span_count) = {
+        let (idx, term, is_single_node, span_count) = loop {
             // TRA-312: a no-version dataset POST is numbered from the stored latest version plus
             // the log entries above `last_applied`. `apply_committed` writes entries to the DB
             // before it raises `last_applied`, holding `apply_lock` (not `runtime`) the whole
@@ -12048,6 +12036,35 @@ impl ShardRaftGroup {
                     current_term: rt.node.current_term,
                 };
                 return Ok(Err(nl));
+            }
+            // Stamp the shard's effective apply level (its recorded level, or an already-appended
+            // `adopt_apply_level` entry ahead of this entry in the log), read once under the
+            // runtime lock. If a concurrent adoption raised it since the migration SQL pre-checks
+            // ran above, re-run those checks at `stamp_level` outside the lock so the leader-side
+            // readers always see the exact statements replicas will run.
+            let stamp_level = rt.effective_apply_level();
+            if let Some((checked_level, mig_req, mig_role, mig_is_admin)) =
+                migration_precheck.as_mut()
+                && *checked_level != stamp_level
+            {
+                let req_copy = mig_req.clone();
+                let role_copy = mig_role.clone();
+                let is_admin = *mig_is_admin;
+                drop(rt);
+                drop(_dataset_apply_guard);
+                self.pre_check_migration_dict_reads(&req_copy, role_copy.as_deref(), stamp_level)?;
+                let (new_erasure, new_unverified, new_compaction) = self
+                    .pre_check_replicated_migration_http_write(
+                        &req_copy,
+                        role_copy.as_deref(),
+                        is_admin,
+                        stamp_level,
+                    )?;
+                erasure = new_erasure;
+                unverified_vector = new_unverified;
+                compaction_stmt = new_compaction;
+                *checked_level = stamp_level;
+                continue;
             }
             if writes_spans && let Some(reason) = self.db.main_wal_writes_disabled_reason() {
                 return Err(DbError::PermissionDenied(reason.into()));
@@ -12201,12 +12218,10 @@ impl ShardRaftGroup {
             let strict_write_values =
                 Self::all_peers_advertise_locked(&rt, STRICT_WRITE_VALUES_CAPABILITY);
             refuse_unverified_vector_unless_stamped(strict_write_values, unverified_vector)?;
-            // Stamp the shard's effective apply level (its recorded level, or an already-appended
-            // `adopt_apply_level` entry ahead of this entry in the log), read under the runtime
-            // lock, who issued a role-less command, and, when the gate above allowed it, the
-            // stamped compaction op. Also mark the owner the leader resolved, after its capability
-            // check passed above. An owned entry keeps the strict value stamp like any other entry.
-            let stamp_level = rt.effective_apply_level();
+            // Stamp the shard's effective apply level (read above under the runtime lock), who
+            // issued a role-less command, and, when the gate above allowed it, the stamped
+            // compaction op. Also mark the owner the leader resolved, after its capability check
+            // passed above. An owned entry keeps the strict value stamp like any other entry.
             let cmd_bytes = stamped.to_log_bytes_issued(
                 stamp_level,
                 issuer,
@@ -12284,13 +12299,192 @@ impl ShardRaftGroup {
                     }
                 }
             }
-            (idx, cur_term, rt.node.quorum() == 1, span_count)
+            break (idx, cur_term, rt.node.quorum() == 1, span_count);
         };
 
         if is_single_node {
             let _ = self.apply_committed()?;
         }
         Ok(Ok((idx, term, span_count)))
+    }
+
+    /// Leader-side dictionary pre-check for `POST /api/v1/admin/migrations/record` and
+    /// `POST /api/v1/admin/migrations/rollback`, parameterized by the exact apply level the
+    /// proposed Raft entry will carry.
+    ///
+    /// - Splits `sql` scripts with `split_migration_sql_at(apply_level, sql)` so leader-side
+    ///   parsing matches the handler at both level 1 (flat block comments) and level 2 (nested
+    ///   block comments).
+    /// - At or above `LEVEL_NESTED_MIGRATION_COMMENTS` (level 2), refuses any unparseable
+    ///   statement with `DbError::QueryParse` before proposing.
+    /// - Below `LEVEL_NESTED_MIGRATION_COMMENTS` (level 1), skips unparseable pieces so dev's
+    ///   level-1 behavior of proposing the entry and recording the deterministic parse outcome at
+    ///   apply (`LEVEL_MIGRATION_STATEMENT_ERRORS`) is preserved; unparseable SQL cannot execute a
+    ///   dictionary read at apply time, while every parseable piece in the same migration is still
+    ///   checked for dictionary read authorization.
+    fn pre_check_migration_dict_reads(
+        &self,
+        req: &HttpRequest,
+        resolved_role: Option<&str>,
+        apply_level: u32,
+    ) -> Result<()> {
+        let method = req.method.to_ascii_uppercase();
+        let path = req.path.as_str();
+        if method == "POST"
+            && matches!(
+                path,
+                "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
+            )
+            && let Ok(body_text) = std::str::from_utf8(&req.body)
+            && let Ok(body_json) = json::parse(body_text)
+        {
+            let already_applied = path == "/api/v1/admin/migrations/record"
+                && body_json
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|ver| matches!(self.db.migrations().get_applied(ver), Ok(Some(_))))
+                && self.leader_ready_for_catalog_check()?;
+            if !already_applied {
+                let require_no_row_policies = apply_level
+                    < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
+                let strict_parse = apply_level
+                    >= crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS;
+                let mut sql_pieces: Vec<String> = Vec::new();
+                if path == "/api/v1/admin/migrations/record" {
+                    if let Some(arr) = body_json.get("statements").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    sql_pieces.push(t.to_string());
+                                }
+                            }
+                        }
+                    } else if let Some(sql) = body_json.get("sql").and_then(|v| v.as_str()) {
+                        sql_pieces.extend(crate::storage::migrations::split_migration_sql_at(
+                            apply_level,
+                            sql,
+                        )?);
+                    }
+                    if let Some(down_arr) = body_json.get("down").and_then(|v| v.as_array()) {
+                        for item in down_arr {
+                            if let Some(s) = item.as_str() {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    sql_pieces.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(inv_arr) =
+                    body_json.get("inverse_sqls").and_then(|v| v.as_array())
+                {
+                    for item in inv_arr {
+                        if let Some(s) = item.as_str() {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                sql_pieces.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+                let mut parsed_stmts = Vec::with_capacity(sql_pieces.len());
+                for sql in &sql_pieces {
+                    match crate::query::parser::parse_query(sql) {
+                        Ok(stmt) => parsed_stmts.push(stmt),
+                        Err(err) if strict_parse => return Err(err),
+                        Err(_) => {}
+                    }
+                }
+                crate::query::executor::pre_check_statements_dict_reads_batch(
+                    &self.db,
+                    &parsed_stmts,
+                    resolved_role,
+                    crate::query::executor::DictPrecheckMode::ReplicatedWrite {
+                        require_no_row_policies,
+                    },
+                    crate::query::lexer::SqlDialect::Standard,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run all leader-side migration SQL readers for `POST /api/v1/admin/migrations/record`
+    /// using the exact apply level (`apply_level`) that the proposed Raft entry will carry, so
+    /// the leader checks and stamps the same statements replicas will execute and refuses invalid
+    /// migration SQL (such as an unterminated block comment at `LEVEL_NESTED_MIGRATION_COMMENTS`)
+    /// before anything reaches the Raft log.
+    fn pre_check_replicated_migration_http_write(
+        &self,
+        auth_req: &HttpRequest,
+        resolved_role: Option<&str>,
+        is_admin: bool,
+        apply_level: u32,
+    ) -> Result<(bool, Option<String>, Option<bool>)> {
+        let erasure = replicated_request_is_erasure(auth_req, apply_level);
+        pre_check_http_write_container_text(
+            &self.db,
+            auth_req.method.as_str(),
+            auth_req.path.as_str(),
+            auth_req.query.as_str(),
+            &auth_req.body,
+            apply_level,
+        )?;
+        let unverified_vector = unverified_http_write_vector_assignment(
+            &self.db,
+            auth_req.method.as_str(),
+            auth_req.path.as_str(),
+            auth_req.query.as_str(),
+            &auth_req.body,
+            apply_level,
+        )?;
+        let dml_role = resolved_role
+            .filter(|_| !is_admin)
+            .map(str::to_ascii_lowercase);
+        pre_check_http_write_dml_correlation(
+            &self.db,
+            auth_req,
+            dml_role.as_deref(),
+            apply_level,
+        )?;
+        let mut compaction_stmt: Option<bool> = None;
+        for (stmt, check_now) in
+            replicated_http_write_compaction_statements(&self.db, auth_req, apply_level)?
+        {
+            if let Some(cleanup) = crate::query::executor::compaction_statement_cleanup(&stmt) {
+                compaction_stmt = Some(compaction_stmt.unwrap_or(false) || cleanup);
+            }
+            if check_now {
+                crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
+            }
+        }
+        let stmts = replicated_migration_body_statements(auth_req, apply_level)?;
+        if stmts
+            .iter()
+            .any(|s| crate::query::executor::statement_reads_media_tracks(&self.db, s))
+        {
+            let mut masked = match resolved_role {
+                Some(role) => {
+                    crate::query::executor::caller_masks_media_track_stats(&self.db, Some(role))?
+                }
+                None => !is_admin,
+            };
+            // A refresh runs the view's query as the view's owner, whoever asks.
+            for s in &stmts {
+                if !masked {
+                    masked = crate::query::executor::refresh_runs_as_masked_owner(&self.db, s)?;
+                }
+            }
+            if masked {
+                return Err(DbError::PermissionDenied(
+                    crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG.into(),
+                ));
+            }
+        }
+        Ok((erasure, unverified_vector, compaction_stmt))
     }
 
     /// Block on `commit_cv` until `target_idx` in `proposed_term` is committed AND applied to `TrajectDb`
@@ -17062,6 +17256,18 @@ impl ShardLeaderRouter {
         &self,
         shard_ids: &[u32],
     ) -> std::result::Result<(), (u32, String)> {
+        self.check_shards_binary_versions_uniform_and_apply_level(shard_ids)
+            .map(|_| ())
+    }
+
+    /// Probe every replica of `shard_ids` via `/status`, verifying uniform binary versions per
+    /// shard and returning the minimum effective shard apply level across `shard_ids` (using the
+    /// highest reported `apply_level` within each shard, since a shard leader that has adopted a
+    /// level stamps all new entries at that level ahead of any lagging follower).
+    pub fn check_shards_binary_versions_uniform_and_apply_level(
+        &self,
+        shard_ids: &[u32],
+    ) -> std::result::Result<u32, (u32, String)> {
         let probes: Vec<(u32, String)> = shard_ids
             .iter()
             .flat_map(|&sid| {
@@ -17071,7 +17277,7 @@ impl ShardLeaderRouter {
                     .map(move |ep| (sid, ep.raft_addr))
             })
             .collect();
-        let answers: Vec<(u32, String, Option<String>)> = std::thread::scope(|scope| {
+        let answers: Vec<(u32, String, Option<String>, u32)> = std::thread::scope(|scope| {
             let transport = &self.transport;
             let handles: Vec<_> = probes
                 .iter()
@@ -17080,7 +17286,7 @@ impl ShardLeaderRouter {
                         transport
                             .send_status(addr, *sid)
                             .ok()
-                            .map(|st| (*sid, addr.clone(), st.binary_version))
+                            .map(|st| (*sid, addr.clone(), st.binary_version, st.apply_level))
                     })
                 })
                 .collect();
@@ -17089,15 +17295,26 @@ impl ShardLeaderRouter {
                 .filter_map(|h| h.join().ok().flatten())
                 .collect()
         });
+        let mut min_apply_level: Option<u32> = None;
         for &sid in shard_ids {
             let reports: Vec<(String, Option<String>)> = answers
                 .iter()
-                .filter(|(s, _, _)| *s == sid)
-                .map(|(_, addr, version)| (addr.clone(), version.clone()))
+                .filter(|(s, _, _, _)| *s == sid)
+                .map(|(_, addr, version, _)| (addr.clone(), version.clone()))
                 .collect();
             check_uniform_binary_versions(&reports).map_err(|detail| (sid, detail))?;
+            let shard_level = answers
+                .iter()
+                .filter(|(s, _, _, _)| *s == sid)
+                .map(|(_, _, _, lvl)| *lvl)
+                .max()
+                .unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_MIN);
+            min_apply_level = Some(match min_apply_level {
+                Some(cur) => cur.min(shard_level),
+                None => shard_level,
+            });
         }
-        Ok(())
+        Ok(min_apply_level.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_MIN))
     }
 
     /// Probe replicas of `shard_id` via `/status` to discover the active leader and refresh cache.
@@ -18079,15 +18296,28 @@ fn replicated_query_body_sql(
 }
 
 /// Parsed statements of a replayed `POST /api/v1/admin/migrations/record` body, read the way
-/// the migration handler reads them: a `statements` array of SQL strings, otherwise a `sql` text
-/// split into statements. Statements that do not parse are skipped; the handler rejects them the
-/// same way on every replica.
-fn replicated_migration_body_statements(req: &HttpRequest) -> Vec<crate::query::ast::Statement> {
+/// the migration handler reads them at `apply_level`: a `statements` array of SQL strings,
+/// otherwise a `sql` text split with [`crate::storage::migrations::split_migration_sql_at`].
+/// A checked split error (e.g. an unterminated block comment at `LEVEL_NESTED_MIGRATION_COMMENTS`)
+/// is propagated so the leader refuses the proposal before the log. Statements that do not parse
+/// are skipped; the handler rejects them the same way on every replica.
+fn replicated_migration_body_statements(
+    req: &HttpRequest,
+    apply_level: u32,
+) -> Result<Vec<crate::query::ast::Statement>> {
     let Some(v) = std::str::from_utf8(&req.body)
         .ok()
         .and_then(|text| json::parse(text).ok())
     else {
-        return Vec::new();
+        return Ok(Vec::new());
+    };
+    let Some(_) = v
+        .get("version")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(Vec::new());
     };
     let texts: Vec<String> = if let Some(arr) = v.get("statements").and_then(|x| x.as_array()) {
         arr.iter()
@@ -18095,16 +18325,15 @@ fn replicated_migration_body_statements(req: &HttpRequest) -> Vec<crate::query::
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    } else if let Some(sql) = v.get("sql").and_then(|x| x.as_str()) {
+        crate::storage::migrations::split_migration_sql_at(apply_level, sql)?
     } else {
-        v.get("sql")
-            .and_then(|x| x.as_str())
-            .map(crate::storage::migrations::split_sql_statements)
-            .unwrap_or_default()
+        Vec::new()
     };
-    texts
+    Ok(texts
         .iter()
         .filter_map(|s| crate::query::parser::parse_query(s).ok())
-        .collect()
+        .collect())
 }
 
 /// `true` when a replayed `POST /api/v1/query` body is SQL that every replica would evaluate
@@ -18205,7 +18434,7 @@ fn clickhouse_sql_has_erasure(sql: &str) -> bool {
 /// tool (`POST /mcp`), or among the `statements`, `sql` or `down` statements of a migration
 /// (`POST /api/v1/admin/migrations/record`) or the `inverse_sqls` of a migration rollback
 /// (`POST /api/v1/admin/migrations/rollback`).
-fn replicated_request_is_erasure(req: &HttpRequest) -> bool {
+fn replicated_request_is_erasure(req: &HttpRequest, apply_level: u32) -> bool {
     if req.method.eq_ignore_ascii_case("DELETE") {
         return req.path.starts_with("/api/v1/traces/");
     }
@@ -18248,13 +18477,32 @@ fn replicated_request_is_erasure(req: &HttpRequest) -> bool {
             else {
                 return false;
             };
+            let sql_stmts: Vec<String> = if req.path == "/api/v1/admin/migrations/record"
+                && body.get("statements").and_then(|v| v.as_array()).is_none()
+            {
+                body.get("sql")
+                    .and_then(|v| v.as_str())
+                    .and_then(|sql| {
+                        crate::storage::migrations::split_migration_sql_at(apply_level, sql).ok()
+                    })
+                    .unwrap_or_default()
+            } else {
+                body.get("sql")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .into_iter()
+                    .collect()
+            };
             let listed = ["statements", "down", "inverse_sqls"]
                 .into_iter()
                 .filter_map(|key| body.get(key).and_then(|v| v.as_array()))
                 .flatten()
                 .filter_map(|v| v.as_str());
-            let mut sql = body.get("sql").and_then(|v| v.as_str()).into_iter().chain(listed);
-            sql.any(|s| sql_text_has_erasure(s, crate::query::lexer::SqlDialect::Standard))
+            sql_stmts
+                .iter()
+                .map(String::as_str)
+                .chain(listed)
+                .any(|s| sql_text_has_erasure(s, crate::query::lexer::SqlDialect::Standard))
         }
         _ => false,
     }
@@ -18839,7 +19087,8 @@ fn is_compaction_sql_prefix(sql: &str) -> bool {
 fn replicated_http_write_compaction_statements(
     db: &TrajectDb,
     req: &HttpRequest,
-) -> Vec<(crate::query::ast::Statement, bool)> {
+    apply_level: u32,
+) -> Result<Vec<(crate::query::ast::Statement, bool)>> {
     use crate::query::lexer::SqlDialect;
     let compaction = |sql: &str, dialect: SqlDialect| {
         if !is_compaction_sql_prefix(sql) {
@@ -18850,24 +19099,27 @@ fn replicated_http_write_compaction_statements(
             .filter(|stmt| crate::query::executor::compaction_statement_cleanup(stmt).is_some())
     };
     if !req.method.eq_ignore_ascii_case("POST") {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match req.path.as_str() {
-        "/api/v1/query" => replicated_query_body_sql(req)
+        "/api/v1/admin/retention" => {
+            Ok(vec![(crate::query::ast::Statement::ApplyRetention, false)])
+        }
+        "/api/v1/query" => Ok(replicated_query_body_sql(req)
             .and_then(|(sql, dialect)| compaction(&sql, dialect))
             .map(|stmt| vec![(stmt, true)])
-            .unwrap_or_default(),
+            .unwrap_or_default()),
         "/" => {
             let param = crate::server::routes::parse_query_param(&req.query, "query")
                 .unwrap_or_default();
             let Ok(body) = std::str::from_utf8(&req.body) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let body = body.trim();
             // The statement starts in the parameter when there is one, else in the body.
             let head = if param.is_empty() { body } else { param.as_str() };
             if !is_compaction_sql_prefix(head) {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             let mut sql = param;
             if !body.is_empty() {
@@ -18877,16 +19129,16 @@ fn replicated_http_write_compaction_statements(
                 sql.push_str(body);
             }
             let (handler_sql, _) = crate::server::routes::strip_trailing_clickhouse_format(&sql);
-            compaction(&handler_sql, SqlDialect::ClickHouse)
+            Ok(compaction(&handler_sql, SqlDialect::ClickHouse)
                 .map(|stmt| vec![(stmt, true)])
-                .unwrap_or_default()
+                .unwrap_or_default())
         }
         "/api/v1/admin/migrations/record" => {
             let Some(parsed) = std::str::from_utf8(&req.body)
                 .ok()
                 .and_then(|s| json::parse(s).ok())
             else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let Some(version) = parsed
                 .get("version")
@@ -18894,10 +19146,10 @@ fn replicated_http_write_compaction_statements(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             if matches!(db.migrations().get_applied(version), Ok(Some(_))) {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             let sqls: Vec<String> =
                 if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
@@ -18908,7 +19160,7 @@ fn replicated_http_write_compaction_statements(
                         .map(str::to_string)
                         .collect()
                 } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
-                    crate::storage::migrations::split_sql_statements(sql)
+                    crate::storage::migrations::split_migration_sql_at(apply_level, sql)?
                 } else {
                     Vec::new()
                 };
@@ -18920,9 +19172,9 @@ fn replicated_http_write_compaction_statements(
                     None => schema_may_change = true,
                 }
             }
-            out
+            Ok(out)
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -18936,6 +19188,7 @@ fn pre_check_http_write_container_text(
     path: &str,
     query: &str,
     body: &[u8],
+    apply_level: u32,
 ) -> Result<()> {
     if !method.eq_ignore_ascii_case("POST") {
         return Ok(());
@@ -18948,7 +19201,7 @@ fn pre_check_http_write_container_text(
             .reject_undecodable_container_rows(&table_name, &rows);
     }
     if path == "/api/v1/admin/migrations/record" {
-        return pre_check_migration_container_text(db, body);
+        return pre_check_migration_container_text(db, body, apply_level);
     }
     let Some(sql) = replicated_http_write_sql(path, query, body) else {
         return Ok(());
@@ -18969,14 +19222,20 @@ fn pre_check_http_write_container_text(
 /// TRA-238: the leader-side `pre_check_container_text` for a migration recorded through the
 /// coordinator (`POST /api/v1/admin/migrations/record`). Its statements are logged as one
 /// replicated HTTP entry and applied with the permissive coercion, so they are checked before
-/// the proposal, read as the migration handler reads them: `statements: [...]`, else `sql` split
-/// into statements. The check reads the current schema, so it stops at the first statement
-/// other than `INSERT`, `UPDATE` or `ALTER TABLE ... UPDATE`, which may change that schema for
-/// the statements after it; those are left to the apply path. Every incremental view body, in
-/// the statements and in the non-empty `down` entries, gets the view body check, which reads no
-/// schema. A body the handler answers without running any statement (no JSON, no version, a
-/// version already recorded, a statement that does not parse) is left to the handler unchanged.
-fn pre_check_migration_container_text(db: &TrajectDb, body: &[u8]) -> Result<()> {
+/// the proposal, read as the migration handler reads them at `apply_level`: `statements: [...]`,
+/// else `sql` split via [`crate::storage::migrations::split_migration_sql_at`]. The check reads
+/// the current schema, so it stops at the first statement other than `INSERT`, `UPDATE` or
+/// `ALTER TABLE ... UPDATE`, which may change that schema for the statements after it; those are
+/// left to the apply path. Every incremental view body, in the statements and in the non-empty
+/// `down` entries, gets the view body check, which reads no schema. A body the handler answers
+/// without running any statement (no JSON, no version, a version already recorded, a statement
+/// that does not parse) is left to the handler unchanged, except that a checked-split error
+/// (unterminated block comment at `LEVEL_NESTED_MIGRATION_COMMENTS`) is refused before the log.
+fn pre_check_migration_container_text(
+    db: &TrajectDb,
+    body: &[u8],
+    apply_level: u32,
+) -> Result<()> {
     use crate::query::ast::{AlterTableAction, Statement};
     let Some(parsed) = std::str::from_utf8(body)
         .ok()
@@ -19004,7 +19263,7 @@ fn pre_check_migration_container_text(db: &TrajectDb, body: &[u8]) -> Result<()>
             .map(str::to_string)
             .collect()
     } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
-        crate::storage::migrations::split_sql_statements(sql)
+        crate::storage::migrations::split_migration_sql_at(apply_level, sql)?
     } else {
         return Ok(());
     };
@@ -19108,6 +19367,7 @@ fn unverified_http_write_vector_assignment(
     path: &str,
     query: &str,
     body: &[u8],
+    apply_level: u32,
 ) -> Result<Option<String>> {
     if !method.eq_ignore_ascii_case("POST") {
         return Ok(None);
@@ -19147,7 +19407,7 @@ fn unverified_http_write_vector_assignment(
             .map(str::to_string)
             .collect()
     } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
-        crate::storage::migrations::split_sql_statements(sql)
+        crate::storage::migrations::split_migration_sql_at(apply_level, sql)?
     } else {
         return Ok(None);
     };
@@ -19193,7 +19453,8 @@ pub(crate) fn statement_keeps_schema(stmt: &crate::query::ast::Statement) -> boo
 fn replicated_http_write_sql_texts(
     db: &TrajectDb,
     req: &HttpRequest,
-) -> (Vec<String>, crate::query::lexer::SqlDialect) {
+    apply_level: u32,
+) -> Result<(Vec<String>, crate::query::lexer::SqlDialect)> {
     use crate::query::lexer::SqlDialect;
     let json_strings = |v: Option<&JsonValue>| -> Vec<String> {
         v.and_then(|v| v.as_array())
@@ -19208,23 +19469,23 @@ fn replicated_http_write_sql_texts(
             .unwrap_or_default()
     };
     match req.path.as_str() {
-        "/api/v1/query" => match replicated_query_body_sql(req) {
+        "/api/v1/query" => Ok(match replicated_query_body_sql(req) {
             Some((sql, dialect)) => (vec![sql], dialect),
             None => (Vec::new(), SqlDialect::Standard),
-        },
+        }),
         // The text the handler runs: the `query` parameter joined with the body.
-        "/" => (
+        "/" => Ok((
             crate::server::routes::clickhouse_http_handler_sql(req)
                 .into_iter()
                 .collect(),
             SqlDialect::ClickHouse,
-        ),
+        )),
         "/api/v1/admin/migrations/record" => {
             let Some(parsed) = std::str::from_utf8(&req.body)
                 .ok()
                 .and_then(|s| json::parse(s).ok())
             else {
-                return (Vec::new(), SqlDialect::Standard);
+                return Ok((Vec::new(), SqlDialect::Standard));
             };
             let Some(version) = parsed
                 .get("version")
@@ -19232,15 +19493,15 @@ fn replicated_http_write_sql_texts(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return (Vec::new(), SqlDialect::Standard);
+                return Ok((Vec::new(), SqlDialect::Standard));
             };
             if matches!(db.migrations().get_applied(version), Ok(Some(_))) {
-                return (Vec::new(), SqlDialect::Standard);
+                return Ok((Vec::new(), SqlDialect::Standard));
             }
             let mut texts = if parsed.get("statements").and_then(|v| v.as_array()).is_some() {
                 json_strings(parsed.get("statements"))
             } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
-                crate::storage::migrations::split_sql_statements(sql)
+                crate::storage::migrations::split_migration_sql_at(apply_level, sql)?
             } else {
                 Vec::new()
             };
@@ -19250,16 +19511,16 @@ fn replicated_http_write_sql_texts(
             let mut down = json_strings(parsed.get("down"));
             down.reverse();
             texts.extend(down);
-            (texts, SqlDialect::Standard)
+            Ok((texts, SqlDialect::Standard))
         }
         "/api/v1/admin/migrations/rollback" => {
             let parsed = std::str::from_utf8(&req.body)
                 .ok()
                 .and_then(|s| json::parse(s).ok());
             let texts = parsed.map_or_else(Vec::new, |p| json_strings(p.get("inverse_sqls")));
-            (texts, SqlDialect::Standard)
+            Ok((texts, SqlDialect::Standard))
         }
-        _ => (Vec::new(), SqlDialect::Standard),
+        _ => Ok((Vec::new(), SqlDialect::Standard)),
     }
 }
 
@@ -19288,12 +19549,13 @@ fn pre_check_http_write_dml_correlation(
     db: &TrajectDb,
     req: &HttpRequest,
     role: Option<&str>,
+    apply_level: u32,
 ) -> Result<()> {
     // Like `pre_check_dml_correlation`, nothing is checked while a replicated entry is applied.
     if crate::engine::in_replicated_apply() || current_raft_apply_entry().is_some() {
         return Ok(());
     }
-    let (texts, dialect) = replicated_http_write_sql_texts(db, req);
+    let (texts, dialect) = replicated_http_write_sql_texts(db, req, apply_level)?;
     // Only `DELETE`, `UPDATE` and `ALTER TABLE ... DELETE / UPDATE` are checked: skip the parse
     // for a write that names neither keyword (a large `INSERT`, for one).
     let names_dml = |t: &String| {
@@ -31142,7 +31404,10 @@ mod tests {
             ),
         ] {
             assert!(
-                replicated_request_is_erasure(&erasure),
+                replicated_request_is_erasure(
+                    &erasure,
+                    crate::cluster::apply_level::APPLY_LEVEL_MAX
+                ),
                 "{} {} must count as an erasure",
                 erasure.method,
                 erasure.path
@@ -31160,7 +31425,10 @@ mod tests {
             ),
         ] {
             assert!(
-                !replicated_request_is_erasure(&other),
+                !replicated_request_is_erasure(
+                    &other,
+                    crate::cluster::apply_level::APPLY_LEVEL_MAX
+                ),
                 "{} {} must not count as an erasure",
                 other.method,
                 other.path
@@ -31204,7 +31472,10 @@ mod tests {
             ("", "DELETE /* note */ USER 'alice' WITH SOMETHING UNKNOWN"),
         ] {
             assert!(
-                replicated_request_is_erasure(&post(query, body)),
+                replicated_request_is_erasure(
+                    &post(query, body),
+                    crate::cluster::apply_level::APPLY_LEVEL_MAX
+                ),
                 "query={query:?} body={body:?} must count as an erasure"
             );
         }
@@ -31219,7 +31490,10 @@ mod tests {
             ("", "INSERT INTO t FORMAT JSONEachRow\n{\"note\":\"purge trace t1\"}"),
         ] {
             assert!(
-                !replicated_request_is_erasure(&post(query, body)),
+                !replicated_request_is_erasure(
+                    &post(query, body),
+                    crate::cluster::apply_level::APPLY_LEVEL_MAX
+                ),
                 "query={query:?} body={body:?} must not count as an erasure"
             );
         }
@@ -31344,7 +31618,10 @@ mod tests {
             req(rollback, r#"{"version":"1","inverse_sqls":["DELETE USER 'alice'"]}"#),
         ] {
             assert!(
-                replicated_request_is_erasure(&erasure),
+                replicated_request_is_erasure(
+                    &erasure,
+                    crate::cluster::apply_level::APPLY_LEVEL_MAX
+                ),
                 "{} {} must count as an erasure",
                 erasure.path,
                 String::from_utf8_lossy(&erasure.body)
@@ -31359,7 +31636,10 @@ mod tests {
             req(record, "not json"),
         ] {
             assert!(
-                !replicated_request_is_erasure(&other),
+                !replicated_request_is_erasure(
+                    &other,
+                    crate::cluster::apply_level::APPLY_LEVEL_MAX
+                ),
                 "{} {} must not count as an erasure",
                 other.path,
                 String::from_utf8_lossy(&other.body)
@@ -32888,13 +33168,22 @@ mod tests {
                 post_req("/api/v1/admin/migrations/record", "", &[], &migration_down_body),
             ),
         ] {
-            expect_correlated(pre_check_http_write_dml_correlation(&db, &req, None), what);
+            expect_correlated(
+                pre_check_http_write_dml_correlation(
+                    &db,
+                    &req,
+                    None,
+                    crate::cluster::apply_level::APPLY_LEVEL_MAX,
+                ),
+                what,
+            );
         }
         let uncorrelated_body = format!(r#"{{"query":"{uncorrelated}"}}"#);
         pre_check_http_write_dml_correlation(
             &db,
             &post_req("/api/v1/query", "", &[], &uncorrelated_body),
             None,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
         )
         .expect("an uncorrelated DML subquery passes");
         let uncorrelated_down_body = format!(
@@ -32904,6 +33193,7 @@ mod tests {
             &db,
             &post_req("/api/v1/admin/migrations/record", "", &[], &uncorrelated_down_body),
             None,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
         )
         .expect("an uncorrelated `down` statement passes");
 
@@ -32944,7 +33234,12 @@ mod tests {
         ];
         for (path, body) in &after_create {
             let req = post_req(path, "", &[], body);
-            match pre_check_http_write_dml_correlation(&db, &req, None) {
+            match pre_check_http_write_dml_correlation(
+                &db,
+                &req,
+                None,
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
+            ) {
                 Err(DbError::InvalidArgument(m))
                     if m.contains("correlated") && m.contains("schema-changing") => {}
                 other => panic!("{body} must be refused after the schema change: {other:?}"),
@@ -32967,6 +33262,7 @@ mod tests {
                 &db,
                 &post_req("/api/v1/query", "", &[], &body),
                 None,
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
             )
             .unwrap_or_else(|e| panic!("`{sql}` must pass: {e:?}"));
         }
@@ -33009,6 +33305,7 @@ mod tests {
                 &db,
                 &post_req("/api/v1/query", "", &[], &create_then_correlated),
                 None,
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
             )
             .expect("no leader check of a write while a replicated entry is applied");
         }
@@ -33570,6 +33867,298 @@ mod tests {
         Ok(())
     }
 
+    /// Replicated REST `POST /api/v1/admin/retention` is stamped with the leader's compaction
+    /// cutoff (`apply_local_http_write_at` + `purge_floor_ns`), so level-2 replicas with skewed
+    /// local clocks produce identical retention outcomes (pinned soft-deletes, mixed pinned rows,
+    /// and trace rule expiry), while unstamped level-2 replicated REST entries are refused
+    /// deterministically on every replica and level-1 legacy entries keep the earlier behavior.
+    #[test]
+    fn rest_admin_retention_is_stamped_and_deterministic_across_skewed_replicas() -> Result<()> {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+        };
+        const SEC: u64 = 1_000_000_000;
+        let t0 = 1_700_000_000_000_000_000u64;
+
+        // 1. Leader proposes `POST /api/v1/admin/retention` with `APPLY_LOCAL_HTTP_WRITE_AT_OP`
+        //    and a non-zero leader timestamp (`purge_floor_ns`) when peers support it.
+        let token = "rest-ret-admin-token";
+        let (ldir, _ldb, leader) = elected_leader_with_admin_key("rest_retention_stamp", token);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = LEVEL_BRANCH_PINNED_RETENTION_EXPIRY;
+        }
+        let (idx, _, _) = leader
+            .propose_cmd_local(admin_http_post(token, "/api/v1/admin/retention", ""), None)?
+            .expect("leader proposes REST retention");
+        let (op, floor, stamped) = proposed_envelope_at(&leader, idx);
+        assert_eq!(op, APPLY_LOCAL_HTTP_WRITE_AT_OP);
+        assert!(stamped);
+        assert!(
+            floor.is_some_and(|f| f > 0),
+            "leader must stamp a non-zero cutoff timestamp on POST /api/v1/admin/retention"
+        );
+        drop(leader);
+        let _ = fs::remove_dir_all(&ldir);
+
+        // 2. Two independent level-2 replicas with identical segments (pinned fully-expired,
+        //    pinned mixed expired+fresh, and unpinned legal-hold trace rule) apply the SAME
+        //    stamped REST retention entry (`purge_floor_ns = t0 + 1000s`). Even though wall-clock
+        //    `now` is far past `t0 + 3600s` (so local-clock evaluation would expire everything)
+        //    and the two replicas apply at distinct wall-clock instants, both replicas converge
+        //    on identical main/branch visibility and retention counters.
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let trace_full_exp = TraceId::new_random();
+        let trace_mix_exp = TraceId::new_random();
+        let trace_mix_fresh = TraceId::new_random();
+        let trace_rule = TraceId::new_random();
+        let seed_replica = |label: &str| -> Result<(PathBuf, Arc<ShardRaftGroup>)> {
+            let dir = temp_dir(label);
+            let group = purge_test_group(&dir)?;
+            let db = &group.db;
+            let mk = |tid: TraceId, name: &str, start_ns: u64, tag: Option<&str>| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    user_id: "u-ret".into(),
+                    name: name.into(),
+                    start_ns,
+                    end_ns: start_ns + 1_000,
+                    ..Span::default()
+                };
+                if let Some(t) = tag {
+                    sp.attributes
+                        .insert("retention_tag".into(), JsonValue::String(t.into()));
+                }
+                sp
+            };
+            // Seg 1 (branch-pinned): fully expired at t0 + 1000s (expire_after_secs = 600).
+            db.ingest_span(mk(trace_full_exp, "full_exp", t0, None))?;
+            db.flush()?;
+            // Seg 2 (branch-pinned): mixed segment whose zonemap max_start_ns is past default
+            // 600s expiry at t0 + 1000s, holding one unprotected span (`mix_exp`) and one
+            // `legal_hold`-protected span (`mix_fresh`, protected until t0 + 3600s).
+            db.ingest_spans(vec![
+                mk(trace_mix_exp, "mix_exp", t0, None),
+                mk(trace_mix_fresh, "mix_fresh", t0, Some("legal_hold")),
+            ])?;
+            db.flush()?;
+            // Pin Seg 1 and Seg 2 with a branch.
+            db.create_branch("pin_b", None, "default", "pin")?;
+            // Seg 3 (unpinned): rule-protected trace (expires at 3600s, alive at t0 + 1000s).
+            db.ingest_span(mk(trace_rule, "rule_keep", t0, Some("legal_hold")))?;
+            db.flush()?;
+            db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                policy_id: "rest_skew_policy".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(600),
+                keep_eval_scores_forever: true,
+                rules: vec![crate::storage::tiering::RetentionRule {
+                    rule_id: "legal_hold_1h".into(),
+                    match_field: "retention_tag".into(),
+                    match_value: Some("legal_hold".into()),
+                    warm_after_secs: None,
+                    cold_after_secs: None,
+                    tape_after_secs: None,
+                    expire_after_secs: Some(3_600),
+                    never_expire: false,
+                }],
+                created_ns: t0,
+            })?;
+            Ok((dir, group))
+        };
+
+        let make_rest_entry = |index: u64, op_name: &str, apply_level: u32, stamp_ns: u64| {
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/admin/retention".into(),
+                query: String::new(),
+                body_b64: String::new(),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin.clone()),
+            };
+            let mut value = cmd.to_json();
+            if let JsonValue::Object(fields) = &mut value {
+                fields.insert("op".into(), JsonValue::String(op_name.into()));
+                fields.insert("purge_floor_ns".into(), JsonValue::Int(stamp_ns as i64));
+                fields.insert(
+                    crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(),
+                    JsonValue::Int(i64::from(apply_level)),
+                );
+            }
+            RaftLogEntry {
+                index,
+                term: 1,
+                command: value.to_canonical_string().into_bytes(),
+            }
+        };
+
+        // 2a. Unstamped level-2 REST entry (and stamped-with-0 entry) MUST be refused
+        //     deterministically on every replica with HTTP 400 and ZERO spans expired.
+        let (dir_a, rep_a) = seed_replica("rest_ret_rep_a")?;
+        let (dir_b, rep_b) = seed_replica("rest_ret_rep_b")?;
+        for (idx_e, entry) in [
+            (
+                1u64,
+                make_rest_entry(
+                    1,
+                    "apply_local_http_write",
+                    LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+                    t0 + 1_000 * SEC,
+                ),
+            ),
+            (
+                2u64,
+                make_rest_entry(
+                    2,
+                    APPLY_LOCAL_HTTP_WRITE_AT_OP,
+                    LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+                    0,
+                ),
+            ),
+        ] {
+            for (name, rep) in [("A", &rep_a), ("B", &rep_b)] {
+                let out = rep.apply_single_entry(&entry, false)?;
+                assert!(
+                    out.apply_error.is_none(),
+                    "replica {name} entry {idx_e} must record deterministic HTTP 400 without halting"
+                );
+                let (status, body) = out
+                    .http_response
+                    .as_ref()
+                    .expect("HTTP response recorded on replica");
+                assert_eq!(
+                    *status,
+                    400,
+                    "replica {name} entry {idx_e}: {}",
+                    String::from_utf8_lossy(body)
+                );
+                let cnt = rep.db.query("SELECT COUNT(*) FROM spans")?.rows[0][0].as_i64();
+                assert_eq!(
+                    cnt,
+                    Some(4),
+                    "replica {name} entry {idx_e} must expire zero spans on refused entry"
+                );
+            }
+        }
+
+        // 2b. Stamped level-2 REST entry at `t0 + 1000s` applied on both replicas (separated
+        //     in wall-clock time; wall-clock `now` is years past `t0 + 3600s`): BOTH replicas
+        //     produce identical main rows (`mix_fresh`, `rule_keep`), identical branch rows, and
+        //     identical retention JSON counters.
+        let stamped_entry = make_rest_entry(
+            3,
+            APPLY_LOCAL_HTTP_WRITE_AT_OP,
+            LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+            t0 + 1_000 * SEC,
+        );
+        let out_a = rep_a.apply_single_entry(&stamped_entry, false)?;
+        std::thread::sleep(Duration::from_millis(25));
+        let out_b = rep_b.apply_single_entry(&stamped_entry, false)?;
+        let (st_a, body_a) = out_a.http_response.as_ref().expect("A response");
+        let (st_b, body_b) = out_b.http_response.as_ref().expect("B response");
+        assert_eq!(*st_a, 200, "{}", String::from_utf8_lossy(body_a));
+        assert_eq!(*st_b, 200, "{}", String::from_utf8_lossy(body_b));
+        let json_a = json::parse(std::str::from_utf8(body_a).unwrap()).unwrap();
+        let json_b = json::parse(std::str::from_utf8(body_b).unwrap()).unwrap();
+        assert_eq!(
+            json_a.get("pinned_expired_segments").and_then(|v| v.as_i64()),
+            Some(2),
+            "{json_a}"
+        );
+        assert_eq!(
+            json_a.get("expired_spans").and_then(|v| v.as_i64()),
+            Some(2),
+            "{json_a}"
+        );
+        assert_eq!(
+            json_a.get("protected_spans").and_then(|v| v.as_i64()),
+            Some(2),
+            "{json_a}"
+        );
+        assert_eq!(
+            json_a.get("pinned_expired_segments"),
+            json_b.get("pinned_expired_segments")
+        );
+        assert_eq!(json_a.get("expired_spans"), json_b.get("expired_spans"));
+        assert_eq!(json_a.get("protected_spans"), json_b.get("protected_spans"));
+
+        let visible_names = |db: &TrajectDb| -> Vec<String> {
+            let mut names: Vec<String> = db
+                .query("SELECT name FROM spans")
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter_map(|r| r[0].as_str().map(str::to_string))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            visible_names(&rep_a.db),
+            vec!["mix_fresh".to_string(), "rule_keep".to_string()]
+        );
+        assert_eq!(visible_names(&rep_a.db), visible_names(&rep_b.db));
+
+        // 2c. A later stamped level-2 REST entry at `t0 + 5000s` (past BOTH `mix_fresh` and
+        //     `legal_hold_1h` 3600s rule TTL) expires the remaining spans identically on both.
+        let stamped_later = make_rest_entry(
+            4,
+            APPLY_LOCAL_HTTP_WRITE_AT_OP,
+            LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+            t0 + 5_000 * SEC,
+        );
+        let out_a2 = rep_a.apply_single_entry(&stamped_later, false)?;
+        let out_b2 = rep_b.apply_single_entry(&stamped_later, false)?;
+        assert_eq!(out_a2.http_response.as_ref().map(|(s, _)| *s), Some(200));
+        assert_eq!(out_b2.http_response.as_ref().map(|(s, _)| *s), Some(200));
+        assert!(visible_names(&rep_a.db).is_empty());
+        assert!(visible_names(&rep_b.db).is_empty());
+
+        // 3. Level-1 unstamped legacy REST entry keeps earlier local-clock behavior (HTTP 200,
+        //    skips pinned segments per level-1 gate, expires unpinned `rule_keep` via local clock).
+        let (dir_l1, rep_l1) = seed_replica("rest_ret_rep_l1")?;
+        let legacy_l1 = make_rest_entry(
+            1,
+            "apply_local_http_write",
+            APPLY_LEVEL_MIN,
+            t0 + 1_000 * SEC,
+        );
+        let out_l1 = rep_l1.apply_single_entry(&legacy_l1, false)?;
+        let (st_l1, body_l1) = out_l1.http_response.as_ref().expect("L1 response");
+        assert_eq!(*st_l1, 200, "{}", String::from_utf8_lossy(body_l1));
+        assert_eq!(
+            visible_names(&rep_l1.db),
+            vec![
+                "full_exp".to_string(),
+                "mix_exp".to_string(),
+                "mix_fresh".to_string(),
+            ],
+            "level-1 legacy unstamped REST entry skips pinned segments and uses local clock on unpinned segments"
+        );
+
+        drop(rep_a);
+        drop(rep_b);
+        drop(rep_l1);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+        let _ = fs::remove_dir_all(&dir_l1);
+        Ok(())
+    }
+
     /// A replica whose applied index is rewound to before a compaction entry (10) and a later
     /// insert of an already expired row (11), and that applies both again, ends with the rows
     /// of a replica that applied them once: the second pass of entry 10 does not expire the
@@ -34041,6 +34630,7 @@ mod tests {
                 "/api/v1/query",
                 "",
                 br#"{"query":"INSERT INTO t308 (id, vals) VALUES (4, 'abc')"}"#,
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
             ),
             "proposed HTTP SQL write",
         );
@@ -34051,6 +34641,7 @@ mod tests {
                 "/",
                 "",
                 b"INSERT INTO t308 FORMAT JSONEachRow\n{\"id\":5,\"vals\":\"abc\"}\n",
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
             ),
             "proposed JSONEachRow write",
         );
@@ -34060,6 +34651,7 @@ mod tests {
             "/",
             "",
             b"INSERT INTO t308 FORMAT JSONEachRow\n{\"id\":5,\"vals\":[1,2],\"note\":\"abc\"}\n",
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
         )
         .expect("a JSON array passes the proposal check");
         let mut rows_ok = BTreeMap::new();
@@ -34124,6 +34716,7 @@ mod tests {
                 "/api/v1/query",
                 "",
                 br#"{"query":"UPDATE t238 SET embedding = [1, 2, 3] WHERE id = 1"}"#,
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
             ),
             "proposed HTTP SQL update",
         );
@@ -34136,6 +34729,7 @@ mod tests {
                 "/api/v1/admin/migrations/record",
                 "",
                 body.as_bytes(),
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
             )
         };
         expect_dimension_error(
@@ -34577,6 +35171,7 @@ mod tests {
             "/api/v1/query",
             "",
             br#"{"query":"ALTER TABLE tuv UPDATE embedding = vals WHERE id = 1"}"#,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
         )?;
         assert!(http.is_some(), "a replicated HTTP SQL write must be judged the same way");
         let migration = unverified_http_write_vector_assignment(
@@ -34585,6 +35180,7 @@ mod tests {
             "/api/v1/admin/migrations/record",
             "",
             br#"{"version":"uv1","statements":["UPDATE tuv SET id = 1 WHERE id = 1","UPDATE tuv SET embedding = vals WHERE id = 1"]}"#,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
         )?;
         assert!(migration.is_some(), "a migration's statements must be judged the same way");
         assert_eq!(log_len(), before, "a refused statement must not reach the log");
@@ -34655,6 +35251,7 @@ mod tests {
                 "/api/v1/admin/migrations/record",
                 "",
                 body.as_bytes(),
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
             )
         };
         let unverified = |statements: &[&str], needle: &str| match judge(statements) {
@@ -34728,6 +35325,7 @@ mod tests {
                 "/api/v1/admin/migrations/record",
                 "",
                 body.as_bytes(),
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
             )
         };
         let expect_isnull_refused = |res: Result<()>, what: &str| match res {
@@ -41349,6 +41947,268 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// At `LEVEL_NESTED_MIGRATION_COMMENTS` (level 2), leader-side migration SQL readers must use
+    /// the same nested-comment splitter as level-2 replicas:
+    /// 1. `/* a /* b */ c */ APPLY RETENTION` (and `OPTIMIZE TABLE ... FINAL`) gets the stamped
+    ///    compaction op (`apply_local_http_write_at`) and leader timestamp (`purge_floor_ns`).
+    /// 2. `/* a /* b */ c */ DELETE ...` (correlated subquery) is refused before the Raft log.
+    /// 3. `/* a /* b */ c */` before a `media_tracks` read from a masked admin role is refused
+    ///    before the Raft log.
+    /// 4. An unclosed nested block comment is refused before the Raft log.
+    ///
+    /// Below level 2 (level 1), flat splitting is preserved.
+    #[test]
+    fn level_2_migration_sql_leader_readers_match_nested_comment_splitter() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_NESTED_MIGRATION_COMMENTS};
+        use crate::security::{RlsPolicy, RoleDef};
+
+        let token = "level2-mig-admin-token";
+        let (dir, db, leader) = elected_leader_with_admin_key("level2_mig_readers", token);
+        db.query("CREATE TABLE ev (k Int64, v String) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE a (k Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query(
+            "CREATE TABLE cdc (id Int64, ver UInt64, is_deleted UInt8) \
+             ENGINE = ReplacingMergeTree(ver, is_deleted) ORDER BY id",
+        )
+        .unwrap();
+        // Scoped admin role with an RLS policy on `spans` so `caller_masks_media_track_stats` is
+        // true while the role is still authorized to call `/api/v1/admin/migrations/record`.
+        let scoped_token = "level2-mig-scoped-admin-token";
+        db.create_role(RoleDef {
+            role_name: "scoped_mig_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some(scoped_token.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_scoped_mig_admin_spans".into(),
+            role_name: "scoped_mig_admin".into(),
+            table_name: "spans".into(),
+            filter_column: "project_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let propose = |cmd: MultiRaftCmd| {
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.last_catalog_change_index = rt.persisted_applied_index;
+            }
+            leader.propose_cmd_local(cmd, None)
+        };
+        let mig_sql = |tok: &str, version: &str, sql: &str| {
+            let mut body = BTreeMap::new();
+            body.insert("version".into(), JsonValue::String(version.into()));
+            body.insert("sql".into(), JsonValue::String(sql.into()));
+            admin_http_post(
+                tok,
+                "/api/v1/admin/migrations/record",
+                &JsonValue::Object(body).to_canonical_string(),
+            )
+        };
+
+        // --- Level 2 active on leader ---
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = LEVEL_NESTED_MIGRATION_COMMENTS;
+        }
+
+        // 1. Nested-comment prefix before APPLY RETENTION and OPTIMIZE TABLE ... FINAL gets
+        //    the stamped compaction op + leader timestamp (`purge_floor_ns > 0`).
+        for (ver, sql) in [
+            ("v_ret_l2", "/* a /* b */ c */ APPLY RETENTION"),
+            ("v_opt_l2", "/* a /* b */ c */ OPTIMIZE TABLE cdc FINAL"),
+            ("v_inline_l2", "APPLY /* a /* b */ c */ RETENTION"),
+        ] {
+            let (idx, _, _) = propose(mig_sql(token, ver, sql)).unwrap().unwrap();
+            let (op, floor, stamped) = proposed_envelope_at(&leader, idx);
+            assert_eq!(op, APPLY_LOCAL_HTTP_WRITE_AT_OP, "{ver}: {sql}");
+            assert!(stamped, "{ver}: compaction stamp must be set at level 2");
+            assert!(
+                floor.is_some_and(|f| f > 0),
+                "{ver}: leader timestamp must be stamped on entry"
+            );
+        }
+
+        // 2. Nested-comment prefix before a correlated DELETE is refused BEFORE the Raft log.
+        let correlated_sql =
+            "/* a /* b */ c */ DELETE FROM ev WHERE EXISTS (SELECT 1 FROM a WHERE a.k = ev.k)";
+        let before_log = leader.status().unwrap().log_len;
+        let err = propose(mig_sql(token, "v_corr_l2", correlated_sql)).unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(ref m) if m.to_ascii_lowercase().contains("correlated")),
+            "expected correlated DML refusal before log, got: {err:?}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            before_log,
+            "refused correlated DELETE migration must not enter the Raft log"
+        );
+        // Uncorrelated twin with nested comment prefix is accepted.
+        let uncorrelated_sql = "/* a /* b */ c */ DELETE FROM ev WHERE k IN (SELECT k FROM a)";
+        let (idx, _, _) = propose(mig_sql(token, "v_uncorr_l2", uncorrelated_sql))
+            .unwrap()
+            .unwrap();
+        assert!(idx > 0);
+        assert!(leader.status().unwrap().log_len > before_log);
+
+        // 3. Nested-comment prefix before a `media_tracks` read is caught by the masked
+        //    storage-statistics guard BEFORE the Raft log.
+        let media_tracks_sql =
+            "/* a /* b */ c */ CREATE MATERIALIZED VIEW mv_mt_l2 AS SELECT track_id, dedup_chunks FROM media_tracks";
+        let before_mt = leader.status().unwrap().log_len;
+        let err = propose(mig_sql(scoped_token, "v_mt_l2", media_tracks_sql)).unwrap_err();
+        assert!(
+            matches!(err, DbError::PermissionDenied(ref m) if m.contains("media_tracks")),
+            "expected masked media_tracks refusal before log, got: {err:?}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            before_mt,
+            "refused media_tracks migration must not enter the Raft log"
+        );
+
+        // 4. Unclosed nested block comment and unparseable statements are refused BEFORE the Raft log.
+        let before_unclosed = leader.status().unwrap().log_len;
+        for (ver, bad_sql) in [
+            ("v_unclosed_1", "/* a /* b */ APPLY RETENTION"),
+            ("v_unclosed_2", "/* a /* b */ SELECT 1"),
+            ("v_glob_l2", "/* logs/*.json */ SELECT 1"),
+        ] {
+            let err = propose(mig_sql(token, ver, bad_sql)).unwrap_err();
+            assert!(
+                matches!(err, DbError::QueryParse(ref m) if m.contains("unterminated block comment")),
+                "{ver}: expected unterminated block comment refusal, got: {err:?}"
+            );
+            assert_eq!(
+                leader.status().unwrap().log_len,
+                before_unclosed,
+                "{ver}: malformed migration must not enter the Raft log"
+            );
+        }
+        let err = propose(mig_sql(
+            token,
+            "v_bad_syntax_l2",
+            "/* a /* b */ c */ SELECT 1; NOT VALID SQL SYNTAX",
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, DbError::QueryParse(_)),
+            "level-2 unparseable migration statement must be refused with QueryParse, got: {err:?}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            before_unclosed,
+            "unparseable level-2 migration must not enter the Raft log"
+        );
+
+        // Unauthorized dictionary read behind a nested block comment is refused at level 2,
+        // and behind an unparseable statement at level 1 is still refused with PermissionDenied.
+        db.query("CREATE TABLE mig_secret_tbl (id UInt64, v String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO mig_secret_tbl VALUES (1, 'top_secret')")
+            .unwrap();
+        db.query(
+            "CREATE DICTIONARY mig_secret_dict (id UInt64, v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'mig_secret_tbl')) LIFETIME(0) LAYOUT(HASHED())",
+        )
+        .unwrap();
+        let dict_limited_token = "level2-mig-dict-limited-token";
+        db.create_role(RoleDef {
+            role_name: "dict_limited_mig_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["ev".to_string()]),
+            api_key: Some(dict_limited_token.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        let err = propose(mig_sql(
+            dict_limited_token,
+            "v_dict_nested_l2",
+            "/* a /* b */ c */ INSERT INTO ev VALUES (1, dictGet('mig_secret_dict', 'v', toUInt64(1)))",
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, DbError::PermissionDenied(_)),
+            "level-2 nested-comment migration referencing denied dict must be refused, got: {err:?}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            before_unclosed,
+            "denied nested-comment dict migration must not enter the Raft log"
+        );
+
+        // 5. Erasure classifier also observes nested-comment migration SQL at level 2.
+        let erasure_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"version":"v_erasure_l2","sql":"/* a /* b */ c */ DELETE USER 'alice'"}"#
+                .to_vec(),
+        };
+        assert!(replicated_request_is_erasure(
+            &erasure_req,
+            LEVEL_NESTED_MIGRATION_COMMENTS
+        ));
+        assert!(!replicated_request_is_erasure(
+            &erasure_req,
+            APPLY_LEVEL_MIN
+        ));
+
+        // --- Level 1 preserves flat splitter behavior ---
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = APPLY_LEVEL_MIN;
+        }
+        // Flat path-glob comment accepted at level 1.
+        let (idx_l1_glob, _, _) =
+            propose(mig_sql(token, "v_glob_l1", "/* logs/*.json */ SELECT 1"))
+                .unwrap()
+                .unwrap();
+        assert!(idx_l1_glob > 0);
+        assert!(leader.status().unwrap().log_len > before_unclosed);
+        // Nested prefix yields unparseable `c */ APPLY RETENTION` at level 1 -> plain op (not stamped).
+        let (idx_l1_ret, _, _) =
+            propose(mig_sql(token, "v_ret_l1", "/* a /* b */ c */ APPLY RETENTION"))
+                .unwrap()
+                .unwrap();
+        let (op_l1, _, stamped_l1) = proposed_envelope_at(&leader, idx_l1_ret);
+        assert_eq!(op_l1, "apply_local_http_write");
+        assert!(!stamped_l1);
+        // Skipping an unparseable piece at level 1 must still refuse any parseable statement in
+        // the same migration that reads an unauthorized dictionary.
+        let before_l1_dict = leader.status().unwrap().log_len;
+        let err = propose(mig_sql(
+            dict_limited_token,
+            "v_dict_after_bad_l1",
+            "NOT VALID SQL SYNTAX; INSERT INTO ev VALUES (2, dictGet('mig_secret_dict', 'v', toUInt64(1)))",
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, DbError::PermissionDenied(_)),
+            "level-1 migration with unparseable prefix + denied dict must still be refused, got: {err:?}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            before_l1_dict,
+            "denied level-1 dict migration must not enter the Raft log"
+        );
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// Routed replication of non-legacy Raft ops, and how the router reads propose refusals.
@@ -45411,6 +46271,25 @@ mod routed_replication_tests {
 
         // 2. Multi-statement migration `sql` script: leader must split statements and refuse
         //    unauthorized dictionary reads and unparseable statements before proposing.
+        //    Wait for the homogeneous 3-node cluster to adopt apply level 2 so strict leader-side
+        //    parse validation runs deterministically.
+        {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let l = wait_leader();
+                if groups[l].apply_level()
+                    >= crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "3-node cluster did not adopt apply level {}",
+                    crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         {
             let l = wait_leader();
             let multi_sql_denied = r#"{"version":"v998_multi_sql","sql":"SELECT 1; INSERT INTO pub_tbl VALUES (99, dictGet('payroll_dict','salary',toUInt64(1)))"}"#;

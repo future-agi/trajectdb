@@ -3939,25 +3939,43 @@ pub(crate) fn compaction_statement_cleanup(stmt: &Statement) -> Option<bool> {
     }
 }
 
-/// Time (Unix nanoseconds) at which `APPLY RETENTION` evaluates the retention policy.
+/// Time (Unix nanoseconds) at which `APPLY RETENTION` (both SQL and REST
+/// `POST /api/v1/admin/retention`) evaluates the retention policy.
 ///
 /// - Applying a stamped Multi-Raft entry: the leader's timestamp from the entry, so every
 ///   replica, and a replay after a restart, judges each segment's age at the same time. An
-///   entry without a timestamp is refused on every replica rather than read against a
+///   entry without a timestamp (`0`) is refused on every replica rather than read against a
 ///   replica's own clock.
-/// - Anywhere else, including legacy `execute_ddl` / `apply_local_http_write` entries, which
-///   earlier builds apply with their own clocks: `None`, this node's clock.
+/// - Applying an unstamped Multi-Raft entry at or above `LEVEL_BRANCH_PINNED_RETENTION_EXPIRY`:
+///   refused deterministically on every replica so level-2 retention outcomes never depend on
+///   node-local clocks.
+/// - Anywhere else (direct single-node calls, or level-1 legacy entries from earlier builds):
+///   `None`, this node's clock.
 ///
 /// Which spans a policy moves or expires still depends on how this node's span segments are
 /// laid out, so the entry's timestamp removes clock differences between replicas, not every
 /// difference.
-fn apply_retention_now_ns() -> Result<Option<u64>> {
+pub(crate) fn apply_retention_now_ns() -> Result<Option<u64>> {
     match crate::cluster::multi_raft::current_raft_apply_compaction_cutoff() {
         Some(0) => Err(DbError::InvalidArgument(
             "APPLY RETENTION was replicated without the leader's timestamp and is not applied"
                 .into(),
         )),
-        cutoff => Ok(cutoff),
+        Some(ts) => Ok(Some(ts)),
+        None => {
+            if crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+                && !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+                )
+            {
+                return Err(DbError::InvalidArgument(
+                    "APPLY RETENTION was replicated without the stamped compaction op and is not \
+                     applied; run it again once every replica is upgraded"
+                        .into(),
+                ));
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -8028,6 +8046,17 @@ pub(crate) fn execute_statement_inner(
                 caller.tenant_scope.as_deref(),
             )?;
             db.dictionaries().invalidate_table_source(&actual_old);
+            if !actual_old.eq_ignore_ascii_case(&new_name) {
+                let _ = db.mv_catalog().reset_custom_source_seq(&actual_old);
+            }
+            if let Some(renamed_max_seq) = db.custom_tables().current_max_write_seq(&new_name) {
+                let renamed_uuid = db.custom_tables().table_uuid(&new_name);
+                let _ = db.mv_catalog().set_custom_source_cursor(
+                    &new_name,
+                    renamed_max_seq,
+                    renamed_uuid,
+                );
+            }
             db.bump_table_idempotency_generation(&actual_old);
             if !old_name.eq_ignore_ascii_case(&actual_old) {
                 db.bump_table_idempotency_generation(&old_name);
@@ -8108,6 +8137,7 @@ pub(crate) fn execute_statement_inner(
                 }
                 if dropped {
                     db.dictionaries().invalidate_table_source(&actual_name);
+                    let _ = db.mv_catalog().reset_custom_source_seq(&actual_name);
                     db.bump_table_idempotency_generation(&actual_name);
                     if !name.eq_ignore_ascii_case(&actual_name) {
                         db.bump_table_idempotency_generation(&name);
@@ -10467,11 +10497,30 @@ pub(crate) fn execute_statement_inner(
             };
             let mut populated_rows = 0usize;
             if !populate {
-                let _ = db.mv_catalog().create_mv_with_status_at_step(
-                    def.clone(),
-                    if_not_exists,
-                    mv_raft_step,
-                )?;
+                let (initial_custom_seq, initial_table_uuid, _cut) =
+                    if let MvSourceTable::Custom(ref tbl) = def.source_table {
+                        let cut = db.mv_catalog().source_cut(&def.source_table, qctx)?;
+                        let actual = resolve_custom_table_name(db, tbl);
+                        let seq = actual
+                            .as_deref()
+                            .and_then(|a| db.custom_tables().current_max_write_seq(a))
+                            .unwrap_or(0);
+                        let uid = actual
+                            .as_deref()
+                            .and_then(|a| db.custom_tables().table_uuid(a));
+                        (Some(seq), uid, Some(cut))
+                    } else {
+                        (None, None, None)
+                    };
+                let _ = db
+                    .mv_catalog()
+                    .create_mv_with_status_at_step_and_custom_cursor(
+                        def.clone(),
+                        if_not_exists,
+                        mv_raft_step,
+                        initial_custom_seq,
+                        initial_table_uuid,
+                    )?;
             } else if !already_exists
                 && let Some(mut build) = db.mv_catalog().begin_population_at_step(
                     def.clone(),
@@ -10599,6 +10648,10 @@ pub(crate) fn execute_statement_inner(
                             let pinned = db.custom_tables().pin_table(&actual);
                             drop(cut);
                             let pinned = pinned?;
+                            build.set_custom_applied_cursor(
+                                pinned.max_write_seq(),
+                                pinned.table_uuid().map(str::to_string),
+                            );
                             let mut rows = pinned.scan_rows(true)?;
                             // Release the pinned files before folding and publishing.
                             drop(pinned);
@@ -10983,12 +11036,20 @@ pub(crate) fn execute_statement_inner(
                     "moved_cold".into(),
                     "moved_tape".into(),
                     "expired".into(),
+                    "pinned_expired_segments".into(),
+                    "pinned_expired_bytes".into(),
                 ],
                 rows: vec![vec![
                     res.get("moved_warm").cloned().unwrap_or(JsonValue::Int(0)),
                     res.get("moved_cold").cloned().unwrap_or(JsonValue::Int(0)),
                     res.get("moved_tape").cloned().unwrap_or(JsonValue::Int(0)),
                     res.get("expired").cloned().unwrap_or(JsonValue::Int(0)),
+                    res.get("pinned_expired_segments")
+                        .cloned()
+                        .unwrap_or(JsonValue::Int(0)),
+                    res.get("pinned_expired_bytes")
+                        .cloned()
+                        .unwrap_or(JsonValue::Int(0)),
                 ]],
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 segments_scanned: 0,
@@ -16417,6 +16478,14 @@ fn execute_custom_table_update(
     )?;
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
+    }
+    if updated > 0 {
+        let update_ranges = db.custom_tables().update_seq_ranges(actual_name);
+        if !update_ranges.is_empty() {
+            let _ = db
+                .mv_catalog()
+                .record_custom_skipped_seq_ranges(actual_name, &update_ranges);
+        }
     }
     Ok(updated)
 }

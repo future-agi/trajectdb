@@ -15739,9 +15739,14 @@ pub fn migration_body_has_refused_lww_full_reconcile(body: &[u8]) -> bool {
     } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
         sqls.push(sql.to_string());
     }
-    sqls.iter()
-        .flat_map(|s| crate::storage::migrations::split_sql_statements(s))
-        .any(|stmt| is_coordinator_refused_lww_full_reconcile(&stmt))
+    sqls.iter().any(|s| {
+        crate::storage::migrations::split_sql_statements(s)
+            .into_iter()
+            .chain(
+                crate::storage::migrations::split_sql_statements_checked(s).unwrap_or_default(),
+            )
+            .any(|stmt| is_coordinator_refused_lww_full_reconcile(&stmt))
+    })
 }
 
 /// `true` for a schema statement: `CREATE`, `ALTER`, `DROP` or `RENAME` of a table, view,
@@ -18762,6 +18767,16 @@ type MigrationRecordPayload = (String, Vec<u8>, Vec<String>, bool, bool);
 fn parse_migration_record_payload(
     body: &[u8],
 ) -> std::result::Result<MigrationRecordPayload, HttpResponse> {
+    parse_migration_record_payload_at(
+        body,
+        crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+    )
+}
+
+fn parse_migration_record_payload_at(
+    body: &[u8],
+    apply_level: u32,
+) -> std::result::Result<MigrationRecordPayload, HttpResponse> {
     let body_str = std::str::from_utf8(body)
         .map_err(|_| HttpResponse::error_json(400, "invalid UTF-8 JSON body"))?;
     let mut val = json::parse(body_str)
@@ -18795,7 +18810,9 @@ fn parse_migration_record_payload(
             }
         }
     } else if let Some(sql) = map.get("sql").and_then(|v| v.as_str()) {
-        stmts = crate::storage::migrations::split_sql_statements(sql);
+        stmts = crate::storage::migrations::split_migration_sql_at(apply_level, sql).map_err(
+            |e| HttpResponse::error_json(400, &format!("migration '{version}' parse failed: {e}")),
+        )?;
     }
     // Optional `down` statements, one per statement: a statement with one is reversible, and its
     // `down` statement is its inverse.
@@ -18992,6 +19009,16 @@ fn build_migration_rollback_payload(version: &str, inverse_sqls: &[String]) -> V
 /// rewritten. It still fails to parse, the shard's rollback is refused before anything runs,
 /// and the shard is left out of `rolled_back_shards`.
 fn migration_qualified_inverse_rewrites(body: &[u8]) -> HashMap<String, String> {
+    migration_qualified_inverse_rewrites_at(
+        body,
+        crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+    )
+}
+
+fn migration_qualified_inverse_rewrites_at(
+    body: &[u8],
+    apply_level: u32,
+) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(text) = std::str::from_utf8(body) else {
         return out;
@@ -19005,7 +19032,7 @@ fn migration_qualified_inverse_rewrites(body: &[u8]) -> HashMap<String, String> 
             .map(str::to_string)
             .collect()
     } else if let Some(sql) = v.get("sql").and_then(|x| x.as_str()) {
-        crate::storage::migrations::split_sql_statements(sql)
+        crate::storage::migrations::split_migration_sql_at(apply_level, sql).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -19434,19 +19461,7 @@ fn broadcast_admin_all_replicas(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let (
-        mig_version,
-        stamped_body_vec,
-        fallback_inverse_sqls,
-        has_irreversible,
-        fallback_irreversible,
-    ) = match parse_migration_record_payload(body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
     let create_candidates = extract_migration_create_table_candidates(body);
-    let qualified_inverse_rewrites = migration_qualified_inverse_rewrites(body);
-    let stamped_body = stamped_body_vec.as_slice();
     // A batch whose statements are reversible only through their `down` statements must not get
     // the CREATE-only fallback rollback on a failing shard that reports no inverses: that would
     // drop its tables without running the `down` statements.
@@ -19480,17 +19495,35 @@ fn broadcast_admin_all_replicas(
         // Every replica applies a replicated migration with its own binary, and a statement that
         // fails on one build can succeed on another. Refuse while any shard, including a
         // single-shard cluster, has replicas that report different binary versions, before any
-        // shard applies anything. All replicas of all shards are probed in parallel.
+        // shard applies anything. All replicas of all shards are probed in parallel, and their
+        // reported apply levels determine whether migration `sql` is split with nested comments.
         let shard_ids: Vec<u32> = shards.iter().map(|(sid, _, _)| *sid).collect();
-        if let Err((sid, detail)) = router.check_shards_binary_versions_uniform(&shard_ids) {
-            return HttpResponse::error_json(
-                503,
-                &format!(
-                    "migration refused during a rolling upgrade: shard {sid} {detail}; \
-                     upgrade every replica to the same release, then retry"
-                ),
-            );
-        }
+        let cluster_apply_level =
+            match router.check_shards_binary_versions_uniform_and_apply_level(&shard_ids) {
+                Ok(lvl) => lvl,
+                Err((sid, detail)) => {
+                    return HttpResponse::error_json(
+                        503,
+                        &format!(
+                            "migration refused during a rolling upgrade: shard {sid} {detail}; \
+                             upgrade every replica to the same release, then retry"
+                        ),
+                    );
+                }
+            };
+        let (
+            mig_version,
+            stamped_body_vec,
+            fallback_inverse_sqls,
+            has_irreversible,
+            fallback_irreversible,
+        ) = match parse_migration_record_payload_at(body, cluster_apply_level) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let qualified_inverse_rewrites =
+            migration_qualified_inverse_rewrites_at(body, cluster_apply_level);
+        let stamped_body = stamped_body_vec.as_slice();
         // Snapshot pre-existing tables per shard before executing reversible CREATE migrations so
         // a shard that fails partway through can safely drop ONLY tables newly created in this run.
         // A shard that already records this version runs nothing (it answers `already_applied`
@@ -19685,6 +19718,19 @@ fn broadcast_admin_all_replicas(
         hints.insert_into(&mut m);
         return HttpResponse::json(first_err_status, JsonValue::Object(m).to_canonical_string());
     }
+
+    let (
+        mig_version,
+        stamped_body_vec,
+        fallback_inverse_sqls,
+        has_irreversible,
+        fallback_irreversible,
+    ) = match parse_migration_record_payload(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let qualified_inverse_rewrites = migration_qualified_inverse_rewrites(body);
+    let stamped_body = stamped_body_vec.as_slice();
 
     let endpoints: Vec<(u32, String)> = {
         let Ok(ring) = state.ring.read() else {
@@ -20632,7 +20678,11 @@ fn central_migration_value_check(
             .collect()
     } else {
         let sql = parsed.get("sql").and_then(|v| v.as_str())?;
-        crate::storage::migrations::split_sql_statements(sql)
+        crate::storage::migrations::split_migration_sql_at(
+            crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+            sql,
+        )
+        .ok()?
     };
     let mut stmts = Vec::with_capacity(sqls.len());
     for sql in &sqls {
@@ -46082,6 +46132,180 @@ mod tests {
         );
         assert!(m.target_ring.all_shards().iter().any(|s| s.shard_id == 3));
         drop(coord);
+    }
+
+    /// The coordinator parses migration `sql` with the level-aware splitter so nested block
+    /// comments accepted by level-2 shards (and standalone replicas) are accepted at the
+    /// coordinator instead of returning HTTP 400, while level-1 shards retain flat comment
+    /// splitting and unclosed nested comments return HTTP 400 at level 2.
+    #[test]
+    fn test_parse_migration_record_payload_accepts_nested_comments_at_level_2() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_NESTED_MIGRATION_COMMENTS};
+
+        let nested_body = br#"{"version":"v_nested_1","sql":"/* a /* b */ c */ CREATE TABLE t_nested (id Int64) ENGINE=MergeTree ORDER BY id; /* outer /* inner */ tail */ APPLY RETENTION"}"#;
+        let (ver, _, inverses, irreversible, _) = parse_migration_record_payload(nested_body)
+            .expect("level-2 nested comment body must be accepted");
+        assert_eq!(ver, "v_nested_1");
+        assert!(irreversible, "APPLY RETENTION is irreversible");
+        assert_eq!(inverses, vec!["DROP TABLE IF EXISTS `t_nested`".to_string()]);
+
+        // Unclosed nested comment is rejected at level 2 with HTTP 400.
+        let unclosed_body = br#"{"version":"v_nested_bad","sql":"/* a /* b */ SELECT 1"}"#;
+        let err = parse_migration_record_payload(unclosed_body).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(
+            String::from_utf8_lossy(&err.body).contains("unterminated block comment"),
+            "{}",
+            String::from_utf8_lossy(&err.body)
+        );
+
+        // Below LEVEL_NESTED_MIGRATION_COMMENTS (level 1), flat splitting is preserved:
+        // a flat path-glob comment is accepted, while a nested comment prefix fails to parse.
+        let glob_body = br#"{"version":"v_flat_glob","sql":"/* logs/*.json */ CREATE TABLE t_flat (id Int64) ENGINE=MergeTree ORDER BY id"}"#;
+        let (flat_ver, _, flat_inverses, _, _) =
+            parse_migration_record_payload_at(glob_body, APPLY_LEVEL_MIN)
+                .expect("level-1 flat path-glob comment must remain accepted");
+        assert_eq!(flat_ver, "v_flat_glob");
+        assert_eq!(
+            flat_inverses,
+            vec!["DROP TABLE IF EXISTS `t_flat`".to_string()]
+        );
+        let err_l1 = parse_migration_record_payload_at(nested_body, APPLY_LEVEL_MIN).unwrap_err();
+        assert_eq!(err_l1.status, 400);
+        let err_l2_glob =
+            parse_migration_record_payload_at(glob_body, LEVEL_NESTED_MIGRATION_COMMENTS)
+                .unwrap_err();
+        assert_eq!(err_l2_glob.status, 400);
+
+        // Qualified inverse rewrites and LWW full-reconcile refusal also recognize nested comments.
+        let qualified_nested = br#"{"version":"vq_nested","sql":"/* a /* b */ c */ CREATE VIEW default.v_nested AS SELECT count() AS n FROM spans;"}"#;
+        let rewrites = migration_qualified_inverse_rewrites(qualified_nested);
+        assert_eq!(
+            rewrites
+                .get("DROP VIEW IF EXISTS `default.v_nested`")
+                .map(String::as_str),
+            Some("DROP VIEW IF EXISTS `default`.`v_nested`")
+        );
+        assert!(migration_body_has_refused_lww_full_reconcile(
+            br#"{"version":"vlww_nested","sql":"/* a /* b */ c */ OPTIMIZE TABLE spans FINAL"}"#
+        ));
+        assert!(migration_body_has_refused_lww_full_reconcile(
+            br#"{"version":"vlww_dashdash","sql":"/* off: /* old */ OPTIMIZE TABLE spans FINAL;\n-- */\nSELECT 1"}"#
+        ));
+        assert!(!migration_body_has_refused_lww_full_reconcile(
+            br#"{"version":"vlww_clean","sql":"/* a /* b */ c */ SELECT 1"}"#
+        ));
+    }
+
+    /// Through a Multi-Raft coordinator, a migration `sql` body with nested block comments is
+    /// accepted and forwarded to shards reporting `apply_level: 2`, while a cluster still at
+    /// `apply_level: 1` refuses it at the coordinator with HTTP 400 before proposing.
+    #[test]
+    fn test_multiraft_coordinator_accepts_nested_comment_migration_at_level_2() {
+        let nested_body = br#"{"version":"v_mr_nested","sql":"/* a /* b */ c */ CREATE TABLE t_mr_nested (id Int64) ENGINE=MergeTree ORDER BY id"}"#;
+
+        // Level-2 shard: coordinator probes `/status`, sees apply_level=2, parses with nested
+        // splitter, and forwards `/propose` to the shard instead of returning HTTP 400.
+        let proto = crate::cluster::multi_raft::ROUTED_REPLICATION_PROTOCOL_VERSION;
+        let status_l2 = format!(
+            r#"{{"shard_id":0,"node_id":1,"role":"LEADER","current_term":1,"leader_id":1,"protocol_version":{proto},"binary_version":"9.9.2","apply_level":2,"supported_ops":["apply_local_http_write","apply_local_http_write_at"]}}"#
+        );
+        let (addr_l2, seen_l2) = spawn_recording_json_http(status_l2);
+        let mut replicas_l2 = HashMap::new();
+        replicas_l2.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{addr_l2}"),
+                addr_l2.clone(),
+            )],
+        );
+        let router_l2 = Arc::new(ShardLeaderRouter::with_replicas(
+            replicas_l2,
+            None,
+            "localhost",
+        ));
+        let mut ring_l2 = ConsistentHashRing::new(64);
+        ring_l2.add_shard(0, vec![format!("http://{addr_l2}")]);
+        let coord_l2 = spawn_coordinator_with_config(
+            ring_l2,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_l2),
+        )
+        .unwrap();
+        let resp_l2 = broadcast_admin_all_replicas(
+            coord_l2.state(),
+            "/api/v1/admin/migrations/record",
+            nested_body,
+            &[],
+        );
+        assert_ne!(
+            resp_l2.status,
+            400,
+            "level-2 coordinator must not reject nested-comment migration with 400: {}",
+            String::from_utf8_lossy(&resp_l2.body)
+        );
+        assert!(
+            seen_l2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("/propose")),
+            "level-2 coordinator must forward nested-comment migration to shard propose: {:?}",
+            seen_l2.lock().unwrap()
+        );
+        drop(coord_l2);
+
+        // Level-1 shard: coordinator sees apply_level=1, splits flat, and refuses with 400
+        // before proposing.
+        let status_l1 = format!(
+            r#"{{"shard_id":0,"node_id":1,"role":"LEADER","current_term":1,"leader_id":1,"protocol_version":{proto},"binary_version":"9.9.2","apply_level":1,"supported_ops":["apply_local_http_write","apply_local_http_write_at"]}}"#
+        );
+        let (addr_l1, seen_l1) = spawn_recording_json_http(status_l1);
+        let mut replicas_l1 = HashMap::new();
+        replicas_l1.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{addr_l1}"),
+                addr_l1.clone(),
+            )],
+        );
+        let router_l1 = Arc::new(ShardLeaderRouter::with_replicas(
+            replicas_l1,
+            None,
+            "localhost",
+        ));
+        let mut ring_l1 = ConsistentHashRing::new(64);
+        ring_l1.add_shard(0, vec![format!("http://{addr_l1}")]);
+        let coord_l1 = spawn_coordinator_with_config(
+            ring_l1,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_l1),
+        )
+        .unwrap();
+        let resp_l1 = broadcast_admin_all_replicas(
+            coord_l1.state(),
+            "/api/v1/admin/migrations/record",
+            nested_body,
+            &[],
+        );
+        assert_eq!(
+            resp_l1.status,
+            400,
+            "level-1 coordinator must refuse nested-comment migration with 400: {}",
+            String::from_utf8_lossy(&resp_l1.body)
+        );
+        assert!(
+            !seen_l1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("/propose")),
+            "level-1 coordinator must refuse before proposing: {:?}",
+            seen_l1.lock().unwrap()
+        );
+        drop(coord_l1);
     }
 }
 

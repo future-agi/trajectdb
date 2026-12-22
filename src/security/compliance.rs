@@ -192,6 +192,21 @@ fn require_bool_field(obj: &BTreeMap<String, JsonValue>, field: &str, ctx: &str)
         .ok_or_else(|| DbError::InvalidArgument(format!("{ctx} missing boolean '{field}'")))
 }
 
+fn reject_unknown_fields(
+    obj: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+    ctx: &str,
+) -> Result<()> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(DbError::InvalidArgument(format!(
+                "{ctx} contains unexpected unsigned field '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 // ── POST Report Data Types ───────────────────────────────────────────────────────────────────────
 
 /// Per-primitive execution result recorded inside [`CryptoSelfTestReport`].
@@ -227,6 +242,18 @@ impl CryptoPrimitiveTestResult {
         let obj = v.as_object().ok_or_else(|| {
             DbError::InvalidArgument("CryptoPrimitiveTestResult must be JSON object".into())
         })?;
+        reject_unknown_fields(
+            obj,
+            &[
+                "primitive_id",
+                "standard",
+                "passed",
+                "kat_checks",
+                "elapsed_us",
+                "kat_digest_hex",
+            ],
+            "crypto_self_test.primitives[]",
+        )?;
         let primitive_id = require_bounded_str(obj, "primitive_id", "primitive_result")?.to_string();
         let standard = require_bounded_str(obj, "standard", "primitive_result")?.to_string();
         let passed = require_bool_field(obj, "passed", "primitive_result")?;
@@ -346,6 +373,20 @@ impl CryptoSelfTestReport {
         let obj = v.as_object().ok_or_else(|| {
             DbError::InvalidArgument("CryptoSelfTestReport must be JSON object".into())
         })?;
+        reject_unknown_fields(
+            obj,
+            &[
+                "schema_version",
+                "all_passed",
+                "passed_count",
+                "total_count",
+                "total_elapsed_us",
+                "executed_at_ns",
+                "primitives",
+                "report_digest",
+            ],
+            "crypto_self_test",
+        )?;
         let schema_version =
             require_bounded_str(obj, "schema_version", "crypto_self_test")?.to_string();
         let all_passed = require_bool_field(obj, "all_passed", "crypto_self_test")?;
@@ -1666,6 +1707,21 @@ impl SecurityPostureSnapshot {
         let obj = v.as_object().ok_or_else(|| {
             DbError::InvalidArgument("SecurityPostureSnapshot must be JSON object".into())
         })?;
+        reject_unknown_fields(
+            obj,
+            &[
+                "tde_enabled",
+                "pq_tls_enabled",
+                "kms_provider_kind",
+                "tee_attestation_verified",
+                "audit_chain_head_hash",
+                "audit_entries_count",
+                "rls_enabled",
+                "geo_residency_policies_count",
+                "active_key_versions",
+            ],
+            "security_posture",
+        )?;
         let tde_enabled = require_bool_field(obj, "tde_enabled", "security_posture")?;
         let pq_tls_enabled = require_bool_field(obj, "pq_tls_enabled", "security_posture")?;
         let kms_provider_kind =
@@ -1748,6 +1804,11 @@ impl ComplianceControlAssessment {
         let obj = v.as_object().ok_or_else(|| {
             DbError::InvalidArgument("ComplianceControlAssessment must be JSON object".into())
         })?;
+        reject_unknown_fields(
+            obj,
+            &["framework", "control_id", "title", "status", "evidence"],
+            "controls[]",
+        )?;
         Ok(Self {
             framework: require_bounded_str(obj, "framework", "control")?.to_string(),
             control_id: require_bounded_str(obj, "control_id", "control")?.to_string(),
@@ -2024,6 +2085,46 @@ impl ComplianceEvidenceBundle {
             }
             None
         };
+        if bundle_version == LEGACY_COMPLIANCE_BUNDLE_VERSION {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "bundle_version",
+                    "bundle_id",
+                    "generated_at_ns",
+                    "trajectdb_version",
+                    "external_crypto_cves",
+                    "pure_rust_crypto_primitives",
+                    "pq_suites_enabled",
+                    "crypto_self_test",
+                    "security_posture",
+                    "controls",
+                    "bundle_digest",
+                    "signer_key_id",
+                    "signature",
+                ],
+                "compliance_bundle",
+            )?;
+        } else {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "bundle_version",
+                    "bundle_id",
+                    "generated_at_ns",
+                    "trajectdb_version",
+                    "pure_rust_crypto_primitives",
+                    "pq_suites_enabled",
+                    "crypto_self_test",
+                    "security_posture",
+                    "controls",
+                    "bundle_digest",
+                    "signer_key_id",
+                    "signature",
+                ],
+                "compliance_bundle",
+            )?;
+        }
         let pure_rust_crypto_primitives =
             require_u64_field(obj, "pure_rust_crypto_primitives", "compliance_bundle")? as usize;
 
@@ -2246,6 +2347,94 @@ pub fn verify_compliance_bundle_json(
 ) -> Result<bool> {
     let bundle = ComplianceEvidenceBundle::from_json(bundle_json)?;
     verify_compliance_bundle(&bundle, public_key)
+}
+
+/// Signature scheme label included in `/api/v1/security/compliance-report` envelopes.
+pub const COMPLIANCE_SIGNATURE_SCHEME: &str = "ML-DSA-65+Ed25519";
+
+/// Build the canonical unsigned top-level summary fields of a `/api/v1/security/compliance-report`
+/// HTTP envelope from a verified [`ComplianceEvidenceBundle`].
+pub fn canonical_compliance_envelope_fields(
+    bundle: &ComplianceEvidenceBundle,
+) -> BTreeMap<String, JsonValue> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "all_passed".into(),
+        JsonValue::Bool(bundle.crypto_self_test.all_passed),
+    );
+    m.insert(
+        "primitives_tested".into(),
+        JsonValue::Int(bundle.crypto_self_test.total_count as i64),
+    );
+    m.insert(
+        "passed_count".into(),
+        JsonValue::Int(bundle.crypto_self_test.passed_count as i64),
+    );
+    m.insert(
+        "elapsed_us".into(),
+        JsonValue::Int(bundle.crypto_self_test.total_elapsed_us as i64),
+    );
+    m.insert(
+        "report_digest".into(),
+        JsonValue::String(bundle.crypto_self_test.report_digest.clone()),
+    );
+    m.insert("bundle_id".into(), JsonValue::String(bundle.bundle_id.clone()));
+    m.insert(
+        "bundle_digest".into(),
+        JsonValue::String(bundle.bundle_digest.clone()),
+    );
+    m.insert(
+        "signer_key_id".into(),
+        JsonValue::String(bundle.signer_key_id.clone()),
+    );
+    m.insert(
+        "signature_scheme".into(),
+        JsonValue::String(COMPLIANCE_SIGNATURE_SCHEME.into()),
+    );
+    m.insert(
+        "controls_count".into(),
+        JsonValue::Int(bundle.controls.len() as i64),
+    );
+    m
+}
+
+/// Validate every unsigned top-level field of a `/api/v1/security/compliance-report` envelope
+/// against the parsed [`ComplianceEvidenceBundle`]. Rejects any unexpected or mismatched
+/// top-level field fail-closed.
+pub fn validate_compliance_envelope_fields(
+    envelope: &JsonValue,
+    bundle: &ComplianceEvidenceBundle,
+) -> Result<JsonValue> {
+    let JsonValue::Object(map) = envelope else {
+        return Err(DbError::InvalidArgument(
+            "compliance verification failed: envelope must be a JSON object".into(),
+        ));
+    };
+    if !map.contains_key("bundle") {
+        return Err(DbError::InvalidArgument(
+            "compliance verification failed: envelope missing signed 'bundle' object".into(),
+        ));
+    }
+    let mut expected = canonical_compliance_envelope_fields(bundle);
+    for (k, v) in map {
+        if k == "bundle" {
+            continue;
+        }
+        let Some(exp) = expected.get(k) else {
+            return Err(DbError::InvalidArgument(format!(
+                "compliance verification failed: unexpected unsigned top-level envelope field '{k}'"
+            )));
+        };
+        if v != exp {
+            return Err(DbError::InvalidArgument(format!(
+                "compliance verification failed: unsigned top-level envelope field '{k}' does not match verified signed bundle (envelope={}, signed_bundle={})",
+                v.to_canonical_string(),
+                exp.to_canonical_string()
+            )));
+        }
+    }
+    expected.insert("bundle".into(), bundle.to_json_value());
+    Ok(JsonValue::Object(expected))
 }
 
 #[cfg(test)]

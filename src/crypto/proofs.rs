@@ -247,6 +247,13 @@ impl HybridPqSignature {
         let obj = v.as_object().ok_or_else(|| {
             DbError::InvalidArgument("HybridPqSignature JSON must be an object".into())
         })?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "version" | "ed25519_sig" | "mldsa65_sig") {
+                return Err(DbError::InvalidArgument(format!(
+                    "hybrid_pq_signature contains unexpected unsigned field '{key}'"
+                )));
+            }
+        }
         let ver = require_bounded_str(obj, "version", "hybrid_pq_signature")?;
         if ver != HYBRID_PQ_SIG_VERSION {
             return Err(DbError::InvalidArgument(format!(

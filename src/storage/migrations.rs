@@ -681,15 +681,175 @@ pub fn discover_migrations(dir: &Path) -> Result<Vec<DiscoveredMigration>> {
     Ok(out)
 }
 
-/// Split a multi-statement SQL script into individual non-empty executable statements.
+/// Skip a `/* ... */` block comment starting at `bytes[start..start+2] == b"/*"`,
+/// tracking nested `/* ... */` depth. Returns `(next_index, terminated, had_nesting)`.
+fn skip_nested_block_comment(bytes: &[u8], start: usize) -> (usize, bool, bool) {
+    let len = bytes.len();
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    let mut had_nesting = false;
+    while i < len && depth > 0 {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            had_nesting = true;
+            i += 2;
+        } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (i, depth == 0, had_nesting)
+}
+
+/// Split a multi-statement migration SQL script into individual non-empty executable statements,
+/// tracking ClickHouse-compatible nested `/* ... */` block-comment depth and returning a parse
+/// error before any statement executes if any block comment is unterminated.
 ///
 /// Correctly handles:
 /// - `-- ...` single-line comments (including comments at EOF without newline)
-/// - `/* ... */` multi-line block comments
+/// - `/* ... */` multi-line and nested block comments (inline nested comments within a statement
+///   are normalized to a single space so downstream single-statement lexing remains consistent)
 /// - Single-quoted `'...'`, double-quoted `"..."`, and backtick-quoted `` `...` ``
 ///   literals/identifiers with both doubled (`''`, `""`, `` `` ``) and backslash
 ///   (`\'`, `\"`, `\\`) escape sequences
 /// - Empty or comment-only statements (stripped cleanly).
+pub fn split_sql_statements_checked(sql: &str) -> Result<Vec<String>> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut statements = Vec::new();
+    let mut i = 0usize;
+    let mut cur = String::new();
+    let mut has_code = false;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Skip leading whitespace / comments before a statement starts so returned
+        // statements begin cleanly at the first SQL token rather than file header comments.
+        if !has_code {
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                let (next_i, terminated, _) = skip_nested_block_comment(bytes, i);
+                if !terminated {
+                    return Err(DbError::QueryParse("unterminated block comment".into()));
+                }
+                i = next_i;
+                continue;
+            }
+            if b == b';' {
+                i += 1;
+                continue;
+            }
+            has_code = true;
+        }
+
+        // Inside a statement: handle comments, quoted strings, and `;` terminator.
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            cur.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            let (next_i, terminated, had_nesting) = skip_nested_block_comment(bytes, i);
+            if !terminated {
+                return Err(DbError::QueryParse("unterminated block comment".into()));
+            }
+            if had_nesting {
+                // Normalize inline nested comments to a space so the non-nested statement lexer
+                // parses the outer statement cleanly without misinterpreting inner delimiters.
+                cur.push(' ');
+            } else {
+                cur.push_str(&sql[start..next_i]);
+            }
+            i = next_i;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let start = i;
+            let quote = b;
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' && quote != b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if c == quote {
+                    if i + 1 < len && bytes[i + 1] == quote {
+                        // Doubled quote escape (`''`, `""`, `` `` ``)
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            cur.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b';' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                statements.push(trimmed.to_string());
+            }
+            cur.clear();
+            has_code = false;
+            i += 1;
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if has_code {
+        let trimmed = strip_trailing_comments(cur.trim());
+        if !trimmed.is_empty() {
+            statements.push(trimmed.to_string());
+        }
+    }
+
+    Ok(statements)
+}
+
+/// Split a migration SQL script according to the active Multi-Raft apply level.
+///
+/// At or above [`crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS`], uses
+/// [`split_sql_statements_checked`] (nested `/* ... */` depth tracking and strict
+/// unterminated-comment rejection). Below that level, uses [`split_sql_statements`] so
+/// leader-side checks and level-1 replicas observe identical statements.
+pub fn split_migration_sql_at(level: u32, sql: &str) -> Result<Vec<String>> {
+    if level >= crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS {
+        split_sql_statements_checked(sql)
+    } else {
+        Ok(split_sql_statements(sql))
+    }
+}
+
+/// Split a multi-statement SQL script into individual non-empty executable statements.
+///
+/// Preserves standard non-nested `/* ... */` block-comment scanning for general CLI/query
+/// callers (e.g., comments containing `/*` path globs like `/* logs/*.json */`). Migration
+/// callers that require ClickHouse-compatible nested block-comment depth tracking and strict
+/// unterminated-comment rejection should use [`split_sql_statements_checked`].
 pub fn split_sql_statements(sql: &str) -> Vec<String> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -909,6 +1069,94 @@ mod progress_tests {
         fs::remove_file(dir.join(MIGRATION_PROGRESS_FILE)).unwrap();
         assert!(MigrationStore::open(&dir).unwrap().progress("v").unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_sql_statements_tracks_nested_block_comments() {
+        // ClickHouse 24.8 `--multiquery` oracle: nested `/* ... /* ... */ ... */` comments
+        // treat the entire outer block as one comment, so both the dashdash-closing and
+        // multiline variants yield 2 executable statements and never run the inner DROP TABLE.
+        let dashdash_nested = "\
+CREATE TABLE note (id UInt64) ENGINE = MergeTree ORDER BY id;
+/* disabled: /* old */ DROP TABLE keep;
+-- */
+INSERT INTO note VALUES (1);
+";
+        let stmts = split_sql_statements_checked(dashdash_nested).unwrap();
+        assert_eq!(stmts.len(), 2, "got: {stmts:?}");
+        assert!(stmts[0].starts_with("CREATE TABLE note"));
+        assert!(stmts[1].starts_with("INSERT INTO note VALUES (1)"));
+        assert!(stmts.iter().all(|s| !s.contains("DROP TABLE")));
+
+        let multiline_nested = "\
+CREATE TABLE note (id UInt64) ENGINE = MergeTree ORDER BY id;
+/* disabled for now:
+ /* old: rebuild keep */
+ DROP TABLE keep;
+*/
+INSERT INTO note VALUES (1);
+";
+        let stmts2 = split_sql_statements_checked(multiline_nested).unwrap();
+        assert_eq!(stmts2.len(), 2, "got: {stmts2:?}");
+        assert!(stmts2.iter().all(|s| !s.contains("DROP TABLE")));
+
+        // Inline nested comment within a statement is normalized to whitespace so the
+        // downstream statement lexer parses it cleanly.
+        let deep_nested = "SELECT /* a /* b /* c */ still b */ still a */ 1; SELECT 2;";
+        let stmts3 = split_sql_statements_checked(deep_nested).unwrap();
+        assert_eq!(stmts3.len(), 2, "got: {stmts3:?}");
+        assert_eq!(stmts3[0], "SELECT   1");
+        assert_eq!(stmts3[1], "SELECT 2");
+
+        // Unterminated nested or plain block comments fail before any statement runs.
+        let unterminated_nested = "CREATE TABLE keep (id UInt64) ENGINE = MergeTree ORDER BY id;\n/* outer /* inner */";
+        let err = split_sql_statements_checked(unterminated_nested).unwrap_err();
+        assert!(matches!(err, DbError::QueryParse(_)), "{err}");
+
+        let unterminated_plain = "SELECT 1; /* unclosed comment";
+        let err2 = split_sql_statements_checked(unterminated_plain).unwrap_err();
+        assert!(matches!(err2, DbError::QueryParse(_)), "{err2}");
+
+        // Non-migration `split_sql_statements` preserves standard flat `/* ... */` behavior so
+        // general CLI/query scripts containing path globs like `/* logs/*.json */` never drop
+        // subsequent statements.
+        let glob_comment = "SELECT 1; /* logs/*.json */ SELECT 2;";
+        let non_mig = split_sql_statements(glob_comment);
+        assert_eq!(non_mig, vec!["SELECT 1".to_string(), "SELECT 2".to_string()]);
+
+        // Level-aware migration splitter switches at `LEVEL_NESTED_MIGRATION_COMMENTS`.
+        let nested_prefix = "/* a /* b */ c */ APPLY RETENTION";
+        assert_eq!(
+            split_migration_sql_at(
+                crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+                nested_prefix
+            )
+            .unwrap(),
+            vec!["APPLY RETENTION".to_string()]
+        );
+        assert_eq!(
+            split_migration_sql_at(
+                crate::cluster::apply_level::APPLY_LEVEL_MIN,
+                nested_prefix
+            )
+            .unwrap(),
+            vec!["c */ APPLY RETENTION".to_string()]
+        );
+        assert_eq!(
+            split_migration_sql_at(
+                crate::cluster::apply_level::APPLY_LEVEL_MIN,
+                glob_comment
+            )
+            .unwrap(),
+            vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+        );
+        assert!(matches!(
+            split_migration_sql_at(
+                crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+                "/* a /* b */ APPLY RETENTION"
+            ),
+            Err(DbError::QueryParse(_))
+        ));
     }
 
     #[test]

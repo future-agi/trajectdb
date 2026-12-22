@@ -8097,7 +8097,14 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                 if !plan.pending.is_empty() {
                     println!("Pending migrations:");
                     for p in &plan.pending {
-                        let stmts = trajectdb::storage::migrations::split_sql_statements(&p.sql);
+                        let stmts =
+                            trajectdb::storage::migrations::split_sql_statements_checked(&p.sql)
+                                .map_err(|e| {
+                                    DbError::QueryParse(format!(
+                                        "migration '{}' parse failed: {e}",
+                                        p.version
+                                    ))
+                                })?;
                         println!(
                             "  [PENDING] {} ({} statement(s), blake3:{}..)",
                             p.version,
@@ -8222,13 +8229,18 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                     ]);
                 }
                 for p in &plan.pending {
+                    let stmts =
+                        trajectdb::storage::migrations::split_sql_statements_checked(&p.sql)
+                            .map_err(|e| {
+                                DbError::QueryParse(format!(
+                                    "migration '{}' parse failed: {e}",
+                                    p.version
+                                ))
+                            })?;
                     rows.push(vec![
                         JsonValue::String(p.version.clone()),
                         JsonValue::String("PENDING".to_string()),
-                        JsonValue::Int(
-                            trajectdb::storage::migrations::split_sql_statements(&p.sql).len()
-                                as i64,
-                        ),
+                        JsonValue::Int(stmts.len() as i64),
                         JsonValue::Int(0),
                         JsonValue::String(short_checksum(&p.checksum, 12)),
                     ]);
@@ -8345,6 +8357,15 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                         plan.applied.len()
                     );
                     return Ok(());
+                }
+                for mig in &view.to_apply {
+                    trajectdb::storage::migrations::split_sql_statements_checked(&mig.sql)
+                        .map_err(|e| {
+                            DbError::QueryParse(format!(
+                                "migration '{}' parse failed: {e}",
+                                mig.version
+                            ))
+                        })?;
                 }
                 let mut applied_count = 0usize;
                 for mig in view.to_apply {
@@ -8734,49 +8755,9 @@ fn parse_verifying_key_arg(pk_arg: &str) -> Result<HybridPqVerifyingKey> {
     })
 }
 
-const COMPLIANCE_SIGNATURE_SCHEME: &str = "ML-DSA-65+Ed25519";
-
-fn canonical_compliance_envelope_fields(bundle: &ComplianceEvidenceBundle) -> BTreeMap<String, JsonValue> {
-    let mut m = BTreeMap::new();
-    m.insert(
-        "all_passed".into(),
-        JsonValue::Bool(bundle.crypto_self_test.all_passed),
-    );
-    m.insert(
-        "primitives_tested".into(),
-        JsonValue::Int(bundle.crypto_self_test.total_count as i64),
-    );
-    m.insert(
-        "passed_count".into(),
-        JsonValue::Int(bundle.crypto_self_test.passed_count as i64),
-    );
-    m.insert(
-        "elapsed_us".into(),
-        JsonValue::Int(bundle.crypto_self_test.total_elapsed_us as i64),
-    );
-    m.insert(
-        "report_digest".into(),
-        JsonValue::String(bundle.crypto_self_test.report_digest.clone()),
-    );
-    m.insert("bundle_id".into(), JsonValue::String(bundle.bundle_id.clone()));
-    m.insert(
-        "bundle_digest".into(),
-        JsonValue::String(bundle.bundle_digest.clone()),
-    );
-    m.insert(
-        "signer_key_id".into(),
-        JsonValue::String(bundle.signer_key_id.clone()),
-    );
-    m.insert(
-        "signature_scheme".into(),
-        JsonValue::String(COMPLIANCE_SIGNATURE_SCHEME.into()),
-    );
-    m.insert(
-        "controls_count".into(),
-        JsonValue::Int(bundle.controls.len() as i64),
-    );
-    m
-}
+use trajectdb::security::compliance::{
+    canonical_compliance_envelope_fields, COMPLIANCE_SIGNATURE_SCHEME,
+};
 
 /// Validates every unsigned top-level field of a `/api/v1/security/compliance-report` envelope
 /// against the cryptographically verified [`ComplianceEvidenceBundle`] and returns the canonical
@@ -8785,36 +8766,8 @@ fn validate_compliance_envelope(
     envelope: &JsonValue,
     bundle: &ComplianceEvidenceBundle,
 ) -> Result<JsonValue> {
-    let JsonValue::Object(map) = envelope else {
-        return Err(DbError::Corruption(
-            "compliance verification failed: envelope must be a JSON object".into(),
-        ));
-    };
-    if !map.contains_key("bundle") {
-        return Err(DbError::Corruption(
-            "compliance verification failed: envelope missing signed 'bundle' object".into(),
-        ));
-    }
-    let mut expected = canonical_compliance_envelope_fields(bundle);
-    for (k, v) in map {
-        if k == "bundle" {
-            continue;
-        }
-        let Some(exp) = expected.get(k) else {
-            return Err(DbError::Corruption(format!(
-                "compliance verification failed: unexpected unsigned top-level envelope field '{k}'"
-            )));
-        };
-        if v != exp {
-            return Err(DbError::Corruption(format!(
-                "compliance verification failed: unsigned top-level envelope field '{k}' does not match verified signed bundle (envelope={}, signed_bundle={})",
-                v.to_canonical_string(),
-                exp.to_canonical_string()
-            )));
-        }
-    }
-    expected.insert("bundle".into(), bundle.to_json_value());
-    Ok(JsonValue::Object(expected))
+    trajectdb::security::compliance::validate_compliance_envelope_fields(envelope, bundle)
+        .map_err(|e| DbError::Corruption(e.to_string()))
 }
 
 fn cmd_audit_upgrade(args: &[String]) -> Result<()> {

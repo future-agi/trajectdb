@@ -10451,6 +10451,36 @@ struct TableManifest {
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     /// Recently applied idempotent operation IDs `(op_id, row_count)` durably recorded with rows.
     applied_op_ids: Vec<(String, usize)>,
+    /// Sorted, disjoint `(start_seq, end_seq)` write_seq ranges allocated by in-place
+    /// `ALTER TABLE ... UPDATE` rewrites rather than new `INSERT`s.
+    update_seq_ranges: Vec<(u64, u64)>,
+    /// Latest Multi-Raft insert batch `(raft_index, step_ordinal, start_seq, end_seq)` per
+    /// `shard_id` so re-applying an already-committed step forwards its exact `write_seq` range
+    /// to downstream incremental materialized views.
+    applied_raft_step_seqs: BTreeMap<u32, (u64, u32, u64, u64)>,
+}
+
+fn record_coalesced_seq_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start == 0 || end < start {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    *ranges = merged;
+}
+
+fn seq_in_ranges(ranges: &[(u64, u64)], seq: u64) -> bool {
+    ranges.iter().any(|&(s, e)| seq >= s && seq <= e)
 }
 
 impl TableManifest {
@@ -10507,6 +10537,31 @@ impl TableManifest {
                 })
                 .collect();
             m.insert("applied_op_ids".into(), JsonValue::Array(arr));
+        }
+        if !self.update_seq_ranges.is_empty() {
+            let arr = self
+                .update_seq_ranges
+                .iter()
+                .map(|&(s, e)| {
+                    JsonValue::Array(vec![JsonValue::Int(s as i64), JsonValue::Int(e as i64)])
+                })
+                .collect();
+            m.insert("update_seq_ranges".into(), JsonValue::Array(arr));
+        }
+        if !self.applied_raft_step_seqs.is_empty() {
+            let mut sm = BTreeMap::new();
+            for (&sid, &(idx, step, s, e)) in &self.applied_raft_step_seqs {
+                sm.insert(
+                    sid.to_string(),
+                    JsonValue::Array(vec![
+                        JsonValue::Int(idx as i64),
+                        JsonValue::Int(i64::from(step)),
+                        JsonValue::Int(s as i64),
+                        JsonValue::Int(e as i64),
+                    ]),
+                );
+            }
+            m.insert("applied_raft_step_seqs".into(), JsonValue::Object(sm));
         }
         JsonValue::Object(m)
     }
@@ -10596,6 +10651,42 @@ impl TableManifest {
                 }
             }
         }
+        let mut update_seq_ranges = Vec::new();
+        if let Some(arr) = v.get("update_seq_ranges").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && let (Some(s), Some(e)) = (
+                        pair.first().and_then(JsonValue::as_u64),
+                        pair.get(1).and_then(JsonValue::as_u64),
+                    )
+                {
+                    record_coalesced_seq_range(&mut update_seq_ranges, s, e);
+                }
+            }
+        }
+        let mut applied_raft_step_seqs = BTreeMap::new();
+        if let Some(obj) = v
+            .get("applied_raft_step_seqs")
+            .and_then(|x| x.as_object())
+        {
+            for (k, val) in obj {
+                if let (Ok(sid), Some(arr)) = (k.parse::<u32>(), val.as_array())
+                    && let (Some(idx), Some(step_u64), Some(s), Some(e)) = (
+                        arr.first().and_then(JsonValue::as_u64),
+                        arr.get(1).and_then(JsonValue::as_u64),
+                        arr.get(2).and_then(JsonValue::as_u64),
+                        arr.get(3).and_then(JsonValue::as_u64),
+                    )
+                    && s > 0
+                    && e >= s
+                {
+                    let step = normalize_persisted_raft_step(
+                        u32::try_from(step_u64).unwrap_or(u32::MAX),
+                    );
+                    applied_raft_step_seqs.insert(sid, (idx, step, s, e));
+                }
+            }
+        }
         Ok(Self {
             active_seg_ids,
             next_seg_id: next_seg_id.max(1),
@@ -10604,6 +10695,8 @@ impl TableManifest {
             applied_raft_indices,
             applied_raft_steps,
             applied_op_ids,
+            update_seq_ranges,
+            applied_raft_step_seqs,
         })
     }
 }
@@ -10639,6 +10732,8 @@ struct TableState {
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     applied_op_ids: HashMap<String, usize>,
     applied_op_id_order: VecDeque<String>,
+    update_seq_ranges: Vec<(u64, u64)>,
+    applied_raft_step_seqs: BTreeMap<u32, (u64, u32, u64, u64)>,
     wal_frames: usize,
     wal_bytes: u64,
     last_scan_segments_total: Arc<AtomicU64>,
@@ -10708,6 +10803,8 @@ impl TableState {
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: HashMap::new(),
             applied_op_id_order: VecDeque::new(),
+            update_seq_ranges: Vec::new(),
+            applied_raft_step_seqs: BTreeMap::new(),
             wal_frames,
             wal_bytes,
             last_scan_segments_total: Arc::new(AtomicU64::new(0)),
@@ -10782,6 +10879,27 @@ impl TableState {
             .or_insert(raft_index);
     }
 
+    fn record_raft_step_seq(
+        &mut self,
+        shard_id: u32,
+        raft_index: u64,
+        step: u32,
+        start_seq: u64,
+        end_seq: u64,
+    ) {
+        if start_seq == 0 || end_seq < start_seq {
+            return;
+        }
+        self.applied_raft_step_seqs
+            .entry(shard_id)
+            .and_modify(|v| {
+                if (raft_index, step) >= (v.0, v.1) {
+                    *v = (raft_index, step, start_seq, end_seq);
+                }
+            })
+            .or_insert((raft_index, step, start_seq, end_seq));
+    }
+
     fn manifest_with_raft_step(&self, raft_step: Option<(u32, u64, u32)>) -> TableManifest {
         let mut applied_raft_indices = self.applied_raft_indices.clone();
         let mut applied_raft_steps = self.applied_raft_steps.clone();
@@ -10807,6 +10925,8 @@ impl TableState {
             applied_raft_indices,
             applied_raft_steps,
             applied_op_ids: self.applied_op_ids_vec(),
+            update_seq_ranges: self.update_seq_ranges.clone(),
+            applied_raft_step_seqs: self.applied_raft_step_seqs.clone(),
         }
     }
 }
@@ -11825,6 +11945,8 @@ impl CustomTableStore {
                 mut applied_raft_indices,
                 mut applied_raft_steps,
                 mut applied_op_ids_list,
+                update_seq_ranges,
+                mut applied_raft_step_seqs,
             ) = load_table_segments(&table_dir, &schema, key_ring.as_ref())?;
 
             let mut flushed_through_seq = catalog_flushed_seq.max(manifest_flushed_seq).max(1);
@@ -11866,6 +11988,8 @@ impl CustomTableStore {
                     applied_raft_indices: applied_raft_indices.clone(),
                     applied_raft_steps: applied_raft_steps.clone(),
                     applied_op_ids: applied_op_ids_list.clone(),
+                    update_seq_ranges: update_seq_ranges.clone(),
+                    applied_raft_step_seqs: applied_raft_step_seqs.clone(),
                 };
                 write_table_manifest(&table_dir, &schema.name, &manifest, key_ring.as_ref())?;
                 remove_file_if_exists(&snap_path)?;
@@ -11873,11 +11997,11 @@ impl CustomTableStore {
 
             // Fail closed on ANY WAL replay error (mid-file corruption, bad opcode, decode error,
             // crypto error, or I/O error): never quarantine `.wal` or drop acknowledged rows (`TRA-40`).
-            let (wal_rows, wal_frames, wal_bytes, wal_raft_steps, wal_raft_ops) =
+            let (wal_rows, wal_frames, wal_bytes, wal_raft_steps, wal_raft_ops, wal_raft_step_seqs) =
                 if path_exists_checked(&wal_path)? {
                     replay_wal_file(&wal_path, &schema.name, &schema, key_ring.as_ref())?
                 } else {
-                    (Vec::new(), 0, 0, BTreeMap::new(), Vec::new())
+                    (Vec::new(), 0, 0, BTreeMap::new(), Vec::new(), BTreeMap::new())
                 };
             if table_dir_missing
                 && let Some(reason) =
@@ -11910,6 +12034,16 @@ impl CustomTableStore {
                     .and_modify(|v| *v = (*v).max(idx))
                     .or_insert(idx);
             }
+            for (sid, (idx, step, s, e)) in wal_raft_step_seqs {
+                applied_raft_step_seqs
+                    .entry(sid)
+                    .and_modify(|v| {
+                        if (idx, step) >= (v.0, v.1) {
+                            *v = (idx, step, s, e);
+                        }
+                    })
+                    .or_insert((idx, step, s, e));
+            }
             applied_op_ids_list.extend(wal_raft_ops);
 
             let mut next_seq = flushed_through_seq;
@@ -11939,6 +12073,8 @@ impl CustomTableStore {
             );
             st.applied_raft_indices = applied_raft_indices;
             st.applied_raft_steps = applied_raft_steps;
+            st.update_seq_ranges = update_seq_ranges;
+            st.applied_raft_step_seqs = applied_raft_step_seqs;
             // Only the catalog value counts: a table flushed by an older binary has a manifest
             // above 1 and a catalog entry at 1, and needs a catalog record at its next flush.
             st.catalog_records_flush = catalog_flushed_seq > 1;
@@ -13698,6 +13834,24 @@ impl CustomTableStore {
         op_id: Option<&str>,
         capture_coerced: bool,
     ) -> Result<(usize, bool, Vec<CustomRow>)> {
+        let res = self.insert_rows_idempotent_returning_coerced_with_seq_in(
+            table,
+            database,
+            rows,
+            op_id,
+            capture_coerced,
+        )?;
+        Ok((res.inserted, res.replayed, res.coerced))
+    }
+
+    pub(crate) fn insert_rows_idempotent_returning_coerced_with_seq_in(
+        &self,
+        table: &str,
+        database: Option<&str>,
+        rows: Vec<CustomRow>,
+        op_id: Option<&str>,
+        capture_coerced: bool,
+    ) -> Result<CustomInsertWithSeq> {
         if rows.is_empty() {
             if let Some((shard_id, raft_index, step)) =
                 crate::cluster::multi_raft::next_raft_apply_step()
@@ -13719,7 +13873,13 @@ impl CustomTableStore {
                     }
                 }
             }
-            return Ok((0, false, Vec::new()));
+            return Ok(CustomInsertWithSeq {
+                inserted: 0,
+                replayed: false,
+                coerced: Vec::new(),
+                seq_range: None,
+                table_uuid: None,
+            });
         }
         let lease = self.tables.lease(table, true)?;
         let _writer = lease.lock_append(table)?;
@@ -13728,6 +13888,8 @@ impl CustomTableStore {
             return Err(DbError::NotFound(format!("custom table '{table}' not found")));
         }
         let actual_table = state.schema.name.clone();
+        let table_uuid = (!state.schema.table_uuid.is_empty())
+            .then(|| state.schema.table_uuid.clone());
         let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
         if let Some((shard_id, raft_index, step)) = raft_step
             && state.is_raft_step_applied(shard_id, raft_index, step)
@@ -13742,12 +13904,30 @@ impl CustomTableStore {
             } else {
                 Vec::new()
             };
-            return Ok((0, false, coerced_out));
+            let recorded_seq_range = state
+                .applied_raft_step_seqs
+                .get(&shard_id)
+                .and_then(|&(ridx, stp, s, e)| {
+                    (ridx == raft_index && stp == step).then_some((s, e))
+                });
+            return Ok(CustomInsertWithSeq {
+                inserted: 0,
+                replayed: false,
+                coerced: coerced_out,
+                seq_range: recorded_seq_range,
+                table_uuid,
+            });
         }
         if let Some(oid) = op_id
             && let Some(&orig_count) = state.applied_op_ids.get(oid)
         {
-            return Ok((orig_count, true, Vec::new()));
+            return Ok(CustomInsertWithSeq {
+                inserted: orig_count,
+                replayed: true,
+                coerced: Vec::new(),
+                seq_range: None,
+                table_uuid,
+            });
         }
         let kr = self.key_ring_clone();
         if (state.tde_encrypted_memtable || state.segments.iter().any(|s| s.tde_encrypted))
@@ -13761,7 +13941,8 @@ impl CustomTableStore {
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
         let coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
-        let mut next_seq = state.next_seq;
+        let start_seq = state.next_seq;
+        let mut next_seq = start_seq;
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
             let seq = next_seq;
@@ -13771,6 +13952,10 @@ impl CustomTableStore {
                 data: Arc::new(row),
             });
         }
+        let seq_range = prepared
+            .first()
+            .zip(prepared.last())
+            .map(|(first, last)| (first.write_seq, last.write_seq));
 
         let wal_path = self.wal_path(&actual_table);
         let raft_op = op_id.map(|oid| (oid, prepared.len()));
@@ -13798,6 +13983,9 @@ impl CustomTableStore {
                 state.memtable.extend(prepared);
                 if let Some((shard_id, raft_index, step)) = raft_step {
                     state.record_raft_step(shard_id, raft_index, step);
+                    if let Some((s, e)) = seq_range {
+                        state.record_raft_step_seq(shard_id, raft_index, step, s, e);
+                    }
                 }
                 if let Some(oid) = op_id {
                     state.record_applied_op_id(oid.to_string(), count);
@@ -13818,7 +14006,13 @@ impl CustomTableStore {
             },
             |state| self.flush_state_locked(&actual_table, state, true),
         )?;
-        Ok((count, false, coerced_out))
+        Ok(CustomInsertWithSeq {
+            inserted: count,
+            replayed: false,
+            coerced: coerced_out,
+            seq_range,
+            table_uuid,
+        })
     }
 
     /// Ephemeral offline bulk-ingest helper (skips WAL serialization/fsync) for parallel
@@ -14588,6 +14782,8 @@ impl CustomTableStore {
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
+            update_seq_ranges: state.update_seq_ranges.clone(),
+            applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
@@ -19102,6 +19298,110 @@ impl CustomTableStore {
         validate_table_read_access(&state, None, key_ring.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, key_ring.as_ref())?;
         Ok(PinnedCustomTable { state, key_ring })
+    }
+
+    /// Return the highest assigned `write_seq` in `table` (0 if empty), or `None` if not found.
+    pub fn current_max_write_seq(&self, table: &str) -> Option<u64> {
+        self.tables
+            .get(table)
+            .ok()
+            .map(|st| st.next_seq.saturating_sub(1))
+    }
+
+    /// Return the persistent per-instance `table_uuid` for `table`, or `None` if not found or
+    /// unset on legacy pre-UUID metadata.
+    pub fn table_uuid(&self, table: &str) -> Option<String> {
+        self.tables
+            .get(table)
+            .ok()
+            .map(|st| st.schema.table_uuid.clone())
+            .filter(|u| !u.is_empty())
+    }
+
+    /// Return the highest `write_seq` assigned by `INSERT` (excluding trailing ranges allocated
+    /// by in-place `ALTER TABLE ... UPDATE` rewrites), or `None` if `table` does not exist.
+    pub fn current_insert_max_write_seq(&self, table: &str) -> Option<u64> {
+        self.tables.get(table).ok().map(|st| {
+            let mut max_seq = st.next_seq.saturating_sub(1);
+            for &(s, e) in st.update_seq_ranges.iter().rev() {
+                if max_seq >= s && max_seq <= e {
+                    max_seq = s.saturating_sub(1);
+                } else if e < max_seq {
+                    break;
+                }
+            }
+            max_seq
+        })
+    }
+
+    /// Return the Multi-Raft `(shard_id -> (raft_index, step_ordinal))` cursors durably recorded
+    /// by `table`.
+    pub fn applied_raft_steps(&self, table: &str) -> BTreeMap<u32, (u64, u32)> {
+        self.tables
+            .get(table)
+            .map(|st| st.applied_raft_steps.clone())
+            .unwrap_or_default()
+    }
+
+    /// Return the coalesced `write_seq` ranges allocated by `ALTER TABLE ... UPDATE` rewrites
+    /// in `table`.
+    pub fn update_seq_ranges(&self, table: &str) -> Vec<(u64, u64)> {
+        self.tables
+            .get(table)
+            .map(|st| st.update_seq_ranges.clone())
+            .unwrap_or_default()
+    }
+
+    /// Scan inserted rows in `table` whose `write_seq > after_seq` (excluding `write_seq` values
+    /// allocated by in-place `ALTER TABLE ... UPDATE` rewrites), returning `(write_seq, CustomRow)`
+    /// pairs sorted by `write_seq` ascending. Skips `.ctseg` segments whose `max_write_seq <= after_seq`
+    /// and projects only `needed_cols` when provided.
+    pub fn scan_rows_after_write_seq(
+        &self,
+        table: &str,
+        after_seq: u64,
+        needed_cols: Option<&HashSet<String>>,
+    ) -> Result<Vec<(u64, CustomRow)>> {
+        let state = self.tables.get(table)?;
+        if state.next_seq.saturating_sub(1) <= after_seq {
+            return Ok(Vec::new());
+        }
+        check_state_healthy(&state)?;
+        let kr = self.key_ring_clone();
+        validate_table_read_access(&state, needed_cols, kr.as_ref())?;
+        verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
+        let mut out = Vec::new();
+        for seg in &state.segments {
+            if seg.max_write_seq <= after_seq {
+                continue;
+            }
+            for sr in read_segment_rows_evolved_opts(
+                seg,
+                &state.schema,
+                needed_cols,
+                true,
+                kr.as_ref(),
+                true,
+            )? {
+                if sr.write_seq > after_seq
+                    && !seq_in_ranges(&state.update_seq_ranges, sr.write_seq)
+                {
+                    let row = Arc::try_unwrap(sr.data).unwrap_or_else(|a| (*a).clone());
+                    out.push((sr.write_seq, row));
+                }
+            }
+        }
+        for mr in &state.memtable {
+            if mr.write_seq > after_seq
+                && !seq_in_ranges(&state.update_seq_ranges, mr.write_seq)
+            {
+                let mat = materialize_memtable_row_opts(mr, &state.schema, needed_cols, true);
+                let row = Arc::try_unwrap(mat.data).unwrap_or_else(|a| (*a).clone());
+                out.push((mat.write_seq, row));
+            }
+        }
+        out.sort_by_key(|(seq, _)| *seq);
+        Ok(out)
     }
 
     /// Scan rows from `table` (owned clone helper; prefer [`Self::scan_rows_arc`]
@@ -26796,14 +27096,27 @@ impl CustomTableStore {
                 if updated_count == 0 {
                     return Ok(0);
                 }
+                let update_start_seq = state.next_seq;
+                let update_end_seq = next_seq.saturating_sub(1);
+                let prev_update_ranges = state.update_seq_ranges.clone();
+                let prev_next_seq = state.next_seq;
+                record_coalesced_seq_range(
+                    &mut state.update_seq_ranges,
+                    update_start_seq,
+                    update_end_seq,
+                );
                 state.next_seq = next_seq;
-                self.replace_all_data_locked_with_raft_step(
+                if let Err(err) = self.replace_all_data_locked_with_raft_step(
                     table,
                     state,
                     &updated_rows,
                     false,
                     raft_step,
-                )?;
+                ) {
+                    state.update_seq_ranges = prev_update_ranges;
+                    state.next_seq = prev_next_seq;
+                    return Err(err);
+                }
                 self.persist_entry(state, None)?;
                 updated_count
             }
@@ -26898,9 +27211,16 @@ impl CustomTableStore {
                     return Ok(0);
                 }
 
+                let update_start_seq = state.next_seq;
+                let update_end_seq = next_seq.saturating_sub(1);
                 let upd_clean = !state.schema.engine.has_final_merge_semantics()
                     && state.schema.order_by.is_empty();
                 let mut new_manifest = state.manifest_with_raft_step(raft_step);
+                record_coalesced_seq_range(
+                    &mut new_manifest.update_seq_ranges,
+                    update_start_seq,
+                    update_end_seq,
+                );
                 new_manifest.active_seg_ids = new_segments.iter().map(|s| s.seg_id).collect();
                 new_manifest.next_seg_id = next_seg_id;
                 new_manifest.flushed_through_seq = next_seq;
@@ -26922,6 +27242,7 @@ impl CustomTableStore {
                 state.next_seq = next_seq;
                 state.flushed_through_seq = next_seq;
                 state.clean_deduped = upd_clean;
+                state.update_seq_ranges = new_manifest.update_seq_ranges;
                 self.block_cache.invalidate_table(table);
                 state.retired_files.extend(old_paths_to_remove);
                 updated_count
@@ -27512,6 +27833,7 @@ impl CustomTableStore {
         state.shredded_memtable_col_ids.clear();
         state.segments.clear();
         state.flushed_through_seq = state.next_seq;
+        state.update_seq_ranges.clear();
         state.clean_deduped = true;
         state.wal_frames = 0;
         state.wal_bytes = WAL_HEADER_LEN as u64;
@@ -29108,6 +29430,8 @@ impl CustomTableStore {
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
+            update_seq_ranges: state.update_seq_ranges.clone(),
+            applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr_ref)
@@ -30453,6 +30777,8 @@ impl CustomTableStore {
                 applied_raft_indices: state.applied_raft_indices.clone(),
                 applied_raft_steps: state.applied_raft_steps.clone(),
                 applied_op_ids: state.applied_op_ids_vec(),
+                update_seq_ranges: state.update_seq_ranges.clone(),
+                applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
             };
             if let Err(err) =
                 write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())
@@ -30640,6 +30966,8 @@ impl CustomTableStore {
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
+            update_seq_ranges: state.update_seq_ranges.clone(),
+            applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
@@ -32701,6 +33029,8 @@ fn load_table_segments(
     BTreeMap<u32, u64>,
     BTreeMap<u32, (u64, u32)>,
     Vec<(String, usize)>,
+    Vec<(u64, u64)>,
+    BTreeMap<u32, (u64, u32, u64, u64)>,
 )> {
     let table_name = schema.name.as_str();
     if !path_exists_checked(table_dir)? {
@@ -32713,6 +33043,8 @@ fn load_table_segments(
             BTreeMap::new(),
             BTreeMap::new(),
             Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
         ));
     }
     // Verify directory readability up front so `chmod 000` / `EACCES` on `custom_tables/<table>/`
@@ -32744,6 +33076,8 @@ fn load_table_segments(
     let mut applied_raft_indices = BTreeMap::new();
     let mut applied_raft_steps = BTreeMap::new();
     let mut applied_op_ids = Vec::new();
+    let mut update_seq_ranges = Vec::new();
+    let mut applied_raft_step_seqs = BTreeMap::new();
 
     if let Some(m) = manifest {
         flushed_seq = m.flushed_through_seq;
@@ -32752,6 +33086,8 @@ fn load_table_segments(
         applied_raft_indices = m.applied_raft_indices;
         applied_raft_steps = m.applied_raft_steps;
         applied_op_ids = m.applied_op_ids;
+        update_seq_ranges = m.update_seq_ranges;
+        applied_raft_step_seqs = m.applied_raft_step_seqs;
         let active_set: HashSet<u64> = m.active_seg_ids.iter().copied().collect();
         let seg_paths: Vec<(u64, PathBuf)> = m
             .active_seg_ids
@@ -32839,6 +33175,8 @@ fn load_table_segments(
         applied_raft_indices,
         applied_raft_steps,
         applied_op_ids,
+        update_seq_ranges,
+        applied_raft_step_seqs,
     ))
 }
 
@@ -33455,6 +33793,8 @@ mod local_segment_open_tests {
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: Vec::new(),
+            update_seq_ranges: Vec::new(),
+            applied_raft_step_seqs: BTreeMap::new(),
         };
         write_table_manifest(table_dir, &schema.name, &manifest, key_ring).unwrap();
     }
@@ -100121,12 +100461,31 @@ fn read_ctseg_columns(
     Ok(out)
 }
 
+#[inline]
+fn extra_key_matches_required(req: &HashSet<String>, key: &str, ci_extra_match: bool) -> bool {
+    if req.contains(key) {
+        return true;
+    }
+    ci_extra_match && req.iter().any(|r| r.eq_ignore_ascii_case(key))
+}
+
 fn read_segment_rows_evolved(
     seg: &CtsegMeta,
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
     need_write_seq: bool,
     key_ring: Option<&KeyRing>,
+) -> Result<Vec<StoredRow>> {
+    read_segment_rows_evolved_opts(seg, schema, required_names, need_write_seq, key_ring, false)
+}
+
+fn read_segment_rows_evolved_opts(
+    seg: &CtsegMeta,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    need_write_seq: bool,
+    key_ring: Option<&KeyRing>,
+    ci_extra_match: bool,
 ) -> Result<Vec<StoredRow>> {
     let row_count = seg.row_count as usize;
     if row_count == 0 {
@@ -100173,7 +100532,9 @@ fn read_segment_rows_evolved(
                 }
             }
             Some(req) => {
-                if req.iter().any(|name| !declared_names.contains(name.as_str())) {
+                if (ci_extra_match && schema.allow_extra_columns && !req.is_empty())
+                    || req.iter().any(|name| !declared_names.contains(name.as_str()))
+                {
                     need_extra = true;
                 }
             }
@@ -100291,7 +100652,7 @@ fn read_segment_rows_evolved(
                     continue;
                 }
                 if let Some(req) = required_names
-                    && !req.contains(&k)
+                    && !extra_key_matches_required(req, &k, ci_extra_match)
                 {
                     continue;
                 }
@@ -100312,6 +100673,15 @@ fn materialize_memtable_row(
     mr: &StoredRow,
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
+) -> StoredRow {
+    materialize_memtable_row_opts(mr, schema, required_names, false)
+}
+
+fn materialize_memtable_row_opts(
+    mr: &StoredRow,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    ci_extra_match: bool,
 ) -> StoredRow {
     if required_names.is_none() && schema.col_cleared_before_seq.is_empty() {
         return mr.clone();
@@ -100342,7 +100712,7 @@ fn materialize_memtable_row(
                 continue;
             }
             if let Some(req) = required_names
-                && !req.contains(k)
+                && !extra_key_matches_required(req, k, ci_extra_match)
             {
                 continue;
             }
@@ -100403,6 +100773,16 @@ thread_local! {
 }
 
 impl PinnedCustomTable {
+    /// Highest `write_seq` included in this pinned snapshot (0 if the table is empty).
+    pub fn max_write_seq(&self) -> u64 {
+        self.state.next_seq.saturating_sub(1)
+    }
+
+    /// Persistent per-instance `table_uuid` of this pinned snapshot, if set.
+    pub fn table_uuid(&self) -> Option<&str> {
+        (!self.state.schema.table_uuid.is_empty()).then_some(self.state.schema.table_uuid.as_str())
+    }
+
     /// The pinned rows, with the same `apply_final` rules as [`CustomTableStore::scan_rows`].
     pub fn scan_rows(&self, apply_final: bool) -> Result<Vec<CustomRow>> {
         #[cfg(test)]
@@ -101400,12 +101780,84 @@ fn check_remote_ctidx_integrity(
     }
 }
 
+fn validate_shredded_ctseg_block_structure(
+    version: u32,
+    comp: &[u8],
+    uncompressed_len: usize,
+) -> std::result::Result<(), String> {
+    if version != CTSEG_VERSION_V2 {
+        return Err(format!("expected V2 encrypted block, got version {version}"));
+    }
+    let Some((&codec, payload)) = comp.split_first() else {
+        return Err("empty encrypted column block".to_string());
+    };
+    match codec {
+        CTSEG_CODEC_AEAD_WRAP => {
+            if !is_aead_envelope(payload) {
+                return Err("shredded column block is not a valid AEAD envelope".to_string());
+            }
+            Ok(())
+        }
+        CTSEG_CODEC_TILED_ZSTD_AEAD => {
+            let parsed = ParsedTiledZstdFrames::parse(payload, uncompressed_len)
+                .map_err(|e| format!("corrupt tiled AEAD frame layout: {e}"))?;
+            for (idx, (_, sealed)) in parsed.frames.iter().enumerate() {
+                if !is_aead_envelope(sealed) {
+                    return Err(format!(
+                        "tiled AEAD frame {idx} is not a valid AEAD envelope"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        CTSEG_CODEC_STRING_TILED_AEAD => {
+            let parsed = ParsedEncryptedStringTiles::parse(payload)
+                .map_err(|e| format!("corrupt tiled string AEAD layout: {e}"))?;
+            if !is_aead_envelope(parsed.sealed_hdr) {
+                return Err("tiled string AEAD header is not a valid AEAD envelope".to_string());
+            }
+            for (idx, tile) in parsed.sealed_tiles.iter().enumerate() {
+                if !tile.is_empty() && !is_aead_envelope(tile) {
+                    return Err(format!(
+                        "tiled string AEAD tile {idx} is not a valid AEAD envelope"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unencrypted or unrecognized codec {other} on encrypted column"
+        )),
+    }
+}
+
 fn check_ctseg_file_integrity(
     path: &Path,
     expected_seg_id: u64,
     expected_rows: u64,
     schema: &CustomTableSchema,
     key_ring: Option<&KeyRing>,
+) -> TableCheckPartReport {
+    let empty = HashSet::new();
+    check_ctseg_file_integrity_with_shredded(
+        path,
+        expected_seg_id,
+        expected_rows,
+        schema,
+        key_ring,
+        &empty,
+        None,
+    )
+}
+
+fn check_ctseg_file_integrity_with_shredded(
+    path: &Path,
+    expected_seg_id: u64,
+    expected_rows: u64,
+    schema: &CustomTableSchema,
+    key_ring: Option<&KeyRing>,
+    shredded_keys: &HashSet<String>,
+    mut shredded_columns: Option<&mut Vec<String>>,
 ) -> TableCheckPartReport {
     let part_name = path
         .file_name()
@@ -101606,6 +102058,38 @@ fn check_ctseg_file_integrity(
             // Column was dropped via `ALTER TABLE ... DROP COLUMN`: block CRC32C is verified
             // above, and decryption is skipped because the column's schema & named key metadata
             // are no longer active.
+            continue;
+        }
+        if let (BlockEncPolicy::NamedKey(key_name), true) =
+            read_policy_for_col(schema, entry.col_id)
+            && shredded_keys.contains(key_name)
+            && !key_ring.is_some_and(|kr| kr.has_named_key(key_name).unwrap_or(false))
+        {
+            // Column is protected by a named key recorded as retired in the authenticated
+            // erasure ledger. Full-file CRC32C and per-column block CRC32C have already been
+            // verified above; also verify the encrypted block framing stays intact.
+            if let Err(err) = validate_shredded_ctseg_block_structure(
+                version,
+                comp,
+                entry.uncompressed_len as usize,
+            ) {
+                return TableCheckPartReport {
+                    part_name,
+                    passed: false,
+                    rows: row_count,
+                    bytes: file_len,
+                    message: format!(
+                        "column '{}' (id {}) shredded ciphertext structure invalid: {err}",
+                        entry.col_name, entry.col_id
+                    ),
+                };
+            }
+            if let Some(ref mut out) = shredded_columns {
+                out.push(format!(
+                    "custom_tables/{}/{}: column '{}' (id {}) protected by shredded key '{}'",
+                    schema.name, part_name, entry.col_name, entry.col_id, key_name
+                ));
+            }
             continue;
         }
         let raw = match decompress_ctseg_block_with_crypto(
@@ -102742,6 +103226,7 @@ fn replay_wal_file(
     u64,
     BTreeMap<u32, (u64, u32)>,
     Vec<(String, usize)>,
+    BTreeMap<u32, (u64, u32, u64, u64)>,
 )> {
     let raw = fs::read(path)?;
     let file_len = raw.len();
@@ -102751,7 +103236,14 @@ fn replay_wal_file(
             path.display()
         );
         init_wal_file(path)?;
-        return Ok((Vec::new(), 0, WAL_HEADER_LEN as u64, BTreeMap::new(), Vec::new()));
+        return Ok((
+            Vec::new(),
+            0,
+            WAL_HEADER_LEN as u64,
+            BTreeMap::new(),
+            Vec::new(),
+            BTreeMap::new(),
+        ));
     }
     if file_len < WAL_HEADER_LEN {
         if raw.iter().all(|&b| b == 0) {
@@ -102760,7 +103252,14 @@ fn replay_wal_file(
                 path.display()
             );
             init_wal_file(path)?;
-            return Ok((Vec::new(), 0, WAL_HEADER_LEN as u64, BTreeMap::new(), Vec::new()));
+            return Ok((
+                Vec::new(),
+                0,
+                WAL_HEADER_LEN as u64,
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeMap::new(),
+            ));
         }
         return Err(DbError::Corruption(format!(
             "custom table WAL '{}' has truncated/corrupt header ({file_len} < {WAL_HEADER_LEN} bytes)",
@@ -102785,6 +103284,7 @@ fn replay_wal_file(
     let mut valid_offset = WAL_HEADER_LEN;
     let mut raft_steps: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
     let mut raft_ops: Vec<(String, usize)> = Vec::new();
+    let mut raft_step_seqs: BTreeMap<u32, (u64, u32, u64, u64)> = BTreeMap::new();
 
     while valid_offset < file_len {
         let rem = &raw[valid_offset..];
@@ -102863,6 +103363,10 @@ fn replay_wal_file(
             schema,
             key_ring,
         )?;
+        let frame_seq_range = decoded
+            .first()
+            .zip(decoded.last())
+            .map(|(f, l)| (f.write_seq, l.write_seq));
         rows.extend(decoded);
         if let Some((sid, ridx, step)) = frame_raft {
             raft_steps
@@ -102873,6 +103377,19 @@ fn replay_wal_file(
                     }
                 })
                 .or_insert((ridx, step));
+            if let Some((s, e)) = frame_seq_range
+                && s > 0
+                && e >= s
+            {
+                raft_step_seqs
+                    .entry(sid)
+                    .and_modify(|v| {
+                        if (ridx, step) >= (v.0, v.1) {
+                            *v = (ridx, step, s, e);
+                        }
+                    })
+                    .or_insert((ridx, step, s, e));
+            }
         }
         if let Some(op_info) = frame_op {
             raft_ops.push(op_info);
@@ -102881,7 +103398,7 @@ fn replay_wal_file(
         frames += 1;
     }
 
-    Ok((rows, frames, valid_offset as u64, raft_steps, raft_ops))
+    Ok((rows, frames, valid_offset as u64, raft_steps, raft_ops, raft_step_seqs))
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<()> {
@@ -103003,6 +103520,15 @@ fn verify_ctseg_raw_checksums(
     Ok(())
 }
 
+/// Result of [`CustomTableStore::insert_rows_idempotent_returning_coerced_with_seq_in`].
+pub(crate) struct CustomInsertWithSeq {
+    pub(crate) inserted: usize,
+    pub(crate) replayed: bool,
+    pub(crate) coerced: Vec<CustomRow>,
+    pub(crate) seq_range: Option<(u64, u64)>,
+    pub(crate) table_uuid: Option<String>,
+}
+
 /// Deep integrity scrub of `<data_dir>/custom_tables`: verifies `catalog.json`, every table's
 /// `manifest.json` (and active segment presence), every `.ctseg` segment (header/dir CRC32C,
 /// full-file CRC32C footer, column block CRC32C/AEAD/decompress), every `.wal` file, and
@@ -103010,11 +103536,36 @@ fn verify_ctseg_raw_checksums(
 /// and offline `trajectdb scrub` NEVER report healthy over a tampered custom table!
 ///
 /// Returns `true` when `cancel` was observed between tables or segments.
+#[cfg(test)]
 pub(crate) fn scrub_custom_tables_dir(
     data_dir: &Path,
     key_ring: Option<&KeyRing>,
     segments_checked: &mut usize,
     corruptions_found: &mut Vec<String>,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let empty_shredded = HashSet::new();
+    let mut ignored_shredded = Vec::new();
+    scrub_custom_tables_dir_with_shredded(
+        data_dir,
+        key_ring,
+        &empty_shredded,
+        segments_checked,
+        corruptions_found,
+        &mut ignored_shredded,
+        cancel,
+    )
+}
+
+/// Scrub every custom table under `data_dir/custom_tables/`, recognizing columns whose named
+/// encryption key is recorded as retired in the authenticated erasure ledger.
+pub(crate) fn scrub_custom_tables_dir_with_shredded(
+    data_dir: &Path,
+    key_ring: Option<&KeyRing>,
+    shredded_keys: &HashSet<String>,
+    segments_checked: &mut usize,
+    corruptions_found: &mut Vec<String>,
+    shredded_columns: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
 ) -> bool {
     let custom_root = data_dir.join("custom_tables");
@@ -103154,7 +103705,15 @@ pub(crate) fn scrub_custom_tables_dir(
             }
             *segments_checked += 1;
             if let Some(schema) = schema_opt {
-                let rep = check_ctseg_file_integrity(&seg_path, seg_id, 0, schema, key_ring);
+                let rep = check_ctseg_file_integrity_with_shredded(
+                    &seg_path,
+                    seg_id,
+                    0,
+                    schema,
+                    key_ring,
+                    shredded_keys,
+                    Some(shredded_columns),
+                );
                 if !rep.passed {
                     corruptions_found.push(format!(
                         "custom_tables/{table_name}/{}: {}",
@@ -113667,7 +114226,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (_, _, _, wal_steps, _) =
+        let (_, _, _, wal_steps, _, _) =
             replay_wal_file(&wal_path, "old_wal", &schema("old_wal"), None).unwrap();
         assert_eq!(
             wal_steps.get(&0),

@@ -41,6 +41,7 @@ pub struct ScrubReport {
     pub eval_ssts_checked: usize,
     pub indexes_checked: usize,
     pub corruptions_found: Vec<String>,
+    pub shredded_columns: Vec<String>,
 }
 
 impl ScrubReport {
@@ -65,10 +66,30 @@ impl ScrubReport {
                     .collect(),
             ),
         );
+        if !self.shredded_columns.is_empty() {
+            m.insert(
+                "shredded_columns".into(),
+                JsonValue::Array(
+                    self.shredded_columns
+                        .iter()
+                        .map(|c| JsonValue::String(c.clone()))
+                        .collect(),
+                ),
+            );
+        }
         JsonValue::Object(m)
     }
 
     pub fn render_ascii(&self) -> String {
+        let shredded_section = if self.shredded_columns.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Shredded columns (key retired): {}\n  - {}\n",
+                self.shredded_columns.len(),
+                self.shredded_columns.join("\n  - ")
+            )
+        };
         format!(
             "=== TrajectDB Deep Storage Integrity Scrub ===\n\
              Status:                  {}\n\
@@ -77,7 +98,7 @@ impl ScrubReport {
              DAG nodes CRC32C checked:{}\n\
              Eval .tsst checked:      {}\n\
              Secondary indexes:       {}\n\
-             Corruptions detected:    {}\n{}",
+             Corruptions detected:    {}\n{}{}",
             if self.is_healthy() { "HEALTHY (0 bit-rot errors)" } else { "CORRUPTED" },
             self.segments_checked,
             self.chunks_blake3_verified,
@@ -85,6 +106,7 @@ impl ScrubReport {
             self.eval_ssts_checked,
             self.indexes_checked,
             self.corruptions_found.len(),
+            shredded_section,
             if self.corruptions_found.is_empty() {
                 String::new()
             } else {
@@ -959,17 +981,83 @@ pub fn scrub_directory_with_keyring_cancellable(
     if is_cancelled() {
         return (rep, true);
     }
-    if crate::storage::custom_tables::scrub_custom_tables_dir(
+    let shredded_keys = match load_completed_shredded_key_names(data_dir, key_ring.as_ref()) {
+        Ok(set) => set,
+        Err(err) => {
+            rep.corruptions_found.push(format!("kms/shredded_keys: {err}"));
+            HashSet::new()
+        }
+    };
+    if crate::storage::custom_tables::scrub_custom_tables_dir_with_shredded(
         data_dir,
         key_ring.as_ref(),
+        &shredded_keys,
         &mut rep.segments_checked,
         &mut rep.corruptions_found,
+        &mut rep.shredded_columns,
         cancel,
     ) {
         return (rep, true);
     }
 
     (rep, false)
+}
+
+const SHREDDED_KEYS_AAD: &[u8] = b"trajectdb:shredded_keys:v1";
+
+fn load_completed_shredded_key_names(
+    data_dir: &Path,
+    key_ring: Option<&aead::KeyRing>,
+) -> std::result::Result<HashSet<String>, String> {
+    let kms_dir = data_dir.join("kms");
+    let enc_path = kms_dir.join("shredded_keys.tae2");
+    let plain_path = kms_dir.join("shredded_keys.json");
+    let has_master = key_ring.is_some_and(aead::KeyRing::has_master_key);
+
+    let mut raw_bytes = if enc_path.exists() {
+        let sealed = fs::read(&enc_path).map_err(|e| format!("read shredded_keys.tae2: {e}"))?;
+        let kr = key_ring
+            .filter(|k| k.has_master_key())
+            .ok_or_else(|| {
+                "encrypted kms/shredded_keys.tae2 present but KeyRing has no master key".to_string()
+            })?;
+        kr.decrypt(SHREDDED_KEYS_AAD, &sealed)
+            .map_err(|e| format!("decrypt shredded_keys.tae2: {e}"))?
+    } else if plain_path.exists() {
+        if has_master {
+            return Err(
+                "plaintext downgrade rejected: unencrypted kms/shredded_keys.json under active KMS KeyRing"
+                    .to_string(),
+            );
+        }
+        fs::read(&plain_path).map_err(|e| format!("read shredded_keys.json: {e}"))?
+    } else {
+        return Ok(HashSet::new());
+    };
+
+    let parsed = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| "shredded_keys file is not valid UTF-8".to_string())
+        .and_then(|s| crate::codec::json::parse(s).map_err(|e| e.to_string()));
+    if has_master {
+        aead::zeroize_bytes(&mut raw_bytes);
+    }
+    let val = parsed?;
+    let mut completed = HashSet::new();
+    if let Some(arr) = val.get("records").and_then(|v| v.as_array()) {
+        for item in arr {
+            let pending = item
+                .get("pending")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !pending
+                && let Some(name) = item.get("key_name").and_then(|v| v.as_str())
+                && !name.is_empty()
+            {
+                completed.insert(name.to_string());
+            }
+        }
+    }
+    Ok(completed)
 }
 
 const SECONDARY_FULLTEXT_AAD: &[u8] = b"trajectdb:idx:fulltext";

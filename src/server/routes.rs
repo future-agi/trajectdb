@@ -1561,10 +1561,16 @@ fn dispatch_http_route(
         },
         ("GET", "/api/v1/admin/retention/policy") => handle_get_retention_policy(db, principal),
         ("POST", "/api/v1/admin/retention/policy") => handle_set_retention_policy(db, req, principal),
-        ("POST", "/api/v1/admin/retention") => match db.apply_retention(None, None, None) {
-            Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
-            Err(e) => HttpResponse::error_json(500, &e.to_string()),
-        },
+        ("POST", "/api/v1/admin/retention") => {
+            let now_ns = match crate::query::executor::apply_retention_now_ns() {
+                Ok(now) => now,
+                Err(e) => return db_err_to_http_resp(e),
+            };
+            match db.apply_retention(None, None, now_ns) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(500, &e.to_string()),
+            }
+        }
         ("POST", "/api/v1/admin/vacuum") => match db.vacuum() {
             Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -13583,11 +13589,23 @@ fn handle_admin_record_migration(
                 }
             }
             Some(stmts)
-        } else {
+        } else if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        ) {
             parsed
                 .get("sql")
                 .and_then(|v| v.as_str())
                 .map(crate::storage::migrations::split_sql_statements)
+        } else {
+            match parsed
+                .get("sql")
+                .and_then(|v| v.as_str())
+                .map(crate::storage::migrations::split_sql_statements_checked)
+                .transpose()
+            {
+                Ok(stmts) => stmts,
+                Err(e) => return db_err_to_http_resp(e),
+            }
         };
 
     let checksum = match parsed
@@ -21433,44 +21451,7 @@ fn parse_string_array_opt(
 
 fn exec_verify_compliance_json(db: &TrajectDb) -> crate::error::Result<JsonValue> {
     let bundle = db.verify_compliance()?;
-    let mut m = BTreeMap::new();
-    m.insert(
-        "all_passed".into(),
-        JsonValue::Bool(bundle.crypto_self_test.all_passed),
-    );
-    m.insert(
-        "primitives_tested".into(),
-        JsonValue::Int(bundle.crypto_self_test.total_count as i64),
-    );
-    m.insert(
-        "passed_count".into(),
-        JsonValue::Int(bundle.crypto_self_test.passed_count as i64),
-    );
-    m.insert(
-        "elapsed_us".into(),
-        JsonValue::Int(bundle.crypto_self_test.total_elapsed_us as i64),
-    );
-    m.insert(
-        "report_digest".into(),
-        JsonValue::String(bundle.crypto_self_test.report_digest.clone()),
-    );
-    m.insert("bundle_id".into(), JsonValue::String(bundle.bundle_id.clone()));
-    m.insert(
-        "bundle_digest".into(),
-        JsonValue::String(bundle.bundle_digest.clone()),
-    );
-    m.insert(
-        "signer_key_id".into(),
-        JsonValue::String(bundle.signer_key_id.clone()),
-    );
-    m.insert(
-        "signature_scheme".into(),
-        JsonValue::String("ML-DSA-65+Ed25519".into()),
-    );
-    m.insert(
-        "controls_count".into(),
-        JsonValue::Int(bundle.controls.len() as i64),
-    );
+    let mut m = crate::security::compliance::canonical_compliance_envelope_fields(&bundle);
     m.insert("bundle".into(), bundle.to_json_value());
     Ok(JsonValue::Object(m))
 }
