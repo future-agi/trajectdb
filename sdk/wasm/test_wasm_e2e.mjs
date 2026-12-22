@@ -24,6 +24,11 @@
  *  12. Encrypted Shadow-Mode Flight-Data-Recorder Trigger, Pre/Post Clip Capture & Priority LTE Upload Queue
  *  13. OPFS snapshot + WAL save/reopen against an in-memory `navigator.storage` stub (checks the SDK's
  *      calls and recovery order, not browser durability)
+ *  14. OPFS exclusive locking across tabs (`navigator.locks`), 8 same-page instances, 8 distinct files,
+ *      failed-open lock cleanup, and lock-less concurrent-write detection
+ *  15. Atomic OPFS snapshot staging (`.tmp`/`.prev`), 0-byte & bad-header crash recovery / refusal
+ *  16. Plaintext WAL-to-snapshot pairing (stale snapshot + post-checkpoint WAL, foreign WAL beside
+ *      another snapshot) & `QuotaExceededError` recovery on `saveToOpfs` after `checkpoint()`
  */
 
 import assert from "node:assert/strict";
@@ -33,7 +38,13 @@ import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
-import { TrajectEdgeWasm, TrajectEdgeDb } from "./trajectdb_wasm.mjs";
+import {
+  TrajectEdgeWasm,
+  TrajectEdgeDb,
+  OpfsLockError,
+  OpfsCheckpointError,
+  OpfsSnapshotCorruptError,
+} from "./trajectdb_wasm.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -222,6 +233,10 @@ function createOpfsStub() {
       }
       return fileHandle(name);
     },
+    async removeEntry(name) {
+      if (!files.has(name)) throw notFound(name);
+      files.delete(name);
+    },
   };
   return {
     files,
@@ -345,12 +360,15 @@ async function testOpfsPersistence(runtime) {
     assert.equal(s5.walStats().frames_since_checkpoint, 1);
     s5.close();
 
-    // An existing 0-byte snapshot, as left by a crash after getFileHandle({ create: true }).
+    // An existing 0-byte snapshot without a `.prev` fallback must fail closed (never silently
+    // return an empty database after a mid-write SIGKILL truncated the snapshot to 0 bytes).
     const emptyFile = "e2e-opfs-empty.tedge";
     opfs.files.set(emptyFile, new Uint8Array(0));
-    const empty = await runtime.openFromOpfsWithWal(emptyFile, null);
-    assert.equal(empty.stats().spans, 0, "a 0-byte snapshot must open an empty database");
-    empty.close();
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(emptyFile, null),
+      (err) => err instanceof OpfsSnapshotCorruptError && err.code === "OPFS_CORRUPT_SNAPSHOT",
+      "a 0-byte snapshot without .prev must fail closed with OpfsSnapshotCorruptError"
+    );
   } finally {
     for (const [key, desc] of savedGlobals) {
       if (desc) {
@@ -358,6 +376,783 @@ async function testOpfsPersistence(runtime) {
       } else {
         delete globalThis[key];
       }
+    }
+  }
+}
+
+// In-memory stand-in for browser `navigator.locks` supporting exclusive `ifAvailable: true` locks
+// across multiple simulated tabs/contexts sharing one origin broker.
+function createWebLocksStub() {
+  const held = new Set();
+  return {
+    held,
+    async request(name, optionsOrCb, maybeCb) {
+      const options = typeof optionsOrCb === "function" ? {} : (optionsOrCb || {});
+      const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb;
+      const ifAvailable = Boolean(options.ifAvailable);
+      if (held.has(name)) {
+        if (ifAvailable) {
+          return await cb(null);
+        }
+        throw new Error(`WebLocks stub does not support blocking wait for '${name}'`);
+      }
+      held.add(name);
+      try {
+        return await cb({ name, mode: options.mode || "exclusive" });
+      } finally {
+        held.delete(name);
+      }
+    },
+    holdExternal(name) {
+      if (held.has(name)) {
+        throw new Error(`external lock '${name}' already held`);
+      }
+      held.add(name);
+      return () => {
+        held.delete(name);
+      };
+    },
+  };
+}
+
+async function testOpfsLocking(runtime) {
+  const opfs = createOpfsStub();
+  const locks = createWebLocksStub();
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const setNavigator = (value) =>
+    Object.defineProperty(globalThis, "navigator", { value, configurable: true, writable: true });
+
+  let ts = 1710000700000;
+  const ingest = (db, id) => {
+    ts += 1000;
+    db.ingestSpan({
+      span_id: id,
+      trace_id: "tr_lock",
+      name: "lock.turn",
+      output_text: `LOCK ${id}`,
+      timestamp_ms: ts,
+    });
+  };
+  const spanIds = (db) => db.querySql("SELECT span_id FROM spans").rows.map((r) => r[0]).sort();
+
+  try {
+    setNavigator({ storage: opfs.navigator.storage, locks });
+
+    // 1. Two contexts/tabs on the same OPFS name: external tab holds the Web Lock -> second open
+    // fails with typed OpfsLockError(OPFS_LOCK_HELD); releasing allows sequential open to succeed.
+    const tabFile = "tab-shared.tedge";
+    const tabA = await runtime.openFromOpfsWithWal(tabFile);
+    ingest(tabA, "tab_row_1");
+    await tabA.saveWalToOpfs(tabFile);
+    assert.ok(locks.held.has(`trajectdb:opfs:${tabFile}`), "open handle must hold exclusive Web Lock");
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(tabFile),
+      (err) => err instanceof OpfsLockError && err.code === "OPFS_LOCK_HELD" && err.filename === tabFile,
+      "second open on same filename must reject with OpfsLockError(OPFS_LOCK_HELD)"
+    );
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(`./${tabFile}`),
+      (err) => err instanceof OpfsLockError && err.code === "OPFS_LOCK_HELD" && err.filename === tabFile,
+      "normalized ./filename must conflict with the active handle"
+    );
+    tabA.close();
+    // Allow tabA's Web Lock release microtask to finish before simulating a second tab acquiring it.
+    await Promise.resolve();
+
+    // Simulate another browser tab holding the Web Lock independently of this page's registry.
+    const releaseOtherTab = locks.holdExternal(`trajectdb:opfs:${tabFile}`);
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(tabFile),
+      (err) => err instanceof OpfsLockError && err.code === "OPFS_LOCK_HELD",
+      "external tab holding Web Lock must block open with OpfsLockError"
+    );
+    releaseOtherTab();
+
+    // Sequential open after release succeeds and preserves all rows.
+    const tabB = await runtime.openFromOpfsWithWal(tabFile);
+    assert.deepEqual(spanIds(tabB), ["tab_row_1"], "sequential reopen after unlock must keep all rows");
+    ingest(tabB, "tab_row_2");
+    await tabB.saveWalToOpfs(tabFile);
+    tabB.free();
+
+    const tabC = await runtime.openFromOpfsWithWal(tabFile);
+    assert.deepEqual(spanIds(tabC), ["tab_row_1", "tab_row_2"]);
+    tabC.close();
+
+    // 2. 8 concurrent instances in one page on the SAME filename -> 1 wins, 7 fail cleanly!
+    const sameFile = "eight-same.tedge";
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 8 }, () => runtime.openFromOpfsWithWal(sameFile))
+    );
+    const winners = outcomes.filter((o) => o.status === "fulfilled").map((o) => o.value);
+    const losers = outcomes.filter((o) => o.status === "rejected").map((o) => o.reason);
+    assert.equal(winners.length, 1, "exactly 1 of 8 concurrent opens on the same filename must succeed");
+    assert.equal(losers.length, 7, "7 of 8 concurrent opens on the same filename must fail cleanly");
+    for (const err of losers) {
+      assert.ok(err instanceof OpfsLockError && err.code === "OPFS_LOCK_HELD", `unexpected error: ${err}`);
+    }
+    winners[0].close();
+
+    // 8 sequential open -> write -> save -> close cycles preserve ALL 8 rows!
+    for (let i = 0; i < 8; i++) {
+      const h = await runtime.openFromOpfsWithWal(sameFile);
+      ingest(h, `seq_${i}`);
+      await h.saveWalToOpfs(sameFile);
+      h.close();
+    }
+    const seqCheck = await runtime.openFromOpfsWithWal(sameFile);
+    assert.equal(spanIds(seqCheck).length, 8, "8 sequential close+open cycles must preserve all 8 rows");
+    seqCheck.close();
+
+    // 3. 8 distinct filenames open concurrently -> ALL 8 succeed!
+    const distinctFiles = Array.from({ length: 8 }, (_, i) => `distinct-${i}.tedge`);
+    const handles = await Promise.all(
+      distinctFiles.map((name) => runtime.openFromOpfsWithWal(name))
+    );
+    try {
+      for (let i = 0; i < 8; i++) {
+        ingest(handles[i], `d_${i}`);
+        await handles[i].saveWalToOpfs(distinctFiles[i]);
+      }
+    } finally {
+      for (const h of handles) h.close();
+    }
+    for (let i = 0; i < 8; i++) {
+      const check = await runtime.openFromOpfsWithWal(distinctFiles[i]);
+      assert.deepEqual(spanIds(check), [`d_${i}`]);
+      check.close();
+    }
+
+    // 4. Failed open partway through MUST release both locks so the next open succeeds!
+    const badFile = "corrupt-release.tedge";
+    opfs.files.set(badFile, new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05]));
+    await assert.rejects(runtime.openFromOpfsWithWal(badFile));
+    assert.equal(locks.held.has(`trajectdb:opfs:${badFile}`), false, "failed open must release Web Lock");
+    opfs.files.delete(badFile);
+    const recoveredAfterFail = await runtime.openFromOpfsWithWal(badFile);
+    assert.equal(recoveredAfterFail.stats().spans, 0);
+    recoveredAfterFail.close();
+
+    // 5. Lock-less environment (no navigator.locks): external concurrent write is detected on save!
+    setNavigator({ storage: opfs.navigator.storage });
+    const locklessFile = "lockless.tedge";
+    const hLockless = await runtime.openFromOpfsWithWal(locklessFile);
+    ingest(hLockless, "ll_1");
+    hLockless.checkpoint();
+    await hLockless.saveToOpfs(locklessFile);
+    await hLockless.saveWalToOpfs(locklessFile);
+
+    // Simulate external writer modifying the snapshot in OPFS behind our back
+    const externalSnap = new Uint8Array([0x54, 0x45, 0x44, 0x47, 0xff]);
+    opfs.files.set(locklessFile, externalSnap);
+    await assert.rejects(
+      hLockless.saveToOpfs(locklessFile),
+      (err) => err instanceof OpfsLockError && err.code === "OPFS_CONCURRENT_WRITE",
+      "lock-less saveToOpfs must detect external snapshot modification"
+    );
+    assert.deepEqual(opfs.files.get(locklessFile), externalSnap, "external snapshot must not be clobbered");
+
+    // Simulate external writer modifying the WAL in OPFS behind our back
+    const externalWal = new Uint8Array([0x54, 0x45, 0x44, 0x57, 0x01, 0xaa]);
+    opfs.files.set(`${locklessFile}.wal`, externalWal);
+    await assert.rejects(
+      hLockless.saveWalToOpfs(locklessFile),
+      (err) => err instanceof OpfsLockError && err.code === "OPFS_CONCURRENT_WRITE",
+      "lock-less saveWalToOpfs must detect external WAL modification"
+    );
+    assert.deepEqual(opfs.files.get(`${locklessFile}.wal`), externalWal, "external WAL must not be clobbered");
+    hLockless.close();
+  } finally {
+    if (savedNavigator) {
+      Object.defineProperty(globalThis, "navigator", savedNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+}
+
+async function testOpfsAtomicSnapshotStagingAndRecovery(runtime) {
+  const opfs = createOpfsStub();
+  const locks = createWebLocksStub();
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const setNavigator = (value) =>
+    Object.defineProperty(globalThis, "navigator", { value, configurable: true, writable: true });
+
+  let ts = 1710000750000;
+  const ingest = (db, id) => {
+    ts += 100;
+    db.ingestSpan({
+      span_id: id,
+      trace_id: "tr_atomic",
+      name: "atomic.turn",
+      output_text: `ATOMIC ${id}`,
+      timestamp_ms: ts,
+    });
+  };
+  const spanIds = (db) => db.querySql("SELECT span_id FROM spans").rows.map((r) => r[0]).sort();
+
+  try {
+    setNavigator({ storage: opfs.navigator.storage, locks });
+
+    // 1. Atomic staging: first save writes `<name>` cleanly (removes `.tmp`); second save
+    //    preserves the prior valid snapshot in `<name>.prev` before promoting the new snapshot.
+    const file = "atomic-stage.tedge";
+    const h1 = await runtime.openFromOpfsWithWal(file);
+    ingest(h1, "base_1");
+    ingest(h1, "base_2");
+    h1.checkpoint();
+    await h1.saveToOpfs(file);
+    await h1.saveWalToOpfs(file);
+    assert.equal(opfs.files.has(`${file}.tmp`), false, ".tmp staging file must be cleaned up after save");
+    const snapV1 = new Uint8Array(opfs.files.get(file));
+
+    ingest(h1, "base_3");
+    h1.checkpoint();
+    await h1.saveToOpfs(file);
+    await h1.saveWalToOpfs(file);
+    assert.equal(opfs.files.has(`${file}.tmp`), false, ".tmp staging file must be cleaned up on second save");
+    assert.deepEqual(
+      opfs.files.get(`${file}.prev`),
+      snapV1,
+      "second saveToOpfs must preserve the previous valid snapshot in <name>.prev"
+    );
+    h1.close();
+
+    // 2. Simulate SIGKILL leaving a 0-byte `.tedge` WITH valid `.prev` (and uncommitted WAL):
+    //    reopen must recover all base rows from `.prev` instead of returning an empty DB!
+    const crashFile = "sigkill-zero.tedge";
+    const c1 = await runtime.openFromOpfsWithWal(crashFile);
+    ingest(c1, "k_base_1");
+    ingest(c1, "k_base_2");
+    c1.checkpoint();
+    await c1.saveToOpfs(crashFile);
+    await c1.saveWalToOpfs(crashFile);
+    ingest(c1, "k_wal_3");
+    await c1.saveWalToOpfs(crashFile);
+    // Copy the valid snapshot to `.prev` (as writeOpfsSnapshotAtomic does before replacing `<name>`)
+    // and truncate `<name>` to 0 bytes as Firefox SIGKILL does during overwrite.
+    opfs.files.set(`${crashFile}.prev`, new Uint8Array(opfs.files.get(crashFile)));
+    opfs.files.set(crashFile, new Uint8Array(0));
+    c1.close();
+
+    const recoveredZero = await runtime.openFromOpfsWithWal(crashFile);
+    assert.deepEqual(
+      spanIds(recoveredZero),
+      ["k_base_1", "k_base_2", "k_wal_3"],
+      "0-byte .tedge with valid .prev + .wal must recover all base and WAL rows"
+    );
+    // Saving again must heal the 0-byte primary snapshot without overwriting .prev with 0 bytes.
+    recoveredZero.checkpoint();
+    await recoveredZero.saveToOpfs(crashFile);
+    await recoveredZero.saveWalToOpfs(crashFile);
+    assert.ok(opfs.files.get(crashFile).length >= 14, "subsequent saveToOpfs must heal 0-byte snapshot");
+    assert.ok(opfs.files.get(`${crashFile}.prev`).length >= 14, "0-byte primary must never overwrite valid .prev");
+    recoveredZero.close();
+
+    // 3. Truncated / bad-header `.tedge` WITH valid `.prev` -> recovers from `.prev`!
+    opfs.files.set(`${crashFile}.prev`, new Uint8Array(opfs.files.get(crashFile)));
+    opfs.files.set(crashFile, new Uint8Array([0x54, 0x45, 0x44, 0x47, 0x02])); // truncated 5-byte TEDG header
+    const recoveredTrunc = await runtime.openFromOpfsWithWal(crashFile);
+    assert.deepEqual(
+      spanIds(recoveredTrunc),
+      ["k_base_1", "k_base_2", "k_wal_3"],
+      "truncated .tedge with valid .prev must recover all rows from .prev"
+    );
+    recoveredTrunc.close();
+
+    // 4. 0-byte `.tedge` WITHOUT `.prev` -> refuses loudly with OpfsSnapshotCorruptError!
+    const noPrevZero = "zero-no-prev.tedge";
+    opfs.files.set(noPrevZero, new Uint8Array(0));
+    await assert.rejects(
+      runtime.openFromOpfs(noPrevZero),
+      (err) => err instanceof OpfsSnapshotCorruptError && err.code === "OPFS_CORRUPT_SNAPSHOT",
+      "openFromOpfs on 0-byte .tedge without .prev must reject with OpfsSnapshotCorruptError"
+    );
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(noPrevZero),
+      (err) => err instanceof OpfsSnapshotCorruptError && err.code === "OPFS_CORRUPT_SNAPSHOT",
+      "openFromOpfsWithWal on 0-byte .tedge without .prev must reject with OpfsSnapshotCorruptError"
+    );
+    assert.equal(locks.held.has(`trajectdb:opfs:${noPrevZero}`), false, "corrupt-open rejection must release lock");
+
+    // 5. Bad-header / truncated `.tedge` WITHOUT `.prev` -> refuses loudly with OpfsSnapshotCorruptError!
+    const badHdrFile = "bad-header-no-prev.tedge";
+    opfs.files.set(badHdrFile, new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05]));
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(badHdrFile),
+      (err) => err instanceof OpfsSnapshotCorruptError && err.code === "OPFS_CORRUPT_SNAPSHOT",
+      "bad-header .tedge without .prev must reject with OpfsSnapshotCorruptError"
+    );
+    assert.equal(locks.held.has(`trajectdb:opfs:${badHdrFile}`), false);
+
+    // 6. Truly non-existent `<name>` (with NO `.prev`) -> opens fresh empty DB cleanly!
+    const brandNew = await runtime.openFromOpfsWithWal("truly-missing.tedge");
+    assert.equal(brandNew.stats().spans, 0);
+    brandNew.close();
+  } finally {
+    if (savedNavigator) {
+      Object.defineProperty(globalThis, "navigator", savedNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+}
+
+async function testOpfsPlaintextWalPairingAndQuotaRecovery(runtime) {
+  const opfs = createOpfsStub();
+  const locks = createWebLocksStub();
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const setNavigator = (value) =>
+    Object.defineProperty(globalThis, "navigator", { value, configurable: true, writable: true });
+
+  let ts = 1710000800000;
+  const ingestRange = (db, prefix, start, end) => {
+    for (let i = start; i <= end; i++) {
+      ts += 10;
+      db.ingestSpan({
+        span_id: `${prefix}_${String(i).padStart(3, "0")}`,
+        trace_id: `tr_${prefix}`,
+        name: "pair.turn",
+        output_text: `${prefix} ${i}`,
+        timestamp_ms: ts,
+      });
+    }
+  };
+  const spanIds = (db) => db.querySql("SELECT span_id FROM spans").rows.map((r) => r[0]).sort();
+
+  try {
+    setNavigator({ storage: opfs.navigator.storage, locks });
+
+    // 1. Old snapshot (S1..S50) + newer post-checkpoint WAL (S101..S150) in plaintext -> MUST FAIL LOUDLY!
+    const gapFile = "plain-gap.tedge";
+    const g = await runtime.openFromOpfsWithWal(gapFile);
+    ingestRange(g, "s", 1, 50);
+    g.checkpoint();
+    await g.saveToOpfs(gapFile);
+    await g.saveWalToOpfs(gapFile);
+    const snap50 = new Uint8Array(opfs.files.get(gapFile));
+
+    ingestRange(g, "s", 51, 100);
+    g.checkpoint();
+    ingestRange(g, "s", 101, 150);
+    const wal101_150 = g.exportWalBytes();
+    g.close();
+
+    opfs.files.set(gapFile, snap50);
+    opfs.files.set(`${gapFile}.wal`, wal101_150);
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(gapFile),
+      /mismatch|gap|pairing|corrupt/i,
+      "old snapshot S1..S50 + post-checkpoint WAL S101..S150 must fail loudly in plaintext"
+    );
+    assert.equal(locks.held.has(`trajectdb:opfs:${gapFile}`), false, "failed pairing open must release lock");
+
+    // 2. Foreign x.tedge.wal beside y.tedge in plaintext -> MUST FAIL LOUDLY!
+    const xFile = "foreign-x.tedge";
+    const yFile = "foreign-y.tedge";
+    const dbX = await runtime.openFromOpfsWithWal(xFile);
+    ingestRange(dbX, "x", 1, 10);
+    dbX.checkpoint();
+    await dbX.saveToOpfs(xFile);
+    ingestRange(dbX, "x", 11, 15);
+    await dbX.saveWalToOpfs(xFile);
+    const xWal = new Uint8Array(opfs.files.get(`${xFile}.wal`));
+    dbX.close();
+
+    // 2a. Populated y.tedge + foreign x.tedge.wal
+    const dbY = await runtime.openFromOpfsWithWal(yFile);
+    ingestRange(dbY, "y", 1, 10);
+    dbY.checkpoint();
+    await dbY.saveToOpfs(yFile);
+    await dbY.saveWalToOpfs(yFile);
+    dbY.close();
+
+    opfs.files.set(`${yFile}.wal`, xWal);
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(yFile),
+      /mismatch|foreign|pairing|corrupt/i,
+      "foreign x.tedge.wal beside populated y.tedge must fail loudly"
+    );
+    assert.equal(locks.held.has(`trajectdb:opfs:${yFile}`), false);
+
+    // 2b. Empty saved y2.tedge + foreign x.tedge.wal
+    const yEmptyFile = "foreign-y-empty.tedge";
+    const dbYEmpty = await runtime.openFromOpfsWithWal(yEmptyFile);
+    await dbYEmpty.saveToOpfs(yEmptyFile);
+    dbYEmpty.close();
+
+    opfs.files.set(`${yEmptyFile}.wal`, xWal);
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(yEmptyFile),
+      /mismatch|foreign|pairing|corrupt/i,
+      "foreign x.tedge.wal beside empty saved y.tedge must fail loudly"
+    );
+
+    // 3. Realistic QuotaExceededError on saveToOpfs after checkpoint() followed by saveWalToOpfs:
+    //    must refuse saveWalToOpfs with OpfsCheckpointError(OPFS_SNAPSHOT_REQUIRED), keep pre-checkpoint
+    //    WAL intact on disk (ZERO lost rows on reopen), and allow retry of saveToOpfs!
+    const quotaFile = "quota-ckpt.tedge";
+    const q1 = await runtime.openFromOpfsWithWal(quotaFile);
+    ingestRange(q1, "q", 1, 50);
+    q1.checkpoint();
+    await q1.saveToOpfs(quotaFile);
+    await q1.saveWalToOpfs(quotaFile);
+
+    ingestRange(q1, "q", 51, 100);
+    await q1.saveWalToOpfs(quotaFile);
+    const durableWal51_100 = new Uint8Array(opfs.files.get(`${quotaFile}.wal`));
+
+    q1.checkpoint();
+    opfs.failNextWrite(new DOMException("storage quota exceeded", "QuotaExceededError"));
+    await assert.rejects(
+      q1.saveToOpfs(quotaFile),
+      (err) => err.name === "QuotaExceededError",
+      "injected QuotaExceededError on saveToOpfs must reject"
+    );
+
+    // Even if more rows are written, saveWalToOpfs MUST refuse before overwriting durableWal51_100!
+    ingestRange(q1, "q", 101, 150);
+    await assert.rejects(
+      q1.saveWalToOpfs(quotaFile),
+      (err) => err instanceof OpfsCheckpointError && err.code === "OPFS_SNAPSHOT_REQUIRED",
+      "saveWalToOpfs after failed saveToOpfs must fail with OpfsCheckpointError(OPFS_SNAPSHOT_REQUIRED)"
+    );
+    assert.deepEqual(
+      opfs.files.get(`${quotaFile}.wal`),
+      durableWal51_100,
+      "refused saveWalToOpfs must leave pre-checkpoint WAL untouched on disk"
+    );
+    // Simulate crash/close before retry -> reopening recovers ALL 100 committed rows q_001..q_100!
+    q1.close();
+
+    const q2 = await runtime.openFromOpfsWithWal(quotaFile);
+    assert.equal(q2.stats().spans, 100, "reopen after failed saveToOpfs must lose ZERO pre-checkpoint rows");
+    const ids2 = spanIds(q2);
+    assert.equal(ids2[0], "q_001");
+    assert.equal(ids2[99], "q_100");
+
+    // Retry path: checkpoint + QuotaExceededError on saveToOpfs + retry saveToOpfs succeeds + saveWalToOpfs succeeds!
+    ingestRange(q2, "q", 101, 150);
+    q2.checkpoint();
+    opfs.failNextWrite(new DOMException("storage quota exceeded", "QuotaExceededError"));
+    await assert.rejects(
+      q2.saveToOpfs(quotaFile),
+      (err) => err.name === "QuotaExceededError"
+    );
+    await assert.rejects(
+      q2.saveWalToOpfs(quotaFile),
+      (err) => err instanceof OpfsCheckpointError && err.code === "OPFS_SNAPSHOT_REQUIRED"
+    );
+    assert.ok((await q2.saveToOpfs(quotaFile)) > 0, "retrying saveToOpfs must succeed");
+    assert.equal(await q2.saveWalToOpfs(quotaFile), 0, "saveWalToOpfs succeeds once matching snapshot is saved");
+    q2.close();
+
+    const q3 = await runtime.openFromOpfsWithWal(quotaFile);
+    assert.equal(q3.stats().spans, 150, "all 150 rows must be preserved after retried checkpoint save");
+    q3.close();
+
+    // 4. Snapshot saved WITHOUT checkpoint(), followed by more WAL frames -> lossless replay!
+    const midFile = "mid-wal-save.tedge";
+    const m1 = await runtime.openFromOpfsWithWal(midFile);
+    m1.ingestSpan({ span_id: "mid_A", trace_id: "tr_mid", name: "a", timestamp_ms: 100 });
+    await m1.saveToOpfs(midFile);
+    m1.ingestSpan({ span_id: "mid_B", trace_id: "tr_mid", name: "b", timestamp_ms: 200 });
+    await m1.saveWalToOpfs(midFile);
+    m1.close();
+
+    const m2 = await runtime.openFromOpfsWithWal(midFile);
+    assert.deepEqual(spanIds(m2), ["mid_A", "mid_B"], "mid-WAL snapshot + later WAL frame must reopen cleanly");
+    m2.close();
+
+    // 5. WAL two checkpoint epochs behind with 0 live frames -> reopens cleanly!
+    const eFile = "two-epoch-stale.tedge";
+    const e1 = await runtime.openFromOpfsWithWal(eFile);
+    ingestRange(e1, "ep", 1, 3);
+    await e1.saveWalToOpfs(eFile);
+    e1.checkpoint();
+    await e1.saveToOpfs(eFile);
+    e1.close(); // intentionally skip saveWalToOpfs
+
+    const e2 = await runtime.openFromOpfsWithWal(eFile);
+    e2.checkpoint();
+    await e2.saveToOpfs(eFile);
+    e2.close();
+
+    const e3 = await runtime.openFromOpfsWithWal(eFile);
+    assert.equal(e3.stats().spans, 3, "WAL two checkpoint epochs behind with 0 live frames must reopen with 3 rows");
+    e3.close();
+
+    // 6. Deleting <name> and <name>.wal while <name>.prev exists MUST NOT resurrect deleted rows.
+    const delFile = "delete-no-resurrect.tedge";
+    const d1 = await runtime.openFromOpfsWithWal(delFile);
+    ingestRange(d1, "dl", 1, 2);
+    d1.checkpoint();
+    await d1.saveToOpfs(delFile);
+    ingestRange(d1, "dl", 3, 4);
+    d1.checkpoint();
+    await d1.saveToOpfs(delFile);
+    assert.ok(opfs.files.has(`${delFile}.prev`), "second save creates .prev");
+    d1.close();
+
+    opfs.files.delete(delFile);
+    opfs.files.delete(`${delFile}.wal`);
+    const d2 = await runtime.openFromOpfsWithWal(delFile);
+    assert.equal(d2.stats().spans, 0, "deleted DB must open empty instead of resurrecting from .prev");
+    assert.equal(opfs.files.has(`${delFile}.prev`), false, "orphaned .prev must be removed on fresh open");
+    d2.close();
+
+    const d3 = await runtime.openFromOpfsWithWal(delFile);
+    ingestRange(d3, "dl2", 1, 2);
+    d3.checkpoint();
+    await d3.saveToOpfs(delFile);
+    ingestRange(d3, "dl2", 3, 4);
+    d3.checkpoint();
+    await d3.saveToOpfs(delFile);
+    d3.close();
+    await TrajectEdgeWasm.deleteFromOpfs(delFile);
+    for (const sfx of ["", ".wal", ".prev", ".tmp"]) {
+      assert.equal(opfs.files.has(`${delFile}${sfx}`), false, `deleteFromOpfs must remove ${delFile}${sfx}`);
+    }
+
+    // 7. ingestSpan without timestamp_ms as first write (fresh origin and after checkpoint).
+    const noTsFile = "no-ts-first.tedge";
+    const nt1 = await runtime.openFromOpfsWithWal(noTsFile);
+    nt1.ingestSpan({ span_id: "nt_1", trace_id: "tr_nt" });
+    await nt1.saveWalToOpfs(noTsFile);
+    nt1.close();
+    const nt2 = await runtime.openFromOpfsWithWal(noTsFile);
+    assert.equal(nt2.stats().spans, 1, "fresh DB ingestSpan without timestamp_ms must reopen cleanly");
+    nt2.checkpoint();
+    await nt2.saveToOpfs(noTsFile);
+    await nt2.saveWalToOpfs(noTsFile);
+    nt2.ingestSpan({ span_id: "nt_2", trace_id: "tr_nt" });
+    await nt2.saveWalToOpfs(noTsFile);
+    nt2.close();
+    const nt3 = await runtime.openFromOpfsWithWal(noTsFile);
+    assert.equal(nt3.stats().spans, 2, "post-checkpoint ingestSpan without timestamp_ms must reopen cleanly");
+    nt3.close();
+
+    // 8. Non-corruption openBytes failures (OOM, plaintext-with-key) must NOT fall back to .prev.
+    const oomFile = "oom-no-fallback.tedge";
+    const o1 = await runtime.openFromOpfsWithWal(oomFile);
+    ingestRange(o1, "oo", 1, 2);
+    o1.checkpoint();
+    await o1.saveToOpfs(oomFile);
+    ingestRange(o1, "oo", 3, 3);
+    o1.checkpoint();
+    await o1.saveToOpfs(oomFile);
+    o1.close();
+    const origMainBytes = new Uint8Array(opfs.files.get(oomFile));
+    const origPrevBytes = new Uint8Array(opfs.files.get(`${oomFile}.prev`));
+    const origOpenBytes = runtime.openBytes.bind(runtime);
+    runtime.openBytes = (bytes, opts) => {
+      throw new Error("WASM OOM allocating snapshot input buffer");
+    };
+    try {
+      await assert.rejects(
+        runtime.openFromOpfsWithWal(oomFile),
+        /WASM OOM/,
+        "WASM OOM must reject without falling back to .prev"
+      );
+    } finally {
+      runtime.openBytes = origOpenBytes;
+    }
+    assert.deepEqual(opfs.files.get(oomFile), origMainBytes, "OOM open must leave main unchanged");
+    assert.deepEqual(opfs.files.get(`${oomFile}.prev`), origPrevBytes, "OOM open must leave .prev unchanged");
+
+    const testKeyHex = "0123456789abcdef".repeat(4);
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(oomFile, { encryptionKeyHex: testKeyHex }),
+      (err) =>
+        !(err instanceof OpfsSnapshotCorruptError) &&
+        /plaintext \.tedge snapshot rejected/i.test(String(err.message)),
+      "opening plaintext main with encryption key must throw permission error, not OpfsSnapshotCorruptError"
+    );
+
+    // 9. Turning on encryption must remove plaintext .prev; internal rotation checkpoint must guard saveWalToOpfs.
+    const encFile = "plain-to-enc.tedge";
+    const secretText = "SUPER_SECRET_PLAINTEXT_MARKER_9911";
+    const pe1 = await runtime.openFromOpfsWithWal(encFile);
+    pe1.ingestSpan({ span_id: "sec_1", trace_id: "tr_sec", output_text: secretText, timestamp_ms: 1 });
+    pe1.checkpoint();
+    await pe1.saveToOpfs(encFile);
+    await pe1.saveWalToOpfs(encFile);
+    pe1.ingestSpan({ span_id: "sec_2", trace_id: "tr_sec", output_text: secretText, timestamp_ms: 2 });
+    await pe1.saveWalToOpfs(encFile);
+    const durablePlainWal = new Uint8Array(opfs.files.get(`${encFile}.wal`));
+
+    pe1.setEncryptionKeyHex(testKeyHex);
+    opfs.failNextWrite(new DOMException("storage quota exceeded", "QuotaExceededError"));
+    await assert.rejects(
+      pe1.saveToOpfs(encFile),
+      (err) => err.name === "QuotaExceededError"
+    );
+    await assert.rejects(
+      pe1.saveWalToOpfs(encFile),
+      (err) => err instanceof OpfsCheckpointError && err.code === "OPFS_SNAPSHOT_REQUIRED",
+      "saveWalToOpfs after setEncryptionKeyHex internal checkpoint + failed saveToOpfs must reject"
+    );
+    assert.deepEqual(
+      opfs.files.get(`${encFile}.wal`),
+      durablePlainWal,
+      "refused saveWalToOpfs must leave pre-rotation WAL untouched"
+    );
+    assert.ok((await pe1.saveToOpfs(encFile)) > 0);
+    await pe1.saveWalToOpfs(encFile);
+    pe1.close();
+
+    const secretBytes = new TextEncoder().encode(secretText);
+    const containsBytes = (hay, needle) => {
+      for (let i = 0; i <= hay.length - needle.length; i++) {
+        let ok = true;
+        for (let j = 0; j < needle.length; j++) {
+          if (hay[i + j] !== needle[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) return true;
+      }
+      return false;
+    };
+    for (const sfx of ["", ".prev", ".tmp"]) {
+      const f = opfs.files.get(`${encFile}${sfx}`);
+      if (!f) continue;
+      const isTedg = f.length >= 4 && f[0] === 0x54 && f[1] === 0x45 && f[2] === 0x44 && f[3] === 0x47;
+      assert.equal(isTedg, false, `${encFile}${sfx} must not remain plaintext TEDG after encryption`);
+      assert.equal(containsBytes(f, secretBytes), false, `${encFile}${sfx} must not contain plaintext secret`);
+    }
+
+    // Also verify setEncryptionPassphrase triggers the same OPFS_SNAPSHOT_REQUIRED guard.
+    const passFile = "plain-to-pass.tedge";
+    const pp1 = await runtime.openFromOpfsWithWal(passFile);
+    pp1.ingestSpan({ span_id: "pp_1", trace_id: "tr_pp", timestamp_ms: 1 });
+    pp1.checkpoint();
+    await pp1.saveToOpfs(passFile);
+    await pp1.saveWalToOpfs(passFile);
+    pp1.ingestSpan({ span_id: "pp_2", trace_id: "tr_pp", timestamp_ms: 2 });
+    await pp1.saveWalToOpfs(passFile);
+    const durablePassWal = new Uint8Array(opfs.files.get(`${passFile}.wal`));
+    pp1.setEncryptionPassphrase("correct horse battery staple", new Uint8Array(16).fill(0x5a));
+    opfs.failNextWrite(new DOMException("storage quota exceeded", "QuotaExceededError"));
+    await assert.rejects(
+      pp1.saveToOpfs(passFile),
+      (err) => err.name === "QuotaExceededError"
+    );
+    await assert.rejects(
+      pp1.saveWalToOpfs(passFile),
+      (err) => err instanceof OpfsCheckpointError && err.code === "OPFS_SNAPSHOT_REQUIRED",
+      "saveWalToOpfs after setEncryptionPassphrase internal checkpoint + failed saveToOpfs must reject"
+    );
+    assert.deepEqual(opfs.files.get(`${passFile}.wal`), durablePassWal);
+    pp1.close();
+
+    // 10. Reopen from a mid-WAL snapshot (saved without checkpoint), write new row, saveWalToOpfs, reopen!
+    const midReopenFile = "mid-reopen-write.tedge";
+    const mr1 = await runtime.openFromOpfsWithWal(midReopenFile);
+    mr1.ingestSpan({ span_id: "mr_A", trace_id: "tr_mr", name: "a", timestamp_ms: 100 });
+    await mr1.saveToOpfs(midReopenFile); // no checkpoint, no saveWalToOpfs
+    mr1.close();
+    const mr2 = await runtime.openFromOpfsWithWal(midReopenFile);
+    assert.deepEqual(spanIds(mr2), ["mr_A"]);
+    mr2.ingestSpan({ span_id: "mr_B", trace_id: "tr_mr", name: "b", timestamp_ms: 200 });
+    await mr2.saveWalToOpfs(midReopenFile);
+    mr2.close();
+    const mr3 = await runtime.openFromOpfsWithWal(midReopenFile);
+    assert.deepEqual(spanIds(mr3), ["mr_A", "mr_B"], "reopen mid-WAL -> write -> saveWalToOpfs -> reopen must succeed");
+    mr3.close();
+
+    // 11. Upgrade from v1.12.0 level-1 snapshot + pending TEDW\x01 WAL -> saveToOpfs -> reopen!
+    const upgFile = "v112-upgrade.tedge";
+    const legacyDb = runtime.open();
+    legacyDb.enableWal(true);
+    const legacySnap = legacyDb.saveBytes();
+    legacyDb.ingestSpan({ span_id: "upg_1", trace_id: "tr_upg", name: "a", timestamp_ms: 10 });
+    const legacyWal = legacyDb.exportWalBytes();
+    legacyDb.close();
+    assert.equal(legacyWal[4], 1, "legacy level-1 WAL must use TEDW\\x01");
+    opfs.files.set(upgFile, new Uint8Array(legacySnap));
+    opfs.files.set(`${upgFile}.wal`, new Uint8Array(legacyWal));
+
+    // 11a. Open upgraded handle, saveToOpfs without checkpoint or saveWalToOpfs (leaving TEDW\x01 on disk), reopen!
+    const u1 = await runtime.openFromOpfsWithWal(upgFile);
+    assert.deepEqual(spanIds(u1), ["upg_1"]);
+    await u1.saveToOpfs(upgFile);
+    u1.close();
+    const u2 = await runtime.openFromOpfsWithWal(upgFile);
+    assert.deepEqual(spanIds(u2), ["upg_1"], "v1.12.0 DB with stale TEDW\\x01 WAL after saveToOpfs must reopen");
+    u2.ingestSpan({ span_id: "upg_2", trace_id: "tr_upg", name: "b", timestamp_ms: 20 });
+    await u2.saveWalToOpfs(upgFile);
+    assert.equal(opfs.files.get(`${upgFile}.wal`)[4], 2, "upgraded OPFS WAL must use TEDW\\x02");
+    u2.close();
+    const u3 = await runtime.openFromOpfsWithWal(upgFile);
+    assert.deepEqual(spanIds(u3), ["upg_1", "upg_2"]);
+    u3.close();
+
+    // 11b. Open v1.12.0 snap+WAL, saveToOpfs, write new frame, saveWalToOpfs, reopen!
+    const upgFile2 = "v112-upgrade-write.tedge";
+    opfs.files.set(upgFile2, new Uint8Array(legacySnap));
+    opfs.files.set(`${upgFile2}.wal`, new Uint8Array(legacyWal));
+    const uw1 = await runtime.openFromOpfsWithWal(upgFile2);
+    await uw1.saveToOpfs(upgFile2);
+    uw1.ingestSpan({ span_id: "upg_w2", trace_id: "tr_upg", name: "b", timestamp_ms: 30 });
+    await uw1.saveWalToOpfs(upgFile2);
+    assert.equal(opfs.files.get(`${upgFile2}.wal`)[4], 2, "upgraded replayed WAL must emit TEDW\\x02");
+    uw1.close();
+    const uw2 = await runtime.openFromOpfsWithWal(upgFile2);
+    assert.deepEqual(spanIds(uw2), ["upg_1", "upg_w2"]);
+    uw2.close();
+
+    // 12. Key rotation K1 -> K2 leaves K1 in .prev; opening with stale K1 MUST reject without .prev fallback!
+    const rotFile = "key-rot-no-fallback.tedge";
+    const key1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    const key2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    const r1 = await runtime.openFromOpfsWithWal(rotFile, { encryptionKeyHex: key1 });
+    r1.ingestSpan({ span_id: "rot_1", trace_id: "tr_rot", timestamp_ms: 1 });
+    r1.checkpoint();
+    await r1.saveToOpfs(rotFile);
+    await r1.saveWalToOpfs(rotFile);
+    r1.setEncryptionKeyHex(key2);
+    r1.ingestSpan({ span_id: "rot_2", trace_id: "tr_rot", timestamp_ms: 2 });
+    r1.checkpoint();
+    await r1.saveToOpfs(rotFile);
+    await r1.saveWalToOpfs(rotFile);
+    r1.close();
+    assert.ok(opfs.files.has(`${rotFile}.prev`), "encrypted rotation save creates encrypted .prev");
+    const rotMainBefore = new Uint8Array(opfs.files.get(rotFile));
+    const rotPrevBefore = new Uint8Array(opfs.files.get(`${rotFile}.prev`));
+
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(rotFile, { encryptionKeyHex: key1 }),
+      (err) =>
+        !(err instanceof OpfsSnapshotCorruptError) &&
+        /authentication|tag mismatch|wrong key/i.test(String(err.message)),
+      "stale key K1 after K1->K2 rotation must reject with AEAD auth error and never silently open .prev"
+    );
+    assert.deepEqual(opfs.files.get(rotFile), rotMainBefore, "wrong-key open must leave main unchanged");
+    assert.deepEqual(opfs.files.get(`${rotFile}.prev`), rotPrevBefore, "wrong-key open must leave .prev unchanged");
+
+    // Encrypted TEDE truncated past the 48-byte header must also rethrow AEAD error without .prev fallback.
+    const truncEncMain = rotMainBefore.subarray(0, Math.max(48, rotMainBefore.length - 8));
+    opfs.files.set(rotFile, new Uint8Array(truncEncMain));
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(rotFile, { encryptionKeyHex: key2 }),
+      (err) =>
+        !(err instanceof OpfsSnapshotCorruptError) &&
+        /authentication|tag mismatch|wrong key/i.test(String(err.message)),
+      "encrypted TEDE truncated past 48B must rethrow AEAD error without falling back to .prev"
+    );
+
+    // Restoring valid main and opening with K2 sees both rows intact!
+    opfs.files.set(rotFile, rotMainBefore);
+    const r2 = await runtime.openFromOpfsWithWal(rotFile, { encryptionKeyHex: key2 });
+    assert.deepEqual(spanIds(r2), ["rot_1", "rot_2"]);
+    r2.close();
+  } finally {
+    if (savedNavigator) {
+      Object.defineProperty(globalThis, "navigator", savedNavigator);
+    } else {
+      delete globalThis.navigator;
     }
   }
 }
@@ -1671,9 +2466,33 @@ async function main() {
   // 13. OPFS snapshot + WAL save/reopen against an in-memory navigator.storage stub
   await testOpfsPersistence(runtime);
   results.push(
-    "[PASS] 13. OPFS stub save/reopen: openFromOpfsWithWal(name, null) on missing, saved and 0-byte snapshots, " +
-    "WAL-only recovery after checkpoint + pagehide, stale WAL skipped, incremental WAL replayed, " +
-    "failed write rejected with committed file unchanged, synchronous close()"
+    "[PASS] 13. OPFS stub save/reopen: openFromOpfsWithWal(name, null) on missing and saved snapshots, " +
+    "0-byte snapshot rejected without .prev, WAL-only recovery after checkpoint + pagehide, stale WAL skipped, " +
+    "incremental WAL replayed, failed write rejected with committed file unchanged, synchronous close()"
+  );
+
+  // 14. OPFS exclusive locking (multi-tab Web Locks, 8 same-page instances, 8 distinct files, lock-less detection)
+  await testOpfsLocking(runtime);
+  results.push(
+    "[PASS] 14. OPFS exclusive locking: cross-tab Web Lock + in-page registry reject competing opens with " +
+    "OpfsLockError(OPFS_LOCK_HELD), 7/8 same-page contention rejected, 8 sequential & 8 distinct files succeed, " +
+    "failed open releases lock, lock-less external write rejected with OPFS_CONCURRENT_WRITE"
+  );
+
+  // 15. Atomic OPFS snapshot staging (.tmp/.prev) and 0-byte / truncated crash recovery or fail-closed refusal
+  await testOpfsAtomicSnapshotStagingAndRecovery(runtime);
+  results.push(
+    "[PASS] 15. Atomic OPFS snapshot staging & crash recovery: .tmp/.prev staging verified, 0-byte & truncated " +
+    ".tedge recover all rows from .prev (+ matching .wal), 0-byte & bad-header without .prev fail closed with " +
+    "OpfsSnapshotCorruptError(OPFS_CORRUPT_SNAPSHOT)"
+  );
+
+  // 16. Plaintext WAL-to-snapshot pairing & QuotaExceededError recovery after checkpoint
+  await testOpfsPlaintextWalPairingAndQuotaRecovery(runtime);
+  results.push(
+    "[PASS] 16. Plaintext WAL pairing & checkpoint quota recovery: stale snapshot + post-checkpoint WAL rejected, " +
+    "foreign WAL beside populated/empty snapshot rejected, QuotaExceededError on saveToOpfs refuses orphaned " +
+    "saveWalToOpfs with OpfsCheckpointError(OPFS_SNAPSHOT_REQUIRED) and preserves all committed rows"
   );
 
   const totalMs = (performance.now() - tStart).toFixed(1);

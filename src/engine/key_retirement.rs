@@ -430,10 +430,24 @@ impl TrajectDb {
         let db = TrajectDb::open_inner(config, true)?;
         let (erasures_reapplied, names_reserved) = db.reapply_shredded_key_records(ledger)?;
         for user_id in &history.users {
-            db.delete_user_data(user_id)?;
+            if user_id.is_empty() {
+                db.delete_user_data_legacy_empty()?;
+            } else {
+                db.delete_user_data(user_id)?;
+            }
         }
         for trace_id in &history.traces {
-            db.purge_trace(trace_id)?;
+            if trace_id.is_zero() {
+                db.purge_trace_legacy_zero()?;
+            } else {
+                db.purge_trace(trace_id)?;
+            }
+        }
+        // Flush eval tombstones when a legacy zero-trace purge ran: WAL replay skips zero-trace
+        // `GdprPurgeTrace` records for `dev` parity, so flushing before removing the marker keeps
+        // those tombstones durable across reopen.
+        if history.traces.iter().any(|t| t.is_zero()) {
+            db.flush()?;
         }
         // Removing the marker is the commit point. The re-applied erasures are WAL records that
         // the configured sync mode may not have written to disk yet, and replay restores them

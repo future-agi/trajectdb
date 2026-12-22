@@ -13342,6 +13342,36 @@ impl CustomTableStore {
         Ok(out)
     }
 
+    /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
+    /// name. Used to authorize dictionary reads (source-table ownership and `ON spans` RLS
+    /// column applicability) without re-entering registry locks during DML row mutation.
+    pub fn source_table_meta_snapshot(
+        &self,
+    ) -> Result<HashMap<String, crate::storage::dictionaries::SourceTableMeta>> {
+        let guard = self.tables.read()?;
+        let mut out = HashMap::with_capacity(guard.len());
+        for (name, snap) in guard {
+            let declared_columns_lower = snap
+                .schema
+                .columns
+                .iter()
+                .map(|c| c.name.to_ascii_lowercase())
+                .collect();
+            out.insert(
+                name.to_ascii_lowercase(),
+                crate::storage::dictionaries::SourceTableMeta {
+                    owner_role: snap.schema.owner_role.clone(),
+                    tenant_scope: snap.schema.tenant_scope.clone(),
+                    declared_columns_lower,
+                    allow_extra_columns: snap.schema.allow_extra_columns,
+                    table_uuid: snap.schema.table_uuid.clone(),
+                    created_ns: snap.schema.created_ns,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     /// Resolve a custom table name: exact match first, then ASCII case-insensitive fallback.
     pub fn resolve_table_name(&self, table: &str) -> Option<String> {
         self.tables.lookup(table, true).ok().flatten().map(|s| s.schema.name.clone())
@@ -29920,10 +29950,23 @@ impl CustomTableStore {
     /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`],
     /// writing rows directly into compressed `.ctseg` segments on disk.
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _ = self.import_state_bytes_with_id_remap(bytes)?;
+        Ok(())
+    }
+
+    /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`], returning a map
+    /// from each imported table's previous source identity (`table_uuid` or `legacy:<created_ns>`)
+    /// to its newly assigned `table_uuid` so dictionary source bindings stay valid across snapshot
+    /// installs without weakening `DROP TABLE` + `CREATE TABLE` invalidation.
+    pub fn import_state_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+    ) -> Result<HashMap<String, String>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         type ImportedTableState = (CustomTableSchema, u64, Vec<StoredRow>, Vec<(String, usize)>);
         let mut imported: Vec<ImportedTableState> = Vec::new();
+        let mut id_remap: HashMap<String, String> = HashMap::new();
         if let Some(arr) = parsed.get("tables").and_then(|x| x.as_array()) {
             for item in arr {
                 let schema_val = item
@@ -29932,8 +29975,18 @@ impl CustomTableStore {
                 let mut schema = CustomTableSchema::from_json(schema_val)?;
                 validate_identifier(&schema.name)?;
                 schema.ensure_col_ids();
+                let old_id = if !schema.table_uuid.is_empty() {
+                    Some(schema.table_uuid.clone())
+                } else if schema.created_ns > 0 {
+                    Some(format!("legacy:{}", schema.created_ns))
+                } else {
+                    None
+                };
                 // Fresh UUID on snapshot import since imported segments start at seg_id = 1.
                 schema.table_uuid = generate_table_uuid();
+                if let Some(old) = old_id {
+                    id_remap.insert(old, schema.table_uuid.clone());
+                }
                 let mut next_seq = item.get("next_seq").and_then(|x| x.as_u64()).unwrap_or(1);
                 let mut rows = Vec::new();
                 if let Some(rarr) = item.get("rows").and_then(|x| x.as_array()) {
@@ -30010,7 +30063,7 @@ impl CustomTableStore {
         *guard = new_tables;
         self.block_cache.clear();
         self.persist_catalog_locked(&guard)?;
-        Ok(())
+        Ok(id_remap)
     }
 
     /// Stream the custom-table store as JSON chunks for Multi-Raft Snapshot v2, so the leader
@@ -30250,12 +30303,23 @@ impl CustomTableStore {
     /// Incrementally import a single bounded custom-table snapshot chunk produced by
     /// [`Self::stream_snapshot_chunks`] without holding the full table store in RAM.
     pub fn import_snapshot_chunk_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _ = self.import_snapshot_chunk_bytes_with_id_remap(bytes)?;
+        Ok(())
+    }
+
+    /// Variant of [`Self::import_snapshot_chunk_bytes`] that returns the
+    /// `old_identity -> new_table_uuid` map when the chunk is a reset chunk carrying schemas.
+    pub fn import_snapshot_chunk_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Option<HashMap<String, String>>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         let is_reset = parsed
             .get("reset")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let mut id_remap: Option<HashMap<String, String>> = None;
         // Only a reset chunk replaces every table, so only it may clear the holds that guard a
         // missing directory (`clear_missing_dir_holds_for_reset`). Any other chunk is refused
         // while a table is held.
@@ -30282,6 +30346,7 @@ impl CustomTableStore {
                 .ok_or_else(|| {
                     DbError::Corruption("snapshot reset chunk missing schemas array".into())
                 })?;
+            let mut remap = HashMap::new();
             for item in arr {
                 let schema_val = item.get("schema").ok_or_else(|| {
                     DbError::Corruption("snapshot chunk schema entry missing schema".into())
@@ -30289,7 +30354,17 @@ impl CustomTableStore {
                 let mut schema = CustomTableSchema::from_json(schema_val)?;
                 validate_identifier(&schema.name)?;
                 schema.ensure_col_ids();
+                let old_id = if !schema.table_uuid.is_empty() {
+                    Some(schema.table_uuid.clone())
+                } else if schema.created_ns > 0 {
+                    Some(format!("legacy:{}", schema.created_ns))
+                } else {
+                    None
+                };
                 schema.table_uuid = generate_table_uuid();
+                if let Some(old) = old_id {
+                    remap.insert(old, schema.table_uuid.clone());
+                }
                 let next_seq = item
                     .get("next_seq")
                     .and_then(|x| x.as_u64())
@@ -30298,6 +30373,7 @@ impl CustomTableStore {
                 let applied_op_ids = Self::decode_applied_op_ids_json(item);
                 new_schemas.push((schema, next_seq, applied_op_ids));
             }
+            id_remap = Some(remap);
             let mut guard = self
                 .tables
                 .write()
@@ -30430,7 +30506,7 @@ impl CustomTableStore {
             state.clean_deduped = clean_snap;
             self.block_cache.clear();
         }
-        Ok(())
+        Ok(id_remap)
     }
 
     // -------------------------------------------------------------------------
@@ -50468,7 +50544,10 @@ impl<'a> CompiledPredOp<'a> {
                 RawScalarRef::Int(v) => {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
-                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                            epoch_i64_to_ns(v)
+                                .filter(|&u| u <= i64::MAX as u64)
+                                .map(i128::from)
+                                .unwrap_or(i128::from(v))
                                 == i128::from(*t_ns)
                         } else {
                             as_i64.is_some_and(|ti| v == ti)
@@ -50501,7 +50580,10 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch
                         && let Some(t_ns) = as_ts_ns
                     {
-                        epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                        epoch_i64_to_ns(v)
+                            .filter(|&u| u <= i64::MAX as u64)
+                            .map(i128::from)
+                            .unwrap_or(i128::from(v))
                             != i128::from(*t_ns)
                     } else if let Some(ti) = as_i64 {
                         v != *ti
@@ -50651,7 +50733,10 @@ impl<'a> CompiledPredOp<'a> {
                 RawScalarRef::Int(v) => {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
-                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                            epoch_i64_to_ns(v)
+                                .filter(|&u| u <= i64::MAX as u64)
+                                .map(i128::from)
+                                .unwrap_or(i128::from(v))
                                 >= i128::from(*t_ns)
                         } else {
                             as_i64.is_some_and(|ti| v >= ti)
@@ -50684,7 +50769,10 @@ impl<'a> CompiledPredOp<'a> {
                 RawScalarRef::Int(v) => {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
-                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                            epoch_i64_to_ns(v)
+                                .filter(|&u| u <= i64::MAX as u64)
+                                .map(i128::from)
+                                .unwrap_or(i128::from(v))
                                 <= i128::from(*t_ns)
                         } else {
                             as_i64.is_some_and(|ti| v <= ti)
@@ -50717,7 +50805,10 @@ impl<'a> CompiledPredOp<'a> {
                 RawScalarRef::Int(v) => {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
-                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                            epoch_i64_to_ns(v)
+                                .filter(|&u| u <= i64::MAX as u64)
+                                .map(i128::from)
+                                .unwrap_or(i128::from(v))
                                 > i128::from(*t_ns)
                         } else {
                             as_i64.is_some_and(|ti| v > ti)
@@ -50750,7 +50841,10 @@ impl<'a> CompiledPredOp<'a> {
                 RawScalarRef::Int(v) => {
                     if *scale_epoch {
                         if let Some(t_ns) = as_ts_ns {
-                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                            epoch_i64_to_ns(v)
+                                .filter(|&u| u <= i64::MAX as u64)
+                                .map(i128::from)
+                                .unwrap_or(i128::from(v))
                                 < i128::from(*t_ns)
                         } else {
                             as_i64.is_some_and(|ti| v < ti)
