@@ -1313,3 +1313,219 @@ fn test_tra13_user_id_stamped_span_counts_in_global_rollup_live_and_after_wal_re
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Legacy unstamped span rows (stored without `__trajectdb_rls_scope`) behave as documented on
+/// upgrade:
+/// 1. On LWW ingest paths, a policy-scoped writer can update and tombstone its own legacy
+///    unstamped rows (in both memtable and flushed segments), while another tenant's LWW writes
+///    with identical IDs never touch them (before or after `OPTIMIZE TABLE spans FINAL`).
+/// 2. Two legacy unstamped rows from different tenants that share the same `(trace_id, span_id)`
+///    and attribute scope share one fallback LWW key during `OPTIMIZE TABLE spans FINAL`, whereas
+///    stamped rows written under RLS policies remain isolated across `OPTIMIZE TABLE spans FINAL`.
+#[test]
+fn test_legacy_unstamped_span_lww_upgrade_and_optimize_final() {
+    let dir = make_temp_dir("legacy_unstamped_lww_upgrade");
+    let count_for = |db: &TrajectDb, role: &str, tid: &str| -> i64 {
+        db.query_as_role(
+            &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{tid}'"),
+            Some(role),
+        )
+        .expect("role count")
+        .rows[0][0]
+            .as_i64()
+            .unwrap_or(0)
+    };
+    let name_for = |db: &TrajectDb, role: &str, tid: &str| -> Option<String> {
+        let rows = db
+            .query_as_role(
+                &format!("SELECT name FROM spans WHERE trace_id = '{tid}'"),
+                Some(role),
+            )
+            .expect("role name")
+            .rows;
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+
+    let tid_a_own = format!("{:032x}", 0x7A13_9900_0000_0001u128);
+    let sid_a_own = format!("{:016x}", 0x7A13_9901u64);
+    let tid_legacy_collide = format!("{:032x}", 0x7A13_9900_0000_0002u128);
+    let sid_legacy_collide = format!("{:016x}", 0x7A13_9902u64);
+    let tid_stamped_collide = format!("{:032x}", 0x7A13_9900_0000_0003u128);
+    let sid_stamped_collide = format!("{:016x}", 0x7A13_9903u64);
+
+    // Phase 1: Seed pre-upgrade legacy unstamped rows (no `__trajectdb_rls_scope`) and flush.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open pre-upgrade");
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("GRANT READ, WRITE ON spans TO ta").unwrap();
+        db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
+            .unwrap();
+        db.query("CREATE ROLE tb").unwrap();
+        db.query("GRANT READ, WRITE ON spans TO tb").unwrap();
+        db.query("CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')")
+            .unwrap();
+
+        let legacy_a = make_span_scoped(
+            &tid_a_own,
+            &sid_a_own,
+            "legacy_a_v0",
+            "user_id",
+            "A",
+            1_760_000_000_000_000_000,
+            None,
+            None,
+            false,
+        );
+        assert!(legacy_a.rls_tenant_scope().is_none());
+
+        // Two legacy unstamped rows from distinct user_ids with identical IDs and empty attribute scope.
+        let legacy_collide_a = make_span_scoped(
+            &tid_legacy_collide,
+            &sid_legacy_collide,
+            "legacy_collide_a",
+            "user_id",
+            "A",
+            1_760_000_000_001_000_000,
+            None,
+            Some(1),
+            false,
+        );
+        let legacy_collide_b = make_span_scoped(
+            &tid_legacy_collide,
+            &sid_legacy_collide,
+            "legacy_collide_b",
+            "user_id",
+            "B",
+            1_760_000_000_002_000_000,
+            None,
+            Some(2),
+            false,
+        );
+        assert!(legacy_collide_a.rls_tenant_scope().is_none());
+        assert!(legacy_collide_b.rls_tenant_scope().is_none());
+
+        // Plain unstamped ingest (simulating data written before RLS stamps existed).
+        db.ingest_spans(vec![legacy_a, legacy_collide_a, legacy_collide_b])
+            .unwrap();
+        db.flush().unwrap();
+    }
+
+    // Phase 2: Reopen after upgrade and verify policy-scoped LWW operations on legacy & stamped rows.
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen upgraded");
+    assert_eq!(count_for(&db, "ta", &tid_a_own), 1);
+    assert_eq!(name_for(&db, "ta", &tid_a_own).as_deref(), Some("legacy_a_v0"));
+
+    // Tenant B attempting an LWW tombstone or higher-version update with A's IDs must NOT touch A's legacy row.
+    let b_tomb_on_a = make_span_scoped(
+        &tid_a_own,
+        &sid_a_own,
+        "b_tomb",
+        "user_id",
+        "B",
+        1_760_000_000_003_000_000,
+        None,
+        Some(10),
+        true,
+    );
+    db.ingest_spans_dedup_as_role(vec![b_tomb_on_a], Some("tb"))
+        .unwrap();
+    assert_eq!(
+        count_for(&db, "ta", &tid_a_own),
+        1,
+        "tenant B LWW tombstone must not delete tenant A's legacy unstamped row"
+    );
+    assert_eq!(name_for(&db, "ta", &tid_a_own).as_deref(), Some("legacy_a_v0"));
+
+    // Tenant A can LWW-update its own legacy unstamped row (projected under A's stamp).
+    let a_update = make_span_scoped(
+        &tid_a_own,
+        &sid_a_own,
+        "legacy_a_updated_v2",
+        "user_id",
+        "A",
+        1_760_000_000_004_000_000,
+        None,
+        Some(2),
+        false,
+    );
+    db.ingest_spans_dedup_as_role(vec![a_update], Some("ta"))
+        .unwrap();
+    assert_eq!(count_for(&db, "ta", &tid_a_own), 1);
+    assert_eq!(
+        name_for(&db, "ta", &tid_a_own).as_deref(),
+        Some("legacy_a_updated_v2")
+    );
+
+    // Tenant A can then LWW-tombstone its row cleanly.
+    let a_tomb = make_span_scoped(
+        &tid_a_own,
+        &sid_a_own,
+        "legacy_a_deleted_v3",
+        "user_id",
+        "A",
+        1_760_000_000_005_000_000,
+        None,
+        Some(3),
+        true,
+    );
+    db.ingest_spans_dedup_as_role(vec![a_tomb], Some("ta"))
+        .unwrap();
+    assert_eq!(
+        count_for(&db, "ta", &tid_a_own),
+        0,
+        "owning tenant must be able to tombstone its own upgraded legacy row"
+    );
+
+    // Now write stamped rows for A and B with identical IDs so we contrast legacy vs stamped OPTIMIZE FINAL.
+    let stamped_a = make_span_scoped(
+        &tid_stamped_collide,
+        &sid_stamped_collide,
+        "stamped_a",
+        "user_id",
+        "A",
+        1_760_000_000_006_000_000,
+        None,
+        Some(1),
+        false,
+    );
+    let stamped_b = make_span_scoped(
+        &tid_stamped_collide,
+        &sid_stamped_collide,
+        "stamped_b",
+        "user_id",
+        "B",
+        1_760_000_000_007_000_000,
+        None,
+        Some(2),
+        false,
+    );
+    db.ingest_spans_as_role(vec![stamped_a], Some("ta")).unwrap();
+    db.ingest_spans_as_role(vec![stamped_b], Some("tb")).unwrap();
+    db.flush().unwrap();
+
+    db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+
+    // Stamped rows remain completely isolated across OPTIMIZE TABLE spans FINAL.
+    assert_eq!(count_for(&db, "ta", &tid_stamped_collide), 1);
+    assert_eq!(count_for(&db, "tb", &tid_stamped_collide), 1);
+
+    // Legacy unstamped rows sharing the same IDs and empty attribute scope collapse to the single
+    // winning version (v2, user_id='B') under OPTIMIZE TABLE spans FINAL, as documented.
+    let total_legacy_after = db
+        .query(&format!(
+            "SELECT COUNT(*) FROM spans WHERE trace_id = '{tid_legacy_collide}'"
+        ))
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap_or(0);
+    assert_eq!(total_legacy_after, 1);
+    assert_eq!(count_for(&db, "tb", &tid_legacy_collide), 1);
+    assert_eq!(count_for(&db, "ta", &tid_legacy_collide), 0);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

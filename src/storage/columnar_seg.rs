@@ -953,6 +953,9 @@ impl SegmentZoneMap {
     }
 
     pub fn may_match_time_range(&self, min_ns: Option<u64>, max_ns: Option<u64>) -> bool {
+        if self.row_count > 0 && self.min_start_ns > self.max_start_ns {
+            return true;
+        }
         if let Some(lo) = min_ns
             && self.max_start_ns < lo {
                 return false;
@@ -6960,6 +6963,9 @@ impl ColumnarStore {
             let trace_map: HashMap<TraceId, u64> = traces.iter().copied().collect();
             store.purge_mounted_segments_matching(
                 |seg| {
+                    if seg.legacy_crc_pending() {
+                        return true;
+                    }
                     let is_cold = seg.is_cold_remote();
                     let seg_min_lsn = seg.zonemap.min_lsn;
                     users.iter().any(|(u, lsn)| {
@@ -7780,6 +7786,9 @@ impl ColumnarStore {
             if !self.segments.is_empty() {
                 if let Err(e) = self.purge_mounted_segments_matching(
                     |seg| {
+                        if seg.legacy_crc_pending() {
+                            return true;
+                        }
                         let is_cold = seg.is_cold_remote();
                         let seg_min_lsn = seg.zonemap.min_lsn;
                         users.iter().any(|(u, lsn)| {
@@ -7808,7 +7817,8 @@ impl ColumnarStore {
             // Stage & purge every newly opened cold segment strictly BEFORE pushing to `self.segments`!
             for (orig_entry, seg) in opened_entries {
                 next_id = next_id.max(seg.zonemap.segment_id + 1);
-                let may_match = users.iter().any(|(u, _)| SpanUserMatch::purge(u).may_match(&seg))
+                let may_match = seg.legacy_crc_pending()
+                    || users.iter().any(|(u, _)| SpanUserMatch::purge(u).may_match(&seg))
                     || traces.iter().any(|(t, _)| seg.zonemap.may_match_trace(t));
                 if !may_match {
                     ready_to_mount.push(Arc::new(seg));
@@ -12765,5 +12775,127 @@ mod tests {
         assert!(span_has_upper_case_expansion(&span));
         span.input_messages = vec![crate::model::span::ChatMessage::new("user", "Strasse")];
         assert!(!span_has_upper_case_expansion(&span));
+    }
+
+    #[test]
+    fn legacy_tseg_zonemap_without_optional_tlvs_fails_open_while_new_prunes() {
+        use crate::codec::json::JsonValue;
+        use crate::query::planner::{PushdownHints, segment_may_match};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_legacy_zm_fallback_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.model = "gpt-4o".into();
+        span.name = "alpha_step".into();
+        span.output_text = "payload_signal_present".into();
+        span.cost_usd = 0.25;
+        span.attributes
+            .insert("project_id".into(), JsonValue::String("proj_alpha".into()));
+        span.attributes
+            .insert("env".into(), JsonValue::String("prod_us".into()));
+
+        let seg = ColumnarSegment::write(&dir, 8203, 1, 1, std::slice::from_ref(&span)).unwrap();
+        let modern = seg.zonemap.clone();
+
+        // Modern segment carries exact optional metadata and prunes non-matching predicates accurately.
+        assert!(modern.exact_projects.is_some());
+        assert!(modern.unicode_folded_blooms);
+        assert!(modern.payload_bloom_effective_text);
+        assert!(!modern.has_upper_case_expansion);
+        assert!(modern.may_match_project("proj_alpha"));
+        assert!(!modern.may_match_project("proj_other"));
+        assert!(modern.may_match_attr_value("env", "prod_us"));
+        assert!(!modern.may_match_attr_value("env", "staging_eu"));
+
+        let miss_hints = PushdownHints {
+            project_id: Some("proj_other".into()),
+            ..Default::default()
+        };
+        assert!(!segment_may_match(&modern, &miss_hints, true));
+
+        let mut miss_attr = PushdownHints::default();
+        miss_attr
+            .attr_eq_filters
+            .push(("env".into(), "staging_eu".into()));
+        assert!(!segment_may_match(&modern, &miss_attr, true));
+
+        let mut miss_core_tri = PushdownHints::default();
+        miss_core_tri
+            .core_trigram_needles
+            .push("unmatched_core_token".into());
+        assert!(!segment_may_match(&modern, &miss_core_tri, true));
+
+        let mut miss_upper_tri = PushdownHints::default();
+        miss_upper_tri
+            .upper_core_trigram_needles
+            .push("unmatched_upper_token".into());
+        assert!(!segment_may_match(&modern, &miss_upper_tri, true));
+
+        // Strip all optional TLV tags (tags 1..=11) to simulate a legacy pre-TLV zonemap.
+        let mut legacy_no_tlvs = modern.clone();
+        legacy_no_tlvs.project_bloom = None;
+        legacy_no_tlvs.exact_projects = None;
+        legacy_no_tlvs.trigram_bloom = None;
+        legacy_no_tlvs.attr_val_bloom = None;
+        legacy_no_tlvs.attr_trigram_bloom = None;
+        legacy_no_tlvs.unindexed_attr_val_keys.clear();
+        legacy_no_tlvs.payload_trigram_bloom = None;
+        let full_enc = legacy_no_tlvs.encode();
+        // Keep only the fixed header up to the trailing tag 9 / tag 11 / tag 10 bytes.
+        // Tag 9 is `[9, 2, flag, 1]` (4B), tag 11 is `[11, 1, flag]` (3B), tag 10 is `[10, 1, flag]` (3B).
+        let fixed_end = full_enc.len() - 10;
+        assert_eq!(full_enc[fixed_end], 9);
+        assert_eq!(full_enc[fixed_end + 4], PAYLOAD_EFFECTIVE_TEXT_TAG);
+        assert_eq!(full_enc[fixed_end + 7], 10);
+        let decoded_legacy = SegmentZoneMap::decode(&full_enc[..fixed_end]).unwrap();
+
+        // Decoded legacy zonemap must fail open on every absent optional metadata field.
+        assert!(decoded_legacy.project_bloom.is_none());
+        assert!(decoded_legacy.exact_projects.is_none());
+        assert!(decoded_legacy.trigram_bloom.is_none());
+        assert!(decoded_legacy.attr_val_bloom.is_none());
+        assert!(decoded_legacy.attr_trigram_bloom.is_none());
+        assert!(decoded_legacy.payload_trigram_bloom.is_none());
+        assert!(decoded_legacy.has_upper_case_expansion);
+        assert!(!decoded_legacy.unicode_folded_blooms);
+        assert!(!decoded_legacy.payload_bloom_effective_text);
+
+        assert!(decoded_legacy.may_match_project("proj_other"));
+        assert!(decoded_legacy.may_match_attr_value("env", "staging_eu"));
+        assert!(decoded_legacy.may_match_core_trigrams("unmatched_core_token"));
+        assert!(decoded_legacy.may_match_attr_trigrams("unmatched_attr_token"));
+        assert!(decoded_legacy.may_match_payload_trigrams("unmatched_payload_token"));
+        assert!(decoded_legacy.may_match_input_text_payload_trigrams("unmatched_payload_token"));
+        assert!(segment_may_match(&decoded_legacy, &miss_hints, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_attr, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_core_tri, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_upper_tri, true));
+
+        // Legacy segments with inverted/uninitialized numeric bounds also fail open rather than pruning.
+        let mut inverted = decoded_legacy.clone();
+        inverted.min_start_ns = 5_000;
+        inverted.max_start_ns = 1_000;
+        inverted.min_duration_ns = 5_000;
+        inverted.max_duration_ns = 1_000;
+        inverted.min_cost_usd = 10.0;
+        inverted.max_cost_usd = 1.0;
+        assert!(inverted.may_match_time_range(Some(2_000), Some(3_000)));
+        let range_hints = PushdownHints {
+            min_start_ns: Some(2_000),
+            max_start_ns: Some(3_000),
+            min_duration_ns: Some(2_000),
+            max_duration_ns: Some(3_000),
+            min_cost_usd: Some(2.0),
+            max_cost_usd: Some(3.0),
+            ..Default::default()
+        };
+        assert!(segment_may_match(&inverted, &range_hints, true));
+
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

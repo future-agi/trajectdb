@@ -2009,6 +2009,7 @@ fn probe_segment_for_otlp_dedup(
     if n == 0 || seg.live_row_count() == 0 {
         return Ok(());
     }
+    seg.verify_legacy_crc_before_prune()?;
     let unresolved_pairs: HashSet<(TraceId, SpanId)> = unresolved_keys
         .iter()
         .map(|k| (k.trace_id, k.span_id))
@@ -31292,6 +31293,7 @@ impl TrajectDb {
             if n == 0 || seg.live_row_count() == 0 {
                 continue;
             }
+            seg.verify_legacy_crc_before_prune()?;
             let any_bloom_hit = batch_id_pairs.iter().any(|(tid, sid)| {
                 seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
             });
@@ -31645,6 +31647,7 @@ impl TrajectDb {
                     if n == 0 || seg.live_row_count() == 0 {
                         continue;
                     }
+                    seg.verify_legacy_crc_before_prune()?;
                     let hit = prune_id_pairs.iter().any(|(tid, sid)| {
                         seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
                     });
@@ -35519,8 +35522,9 @@ fn replayed_lww_superseded_ids(
         }
         let mut superseded_in_seg = false;
         for seg in &columnar.segments {
-            if !seg.zonemap.may_match_trace(&sp.trace_id)
-                || !seg.zonemap.may_match_span(&sp.span_id)
+            if !seg.legacy_crc_pending()
+                && (!seg.zonemap.may_match_trace(&sp.trace_id)
+                    || !seg.zonemap.may_match_span(&sp.span_id))
             {
                 continue;
             }
@@ -38884,7 +38888,9 @@ fn resolve_trace_tenants_in_segments(
         if n == 0 || seg.live_row_count() == 0 {
             continue;
         }
-        if !needed_tids.iter().any(|tid| seg.zonemap.may_match_trace(tid)) {
+        if (!seg.legacy_crc_pending() || seg.is_cold_remote())
+            && !needed_tids.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+        {
             continue;
         }
         let Ok(proj) = seg.read_projected_columns(tid_mask) else {
@@ -42110,6 +42116,7 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        verify_legacy_segment_crcs(&db.columnar.segments)?;
         let mut seg_ids: Vec<u64> = db
             .columnar
             .segments

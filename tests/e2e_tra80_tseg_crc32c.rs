@@ -978,3 +978,238 @@ fn stateless_lww_rival_probe_does_not_skip_an_unverified_legacy_zonemap() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Replace the zonemap of a legacy segment in place without changing the file's total length,
+/// keeping the original whole-file CRC32C so only checksum verification detects the edit.
+fn legacy_with_edited_zonemap_same_size(
+    legacy: &[u8],
+    edit: impl FnOnce(&mut SegmentZoneMap),
+) -> Vec<u8> {
+    let sections = parse_tseg_sections(legacy);
+    let &(zm_offset, zm_len) = sections.get("zonemap").unwrap();
+    let start = zm_offset as usize;
+    let raw = lz4::decompress(&legacy[start..start + zm_len as usize]).unwrap();
+    let mut zonemap = SegmentZoneMap::decode(&raw).unwrap();
+    edit(&mut zonemap);
+    let section = lz4::compress(&zonemap.encode());
+    assert!(
+        section.len() <= zm_len as usize,
+        "edited zonemap ({}B) must fit inside original section ({zm_len}B)",
+        section.len()
+    );
+    let mut out = legacy.to_vec();
+    out[start..start + section.len()].copy_from_slice(&section);
+    // Update only the fixed 4-byte section length in the footer so the total file size is unchanged.
+    let footer_offset = u64::from_le_bytes(
+        out[out.len() - 20..out.len() - 12].try_into().unwrap(),
+    ) as usize;
+    let footer_len =
+        u32::from_le_bytes(out[out.len() - 12..out.len() - 8].try_into().unwrap()) as usize;
+    let fslice = &out[footer_offset..footer_offset + footer_len];
+    let mut pos = 0usize;
+    let count = varint::decode_u64(fslice, &mut pos).unwrap() as usize;
+    let mut len_field_abs = None;
+    for _ in 0..count {
+        let nlen = varint::decode_u64(fslice, &mut pos).unwrap() as usize;
+        let name = std::str::from_utf8(&fslice[pos..pos + nlen]).unwrap();
+        pos += nlen;
+        pos += 8; // fixed offset
+        if name == "zonemap" {
+            len_field_abs = Some(footer_offset + pos);
+            break;
+        }
+        pos += 4; // fixed length
+    }
+    let abs = len_field_abs.expect("zonemap entry in footer");
+    out[abs..abs + 4].copy_from_slice(&(section.len() as u32).to_le_bytes());
+    assert_eq!(out.len(), legacy.len());
+    out
+}
+
+/// A damaged legacy zonemap that still decodes must not be trusted by LWW/dedup probes, branch
+/// pinning, or deferred cold-tier GDPR purges: every path verifies the deferred whole-file CRC32C
+/// and fails closed with a CRC mismatch instead of silently skipping the segment.
+#[test]
+fn legacy_zonemap_damage_fails_lww_dedup_branch_and_deferred_cold_purge() {
+    use trajectdb::RetentionPolicy;
+    use trajectdb::codec::json::JsonValue;
+
+    let root = temp_dir("legacy_lww_branch_cold");
+    let mut spans = make_spans(128);
+    spans[5].user_id = "legacy-target-user".into();
+    spans[5]
+        .attributes
+        .insert("project_id".into(), JsonValue::String("proj-legacy".into()));
+    spans[5]
+        .attributes
+        .insert("_version".into(), JsonValue::Int(1));
+    let target_trace = spans[5].trace_id;
+    let target_span = spans[5].span_id;
+    let base_ns = spans[5].start_ns;
+
+    let open = |dir: &PathBuf| {
+        let mut cfg = DbConfig::new(dir);
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg)
+    };
+
+    // 1. LWW/dedup probe + branch creation on a local legacy segment.
+    {
+        let local_dir = root.join("local");
+        {
+            let db = open(&local_dir).unwrap();
+            db.ingest_spans(spans.clone()).unwrap();
+            db.flush().unwrap();
+        }
+        let seg_dir = local_dir.join("segments");
+        let path = tseg_files(&seg_dir)[0].clone();
+        let legacy = legacy_segment(&fs::read(&path).unwrap());
+        assert!(!parse_tseg_sections(&legacy).contains_key("section_crcs"));
+
+        // Reopen once on the intact legacy segment and flush any rebuilt indexes so subsequent
+        // opens leave the deferred legacy CRC pending until first use.
+        fs::write(&path, &legacy).unwrap();
+        {
+            let db = open(&local_dir).unwrap();
+            assert_eq!(db.get_trace_spans(&target_trace).unwrap().len(), 1);
+            db.flush().unwrap();
+        }
+
+        let damaged = legacy_with_edited_zonemap_same_size(&legacy, |zm| {
+            zm.trace_bloom = BloomFilter::with_capacity(128, 10);
+            zm.span_bloom = BloomFilter::with_capacity(128, 10);
+            zm.user_bloom = BloomFilter::with_capacity(128, 10);
+            zm.exact_projects = None;
+            zm.project_bloom = None;
+            zm.attr_val_bloom = Some(BloomFilter::with_capacity(128, 10));
+        });
+        fs::write(&path, &damaged).unwrap();
+
+        let mut tomb = spans[5].clone();
+        tomb.attributes
+            .insert("_version".into(), JsonValue::Int(2));
+        tomb.attributes
+            .insert("is_deleted".into(), JsonValue::Bool(true));
+
+        let db = open(&local_dir).unwrap();
+        let lww_err = db
+            .ingest_spans_dedup(vec![tomb.clone()])
+            .expect_err("LWW dedup must not skip a damaged legacy segment on its unverified zonemap");
+        assert!(
+            lww_err.to_string().contains("CRC32C mismatch"),
+            "unexpected LWW dedup error: {lww_err}"
+        );
+        let br_err = db
+            .create_branch("legacy-br", None, "proj-legacy", "verify crc")
+            .expect_err("create_branch must verify legacy segment CRCs before pinning by zonemap");
+        assert!(
+            br_err.to_string().contains("CRC32C mismatch"),
+            "unexpected create_branch error: {br_err}"
+        );
+        drop(db);
+
+        // Positive control: restoring the intact legacy segment allows both branch creation and LWW tombstone.
+        fs::write(&path, &legacy).unwrap();
+        let db = open(&local_dir).unwrap();
+        let meta = db
+            .create_branch("legacy-br", None, "proj-legacy", "intact legacy")
+            .unwrap();
+        assert!(
+            !meta.base_segment_ids.is_empty(),
+            "intact legacy segment must be pinned for its tenant"
+        );
+        db.ingest_spans_dedup(vec![tomb]).unwrap();
+        assert!(
+            db.get_trace_spans(&target_trace).unwrap().is_empty(),
+            "intact legacy segment row must be tombstoned by LWW dedup"
+        );
+    }
+
+    // 2. Deferred GDPR purge on cold attach must not skip a damaged legacy cold segment.
+    {
+        let cold_dir = root.join("cold");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        {
+            let db = open(&cold_dir).unwrap();
+            db.ingest_spans(spans.clone()).unwrap();
+            db.flush().unwrap();
+        }
+        // Convert the local segment to legacy format before offloading it to cold storage.
+        let seg_dir = cold_dir.join("segments");
+        let path = tseg_files(&seg_dir)[0].clone();
+        let legacy = legacy_segment(&fs::read(&path).unwrap());
+        fs::write(&path, &legacy).unwrap();
+        {
+            let mut cfg = DbConfig::new(&cold_dir);
+            cfg.enable_query_cache = false;
+            cfg.cold_store = Some(Arc::clone(&store));
+            let db = TrajectDb::open(cfg).unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "legacy_cold_1h".into(),
+                warm_after_secs: Some(60),
+                cold_after_secs: Some(3_600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: base_ns,
+            })
+            .unwrap();
+            let ret = db
+                .apply_retention(None, None, Some(base_ns + 7_200 * 1_000_000_000))
+                .unwrap();
+            assert_eq!(ret.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+        }
+
+        let cold_key = store
+            .list("")
+            .unwrap()
+            .into_iter()
+            .find(|k| k.ends_with(".tseg"))
+            .expect("offloaded cold .tseg object");
+        let cold_legacy = store.get(&cold_key).unwrap();
+        assert!(!parse_tseg_sections(&cold_legacy).contains_key("section_crcs"));
+
+        // Record a deferred GDPR user purge while the cold segment is detached (e.g. from WAL replay).
+        {
+            let mut cs = ColumnarStore::open(&seg_dir).unwrap();
+            cs.purge_user_during_replay("legacy-target-user").unwrap();
+        }
+
+        // Replace the remote cold legacy object with a same-size damaged zonemap (empty user/trace Blooms).
+        let damaged_cold = legacy_with_edited_zonemap_same_size(&cold_legacy, |zm| {
+            zm.user_bloom = BloomFilter::with_capacity(128, 10);
+            zm.trace_bloom = BloomFilter::with_capacity(128, 10);
+            zm.span_bloom = BloomFilter::with_capacity(128, 10);
+        });
+        store.put(&cold_key, &damaged_cold).unwrap();
+
+        // Attaching cold storage with a deferred purge must fail closed on CRC mismatch rather than
+        // skipping the purge and mounting the unverified legacy segment.
+        {
+            let db = open(&cold_dir).unwrap();
+            let err = db
+                .attach_cold_object_store(Arc::clone(&store))
+                .expect_err("attach with deferred purge must fail closed on damaged legacy cold zonemap");
+            assert!(
+                err.to_string().contains("CRC32C mismatch"),
+                "unexpected deferred cold purge error: {err}"
+            );
+        }
+
+        // Positive control: restoring the intact cold legacy object succeeds and purges the user's span.
+        store.put(&cold_key, &cold_legacy).unwrap();
+        {
+            let db = open(&cold_dir).unwrap();
+            let mounted = db.attach_cold_object_store(Arc::clone(&store)).unwrap();
+            assert_eq!(mounted, 1);
+            let remaining = db.get_trace_spans(&target_trace).unwrap();
+            assert!(
+                remaining.iter().all(|s| s.span_id != target_span),
+                "deferred GDPR purge must erase target span from intact legacy cold segment"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
