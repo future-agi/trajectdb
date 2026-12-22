@@ -7418,6 +7418,9 @@ fn pg_cast_type_to_oid(cast_ty: &str) -> u32 {
     oid
 }
 
+const MAX_CATALOG_EXPR_DEPTH: usize = 32;
+const MAX_CATALOG_CASE_BRANCHES: usize = 64;
+
 enum CatalogProjExpr {
     Column(usize, Option<u32>),
     FormatType,
@@ -7438,7 +7441,11 @@ fn compile_catalog_simple_case(
     expr_clean: &str,
     columns: &[String],
     col_oids: &[u32],
+    depth: usize,
 ) -> Option<(CatalogProjExpr, u32)> {
+    if depth >= MAX_CATALOG_EXPR_DEPTH {
+        return None;
+    }
     let after_case = expr_clean.get(..4)?.eq_ignore_ascii_case("CASE").then(|| {
         let rest = &expr_clean[4..];
         rest.as_bytes()
@@ -7467,7 +7474,8 @@ fn compile_catalog_simple_case(
     if operand_raw.is_empty() {
         return None;
     }
-    let (operand, _, _) = compile_catalog_proj_expr(operand_raw, columns, col_oids);
+    let (operand, _, _) =
+        compile_catalog_proj_expr_depth(operand_raw, columns, col_oids, depth + 1);
     let mut rest = body.get(first_when..)?;
     let mut when_then: Vec<(CatalogProjExpr, CatalogProjExpr)> = Vec::new();
     let mut else_expr: Option<CatalogProjExpr> = None;
@@ -7478,6 +7486,9 @@ fn compile_catalog_simple_case(
         .filter(|kw| kw.eq_ignore_ascii_case("WHEN"))
         .and_then(|_| rest.get(4..))
     {
+        if when_then.len() >= MAX_CATALOG_CASE_BRANCHES {
+            return None;
+        }
         let after_when = after_when.trim_start();
         let then_pos = find_top_level_sql_keyword(after_when, "THEN")?;
         let when_raw = after_when.get(..then_pos)?.trim();
@@ -7495,8 +7506,10 @@ fn compile_catalog_simple_case(
         if when_raw.is_empty() || then_raw.is_empty() {
             return None;
         }
-        let (when_e, _, _) = compile_catalog_proj_expr(when_raw, columns, col_oids);
-        let (then_e, _, then_oid) = compile_catalog_proj_expr(then_raw, columns, col_oids);
+        let (when_e, _, _) =
+            compile_catalog_proj_expr_depth(when_raw, columns, col_oids, depth + 1);
+        let (then_e, _, then_oid) =
+            compile_catalog_proj_expr_depth(then_raw, columns, col_oids, depth + 1);
         if result_oid.is_none() {
             result_oid = Some(then_oid);
         }
@@ -7507,7 +7520,8 @@ fn compile_catalog_simple_case(
             if else_raw.is_empty() {
                 return None;
             }
-            let (ee, _, else_oid) = compile_catalog_proj_expr(else_raw, columns, col_oids);
+            let (ee, _, else_oid) =
+                compile_catalog_proj_expr_depth(else_raw, columns, col_oids, depth + 1);
             if result_oid.is_none() {
                 result_oid = Some(else_oid);
             }
@@ -7545,7 +7559,23 @@ fn compile_catalog_proj_expr(
     columns: &[String],
     col_oids: &[u32],
 ) -> (CatalogProjExpr, String, u32) {
+    compile_catalog_proj_expr_depth(raw_expr, columns, col_oids, 0)
+}
+
+fn compile_catalog_proj_expr_depth(
+    raw_expr: &str,
+    columns: &[String],
+    col_oids: &[u32],
+    depth: usize,
+) -> (CatalogProjExpr, String, u32) {
     let (expr_part, alias_opt) = split_select_item_alias(raw_expr);
+    if depth >= MAX_CATALOG_EXPR_DEPTH {
+        return (
+            CatalogProjExpr::NullFallback,
+            alias_opt.unwrap_or_else(|| "?column?".into()),
+            OID_TEXT,
+        );
+    }
     let (expr_nc, cast_opt) = strip_pg_type_cast(expr_part);
     let cast_oid = cast_opt.map(pg_cast_type_to_oid);
     let expr_clean = strip_outer_parens(expr_nc);
@@ -7608,7 +7638,7 @@ fn compile_catalog_proj_expr(
         let mut compiled = Vec::with_capacity(sub_items.len());
         let mut first_oid = OID_TEXT;
         for (i, sub) in sub_items.iter().enumerate() {
-            let (ce, _, oid) = compile_catalog_proj_expr(sub, columns, col_oids);
+            let (ce, _, oid) = compile_catalog_proj_expr_depth(sub, columns, col_oids, depth + 1);
             if i == 0 {
                 first_oid = oid;
             }
@@ -7622,7 +7652,8 @@ fn compile_catalog_proj_expr(
     }
 
     // Simple `CASE <operand> WHEN <val> THEN <res> ... [ELSE <res>] END` (e.g. psql `\dt` `relkind` mapping)
-    if let Some((case_expr, case_oid)) = compile_catalog_simple_case(expr_clean, columns, col_oids)
+    if let Some((case_expr, case_oid)) =
+        compile_catalog_simple_case(expr_clean, columns, col_oids, depth)
     {
         return (
             case_expr,
@@ -7714,6 +7745,19 @@ fn eval_catalog_proj_expr(
     row: &[JsonValue],
     session_user: &str,
 ) -> JsonValue {
+    eval_catalog_proj_expr_depth(proj, columns, row, session_user, 0)
+}
+
+fn eval_catalog_proj_expr_depth(
+    proj: &CatalogProjExpr,
+    columns: &[String],
+    row: &[JsonValue],
+    session_user: &str,
+    depth: usize,
+) -> JsonValue {
+    if depth >= MAX_CATALOG_EXPR_DEPTH {
+        return JsonValue::Null;
+    }
     match proj {
         CatalogProjExpr::Column(idx, cast_oid) => {
             let v = row[*idx].clone();
@@ -7745,7 +7789,7 @@ fn eval_catalog_proj_expr(
         CatalogProjExpr::Literal(v) => v.clone(),
         CatalogProjExpr::Coalesce(subs) => {
             for sub in subs {
-                let val = eval_catalog_proj_expr(sub, columns, row, session_user);
+                let val = eval_catalog_proj_expr_depth(sub, columns, row, session_user, depth + 1);
                 if !matches!(val, JsonValue::Null) {
                     return val;
                 }
@@ -7757,18 +7801,25 @@ fn eval_catalog_proj_expr(
             when_then,
             else_expr,
         } => {
-            let lhs = eval_catalog_proj_expr(operand, columns, row, session_user);
+            let lhs = eval_catalog_proj_expr_depth(operand, columns, row, session_user, depth + 1);
             if !matches!(lhs, JsonValue::Null) {
                 for (when_e, then_e) in when_then {
-                    let rhs = eval_catalog_proj_expr(when_e, columns, row, session_user);
+                    let rhs =
+                        eval_catalog_proj_expr_depth(when_e, columns, row, session_user, depth + 1);
                     if !matches!(rhs, JsonValue::Null) && catalog_json_eq(&lhs, &rhs) {
-                        return eval_catalog_proj_expr(then_e, columns, row, session_user);
+                        return eval_catalog_proj_expr_depth(
+                            then_e,
+                            columns,
+                            row,
+                            session_user,
+                            depth + 1,
+                        );
                     }
                 }
             }
             else_expr
                 .as_deref()
-                .map(|e| eval_catalog_proj_expr(e, columns, row, session_user))
+                .map(|e| eval_catalog_proj_expr_depth(e, columns, row, session_user, depth + 1))
                 .unwrap_or(JsonValue::Null)
         }
         CatalogProjExpr::CountStar => JsonValue::Int(1),
@@ -13383,5 +13434,36 @@ ORDER BY 1,2"#;
             panic!("expected Rows outcome for psql \\dt, got Command({tag})")
         }
     }
+
+    // Deeply nested parenthesized CASE expressions must stay strictly bounded in depth.
+    let deep_case = format!(
+        "{}'ok'{} as \"Deep\"",
+        "CASE 1 WHEN 1 THEN (".repeat(100),
+        ") END".repeat(100)
+    );
+    let cols = vec!["relkind".to_string()];
+    let col_oids = vec![OID_CHAR];
+    let row = vec![JsonValue::String("r".into())];
+    let (deep_expr, deep_alias, _) = compile_catalog_proj_expr(&deep_case, &cols, &col_oids);
+    assert_eq!(deep_alias, "Deep");
+    assert!(matches!(
+        eval_catalog_proj_expr(&deep_expr, &cols, &row, "trajectdb"),
+        JsonValue::Null
+    ));
+
+    // Excessive WHEN branches above MAX_CATALOG_CASE_BRANCHES fall back cleanly to NULL.
+    let mut many_whens = String::from("CASE c.relkind");
+    for i in 0..=MAX_CATALOG_CASE_BRANCHES {
+        many_whens.push_str(&format!(" WHEN 'k{i}' THEN 'v{i}'"));
+    }
+    many_whens.push_str(" END as \"Many\"");
+    let (many_expr, many_alias, _) = compile_catalog_proj_expr(&many_whens, &cols, &col_oids);
+    assert_eq!(many_alias, "Many");
+    assert!(matches!(many_expr, CatalogProjExpr::NullFallback));
+    assert!(matches!(
+        eval_catalog_proj_expr(&many_expr, &cols, &row, "trajectdb"),
+        JsonValue::Null
+    ));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
