@@ -40619,7 +40619,30 @@ mod tests {
             principal: None,
         };
         let (idx1, _, _) = leader.propose_cmd_local(otlp_cmd1, None).unwrap().unwrap();
-        commit_through(&leader, idx1);
+
+        // Also ingest a level-1 JSON span with `"cost_usd": "NaN"`, `"model": "gpt-4o"`, and
+        // non-zero tokens: level-1 canonicalization must leave binary `cost_usd` as `NaN`
+        // (NOT clamp to `0.0` and NOT trigger auto-pricing), matching dev/v1.12.0.
+        let tid_cost = TraceId::new_random();
+        let sid_cost = SpanId::new_random();
+        let cost_span_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"lvl1_nan_cost_span","model":"gpt-4o","input_tokens":1000,"output_tokens":500,"cost_usd":"NaN","start_ns":1760000000000000000,"end_ns":1760000000001000000}}"#,
+            tid_cost.to_hex(),
+            sid_cost.to_hex(),
+        );
+        let cost_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(cost_span_body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        let (idx_cost, _, _) = leader.propose_cmd_local(cost_cmd, None).unwrap().unwrap();
+        assert!(idx_cost > idx1);
+        commit_through(&leader, idx_cost);
         assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
         assert!(leader.status().unwrap().active_features.is_empty());
 
@@ -40734,6 +40757,20 @@ mod tests {
         assert_tid1_canonical("leader_flushed", &leader_db);
         assert_tid1_canonical("follower_b_flushed", &follower_b_db);
         assert_tid1_canonical("follower_c_snapshot", &follower_c_db);
+
+        let assert_cost_nan = |label: &str, db: &TrajectDb| {
+            let spans = db
+                .get_trace_spans_hydrated_by_str(&tid_cost.to_hex())
+                .unwrap();
+            assert_eq!(spans.len(), 1, "{label}: span count for tid_cost");
+            assert!(
+                spans[0].cost_usd.is_nan(),
+                "{label}: binary cost_usd must stay NaN (not clamped to 0.0 or auto-priced), got {}",
+                spans[0].cost_usd
+            );
+        };
+        assert_cost_nan("leader_flushed", &leader_db);
+        assert_cost_nan("follower_b_flushed", &follower_b_db);
 
         // Phase B: Reopen leader with `preserve_downgrade = false` (still at apply level 1),
         // ingest a second OTLP span with NaN/+inf/-inf so `non_finite_float_v1` activates, and
