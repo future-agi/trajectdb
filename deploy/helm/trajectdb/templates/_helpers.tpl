@@ -70,8 +70,10 @@ non-loopback Host header (DNS-rebinding guard) unless it is listed there, exactl
 name is given with and without :4318: the shard FQDNs the coordinator forwards to (see
 trajectdb.shardEndpoints), and the coordinator Service names in-cluster clients use. The
 <svc>.<namespace> short form is left out on purpose: with a namespace such as "app" or "io" it is a
-public domain name, which would reopen DNS rebinding. The coordinator calls reader pods by IP
-(headless Service); readers-deployment.yaml adds each reader's own pod IP to this list.
+public domain name, which would reopen DNS rebinding. The coordinator resolves reader pods via the
+headless Service and sends the reader Service FQDN (or pod IP on older coordinators) as Host;
+readers-deployment.yaml adds the reader headless Service FQDN, per-pod FQDN, and pod IP to this
+list.
 Once the list is set, a server on 0.0.0.0 accepts only listed hosts, so the loopback names come
 first, without a port (any port matches), for `kubectl port-forward` to a local port.
 */ -}}

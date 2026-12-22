@@ -118,15 +118,17 @@ spec:
                   name: {{ $full }}-config
                   key: TRAJECTDB_READER_PREFIXES
             {{- if and .Values.allowInsecureBind (not .Values.tls.enabled) (not .Values.auth.enabled) }}
-            {{- /* The coordinator calls each reader by pod IP from the headless Service and sends that
-                   IP as Host, so an unauthenticated reader must also accept its own pod IP (IPv4 and
-                   bracketed IPv6 forms). This replaces the ConfigMap value for reader pods only. */}}
+            {{- /* The coordinator resolves readers via the headless Service DNS name and sends
+                   that FQDN as Host (or the pod IP on older coordinators), so an unauthenticated
+                   reader accepts its headless Service FQDN, its per-pod StatefulSet FQDN, and its
+                   own pod IP (IPv4 and bracketed IPv6 forms). This replaces the ConfigMap value
+                   for reader pods only. */}}
             - name: POD_IP
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
             - name: TRAJECTDB_ALLOWED_HOSTS
-              value: {{ printf "%s,$(POD_IP):4318,[$(POD_IP)]:4318" (include "trajectdb.inClusterHosts" .) | quote }}
+              value: {{ printf "%s,%s-readers.%s.svc.cluster.local,%s-readers.%s.svc.cluster.local:4318,$(POD_NAME).%s-readers.%s.svc.cluster.local,$(POD_NAME).%s-readers.%s.svc.cluster.local:4318,$(POD_IP):4318,[$(POD_IP)]:4318" (include "trajectdb.inClusterHosts" .) $full .Release.Namespace $full .Release.Namespace $full .Release.Namespace $full .Release.Namespace | quote }}
             {{- end }}
             {{- if .Values.clickhouseTcp.enabled }}
             - name: TRAJECTDB_CLICKHOUSE_TCP_PORT
