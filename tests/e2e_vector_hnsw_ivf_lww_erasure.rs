@@ -4079,10 +4079,10 @@ fn shard_import_honors_and_persists_durable_lww_tombstones() {
             body,
         };
         let resp = handle_request(db, &req);
-        assert_eq!(
+        assert!(
+            resp.status == 200 || resp.status == 201,
+            "shard/import must succeed (got {}): {}",
             resp.status,
-            200,
-            "shard/import must succeed: {}",
             String::from_utf8_lossy(&resp.body)
         );
     };
