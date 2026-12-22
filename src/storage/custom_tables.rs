@@ -13407,6 +13407,7 @@ impl CustomTableStore {
     /// - Phase 3 briefly re-acquires the write lock to register `CtsegMeta`, preserve
     ///   `clean_deduped = true` for `MergeTree` sorted segments, and persist `manifest.json`.
     /// - Returns the assigned `seg_id`.
+    ///
     /// WAL-backed bulk columnar segment ingest: sorts, compresses, fsyncs the `.ctseg` + `.pgm`
     /// segment, appends a CRC32C-verified `WAL_OP_COMMIT_SEGMENT` frame to `<table_name>.wal`
     /// with `sync_data()`, and atomically publishes `manifest.json`.
@@ -31341,7 +31342,6 @@ fn open_local_segment_metas(
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
 #[allow(dead_code, clippy::type_complexity)]
 fn load_table_segments(
     table_dir: &Path,
@@ -98492,16 +98492,18 @@ fn check_wal_file_integrity(
                     };
                 }
             }
-        } else if matches!(op, WAL_OP_COMMIT_SEGMENT | WAL_OP_COMMIT_SEGMENT_AEAD) {
-            if let Err(err) = decode_wal_segment_commit(op, payload, frame_start, table, key_ring) {
-                return TableCheckPartReport {
-                    part_name,
-                    passed: false,
-                    rows,
-                    bytes: file_len,
-                    message: format!("WAL segment-commit frame {frames} decode/decrypt failed: {err}"),
-                };
-            }
+        } else if matches!(op, WAL_OP_COMMIT_SEGMENT | WAL_OP_COMMIT_SEGMENT_AEAD)
+            && let Err(err) = decode_wal_segment_commit(op, payload, frame_start, table, key_ring)
+        {
+            return TableCheckPartReport {
+                part_name,
+                passed: false,
+                rows,
+                bytes: file_len,
+                message: format!(
+                    "WAL segment-commit frame {frames} decode/decrypt failed: {err}"
+                ),
+            };
         }
         pos += payload_len;
         frames += 1;
