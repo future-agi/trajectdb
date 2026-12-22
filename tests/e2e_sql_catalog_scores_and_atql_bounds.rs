@@ -781,6 +781,10 @@ fn users_and_conversations_exact_distinct_counts_above_512() {
     db.query("GRANT SELECT ON * TO role_p").unwrap();
     db.query("CREATE POLICY pol_p ON spans FOR role_p USING (project_id = 'P')")
         .unwrap();
+    db.query("CREATE TABLE exact_thresh_tbl (t Int64) ENGINE = MergeTree ORDER BY t")
+        .unwrap();
+    db.query("INSERT INTO exact_thresh_tbl VALUES (600), (1000)")
+        .unwrap();
 
     let now = 1_770_000_000_000_000_000u64;
     let mut batch = Vec::with_capacity(3_010);
@@ -931,6 +935,81 @@ fn users_and_conversations_exact_distinct_counts_above_512() {
                 "{phase} role={role:?} sql={sql}: conversations.trace_count must be exact"
             );
         }
+
+        // Unqualified outer count columns referenced inside correlated subqueries (`EXISTS` and
+        // `ScalarSubquery`) must also trigger exact distinct set population on level-2 rollups.
+        let exists_user_tc = db
+            .query_as_role(
+                "SELECT user_id FROM users WHERE EXISTS (SELECT 1 FROM exact_thresh_tbl WHERE t = 1000 AND t < trace_count)",
+                role,
+            )
+            .unwrap();
+        let exists_user_tc_ids: Vec<&str> = exists_user_tc
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            exists_user_tc_ids,
+            vec!["heavy"],
+            "{phase} role={role:?}: EXISTS with unqualified trace_count must see 1200 for heavy"
+        );
+
+        let exists_conv_tc = db
+            .query_as_role(
+                "SELECT conversation_id FROM conversations WHERE EXISTS (SELECT 1 FROM exact_thresh_tbl WHERE t = 600 AND t = trace_count)",
+                role,
+            )
+            .unwrap();
+        let exists_conv_tc_ids: Vec<&str> = exists_conv_tc
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            exists_conv_tc_ids,
+            vec!["big-conv"],
+            "{phase} role={role:?}: conversations EXISTS with unqualified trace_count must see 600"
+        );
+
+        let scalar_user_cc = db
+            .query_as_role(
+                "SELECT user_id, (SELECT count() FROM exact_thresh_tbl WHERE t = conversation_count) FROM users ORDER BY user_id",
+                role,
+            )
+            .unwrap();
+        let scalar_cc_map: BTreeMap<String, i64> = scalar_user_cc
+            .rows
+            .iter()
+            .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            scalar_cc_map.get("heavy"),
+            Some(&1),
+            "{phase} role={role:?}: scalar subquery with unqualified conversation_count must see 600: {scalar_cc_map:?}"
+        );
+        assert_eq!(
+            scalar_cc_map.get("light"),
+            Some(&0),
+            "{phase} role={role:?}: light user has conversation_count=3 != 600: {scalar_cc_map:?}"
+        );
+
+        let exists_user_sc = db
+            .query_as_role(
+                "SELECT user_id FROM users WHERE EXISTS (SELECT 1 FROM exact_thresh_tbl WHERE t = session_count)",
+                role,
+            )
+            .unwrap();
+        let exists_user_sc_ids: Vec<&str> = exists_user_sc
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            exists_user_sc_ids,
+            vec!["heavy"],
+            "{phase} role={role:?}: EXISTS with unqualified session_count must see 600 for heavy"
+        );
     };
 
     verify("memtable", None);

@@ -94498,71 +94498,206 @@ fn try_vectorized_entity_rollup(
     }
 
     // Determine whether this query actually references `trace_count` or
-    // `conversation_count`/`session_count` so level-2 rollups skip building and charging
-    // exact distinct sets when those count columns are not queried.
+    // `conversation_count`/`session_count` — including wildcards (`*`, `u.*`, `* EXCEPT (...)`)
+    // and unqualified or qualified references inside correlated subqueries (`EXISTS`,
+    // `ScalarSubquery`, `IN (SELECT ...)`, `NOT IN (SELECT ...)`) — so level-2 rollups skip
+    // building and charging exact distinct sets only when those count columns cannot be read.
     let (need_trace_count, need_conv_count) = {
-        let mut need_tc = false;
-        let mut need_cc = false;
-        for p in &stmt.projections {
-            match p {
-                SelectItem::Wildcard => {
-                    need_tc = true;
-                    need_cc = true;
-                }
-                SelectItem::Expr { expr, .. } => match expr {
-                    Expr::Column(c) if c == "*" || c.ends_with(".*") => {
-                        need_tc = true;
-                        need_cc = true;
-                    }
-                    Expr::Function { name, args } if name == "__WILDCARD_EXCEPT__" => {
-                        let excluded: Vec<String> = args
-                            .iter()
-                            .skip(1)
-                            .filter_map(|a| match a {
-                                Expr::Literal(Literal::Str(s)) => Some(s.to_ascii_lowercase()),
-                                _ => None,
-                            })
-                            .collect();
-                        if !excluded.iter().any(|e| e == "trace_count") {
-                            need_tc = true;
-                        }
-                        if !excluded.iter().any(|e| e == "conversation_count")
-                            || !excluded.iter().any(|e| e == "session_count")
-                        {
-                            need_cc = true;
-                        }
-                    }
-                    _ => {}
-                },
+        fn mark_col(raw: &str, need_tc: &mut bool, need_cc: &mut bool) {
+            let c = raw.rsplit('.').next().unwrap_or(raw).to_ascii_lowercase();
+            if c == "trace_count" {
+                *need_tc = true;
+            } else if c == "conversation_count" || c == "session_count" {
+                *need_cc = true;
             }
         }
-        if !need_tc || !need_cc {
-            let mut col_refs = Vec::new();
-            collect_col_refs_deep_select(stmt, &mut col_refs);
-            for gb in &stmt.group_by {
-                col_refs.push(gb.clone());
+        fn scan_expr(expr: &Expr, in_subquery: bool, need_tc: &mut bool, need_cc: &mut bool) {
+            match expr {
+                Expr::Column(c) => {
+                    if in_subquery && c.ends_with(".*") {
+                        *need_tc = true;
+                        *need_cc = true;
+                    } else {
+                        mark_col(c, need_tc, need_cc);
+                    }
+                }
+                Expr::JsonExtract { column, .. } => mark_col(column, need_tc, need_cc),
+                Expr::Function { name, args } => {
+                    if name != "__WILDCARD_EXCEPT__" {
+                        for a in args {
+                            scan_expr(a, in_subquery, need_tc, need_cc);
+                        }
+                    }
+                }
+                Expr::Lambda { body, .. } => scan_expr(body, in_subquery, need_tc, need_cc),
+                Expr::CountDistinct(e)
+                | Expr::UnaryNeg(e)
+                | Expr::Cast { expr: e, .. }
+                | Expr::Not(e)
+                | Expr::InList { expr: e, .. }
+                | Expr::NotInList { expr: e, .. }
+                | Expr::IsNull { expr: e, .. } => scan_expr(e, in_subquery, need_tc, need_cc),
+                Expr::Window {
+                    args,
+                    partition_by,
+                    partition_by_exprs,
+                    order_by,
+                    ..
+                } => {
+                    for a in args {
+                        scan_expr(a, in_subquery, need_tc, need_cc);
+                    }
+                    for p in partition_by {
+                        mark_col(p, need_tc, need_cc);
+                    }
+                    for pe in partition_by_exprs {
+                        scan_expr(pe, in_subquery, need_tc, need_cc);
+                    }
+                    for ob in order_by {
+                        if !ob.column.is_empty() {
+                            mark_col(&ob.column, need_tc, need_cc);
+                        }
+                        if let Some(ref e) = ob.expr {
+                            scan_expr(e, in_subquery, need_tc, need_cc);
+                        }
+                    }
+                }
+                Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+                    scan_expr(expr, in_subquery, need_tc, need_cc);
+                    scan_select(subquery, true, need_tc, need_cc);
+                }
+                Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+                    scan_select(subquery, true, need_tc, need_cc);
+                }
+                Expr::Binary { left, right, .. } => {
+                    scan_expr(left, in_subquery, need_tc, need_cc);
+                    scan_expr(right, in_subquery, need_tc, need_cc);
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    scan_expr(expr, in_subquery, need_tc, need_cc);
+                    scan_expr(low, in_subquery, need_tc, need_cc);
+                    scan_expr(high, in_subquery, need_tc, need_cc);
+                }
+                Expr::Case {
+                    operand,
+                    branches,
+                    else_expr,
+                } => {
+                    if let Some(op) = operand {
+                        scan_expr(op, in_subquery, need_tc, need_cc);
+                    }
+                    for (c, v) in branches {
+                        scan_expr(c, in_subquery, need_tc, need_cc);
+                        scan_expr(v, in_subquery, need_tc, need_cc);
+                    }
+                    if let Some(e) = else_expr {
+                        scan_expr(e, in_subquery, need_tc, need_cc);
+                    }
+                }
+                Expr::Literal(_)
+                | Expr::Matches(_)
+                | Expr::SimilarTo { .. }
+                | Expr::Trajectory(_)
+                | Expr::QualifiedTrajectory(_) => {}
             }
-            for ob in &stmt.order_by {
+        }
+        fn scan_select(sub: &SelectStmt, in_subquery: bool, need_tc: &mut bool, need_cc: &mut bool) {
+            for cte in &sub.ctes {
+                scan_select(&cte.query, true, need_tc, need_cc);
+            }
+            for p in &sub.projections {
+                match p {
+                    SelectItem::Wildcard => {
+                        if !in_subquery {
+                            *need_tc = true;
+                            *need_cc = true;
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        if !in_subquery {
+                            match expr {
+                                Expr::Column(c) if c == "*" || c.ends_with(".*") => {
+                                    *need_tc = true;
+                                    *need_cc = true;
+                                }
+                                Expr::Function { name, args } if name == "__WILDCARD_EXCEPT__" => {
+                                    let excluded: Vec<String> = args
+                                        .iter()
+                                        .skip(1)
+                                        .filter_map(|a| match a {
+                                            Expr::Literal(Literal::Str(s)) => {
+                                                Some(s.to_ascii_lowercase())
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    if !excluded.iter().any(|e| e == "trace_count") {
+                                        *need_tc = true;
+                                    }
+                                    if !excluded.iter().any(|e| e == "conversation_count")
+                                        || !excluded.iter().any(|e| e == "session_count")
+                                    {
+                                        *need_cc = true;
+                                    }
+                                }
+                                _ => scan_expr(expr, false, need_tc, need_cc),
+                            }
+                        } else {
+                            scan_expr(expr, true, need_tc, need_cc);
+                        }
+                    }
+                }
+            }
+            if let TableRef::Subquery(ref inner) = sub.from {
+                scan_select(inner, true, need_tc, need_cc);
+            }
+            for j in &sub.joins {
+                if let TableRef::Subquery(ref inner) = j.table {
+                    scan_select(inner, true, need_tc, need_cc);
+                }
+                if let Some(ref on_e) = j.on {
+                    scan_expr(on_e, in_subquery, need_tc, need_cc);
+                }
+            }
+            for aj in &sub.array_joins {
+                scan_expr(&aj.expr, in_subquery, need_tc, need_cc);
+            }
+            if let Some(ref w) = sub.where_clause {
+                scan_expr(w, in_subquery, need_tc, need_cc);
+            }
+            for gb in &sub.group_by {
+                mark_col(gb, need_tc, need_cc);
+            }
+            for ge in &sub.group_by_exprs {
+                scan_expr(ge, in_subquery, need_tc, need_cc);
+            }
+            if let Some(ref h) = sub.having {
+                scan_expr(h, in_subquery, need_tc, need_cc);
+            }
+            for ob in &sub.order_by {
                 if !ob.column.is_empty() {
-                    col_refs.push(ob.column.clone());
+                    mark_col(&ob.column, need_tc, need_cc);
+                }
+                if let Some(ref e) = ob.expr {
+                    scan_expr(e, in_subquery, need_tc, need_cc);
                 }
             }
-            if let Some((_, ref by_exprs)) = stmt.limit_by {
+            if let Some((_, ref by_exprs)) = sub.limit_by {
                 for be in by_exprs {
-                    collect_col_refs_deep_expr(be, &mut col_refs);
+                    scan_expr(be, in_subquery, need_tc, need_cc);
                 }
             }
-            for pol in &direct_rls {
-                col_refs.push(pol.filter_column.clone());
+            for (_, right) in &sub.set_ops {
+                scan_select(right, in_subquery, need_tc, need_cc);
             }
-            for raw_c in &col_refs {
-                let c = raw_c.rsplit('.').next().unwrap_or(raw_c).to_ascii_lowercase();
-                if c == "trace_count" {
-                    need_tc = true;
-                } else if c == "conversation_count" || c == "session_count" {
-                    need_cc = true;
-                }
-            }
+        }
+        let mut need_tc = false;
+        let mut need_cc = false;
+        scan_select(stmt, false, &mut need_tc, &mut need_cc);
+        for pol in &direct_rls {
+            mark_col(&pol.filter_column, &mut need_tc, &mut need_cc);
         }
         (need_tc, need_cc)
     };
