@@ -4519,10 +4519,22 @@ fn legacy_unstamped_random_id_multimodal_index_falls_back_on_user_erasure_and_st
         {
             let db = open_at(tmp.path());
             if with_vectors {
-                let pre_traces = vec_hit_traces(&db, &legacy_vec);
+                let q_body = format!(
+                    r#"{{"vector":{},"k":10}}"#,
+                    JsonValue::Array(
+                        legacy_vec
+                            .iter()
+                            .map(|&x| JsonValue::Float(x as f64))
+                            .collect()
+                    )
+                    .to_canonical_string()
+                );
+                let (st, txt, j) = post_json(&db, "/api/v1/vectors/search", &q_body);
+                assert_eq!(st, 200, "{txt}");
                 assert!(
-                    pre_traces.contains(&t_erase_hex),
-                    "pre-erasure HNSW must load injected legacy random-ID vector: {pre_traces:?}"
+                    hit_span_ids(&j).contains(&random_legacy_sid.to_hex()),
+                    "pre-erasure HNSW must load injected legacy random-ID span {}: {txt}",
+                    random_legacy_sid.to_hex()
                 );
             }
             assert!(
@@ -4593,4 +4605,471 @@ fn legacy_unstamped_random_id_multimodal_index_falls_back_on_user_erasure_and_st
             "with_vectors={with_vectors}: kept user token must stay searchable after restart"
         );
     }
+}
+
+/// Regression: Span-only trace pruning (`purge_trace_spans_only` / `purge_trace_spans_batch`)
+/// removes the pruned spans from BM25 and HNSW while keeping surviving `eval_lsm` `MediaAsset`,
+/// `ComputerAction`, `VoiceTurn`, and `MediaTrack` chunk records searchable in both BM25 and HNSW.
+#[test]
+fn purge_trace_spans_only_preserves_surviving_multimodal_bm25_and_hnsw() {
+    use trajectdb::multimodal::{ComputerAction, ComputerActionType, MediaTrack, VoiceTurn};
+
+    let tmp = TempDirGuard::new("purge_spans_only_keep_mm");
+    let open_at = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 16;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+    let sid_bare = SpanId::new_random();
+    let sid_bare_hex = sid_bare.to_hex();
+    let sid_linked = SpanId::new_random();
+
+    let span_bare_tok = "purgespanbaretok99";
+    let span_linked_tok = "purgespanlinkedtok99";
+    let media_tok = "purgespanmediatok99";
+    let action_tok = "purgespanactiontok99";
+    let voice_tok = "purgespanvoicetok99";
+    let chunk_tok = "purgespanchunktok99";
+
+    let mut span_bare_emb = vec![0.0f32; 16];
+    span_bare_emb[0] = 1.0;
+    let mut voice_emb = vec![0.0f32; 16];
+    voice_emb[1] = 1.0;
+    let mut chunk_emb = vec![0.0f32; 16];
+    chunk_emb[2] = 1.0;
+
+    let media = MediaAsset {
+        asset_id: "asset_spanonly_keep".into(),
+        trace_id: tid,
+        span_id: None,
+        user_id: "u1".into(),
+        step_index: 0,
+        timestamp_ns: 1_500,
+        modality: MediaModality::Screenshot,
+        mime_type: "image/png".into(),
+        blob_hash: Hash256::ZERO,
+        byte_len: 0,
+        width: Some(16),
+        height: Some(16),
+        duration_ms: None,
+        sample_rate_hz: None,
+        fps: None,
+        codec: "png".into(),
+        transcript: media_tok.into(),
+        caption: String::new(),
+        storage_tier: "HOT".into(),
+        attributes: BTreeMap::new(),
+    };
+    let action = ComputerAction {
+        action_id: "act_spanonly_keep".into(),
+        trace_id: tid,
+        span_id: Some(sid_linked),
+        user_id: "u1".into(),
+        step_index: 1,
+        timestamp_ns: 1_600,
+        action_type: ComputerActionType::TypeText,
+        x: None,
+        y: None,
+        end_x: None,
+        end_y: None,
+        button: String::new(),
+        text_input: action_tok.into(),
+        key_combo: String::new(),
+        scroll_dx: 0,
+        scroll_dy: 0,
+        target_selector: String::new(),
+        app_name: "browser".into(),
+        window_title: String::new(),
+        url: String::new(),
+        viewport_w: None,
+        viewport_h: None,
+        before_media_id: None,
+        after_media_id: None,
+        audio_media_id: None,
+        latency_ms: 1.0,
+        succeeded: true,
+        attributes: BTreeMap::new(),
+    };
+    let voice = VoiceTurn {
+        turn_id: "vt_spanonly_keep".into(),
+        trace_id: tid,
+        span_id: None,
+        user_id: "u1".into(),
+        turn_index: 0,
+        spoken_text: voice_tok.into(),
+        embedding: Some(voice_emb.clone()),
+        ..VoiceTurn::default()
+    };
+
+    let media_sketch = embed_text_sketch(&media.searchable_text(), 16);
+    let action_sketch = embed_text_sketch(&action.searchable_text(), 16);
+
+    let vec_hits = |db: &TrajectDb, v: &[f32]| -> (Vec<String>, Vec<String>) {
+        let q_body = format!(
+            r#"{{"vector":{},"k":10}}"#,
+            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+                .to_canonical_string()
+        );
+        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
+        assert_eq!(st, 200, "{txt}");
+        let traces = j
+            .get("hits")
+            .and_then(|h| h.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| h.get("trace_id").and_then(|s| s.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (traces, hit_span_ids(&j))
+    };
+
+    let assert_state = |db: &TrajectDb, phase: &str| {
+        for span_tok in [span_bare_tok, span_linked_tok] {
+            let hits = db.search_fulltext(span_tok, 10).unwrap();
+            assert!(
+                hits.is_empty(),
+                "{phase}: pruned span token {span_tok} must be absent from BM25: {hits:?}"
+            );
+        }
+        let (_, bare_sids) = vec_hits(db, &span_bare_emb);
+        assert!(
+            !bare_sids.contains(&sid_bare_hex),
+            "{phase}: pruned bare span must be absent from HNSW: {bare_sids:?}"
+        );
+
+        for mm_tok in [media_tok, action_tok, voice_tok, chunk_tok] {
+            let hits = db.search_fulltext(mm_tok, 10).unwrap();
+            assert!(
+                hits.iter().any(|h| h.doc_ref.trace_id == tid),
+                "{phase}: surviving multimodal token {mm_tok} must stay searchable in BM25: {hits:?}"
+            );
+        }
+        for (label, qv) in [
+            ("media_sketch", media_sketch.as_slice()),
+            ("action_sketch", action_sketch.as_slice()),
+            ("voice_emb", voice_emb.as_slice()),
+            ("chunk_emb", chunk_emb.as_slice()),
+        ] {
+            let (traces, _) = vec_hits(db, qv);
+            assert!(
+                traces.contains(&tid_hex),
+                "{phase}: surviving {label} must stay searchable in HNSW: {traces:?}"
+            );
+        }
+    };
+
+    {
+        let db = open_at(tmp.path());
+        let mut sp_bare = mk_span(
+            tid,
+            sid_bare,
+            "u1",
+            span_bare_tok,
+            Some(span_bare_emb.clone()),
+            1_000,
+            None,
+            None,
+        );
+        sp_bare.output_text = span_bare_tok.into();
+        let mut sp_linked = mk_span(tid, sid_linked, "u1", span_linked_tok, None, 1_100, None, None);
+        sp_linked.output_text = span_linked_tok.into();
+        db.ingest_spans(vec![sp_bare, sp_linked]).unwrap();
+        db.put_media_blob(b"png", media).unwrap();
+        db.put_computer_action(action).unwrap();
+        db.put_voice_turn(voice).unwrap();
+        let track = MediaTrack::from_json(
+            &json::parse(&format!(
+                r#"{{"track_id":"trk_spanonly","user_id":"u1","trace_id":"{}","start_ns":1700}}"#,
+                tid_hex
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        db.create_media_track(track).unwrap();
+        db.append_media_chunk(
+            "trk_spanonly",
+            0,
+            1_000,
+            b"\x01\x02\x03\x04",
+            Some(chunk_tok),
+            Some(&chunk_emb),
+        )
+        .unwrap();
+        db.flush().unwrap();
+
+        let purged = db.purge_trace_spans_only(&tid).unwrap();
+        assert_eq!(purged, 2);
+        assert_state(&db, "immediately after purge_trace_spans_only");
+        db.flush().unwrap();
+    }
+
+    let db2 = open_at(tmp.path());
+    assert_state(&db2, "after flush and reopen");
+}
+
+/// Regression: `DELETE FROM spans WHERE ...` (both trace-filtered and ID-filtered) removes only
+/// the deleted spans from BM25 and HNSW while keeping surviving span-linked and span-less
+/// `eval_lsm` `MediaAsset`, `ComputerAction`, `VoiceTurn`, and `MediaTrack` chunk entries
+/// searchable in both BM25 and HNSW.
+#[test]
+fn delete_from_spans_where_preserves_surviving_multimodal_bm25_and_hnsw() {
+    use trajectdb::multimodal::{ComputerAction, ComputerActionType, MediaTrack, VoiceTurn};
+
+    let tmp = TempDirGuard::new("del_spans_where_keep_mm");
+    let open_at = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 16;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    // Variant A: trace-filtered `DELETE FROM spans WHERE trace_id = ...`
+    let t_trace = TraceId::new_random();
+    let t_trace_hex = t_trace.to_hex();
+    let s_trace_bare = SpanId::new_random();
+    let s_trace_bare_hex = s_trace_bare.to_hex();
+    let s_trace_linked = SpanId::new_random();
+
+    // Variant B: ID-filtered `DELETE FROM spans WHERE user_id = ...`
+    let t_id = TraceId::new_random();
+    let t_id_hex = t_id.to_hex();
+    let s_id_media = SpanId::new_random();
+    let s_id_voice = SpanId::new_random();
+    let s_id_bare = SpanId::new_random();
+    let s_id_bare_hex = s_id_bare.to_hex();
+
+    let mut emb_t_bare = vec![0.0f32; 16];
+    emb_t_bare[0] = 1.0;
+    let mut emb_t_voice = vec![0.0f32; 16];
+    emb_t_voice[1] = 1.0;
+    let mut emb_t_chunk = vec![0.0f32; 16];
+    emb_t_chunk[2] = 1.0;
+    let mut emb_id_bare = vec![0.0f32; 16];
+    emb_id_bare[3] = 1.0;
+    let mut emb_id_voice = vec![0.0f32; 16];
+    emb_id_voice[4] = 1.0;
+
+    let mk_media = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str| MediaAsset {
+        asset_id: id.into(),
+        trace_id: tid,
+        span_id: sid,
+        user_id: "u_keep".into(),
+        step_index: 0,
+        timestamp_ns: 1_500,
+        modality: MediaModality::Screenshot,
+        mime_type: "image/png".into(),
+        blob_hash: Hash256::ZERO,
+        byte_len: 0,
+        width: Some(16),
+        height: Some(16),
+        duration_ms: None,
+        sample_rate_hz: None,
+        fps: None,
+        codec: "png".into(),
+        transcript: tok.into(),
+        caption: String::new(),
+        storage_tier: "HOT".into(),
+        attributes: BTreeMap::new(),
+    };
+    let mk_action = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str| ComputerAction {
+        action_id: id.into(),
+        trace_id: tid,
+        span_id: sid,
+        user_id: "u_keep".into(),
+        step_index: 1,
+        timestamp_ns: 1_600,
+        action_type: ComputerActionType::TypeText,
+        x: None,
+        y: None,
+        end_x: None,
+        end_y: None,
+        button: String::new(),
+        text_input: tok.into(),
+        key_combo: String::new(),
+        scroll_dx: 0,
+        scroll_dy: 0,
+        target_selector: String::new(),
+        app_name: "browser".into(),
+        window_title: String::new(),
+        url: String::new(),
+        viewport_w: None,
+        viewport_h: None,
+        before_media_id: None,
+        after_media_id: None,
+        audio_media_id: None,
+        latency_ms: 1.0,
+        succeeded: true,
+        attributes: BTreeMap::new(),
+    };
+    let mk_voice = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str, emb: Vec<f32>| VoiceTurn {
+        turn_id: id.into(),
+        trace_id: tid,
+        span_id: sid,
+        user_id: "u_keep".into(),
+        turn_index: 0,
+        spoken_text: tok.into(),
+        embedding: Some(emb),
+        ..VoiceTurn::default()
+    };
+
+    let t_media = mk_media("ds_t_media", t_trace, None, "deltracemediatok99");
+    let t_action = mk_action("ds_t_act", t_trace, Some(s_trace_linked), "deltraceactiontok99");
+    let t_voice = mk_voice(
+        "ds_t_vt",
+        t_trace,
+        None,
+        "deltracevoicetok99",
+        emb_t_voice.clone(),
+    );
+    let id_media = mk_media("ds_id_media", t_id, Some(s_id_media), "delidlinkedmediatok99");
+    let id_action = mk_action("ds_id_act", t_id, None, "delidspanlessactiontok99");
+    let id_voice = mk_voice(
+        "ds_id_vt",
+        t_id,
+        Some(s_id_voice),
+        "delidlinkedvoicetok99",
+        emb_id_voice.clone(),
+    );
+
+    let t_media_sketch = embed_text_sketch(&t_media.searchable_text(), 16);
+    let t_action_sketch = embed_text_sketch(&t_action.searchable_text(), 16);
+    let id_media_sketch = embed_text_sketch(&id_media.searchable_text(), 16);
+    let id_action_sketch = embed_text_sketch(&id_action.searchable_text(), 16);
+
+    let vec_hits = |db: &TrajectDb, v: &[f32]| -> (Vec<String>, Vec<String>) {
+        let q_body = format!(
+            r#"{{"vector":{},"k":10}}"#,
+            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+                .to_canonical_string()
+        );
+        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
+        assert_eq!(st, 200, "{txt}");
+        let traces = j
+            .get("hits")
+            .and_then(|h| h.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| h.get("trace_id").and_then(|s| s.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (traces, hit_span_ids(&j))
+    };
+
+    let assert_state = |db: &TrajectDb, phase: &str| {
+        for gone_tok in [
+            "deltracespanbare99",
+            "deltracespanlinked99",
+            "delidspanmedia99",
+            "delidspanvoice99",
+            "delidspanbare99",
+        ] {
+            let hits = db.search_fulltext(gone_tok, 10).unwrap();
+            assert!(
+                hits.is_empty(),
+                "{phase}: deleted span token {gone_tok} must be absent from BM25: {hits:?}"
+            );
+        }
+        let (_, t_bare_sids) = vec_hits(db, &emb_t_bare);
+        assert!(
+            !t_bare_sids.contains(&s_trace_bare_hex),
+            "{phase}: deleted trace bare span must be absent from HNSW: {t_bare_sids:?}"
+        );
+        let (_, id_bare_sids) = vec_hits(db, &emb_id_bare);
+        assert!(
+            !id_bare_sids.contains(&s_id_bare_hex),
+            "{phase}: deleted id bare span must be absent from HNSW: {id_bare_sids:?}"
+        );
+
+        for (tok, expect_tid) in [
+            ("deltracemediatok99", t_trace),
+            ("deltraceactiontok99", t_trace),
+            ("deltracevoicetok99", t_trace),
+            ("deltracechunktok99", t_trace),
+            ("delidlinkedmediatok99", t_id),
+            ("delidspanlessactiontok99", t_id),
+            ("delidlinkedvoicetok99", t_id),
+        ] {
+            let hits = db.search_fulltext(tok, 10).unwrap();
+            assert!(
+                hits.iter().any(|h| h.doc_ref.trace_id == expect_tid),
+                "{phase}: surviving multimodal token {tok} must stay searchable in BM25: {hits:?}"
+            );
+        }
+        for (label, qv, expect_hex) in [
+            ("t_media_sketch", t_media_sketch.as_slice(), t_trace_hex.as_str()),
+            ("t_action_sketch", t_action_sketch.as_slice(), t_trace_hex.as_str()),
+            ("t_voice_emb", emb_t_voice.as_slice(), t_trace_hex.as_str()),
+            ("t_chunk_emb", emb_t_chunk.as_slice(), t_trace_hex.as_str()),
+            ("id_media_sketch", id_media_sketch.as_slice(), t_id_hex.as_str()),
+            ("id_action_sketch", id_action_sketch.as_slice(), t_id_hex.as_str()),
+            ("id_voice_emb", emb_id_voice.as_slice(), t_id_hex.as_str()),
+        ] {
+            let (traces, _) = vec_hits(db, qv);
+            assert!(
+                traces.iter().any(|t| t == expect_hex),
+                "{phase}: surviving {label} must stay searchable in HNSW: {traces:?}"
+            );
+        }
+    };
+
+    {
+        let db = open_at(tmp.path());
+        let mk_txt_span = |tid, sid, user: &str, tok: &str, emb: Option<Vec<f32>>, ts| {
+            let mut sp = mk_span(tid, sid, user, tok, emb, ts, None, None);
+            sp.output_text = tok.into();
+            sp
+        };
+        db.ingest_spans(vec![
+            mk_txt_span(t_trace, s_trace_bare, "u_trace", "deltracespanbare99", Some(emb_t_bare.clone()), 1_000),
+            mk_txt_span(t_trace, s_trace_linked, "u_trace", "deltracespanlinked99", None, 1_100),
+            mk_txt_span(t_id, s_id_media, "del_spans_user", "delidspanmedia99", None, 1_200),
+            mk_txt_span(t_id, s_id_voice, "del_spans_user", "delidspanvoice99", None, 1_300),
+            mk_txt_span(t_id, s_id_bare, "del_spans_user", "delidspanbare99", Some(emb_id_bare.clone()), 1_400),
+        ])
+        .unwrap();
+        db.put_media_blob(b"t_png", t_media).unwrap();
+        db.put_computer_action(t_action).unwrap();
+        db.put_voice_turn(t_voice).unwrap();
+        let track = MediaTrack::from_json(
+            &json::parse(&format!(
+                r#"{{"track_id":"trk_deltrace","user_id":"u_keep","trace_id":"{}","start_ns":1700}}"#,
+                t_trace_hex
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        db.create_media_track(track).unwrap();
+        db.append_media_chunk(
+            "trk_deltrace",
+            0,
+            1_000,
+            b"\x05\x06\x07\x08",
+            Some("deltracechunktok99"),
+            Some(&emb_t_chunk),
+        )
+        .unwrap();
+        db.put_media_blob(b"id_png", id_media).unwrap();
+        db.put_computer_action(id_action).unwrap();
+        db.put_voice_turn(id_voice).unwrap();
+        db.flush().unwrap();
+
+        db.query(&format!("DELETE FROM spans WHERE trace_id = '{t_trace_hex}'"))
+            .unwrap();
+        db.query("DELETE FROM spans WHERE user_id = 'del_spans_user'")
+            .unwrap();
+
+        assert_state(&db, "immediately after DELETE FROM spans");
+        db.flush().unwrap();
+    }
+
+    let db2 = open_at(tmp.path());
+    assert_state(&db2, "after flush and reopen");
 }

@@ -35533,6 +35533,18 @@ fn prune_secondary_indexes_for_erasure(
         }
     }
 
+    // Collect surviving `eval_lsm` multimodal records under affected traces so any record whose
+    // trace or `(trace_id, span_id)` was removed from BM25/HNSW (for example span-only
+    // `DELETE FROM spans` / `purge_trace_spans_batch`, or a surviving other-user multimodal record
+    // linked to an erased span ID) is re-indexed identically to `index_multimodal_docs_into_secondary`.
+    let mut affected_traces: HashSet<TraceId> = excluded_traces.clone();
+    for &(tid, _) in &id_pairs {
+        affected_traces.insert(tid);
+    }
+    let removed_pairs: HashSet<(TraceId, SpanId)> = id_pairs.iter().copied().collect();
+    let (surviving_media, surviving_actions, surviving_voices, surviving_chunks) =
+        db.eval_lsm.multimodal_records_for_traces(&affected_traces)?;
+
     let existing_ivf = db
         .indexes
         .read()
@@ -35576,6 +35588,101 @@ fn prune_secondary_indexes_for_erasure(
             } = *idx;
             if !index_span_into_secondary(sp, &db.merkle, fulltext, vector, auto_sketch) {
                 *fulltext_complete = false;
+            }
+        }
+        if !surviving_media.is_empty()
+            || !surviving_actions.is_empty()
+            || !surviving_voices.is_empty()
+            || !surviving_chunks.is_empty()
+        {
+            let dim = idx.vector.dim();
+            let SecondaryIndexes {
+                ref mut fulltext,
+                ref mut vector,
+                ..
+            } = *idx;
+            for asset in &surviving_media {
+                let sid = asset
+                    .span_id
+                    .unwrap_or_else(|| synthetic_multimodal_span_id("media", &asset.asset_id));
+                if excluded_traces.contains(&asset.trace_id)
+                    || removed_pairs.contains(&(asset.trace_id, sid))
+                {
+                    let txt = asset.searchable_text();
+                    if !txt.trim().is_empty() {
+                        let mut jpaths = Vec::new();
+                        for (k, v) in asset.attributes.iter().take(32) {
+                            v.flatten_paths(k, &mut jpaths);
+                        }
+                        fulltext.append_to_document(asset.trace_id, sid, &[txt.as_str()], &jpaths);
+                        if auto_sketch {
+                            let emb = embed_text_sketch(&txt, dim);
+                            vector.insert(asset.trace_id, sid, &emb);
+                        }
+                    }
+                }
+            }
+            for act in &surviving_actions {
+                let sid = act
+                    .span_id
+                    .unwrap_or_else(|| synthetic_multimodal_span_id("action", &act.action_id));
+                if excluded_traces.contains(&act.trace_id)
+                    || removed_pairs.contains(&(act.trace_id, sid))
+                {
+                    let txt = act.searchable_text();
+                    if !txt.trim().is_empty() {
+                        let mut jpaths = Vec::new();
+                        for (k, v) in act.attributes.iter().take(32) {
+                            v.flatten_paths(k, &mut jpaths);
+                        }
+                        fulltext.append_to_document(act.trace_id, sid, &[txt.as_str()], &jpaths);
+                        if auto_sketch {
+                            let emb = embed_text_sketch(&txt, dim);
+                            vector.insert(act.trace_id, sid, &emb);
+                        }
+                    }
+                }
+            }
+            for vt in &surviving_voices {
+                let sid = vt
+                    .span_id
+                    .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+                if excluded_traces.contains(&vt.trace_id)
+                    || removed_pairs.contains(&(vt.trace_id, sid))
+                {
+                    let txt = vt.searchable_text();
+                    if !txt.trim().is_empty() {
+                        let mut jpaths = Vec::new();
+                        for (k, v) in vt.attributes.iter().take(32) {
+                            v.flatten_paths(k, &mut jpaths);
+                        }
+                        fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+                    }
+                    if let Some(ref emb) = vt.embedding {
+                        if emb.len() == dim {
+                            vector.insert(vt.trace_id, sid, emb);
+                        }
+                    } else if auto_sketch && !txt.trim().is_empty() {
+                        let emb = embed_text_sketch(&txt, dim);
+                        vector.insert(vt.trace_id, sid, &emb);
+                    }
+                }
+            }
+            for (trace_id, track_id, chunk) in &surviving_chunks {
+                let sid = synthetic_multimodal_span_id(
+                    "chunk",
+                    &format!("{track_id}:{}", chunk.chunk_index),
+                );
+                if excluded_traces.contains(trace_id) || removed_pairs.contains(&(*trace_id, sid)) {
+                    index_media_chunk_into_secondary(
+                        *trace_id,
+                        track_id,
+                        chunk,
+                        fulltext,
+                        vector,
+                        auto_sketch,
+                    );
+                }
             }
         }
         if !extra_lsm_ids.is_empty() && !surviving_collisions.is_empty() {
