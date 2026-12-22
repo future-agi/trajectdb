@@ -1905,3 +1905,109 @@ fn test_wal_shipping_user_table_delta_redelivery_after_crash_is_idempotent() {
         assert_eq!(follower3.last_replicated_lsn(), batch_end_lsn);
     }
 }
+
+#[test]
+fn test_concurrent_tx_update_pk_commit_conflict_and_in_tx_pk_swap() {
+    let tmp = TempDirGuard::new("rel_wal_concurrent_tx_upd_pk");
+    let db = TrajectDb::open_path(tmp.path()).expect("open db");
+
+    db.query("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        .expect("create t");
+    db.query("INSERT INTO t (id, v) VALUES (1, 'a')")
+        .expect("seed row 1");
+
+    // (a) Concurrent Tx1 UPDATE PK to 2 + Tx2 autocommit INSERT PK 2 -> Tx1 COMMIT must fail
+    //     with a PK violation and leave zero duplicate PKs in `t`.
+    db.query_in_session("BEGIN", None, "s1").expect("s1 begin");
+    db.query_in_session("UPDATE t SET id = 2 WHERE id = 1", None, "s1")
+        .expect("s1 staged update");
+    db.query("INSERT INTO t (id, v) VALUES (2, 'b')")
+        .expect("s2 concurrent insert id=2");
+    let commit_err = db
+        .query_in_session("COMMIT", None, "s1")
+        .expect_err("s1 COMMIT must fail on concurrent PK insert");
+    assert!(
+        commit_err.to_string().contains("PRIMARY KEY"),
+        "expected PK violation error, got: {commit_err}"
+    );
+    let _ = db.query_in_session("ROLLBACK", None, "s1");
+
+    let after_a = db
+        .query("SELECT id, v FROM t ORDER BY id")
+        .expect("select after a");
+    let rows_a: Vec<(i64, String)> = after_a
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        rows_a,
+        vec![(1, "a".to_string()), (2, "b".to_string())],
+        "no duplicate PKs after failed concurrent UPDATE COMMIT"
+    );
+
+    // (b) Two concurrent transactions updating distinct rows to the same PK 99:
+    //     first COMMIT succeeds, second COMMIT fails with a PK violation.
+    db.query_in_session("BEGIN", None, "u1").expect("u1 begin");
+    db.query_in_session("UPDATE t SET id = 99 WHERE id = 1", None, "u1")
+        .expect("u1 staged update 1->99");
+    db.query_in_session("BEGIN", None, "u2").expect("u2 begin");
+    db.query_in_session("UPDATE t SET id = 99 WHERE id = 2", None, "u2")
+        .expect("u2 staged update 2->99");
+
+    db.query_in_session("COMMIT", None, "u1")
+        .expect("u1 COMMIT succeeds");
+    let u2_err = db
+        .query_in_session("COMMIT", None, "u2")
+        .expect_err("u2 COMMIT must fail on concurrent UPDATE PK collision");
+    assert!(
+        u2_err.to_string().contains("PRIMARY KEY"),
+        "expected PK violation error for u2, got: {u2_err}"
+    );
+    let _ = db.query_in_session("ROLLBACK", None, "u2");
+
+    let after_b = db
+        .query("SELECT id, v FROM t ORDER BY id")
+        .expect("select after b");
+    let rows_b: Vec<(i64, String)> = after_b
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(rows_b, vec![(2, "b".to_string()), (99, "a".to_string())]);
+
+    // (c) In-tx PK swap across rows in a single statement must succeed and persist across reopen.
+    db.query_in_session("BEGIN", None, "swap")
+        .expect("swap begin");
+    db.query_in_session(
+        "UPDATE t SET id = CASE WHEN id = 2 THEN 99 ELSE 2 END",
+        None,
+        "swap",
+    )
+    .expect("swap staged update");
+    db.query_in_session("COMMIT", None, "swap")
+        .expect("swap COMMIT must succeed");
+
+    let expected_c = vec![(2, "a".to_string()), (99, "b".to_string())];
+    let after_c = db
+        .query("SELECT id, v FROM t ORDER BY id")
+        .expect("select after swap");
+    let rows_c: Vec<(i64, String)> = after_c
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(rows_c, expected_c);
+
+    drop(db);
+    let reopened = TrajectDb::open_path(tmp.path()).expect("reopen after swap");
+    let after_reopen = reopened
+        .query("SELECT id, v FROM t ORDER BY id")
+        .expect("select after reopen");
+    let rows_reopen: Vec<(i64, String)> = after_reopen
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(rows_reopen, expected_c);
+}

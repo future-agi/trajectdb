@@ -20946,6 +20946,97 @@ impl TrajectDb {
                             });
                         let ignore_committed =
                             !uses_committed || truncated_tables.contains(&table);
+                        if coerce_enabled && !pk_cols.is_empty() && !rows.is_empty() {
+                            for pk in &pk_cols {
+                                let mut vacated_counts: HashMap<PkKey, usize> = HashMap::new();
+                                let mut pk_changed: Vec<(PkKey, String)> = Vec::new();
+                                for upd in &rows {
+                                    let old_key = if let Some(prev_pks) =
+                                        tx_row_pks.get(&(table.clone(), upd.target))
+                                    {
+                                        prev_pks
+                                            .iter()
+                                            .find(|(c, _)| c == &pk.name)
+                                            .map(|(_, k)| k.clone())
+                                    } else {
+                                        match upd.target {
+                                            TxRowKey::Committed(uid) if !ignore_committed => {
+                                                let comm = committed.ok_or_else(|| {
+                                                    DbError::NotFound(format!(
+                                                        "table '{table}' not found"
+                                                    ))
+                                                })?;
+                                                let orig_idx = comm.uid_pos(uid).ok_or_else(|| {
+                                                    DbError::InvalidArgument(format!(
+                                                        "serialization conflict on '{table}': target row was concurrently deleted before COMMIT"
+                                                    ))
+                                                })?;
+                                                let orig_val = comm.table.rows[orig_idx]
+                                                    .get(&pk.name)
+                                                    .unwrap_or(&JsonValue::Null);
+                                                Some(PkKey::from_normalized_col(
+                                                    pk, orig_val, &table,
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    let new_val = upd
+                                        .row
+                                        .get(&pk.name)
+                                        .unwrap_or(&JsonValue::Null);
+                                    let new_norm = crate::storage::relations::coerce_relational_value(
+                                        pk, new_val, &table,
+                                    )
+                                    .unwrap_or_else(|_| new_val.clone());
+                                    let new_key = PkKey::from_json_with_nan(&new_norm);
+                                    if old_key.as_ref() != Some(&new_key) {
+                                        if let Some(ok) = old_key {
+                                            *vacated_counts.entry(ok).or_insert(0) += 1;
+                                        }
+                                        pk_changed.push((
+                                            new_key,
+                                            crate::storage::relations::format_relational_val_for_err(
+                                                &new_norm,
+                                            ),
+                                        ));
+                                    }
+                                }
+                                let mut claimed_new_keys: HashSet<PkKey> =
+                                    HashSet::with_capacity(pk_changed.len());
+                                for (new_key, display) in pk_changed {
+                                    let base = if ignore_committed {
+                                        0
+                                    } else {
+                                        committed
+                                            .map_or(0, |c| c.norm_pk_count(&pk.name, &new_key))
+                                    };
+                                    let rem = removed_pks
+                                        .get(&table)
+                                        .and_then(|tm| tm.get(&pk.name))
+                                        .and_then(|cm| cm.get(&new_key))
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let add = added_pks
+                                        .get(&table)
+                                        .and_then(|tm| tm.get(&pk.name))
+                                        .and_then(|cm| cm.get(&new_key))
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let existing = base.saturating_sub(rem).saturating_add(add);
+                                    let vacated =
+                                        vacated_counts.get(&new_key).copied().unwrap_or(0);
+                                    if existing.saturating_sub(vacated) > 0
+                                        || !claimed_new_keys.insert(new_key)
+                                    {
+                                        return Err(DbError::InvalidArgument(format!(
+                                            "UNIQUE / PRIMARY KEY constraint violated on '{table}.{}' = {display}",
+                                            pk.name
+                                        )));
+                                    }
+                                }
+                            }
+                        }
                         let deleted_orig = table_deleted_orig
                             .get(&table)
                             .map(Vec::as_slice)
