@@ -410,6 +410,8 @@ async function clearPersistedStorage() {
       const root = await navigator.storage.getDirectory();
       await root.removeEntry(OPFS_SNAP_FILE).catch(() => {});
       await root.removeEntry(OPFS_WAL_FILE).catch(() => {});
+      await root.removeEntry(`${OPFS_SNAP_FILE}.prev`).catch(() => {});
+      await root.removeEntry(`${OPFS_SNAP_FILE}.tmp`).catch(() => {});
     } catch {}
   } else if (state.storageBackend === "IndexedDB") {
     await idbWrite(IDB_SNAP_KEY, null).catch(() => {});

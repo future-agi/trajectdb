@@ -22,6 +22,8 @@ mod e2e_embedded_memory_symlink_and_cli_jsonl;
 mod e2e_object_store_timed_publisher;
 #[path = "e2e_optimize_spans_under_lww_updates.rs"]
 mod e2e_optimize_spans_under_lww_updates;
+#[path = "e2e_relational_wal_row_delta.rs"]
+mod e2e_relational_wal_row_delta;
 #[path = "e2e_remote_ctseg_mount_round_trips.rs"]
 mod e2e_remote_ctseg_mount_round_trips;
 #[path = "e2e_remote_ctseg_refresh_parallel.rs"]
@@ -194,6 +196,8 @@ mod frontier_lab_hardening;
 mod frontier_v2_production_e2e;
 #[path = "frontier_v3_holistic_e2e.rs"]
 mod frontier_v3_holistic_e2e;
+#[path = "gdpr_purge_trace_linked_lsm.rs"]
+mod gdpr_purge_trace_linked_lsm;
 #[path = "manifest_wal_recovery.rs"]
 mod manifest_wal_recovery;
 #[path = "multimodal_tiering_enterprise.rs"]
