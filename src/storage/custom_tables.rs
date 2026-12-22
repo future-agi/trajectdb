@@ -13687,6 +13687,36 @@ impl CustomTableStore {
         Ok(out)
     }
 
+    /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
+    /// name. Used to authorize dictionary reads (source-table ownership and `ON spans` RLS
+    /// column applicability) without re-entering registry locks during DML row mutation.
+    pub fn source_table_meta_snapshot(
+        &self,
+    ) -> Result<HashMap<String, crate::storage::dictionaries::SourceTableMeta>> {
+        let guard = self.tables.read()?;
+        let mut out = HashMap::with_capacity(guard.len());
+        for (name, snap) in guard {
+            let declared_columns_lower = snap
+                .schema
+                .columns
+                .iter()
+                .map(|c| c.name.to_ascii_lowercase())
+                .collect();
+            out.insert(
+                name.to_ascii_lowercase(),
+                crate::storage::dictionaries::SourceTableMeta {
+                    owner_role: snap.schema.owner_role.clone(),
+                    tenant_scope: snap.schema.tenant_scope.clone(),
+                    declared_columns_lower,
+                    allow_extra_columns: snap.schema.allow_extra_columns,
+                    table_uuid: snap.schema.table_uuid.clone(),
+                    created_ns: snap.schema.created_ns,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     /// Resolve a custom table name: exact match first, then ASCII case-insensitive fallback.
     pub fn resolve_table_name(&self, table: &str) -> Option<String> {
         self.tables.lookup(table, true).ok().flatten().map(|s| s.schema.name.clone())
@@ -15747,16 +15777,79 @@ impl CustomTableStore {
         total_rows >= min_rows
     }
 
+    fn col_type_is_float(ct: &CustomColType) -> bool {
+        match ct {
+            CustomColType::Float32 | CustomColType::Float64 => true,
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                Self::col_type_is_float(inner)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when any aggregate merges floating-point partial sums across workers, so
+    /// changing `ct_worker_count()` dynamically under load could alter low-order float rounding.
+    fn aggs_contain_float_merge(&self, table: &str, aggs: &[CustomFastAgg]) -> bool {
+        let has_sum_or_avg = aggs.iter().any(|a| {
+            matches!(
+                a,
+                CustomFastAgg::SumCol(_)
+                    | CustomFastAgg::AvgCol(_)
+                    | CustomFastAgg::SumExpr(_)
+                    | CustomFastAgg::AvgExpr(_)
+            )
+        });
+        if !has_sum_or_avg {
+            return false;
+        }
+        let Ok(guard) = self.tables.get(table) else {
+            return true;
+        };
+        for a in aggs {
+            match a {
+                CustomFastAgg::SumCol(c) | CustomFastAgg::AvgCol(c) => {
+                    if guard
+                        .schema
+                        .columns
+                        .iter()
+                        .any(|col| col.name.eq_ignore_ascii_case(c) && Self::col_type_is_float(&col.col_type))
+                    {
+                        return true;
+                    }
+                }
+                CustomFastAgg::SumExpr(_) | CustomFastAgg::AvgExpr(_) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn run_with_heavy_scan_gate<R>(
         &self,
         table: &str,
+        f: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        self.run_with_heavy_scan_gate_opts(table, false, f)
+    }
+
+    fn run_with_heavy_scan_gate_opts<R>(
+        &self,
+        table: &str,
+        preserve_worker_count: bool,
         f: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
         if !self.is_heavy_multi_seg_table(table) {
             return f();
         }
         let gate_guard = global_ct_heavy_scan_gate().acquire(ct_worker_count())?;
-        with_ct_worker_cap_pin(gate_guard.worker_cap(), f)
+        let pin = if preserve_worker_count {
+            None
+        } else {
+            gate_guard.worker_cap()
+        };
+        with_ct_worker_cap_pin(pin, f)
     }
 
     /// Same as [`Self::read_rows_filtered`] with explicit `apply_final` control.
@@ -19753,7 +19846,8 @@ impl CustomTableStore {
                 span_top_k,
             );
         }
-        self.run_with_heavy_scan_gate(table, || {
+        let preserve_workers = self.aggs_contain_float_merge(table, aggs);
+        self.run_with_heavy_scan_gate_opts(table, preserve_workers, || {
             self.aggregate_columnar_fast_multi_topk_with_having_and_span_inner(
                 table,
                 apply_final,
@@ -21600,7 +21694,8 @@ impl CustomTableStore {
             }
         }
 
-        self.run_with_heavy_scan_gate(table, || {
+        let preserve_workers = self.aggs_contain_float_merge(table, aggs);
+        self.run_with_heavy_scan_gate_opts(table, preserve_workers, || {
             self.aggregate_columnar_fast_keys_topk_with_having_inner(
                 table,
                 apply_final,
@@ -30435,10 +30530,23 @@ impl CustomTableStore {
     /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`],
     /// writing rows directly into compressed `.ctseg` segments on disk.
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _ = self.import_state_bytes_with_id_remap(bytes)?;
+        Ok(())
+    }
+
+    /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`], returning a map
+    /// from each imported table's previous source identity (`table_uuid` or `legacy:<created_ns>`)
+    /// to its newly assigned `table_uuid` so dictionary source bindings stay valid across snapshot
+    /// installs without weakening `DROP TABLE` + `CREATE TABLE` invalidation.
+    pub fn import_state_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+    ) -> Result<HashMap<String, String>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         type ImportedTableState = (CustomTableSchema, u64, Vec<StoredRow>, Vec<(String, usize)>);
         let mut imported: Vec<ImportedTableState> = Vec::new();
+        let mut id_remap: HashMap<String, String> = HashMap::new();
         if let Some(arr) = parsed.get("tables").and_then(|x| x.as_array()) {
             for item in arr {
                 let schema_val = item
@@ -30447,8 +30555,18 @@ impl CustomTableStore {
                 let mut schema = CustomTableSchema::from_json(schema_val)?;
                 validate_identifier(&schema.name)?;
                 schema.ensure_col_ids();
+                let old_id = if !schema.table_uuid.is_empty() {
+                    Some(schema.table_uuid.clone())
+                } else if schema.created_ns > 0 {
+                    Some(format!("legacy:{}", schema.created_ns))
+                } else {
+                    None
+                };
                 // Fresh UUID on snapshot import since imported segments start at seg_id = 1.
                 schema.table_uuid = generate_table_uuid();
+                if let Some(old) = old_id {
+                    id_remap.insert(old, schema.table_uuid.clone());
+                }
                 let mut next_seq = item.get("next_seq").and_then(|x| x.as_u64()).unwrap_or(1);
                 let mut rows = Vec::new();
                 if let Some(rarr) = item.get("rows").and_then(|x| x.as_array()) {
@@ -30525,7 +30643,7 @@ impl CustomTableStore {
         *guard = new_tables;
         self.block_cache.clear();
         self.persist_catalog_locked(&guard)?;
-        Ok(())
+        Ok(id_remap)
     }
 
     /// Stream the custom-table store as JSON chunks for Multi-Raft Snapshot v2, so the leader
@@ -30765,12 +30883,23 @@ impl CustomTableStore {
     /// Incrementally import a single bounded custom-table snapshot chunk produced by
     /// [`Self::stream_snapshot_chunks`] without holding the full table store in RAM.
     pub fn import_snapshot_chunk_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _ = self.import_snapshot_chunk_bytes_with_id_remap(bytes)?;
+        Ok(())
+    }
+
+    /// Variant of [`Self::import_snapshot_chunk_bytes`] that returns the
+    /// `old_identity -> new_table_uuid` map when the chunk is a reset chunk carrying schemas.
+    pub fn import_snapshot_chunk_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Option<HashMap<String, String>>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         let is_reset = parsed
             .get("reset")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let mut id_remap: Option<HashMap<String, String>> = None;
         // Only a reset chunk replaces every table, so only it may clear the holds that guard a
         // missing directory (`clear_missing_dir_holds_for_reset`). Any other chunk is refused
         // while a table is held.
@@ -30797,6 +30926,7 @@ impl CustomTableStore {
                 .ok_or_else(|| {
                     DbError::Corruption("snapshot reset chunk missing schemas array".into())
                 })?;
+            let mut remap = HashMap::new();
             for item in arr {
                 let schema_val = item.get("schema").ok_or_else(|| {
                     DbError::Corruption("snapshot chunk schema entry missing schema".into())
@@ -30804,7 +30934,17 @@ impl CustomTableStore {
                 let mut schema = CustomTableSchema::from_json(schema_val)?;
                 validate_identifier(&schema.name)?;
                 schema.ensure_col_ids();
+                let old_id = if !schema.table_uuid.is_empty() {
+                    Some(schema.table_uuid.clone())
+                } else if schema.created_ns > 0 {
+                    Some(format!("legacy:{}", schema.created_ns))
+                } else {
+                    None
+                };
                 schema.table_uuid = generate_table_uuid();
+                if let Some(old) = old_id {
+                    remap.insert(old, schema.table_uuid.clone());
+                }
                 let next_seq = item
                     .get("next_seq")
                     .and_then(|x| x.as_u64())
@@ -30813,6 +30953,7 @@ impl CustomTableStore {
                 let applied_op_ids = Self::decode_applied_op_ids_json(item);
                 new_schemas.push((schema, next_seq, applied_op_ids));
             }
+            id_remap = Some(remap);
             let mut guard = self
                 .tables
                 .write()
@@ -30945,7 +31086,7 @@ impl CustomTableStore {
             state.clean_deduped = clean_snap;
             self.block_cache.clear();
         }
-        Ok(())
+        Ok(id_remap)
     }
 
     // -------------------------------------------------------------------------

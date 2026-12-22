@@ -214,12 +214,24 @@ impl LinearRegex {
 
     /// Compile a linear-time Thompson NFA regex with explicit case-insensitivity and
     /// dot-matches-newline (`dot_nl`) options.
+    ///
+    /// Extended leading inline flags (`(?s)`, `(?-s)`, `(?-i)`, `(?is)`, `(?i-s)`, etc.) are
+    /// parsed only when `dot_nl` is enabled (ClickHouse SQL dialect outside level-1 replicated
+    /// apply). When `dot_nl` is `false` (Standard SQL and level-1 replicated apply), only a single
+    /// leading `(?i)` is stripped so patterns such as `(?s)a.b` keep their exact pre-change
+    /// compile error behavior.
     pub fn compile_with_options(
         pattern: &str,
         case_insensitive: bool,
         dot_nl: bool,
     ) -> Result<Self> {
-        let (pat, ci, eff_dot_nl) = strip_leading_inline_flags(pattern, case_insensitive, dot_nl);
+        let (pat, ci, eff_dot_nl) = if dot_nl {
+            strip_leading_inline_flags(pattern, case_insensitive, true)
+        } else if let Some(rest) = pattern.strip_prefix("(?i)") {
+            (rest, true, false)
+        } else {
+            (pattern, case_insensitive, false)
+        };
         let chars: Vec<char> = pat.chars().collect();
         if chars.len() > MAX_PATTERN_CHARS {
             return Err(DbError::InvalidArgument(format!(
@@ -1230,7 +1242,7 @@ pub fn extract_url_domain_bytes_with_dot_nl(b: &[u8], dot_nl: bool) -> Option<&[
 ///   `ZeroOrOne`), around `OneOrMore`, and at non-ASCII / ASCII control characters (e.g. `\n`).
 /// - Returns empty on unparseable/oversized patterns so invalid regexes are never silently pruned.
 pub fn extract_regex_literal_needles(pattern: &str) -> Vec<String> {
-    let (pat, _, _) = strip_leading_inline_flags(pattern, false, false);
+    let pat = pattern.strip_prefix("(?i)").unwrap_or(pattern);
     let chars: Vec<char> = pat.chars().collect();
     if chars.len() > MAX_PATTERN_CHARS {
         return Vec::new();
@@ -2335,17 +2347,20 @@ mod tests {
             None
         );
 
-        // Leading inline (?s) / (?-s) / (?i-s) flags override the default dot_nl option.
+        // Leading inline (?-s) / (?s) / (?i-s) flags apply when dot_nl is enabled (ClickHouse
+        // dialect at direct/level-2); when dot_nl is false (Standard SQL and level-1 apply), only
+        // a single leading (?i) is stripped so extended inline flags return a compile error.
         let re_opt_out = LinearRegex::compile_with_options("(?-s)a.b", false, true).unwrap();
         assert!(!re_opt_out.is_match("a\nb"));
         assert!(re_opt_out.is_match("axb"));
 
-        let re_opt_in = LinearRegex::compile_with_options("(?s)a.b", false, false).unwrap();
-        assert!(re_opt_in.is_match("a\nb"));
-
         let re_combo = LinearRegex::compile_with_options("(?i-s)a.b", false, true).unwrap();
         assert!(re_combo.is_match("AxB"));
         assert!(!re_combo.is_match("A\nB"));
-        assert_eq!(extract_regex_literal_needles("(?-s)foo.bar"), vec!["foo", "bar"]);
+
+        assert!(LinearRegex::compile_with_options("(?s)a.b", false, false).is_err());
+        assert!(LinearRegex::compile("(?s)a.b", false).is_err());
+        assert!(LinearRegex::compile("(?-s)a.b", false).is_err());
+        assert!(LinearRegex::compile("(?-i)abc", false).is_err());
     }
 }

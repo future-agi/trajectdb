@@ -318,7 +318,8 @@ fn clickbench_q28_dot_nl_parity_clickhouse_vs_standard_memtable_and_ctseg() {
         "Standard SQL scalar regex functions must keep dot_nl=false"
     );
 
-    // Inline (?-s) opt-out in ClickHouse dialect and (?s) opt-in in Standard SQL.
+    // Inline (?-s) opt-out in ClickHouse dialect; Standard SQL keeps pre-change (?i)-only
+    // inline flag handling and rejects extended (?s)/(?-s)/(?-i) prefixes.
     let ch_opt_out = post_ch_sql(
         &srv.addr,
         "SELECT match('a\\nb', '(?-s)a.b'), \
@@ -330,19 +331,36 @@ fn clickbench_q28_dot_nl_parity_clickhouse_vs_standard_memtable_and_ctseg() {
         ch_opt_out.body, "0\thttp://svpressa.ru/p\\nq\n",
         "ClickHouse inline (?-s) must disable dot_nl per pattern"
     );
-    let std_opt_in = db
-        .query("SELECT match('a\nb', '(?s)a.b')")
-        .expect("Standard (?s) opt-in");
-    assert_eq!(
-        std_opt_in.rows[0][0],
-        JsonValue::Bool(true),
-        "Standard SQL inline (?s) must enable dot_nl per pattern"
+    assert!(
+        db.query("SELECT match('a\nb', '(?s)a.b')").is_err(),
+        "Standard SQL must preserve pre-change compile error for (?s)"
+    );
+    assert!(
+        db.query("SELECT match('abc', '(?-i)abc')").is_err(),
+        "Standard SQL must preserve pre-change compile error for (?-i)"
     );
 
-    // Multi-Raft apply-level gating: level 1 preserves dot_nl=false, level 2 adopts dot_nl=true.
+    // Multi-Raft apply-level gating: level 1 preserves dot_nl=false AND rejects extended inline
+    // flags ((?s), (?-s), (?-i)) identically to dev/v1.12.0; level 2 adopts dot_nl=true and
+    // ClickHouse inline flags.
     let apply_sql = "SELECT REGEXP_REPLACE('http://svpressa.ru/p\\nq', '^https?://(?:www\\\\.)?([^/]+)/.*$', '\\\\1')";
     let lvl1_res = {
         let _lvl = ApplyLevelScope::enter(LEVEL_CLICKHOUSE_REGEX_DOT_NL - 1);
+        assert!(
+            db.query_as_role_clickhouse_dialect("SELECT match('a\\nb', '(?s)a.b')", None)
+                .is_err(),
+            "apply level 1 must reject (?s) identically to dev/v1.12.0"
+        );
+        assert!(
+            db.query_as_role_clickhouse_dialect("SELECT match('a\\nb', '(?-s)a.b')", None)
+                .is_err(),
+            "apply level 1 must reject (?-s) identically to dev/v1.12.0"
+        );
+        assert!(
+            db.query_as_role_clickhouse_dialect("SELECT match('abc', '(?-i)abc')", None)
+                .is_err(),
+            "apply level 1 must reject (?-i) identically to dev/v1.12.0"
+        );
         db.query_as_role_clickhouse_dialect(apply_sql, None)
             .expect("level-1 ClickHouse apply query")
     };
@@ -353,6 +371,10 @@ fn clickbench_q28_dot_nl_parity_clickhouse_vs_standard_memtable_and_ctseg() {
     );
     let lvl2_res = {
         let _lvl = ApplyLevelScope::enter(LEVEL_CLICKHOUSE_REGEX_DOT_NL);
+        let opt_out = db
+            .query_as_role_clickhouse_dialect("SELECT match('a\\nb', '(?-s)a.b')", None)
+            .expect("apply level 2 must accept ClickHouse (?-s)");
+        assert_eq!(opt_out.rows[0][0], JsonValue::Bool(false));
         db.query_as_role_clickhouse_dialect(apply_sql, None)
             .expect("level-2 ClickHouse apply query")
     };
@@ -364,7 +386,7 @@ fn clickbench_q28_dot_nl_parity_clickhouse_vs_standard_memtable_and_ctseg() {
 
     // Multi-segment spans evaluation on ScopedWorkerPool helper threads: flush 4 distinct .tseg
     // segments so parallel_decode_segments_fast_rows dispatches row predicates onto pool workers,
-    // and verify level-1 apply forwards dot_nl=false to every helper thread.
+    // and verify level-1 apply forwards dot_nl=false AND rejects (?s) on every helper thread.
     for seg in 0..4 {
         for i in 0..6 {
             let name = if i % 2 == 0 {
@@ -388,6 +410,14 @@ fn clickbench_q28_dot_nl_parity_clickhouse_vs_standard_memtable_and_ctseg() {
     let span_sql = "SELECT COUNT(*) FROM spans WHERE match(name, 'alpha.beta')";
     let span_lvl1 = {
         let _lvl = ApplyLevelScope::enter(LEVEL_CLICKHOUSE_REGEX_DOT_NL - 1);
+        assert!(
+            db.query_as_role_clickhouse_dialect(
+                "SELECT COUNT(*) FROM spans WHERE match(name, '(?s)alpha.beta')",
+                None,
+            )
+            .is_err(),
+            "level-1 multi-segment span scan must reject (?s) identically to dev"
+        );
         db.query_as_role_clickhouse_dialect(span_sql, None)
             .expect("level-1 multi-segment span regex query")
     };
@@ -426,6 +456,7 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
             CounterID Int64,
             EventTime Int64,
             ResolutionWidth Int64,
+            MetricVal Float64,
             SearchPhrase String,
             URL String,
             Referer String
@@ -443,6 +474,7 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
             let cid = 1 + ((seg * 400 + i) % 12) as i64;
             let et = 1_372_636_800 + (seg * 400 + i) as i64 * 17;
             let rw = [1024, 1280, 1440, 1920][i % 4];
+            let mv = [0.1_f64, 0.3_f64, 1e-7_f64, 1e6_f64, 0.7_f64][(seg * 400 + i) % 5];
             let sp = if i % 3 == 0 {
                 ""
             } else if i % 3 == 1 {
@@ -463,12 +495,12 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
                 format!("http://svpressa.ru/story/{watch_id}")
             };
             vals.push(format!(
-                "({watch_id}, {uid}, {cid}, {et}, {rw}, '{sp}', '{url}', '{referer}')"
+                "({watch_id}, {uid}, {cid}, {et}, {rw}, {mv}, '{sp}', '{url}', '{referer}')"
             ));
             watch_id += 1;
         }
         db.query(&format!(
-            "INSERT INTO hits (WatchID, UserID, CounterID, EventTime, ResolutionWidth, SearchPhrase, URL, Referer) VALUES {}",
+            "INSERT INTO hits (WatchID, UserID, CounterID, EventTime, ResolutionWidth, MetricVal, SearchPhrase, URL, Referer) VALUES {}",
             vals.join(", ")
         ))
         .expect("insert hits batch");
@@ -483,10 +515,11 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     http_cfg.workers = 16;
     let srv = spawn_server_with_config(db.clone(), http_cfg).expect("spawn server");
 
-    // Representative analytical workload mix across ClickHouse HTTP and REST SQL.
+    // Representative analytical workload mix across ClickHouse HTTP and REST SQL, including
+    // non-power-of-two Float64 SUM/AVG to verify bit-exact float parity under concurrent load.
     let ch_queries: [&str; 6] = [
         "SELECT COUNT(*) FROM hits FORMAT TabSeparated",
-        "SELECT CounterID, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u, AVG(ResolutionWidth) FROM hits GROUP BY CounterID ORDER BY c DESC, CounterID ASC LIMIT 10 FORMAT TabSeparated",
+        "SELECT CounterID, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u, SUM(MetricVal), AVG(MetricVal) FROM hits GROUP BY CounterID ORDER BY c DESC, CounterID ASC LIMIT 10 FORMAT TabSeparated",
         "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%' FORMAT TabSeparated",
         "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC, SearchPhrase ASC LIMIT 5 FORMAT TabSeparated",
         "SELECT WatchID, EventTime FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime ASC, WatchID ASC LIMIT 5 FORMAT TabSeparated",
