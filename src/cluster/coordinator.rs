@@ -16919,15 +16919,14 @@ fn parse_replacing_delete_col_from_show_create_ddl(
 /// `__trajectdb_cdc_is_deleted` on collision-relocated CDC tables, or `_peerdb_is_deleted` /
 /// `is_deleted` on default CDC tables).
 ///
-/// Uses the coordinator's internal admin credentials when configured (`roll_forward_hdrs`) for
-/// this internal metadata probe while keeping the caller's original credentials on the forwarded
-/// `INSERT` itself; otherwise forwards the caller's headers. Uses a 16 MiB response cap so wide
-/// tables (up to PostgreSQL's 1,600-column limit) succeed. Returns `Ok(None)` only for a genuine
-/// missing table (`404` / `Code: 60.` / `400` not-found), a non-`ReplacingMergeTree`
-/// table/dictionary/view, or a single-argument `ReplacingMergeTree(ver)` table (which falls back
-/// to the legacy `_peerdb_is_deleted`/`is_deleted` heuristic). Fails closed on `429`, `5xx`, other
-/// non-200 statuses, transport errors, or unparsable 200 responses so transient or corrupt schema
-/// reads never fall back silently to the legacy heuristic.
+/// Forwards the inserting caller's headers (never cached rebalance `roll_forward_hdrs`, which may
+/// hold an expired OIDC JWT or rotated key) with a 16 MiB response cap so wide tables (up to
+/// PostgreSQL's 1,600-column limit) succeed. Returns `Ok(None)` only for a genuine missing table
+/// (`404` / `Code: 60.` / `400` not-found), a non-`ReplacingMergeTree` table/dictionary/view, or a
+/// single-argument `ReplacingMergeTree(ver)` table (which falls back to the legacy
+/// `_peerdb_is_deleted`/`is_deleted` heuristic). Fails closed on `429`, `5xx`, other non-200
+/// statuses, transport errors, or unparsable 200 responses so transient or corrupt schema reads
+/// never fall back silently to the legacy heuristic.
 fn custom_table_replacing_delete_col(
     state: &CoordinatorState,
     shard0_eps: &[String],
@@ -16950,17 +16949,6 @@ fn custom_table_replacing_delete_col(
     );
     let body = JsonValue::Object(payload).to_canonical_string();
     let mut hdrs = fwd_hdrs.to_vec();
-    if let Ok(rf) = state.roll_forward_hdrs.read()
-        && !rf.is_empty()
-    {
-        hdrs.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("authorization")
-                && !k.eq_ignore_ascii_case("x-api-key")
-                && !k.eq_ignore_ascii_case("x-clickhouse-key")
-                && !k.eq_ignore_ascii_case("x-clickhouse-user")
-        });
-        hdrs.extend(rf.iter().cloned());
-    }
     hdrs.push(("Content-Type".into(), "application/json".into()));
     let (status, resp_bytes) = match send_with_safe_failover(
         state,

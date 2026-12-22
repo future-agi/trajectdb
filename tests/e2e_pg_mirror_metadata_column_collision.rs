@@ -2509,3 +2509,128 @@ fn test_multishard_coordinator_non_admin_writer_on_unowned_table() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Verifies that the coordinator's internal `SHOW CREATE TABLE` tombstone-routing probe always
+/// authenticates with the inserting caller's own credentials and ignores stale/expired cached
+/// `roll_forward_hdrs` (such as an expired OIDC admin JWT or rotated admin key from a prior
+/// rebalance), so keyless inserts by a valid writer continue returning HTTP 200.
+#[test]
+fn test_multishard_coordinator_keyless_insert_ignores_stale_roll_forward_hdrs() {
+    let dir = temp_dir("coord_stale_roll_forward");
+    let s0_db = TrajectDb::open(DbConfig::new(dir.join("shard0"))).unwrap();
+    let s1_db = TrajectDb::open(DbConfig::new(dir.join("shard1"))).unwrap();
+
+    let admin_key = "sk-adm-stale-rf-9101";
+    let writer_key = "sk-wri-stale-rf-9102";
+
+    for db in [&s0_db, &s1_db] {
+        db.query(&format!(
+            "CREATE ROLE admin SUPERUSER WRITE API_KEY '{admin_key}'"
+        ))
+        .unwrap();
+        db.query(&format!("CREATE ROLE writer WRITE API_KEY '{writer_key}'"))
+            .unwrap();
+        db.query("GRANT SELECT ON stale_rf_events TO writer")
+            .unwrap();
+    }
+
+    let s0_srv = spawn_server(s0_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let s1_srv = spawn_server(s1_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let spec = format!("0=http://{},1=http://{}", s0_srv.addr, s1_srv.addr);
+    let ring = parse_shard_spec(&spec).unwrap();
+
+    // Seed `roll_forward_hdrs` with an invalid/expired credential (simulating an expired OIDC
+    // admin JWT or rotated key cached from an earlier rebalance trigger).
+    let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_api_key_policies(vec![
+        CoordinatorApiKeyPolicy::new("admin", admin_key, true, true, BTreeMap::new()),
+        CoordinatorApiKeyPolicy::new("writer", writer_key, false, true, BTreeMap::new()),
+    ]);
+    coord_cfg.default_admin_api_key = Some("sk-expired-rebalance-token-invalid".to_string());
+
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).unwrap();
+    let coord_url = format!("http://{}", coord.addr);
+    let policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: true,
+    };
+    let admin_sink = RemoteHttpTrajectDbSink::from_url(
+        &coord_url,
+        Some(admin_key.to_string()),
+        None,
+        None,
+        policy,
+    )
+    .unwrap();
+    let writer_sink = RemoteHttpTrajectDbSink::from_url(
+        &coord_url,
+        Some(writer_key.to_string()),
+        None,
+        None,
+        policy,
+    )
+    .unwrap();
+
+    admin_sink
+        .execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `stale_rf_events` (\
+             `id` Int64, \
+             `trace_id` Nullable(String), \
+             `is_deleted` Int64, \
+             `__trajectdb_cdc_version` Int64 DEFAULT 0, \
+             `__trajectdb_cdc_is_deleted` Int64 DEFAULT 0\
+             ) ENGINE = ReplacingMergeTree(`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`) \
+             ORDER BY (`id`)",
+        )
+        .unwrap();
+
+    let ring_check = parse_shard_spec(&spec).unwrap();
+    let shard1_tid = (1..=10_000u64)
+        .map(|i| format!("{i:032x}"))
+        .find(|t| ring_check.route(t).is_some_and(|sg| sg.shard_id == 1))
+        .expect("find shard 1 trace_id");
+
+    // Insert live row onto shard 1, then keyless relocated delete tombstone (NULL trace_id):
+    // must succeed with HTTP 200 using writer's own valid credentials (NOT 401 from stale cache).
+    let mut live: CustomRow = BTreeMap::new();
+    live.insert("id".into(), JsonValue::Int(55));
+    live.insert("trace_id".into(), JsonValue::String(shard1_tid));
+    live.insert("is_deleted".into(), JsonValue::Int(1));
+    live.insert("__trajectdb_cdc_version".into(), JsonValue::Int(1));
+    live.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(0));
+    writer_sink
+        .insert_rows("stale_rf_events", vec![live], "stale-rf-live")
+        .unwrap();
+    assert_eq!(
+        s1_db
+            .query("SELECT id FROM `stale_rf_events` FINAL")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+
+    let mut tomb: CustomRow = BTreeMap::new();
+    tomb.insert("id".into(), JsonValue::Int(55));
+    tomb.insert("trace_id".into(), JsonValue::Null);
+    tomb.insert("is_deleted".into(), JsonValue::Int(0));
+    tomb.insert("__trajectdb_cdc_version".into(), JsonValue::Int(2));
+    tomb.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(1));
+    writer_sink
+        .insert_rows("stale_rf_events", vec![tomb], "stale-rf-del")
+        .unwrap();
+    assert_eq!(
+        s1_db
+            .query("SELECT id FROM `stale_rf_events` FINAL")
+            .unwrap()
+            .rows
+            .len(),
+        0,
+        "relocated delete tombstone must succeed and clear shard 1 despite stale roll_forward_hdrs"
+    );
+
+    drop(coord);
+    drop(s0_srv);
+    drop(s1_srv);
+    drop(s0_db);
+    drop(s1_db);
+    let _ = fs::remove_dir_all(&dir);
+}
