@@ -10,8 +10,9 @@
 //!    with `> 2^53` integers).
 //! 4. Vectorized streaming partitioned Top-K `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) <= K`
 //!    across 4 flushed `.ctseg` segments + memtable (Tier-1 Int64/Float64 fast path, Tier-2
-//!    multi-column/payload/residual path, deterministic tie-breaking across repeated runs, and clean
-//!    generic fallback when outer `WHERE` contains a subquery).
+//!    multi-column/payload/residual path, canonical `(seg_order, tile_idx, row_in_tile)` scan-order
+//!    tie-breaking matching generic stable `sort_by`, and clean generic fallback when outer `WHERE`
+//!    contains a subquery or session/metadata function).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -701,6 +702,7 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
         let fast_res = db.query(fast_sql).unwrap();
         let after = vectorized_perf_path_hits();
         let gen_res = db.query(gen_sql).unwrap();
+        let after_gen = vectorized_perf_path_hits();
         assert_eq!(
             fast_res.segments_scanned, 2,
             "{label}: expected try_execute_vectorized_ctseg_left_join_agg to engage"
@@ -709,6 +711,10 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
             after.ct_left_join_agg_hits,
             before.ct_left_join_agg_hits + 1,
             "{label}: expected try_execute_vectorized_ctseg_left_join_agg counter to increment"
+        );
+        assert_eq!(
+            after_gen.ct_left_join_agg_hits, after.ct_left_join_agg_hits,
+            "{label}: expected CTE control query to run on generic row path"
         );
         // Use exact bit/ULP tolerance for `s_big` / `s_ts_us` / `s_ovf` mixed Int/Float parity.
         let tol = if label == "left_join_mixed_int_float_exact_subtrees" {
@@ -745,6 +751,16 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
              SELECT x.id5, COUNT(*) AS cnt \
              FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
              GROUP BY x.id5, r.id5 ORDER BY r.id5 DESC, x.id5 ASC",
+        ),
+        (
+            "left_join_order_by_other_side_same_agg_expr",
+            "SELECT x.grp, SUM(x.id2) \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+             GROUP BY x.grp ORDER BY SUM(r.id2) DESC LIMIT 2",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT x.grp, SUM(x.id2) \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
+             GROUP BY x.grp ORDER BY SUM(r.id2) DESC LIMIT 2",
         ),
     ];
     for (label, sql, gen_sql) in fallback_queries {
@@ -910,6 +926,7 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
         let fast_res = db.query(fast_sql).unwrap();
         let after = vectorized_perf_path_hits();
         let gen_res = db.query(gen_sql).unwrap();
+        let after_gen = vectorized_perf_path_hits();
         assert_eq!(
             fast_res.segments_scanned, 1,
             "{label}: expected try_execute_vectorized_ctseg_row_number_topk to engage"
@@ -918,6 +935,10 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
             after.ct_row_number_topk_hits,
             before.ct_row_number_topk_hits + 1,
             "{label}: expected ct_row_number_topk_hits to increment"
+        );
+        assert_eq!(
+            after_gen.ct_row_number_topk_hits, after.ct_row_number_topk_hits,
+            "{label}: expected CTE control query to run on generic row path"
         );
         assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
         // Verify no partition key was ever duplicated across tiles (> max_per_part rows).
@@ -946,7 +967,13 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
         (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
          FROM base WHERE v3 IS NOT NULL) t \
         WHERE rn <= 2 ORDER BY id6, rn";
+    let before_tied_gen = vectorized_perf_path_hits();
     let tied_gen = db.query(tied_gen_sql).unwrap();
+    let after_tied_gen = vectorized_perf_path_hits();
+    assert_eq!(
+        after_tied_gen.ct_row_number_topk_hits, before_tied_gen.ct_row_number_topk_hits,
+        "tier2_tied_scan_order CTE control query must run on generic row path"
+    );
     for run in 0..5 {
         let before = vectorized_perf_path_hits();
         let cur = db.query(tied_fast_sql).unwrap();

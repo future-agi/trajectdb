@@ -78087,14 +78087,6 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
     }))
 }
 
-/// Zero-`RowMap` vectorized streaming `.ctseg` 2-table `LEFT OUTER JOIN` aggregation!
-///
-/// Builds a hash/dense lookup on the right table (pushing only right-table RLS + right-only `ON`
-/// predicates), then streams left-table tiles in parallel via `scan_segment_tiles_for_join`:
-/// - Matched right rows emit joined tuples (including 1-to-many duplicate right keys).
-/// - Unmatched left rows (no matching right key, `NULL` left key, empty right table, or failed
-///   `ON` residuals) emit one NULL-padded row (`right = None`).
-/// - Post-join `WHERE` predicates apply after NULL-padding, matching SQL `LEFT JOIN` semantics.
 /// Thread-local engagement counters for vectorized execution paths (used by integration parity
 /// tests to verify non-vacuous execution and replicated-apply fallback without cross-test races).
 #[doc(hidden)]
@@ -78141,6 +78133,14 @@ pub fn with_replicated_apply_legacy_for_test<R>(legacy: bool, f: impl FnOnce() -
     crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, f)
 }
 
+/// Zero-`RowMap` vectorized streaming `.ctseg` 2-table `LEFT OUTER JOIN` aggregation!
+///
+/// Builds a hash/dense lookup on the right table (pushing only right-table RLS + right-only `ON`
+/// predicates), then streams left-table tiles in parallel via `scan_segment_tiles_for_join`:
+/// - Matched right rows emit joined tuples (including 1-to-many duplicate right keys).
+/// - Unmatched left rows (no matching right key, `NULL` left key, empty right table, or failed
+///   `ON` residuals) emit one NULL-padded row (`right = None`).
+/// - Post-join `WHERE` predicates apply after NULL-padding, matching SQL `LEFT JOIN` semantics.
 #[allow(clippy::too_many_arguments)]
 fn try_execute_vectorized_ctseg_left_join_agg(
     db: &TrajectDb,
@@ -79545,6 +79545,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
 
     let mut out_aliases: Vec<Option<String>> = Vec::with_capacity(stmt.projections.len());
     let mut out_col_src: Vec<Option<(usize, String)>> = Vec::with_capacity(stmt.projections.len());
+    let mut out_expr_labels: Vec<String> = Vec::with_capacity(stmt.projections.len());
     for p in &stmt.projections {
         let SelectItem::Expr { expr, alias } = p else {
             return Ok(None);
@@ -79567,6 +79568,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         };
         out_aliases.push(alias.clone());
         out_col_src.push(col_src);
+        out_expr_labels.push(crate::query::parser::expr_to_group_label(expr));
         out_names.push(alias.clone().unwrap_or_else(|| default_expr_name(expr)));
         out_exprs.push(pe);
     }
@@ -79659,10 +79661,13 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             }
             Some(other) => {
-                let expr_name = default_expr_name(other);
+                // Match expression ORDER BY keys strictly by qualifier-preserving
+                // `expr_to_group_label` against projected expressions so `SUM(r.id2)` can never
+                // bind to a projected `SUM(x.id2)` (which shares the bare `default_expr_name`).
+                let expr_lbl = crate::query::parser::expr_to_group_label(other);
                 let mut hit: Option<usize> = None;
-                for (i, n) in out_names.iter().enumerate() {
-                    if n.eq_ignore_ascii_case(&expr_name) {
+                for (i, lbl) in out_expr_labels.iter().enumerate() {
+                    if lbl.eq_ignore_ascii_case(&expr_lbl) {
                         if hit.is_some() {
                             return Ok(None);
                         }
