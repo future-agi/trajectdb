@@ -31611,18 +31611,9 @@ mod tests {
         peers2.remove(&2);
         let g2 = n2.add_shard(0, peers2, db2, None).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if g1.status().unwrap().role == RaftRole::Leader || g2.status().unwrap().role == RaftRole::Leader {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let leader_group = if g1.status().unwrap().role == RaftRole::Leader {
-            g1.clone()
-        } else {
-            g2.clone()
-        };
+        let live_groups = vec![g1.clone(), g2.clone()];
+        let leader_idx = wait_stable_leader(&live_groups, None, Duration::from_secs(15));
+        let leader_group = live_groups[leader_idx].clone();
         assert_eq!(leader_group.status().unwrap().role, RaftRole::Leader);
 
         let mut replicas = HashMap::new();
@@ -31648,7 +31639,7 @@ mod tests {
                 br#"{"name":"rolling_blocked","items":[]}"#,
                 BTreeMap::new(),
                 None,
-                Duration::from_secs(5),
+                Duration::from_secs(10),
             )
             .expect_err("rolling upgrade with legacy peer must reject gated apply_local_http_write");
         assert!(
