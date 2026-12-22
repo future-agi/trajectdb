@@ -2634,3 +2634,195 @@ fn test_multishard_coordinator_keyless_insert_ignores_stale_roll_forward_hdrs() 
     drop(s1_db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Verifies that non-admin writes to an unowned (admin-created) dictionary — as well as admin
+/// writes and non-admin owner writes — succeed with HTTP 200 through a 2-shard coordinator while
+/// preserving the shard's uniform `NotFound` guard on `SHOW CREATE TABLE <dict>` for non-admins
+/// (no dictionary DDL disclosure or existence oracle) and still rejecting unauthorized writers
+/// with HTTP 403.
+#[test]
+fn test_multishard_coordinator_non_admin_writer_on_unowned_dictionary() {
+    let dir = temp_dir("coord_non_admin_unowned_dict");
+    let s0_db = TrajectDb::open(DbConfig::new(dir.join("shard0"))).unwrap();
+    let s1_db = TrajectDb::open(DbConfig::new(dir.join("shard1"))).unwrap();
+
+    let admin_key = "sk-adm-dict-9201";
+    let writer_key = "sk-wri-dict-9202";
+    let restricted_key = "sk-res-dict-9203";
+    let ro_key = "sk-ro-dict-9204";
+
+    for db in [&s0_db, &s1_db] {
+        db.query(&format!(
+            "CREATE ROLE admin SUPERUSER WRITE API_KEY '{admin_key}'"
+        ))
+        .unwrap();
+        db.query(&format!("CREATE ROLE writer WRITE API_KEY '{writer_key}'"))
+            .unwrap();
+        db.query("GRANT SELECT ON shared_dict TO writer").unwrap();
+        db.query("GRANT SELECT ON writer_dict TO writer").unwrap();
+        db.query(&format!(
+            "CREATE ROLE restricted_writer WRITE API_KEY '{restricted_key}'"
+        ))
+        .unwrap();
+        db.query("GRANT SELECT ON unrelated_table TO restricted_writer")
+            .unwrap();
+        db.query(&format!("CREATE ROLE reader_only API_KEY '{ro_key}'"))
+            .unwrap();
+        db.query("GRANT SELECT ON shared_dict TO reader_only")
+            .unwrap();
+    }
+
+    let s0_srv = spawn_server(s0_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let s1_srv = spawn_server(s1_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let spec = format!("0=http://{},1=http://{}", s0_srv.addr, s1_srv.addr);
+    let ring = parse_shard_spec(&spec).unwrap();
+
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_api_key_policies(vec![
+        CoordinatorApiKeyPolicy::new("admin", admin_key, true, true, BTreeMap::new()),
+        CoordinatorApiKeyPolicy::new("writer", writer_key, false, true, BTreeMap::new()),
+        CoordinatorApiKeyPolicy::new(
+            "restricted_writer",
+            restricted_key,
+            false,
+            true,
+            BTreeMap::new(),
+        ),
+        CoordinatorApiKeyPolicy::new("reader_only", ro_key, false, false, BTreeMap::new()),
+    ]);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).unwrap();
+    let coord_addr = coord.addr.to_string();
+    let coord_url = format!("http://{coord_addr}");
+    let policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: true,
+    };
+    let admin_sink = RemoteHttpTrajectDbSink::from_url(
+        &coord_url,
+        Some(admin_key.to_string()),
+        None,
+        None,
+        policy,
+    )
+    .unwrap();
+    let writer_sink = RemoteHttpTrajectDbSink::from_url(
+        &coord_url,
+        Some(writer_key.to_string()),
+        None,
+        None,
+        policy,
+    )
+    .unwrap();
+
+    // Admin creates an UNOWNED inline dictionary across all shards.
+    admin_sink
+        .execute_ddl(
+            "CREATE DICTIONARY shared_dict (id String, label String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+
+    // Verify `SHOW CREATE TABLE shared_dict` for non-admin `writer` still returns uniform NotFound
+    // (preserving dictionary DDL non-disclosure), which the coordinator probe maps to Ok(None).
+    assert!(
+        matches!(
+            s0_db.query_as_role("SHOW CREATE TABLE shared_dict", Some("writer")),
+            Err(trajectdb::DbError::NotFound(_))
+        ),
+        "non-admin SHOW CREATE TABLE on unowned dictionary must still return uniform NotFound"
+    );
+
+    // 1. Non-admin writer inserts keyless JSONEachRow into the UNOWNED dictionary -> MUST succeed (200 OK).
+    let (st, resp) = ch_http_post_raw(
+        &coord_addr,
+        Some(writer_key),
+        "INSERT INTO `shared_dict` FORMAT JSONEachRow\n{\"id\":\"k1\",\"label\":\"writer-dict-ok\"}\n",
+    );
+    assert_eq!(
+        st, 200,
+        "non-admin writer insert into unowned dictionary must return 200: {resp}"
+    );
+    let lookup = s0_db
+        .query("SELECT dictGet('shared_dict', 'label', 'k1')")
+        .unwrap();
+    assert_eq!(lookup.rows[0][0].as_str(), Some("writer-dict-ok"));
+
+    // 2. Admin inserts keyless JSONEachRow into `shared_dict` (exercises `ShowCreateKind::Dictionary`
+    //    -> `CreateDictionary` DDL round-trip through `parse_replacing_delete_col_from_show_create_ddl`).
+    let (st_adm, resp_adm) = ch_http_post_raw(
+        &coord_addr,
+        Some(admin_key),
+        "INSERT INTO `shared_dict` FORMAT JSONEachRow\n{\"id\":\"k2\",\"label\":\"admin-dict-ok\"}\n",
+    );
+    assert_eq!(
+        st_adm, 200,
+        "admin insert into unowned dictionary must return 200: {resp_adm}"
+    );
+    assert_eq!(
+        s0_db
+            .query("SELECT dictGet('shared_dict', 'label', 'k2')")
+            .unwrap()
+            .rows[0][0]
+            .as_str(),
+        Some("admin-dict-ok")
+    );
+
+    // 3. Non-admin owner creates its OWN dictionary and inserts keyless JSONEachRow -> MUST succeed.
+    writer_sink
+        .execute_ddl(
+            "CREATE DICTIONARY writer_dict (id String, label String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+    let (st_own, resp_own) = ch_http_post_raw(
+        &coord_addr,
+        Some(writer_key),
+        "INSERT INTO `writer_dict` FORMAT JSONEachRow\n{\"id\":\"w1\",\"label\":\"owner-dict-ok\"}\n",
+    );
+    assert_eq!(
+        st_own, 200,
+        "non-admin owner insert into owned dictionary must return 200: {resp_own}"
+    );
+    assert_eq!(
+        s0_db
+            .query("SELECT dictGet('writer_dict', 'label', 'w1')")
+            .unwrap()
+            .rows[0][0]
+            .as_str(),
+        Some("owner-dict-ok")
+    );
+
+    // 4. Unauthorized roles (restricted_writer without grant, reader_only) MUST still receive 403.
+    let (st_res, resp_res) = ch_http_post_raw(
+        &coord_addr,
+        Some(restricted_key),
+        "INSERT INTO `shared_dict` FORMAT JSONEachRow\n{\"id\":\"k3\",\"label\":\"denied\"}\n",
+    );
+    assert_eq!(
+        st_res, 403,
+        "restricted_writer without grant on shared_dict must receive 403: {resp_res}"
+    );
+    let (st_ro, resp_ro) = ch_http_post_raw(
+        &coord_addr,
+        Some(ro_key),
+        "INSERT INTO `shared_dict` FORMAT JSONEachRow\n{\"id\":\"k3\",\"label\":\"denied\"}\n",
+    );
+    assert_eq!(
+        st_ro, 403,
+        "reader_only writing to shared_dict must receive 403: {resp_ro}"
+    );
+    assert_eq!(
+        s0_db
+            .query("SELECT dictGet('shared_dict', 'label', 'k3')")
+            .unwrap()
+            .rows[0][0]
+            .as_str(),
+        Some(""),
+        "denied inserts must not write k3 into shared_dict"
+    );
+
+    drop(coord);
+    drop(s0_srv);
+    drop(s1_srv);
+    drop(s0_db);
+    drop(s1_db);
+    let _ = fs::remove_dir_all(&dir);
+}
