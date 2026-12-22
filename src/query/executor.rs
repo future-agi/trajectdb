@@ -120913,6 +120913,62 @@ mod tests {
             );
         }
 
+        // Verify post-`CLEAR COLUMN` compacted segment filter pushdown (`min_write_seq <
+        // cleared_cutoff` with unchanged column type) preserves exact year-2264 and year-2267
+        // `DateTime64(9)` strings during `WHERE` filtering identically across memtable, fresh
+        // flushed segments, and compacted segments.
+        db.query(
+            "CREATE TABLE dst_dt9_clear (k Int64, pad Int64, d DateTime64(9)) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO dst_dt9_clear VALUES (1, 10, 1700000000)")
+            .unwrap();
+        db.query("ALTER TABLE dst_dt9_clear CLEAR COLUMN d")
+            .unwrap();
+        db.query(
+            "INSERT INTO dst_dt9_clear VALUES \
+             (2, 20, CAST(9300000000 AS DateTime)), \
+             (3, 30, CAST(9400000000 AS DateTime))",
+        )
+        .unwrap();
+        for phase in ["memtable", "flushed", "compacted"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            } else if phase == "compacted" {
+                db.query("OPTIMIZE TABLE dst_dt9_clear FINAL").unwrap();
+            }
+            assert_eq!(
+                db.query(
+                    "SELECT k, d FROM dst_dt9_clear WHERE d > CAST(9300000000 AS DateTime) ORDER BY k"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![
+                    JsonValue::Int(3),
+                    JsonValue::String("9400000000000000000".into()),
+                ]],
+                "dst_dt9_clear ({phase}): WHERE d > year-2264 must not clamp year-2267 cell in post-CLEAR compacted segment"
+            );
+            assert_eq!(
+                db.query(
+                    "SELECT k, d FROM dst_dt9_clear WHERE d >= CAST(9300000000 AS DateTime) ORDER BY k"
+                )
+                .unwrap()
+                .rows,
+                vec![
+                    vec![
+                        JsonValue::Int(2),
+                        JsonValue::String("9300000000000000000".into()),
+                    ],
+                    vec![
+                        JsonValue::Int(3),
+                        JsonValue::String("9400000000000000000".into()),
+                    ],
+                ],
+                "dst_dt9_clear ({phase}): WHERE d >= year-2264 must return both year-2264 and year-2267 rows across memtable/flushed/compacted"
+            );
+        }
+
         // Verify read-time schema-evolution coercion (`CustomColType::coerce_value`, used by
         // `read_segment_rows_evolved`, layout-only compaction, and snapshot export) keeps exact
         // baseline `coerce_i64_or_preserve` behavior at all levels, while write coercion

@@ -55516,6 +55516,7 @@ fn filter_segment_surviving_rows(
                         if !keep_col_ids.contains(&col_def.col_id) {
                             raw_cache.remove(&col_def.col_id);
                         }
+                        let type_matches = entry.col_type == col_def.col_type;
                         let mut next = Vec::with_capacity(active_indices.len());
                         for (k, &row_idx) in active_indices.iter().enumerate() {
                             let wseq = write_seqs
@@ -55524,6 +55525,8 @@ fn filter_segment_surviving_rows(
                                 .unwrap_or(seg.min_write_seq.saturating_add(row_idx as u64));
                             let effective = if cleared_cutoff.is_some_and(|c| wseq < c) {
                                 col_def.materialize_default()
+                            } else if type_matches {
+                                col_def.col_type.coerce_memtable_value(&vals[k])
                             } else {
                                 col_def.col_type.coerce_value(&vals[k])
                             };

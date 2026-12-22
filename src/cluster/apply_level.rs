@@ -256,8 +256,9 @@ pub const LEVEL_HASTOKEN_CASE_SENSITIVE: u32 = 2;
 /// s/ms/µs/ns tiers—materializing `JsonValue::Int` when `<= i64::MAX`, exact 19-digit decimal
 /// `JsonValue::String` in `(i64::MAX, 10^19)` for years 2262–2286 (preserved by direct queries,
 /// CTEs, subqueries, `IN`, `ORDER BY`, `ASOF JOIN`, coordinator paths, and top-level / `Nullable` /
-/// `LowCardinality` `DateTime*` write coercion on `INSERT`/`UPDATE` and memtable materialization
-/// without altering read-time schema-evolution coercion or nested containers, and saturated to
+/// `LowCardinality` `DateTime*` write coercion on `INSERT`/`UPDATE`, memtable materialization,
+/// and same-type post-`CLEAR COLUMN` segment filter pushdown without altering read-time
+/// schema-evolution coercion, column defaults, or nested containers, and saturated to
 /// `i64::MAX` (`2262-04-11 23:47:16.854775807`, matching baseline) for any 19-digit
 /// `(i64::MAX, 10^19)` numeric string passed to `value_to_unix_ns` date-function consumers), and
 /// raw `JsonValue::Int` for negative inputs—while `toDateTime`/`toDateTime64` adds 4-tier Float
