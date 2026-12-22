@@ -283,6 +283,23 @@ impl HybridPqSignature {
             mldsa65_sig,
         })
     }
+
+    /// Strict schema variant of [`Self::from_json_value`] used by compliance evidence bundle
+    /// verification: rejects any unexpected unsigned JSON key before delegating to the standard
+    /// signature parser.
+    pub fn from_json_value_strict(v: &JsonValue) -> Result<Self> {
+        let obj = v.as_object().ok_or_else(|| {
+            DbError::InvalidArgument("HybridPqSignature JSON must be an object".into())
+        })?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "version" | "ed25519_sig" | "mldsa65_sig") {
+                return Err(DbError::InvalidArgument(format!(
+                    "hybrid_pq_signature contains unexpected unsigned field '{key}'"
+                )));
+            }
+        }
+        Self::from_json_value(v)
+    }
 }
 
 /// Public Hybrid Post-Quantum Verifying Key (`Ed25519` 32 B + `ML-DSA-65` 1,952 B = 1,984 B).

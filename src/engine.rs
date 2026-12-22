@@ -157,7 +157,9 @@ use crate::storage::eval_lsm::{EvalLsmStore, EvalReplayPositions, LsmNamespace, 
 use crate::storage::fulltext::{FullTextIndex, SearchHit};
 use crate::storage::materialized_views::{MaterializedViewCatalog, MvSourceTable};
 use crate::storage::memtable::{FlushingSpanMemTable, StripedSpanMemTable};
-use crate::storage::migrations::{split_sql_statements, MigrationRecord, MigrationStore};
+use crate::storage::migrations::{
+    split_sql_statements, split_sql_statements_checked, MigrationRecord, MigrationStore,
+};
 use crate::storage::merkle_dag::{
     CompactionEdge, MerkleDagStats, MerkleDagStore, PromptCacheReport, StoredBlobInfo,
     StoredImageInfo,
@@ -195,6 +197,54 @@ use crate::streaming::{
     load_sealed_envelope, save_sealed_envelope, EventBus, StreamEvent, TriggerDef,
     MAX_STREAMING_STATE_FILE_BYTES,
 };
+
+thread_local! {
+    static ACTIVE_HTTP_IDEMPOTENCY_KEY: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_http_idempotency_key<R>(key: Option<&str>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_HTTP_IDEMPOTENCY_KEY.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = ACTIVE_HTTP_IDEMPOTENCY_KEY
+        .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), key.map(str::to_string)));
+    let _reset = Reset(prev);
+    f()
+}
+
+pub(crate) fn active_http_idempotency_key() -> Option<String> {
+    ACTIVE_HTTP_IDEMPOTENCY_KEY.with(|cell| cell.borrow().clone())
+}
+
+fn custom_insert_op_id_digest(
+    key: &str,
+    rows: &[crate::storage::custom_tables::CustomRow],
+) -> String {
+    let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
+    hasher.update(b"trajectdb-custom-insert-op-v1\0");
+    hasher.update(&(key.len() as u64).to_be_bytes());
+    hasher.update(key.as_bytes());
+    hasher.update(&(rows.len() as u64).to_be_bytes());
+    for row in rows {
+        hasher.update(&(row.len() as u64).to_be_bytes());
+        for (column, value) in row {
+            let value = value.to_canonical_string();
+            hasher.update(&(column.len() as u64).to_be_bytes());
+            hasher.update(column.as_bytes());
+            hasher.update(&(value.len() as u64).to_be_bytes());
+            hasher.update(value.as_bytes());
+        }
+    }
+    // 128 bits keep the per-table operation ledger, which every table manifest carries, small.
+    let digest = Hash256(hasher.finalize()).to_hex();
+    format!("idem-{}", &digest[..32])
+}
 
 /// Sentinel prefix stored on `MaterializedView::query_sql` for live SQL `VIEW` definitions
 /// evaluated lazily on read rather than materialized eagerly on `CREATE VIEW`.
@@ -7018,6 +7068,134 @@ impl TrajectDb {
                 );
             }
         }
+        // For pre-upgrade custom-table MVs loaded without a write_seq cursor, adopt the base
+        // table's current sequence and table_uuid (and persist when writable) so post-upgrade
+        // writes track forward without replaying old rows. Also self-heal any MV whose persisted
+        // table_uuid differs from the current table instance (or legacy UUID-less cursor exceeding
+        // monotonic `max_write_seq`).
+        for table_name in opened.mv_catalog.custom_table_names() {
+            if let Some(max_seq) = opened.custom_tables.current_max_write_seq(&table_name) {
+                let table_uuid = opened.custom_tables.table_uuid(&table_name);
+                if let Err(e) = opened.mv_catalog.adopt_legacy_custom_seq(
+                    &table_name,
+                    max_seq,
+                    table_uuid.as_deref(),
+                    !opened.read_only,
+                ) {
+                    eprintln!(
+                        "[trajectdb] custom-table MV legacy cursor adoption failed for '{table_name}': {e}"
+                    );
+                }
+                if let Err(e) = opened.mv_catalog.heal_stale_custom_cursors(
+                    &table_name,
+                    max_seq,
+                    table_uuid.as_deref(),
+                    !opened.read_only,
+                ) {
+                    eprintln!(
+                        "[trajectdb] custom-table MV stale cursor self-heal failed for '{table_name}': {e}"
+                    );
+                }
+                if let Some(untracked_flushed_max) = opened
+                    .custom_tables
+                    .untracked_update_flushed_max_seq(&table_name)
+                {
+                    if let Err(e) = opened
+                        .mv_catalog
+                        .advance_custom_seq_for_untracked_manifest(
+                            &table_name,
+                            untracked_flushed_max,
+                            !opened.read_only,
+                        )
+                    {
+                        eprintln!(
+                            "[trajectdb] custom-table MV untracked-manifest cursor advance failed for '{table_name}': {e}"
+                        );
+                    }
+                    if !opened.read_only
+                        && let Err(e) = opened
+                            .custom_tables
+                            .mark_manifest_update_seq_tracked(&table_name)
+                    {
+                        eprintln!(
+                            "[trajectdb] custom-table manifest tracking upgrade failed for '{table_name}': {e}"
+                        );
+                    }
+                }
+            }
+        }
+        // Reconcile any incremental custom-table materialized views whose durable write_seq
+        // cursor lags behind rows already committed to the base custom table (e.g., crash
+        // between base-table WAL commit and MV WAL commit) or behind unbridged UPDATE ranges.
+        // Never fail database open when a table is unavailable, locked under TDE, or holds a
+        // shredded column; log and continue.
+        for (table_name, min_seq) in opened.mv_catalog.custom_table_watermarks() {
+            let Some(max_seq) = opened
+                .custom_tables
+                .current_insert_max_write_seq(&table_name)
+            else {
+                continue;
+            };
+            let update_ranges = opened.custom_tables.update_seq_ranges(&table_name);
+            let has_unbridged_updates = update_ranges.iter().any(|&(_, e)| e > min_seq);
+            if max_seq <= min_seq && !has_unbridged_updates {
+                continue;
+            }
+            let table_schema = opened.custom_tables.describe_table(&table_name).ok();
+            let needed_cols = opened
+                .mv_catalog
+                .needed_columns_for_custom_table(&table_name, table_schema.as_ref());
+            let table_raft_steps = opened.custom_tables.applied_raft_steps(&table_name);
+            let empty_raft_steps = BTreeMap::new();
+            let mut reconcile_err: Option<DbError> = None;
+            let mut streamed_any = false;
+            let scan_res = if max_seq > min_seq {
+                const RECONCILE_BATCH_ROWS: usize = 10_000;
+                opened.custom_tables.scan_rows_after_write_seq_batched(
+                    &table_name,
+                    min_seq,
+                    needed_cols.as_ref(),
+                    RECONCILE_BATCH_ROWS,
+                    |batch| {
+                        streamed_any = true;
+                        if let Err(e) = opened.mv_catalog.reconcile_custom_table_rows(
+                            &table_name,
+                            batch,
+                            &[],
+                            &empty_raft_steps,
+                            !opened.read_only,
+                        ) {
+                            reconcile_err = Some(e);
+                            return Err(DbError::InvalidArgument("reconcile stopped".into()));
+                        }
+                        Ok(())
+                    },
+                )
+            } else {
+                Ok(())
+            };
+            if let Some(e) = reconcile_err {
+                eprintln!(
+                    "[trajectdb] custom-table MV startup reconciliation failed for '{table_name}': {e}"
+                );
+            } else if let Err(e) = scan_res {
+                eprintln!(
+                    "[trajectdb] custom-table MV startup reconciliation skipped for '{table_name}': {e}"
+                );
+            } else if (streamed_any || has_unbridged_updates)
+                && let Err(e) = opened.mv_catalog.reconcile_custom_table_rows(
+                    &table_name,
+                    &[],
+                    &update_ranges,
+                    &table_raft_steps,
+                    !opened.read_only,
+                )
+            {
+                eprintln!(
+                    "[trajectdb] custom-table MV startup reconciliation finalization failed for '{table_name}': {e}"
+                );
+            }
+        }
         // Rollup views whose saved totals miss pruned write-ahead log, or whose earlier
         // rebuild failed, are rebuilt from stored spans now. A failure keeps their reads
         // refused, and the next open retries.
@@ -7175,6 +7353,18 @@ impl TrajectDb {
                 missing_versions.join(", ")
             )));
         }
+        let legacy_migration_split = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        );
+        // Pre-validate block comment termination across all pending migrations before executing
+        // any statement so a malformed comment never leaves a partial migration applied.
+        if !legacy_migration_split {
+            for mig in &plan.pending {
+                split_sql_statements_checked(&mig.sql).map_err(|e| {
+                    DbError::QueryParse(format!("migration '{}' parse failed: {e}", mig.version))
+                })?;
+            }
+        }
         // The statements below run as replicated apply, which skips the group key and aggregate
         // argument check of an incremental view body. Check every pending statement first, so a
         // refused view leaves no statement of any pending migration applied and no record. The
@@ -7185,7 +7375,11 @@ impl TrajectDb {
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
         {
             for mig in &plan.pending {
-                let stmts = split_sql_statements(&mig.sql);
+                let stmts = if legacy_migration_split {
+                    split_sql_statements(&mig.sql)
+                } else {
+                    split_sql_statements_checked(&mig.sql)?
+                };
                 for (idx, stmt) in stmts.iter().enumerate() {
                     let Ok(parsed) = crate::query::parser::parse_query(stmt) else {
                         continue;
@@ -7221,7 +7415,11 @@ impl TrajectDb {
             // each migration takes one intent before its first statement (`TRA-88`).
             self.require_audit_intent(role, &format!("migration.apply:{}", mig.version))?;
             let t0 = Instant::now();
-            let stmts = split_sql_statements(&mig.sql);
+            let stmts = if legacy_migration_split {
+                split_sql_statements(&mig.sql)
+            } else {
+                split_sql_statements_checked(&mig.sql)?
+            };
             // The statements read the stored `media_tracks` storage statistics. Refuse, before
             // any statement runs, one that would expose them to a caller who reads them as NULL.
             if !in_replicated_apply() {
@@ -7521,10 +7719,10 @@ impl TrajectDb {
                     );
                     // File removal can fail after the table catalog was updated.
                     self.bump_data_generation();
-                    if matches!(dropped, Ok(true)) {
+                    if dropped? {
                         self.dictionaries.invalidate_table_source(&schema.name);
+                        let _ = self.mv_catalog.reset_custom_source_seq(&schema.name);
                     }
-                    dropped?;
                 }
             }
             guard.remove(&key);
@@ -8952,15 +9150,20 @@ impl TrajectDb {
             .mv_catalog
             .source_write(&MvSourceTable::Custom(resolved_table.into()))?;
         let has_mvs = self.mv_catalog.has_custom_mvs(resolved_table);
-        let (inserted, replayed, coerced_rows) = self
+        let insert_res = self
             .custom_tables
-            .insert_rows_idempotent_returning_coerced_in(
+            .insert_rows_idempotent_returning_coerced_with_seq_in(
                 resolved_table,
                 database,
                 rows,
                 op_id,
                 has_mvs,
             )?;
+        let inserted = insert_res.inserted;
+        let replayed = insert_res.replayed;
+        let coerced_rows = insert_res.coerced;
+        let seq_range = insert_res.seq_range;
+        let table_uuid = insert_res.table_uuid;
         // In stateless S3 mode the rows survive the loss of this node only once a published
         // catalog bundle holds them, so every insert route publishes before it acknowledges,
         // whether or not a view reads the table, and an upload that kept the previous bundle
@@ -8973,8 +9176,12 @@ impl TrajectDb {
         let publish = self.stateless_s3.is_some() && !in_apply && (inserted > 0 || replayed);
         if !replayed {
             if !coerced_rows.is_empty() {
-                self.mv_catalog
-                    .on_custom_rows_ingested(resolved_table, &coerced_rows)?;
+                self.mv_catalog.on_custom_rows_ingested_with_seq(
+                    resolved_table,
+                    &coerced_rows,
+                    seq_range,
+                    table_uuid.as_deref(),
+                )?;
             }
             if !publish && has_mvs && !coerced_rows.is_empty() {
                 self.sync_stateless_catalog_state()?;
@@ -9234,25 +9441,27 @@ impl TrajectDb {
         rows: &[crate::storage::custom_tables::CustomRow],
     ) -> Option<String> {
         let key = key.filter(|k| !k.is_empty() && self.stateless_s3.is_some())?;
-        let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
-        hasher.update(b"trajectdb-custom-insert-op-v1\0");
-        hasher.update(&(key.len() as u64).to_be_bytes());
-        hasher.update(key.as_bytes());
-        hasher.update(&(rows.len() as u64).to_be_bytes());
-        for row in rows {
-            hasher.update(&(row.len() as u64).to_be_bytes());
-            for (column, value) in row {
-                let value = value.to_canonical_string();
-                hasher.update(&(column.len() as u64).to_be_bytes());
-                hasher.update(column.as_bytes());
-                hasher.update(&(value.len() as u64).to_be_bytes());
-                hasher.update(value.as_bytes());
-            }
+        Some(custom_insert_op_id_digest(key, rows))
+    }
+
+    /// Durable WAL-backed operation id for a single-node (non-replicated) HTTP custom-table
+    /// insert carrying an `Idempotency-Key`, so retrying an interrupted insert with the same
+    /// key after an abrupt process crash does not double-insert into the base table or its
+    /// incremental materialized views. Returns `None` during Multi-Raft replicated apply or
+    /// on replica-guarded DB handles so replicated state machines remain unaffected.
+    pub(crate) fn durable_custom_insert_op_id(
+        &self,
+        key: Option<&str>,
+        rows: &[crate::storage::custom_tables::CustomRow],
+    ) -> Option<String> {
+        if in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+            || self.is_multi_raft_replica_guard()
+        {
+            return None;
         }
-        // 128 bits keep the per-table operation ledger, which every table manifest carries,
-        // small.
-        let digest = Hash256(hasher.finalize()).to_hex();
-        Some(format!("idem-{}", &digest[..32]))
+        let key = key.filter(|k| !k.is_empty())?;
+        Some(custom_insert_op_id_digest(key, rows))
     }
 
     /// Count of local columnar `.tseg` segments currently holding an active OS `mmap` mapping.
@@ -16857,6 +17066,9 @@ impl TrajectDb {
         self.flush()?;
         let now = now_ns.unwrap_or_else(now_unix_nanos);
 
+        let legacy_branch_pinned_retention = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+        );
         // Phase 0 (Audit #8b): Reclaim `.tdv` soft-deleted rows BEFORE Cold S3 offload or
         // `.ttape` archival so GDPR/TTL-deleted rows can NEVER resurrect in Cold/ArchiveTape!
         // Zero-live segments are dropped directly; partially-deleted Cold/Tape segments are
@@ -16874,7 +17086,7 @@ impl TrajectDb {
                     now.saturating_sub(expire_secs.saturating_mul(1_000_000_000)),
                 );
             }
-            let reclaimed = reclaim_tdv_segments_matching(&mut db, |s| {
+            let mut reclaimed = reclaim_tdv_segments_matching(&mut db, |s| {
                 if self.branches.is_segment_pinned(s.zonemap.segment_id) {
                     return false;
                 }
@@ -16887,6 +17099,24 @@ impl TrajectDb {
                     StorageTier::Cold | StorageTier::ArchiveTape
                 )
             })?;
+            if !legacy_branch_pinned_retention {
+                let zero_live_cold: Vec<u64> = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| {
+                        s.is_cold_remote()
+                            && s.live_row_count() == 0
+                            && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                    })
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                for sid in zero_live_cold {
+                    let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
+                    db.tier_manager.records.remove(&sid);
+                    reclaimed += 1;
+                }
+            }
             if reclaimed > 0 {
                 db.tier_manager.save()?;
                 db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -16988,7 +17218,7 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::Expired => {
-                    if !is_pinned {
+                    if !legacy_branch_pinned_retention || !is_pinned {
                         if policy.rules.is_empty() {
                             expire_sids.push(sid);
                         } else {
@@ -17050,10 +17280,6 @@ impl TrajectDb {
                             && s.deleted_row_count() == 0
                     })
             });
-        let mut expire_sids: Vec<u64> = expire_sids
-            .into_iter()
-            .filter(|&sid| !self.branches.is_segment_pinned(sid))
-            .collect();
         let mut protected_spans_count: usize = 0;
         let mut expired_spans_count: usize = 0;
         let mut rule_protected_sids: Vec<(u64, StorageTier)> = Vec::new();
@@ -17066,10 +17292,27 @@ impl TrajectDb {
             max_lsn: u64,
         }
         let mut mixed_rewrites: Vec<MixedRetentionRewrite> = Vec::new();
+        let mut mixed_pinned_soft_deletes: Vec<(u64, Vec<u32>, Vec<[u8; 24]>)> = Vec::new();
 
         // Precompute trace-wide matching retention rules and trace max timestamp across all
         // live segments and active memtable so a rule matching one span protects its entire trace
         // (even sibling spans in the same or other segments).
+        //
+        // At level 2 in replicated apply, halting on segment read/decode errors depends ONLY on
+        // the apply level and replicated-apply state (`halt_on_read`), never on whether this
+        // replica's local segment layout happens to have a branch-pinned segment. Level-1
+        // replicated apply keeps the earlier `dev` branches untouched. Outside replicated apply
+        // (single-node), pinned segments still propagate read errors so they are never silently
+        // soft-deleted.
+        let in_replicated = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let halt_on_read = !legacy_branch_pinned_retention
+            && crate::cluster::apply_level::replicated_node_local_halt_active();
+        let has_pinned_rule_eval = !in_replicated
+            && !legacy_branch_pinned_retention
+            && rule_eval_expire_sids
+                .iter()
+                .any(|&sid| self.branches.is_segment_pinned(sid));
         let mut trace_matched_rules: HashMap<TraceId, Vec<bool>> = HashMap::new();
         let mut trace_max_start: HashMap<TraceId, u64> = HashMap::new();
         if !rule_eval_expire_sids.is_empty() && !policy.rules.is_empty() {
@@ -17095,11 +17338,17 @@ impl TrajectDb {
                 if seg.live_row_count() == 0 {
                     continue;
                 }
-                if let Ok(seg_spans) = seg.read_all_spans() {
-                    let seg_max_ts = seg.zonemap.max_start_ns;
-                    for sp in &seg_spans {
-                        observe_trace_span(sp, seg_max_ts);
+                match seg.read_all_spans() {
+                    Ok(seg_spans) => {
+                        let seg_max_ts = seg.zonemap.max_start_ns;
+                        for sp in &seg_spans {
+                            observe_trace_span(sp, seg_max_ts);
+                        }
                     }
+                    Err(err) if halt_on_read || has_pinned_rule_eval => {
+                        return Err(map_replicated_retention_read_error(err));
+                    }
+                    Err(_) => {}
                 }
             }
             for sp in db.snapshot_all_memtable() {
@@ -17108,7 +17357,8 @@ impl TrajectDb {
         }
 
         for sid in rule_eval_expire_sids {
-            if self.branches.is_segment_pinned(sid) {
+            let is_pinned = self.branches.is_segment_pinned(sid);
+            if legacy_branch_pinned_retention && is_pinned {
                 continue;
             }
             let Some(seg) = db
@@ -17123,17 +17373,12 @@ impl TrajectDb {
             let max_start_seg = seg.zonemap.max_start_ns;
             let min_lsn = seg.zonemap.min_lsn;
             let max_lsn = seg.zonemap.max_lsn;
-            let spans = match seg.read_all_spans() {
-                Ok(s) => s,
-                Err(_) => {
-                    expire_sids.push(sid);
-                    continue;
-                }
-            };
             let mut keep_spans = Vec::new();
             let mut drop_ids = Vec::new();
+            let mut drop_row_indices: Vec<u32> = Vec::new();
             let mut warmest_keep = StorageTier::ArchiveTape;
-            for sp in spans {
+            let eval_res = seg.visit_live_span_bytes(|row_idx, raw_row| {
+                let sp = Span::decode_bin(raw_row)?;
                 let matched_rules: Vec<&crate::storage::tiering::RetentionRule> = trace_matched_rules
                     .get(&sp.trace_id)
                     .map(|flags| {
@@ -17157,23 +17402,59 @@ impl TrajectDb {
                     rid[..16].copy_from_slice(&sp.trace_id.0);
                     rid[16..24].copy_from_slice(&sp.span_id.0);
                     drop_ids.push(rid);
+                    drop_row_indices.push(row_idx as u32);
                 } else {
                     if (tr_tier as u8) < (warmest_keep as u8) {
                         warmest_keep = tr_tier;
                     }
                     keep_spans.push(sp);
                 }
+                Ok(())
+            });
+            if let Err(err) = eval_res {
+                if halt_on_read || (!in_replicated && is_pinned && !legacy_branch_pinned_retention) {
+                    return Err(map_replicated_retention_read_error(err));
+                }
+                expire_sids.push(sid);
+                continue;
             }
             if keep_spans.is_empty() {
                 expire_sids.push(sid);
             } else if drop_ids.is_empty() {
                 protected_spans_count += keep_spans.len();
                 rule_protected_sids.push((sid, warmest_keep));
+            } else if is_pinned {
+                protected_spans_count += keep_spans.len();
+                mixed_pinned_soft_deletes.push((sid, drop_row_indices, drop_ids));
             } else {
                 protected_spans_count += keep_spans.len();
                 mixed_rewrites.push(MixedRetentionRewrite { old_sid: sid, keep_spans, kept_tier: warmest_keep, drop_ids, min_lsn, max_lsn });
             }
         }
+        let mut expire_unlink_sids = Vec::new();
+        let mut expire_soft_sids = Vec::new();
+        for sid in expire_sids {
+            if !db
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == sid && s.live_row_count() > 0)
+            {
+                continue;
+            }
+            if self.branches.is_segment_pinned(sid) {
+                if !legacy_branch_pinned_retention {
+                    expire_soft_sids.push(sid);
+                }
+            } else {
+                expire_unlink_sids.push(sid);
+            }
+        }
+        let all_expire_sids: Vec<u64> = expire_unlink_sids
+            .iter()
+            .chain(expire_soft_sids.iter())
+            .copied()
+            .collect();
         let stale_tape_path = if !tape_all_clean {
             tape_path_written.clone()
         } else {
@@ -17186,20 +17467,27 @@ impl TrajectDb {
             }
         }
 
-        // Collect live `(trace_id, span_id)` pairs + row hashes from segments about to be expired,
-        // and persist both durable `SpanDelete` WAL records (`TRA-60`) and `ivf_exclusions.bin`
-        // (`TRA-22`) BEFORE mutating tier/segment state!
+        // Collect live `(trace_id, span_id)` pairs + row hashes from segments about to be expired
+        // (both unpinned segments that will be unlinked and branch-pinned segments that will be
+        // soft-deleted on main via `.tdv`), and persist both durable `SpanDelete` WAL records
+        // and `ivf_exclusions.bin` BEFORE mutating tier/segment state!
         let mut expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
         let ret_kr = db.config.resolved_key_ring();
         let mut prev_ivf_journal_snap: Option<IvfExclusionSnapshot> = None;
-        if !expire_sids.is_empty() || !mixed_rewrites.is_empty() {
+        if !all_expire_sids.is_empty()
+            || !mixed_rewrites.is_empty()
+            || !mixed_pinned_soft_deletes.is_empty()
+        {
             let need_ivf_ids = db.config.data_dir.join("indexes").join("vectors.tivf").exists()
                 || ivf_exclusions_path(&db.config.data_dir).exists();
-            let expire_set: HashSet<u64> = expire_sids.iter().copied().collect();
-            let mixed_drop_map: HashMap<u64, HashSet<[u8; 24]>> = mixed_rewrites
+            let expire_set: HashSet<u64> = all_expire_sids.iter().copied().collect();
+            let mut mixed_drop_map: HashMap<u64, HashSet<[u8; 24]>> = mixed_rewrites
                 .iter()
                 .map(|mr| (mr.old_sid, mr.drop_ids.iter().copied().collect()))
                 .collect();
+            for (sid, _, drop_ids) in &mixed_pinned_soft_deletes {
+                mixed_drop_map.insert(*sid, drop_ids.iter().copied().collect());
+            }
             let mut expire_plan = SpanDeletePlan {
                 ids: &mut expired_ivf_ids,
                 frames: Vec::new(),
@@ -17225,7 +17513,13 @@ impl TrajectDb {
                     }
                     Ok(())
                 });
-                if need_ivf_ids {
+                if halt_on_read
+                    || (!in_replicated
+                        && !legacy_branch_pinned_retention
+                        && self.branches.is_segment_pinned(sid))
+                {
+                    visit_res.map_err(map_replicated_retention_read_error)?;
+                } else if need_ivf_ids {
                     visit_res?;
                 } else if visit_res.is_err() {
                     continue;
@@ -17303,7 +17597,7 @@ impl TrajectDb {
             }
             mixed_segment_swaps.push((old_sid, new_sid, kept_tier));
         }
-        for sid in &expire_sids {
+        for sid in &all_expire_sids {
             if let Some(rec) = db.tier_manager.records.get_mut(sid) {
                 rec.tier = StorageTier::Expired;
                 rec.updated_ns = now;
@@ -17341,10 +17635,54 @@ impl TrajectDb {
             propagate_ivf_coverage_across_compaction(&db, &[old_sid], &[new_sid]);
             expired += 1;
         }
-        for sid in expire_sids {
+        for (sid, drop_rows, _) in mixed_pinned_soft_deletes {
+            if !drop_rows.is_empty() {
+                db.columnar.soft_delete_rows_in_segment(sid, &drop_rows)?;
+                expired += 1;
+            }
+        }
+        for sid in expire_unlink_sids {
             // Expiring a cold remote segment deletes its S3 object too AFTER manifest commit!
             let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
             expired += 1;
+        }
+        for sid in expire_soft_sids {
+            // Pinned segment: keep immutable `.tseg` file intact for CoW branches while hiding
+            // all expired rows on main via a durable `.tdv` deletion vector.
+            let live_rows: Vec<u32> = db
+                .columnar
+                .segments
+                .iter()
+                .find(|s| s.zonemap.segment_id == sid)
+                .map(|seg| {
+                    let n = seg.zonemap.row_count as usize;
+                    (0..n)
+                        .filter(|&i| !seg.is_row_deleted(i))
+                        .map(|i| i as u32)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !live_rows.is_empty() {
+                db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?;
+                expired += 1;
+            }
+        }
+
+        let mut pinned_expired_segments = 0usize;
+        let mut pinned_expired_bytes = 0u64;
+        for seg in &db.columnar.segments {
+            let sid = seg.zonemap.segment_id;
+            if !self.branches.is_segment_pinned(sid) {
+                continue;
+            }
+            let age_secs = now.saturating_sub(seg.zonemap.max_start_ns) / 1_000_000_000;
+            if policy.evaluate_tier(age_secs) == StorageTier::Expired {
+                pinned_expired_segments += 1;
+                let seg_bytes = seg
+                    .file_size_bytes
+                    .max(fs::metadata(&seg.path).map(|m| m.len()).unwrap_or(0));
+                pinned_expired_bytes = pinned_expired_bytes.saturating_add(seg_bytes);
+            }
         }
 
         let retention_rebuild_res = if expired > 0 && !expired_ivf_ids.is_empty() {
@@ -17389,6 +17727,14 @@ impl TrajectDb {
         m.insert("expired".into(), JsonValue::Int(expired as i64));
         m.insert("expired_spans".into(), JsonValue::Int(expired_spans_count as i64));
         m.insert("protected_spans".into(), JsonValue::Int(protected_spans_count as i64));
+        m.insert(
+            "pinned_expired_segments".into(),
+            JsonValue::Int(pinned_expired_segments as i64),
+        );
+        m.insert(
+            "pinned_expired_bytes".into(),
+            JsonValue::Int(pinned_expired_bytes.min(i64::MAX as u64) as i64),
+        );
         Ok(JsonValue::Object(m))
     }
 
@@ -28202,6 +28548,7 @@ impl TrajectDb {
     /// - Phase 3 (brief lock): atomically record remote state, unlink retired local files, and checkpoint/prune WAL!
     pub fn flush(&self) -> Result<()> {
         self.flush_with_mode(true)?;
+        self.mv_catalog.flush()?;
         // Alert LWW dedup records are node-local; a failed checkpoint only means an unchanged
         // update seen since the last checkpoint can alert again after a restart.
         if let Err(e) = self.streaming_alerts.checkpoint_lww_dedup() {
@@ -41979,8 +42326,13 @@ impl TrajectDb {
             )));
         }
         let parsed = crate::codec::json::parse(bundle_json)?;
-        let bundle_value = parsed.get("bundle").unwrap_or(&parsed);
-        let bundle = ComplianceEvidenceBundle::from_json_value(bundle_value)?;
+        let bundle = if let Some(bundle_value) = parsed.get("bundle") {
+            let bundle = ComplianceEvidenceBundle::from_json_value(bundle_value)?;
+            crate::security::compliance::validate_compliance_envelope_fields(&parsed, &bundle)?;
+            bundle
+        } else {
+            ComplianceEvidenceBundle::from_json_value(&parsed)?
+        };
         let vk = self.attestation_verifying_key()?;
         let signature_valid = verify_compliance_bundle(&bundle, &vk)?;
         // Never read the ledger for a bundle this node did not sign.
@@ -44758,6 +45110,21 @@ pub(crate) fn map_replicated_hydration_error(err: DbError) -> DbError {
     }
     eprintln!("[trajectdb] replicated apply span payload hydration failed: {err}");
     DbError::Storage(REPLICATED_HYDRATION_STORAGE_MSG.to_string())
+}
+
+/// Convert any node-local segment read or decode error during level-2 replicated `APPLY RETENTION`
+/// over branch-pinned segments into a halting `DbError::Storage` so every error variant (including
+/// `Codec`, `Json`, `InvalidArgument`, and `NotFound`) halts Multi-Raft apply instead of recording
+/// a deterministic failure and advancing past the entry.
+pub(crate) fn map_replicated_retention_read_error(err: DbError) -> DbError {
+    if !crate::cluster::apply_level::replicated_node_local_halt_active() {
+        return err;
+    }
+    eprintln!("[trajectdb] replicated apply retention segment read failed: {err}");
+    DbError::Storage(
+        "replicated apply retention segment read failed; halting apply until segment storage is restored"
+            .to_string(),
+    )
 }
 
 fn hydrate_attr_value_inner(
@@ -56414,6 +56781,87 @@ mod tests {
     }
 
     #[test]
+    fn custom_mv_multi_raft_reapply_after_open_reconcile_does_not_double_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_raft_reapply_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let make_rows = |start_id: i64, n: i64| -> Vec<BTreeMap<String, JsonValue>> {
+            (start_id..start_id + n)
+                .map(|id| {
+                    let mut r = BTreeMap::new();
+                    r.insert("id".into(), JsonValue::Int(id));
+                    r.insert("bucket".into(), JsonValue::Int(id % 3));
+                    r
+                })
+                .collect()
+        };
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE ct (id UInt64, bucket UInt8) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+            )
+            .unwrap();
+            db.insert_custom_rows("ct", make_rows(1, 5)).unwrap();
+
+            // Simulate a crash during Multi-Raft apply of `(shard_id=0, raft_index=42)`:
+            // base table commits the WAL batch with its raft step, then process dies before MV WAL.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+                let (cnt, _) = db
+                    .custom_tables
+                    .insert_rows_idempotent("ct", make_rows(6, 10), None)
+                    .unwrap();
+                assert_eq!(cnt, 10);
+            });
+        }
+
+        // Reopen: startup reconciliation folds the 10 missing rows AND syncs `applied_raft_steps`.
+        // Then Multi-Raft replays `(shard_id=0, raft_index=42)`: MV MUST skip it (zero double count).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mv_before: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_before, 15);
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+                db.insert_custom_rows_idempotent("ct", make_rows(6, 10), None)
+                    .unwrap();
+            });
+
+            let mv_after: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            let base_after: i64 = db
+                .query("SELECT count() FROM ct")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(base_after, 15);
+            assert_eq!(
+                mv_after, 15,
+                "Multi-Raft re-apply after open-time reconcile must not double-count"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn wal_replay_discards_uncommitted_rolled_back_and_torn_user_table_delta_txs() {
         let dir = std::env::temp_dir().join(format!(
             "tdb_rel_wal_delta_uncommitted_{}_{}",
@@ -56559,6 +57007,683 @@ mod tests {
         assert_eq!(res2.rows[2][1].as_str(), Some("after_crash"));
         drop(db2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mv_multi_raft_reapply_then_open_reconcile_does_not_double_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_raft_reapply_rev_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let make_rows = |start_id: i64, n: i64| -> Vec<BTreeMap<String, JsonValue>> {
+            (start_id..start_id + n)
+                .map(|id| {
+                    let mut r = BTreeMap::new();
+                    r.insert("id".into(), JsonValue::Int(id));
+                    r.insert("bucket".into(), JsonValue::Int(id % 3));
+                    r
+                })
+                .collect()
+        };
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE ct (id UInt64, bucket UInt8) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+            )
+            .unwrap();
+            db.insert_custom_rows("ct", make_rows(1, 5)).unwrap();
+
+            // Simulate base-table WAL commit for `(shard_id=0, raft_index=77)` followed by a
+            // transient MV WAL error (leaving MV rolled back before Raft re-applies in-process).
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                let (cnt, _) = db
+                    .custom_tables
+                    .insert_rows_idempotent("ct", make_rows(6, 10), None)
+                    .unwrap();
+                assert_eq!(cnt, 10);
+            });
+
+            // Re-apply `(shard_id=0, raft_index=77)` in-process BEFORE any reopen: the base table
+            // skips re-insertion but forwards the committed seq_range so the MV advances both its
+            // raft step AND its applied_custom_seq watermark.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                db.insert_custom_rows_idempotent("ct", make_rows(6, 10), None)
+                    .unwrap();
+            });
+
+            let mv_in_proc: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_in_proc, 15);
+            assert_eq!(
+                db.mv_catalog.custom_mv_cursor_state("mv_ct"),
+                Some((Some(15), Vec::new()))
+            );
+        }
+
+        // Reopen: startup reconciliation MUST NOT double-count rows already folded by re-apply.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mv_after_open: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(
+                mv_after_open, 15,
+                "open-time reconcile after Multi-Raft re-apply must not double-count"
+            );
+            assert_eq!(
+                db.mv_catalog.custom_mv_cursor_state("mv_ct"),
+                Some((Some(15), Vec::new()))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mv_alter_table_update_advances_cursor_and_clears_ranges() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_update_cursor_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let make_rows = |start_id: i64, n: i64| -> Vec<BTreeMap<String, JsonValue>> {
+            (start_id..start_id + n)
+                .map(|id| {
+                    let mut r = BTreeMap::new();
+                    r.insert("id".into(), JsonValue::Int(id));
+                    r.insert("bucket".into(), JsonValue::Int(id % 3));
+                    r.insert("marker".into(), JsonValue::String("init".into()));
+                    r
+                })
+                .collect()
+        };
+
+        // 1. Live SQL ALTER TABLE UPDATE bridges applied_custom_seq past update_seq_ranges.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query(
+                "CREATE TABLE ct (id UInt64, bucket UInt8, marker String) \
+                 ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+            )
+            .unwrap();
+            db.insert_custom_rows("ct", make_rows(1, 10)).unwrap();
+            db.query("ALTER TABLE ct UPDATE marker = 'v2' WHERE id <= 5")
+                .unwrap();
+            db.insert_custom_rows("ct", make_rows(11, 10)).unwrap();
+            let max_ins = db
+                .custom_tables
+                .current_insert_max_write_seq("ct")
+                .unwrap();
+            let (cursor, ranges) = db.mv_catalog.custom_mv_cursor_state("mv_ct").unwrap();
+            assert!(
+                cursor.unwrap_or(0) >= max_ins,
+                "live UPDATE must bridge cursor ({cursor:?}) >= max_insert_seq ({max_ins})"
+            );
+            assert!(
+                ranges.is_empty(),
+                "live UPDATE must not leave stuck applied_custom_ranges: {ranges:?}"
+            );
+
+            // 2. Also simulate a crash right after storage-level UPDATE (before MV cursor update),
+            // followed by another live insert so applied_custom_ranges has an out-of-order range.
+            let updated = db
+                .custom_tables
+                .update_where(
+                    "ct",
+                    |r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(0) <= 3,
+                    |r| {
+                        r.insert("marker".into(), JsonValue::String("v3".into()));
+                        Ok(())
+                    },
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(updated, 3);
+            db.insert_custom_rows("ct", make_rows(21, 5)).unwrap();
+        }
+
+        // First reopen bridges the unpersisted UPDATE range and clears applied_custom_ranges.
+        let expected_seq: u64;
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mv_total: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_total, 25);
+            expected_seq = db
+                .custom_tables
+                .current_insert_max_write_seq("ct")
+                .unwrap();
+            let (cursor, ranges) = db.mv_catalog.custom_mv_cursor_state("mv_ct").unwrap();
+            assert!(
+                cursor.unwrap_or(0) >= expected_seq,
+                "reopen must bridge cursor ({cursor:?}) >= max_insert_seq ({expected_seq})"
+            );
+            assert!(
+                ranges.is_empty(),
+                "reopen must clear applied_custom_ranges: {ranges:?}"
+            );
+        }
+
+        // Second reopen sees cursor >= max_seq with empty ranges (0 rows scanned).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let (cursor, ranges) = db.mv_catalog.custom_mv_cursor_state("mv_ct").unwrap();
+            assert!(cursor.unwrap_or(0) >= expected_seq);
+            assert!(ranges.is_empty());
+            let mv_total: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_total, 25);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mv_sibling_zero_match_reapply_does_not_reset_cursor_to_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_sibling_reapply_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let make_tagged = |start_id: i64, n: i64, tag: &str| -> Vec<BTreeMap<String, JsonValue>> {
+            (start_id..start_id + n)
+                .map(|id| {
+                    let mut r = BTreeMap::new();
+                    r.insert("id".into(), JsonValue::Int(id));
+                    r.insert("bucket".into(), JsonValue::Int(id % 2));
+                    r.insert("tag".into(), JsonValue::String(tag.into()));
+                    r
+                })
+                .collect()
+        };
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query(
+                "CREATE TABLE ct (id UInt64, bucket UInt8, tag String) \
+                 ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_a ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct WHERE tag = 'a' GROUP BY bucket",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_b ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct WHERE tag = 'b' GROUP BY bucket",
+            )
+            .unwrap();
+
+            // Seed both sibling views: seq 1..=5 ('b'), seq 6..=10 ('a').
+            db.insert_custom_rows("ct", make_tagged(1, 5, "b")).unwrap();
+            db.insert_custom_rows("ct", make_tagged(6, 5, "a")).unwrap();
+
+            // Force a transient I/O error on `mv_a.wal` during Multi-Raft apply `(0, 99)` of a
+            // batch matching `mv_a` (5 rows) and matching 0 rows on sibling `mv_b`.
+            let mv_a_wal = dir.join("mv_states").join("mv_a.wal");
+            let saved_wal = fs::read(&mv_a_wal).unwrap();
+            fs::remove_file(&mv_a_wal).unwrap();
+            fs::create_dir(&mv_a_wal).unwrap();
+
+            let err = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 99, || {
+                db.insert_custom_rows_idempotent("ct", make_tagged(11, 5, "a"), None)
+            });
+            assert!(err.is_err(), "expected transient MV WAL error on mv_a");
+
+            // Restore `mv_a.wal` and re-apply `(0, 99)` in-process.
+            fs::remove_dir(&mv_a_wal).unwrap();
+            fs::write(&mv_a_wal, saved_wal).unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 99, || {
+                db.insert_custom_rows_idempotent("ct", make_tagged(11, 5, "a"), None)
+                    .unwrap();
+            });
+
+            // Sibling `mv_b` cursor must NEVER reset to 0 on re-apply.
+            let (b_cursor, b_ranges) = db.mv_catalog.custom_mv_cursor_state("mv_b").unwrap();
+            assert_eq!(b_cursor, Some(15), "mv_b cursor must stay contiguous at 15, not reset to 0");
+            assert!(b_ranges.is_empty(), "mv_b ranges must be empty: {b_ranges:?}");
+
+            // Persist `mv_b` with a new matching 'b' batch (seq 16..=17).
+            db.insert_custom_rows("ct", make_tagged(16, 2, "b"))
+                .unwrap();
+        }
+
+        // Reopen: `mv_b` must hold exactly 7 rows (5 + 2), NOT 12 (double-counted history).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mv_a_total: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_a GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            let mv_b_total: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_b GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_a_total, 10, "mv_a must count exactly 10 'a' rows");
+            assert_eq!(
+                mv_b_total, 7,
+                "zero-match sibling mv_b must never reset cursor to 0 or double-count on reopen"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_pinned_retention_replicated_read_errors_halt_as_storage_including_sibling_precompute()
+    {
+        // Part 1: Verify `map_replicated_retention_read_error` maps every error class (including
+        // Codec/Json/InvalidArgument/NotFound) to halting `DbError::Storage` inside level-2
+        // replicated apply, while passing through unchanged at level 1 or outside replicated apply.
+        let samples = || {
+            vec![
+                DbError::Codec("corrupt frame".into()),
+                DbError::Json("bad json".into()),
+                DbError::InvalidArgument("bad span".into()),
+                DbError::NotFound("missing cold object".into()),
+                DbError::Io(std::io::Error::other("disk io")),
+            ]
+        };
+        for err in samples() {
+            assert!(!matches!(
+                map_replicated_retention_read_error(err),
+                DbError::Storage(_)
+            ));
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 50, || {
+            {
+                let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                for err in samples() {
+                    assert!(!matches!(
+                        map_replicated_retention_read_error(err),
+                        DbError::Storage(_)
+                    ));
+                }
+            }
+            {
+                let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                for err in samples() {
+                    assert!(
+                        matches!(map_replicated_retention_read_error(err), DbError::Storage(_)),
+                        "level-2 replicated retention read error must map to halting Storage"
+                    );
+                }
+            }
+        });
+
+        // Part 2: Trace-wide rule precompute with a healthy pinned expired segment (Seg 1) and an
+        // unreadable unpinned sibling segment (Seg 2) holding a rule-protecting span of the SAME
+        // trace. At level 2 in replicated apply, `apply_retention` MUST halt with
+        // `DbError::Storage` instead of ignoring Seg 2 and soft-deleting Seg 1.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ret_sibling_precompute_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let now = now_unix_nanos();
+        let day_ns = 86_400u64 * 1_000_000_000;
+        let old_ns = now.saturating_sub(400 * day_ns);
+        let recent_ns = now.saturating_sub(day_ns);
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let shared_trace = TraceId::new_random();
+
+        // Seg 1: expired span (no rule attribute) pinned by branch `b_pin`.
+        let mut s_old = Span {
+            trace_id: shared_trace,
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "old_span".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        s_old
+            .attributes
+            .insert("project_id".into(), JsonValue::String("t-A".into()));
+        db.ingest_spans(vec![s_old]).unwrap();
+        db.flush().unwrap();
+        let br = db.create_branch("b_pin", None, "t-A", "pin").unwrap();
+        let pinned_sid = br.base_segment_ids[0];
+        let pinned_tdv = dir
+            .join("segments")
+            .join(format!("seg_{pinned_sid:08}.tdv"));
+
+        // Seg 2: recent unpinned sibling span of the SAME trace with `retention_tag = legal_hold`.
+        let mut s_new = Span {
+            trace_id: shared_trace,
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "new_span".into(),
+            start_ns: recent_ns,
+            end_ns: recent_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        s_new
+            .attributes
+            .insert("project_id".into(), JsonValue::String("t-A".into()));
+        s_new
+            .attributes
+            .insert("retention_tag".into(), JsonValue::String("legal_hold".into()));
+        db.ingest_spans(vec![s_new]).unwrap();
+        db.flush().unwrap();
+
+        let sibling_seg_path = {
+            let g = db.inner.read().unwrap();
+            g.columnar
+                .segments
+                .iter()
+                .find(|s| s.zonemap.segment_id != pinned_sid)
+                .expect("unpinned sibling segment exists")
+                .path
+                .clone()
+        };
+
+        db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+            policy_id: "rule_hold".into(),
+            warm_after_secs: Some(7 * 86_400),
+            cold_after_secs: Some(30 * 86_400),
+            tape_after_secs: Some(90 * 86_400),
+            expire_after_secs: Some(365 * 86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![crate::storage::tiering::RetentionRule {
+                rule_id: "legal_hold_rule".into(),
+                match_field: "retention_tag".into(),
+                match_value: Some("legal_hold".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(2000 * 86_400),
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+
+        // Corrupt ONLY the unpinned sibling segment in-place while pinned Seg 1 remains intact.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut bytes = fs::read(&sibling_seg_path).unwrap();
+            for b in &mut bytes {
+                *b ^= 0xFF;
+            }
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&sibling_seg_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_data().unwrap();
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let res = db.apply_retention(None, None, Some(now));
+            assert!(
+                matches!(res, Err(DbError::Storage(_))),
+                "level-2 replicated apply_retention must halt with DbError::Storage when sibling precompute fails: {res:?}"
+            );
+        });
+        assert!(
+            !pinned_tdv.exists(),
+            "pinned segment must NOT be soft-deleted when trace-wide rule precompute fails to read a sibling segment"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Part 3: The EXACT same unreadable sibling segment WITHOUT any branch-pinned segment
+        // (simulating a replica whose local flush/pin layout has no pinned rule-eval segment).
+        // At level 2 in replicated apply, `apply_retention` MUST halt with `DbError::Storage`
+        // identically (zero pin dependence) and leave the old span un-expired. At level 1,
+        // replicated apply preserves the earlier `dev` non-halting behavior.
+        let dir_unpinned = std::env::temp_dir().join(format!(
+            "tdb_ret_sibling_unpinned_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db_u = TrajectDb::open(DbConfig::new(&dir_unpinned)).unwrap();
+        let shared_trace_u = TraceId::new_random();
+
+        let mut u_old = Span {
+            trace_id: shared_trace_u,
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "old_unpinned".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        u_old
+            .attributes
+            .insert("project_id".into(), JsonValue::String("t-A".into()));
+        db_u.ingest_spans(vec![u_old]).unwrap();
+        db_u.flush().unwrap();
+
+        let first_sid = {
+            let g = db_u.inner.read().unwrap();
+            g.columnar.segments[0].zonemap.segment_id
+        };
+
+        let mut u_new = Span {
+            trace_id: shared_trace_u,
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "new_unpinned".into(),
+            start_ns: recent_ns,
+            end_ns: recent_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        u_new
+            .attributes
+            .insert("project_id".into(), JsonValue::String("t-A".into()));
+        u_new
+            .attributes
+            .insert("retention_tag".into(), JsonValue::String("legal_hold".into()));
+        db_u.ingest_spans(vec![u_new]).unwrap();
+        db_u.flush().unwrap();
+
+        let sibling_path_u = {
+            let g = db_u.inner.read().unwrap();
+            g.columnar
+                .segments
+                .iter()
+                .find(|s| s.zonemap.segment_id != first_sid)
+                .expect("unpinned sibling segment exists")
+                .path
+                .clone()
+        };
+
+        db_u.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+            policy_id: "rule_hold_unpinned".into(),
+            warm_after_secs: Some(7 * 86_400),
+            cold_after_secs: Some(30 * 86_400),
+            tape_after_secs: Some(90 * 86_400),
+            expire_after_secs: Some(365 * 86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![crate::storage::tiering::RetentionRule {
+                rule_id: "legal_hold_rule".into(),
+                match_field: "retention_tag".into(),
+                match_value: Some("legal_hold".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(2000 * 86_400),
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut bytes = fs::read(&sibling_path_u).unwrap();
+            for b in &mut bytes {
+                *b ^= 0xFF;
+            }
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&sibling_path_u)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_data().unwrap();
+        }
+
+        // Level 2 without any pinned segments MUST still halt with DbError::Storage.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let res = db_u.apply_retention(None, None, Some(now));
+            assert!(
+                matches!(res, Err(DbError::Storage(_))),
+                "level-2 replicated apply_retention must halt even with NO pinned rule-eval segment: {res:?}"
+            );
+        });
+        assert!(
+            db_u.inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == first_sid),
+            "unpinned old segment must NOT be expired when level-2 sibling precompute halts"
+        );
+
+        // Level 1 preserves the earlier non-halting behavior: Site 1 ignores the unreadable
+        // sibling segment during rule precompute and proceeds to expire `first_sid` (unlike
+        // level 2, which halts with `DbError::Storage` before expiring anything).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            let res = db_u.apply_retention(None, None, Some(now));
+            assert!(
+                !matches!(res, Err(DbError::Storage(_))),
+                "level-1 replicated apply_retention must not halt with Storage during precompute: {res:?}"
+            );
+        });
+        assert!(
+            !db_u
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == first_sid),
+            "level-1 replicated apply_retention ignores the unreadable sibling and expires first_sid as before"
+        );
+
+        drop(db_u);
+        let _ = fs::remove_dir_all(&dir_unpinned);
+
+        // Part 4: Delete-collection site (rules empty, single unpinned expired segment corrupted):
+        // at level 2 under replicated apply, `halt_on_read` halts with `DbError::Storage`
+        // regardless of pin layout; at level 1, earlier non-halting behavior is preserved.
+        let dir_del = std::env::temp_dir().join(format!(
+            "tdb_ret_delete_visit_unpinned_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db_d = TrajectDb::open(DbConfig::new(&dir_del)).unwrap();
+        let d_old = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "old_no_rules".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        db_d.ingest_spans(vec![d_old]).unwrap();
+        db_d.flush().unwrap();
+        let d_seg_path = db_d.inner.read().unwrap().columnar.segments[0].path.clone();
+        db_d.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+            policy_id: "no_rules_expire".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(365 * 86_400),
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .unwrap();
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut bytes = fs::read(&d_seg_path).unwrap();
+            for b in &mut bytes {
+                *b ^= 0xFF;
+            }
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&d_seg_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_data().unwrap();
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 54, || {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let res = db_d.apply_retention(None, None, Some(now));
+            assert!(
+                matches!(res, Err(DbError::Storage(_))),
+                "level-2 delete collection must halt on unreadable unpinned segment: {res:?}"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            let res = db_d.apply_retention(None, None, Some(now));
+            assert!(
+                res.is_ok(),
+                "level-1 delete collection must preserve earlier non-halting behavior: {res:?}"
+            );
+        });
+        drop(db_d);
+        let _ = fs::remove_dir_all(&dir_del);
     }
 
     #[test]

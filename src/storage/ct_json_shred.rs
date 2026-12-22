@@ -2449,6 +2449,9 @@ impl CustomTableStore {
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
+            update_seq_ranges: state.update_seq_ranges.clone(),
+            update_seq_tracking: true,
+            applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())

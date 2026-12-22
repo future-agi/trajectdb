@@ -1759,10 +1759,22 @@ fn dispatch_http_route(
         },
         ("GET", "/api/v1/admin/retention/policy") => handle_get_retention_policy(db, principal),
         ("POST", "/api/v1/admin/retention/policy") => handle_set_retention_policy(db, req, principal),
-        ("POST", "/api/v1/admin/retention") => match db.apply_retention(None, None, None) {
-            Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
-            Err(e) => HttpResponse::error_json(500, &e.to_string()),
-        },
+        ("POST", "/api/v1/admin/retention") => {
+            let now_ns = if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+            ) {
+                None
+            } else {
+                match crate::query::executor::apply_retention_now_ns() {
+                    Ok(now) => now,
+                    Err(e) => return db_err_to_http_resp(e),
+                }
+            };
+            match db.apply_retention(None, None, now_ns) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(500, &e.to_string()),
+            }
+        }
         ("POST", "/api/v1/admin/vacuum") => match db.vacuum() {
             Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -7180,20 +7192,26 @@ fn handle_query_impl(
         Ok(receipt) => receipt,
         Err(response) => return response,
     };
-    receipt.finish(with_similar_to_partial_results(req, || {
-        execute_audited_http_query_with_filter(
-            db,
-            &sql,
-            scoped_db,
-            principal,
-            want_tdbr,
-            allow_internal_dremel,
-            exclude_migrated,
-            clickhouse_dialect,
-            read_only,
-            branch_opt.as_deref(),
-        )
-    }))
+    let idemp_key = receipt.key.clone();
+    receipt.finish(crate::engine::with_http_idempotency_key(
+        idemp_key.as_deref(),
+        || {
+            with_similar_to_partial_results(req, || {
+                execute_audited_http_query_with_filter(
+                    db,
+                    &sql,
+                    scoped_db,
+                    principal,
+                    want_tdbr,
+                    allow_internal_dremel,
+                    exclude_migrated,
+                    clickhouse_dialect,
+                    read_only,
+                    branch_opt.as_deref(),
+                )
+            })
+        },
+    ))
 }
 
 /// URL setting that lets a query return partial `SIMILAR_TO` results.
@@ -10977,10 +10995,13 @@ fn handle_clickhouse_http(
                                 ins_fmt_name,
                             );
                         }
-                        // The scoped key also names the write in stateless S3 mode, so a retry
-                        // after a failed catalog publish does not store the rows twice.
-                        let op_id =
-                            db.stateless_custom_insert_op_id(idemp_ck.as_deref(), &decoded_rows);
+                        // The scoped key names the write durably so a retry after an abrupt
+                        // restart or failed stateless catalog publish does not store rows twice.
+                        let op_id = db
+                            .stateless_custom_insert_op_id(idemp_ck.as_deref(), &decoded_rows)
+                            .or_else(|| {
+                                db.durable_custom_insert_op_id(idemp_ck.as_deref(), &decoded_rows)
+                            });
                         match db.insert_custom_rows_as_role_idempotent_in(
                             &target,
                             Some(database),
@@ -11453,10 +11474,13 @@ fn handle_clickhouse_http(
                                 ins_fmt_name,
                             );
                         }
-                        // The scoped key also names the write in stateless S3 mode, so a retry
-                        // after a failed catalog publish does not store the rows twice.
-                        let op_id =
-                            db.stateless_custom_insert_op_id(idemp_ck.as_deref(), &custom_rows);
+                        // The scoped key names the write durably so a retry after an abrupt
+                        // restart or failed stateless catalog publish does not store rows twice.
+                        let op_id = db
+                            .stateless_custom_insert_op_id(idemp_ck.as_deref(), &custom_rows)
+                            .or_else(|| {
+                                db.durable_custom_insert_op_id(idemp_ck.as_deref(), &custom_rows)
+                            });
                         match db.insert_custom_rows_as_role_idempotent_in(
                             &target,
                             Some(database),
@@ -11992,14 +12016,17 @@ fn handle_clickhouse_http(
             );
         }
         let read_only = effective_ro.is_active() || req.method == "GET";
-        match db.execute_sql_with_database_role_dialect_filter_and_read_only(
-            &exec_sql,
-            Some(&active_db),
-            principal,
-            crate::query::lexer::SqlDialect::ClickHouse,
-            exclude_migrated,
-            read_only,
-        ) {
+        let idemp_key = receipt.key.clone();
+        match crate::engine::with_http_idempotency_key(idemp_key.as_deref(), || {
+            db.execute_sql_with_database_role_dialect_filter_and_read_only(
+                &exec_sql,
+                Some(&active_db),
+                principal,
+                crate::query::lexer::SqlDialect::ClickHouse,
+                exclude_migrated,
+                read_only,
+            )
+        }) {
             Ok(r) => r,
             Err(crate::error::DbError::PermissionDenied(ref msg))
                 if effective_ro.is_active()
@@ -14881,11 +14908,23 @@ fn handle_admin_record_migration(
                 }
             }
             Some(stmts)
-        } else {
+        } else if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        ) {
             parsed
                 .get("sql")
                 .and_then(|v| v.as_str())
                 .map(crate::storage::migrations::split_sql_statements)
+        } else {
+            match parsed
+                .get("sql")
+                .and_then(|v| v.as_str())
+                .map(crate::storage::migrations::split_sql_statements_checked)
+                .transpose()
+            {
+                Ok(stmts) => stmts,
+                Err(e) => return db_err_to_http_resp(e),
+            }
         };
 
     let checksum = match parsed
@@ -22787,44 +22826,7 @@ fn parse_string_array_opt(
 
 fn exec_verify_compliance_json(db: &TrajectDb) -> crate::error::Result<JsonValue> {
     let bundle = db.verify_compliance()?;
-    let mut m = BTreeMap::new();
-    m.insert(
-        "all_passed".into(),
-        JsonValue::Bool(bundle.crypto_self_test.all_passed),
-    );
-    m.insert(
-        "primitives_tested".into(),
-        JsonValue::Int(bundle.crypto_self_test.total_count as i64),
-    );
-    m.insert(
-        "passed_count".into(),
-        JsonValue::Int(bundle.crypto_self_test.passed_count as i64),
-    );
-    m.insert(
-        "elapsed_us".into(),
-        JsonValue::Int(bundle.crypto_self_test.total_elapsed_us as i64),
-    );
-    m.insert(
-        "report_digest".into(),
-        JsonValue::String(bundle.crypto_self_test.report_digest.clone()),
-    );
-    m.insert("bundle_id".into(), JsonValue::String(bundle.bundle_id.clone()));
-    m.insert(
-        "bundle_digest".into(),
-        JsonValue::String(bundle.bundle_digest.clone()),
-    );
-    m.insert(
-        "signer_key_id".into(),
-        JsonValue::String(bundle.signer_key_id.clone()),
-    );
-    m.insert(
-        "signature_scheme".into(),
-        JsonValue::String("ML-DSA-65+Ed25519".into()),
-    );
-    m.insert(
-        "controls_count".into(),
-        JsonValue::Int(bundle.controls.len() as i64),
-    );
+    let mut m = crate::security::compliance::canonical_compliance_envelope_fields(&bundle);
     m.insert("bundle".into(), bundle.to_json_value());
     Ok(JsonValue::Object(m))
 }
