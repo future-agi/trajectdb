@@ -1948,6 +1948,212 @@ impl ColumnarSegment {
         )
     }
 
+    /// Write `spans_in` into one or more segments whose `.tidx` sidecars each stay within the
+    /// shared [`crate::storage::fst_index::max_tidx_file_bytes`] reader/writer cap. When a chunk's
+    /// `.tidx` exceeds the cap, recursively splits the chunk in half while slots remain; if a
+    /// single span alone exceeds the cap (or no extra slot is available), writes the segment
+    /// without a `.tidx` sidecar so readers can always open it cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_bounded_segments<F>(
+        dir: &Path,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        profile: CompressionProfile,
+        alloc_slot: F,
+    ) -> Result<Vec<Self>>
+    where
+        F: FnMut() -> Result<Option<(u64, bool)>>,
+    {
+        Self::write_bounded_segments_returning_order(
+            dir,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            key_ring,
+            merkle_handle,
+            profile,
+            alloc_slot,
+        )
+        .map(|pairs| pairs.into_iter().map(|(seg, _)| seg).collect())
+    }
+
+    /// Like [`Self::write_bounded_segments`], also returning for each emitted segment the
+    /// index vector `order` mapping each physical output row back to its index in `spans_in`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_bounded_segments_returning_order<F>(
+        dir: &Path,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        profile: CompressionProfile,
+        mut alloc_slot: F,
+    ) -> Result<Vec<(Self, Vec<usize>)>>
+    where
+        F: FnMut() -> Result<Option<(u64, bool)>>,
+    {
+        #[allow(clippy::too_many_arguments)]
+        fn write_rec(
+            dir: &Path,
+            min_lsn: u64,
+            max_lsn: u64,
+            spans: &[Span],
+            base_offset: usize,
+            key_ring: &Option<KeyRing>,
+            merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+            profile: CompressionProfile,
+            alloc_slot: &mut dyn FnMut() -> Result<Option<(u64, bool)>>,
+            out: &mut Vec<(ColumnarSegment, Vec<usize>)>,
+        ) -> Result<()> {
+            if spans.is_empty() {
+                return Ok(());
+            }
+            let Some((seg_id, allow_mmap)) = alloc_slot()? else {
+                return Err(DbError::Storage(
+                    "segment ID reservation exhausted during bounded write".into(),
+                ));
+            };
+            match ColumnarSegment::write_with_options_handle_returning_order(
+                dir,
+                seg_id,
+                min_lsn,
+                max_lsn,
+                spans,
+                key_ring.clone(),
+                merkle_handle,
+                allow_mmap,
+                profile,
+            ) {
+                Ok((seg, mut order)) => {
+                    for idx in &mut order {
+                        *idx += base_offset;
+                    }
+                    out.push((seg, order));
+                    Ok(())
+                }
+                Err(e) if crate::storage::fst_index::is_tidx_cap_exceeded(&e) => {
+                    if spans.len() > 1 {
+                        let mid = spans.len() / 2;
+                        let (left, right) = spans.split_at(mid);
+                        // The failed write already unlinked its `.tseg` and `.tidx`, so `seg_id`
+                        // can be reused for the left split without consuming an extra ID.
+                        let mut reused = Some((seg_id, allow_mmap));
+                        let mut next_slot = || -> Result<Option<(u64, bool)>> {
+                            if let Some(slot) = reused.take() {
+                                Ok(Some(slot))
+                            } else {
+                                alloc_slot()
+                            }
+                        };
+                        let before_len = out.len();
+                        let split_res = write_rec(
+                            dir,
+                            min_lsn,
+                            max_lsn,
+                            left,
+                            base_offset,
+                            key_ring,
+                            merkle_handle,
+                            profile,
+                            &mut next_slot,
+                            out,
+                        )
+                        .and_then(|()| {
+                            write_rec(
+                                dir,
+                                min_lsn,
+                                max_lsn,
+                                right,
+                                base_offset + mid,
+                                key_ring,
+                                merkle_handle,
+                                profile,
+                                &mut next_slot,
+                                out,
+                            )
+                        });
+                        match split_res {
+                            Ok(()) => Ok(()),
+                            Err(split_err) => {
+                                for (seg, _) in out.drain(before_len..) {
+                                    seg.mark_unlink_on_drop();
+                                }
+                                // If slot reservation was exhausted, fall back to a no-FST segment
+                                // using the original slot so compaction still completes safely.
+                                if split_err.to_string().contains("reservation exhausted") {
+                                    let (seg, mut order) =
+                                        ColumnarSegment::write_with_options_handle_ext_with_order(
+                                            dir,
+                                            seg_id,
+                                            min_lsn,
+                                            max_lsn,
+                                            spans,
+                                            key_ring.clone(),
+                                            merkle_handle,
+                                            allow_mmap,
+                                            false,
+                                            profile,
+                                        )?;
+                                    for idx in &mut order {
+                                        *idx += base_offset;
+                                    }
+                                    out.push((seg, order));
+                                    Ok(())
+                                } else {
+                                    Err(split_err)
+                                }
+                            }
+                        }
+                    } else {
+                        let (seg, mut order) =
+                            ColumnarSegment::write_with_options_handle_ext_with_order(
+                                dir,
+                                seg_id,
+                                min_lsn,
+                                max_lsn,
+                                spans,
+                                key_ring.clone(),
+                                merkle_handle,
+                                allow_mmap,
+                                false,
+                                profile,
+                            )?;
+                        for idx in &mut order {
+                            *idx += base_offset;
+                        }
+                        out.push((seg, order));
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Err(e) = write_rec(
+            dir,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            0,
+            &key_ring,
+            merkle_handle,
+            profile,
+            &mut alloc_slot,
+            &mut out,
+        ) {
+            for (seg, _) in out {
+                seg.mark_unlink_on_drop();
+            }
+            return Err(e);
+        }
+        Ok(out)
+    }
+
     /// Lock-free segment writer that also returns `order`, where `order[out_row]` is the
     /// index in `spans_in` written at physical row `out_row` of the resulting `.tseg`.
     /// Honors an explicit [`CompressionProfile`] like [`Self::write_with_options_handle_profile`].
@@ -9147,7 +9353,26 @@ impl ColumnarStore {
         watermark_barriers: &[u64],
     ) -> Result<HotCompactionReport> {
         Ok(self
-            .compact_tenant_partitioned_with_reclaim_and_barriers(target_rows, watermark_barriers)?
+            .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+                target_rows,
+                watermark_barriers,
+                None,
+            )?
+            .0)
+    }
+
+    pub(crate) fn compact_tenant_partitioned_with_report_and_barriers_cancellable(
+        &mut self,
+        target_rows: usize,
+        watermark_barriers: &[u64],
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<HotCompactionReport> {
+        Ok(self
+            .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+                target_rows,
+                watermark_barriers,
+                shutdown_cancel,
+            )?
             .0)
     }
 
@@ -9156,9 +9381,25 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+            target_rows,
+            watermark_barriers,
+            None,
+        )
+    }
+
+    pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+        &mut self,
+        target_rows: usize,
+        watermark_barriers: &[u64],
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         if !watermark_barriers.is_empty() {
-            return self
-                .compact_tenant_partitioned_by_watermark_buckets(target_rows, watermark_barriers);
+            return self.compact_tenant_partitioned_by_watermark_buckets(
+                target_rows,
+                watermark_barriers,
+                shutdown_cancel,
+            );
         }
         let hot_indices: Vec<usize> = self
             .segments
@@ -9167,13 +9408,14 @@ impl ColumnarStore {
             .filter(|(_, s)| !s.is_cold_remote())
             .map(|(idx, _)| idx)
             .collect();
-        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false)
+        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false, shutdown_cancel)
     }
 
     fn compact_tenant_partitioned_by_watermark_buckets(
         &mut self,
         target_rows: usize,
         watermark_barriers: &[u64],
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         for s in &self.segments {
@@ -9193,6 +9435,14 @@ impl ColumnarStore {
         let mut total_compacted = 0usize;
         let mut all_superseded = Vec::new();
         for (_, seg_ids) in by_bucket {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
             let id_set: std::collections::HashSet<u64> = seg_ids.into_iter().collect();
             let subset: Vec<usize> = self
                 .segments
@@ -9208,6 +9458,7 @@ impl ColumnarStore {
                 target_rows,
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
+                shutdown_cancel,
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
             all_superseded.extend(sup);
@@ -9226,7 +9477,20 @@ impl ColumnarStore {
         target_rows: usize,
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        let check_shutdown = || -> Result<()> {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         let target_rows = target_rows.clamp(16_384, 524_288);
         let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
@@ -9254,6 +9518,7 @@ impl ColumnarStore {
         ];
 
         for &seg_idx in &hot_indices {
+            check_shutdown()?;
             let seg = &self.segments[seg_idx];
             let n = seg.zonemap.row_count as usize;
             if n == 0 || seg.live_row_count() == 0 {
@@ -9430,6 +9695,7 @@ impl ColumnarStore {
         let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
             for (group_idx, group_pids) in groups.iter().enumerate() {
+                check_shutdown()?;
                 // Coalesce `(seg_idx -> sorted row_ids)` across all projects in this group!
                 let mut per_seg_rids: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
                 for pid in group_pids {
@@ -9460,8 +9726,10 @@ impl ColumnarStore {
                 let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
                 let mut rank = 0usize;
                 for &(_, seg_idx, ref rids) in &ordered_seg_rids {
+                    check_shutdown()?;
                     let seg = &self.segments[seg_idx];
                     for chunk_rids in rids.chunks(8_192) {
+                        check_shutdown()?;
                         let spans = seg.read_spans_at_rows(chunk_rids)?;
                         for sp in spans {
                             rank += 1;
@@ -9596,6 +9864,7 @@ impl ColumnarStore {
                 // written chunk immediately so RAM stays strictly bounded!
                 let max_hard = target_rows.saturating_mul(2);
                 while !spans.is_empty() {
+                    check_shutdown()?;
                     let mut end = target_rows.min(spans.len());
                     if end < spans.len() {
                         let boundary_tid = spans[end - 1].trace_id;
@@ -9622,24 +9891,29 @@ impl ColumnarStore {
                         }
                     }
                     let chunk_spans: Vec<Span> = spans.drain(..end).collect();
-                    let seg_id = next_id;
-                    next_id += 1;
-                    let allow_mmap =
-                        self.max_mmap_segments > 0 && new_segs.len() < self.max_mmap_segments;
-                    let new_seg = ColumnarSegment::write_with_options_handle_profile(
+                    let mut emitted = new_segs.len();
+                    let segs = ColumnarSegment::write_bounded_segments(
                         &self.dir,
-                        seg_id,
                         min_lsn,
                         max_lsn,
                         &chunk_spans,
                         self.key_ring.clone(),
                         self.merkle_handle.as_ref(),
-                        allow_mmap,
                         self.compression_profile,
+                        || {
+                            let seg_id = next_id;
+                            next_id += 1;
+                            let allow_mmap =
+                                self.max_mmap_segments > 0 && emitted < self.max_mmap_segments;
+                            emitted += 1;
+                            Ok(Some((seg_id, allow_mmap)))
+                        },
                     )?;
                     drop(chunk_spans);
-                    created_paths.push(new_seg.path.clone());
-                    new_segs.push(Arc::new(new_seg));
+                    for new_seg in segs {
+                        created_paths.push(new_seg.path.clone());
+                        new_segs.push(Arc::new(new_seg));
+                    }
                 }
             }
             Ok(())

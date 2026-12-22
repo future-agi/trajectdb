@@ -2970,7 +2970,7 @@ fn merge_object_or_json_str_small_only(dst: &mut BTreeMap<String, JsonValue>, va
     let is_small_scalar = |v: &JsonValue| match v {
         JsonValue::Null | JsonValue::Object(_) | JsonValue::Array(_) => false,
         JsonValue::String(s) => s.len() < 2048,
-        JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => true,
+        JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => true,
     };
     match val {
         JsonValue::Object(obj) => {

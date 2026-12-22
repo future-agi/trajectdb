@@ -4736,6 +4736,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if drain_secs > 0 {
         thread::sleep(Duration::from_secs(drain_secs));
     }
+    // After the drain window, cancel any still-running statements (`COPY`, `OPTIMIZE`, long
+    // queries) so they roll back cleanly, deliver a definitive error to clients, and release
+    // locks promptly before the final shutdown flush.
+    db.begin_shutdown();
     if let Some(ch) = ch_tcp_handle {
         ch.stop();
     }
@@ -5416,6 +5420,9 @@ fn cmd_reader(args: &[String]) -> Result<()> {
     }
     if drain_secs > 0 {
         thread::sleep(Duration::from_secs(drain_secs));
+    }
+    for replica in groups.values().flat_map(|group| &group.replicas) {
+        replica.begin_shutdown();
     }
     if let Some(ch) = ch_tcp_handle {
         ch.stop();
@@ -9922,7 +9929,7 @@ fn cmd_compact(args: &[String]) -> Result<()> {
             return Ok(());
         }
         let multi_raft_member = data_dir_is_multi_raft_member(&data_dir);
-        let db = TrajectDb::open_path(data_dir)?;
+        let db = TrajectDb::open_path(data_dir.clone())?;
         if multi_raft_member {
             db.custom_tables().set_multi_raft_member(true);
         }

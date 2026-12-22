@@ -62,7 +62,9 @@ pub(crate) fn infer_arrow_col_kind(rows: &[Vec<JsonValue>], col_idx: usize) -> A
             Some(JsonValue::Int(_)) => saw_int = true,
             Some(JsonValue::Float(_)) => saw_float = true,
             Some(JsonValue::Bool(_)) => saw_bool = true,
-            Some(JsonValue::String(_)) | Some(JsonValue::Object(_)) => saw_str = true,
+            Some(JsonValue::String(_))
+            | Some(JsonValue::Object(_))
+            | Some(JsonValue::UInt(_)) => saw_str = true,
             Some(JsonValue::Array(elems)) => {
                 saw_arr = true;
                 for e in elems {

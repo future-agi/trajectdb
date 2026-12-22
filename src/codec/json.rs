@@ -22,6 +22,9 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    /// Unsigned 64-bit integer strictly greater than `i64::MAX as u64`.
+    /// Use [`JsonValue::from_u64`] to preserve canonical representation across `0..=i64::MAX`.
+    UInt(u64),
     Float(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -39,6 +42,17 @@ pub(crate) fn path_may_index_array(path: &str) -> bool {
 }
 
 impl JsonValue {
+    /// Construct a canonical numeric JSON value from `u64`: values `<= i64::MAX` use
+    /// [`JsonValue::Int`] and values `> i64::MAX` use [`JsonValue::UInt`].
+    #[inline]
+    pub fn from_u64(u: u64) -> Self {
+        if u <= i64::MAX as u64 {
+            JsonValue::Int(u as i64)
+        } else {
+            JsonValue::UInt(u)
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(s) => Some(s.as_str()),
@@ -56,6 +70,7 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(i) => Some(*i),
+            JsonValue::UInt(u) => i64::try_from(*u).ok(),
             JsonValue::Float(f) if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 => {
                 Some(*f as i64)
             }
@@ -67,6 +82,7 @@ impl JsonValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+            JsonValue::UInt(u) => Some(*u),
             JsonValue::Float(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= u64::MAX as f64 => {
                 Some(*f as u64)
             }
@@ -79,6 +95,7 @@ impl JsonValue {
         match self {
             JsonValue::Float(f) => Some(*f),
             JsonValue::Int(i) => Some(*i as f64),
+            JsonValue::UInt(u) => Some(*u as f64),
             JsonValue::String(s) => s.parse::<f64>().ok(),
             _ => None,
         }
@@ -170,6 +187,7 @@ impl JsonValue {
                 JsonValue::Null => {}
                 JsonValue::Bool(b) => out.push((prefix.to_string(), b.to_string())),
                 JsonValue::Int(i) => out.push((prefix.to_string(), i.to_string())),
+                JsonValue::UInt(u) => out.push((prefix.to_string(), u.to_string())),
                 JsonValue::Float(f) => out.push((prefix.to_string(), format!("{f}"))),
                 JsonValue::String(s) => {
                     let clipped = if s.len() > MAX_FLATTEN_VAL_LEN {
@@ -233,6 +251,7 @@ impl JsonValue {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             JsonValue::Int(i) => push_i64(out, *i),
+            JsonValue::UInt(u) => out.push_str(&u.to_string()),
             JsonValue::Float(f) => {
                 if f.is_finite() {
                     let s = f.to_string();
@@ -318,7 +337,7 @@ impl JsonValue {
 pub(crate) fn estimate_json_value_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 4,
-        JsonValue::Int(_) | JsonValue::Float(_) => 10,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 10,
         JsonValue::String(s) => s.len().saturating_add(6),
         JsonValue::Array(arr) => arr
             .iter()
@@ -679,6 +698,13 @@ impl<'a> Parser<'a> {
                 && s.parse::<u64>().is_ok()
             {
                 return Ok(JsonValue::String(s.to_string()));
+            }
+            #[cfg(feature = "full")]
+            let allow_uint = !crate::cluster::apply_level::legacy_uint64_literals_and_json_active();
+            #[cfg(not(feature = "full"))]
+            let allow_uint = true;
+            if allow_uint && let Ok(u) = s.parse::<u64>() {
+                return Ok(JsonValue::from_u64(u));
             }
         }
         let f = s.parse::<f64>().map_err(|_| {

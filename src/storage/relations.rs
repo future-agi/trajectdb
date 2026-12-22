@@ -79,6 +79,7 @@ pub(crate) enum PkKey {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     Float(u64),
     String(String),
     Array(Vec<PkKey>),
@@ -91,6 +92,11 @@ impl PkKey {
             JsonValue::Null => Some(Self::Null),
             JsonValue::Bool(b) => Some(Self::Bool(*b)),
             JsonValue::Int(i) => Some(Self::Int(*i)),
+            JsonValue::UInt(u) => Some(if let Ok(i) = i64::try_from(*u) {
+                Self::Int(i)
+            } else {
+                Self::UInt(*u)
+            }),
             JsonValue::Float(f) => {
                 if f.is_nan() {
                     None
@@ -933,6 +939,14 @@ impl LiveUserTable {
         &self,
         rows: Vec<BTreeMap<String, JsonValue>>,
     ) -> Result<(Vec<BTreeMap<String, JsonValue>>, u64)> {
+        self.prepare_insert_batch_cancellable(rows, || Ok(()))
+    }
+
+    pub fn prepare_insert_batch_cancellable(
+        &self,
+        rows: Vec<BTreeMap<String, JsonValue>>,
+        mut check_cancel: impl FnMut() -> Result<()>,
+    ) -> Result<(Vec<BTreeMap<String, JsonValue>>, u64)> {
         let mut prepared = Vec::with_capacity(rows.len());
         let mut next_rowid = self.table.next_rowid.max(1);
         let mut batch_pks: HashMap<String, HashSet<PkKey>> = HashMap::new();
@@ -941,7 +955,10 @@ impl LiveUserTable {
         );
         let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
         let mut stmt_now_ns: Option<i128> = None;
-        for mut row in rows {
+        for (idx, mut row) in rows.into_iter().enumerate() {
+            if idx & 63 == 0 {
+                check_cancel()?;
+            }
             for col in &self.table.columns {
                 if strict_temporal
                     && let Some(cur) = row.get(&col.name)
@@ -992,6 +1009,7 @@ impl LiveUserTable {
             }
             prepared.push(row);
         }
+        check_cancel()?;
         Ok((prepared, next_rowid))
     }
 
@@ -1609,6 +1627,16 @@ impl StagedTableOverlay {
         table_name: &str,
         rows: Vec<BTreeMap<String, JsonValue>>,
     ) -> Result<Vec<TxInsertEntry>> {
+        self.stage_insert_cancellable(committed, table_name, rows, || Ok(()))
+    }
+
+    pub fn stage_insert_cancellable(
+        &mut self,
+        committed: Option<&LiveUserTable>,
+        table_name: &str,
+        rows: Vec<BTreeMap<String, JsonValue>>,
+        mut check_cancel: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<TxInsertEntry>> {
         let cols = self
             .effective_columns(committed.map(|c| c.table.columns.as_slice()))
             .ok_or_else(|| DbError::NotFound(format!("table '{table_name}' not found")))?;
@@ -1626,7 +1654,10 @@ impl StagedTableOverlay {
         );
         let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
         let mut stmt_now_ns: Option<i128> = None;
-        for mut row in rows {
+        for (idx, mut row) in rows.into_iter().enumerate() {
+            if idx & 63 == 0 {
+                check_cancel()?;
+            }
             for col in &cols {
                 if strict_temporal
                     && let Some(cur) = row.get(&col.name)
@@ -1675,6 +1706,7 @@ impl StagedTableOverlay {
             next_rowid = next_rowid.saturating_add(1);
             prepared.push((auto_rowid, row));
         }
+        check_cancel()?;
         let pk_cols: Vec<String> = cols
             .iter()
             .filter(|c| c.primary_key)

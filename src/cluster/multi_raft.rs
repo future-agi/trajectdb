@@ -2039,6 +2039,9 @@ pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     ROUTED_REPLICATION_BARRIER_OP,
     EXECUTE_DDL_AT_OP,
     APPLY_LOCAL_HTTP_WRITE_AT_OP,
+    INGEST_SCORE_BATCH_EXT_OP,
+    APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP,
+    EXECUTE_DDL_EXT_SCORES_OP,
     ERASURE_HALT_CAPABILITY,
     MEDIA_IMAGE_OWNER_CAPABILITY,
     EDGE_SYNC_OWNER_CAPABILITY,
@@ -2077,6 +2080,498 @@ pub const EXECUTE_DDL_AT_OP: &str = "execute_ddl_at";
 /// `ApplyLocalHttpWrite` counterpart of [`EXECUTE_DDL_AT_OP`], for the same compaction
 /// statements sent as SQL through `POST /api/v1/query` or the ClickHouse `/` endpoint.
 pub const APPLY_LOCAL_HTTP_WRITE_AT_OP: &str = "apply_local_http_write_at";
+
+/// Capability-gated op for `IngestScoreBatch` entries carrying extended score source codes
+/// (`PROGRAMMATIC`, `RLVR`, `API`). Older replicas reject unknown ops rather than silently
+/// decoding them as `HEURISTIC`, and both coordinator routing and shard leaders enforce the
+/// mixed-version gate until every replica advertises support.
+pub const INGEST_SCORE_BATCH_EXT_OP: &str = "ingest_score_batch_ext";
+
+/// Capability-gated op for `ApplyLocalHttpWrite` entries carrying extended score source codes
+/// (`PROGRAMMATIC`, `RLVR`, `API`) via REST, SQL, or ClickHouse HTTP score writes.
+pub const APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP: &str = "apply_local_http_write_scores_ext";
+
+/// Capability-gated op for `ExecuteDdl` entries carrying extended score source codes
+/// (`PROGRAMMATIC`, `RLVR`, `API`) in SQL `INSERT INTO scores` statements.
+pub const EXECUTE_DDL_EXT_SCORES_OP: &str = "execute_ddl_scores_ext";
+
+fn score_obj_uses_extended_source(v: &JsonValue) -> bool {
+    ["source", "score_source", "eval_source"].iter().any(|k| {
+        v.get(k)
+            .and_then(JsonValue::as_str)
+            .and_then(|s| crate::model::eval::ScoreSource::from_str_strict(s).ok())
+            .is_some_and(|src| src.uses_extended_source_code())
+    })
+}
+
+fn score_json_value_uses_extended_source(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Array(arr) => arr.iter().any(score_obj_uses_extended_source),
+        JsonValue::Object(map) => {
+            if score_obj_uses_extended_source(v) {
+                return true;
+            }
+            if let Some(JsonValue::Array(arr)) = map.get("scores") {
+                return arr.iter().any(score_obj_uses_extended_source);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn score_json_uses_extended_source(raw: &str) -> bool {
+    // Only take the fast text-token skip when there are no JSON unicode escapes (`\uXXXX`)
+    // that could decode to `PROGRAMMATIC`, `RLVR`, or `API`.
+    if !raw.contains("\\u") && !raw.contains("\\U") && !contains_extended_score_source_token(raw) {
+        return false;
+    }
+    if let Ok(v) = json::parse(raw) {
+        return score_json_value_uses_extended_source(&v);
+    }
+    // NDJSON / JSONEachRow lines.
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .any(|l| {
+            json::parse(l)
+                .ok()
+                .is_some_and(|v| score_json_value_uses_extended_source(&v))
+        })
+}
+
+fn contains_extended_score_source_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let has_word = |needle: &[u8]| {
+        if bytes.len() < needle.len() {
+            return false;
+        }
+        for i in 0..=bytes.len() - needle.len() {
+            if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                let prev_ok = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let next_ok = i + needle.len() == bytes.len()
+                    || !(bytes[i + needle.len()].is_ascii_alphanumeric()
+                        || bytes[i + needle.len()] == b'_');
+                if prev_ok && next_ok {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    has_word(b"PROGRAMMATIC") || has_word(b"RLVR") || has_word(b"API")
+}
+
+fn is_extended_score_source_label(s: &str) -> bool {
+    crate::model::eval::ScoreSource::from_str_strict(s)
+        .ok()
+        .is_some_and(|src| src.uses_extended_source_code())
+}
+
+fn is_reserved_score_table_name(raw: &str) -> bool {
+    let bare = raw
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`' || c == '\'');
+    matches!(bare.to_ascii_lowercase().as_str(), "scores" | "annotations")
+}
+
+fn targets_builtin_scores_table(raw: &str, db: Option<&TrajectDb>) -> bool {
+    let bare = raw
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`' || c == '\'');
+    let low = bare.to_ascii_lowercase();
+    if matches!(low.as_str(), "scores" | "annotations") {
+        return true;
+    }
+    if !matches!(
+        low.as_str(),
+        "eval_results" | "tracer_eval_logger" | "tracer_eval_logger_v2" | "model_hub_score"
+    ) {
+        return false;
+    }
+    // Non-reserved score aliases (`eval_results`, `tracer_eval_logger*`, `model_hub_score`) can
+    // be shadowed by a user-created custom table or dictionary. Only treat them as built-in
+    // `scores` when `db` is present and confirms no custom table or dictionary shadows the name.
+    let Some(db_ref) = db else {
+        return false;
+    };
+    if db_ref.custom_tables().resolve_table_name(bare).is_some() {
+        return false;
+    }
+    if db_ref
+        .dictionaries()
+        .get_dictionary(bare)
+        .ok()
+        .flatten()
+        .is_some()
+        || db_ref
+            .dictionaries()
+            .get_dictionary(&low)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return false;
+    }
+    true
+}
+
+fn is_score_source_col_name(col: &str) -> bool {
+    let bare = col
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`' || c == '\'');
+    bare.eq_ignore_ascii_case("source")
+        || bare.eq_ignore_ascii_case("score_source")
+        || bare.eq_ignore_ascii_case("eval_source")
+}
+
+/// Constant-fold pure string expressions (`Literal`, `concat`, `upper`, `lower`, `trim`,
+/// `coalesce`, `ifnull`) so non-extended expressions like `upper('human')` or
+/// `coalesce(NULL, 'HUMAN')` resolve statically without false-positive `*_ext` classification,
+/// while `concat('RL', 'VR')` folds to `"RLVR"`.
+/// Returns:
+/// - `Some(Some(s))` when the expression statically evaluates to string `s`;
+/// - `Some(None)` when it statically evaluates to NULL or a non-string literal (e.g. `now()`, int);
+/// - `None` when it is genuinely dynamic (e.g. column reference, subquery, unknown function).
+fn eval_const_string_expr(expr: &crate::query::ast::Expr) -> Option<Option<String>> {
+    use crate::query::ast::{Expr, Literal};
+    match expr {
+        Expr::Literal(Literal::Str(s)) => Some(Some(s.clone())),
+        Expr::Literal(_) => Some(None),
+        Expr::Function { name, args } => {
+            let low = name.to_ascii_lowercase();
+            match low.as_str() {
+                "now" | "now64" | "current_timestamp" | "todate" | "todatetime"
+                | "tounixtimestamp" | "unixtimestamp" => Some(None),
+                "upper" | "ucase" if args.len() == 1 => {
+                    match eval_const_string_expr(&args[0])? {
+                        Some(s) => Some(Some(s.to_uppercase())),
+                        None => Some(None),
+                    }
+                }
+                "lower" | "lcase" if args.len() == 1 => {
+                    match eval_const_string_expr(&args[0])? {
+                        Some(s) => Some(Some(s.to_lowercase())),
+                        None => Some(None),
+                    }
+                }
+                "trim" | "btrim" if args.len() == 1 => {
+                    match eval_const_string_expr(&args[0])? {
+                        Some(s) => Some(Some(s.trim().to_string())),
+                        None => Some(None),
+                    }
+                }
+                "concat" => {
+                    let mut out = String::new();
+                    for a in args {
+                        match eval_const_string_expr(a)? {
+                            Some(s) => out.push_str(&s),
+                            None => return Some(None),
+                        }
+                    }
+                    Some(Some(out))
+                }
+                "coalesce" | "ifnull" => {
+                    for a in args {
+                        match eval_const_string_expr(a)? {
+                            Some(s) => return Some(Some(s)),
+                            None => continue,
+                        }
+                    }
+                    Some(None)
+                }
+                _ => None,
+            }
+        }
+        Expr::Cast { expr: inner, .. } => eval_const_string_expr(inner),
+        _ => None,
+    }
+}
+
+fn source_expr_uses_extended_score_source(expr: &crate::query::ast::Expr) -> bool {
+    match eval_const_string_expr(expr) {
+        Some(Some(s)) => is_extended_score_source_label(&s),
+        Some(None) => false,
+        // Genuinely dynamic expression on the `source` column (column reference, subquery,
+        // unknown function) can yield an extended score source at apply time.
+        None => true,
+    }
+}
+
+/// Skip leading whitespace and SQL comments (`-- ...` and `/* ... */`), returning the remaining
+/// slice.
+fn skip_sql_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = match rest.find('\n') {
+                Some(nl) => &rest[nl + 1..],
+                None => "",
+            };
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = match rest.find("*/") {
+                Some(end) => &rest[end + 2..],
+                None => "",
+            };
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Read one SQL identifier (quoted with `"..."` / `` `...` `` or bare ASCII ident), returning
+/// `(ident_without_quotes, rest)`.
+fn take_sql_ident(s: &str) -> Option<(String, &str)> {
+    let s = skip_sql_ws_and_comments(s);
+    let first = s.as_bytes().first().copied()?;
+    if first == b'"' || first == b'`' {
+        let q = first as char;
+        let rest = &s[1..];
+        let end = rest.find(q)?;
+        return Some((rest[..end].to_string(), &rest[end + 1..]));
+    }
+    let len = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if len == 0 {
+        return None;
+    }
+    Some((s[..len].to_string(), &s[len..]))
+}
+
+/// Fallback target-table + explicit column-list scanner used ONLY when `parse_query` fails on an
+/// `INSERT INTO` statement (e.g. `INSERT INTO scores (trace_id, name, source) SELECT ...` or
+/// unexpanded ClickHouse `{param:Type}` placeholders). Strictly requires an explicit `(col1, ...)`
+/// column list containing a `source` column AND either a `SELECT` source query, an unexpanded
+/// ClickHouse `{...}` placeholder, or an extended source token after the column list, so malformed
+/// or positional legacy SQL never receives a false-positive 503 `mixed_version_gate`.
+fn fallback_insert_targets_scores_with_source(sql: &str, db: Option<&TrajectDb>) -> bool {
+    let Some((kw1, rest)) = take_sql_ident(sql) else {
+        return false;
+    };
+    if !kw1.eq_ignore_ascii_case("INSERT") {
+        return false;
+    }
+    let Some((kw2, rest)) = take_sql_ident(rest) else {
+        return false;
+    };
+    if !kw2.eq_ignore_ascii_case("INTO") {
+        return false;
+    }
+    let Some((mut target, mut rest)) = take_sql_ident(rest) else {
+        return false;
+    };
+    let after_first = skip_sql_ws_and_comments(rest);
+    if let Some(after_dot) = after_first.strip_prefix('.') {
+        let Some((tbl, next_rest)) = take_sql_ident(after_dot) else {
+            return false;
+        };
+        target = tbl;
+        rest = next_rest;
+    }
+    if !targets_builtin_scores_table(&target, db) {
+        return false;
+    }
+    let mut rest = skip_sql_ws_and_comments(rest);
+    if let Some((kw, after_kw)) = take_sql_ident(rest)
+        && kw.eq_ignore_ascii_case("BRANCH")
+    {
+        let after_kw = skip_sql_ws_and_comments(after_kw);
+        if let Some(q) = after_kw.strip_prefix('\'') {
+            if let Some(end) = q.find('\'') {
+                rest = skip_sql_ws_and_comments(&q[end + 1..]);
+            }
+        } else if let Some((_, after_b)) = take_sql_ident(after_kw) {
+            rest = skip_sql_ws_and_comments(after_b);
+        }
+    }
+    let Some(mut cols_rest) = rest.strip_prefix('(') else {
+        return false;
+    };
+    let mut saw_source = false;
+    loop {
+        cols_rest = skip_sql_ws_and_comments(cols_rest);
+        if let Some(after_close) = cols_rest.strip_prefix(')') {
+            cols_rest = after_close;
+            break;
+        }
+        let Some((col, next)) = take_sql_ident(cols_rest) else {
+            return false;
+        };
+        if is_score_source_col_name(&col) {
+            saw_source = true;
+        }
+        cols_rest = skip_sql_ws_and_comments(next);
+        if let Some(after_comma) = cols_rest.strip_prefix(',') {
+            cols_rest = after_comma;
+        } else if let Some(after_close) = cols_rest.strip_prefix(')') {
+            cols_rest = after_close;
+            break;
+        } else {
+            return false;
+        }
+    }
+    if !saw_source {
+        return false;
+    }
+    let tail = skip_sql_ws_and_comments(cols_rest);
+    if let Some((kw, _)) = take_sql_ident(tail)
+        && kw.eq_ignore_ascii_case("SELECT")
+    {
+        return true;
+    }
+    tail.contains('{') || contains_extended_score_source_token(tail)
+}
+
+/// 0-based position of `source` in ClickHouse/TrajectDB's default positional `scores` insert
+/// column order (`score_id, trace_id, span_id, name, value_num, value_bool, value_cat, source,
+/// evaluator_version, rationale, created_ns`).
+const SCORE_POSITIONAL_SOURCE_COL_INDEX: usize = 7;
+
+fn sql_writes_extended_score_source(sql: &str, db: Option<&TrajectDb>) -> bool {
+    use crate::query::ast::Statement;
+    use crate::query::lexer::SqlDialect;
+    let parsed = crate::query::parser::parse_query(sql)
+        .or_else(|_| crate::query::parser::parse_query_with_dialect(sql, SqlDialect::ClickHouse));
+    match parsed {
+        Ok(Statement::InsertInto {
+            table,
+            columns,
+            values,
+            ..
+        }) => {
+            if !targets_builtin_scores_table(&table, db) {
+                return false;
+            }
+            if !columns.is_empty() {
+                let source_indices: Vec<usize> = columns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, c)| is_score_source_col_name(c).then_some(idx))
+                    .collect();
+                if source_indices.is_empty() {
+                    return false;
+                }
+                return values.iter().any(|row| {
+                    source_indices
+                        .iter()
+                        .filter_map(|&idx| row.get(idx))
+                        .any(source_expr_uses_extended_score_source)
+                });
+            }
+            // Positional `INSERT INTO scores VALUES (...)`: inspect ONLY the positional `source`
+            // column (`SCORE_POSITIONAL_SOURCE_COL_INDEX`) so non-source values such as a score
+            // named `'API'` or a comment `'api'` never trigger a false-positive 503 at level 1.
+            values.iter().any(|row| {
+                row.get(SCORE_POSITIONAL_SOURCE_COL_INDEX)
+                    .is_some_and(source_expr_uses_extended_score_source)
+            })
+        }
+        Ok(Statement::UpdateTable {
+            table, assignments, ..
+        }) => {
+            if !targets_builtin_scores_table(&table, db) {
+                return false;
+            }
+            assignments
+                .iter()
+                .any(|(col, expr)| is_score_source_col_name(col) && source_expr_uses_extended_score_source(expr))
+        }
+        Ok(_) => false,
+        Err(_) => fallback_insert_targets_scores_with_source(sql, db),
+    }
+}
+
+fn local_http_write_uses_extended_score_source(
+    path: &str,
+    query: &str,
+    headers: &BTreeMap<String, String>,
+    body_b64: &str,
+    db: Option<&TrajectDb>,
+) -> bool {
+    let raw_bytes = if body_b64.is_empty() {
+        Vec::new()
+    } else {
+        match crate::codec::base64::base64_decode_bounded(
+            body_b64,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        ) {
+            Ok(b) => b,
+            Err(_) => return false,
+        }
+    };
+    let decoded_bytes = match headers.get("content-encoding") {
+        Some(ce) if !ce.trim().is_empty() => {
+            crate::server::http::decompress_http_request_body(
+                &raw_bytes,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .unwrap_or(raw_bytes)
+        }
+        _ => raw_bytes,
+    };
+    let body_str = std::str::from_utf8(&decoded_bytes).unwrap_or("");
+    let clean_path = path.trim_end_matches('/');
+    if clean_path == "/api/v1/scores" || clean_path == "/api/v1/scores/batch" {
+        return score_json_uses_extended_source(body_str);
+    }
+    if clean_path == "/api/v1/query" || clean_path == "/api/v1/sql" {
+        if let Ok(JsonValue::Object(m)) = json::parse(body_str)
+            && let Some(q) = m.get("query").or_else(|| m.get("sql")).and_then(JsonValue::as_str)
+        {
+            return sql_writes_extended_score_source(q, db);
+        }
+        if !body_str.trim().is_empty() {
+            return sql_writes_extended_score_source(body_str, db);
+        }
+        if let Some(q) = crate::server::routes::parse_query_param(query, "query") {
+            return sql_writes_extended_score_source(&q, db);
+        }
+        return false;
+    }
+    if clean_path.is_empty() || clean_path == "/clickhouse" {
+        let q_param = crate::server::routes::parse_query_param(query, "query").unwrap_or_default();
+        if let Some(uses_ext) =
+            crate::server::routes::clickhouse_http_insert_scores_uses_extended_source(
+                db,
+                &q_param,
+                &decoded_bytes,
+            )
+        {
+            return uses_ext;
+        }
+        let req = crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            headers: headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            body: decoded_bytes,
+        };
+        if let Some((raw_sql, prepared_sql)) =
+            crate::server::routes::clickhouse_http_request_sql(&req)
+        {
+            return sql_writes_extended_score_source(
+                prepared_sql.as_deref().unwrap_or(&raw_sql),
+                db,
+            );
+        }
+    }
+    let _ = is_reserved_score_table_name;
+    false
+}
 
 /// Replicated-entry feature: span batches whose input messages carry GenAI `parts`.
 ///
@@ -2681,15 +3176,47 @@ pub enum MultiRaftCmd {
 }
 
 impl MultiRaftCmd {
-    /// Wire op name for this command variant.
+    /// Wire op name for this command variant (without local DB schema lookup).
     pub fn op_name(&self) -> &'static str {
+        self.op_name_for_db(None)
+    }
+
+    /// Wire op name resolved with an optional local [`TrajectDb`] so non-reserved score aliases
+    /// (`eval_results`, `tracer_eval_logger`, `tracer_eval_logger_v2`, `model_hub_score`) are only
+    /// classified as extended score writes when no user-created custom table or dictionary shadows
+    /// that name.
+    pub fn op_name_for_db(&self, db: Option<&TrajectDb>) -> &'static str {
         match self {
             Self::IngestSpanBatch { .. } => "ingest_span_batch",
-            Self::IngestScoreBatch { .. } => "ingest_score_batch",
-            Self::ExecuteDdl { .. } => "execute_ddl",
+            Self::IngestScoreBatch { scores_json, .. } => {
+                if score_json_uses_extended_source(scores_json) {
+                    INGEST_SCORE_BATCH_EXT_OP
+                } else {
+                    "ingest_score_batch"
+                }
+            }
+            Self::ExecuteDdl { sql, .. } => {
+                if sql_writes_extended_score_source(sql, db) {
+                    EXECUTE_DDL_EXT_SCORES_OP
+                } else {
+                    "execute_ddl"
+                }
+            }
             Self::InsertCustomRows { .. } => "insert_custom_rows",
             Self::DeleteByFilter { .. } => "delete_by_filter",
-            Self::ApplyLocalHttpWrite { .. } => "apply_local_http_write",
+            Self::ApplyLocalHttpWrite {
+                path,
+                query,
+                headers,
+                body_b64,
+                ..
+            } => {
+                if local_http_write_uses_extended_score_source(path, query, headers, body_b64, db) {
+                    APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP
+                } else {
+                    "apply_local_http_write"
+                }
+            }
             Self::EpochFence { .. } => "epoch_fence",
             Self::Noop => "noop",
             Self::ActivateFeature { .. } => "activate_feature",
@@ -3004,7 +3531,7 @@ impl MultiRaftCmd {
                 caller_role,
                 tenant_scope,
             } => {
-                m.insert("op".into(), JsonValue::String("ingest_score_batch".into()));
+                m.insert("op".into(), JsonValue::String(self.op_name().into()));
                 m.insert("fencing_term".into(), JsonValue::Int(*fencing_term as i64));
                 m.insert("scores_json".into(), JsonValue::String(scores_json.clone()));
                 if let Some(r) = caller_role {
@@ -3019,7 +3546,7 @@ impl MultiRaftCmd {
                 sql,
                 caller_role,
             } => {
-                m.insert("op".into(), JsonValue::String("execute_ddl".into()));
+                m.insert("op".into(), JsonValue::String(self.op_name().into()));
                 m.insert("fencing_term".into(), JsonValue::Int(*fencing_term as i64));
                 m.insert("sql".into(), JsonValue::String(sql.clone()));
                 if let Some(r) = caller_role {
@@ -3070,7 +3597,7 @@ impl MultiRaftCmd {
             } => {
                 m.insert(
                     "op".into(),
-                    JsonValue::String("apply_local_http_write".into()),
+                    JsonValue::String(self.op_name().into()),
                 );
                 m.insert("fencing_term".into(), JsonValue::Int(*fencing_term as i64));
                 m.insert("method".into(), JsonValue::String(method.clone()));
@@ -3140,7 +3667,7 @@ impl MultiRaftCmd {
                     omitted_start_hints,
                 })
             }
-            "ingest_score_batch" => {
+            "ingest_score_batch" | INGEST_SCORE_BATCH_EXT_OP => {
                 let fencing_term = v.get("fencing_term").and_then(|x| x.as_u64()).unwrap_or(0);
                 let scores_json = v
                     .get("scores_json")
@@ -3166,7 +3693,7 @@ impl MultiRaftCmd {
                 })
             }
             // The stamped op decodes to the same command; only `decode_log_entry` reports it.
-            "execute_ddl" | EXECUTE_DDL_AT_OP => {
+            "execute_ddl" | EXECUTE_DDL_AT_OP | EXECUTE_DDL_EXT_SCORES_OP => {
                 let fencing_term = v.get("fencing_term").and_then(|x| x.as_u64()).unwrap_or(0);
                 let sql = v
                     .get("sql")
@@ -3234,7 +3761,9 @@ impl MultiRaftCmd {
                     user_id,
                 })
             }
-            "apply_local_http_write" | APPLY_LOCAL_HTTP_WRITE_AT_OP => {
+            "apply_local_http_write"
+            | APPLY_LOCAL_HTTP_WRITE_AT_OP
+            | APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP => {
                 let fencing_term = v.get("fencing_term").and_then(|x| x.as_u64()).unwrap_or(0);
                 let method = v
                     .get("method")
@@ -13551,10 +14080,26 @@ impl ShardRaftGroup {
             }
             // Runs before `rt.node.propose`: a refusal here was never appended, which is what lets
             // the propose RPC tag it `"processed": false`.
-            if let Err(reason) = Self::check_all_peers_support_op_locked(&rt, cmd.op_name()) {
+            let effective_op = cmd.op_name_for_db(Some(&self.db));
+            if let Err(reason) = Self::check_all_peers_support_op_locked(&rt, effective_op) {
                 return Err(mixed_version_gate_error(format!(
                     "shard {} {MIXED_VERSION_GATE_MSG}: {reason}",
                     self.shard_id
+                )));
+            }
+            if matches!(
+                effective_op,
+                INGEST_SCORE_BATCH_EXT_OP
+                    | APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP
+                    | EXECUTE_DDL_EXT_SCORES_OP
+            ) && rt.active_apply_level
+                < crate::cluster::apply_level::LEVEL_EXTENDED_SCORE_SOURCES
+            {
+                return Err(mixed_version_gate_error(format!(
+                    "shard {} {MIXED_VERSION_GATE_MSG}: extended score sources require apply level {} (shard is at level {})",
+                    self.shard_id,
+                    crate::cluster::apply_level::LEVEL_EXTENDED_SCORE_SOURCES,
+                    rt.active_apply_level
                 )));
             }
             // A compaction statement gets the stamped op only once every reachable replica
@@ -61828,6 +62373,575 @@ mod routed_replication_tests {
             n.stop();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extended_score_sources_mixed_version_gate_and_post_upgrade_replication() {
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use crate::model::ids::TraceId;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = temp_dir("ext_score_sources_gate");
+        let legacy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let legacy_addr = legacy_listener.local_addr().unwrap().to_string();
+        let stop_legacy = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop_legacy.clone();
+        let _ = legacy_listener.set_nonblocking(true);
+        // Legacy replica 3 advertises baseline ops + `apply_local_http_write`, but NOT the
+        // extended score source ops (`ingest_score_batch_ext` / `apply_local_http_write_scores_ext`).
+        let legacy_thread = std::thread::spawn(move || {
+            let legacy_ops = r#"["ingest_span_batch","ingest_score_batch","execute_ddl","insert_custom_rows","delete_by_filter","apply_local_http_write","epoch_fence","noop"]"#;
+            while !stop_bg.load(Ordering::Acquire) {
+                match legacy_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req_str.contains("/status") {
+                            format!(
+                                r#"{{"shard_id":0,"node_id":3,"role":"FOLLOWER","current_term":1,"commit_index":0,"last_applied":0,"snapshot_index":0,"log_len":0,"fencing_term":1,"highest_observed_term":1,"total_spans":0,"apply_error_count":0,"protocol_version":3,"supported_ops":{legacy_ops}}}"#
+                            )
+                        } else if req_str.contains("/request_vote") {
+                            format!(r#"{{"term":1,"vote_granted":true,"protocol_version":3,"supported_ops":{legacy_ops}}}"#)
+                        } else {
+                            format!(r#"{{"term":1,"success":true,"match_index":0,"protocol_version":3,"supported_ops":{legacy_ops}}}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let p1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = p1.local_addr().unwrap().to_string();
+        drop(p1);
+        let p2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = p2.local_addr().unwrap().to_string();
+        drop(p2);
+
+        let mut all_peers = HashMap::new();
+        all_peers.insert(1u64, addr1.clone());
+        all_peers.insert(2u64, addr2.clone());
+        all_peers.insert(3u64, legacy_addr.clone());
+
+        let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db1"))).unwrap());
+        let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db2"))).unwrap());
+        let n1 =
+            MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(1, &addr1, dir.join("n1")))
+                .unwrap();
+        let n2 =
+            MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(2, &addr2, dir.join("n2")))
+                .unwrap();
+
+        let mut peers1 = all_peers.clone();
+        peers1.remove(&1);
+        let g1 = n1.add_shard(0, peers1, db1.clone(), None).unwrap();
+        let mut peers2 = all_peers.clone();
+        peers2.remove(&2);
+        let g2 = n2.add_shard(0, peers2, db2.clone(), None).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if g1.status().unwrap().role == RaftRole::Leader
+                || g2.status().unwrap().role == RaftRole::Leader
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let leader_group = if g1.status().unwrap().role == RaftRole::Leader {
+            g1.clone()
+        } else {
+            g2.clone()
+        };
+        assert_eq!(leader_group.status().unwrap().role, RaftRole::Leader);
+        std::thread::sleep(Duration::from_millis(250));
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![
+                ShardReplicaEndpoint::new(1, 0, &addr1, &addr1),
+                ShardReplicaEndpoint::new(2, 0, &addr2, &addr2),
+                ShardReplicaEndpoint::new(3, 0, &legacy_addr, &legacy_addr),
+            ],
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "");
+
+        let tid = TraceId(0xBEEFu128.to_be_bytes());
+        let make_score = |name: &str, src: ScoreSource| EvalScore {
+            score_id: format!("sc_{name}"),
+            trace_id: tid,
+            span_id: None,
+            name: name.into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: src,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_700_000_000_000_000_000,
+            version_ns: 1_700_000_000_000_000_000,
+        };
+
+        // 1. Legacy score source AND unrelated non-scores writes (including custom tables named
+        //    after non-reserved score aliases like `eval_results`, positional `INSERT INTO scores`
+        //    with `now()`, `upper('human')`, and `POST /api/v1/query?client=api`) continue to
+        //    replicate cleanly during rolling upgrade (zero false-positive 503s).
+        let legacy_cmd = MultiRaftCmd::from_scores(0, &[make_score("human", ScoreSource::Human)]);
+        assert_eq!(legacy_cmd.op_name(), "ingest_score_batch");
+        router
+            .propose_cmd_with_failover(0, &legacy_cmd, None, Duration::from_secs(5))
+            .expect("legacy score write must succeed in mixed-version group");
+
+        let create_daily = MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE scores_daily (d String, cnt Int64) ENGINE = MergeTree ORDER BY d".into(),
+            None,
+        );
+        assert_eq!(create_daily.op_name(), "execute_ddl");
+        router
+            .propose_cmd_with_failover(0, &create_daily, None, Duration::from_secs(5))
+            .expect("CREATE TABLE scores_daily must succeed in mixed-version group");
+
+        let insert_daily = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores_daily VALUES ('2026-01-01', 1)".into(),
+            None,
+        );
+        assert_eq!(insert_daily.op_name(), "execute_ddl");
+        router
+            .propose_cmd_with_failover(0, &insert_daily, None, Duration::from_secs(5))
+            .expect("INSERT INTO scores_daily must succeed in mixed-version group");
+
+        // Custom table named `eval_results` (non-reserved score alias): inserting rows carrying
+        // `source='API'` must NOT be misclassified as built-in `scores` or refused with 503!
+        let create_ct_eval = MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE eval_results (id Int64, source String) ENGINE = MergeTree ORDER BY id"
+                .into(),
+            None,
+        );
+        router
+            .propose_cmd_with_failover(0, &create_ct_eval, None, Duration::from_secs(5))
+            .expect("CREATE TABLE eval_results must succeed in mixed-version group");
+        let insert_ct_eval = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO eval_results (id, source) VALUES (1, 'API')".into(),
+            None,
+        );
+        assert_eq!(insert_ct_eval.op_name(), "execute_ddl");
+        router
+            .propose_cmd_with_failover(0, &insert_ct_eval, None, Duration::from_secs(5))
+            .expect("INSERT INTO custom table eval_results with source='API' must succeed at level 1");
+        router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/".into(),
+                "query=INSERT%20INTO%20eval_results%20FORMAT%20JSONEachRow".into(),
+                br#"{"id":2,"source":"API"}"#,
+                BTreeMap::new(),
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("ClickHouse HTTP INSERT INTO custom table eval_results must succeed at level 1");
+
+        router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                "client=api".into(),
+                br#"{"query":"INSERT INTO scores_daily VALUES ('2026-01-02', 2)"}"#,
+                BTreeMap::new(),
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("POST /api/v1/query?client=api must succeed in mixed-version group");
+
+        // 2. Extended score sources via IngestScoreBatch AND ApplyLocalHttpWrite (REST + SQL)
+        //    must be refused with mixed_version_gate until every replica upgrades.
+        for src in [ScoreSource::Programmatic, ScoreSource::Rlvr, ScoreSource::Api] {
+            let ext_batch = MultiRaftCmd::from_scores(0, &[make_score(src.as_str(), src)]);
+            assert_eq!(ext_batch.op_name(), INGEST_SCORE_BATCH_EXT_OP);
+            let err = router
+                .propose_cmd_with_failover(0, &ext_batch, None, Duration::from_secs(5))
+                .expect_err("extended IngestScoreBatch must be refused in mixed-version group");
+            assert!(
+                matches!(err, DbError::Unavailable { reason: MIXED_VERSION_GATE_REASON, .. }),
+                "expected mixed_version_gate for {src:?}, got {err:?}"
+            );
+            assert_eq!(err.http_status(), 503);
+
+            let http_body = format!(
+                "{{\"trace_id\":\"{}\",\"name\":\"http_{}\",\"value_num\":0.9,\"source\":\"{}\"}}",
+                tid.to_hex(),
+                src.as_str(),
+                src.as_str()
+            );
+            let http_err = router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/scores".into(),
+                    String::new(),
+                    http_body.as_bytes(),
+                    BTreeMap::new(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .expect_err("extended ApplyLocalHttpWrite must be refused in mixed-version group");
+            assert!(
+                matches!(http_err, DbError::Unavailable { reason: MIXED_VERSION_GATE_REASON, .. }),
+                "expected mixed_version_gate for HTTP {src:?}, got {http_err:?}"
+            );
+            assert_eq!(http_err.http_status(), 503);
+
+            let sql_body = format!(
+                "{{\"query\":\"INSERT INTO scores (trace_id, name, value_num, source) VALUES ('{}', 'sql_{}', 0.8, '{}')\"}}",
+                tid.to_hex(),
+                src.as_str(),
+                src.as_str()
+            );
+            let sql_err = router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/query".into(),
+                    String::new(),
+                    sql_body.as_bytes(),
+                    BTreeMap::new(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .expect_err("extended SQL score write must be refused in mixed-version group");
+            assert!(
+                matches!(sql_err, DbError::Unavailable { reason: MIXED_VERSION_GATE_REASON, .. }),
+                "expected mixed_version_gate for SQL {src:?}, got {sql_err:?}"
+            );
+        }
+
+        // Stop legacy mock node 3 and start upgraded real replica 3 at the same address.
+        stop_legacy.store(true, Ordering::SeqCst);
+        let _ = legacy_thread.join();
+
+        let db3 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db3"))).unwrap());
+        let n3 =
+            MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(3, &legacy_addr, dir.join("n3")))
+                .unwrap();
+        let mut peers3 = all_peers.clone();
+        peers3.remove(&3);
+        let g3 = n3.add_shard(0, peers3, db3.clone(), None).unwrap();
+
+        // Wait until router + leader observe upgraded capabilities from replica 3 and commit.
+        let upgrade_deadline = Instant::now() + Duration::from_secs(12);
+        let batch_all = MultiRaftCmd::from_scores(
+            0,
+            &[
+                make_score("prog", ScoreSource::Programmatic),
+                make_score("rlvr", ScoreSource::Rlvr),
+                make_score("api", ScoreSource::Api),
+            ],
+        );
+        let mut committed = false;
+        while Instant::now() < upgrade_deadline {
+            if let Ok(st) = router.transport.send_status(&legacy_addr, 0) {
+                router
+                    .tracker
+                    .update_replica_supported_ops(0, &legacy_addr, status_gate_ops(&st));
+            }
+            if router
+                .propose_cmd_with_failover(0, &batch_all, None, Duration::from_secs(3))
+                .is_ok()
+            {
+                committed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            committed,
+            "extended score write must commit once all 3 replicas are upgraded"
+        );
+
+        // Wait for all 3 replicas to apply and verify every replica stores identical labels.
+        let apply_deadline = Instant::now() + Duration::from_secs(8);
+        for (idx, replica_db) in [&db1, &db2, &db3].into_iter().enumerate() {
+            loop {
+                let res = replica_db
+                    .query(&format!(
+                        "SELECT name, source FROM scores WHERE trace_id = '{}' ORDER BY name",
+                        tid.to_hex()
+                    ))
+                    .unwrap();
+                if res.rows.len() >= 4 || Instant::now() >= apply_deadline {
+                    let map: BTreeMap<String, String> = res
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            (
+                                r[0].as_str().unwrap().to_string(),
+                                r[1].as_str().unwrap().to_string(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        map.get("prog").map(String::as_str),
+                        Some("PROGRAMMATIC"),
+                        "replica {idx}: {map:?}"
+                    );
+                    assert_eq!(
+                        map.get("rlvr").map(String::as_str),
+                        Some("RLVR"),
+                        "replica {idx}: {map:?}"
+                    );
+                    assert_eq!(
+                        map.get("api").map(String::as_str),
+                        Some("API"),
+                        "replica {idx}: {map:?}"
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+
+        drop(g1);
+        drop(g2);
+        drop(g3);
+        n1.stop();
+        n2.stop();
+        n3.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extended_score_source_classifier_catches_escapes_params_and_dynamic_sql() {
+        // 1. JSON unicode escapes (`\u0050ROGRAMMATIC`) must classify as extended op.
+        let esc_json = r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"e","value_num":1.0,"source":"\u0050ROGRAMMATIC"}"#;
+        assert!(score_json_uses_extended_source(esc_json));
+        let http_esc = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/scores".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(esc_json.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        assert_eq!(http_esc.op_name(), APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP);
+
+        // 2. ClickHouse query parameter `param_s=PROGRAMMATIC` must classify as extended op.
+        let ch_param = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20scores%20(trace_id,name,source)%20VALUES%20('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','p',{s:String})&param_s=PROGRAMMATIC".into(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        assert_eq!(ch_param.op_name(), APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP);
+
+        // 3. Dynamic SQL (`concat('RL','VR')` and `INSERT INTO scores SELECT ...`) must classify as extended op.
+        let concat_ddl = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, name, source) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'c', concat('RL','VR'))".into(),
+            None,
+        );
+        assert_eq!(concat_ddl.op_name(), EXECUTE_DDL_EXT_SCORES_OP);
+        let ins_sel_ddl = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, name, source) SELECT trace_id, name, src FROM staging_scores".into(),
+            None,
+        );
+        assert_eq!(ins_sel_ddl.op_name(), EXECUTE_DDL_EXT_SCORES_OP);
+
+        // 4. Positive controls & zero-false-positive negative tests: ordinary writes must keep
+        //    legacy op names (`execute_ddl` / `apply_local_http_write`) so rolling upgrades and
+        //    level-1 shards NEVER refuse them with 503 `mixed_version_gate`.
+        let legacy_ddl = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, name, value_num, source) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'h', 1.0, 'HUMAN')".into(),
+            None,
+        );
+        assert_eq!(legacy_ddl.op_name(), "execute_ddl");
+
+        let archive_from_eval = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO archive SELECT * FROM eval_results".into(),
+            None,
+        );
+        assert_eq!(
+            archive_from_eval.op_name(),
+            "execute_ddl",
+            "INSERT INTO archive SELECT * FROM eval_results must stay on execute_ddl"
+        );
+
+        let scores_daily = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores_daily VALUES (toDate(now()), 1)".into(),
+            None,
+        );
+        assert_eq!(
+            scores_daily.op_name(),
+            "execute_ddl",
+            "INSERT INTO scores_daily must stay on execute_ddl"
+        );
+
+        let score_name_api = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, name, value_num) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'API latency', 1.0)".into(),
+            None,
+        );
+        assert_eq!(
+            score_name_api.op_name(),
+            "execute_ddl",
+            "scores INSERT omitting source column must stay on execute_ddl even if name mentions API"
+        );
+
+        let positional_name_api = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'API', 0.5, 'HUMAN')".into(),
+            None,
+        );
+        assert_eq!(
+            positional_name_api.op_name(),
+            "execute_ddl",
+            "positional scores INSERT with 'API' in non-source position must stay on execute_ddl"
+        );
+
+        let positional_short_api = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'api', 0.5)".into(),
+            None,
+        );
+        assert_eq!(
+            positional_short_api.op_name(),
+            "execute_ddl",
+            "short positional scores INSERT with 'api' name must stay on execute_ddl"
+        );
+
+        let positional_ext_source = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('s1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, 'acc', 0.5, true, '', 'API', 'v1', 'ok', 1)".into(),
+            None,
+        );
+        assert_eq!(
+            positional_ext_source.op_name(),
+            EXECUTE_DDL_EXT_SCORES_OP,
+            "positional scores INSERT with extended source at index 7 must classify as ext op"
+        );
+
+        let malformed_legacy_source = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, source) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'HUMAN'".into(),
+            None,
+        );
+        assert_eq!(
+            malformed_legacy_source.op_name(),
+            "execute_ddl",
+            "malformed SQL with legacy source must stay on execute_ddl so parse error surfaces"
+        );
+
+        let malformed_positional_api = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'API'".into(),
+            None,
+        );
+        assert_eq!(
+            malformed_positional_api.op_name(),
+            "execute_ddl",
+            "malformed positional SQL without column list must stay on execute_ddl"
+        );
+
+        let http_query_client_api = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: "client=api".into(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"INSERT INTO scores_daily VALUES (toDate(now()), 1)"}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        assert_eq!(
+            http_query_client_api.op_name(),
+            "apply_local_http_write",
+            "POST /api/v1/query?client=api must stay on apply_local_http_write"
+        );
+
+        let ch_param_human = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20scores%20(trace_id,name,source)%20VALUES%20('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','p',{s:String})&param_s=HUMAN".into(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        assert_eq!(
+            ch_param_human.op_name(),
+            "apply_local_http_write",
+            "ClickHouse param_s=HUMAN must stay on apply_local_http_write"
+        );
+
+        let pos_now = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'n', 0.5, now())"
+                .into(),
+            None,
+        );
+        assert_eq!(
+            pos_now.op_name(),
+            "execute_ddl",
+            "positional INSERT INTO scores with now() must stay on execute_ddl"
+        );
+
+        let upper_human = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, name, source) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'n', upper('human'))"
+                .into(),
+            None,
+        );
+        assert_eq!(
+            upper_human.op_name(),
+            "execute_ddl",
+            "upper('human') must fold statically and stay on execute_ddl"
+        );
+
+        let coalesce_human = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, name, source) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'n', coalesce(NULL, 'HUMAN'))"
+                .into(),
+            None,
+        );
+        assert_eq!(
+            coalesce_human.op_name(),
+            "execute_ddl",
+            "coalesce(NULL, 'HUMAN') must fold statically and stay on execute_ddl"
+        );
     }
 
     #[test]

@@ -2506,6 +2506,7 @@ fn flatten_typed(
     let scalar = match val {
         JsonValue::Null => None,
         JsonValue::Int(i) => Some(TypedVal::Int(*i)),
+        JsonValue::UInt(u) => Some(TypedVal::Str(u.to_string())),
         JsonValue::Float(f) => Some(TypedVal::Float(*f)),
         JsonValue::Bool(b) => Some(TypedVal::Bool(*b)),
         JsonValue::String(s) => {

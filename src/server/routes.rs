@@ -7948,6 +7948,7 @@ fn infer_clickhouse_col_type(rows: &[Vec<JsonValue>], col_idx: usize) -> &'stati
             match v {
                 JsonValue::Null => continue,
                 JsonValue::Int(_) => return "Int64",
+                JsonValue::UInt(_) => return "UInt64",
                 JsonValue::Float(_) => return "Float64",
                 JsonValue::Bool(_) => return "Bool",
                 JsonValue::Array(_) => return "Array(String)",
@@ -10031,6 +10032,65 @@ pub(crate) fn clickhouse_http_insert_readonly_info(
     Some((fmt, parsed.readonly_setting))
 }
 
+/// If `(q_param, body_bytes)` is a ClickHouse `INSERT ... FORMAT Native|JSONEachRow` request,
+/// return `Some(uses_extended_score_source)` by resolving the exact target table (respecting
+/// user-created custom tables on `db` when provided, and only matching reserved `"scores"` /
+/// `"annotations"` when `db` is `None`) and inspecting ONLY the `"source"` / `"score_source"` /
+/// `"eval_source"` column values (including decoded Native blocks).
+pub(crate) fn clickhouse_http_insert_scores_uses_extended_source(
+    db: Option<&TrajectDb>,
+    q_param: &str,
+    body_bytes: &[u8],
+) -> Option<bool> {
+    let parsed = parse_clickhouse_http_insert(q_param, body_bytes)?;
+    let targets_scores = match db {
+        Some(db_ref) => matches!(
+            resolve_clickhouse_http_insert_target(db_ref, &parsed.target, &parsed.table_name).0,
+            Some(ClickHouseHttpInsertTarget::Scores)
+        ),
+        None => matches!(parsed.target.as_str(), "scores" | "annotations"),
+    };
+    if !targets_scores {
+        return Some(false);
+    }
+    let row_has_ext_source = |row: &BTreeMap<String, JsonValue>| {
+        ["source", "score_source", "eval_source"].iter().any(|k| {
+            row.get(*k)
+                .and_then(JsonValue::as_str)
+                .and_then(|s| crate::model::eval::ScoreSource::from_str_strict(s).ok())
+                .is_some_and(|src| src.uses_extended_source_code())
+        })
+    };
+    match parsed.format {
+        ClickHouseHttpInsertFormat::Native => {
+            let Ok((decoded_cols, mut decoded_rows)) =
+                crate::server::clickhouse_tcp::decode_http_native_blocks(parsed.payload_bytes)
+            else {
+                return Some(false);
+            };
+            remap_native_rows_to_explicit_cols(
+                &decoded_cols,
+                &parsed.explicit_cols,
+                &mut decoded_rows,
+            );
+            Some(decoded_rows.iter().any(row_has_ext_source))
+        }
+        ClickHouseHttpInsertFormat::JsonEachRow => {
+            let mut text = String::new();
+            if let Some(inline) = parsed.inline_ndjson {
+                text.push_str(&inline);
+                text.push('\n');
+            }
+            if let Ok(body_str) = std::str::from_utf8(parsed.payload_bytes) {
+                text.push_str(body_str);
+            }
+            Some(crate::cluster::multi_raft::score_json_uses_extended_source(
+                &text,
+            ))
+        }
+    }
+}
+
 /// The SQL text of a ClickHouse `POST /` request: the `query` parameter, then a space and the
 /// trimmed body when the body is not blank (the body alone when there is no parameter).
 fn join_clickhouse_http_sql(q_param: String, body_str: &str) -> String {
@@ -11873,6 +11933,7 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                     Some(date) => escape_clickhouse_tsv(&date),
                     None => i.to_string(),
                 },
+                JsonValue::UInt(u) => u.to_string(),
                 JsonValue::Float(f) => format!("{f}"),
                 JsonValue::Bool(b) => {
                     if col_types.get(idx).is_some_and(|t| {
@@ -11884,8 +11945,17 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                         b.to_string()
                     }
                 }
-                other => {
-                    escape_clickhouse_tsv(&sanitize_public_json(other).to_canonical_string())
+                JsonValue::Array(_) | JsonValue::Object(_) => {
+                    let sanitized = sanitize_public_json(v);
+                    let col_ty = col_types.get(idx).map(String::as_str);
+                    if crate::server::ch_http_format::is_composite_col_type(col_ty) {
+                        crate::server::ch_http_format::format_clickhouse_composite_text(
+                            sanitized.as_ref(),
+                            col_ty,
+                        )
+                    } else {
+                        escape_clickhouse_tsv(&sanitized.to_canonical_string())
+                    }
                 }
             })
             .collect();
@@ -13854,11 +13924,9 @@ fn handle_clickhouse_http(
                     &r.iter()
                         .enumerate()
                         .map(|(idx, v)| {
-                            let cell = format_ch_http_json_cell(
-                                v,
-                                ch_col_types.get(idx).map(String::as_str),
-                            );
-                            crate::security::escape_csv_cell(&cell)
+                            let col_ty = ch_col_types.get(idx).map(String::as_str);
+                            let cell = format_ch_http_json_cell(v, col_ty);
+                            crate::server::ch_http_format::escape_clickhouse_csv_cell(&cell, col_ty)
                         })
                         .collect::<Vec<_>>()
                         .join(","),

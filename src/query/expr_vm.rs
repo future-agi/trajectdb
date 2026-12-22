@@ -368,6 +368,7 @@ impl<'a> Compiler<'a> {
                         is_untyped_null: false,
                     })
                 }
+                Literal::UInt(_) => None,
                 Literal::Bool(v) => {
                     let dst = self.alloc_reg(VmType::Bool)?;
                     self.emit(VmOp::LoadConstBool { val: *v, dst })?;

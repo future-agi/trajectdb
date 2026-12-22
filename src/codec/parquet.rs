@@ -194,7 +194,9 @@ pub fn infer_parquet_schema(columns: &[String], rows: &[Vec<JsonValue>]) -> Vec<
                         JsonValue::Int(_) => has_int = true,
                         JsonValue::Float(_) => has_float = true,
                         JsonValue::Bool(_) => has_bool = true,
-                        JsonValue::String(_) | JsonValue::Object(_) => has_str_or_obj = true,
+                        JsonValue::String(_) | JsonValue::Object(_) | JsonValue::UInt(_) => {
+                            has_str_or_obj = true
+                        }
                         JsonValue::Array(elems) => {
                             has_array = true;
                             for e in elems {

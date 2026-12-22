@@ -796,7 +796,7 @@ fn collect_ast_shred_stats(
                         .non_scalar_cnt += 1;
                 }
             }
-            JsonValue::Array(_) => {
+            JsonValue::Array(_) | JsonValue::UInt(_) => {
                 stats
                     .entry(prefix.clone())
                     .or_default()

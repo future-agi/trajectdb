@@ -161,7 +161,9 @@ fn infer_shuffle_col_kind(rows: &[Vec<JsonValue>], col_idx: usize) -> ShuffleCol
             Some(JsonValue::Float(_)) => saw_float = true,
             Some(JsonValue::Bool(_)) => saw_bool = true,
             Some(JsonValue::String(_)) => saw_str = true,
-            Some(JsonValue::Object(_)) | Some(JsonValue::Array(_)) => saw_complex = true,
+            Some(JsonValue::Object(_))
+            | Some(JsonValue::Array(_))
+            | Some(JsonValue::UInt(_)) => saw_complex = true,
         }
     }
 
@@ -433,7 +435,11 @@ pub fn decode_arrow_ipc_to_rows_bounded(
 
 fn approx_json_bytes(v: &JsonValue) -> usize {
     match v {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 16,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => 16,
         JsonValue::String(s) => 24 + s.len(),
         JsonValue::Array(a) => 24 + a.iter().map(approx_json_bytes).sum::<usize>(),
         JsonValue::Object(m) => {
@@ -453,7 +459,7 @@ fn arrow_cell_to_json(arr: &dyn Array, row_idx: usize, parse_json: bool) -> Resu
         return Ok(JsonValue::Int(a.value(row_idx) as i64));
     }
     if let Some(a) = arr.as_any().downcast_ref::<UInt64Array>() {
-        return Ok(JsonValue::Int(a.value(row_idx) as i64));
+        return Ok(JsonValue::from_u64(a.value(row_idx)));
     }
     if let Some(a) = arr.as_any().downcast_ref::<UInt32Array>() {
         return Ok(JsonValue::Int(a.value(row_idx) as i64));

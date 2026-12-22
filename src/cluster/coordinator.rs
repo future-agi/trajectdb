@@ -10553,7 +10553,7 @@ fn route_keyed_write(
         let mut by_shard: BTreeMap<u32, ScoreShardBatch> = BTreeMap::new();
         let mut total_count = 0usize;
         for (idx, it) in raw_items.iter().enumerate() {
-            let mut sc = match EvalScore::from_json(it) {
+            let mut sc = match EvalScore::from_json_strict(it) {
                 Ok(sc) => sc,
                 Err(e) => return HttpResponse::error_json(400, &e.to_string()),
             };
@@ -15287,8 +15287,9 @@ fn cast_target_in_expr(e: &crate::query::ast::Expr, depth: usize) -> Option<Stri
             ) && (low == "interval"
                 || low.starts_with("interval ")
                 || low.starts_with("interval("));
+            let norm = crate::query::executor::normalize_cast_target_type(target_type);
             if !is_interval
-                && crate::storage::custom_tables::CustomColType::parse_ch_type(target_type).is_err()
+                && crate::storage::custom_tables::CustomColType::parse_ch_type(norm).is_err()
             {
                 return Some(target_type.clone());
             }
@@ -19051,7 +19052,7 @@ fn route_clickhouse_jsoneachrow_insert(
     let req_idem_key = extract_idempotency_key_header(req, fwd_hdrs);
     let mut by_shard: BTreeMap<u32, ChScoreShardBatch> = BTreeMap::new();
     for (row_idx, v) in rows_json.iter().enumerate() {
-        let mut sc = match EvalScore::from_json(v) {
+        let mut sc = match EvalScore::from_json_strict(v) {
             Ok(sc) => sc,
             Err(e) => {
                 return HttpResponse::bytes(
@@ -19900,8 +19901,11 @@ fn scatter_gather_clickhouse(
                         &r.iter()
                             .enumerate()
                             .map(|(idx, v)| {
+                                let col_ty = ch_col_types.get(idx).map(String::as_str);
                                 let cell = ch_cell(v.clone(), idx);
-                                crate::security::escape_csv_cell(&cell)
+                                crate::server::ch_http_format::escape_clickhouse_csv_cell(
+                                    &cell, col_ty,
+                                )
                             })
                             .collect::<Vec<_>>()
                             .join(","),
@@ -26468,6 +26472,7 @@ fn format_expr_with_mode(
             Literal::Null => "NULL".into(),
             Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
             Literal::Int(i) => i.to_string(),
+            Literal::UInt(u) => u.to_string(),
             Literal::Float(f) => format!("{f}"),
             Literal::Str(s) => sql_quote_string_literal_for_dialect(s, dialect),
         }),
@@ -26745,6 +26750,7 @@ fn canonical_expr_key(e: &crate::query::ast::Expr) -> Option<String> {
             Literal::Null => "null".into(),
             Literal::Bool(b) => if *b { "true" } else { "false" }.into(),
             Literal::Int(i) => i.to_string(),
+            Literal::UInt(u) => u.to_string(),
             Literal::Float(f) => format!("{f}"),
             Literal::Str(s) => format!("'{}'", s.replace('\'', "''")),
         }),
@@ -33345,6 +33351,7 @@ fn eval_having_val_guarded(
             Literal::Null => JsonValue::Null,
             Literal::Bool(b) => JsonValue::Bool(*b),
             Literal::Int(i) => JsonValue::Int(*i),
+            Literal::UInt(u) => JsonValue::from_u64(*u),
             Literal::Float(f) => JsonValue::Float(*f),
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
@@ -34448,6 +34455,7 @@ fn eval_literal_json(lit: &crate::query::ast::Literal) -> JsonValue {
         Literal::Null => JsonValue::Null,
         Literal::Bool(b) => JsonValue::Bool(*b),
         Literal::Int(i) => JsonValue::Int(*i),
+        Literal::UInt(u) => JsonValue::from_u64(*u),
         Literal::Float(f) => JsonValue::Float(*f),
         Literal::Str(s) => JsonValue::String(s.clone()),
     }

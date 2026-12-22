@@ -1250,13 +1250,29 @@ pub fn read_copy_file(
     allowed_dir: &Path,
     format: &str,
 ) -> Result<Vec<BTreeMap<String, JsonValue>>> {
+    read_copy_file_cancellable(path, allowed_dir, format, || Ok(()))
+}
+
+/// Read rows from a CSV or JSONL file (`COPY ... FROM`) with periodic cooperative cancellation
+/// checks so long imports abort promptly on query timeout or server shutdown.
+pub fn read_copy_file_cancellable(
+    path: impl AsRef<Path>,
+    allowed_dir: &Path,
+    format: &str,
+    mut check_cancel: impl FnMut() -> Result<()>,
+) -> Result<Vec<BTreeMap<String, JsonValue>>> {
+    check_cancel()?;
     let safe_path = validate_copy_path(path.as_ref(), allowed_dir)?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut open_copy_read_nofollow(&safe_path)?, &mut text)?;
+    check_cancel()?;
     let mut out = Vec::new();
     match format.to_ascii_uppercase().as_str() {
         "JSONL" | "NDJSON" | "JSONEACHROW" => {
-            for line in text.lines() {
+            for (idx, line) in text.lines().enumerate() {
+                if idx & 63 == 0 {
+                    check_cancel()?;
+                }
                 let l = line.trim();
                 if l.is_empty() {
                     continue;
@@ -1272,7 +1288,10 @@ pub fn read_copy_file(
                 return Ok(out);
             };
             let headers = parse_csv_line(header_line);
-            for line in lines {
+            for (idx, line) in lines.enumerate() {
+                if idx & 63 == 0 {
+                    check_cancel()?;
+                }
                 let vals = parse_csv_line(line);
                 let mut m = BTreeMap::new();
                 for (h, v) in headers.iter().zip(vals.iter()) {

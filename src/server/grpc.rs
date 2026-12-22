@@ -3967,7 +3967,7 @@ struct PreparedStmtEntry {
 fn approx_json_value_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 8,
-        JsonValue::Int(_) | JsonValue::Float(_) => 16,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 16,
         JsonValue::String(s) => 24usize.saturating_add(s.len()),
         JsonValue::Array(arr) => arr
             .iter()

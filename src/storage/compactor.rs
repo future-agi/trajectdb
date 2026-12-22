@@ -3303,6 +3303,13 @@ where
     const MAX_SPANS_PER_COMPACTED_SEG: usize = 131_072;
     const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
     const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
+    let tidx_batch_budget =
+        (crate::storage::fst_index::max_tidx_file_bytes() / 4).saturating_mul(3).max(1);
+    let seg_tidx_bytes = |s: &ColumnarSegment| -> u64 {
+        std::fs::metadata(crate::storage::fst_index::tidx_path_for_segment(&s.path))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
 
     let snapshot = columnar.snapshot_segments();
     let total_segments_before = snapshot.len();
@@ -3314,6 +3321,7 @@ where
             && !is_pinned(s.zonemap.segment_id)
             && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
             && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+            && seg_tidx_bytes(s) < tidx_batch_budget
             && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
                 s.zonemap.min_lsn,
                 s.zonemap.max_lsn,
@@ -3332,20 +3340,25 @@ where
         let mut curr_batch: Vec<usize> = Vec::new();
         let mut curr_rows = 0usize;
         let mut curr_bytes = 0u64;
+        let mut curr_tidx_bytes = 0u64;
         for idx in small_hot_indices {
             let rc = snapshot[idx].zonemap.row_count as usize;
             let sz = snapshot[idx].file_size_bytes;
+            let tidx_sz = seg_tidx_bytes(&snapshot[idx]);
             if !curr_batch.is_empty()
                 && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG
+                    || curr_tidx_bytes.saturating_add(tidx_sz) > tidx_batch_budget)
             {
                 batches.push(std::mem::take(&mut curr_batch));
                 curr_rows = 0;
                 curr_bytes = 0;
+                curr_tidx_bytes = 0;
             }
             curr_batch.push(idx);
             curr_rows += rc;
             curr_bytes = curr_bytes.saturating_add(sz);
+            curr_tidx_bytes = curr_tidx_bytes.saturating_add(tidx_sz);
         }
         if !curr_batch.is_empty() {
             batches.push(curr_batch);
@@ -3441,20 +3454,20 @@ where
                     .then_with(|| a.span_id.cmp(&b.span_id))
             });
             for chunk in spans.chunks(MAX_SPANS_PER_COMPACTED_SEG) {
-                let (seg_id, allow_mmap) = columnar.reserve_offlock_flush_slot();
-                let new_seg = ColumnarSegment::write_with_options_handle_profile(
+                let segs = ColumnarSegment::write_bounded_segments(
                     &out_dir,
-                    seg_id,
                     min_lsn,
                     max_lsn,
                     chunk,
                     key_ring.clone(),
                     merkle_handle,
-                    allow_mmap,
                     compression_profile,
+                    || Ok(Some(columnar.reserve_offlock_flush_slot())),
                 )?;
-                created_paths.push(new_seg.path.clone());
-                new_segs.push(new_seg);
+                for new_seg in segs {
+                    created_paths.push(new_seg.path.clone());
+                    new_segs.push(new_seg);
+                }
             }
         }
         Ok(())

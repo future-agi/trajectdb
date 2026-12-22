@@ -75,7 +75,7 @@ fn json_type_rank(v: &JsonValue) -> u8 {
     match v {
         JsonValue::Null => 0,
         JsonValue::Bool(_) => 1,
-        JsonValue::Int(_) | JsonValue::Float(_) => 2,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 2,
         JsonValue::String(_) => 3,
         JsonValue::Array(_) => 4,
         JsonValue::Object(_) => 5,
@@ -127,6 +127,33 @@ fn cmp_i64_f64_exact(i: i64, f: f64) -> Ordering {
     }
 }
 
+/// Exact mathematical comparison between `u64` and `f64` with ZERO 53-bit precision loss.
+#[inline]
+pub(crate) fn cmp_u64_f64_exact(u: u64, f: f64) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Less;
+    }
+    if f < 0.0 {
+        return Ordering::Greater;
+    }
+    // `2^64 = 18446744073709551616.0` is exact in IEEE-754 f64 and strictly > u64::MAX.
+    if f >= 18_446_744_073_709_551_616.0 {
+        return Ordering::Less;
+    }
+    let trunc_f = f.trunc();
+    let trunc_u = trunc_f as u64;
+    match u.cmp(&trunc_u) {
+        Ordering::Equal => {
+            if f > trunc_f {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
+}
+
 #[inline]
 fn cmp_json_non_null(a: &JsonValue, b: &JsonValue) -> Ordering {
     let ra = json_type_rank(a);
@@ -137,9 +164,26 @@ fn cmp_json_non_null(a: &JsonValue, b: &JsonValue) -> Ordering {
     match (a, b) {
         (JsonValue::Bool(x), JsonValue::Bool(y)) => x.cmp(y),
         (JsonValue::Int(x), JsonValue::Int(y)) => x.cmp(y),
+        (JsonValue::UInt(x), JsonValue::UInt(y)) => x.cmp(y),
+        (JsonValue::Int(x), JsonValue::UInt(y)) => {
+            if *x < 0 {
+                Ordering::Less
+            } else {
+                (*x as u64).cmp(y)
+            }
+        }
+        (JsonValue::UInt(x), JsonValue::Int(y)) => {
+            if *y < 0 {
+                Ordering::Greater
+            } else {
+                x.cmp(&(*y as u64))
+            }
+        }
         (JsonValue::Float(x), JsonValue::Float(y)) => cmp_f64_numeric(*x, *y),
         (JsonValue::Int(x), JsonValue::Float(y)) => cmp_i64_f64_exact(*x, *y),
         (JsonValue::Float(x), JsonValue::Int(y)) => cmp_i64_f64_exact(*y, *x).reverse(),
+        (JsonValue::UInt(x), JsonValue::Float(y)) => cmp_u64_f64_exact(*x, *y),
+        (JsonValue::Float(x), JsonValue::UInt(y)) => cmp_u64_f64_exact(*y, *x).reverse(),
         (JsonValue::String(x), JsonValue::String(y)) => x.cmp(y),
         (JsonValue::Array(xs), JsonValue::Array(ys)) => {
             for (x, y) in xs.iter().zip(ys.iter()) {
@@ -241,6 +285,7 @@ fn parse_wide_num(v: &JsonValue, unsigned: bool) -> Option<WideNum> {
                 Some(WideNum::I(i128::from(*i)))
             }
         }
+        JsonValue::UInt(u) => Some(WideNum::U(u128::from(*u))),
         JsonValue::Float(f) => Some(WideNum::F(*f)),
         JsonValue::String(s) => {
             let trimmed = s.trim();
@@ -535,6 +580,10 @@ fn encode_json_val(v: &JsonValue, out: &mut Vec<u8>) {
             out.push(3);
             out.extend_from_slice(&i.to_le_bytes());
         }
+        JsonValue::UInt(u) => {
+            out.push(7);
+            out.extend_from_slice(&u.to_le_bytes());
+        }
         JsonValue::Float(f) => {
             out.push(4);
             out.extend_from_slice(&f.to_bits().to_le_bytes());
@@ -605,13 +654,25 @@ fn decode_json_val(buf: &[u8], pos: &mut usize) -> Result<JsonValue> {
             *pos = end;
             crate::codec::json::parse(s)
         }
+        7 => {
+            if *pos + 8 > buf.len() {
+                return Err(DbError::Corruption("truncated spill UInt".into()));
+            }
+            let u = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+            *pos += 8;
+            Ok(JsonValue::from_u64(u))
+        }
         _ => Err(DbError::Corruption(format!("invalid spill JsonValue tag {tag}"))),
     }
 }
 
 pub(crate) fn estimate_json_bytes(v: &JsonValue) -> usize {
     match v {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 24,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => 24,
         JsonValue::String(s) => 32 + s.len(),
         JsonValue::Array(a) => 32 + a.iter().map(estimate_json_bytes).sum::<usize>(),
         JsonValue::Object(m) => {
@@ -1067,6 +1128,7 @@ pub enum SpillGroupKey {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     FloatBits(u64),
     Str(String),
 }
@@ -1080,6 +1142,10 @@ impl SpillGroupKey {
             Self::Int(i) => {
                 out.push(3);
                 out.extend_from_slice(&i.to_le_bytes());
+            }
+            Self::UInt(u) => {
+                out.push(6);
+                out.extend_from_slice(&u.to_le_bytes());
             }
             Self::FloatBits(b) => {
                 out.push(4);
@@ -1133,6 +1199,14 @@ impl SpillGroupKey {
                     .map_err(|e| DbError::Corruption(e.to_string()))?;
                 *pos = end;
                 Ok(Self::Str(s))
+            }
+            6 => {
+                if *pos + 8 > buf.len() {
+                    return Err(DbError::Corruption("truncated SpillGroupKey::UInt".into()));
+                }
+                let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                *pos += 8;
+                Ok(Self::UInt(v))
             }
             _ => Err(DbError::Corruption(format!("invalid SpillGroupKey tag {tag}"))),
         }
@@ -1867,6 +1941,7 @@ fn hash_spill_key(key: &[SpillGroupKey]) -> u64 {
             SpillGroupKey::Null => h = (h ^ 0xA1).wrapping_mul(0x100_0000_01b3),
             SpillGroupKey::Bool(b) => h = (h ^ (*b as u64 + 1)).wrapping_mul(0x100_0000_01b3),
             SpillGroupKey::Int(i) => h = (h ^ (*i as u64)).wrapping_mul(0x100_0000_01b3),
+            SpillGroupKey::UInt(u) => h = (h ^ *u ^ 0x5555_5555_5555_5555).wrapping_mul(0x100_0000_01b3),
             SpillGroupKey::FloatBits(f) => h = (h ^ *f).wrapping_mul(0x100_0000_01b3),
             SpillGroupKey::Str(s) => {
                 for &b in s.as_bytes() {

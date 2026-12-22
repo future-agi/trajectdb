@@ -4347,6 +4347,12 @@ impl Parser<'_> {
                         }
                         out.push_str(&i.to_string());
                     }
+                    Token::UintLit(u) => {
+                        if needs_space {
+                            out.push(' ');
+                        }
+                        out.push_str(&u.to_string());
+                    }
                     Token::FloatLit(f) => {
                         if needs_space {
                             out.push(' ');
@@ -4468,8 +4474,37 @@ impl Parser<'_> {
     }
 
     /// Target type of `expr::type` and `CAST(expr AS type)`.
+    /// At apply level >= `LEVEL_CAST_TARGET_WIDENING` (and outside replicated apply), also accepts
+    /// optional `schema.` prefixes (stripping `pg_catalog.`) and trailing `[]` array suffixes.
     fn parse_cast_target_type(&mut self) -> Result<String> {
-        self.parse_sql_column_type()
+        let allow_widened = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_CAST_TARGET_WIDENING,
+        );
+        let mut schema_prefix: Option<String> = None;
+        if allow_widened
+            && let Token::Ident(schema) = self.peek().clone()
+            && matches!(self.peek_at(1), Token::Dot)
+        {
+            self.advance();
+            self.advance();
+            if !schema.eq_ignore_ascii_case("pg_catalog") {
+                schema_prefix = Some(schema);
+            }
+        }
+        let mut resolved = self.parse_sql_column_type()?;
+        if let Some(schema) = schema_prefix {
+            resolved = format!("{schema}.{resolved}");
+        }
+        if allow_widened {
+            while matches!(self.peek(), Token::LBracket)
+                && matches!(self.peek_at(1), Token::RBracket)
+            {
+                self.advance();
+                self.advance();
+                resolved = format!("Array({resolved})");
+            }
+        }
+        Ok(resolved)
     }
 
     /// Column type for DDL (`CREATE`/`ALTER`/`DICTIONARY`): below `LEVEL_ORDER_BY_WINDOW_EVAL`
@@ -7362,6 +7397,10 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Expr::Literal(Literal::Int(i)))
             }
+            Token::UintLit(u) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::UInt(u)))
+            }
             Token::FloatLit(f) => {
                 self.advance();
                 Ok(Expr::Literal(Literal::Float(f)))
@@ -8466,6 +8505,7 @@ fn tokens_to_sql_fragment(tokens: &[Token]) -> String {
                 out.push('\'');
             }
             Token::IntLit(i) => out.push_str(&i.to_string()),
+            Token::UintLit(u) => out.push_str(&u.to_string()),
             Token::FloatLit(f) => out.push_str(&f.to_string()),
             Token::Comma => out.push(','),
             Token::Dot => out.push('.'),

@@ -1546,7 +1546,11 @@ fn json_len_lower_bound_within(value: &JsonValue, used: &mut usize, budget: usiz
                 *used <= budget && json_len_lower_bound_within(item, used, budget)
             });
         }
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 1,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => 1,
     };
     *used = used.saturating_add(leaf);
     *used <= budget
@@ -3824,6 +3828,9 @@ pub struct TrajectDb {
     oidc_settings: Arc<Mutex<oidc_settings::Settings>>,
     audit_logger: Arc<AuditLogger>,
     media_acl: Arc<MediaAclStore>,
+    /// Set by `begin_shutdown()` after `--drain-secs` so long in-flight statements (`COPY`,
+    /// `OPTIMIZE`, scans) abort cleanly and release locks before the final flush.
+    shutdown_cancel: Arc<AtomicBool>,
     kms_manager: Arc<RwLock<Option<Arc<KmsEnvelopeManager>>>>,
     /// True when `DbConfig` supplied a static key ring or raw encryption key at open time
     /// (as opposed to a `KeyRing` bootstrapped from a `KmsEnvelopeManager`).
@@ -8337,6 +8344,7 @@ impl TrajectDb {
             oidc_settings,
             audit_logger,
             media_acl,
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
             kms_manager,
             static_key_ring_configured,
             kms_vault_lock: Arc::new(Mutex::new(())),
@@ -16438,7 +16446,7 @@ impl TrajectDb {
         let mut scores = Vec::with_capacity(rows.len());
         let mut deleted_flags = Vec::with_capacity(rows.len());
         for v in rows {
-            let sc = EvalScore::from_json(v)?;
+            let sc = EvalScore::from_json_strict(v)?;
             let is_del = crate::model::eval::is_deleted_score_json(v);
             scores.push(sc);
             deleted_flags.push(is_del);
@@ -22488,6 +22496,46 @@ impl TrajectDb {
             .map(|cols| cols.into_iter().map(|c| (c.name, c.col_type)).collect())
     }
 
+    /// Snapshot all active legacy user table schemas together with their declared primary-key columns.
+    #[allow(clippy::type_complexity)]
+    pub fn list_user_table_schemas_with_pks(
+        &self,
+    ) -> Vec<(String, Vec<(String, String)>, Vec<String>)> {
+        let Ok(db) = self.inner.read() else {
+            return Vec::new();
+        };
+        db.eval_lsm
+            .all_user_tables()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| {
+                let mut pks = Vec::new();
+                let mut cols = Vec::with_capacity(t.columns.len());
+                for c in t.columns {
+                    if c.primary_key {
+                        pks.push(c.name.clone());
+                    }
+                    cols.push((c.name, c.col_type));
+                }
+                (t.name, cols, pks)
+            })
+            .collect()
+    }
+
+    /// Look up the committed schema of a legacy user table without uncommitted session state
+    /// or synthetic fallback columns.
+    pub fn describe_user_table_stateless(&self, table: &str) -> Option<Vec<(String, String)>> {
+        let db = self.inner.read().ok()?;
+        let low = table.to_ascii_lowercase();
+        let ut = db.eval_lsm.get_user_table(&low).ok()??;
+        Some(
+            ut.columns
+                .into_iter()
+                .map(|c| (c.name, c.col_type))
+                .collect(),
+        )
+    }
+
     pub fn audit_logger(&self) -> &Arc<AuditLogger> {
         &self.audit_logger
     }
@@ -24185,17 +24233,58 @@ impl TrajectDb {
         self.insert_into_table_in(DEFAULT_TX_SESSION, name, rows)
     }
 
+    /// Signal graceful shutdown cancellation to all still-running statements (`COPY`,
+    /// `OPTIMIZE`, long queries) so locks release promptly before the final shutdown flush.
+    pub fn begin_shutdown(&self) {
+        self.shutdown_cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::begin_shutdown`] has been triggered on this database handle.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_cancel.load(Ordering::Acquire)
+    }
+
+    /// Shared shutdown cancellation flag observed by in-flight query & maintenance contexts.
+    pub fn shutdown_cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown_cancel)
+    }
+
     pub fn insert_into_table_in(
         &self,
         session_id: &str,
         name: &str,
         rows: Vec<BTreeMap<String, JsonValue>>,
     ) -> Result<usize> {
+        let shutdown = self.shutdown_cancel_flag();
+        self.insert_into_table_in_cancellable(session_id, name, rows, || {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Insert rows into a relational user table with periodic cooperative cancellation checks
+    /// before persisting to WAL/LSM, ensuring cancelled imports roll back atomically.
+    pub fn insert_into_table_in_cancellable(
+        &self,
+        session_id: &str,
+        name: &str,
+        rows: Vec<BTreeMap<String, JsonValue>>,
+        mut check_cancel: impl FnMut() -> Result<()>,
+    ) -> Result<usize> {
         self.ensure_writable()?;
+        check_cancel()?;
         // Fail-closed cross-region geo-residency enforcement BEFORE user table mutation (`[RT5-P0-4]`)!
         if !rows.is_empty() {
             self.enforce_geo_residency_for_maps(&rows)?;
         }
+        check_cancel()?;
         let mut db = self
             .inner
             .write()
@@ -24241,7 +24330,7 @@ impl TrajectDb {
                     .overlays
                     .entry(key.clone())
                     .or_insert_with(StagedTableOverlay::new_for_existing);
-                let prepared = ov.stage_insert(committed, name, rows)?;
+                let prepared = ov.stage_insert_cancellable(committed, name, rows, &mut check_cancel)?;
                 tx.deltas.push(TxDelta::InsertRows {
                     table: key,
                     rows: prepared,
@@ -24256,9 +24345,10 @@ impl TrajectDb {
                 if rows.is_empty() {
                     (Vec::new(), live.table.next_rowid)
                 } else {
-                    live.prepare_insert_batch(rows)?
+                    live.prepare_insert_batch_cancellable(rows, &mut check_cancel)?
                 }
             };
+            check_cancel()?;
             if !prepared.is_empty() {
                 let ver = db.eval_lsm.next_user_table_version(&key)?;
                 let op = UserTableDeltaOp::InsertRows {
@@ -30551,7 +30641,7 @@ impl TrajectDb {
     /// Construct a `QueryExecutionContext` inheriting `max_query_ms` and `max_query_memory_bytes`
     /// from `DbConfig` plus an optional external cancellation flag (e.g., PGwire `CancelRequest`).
     pub fn default_query_ctx(&self, cancel: Option<Arc<AtomicBool>>) -> QueryExecutionContext {
-        if let Ok(db) = self.inner.read() {
+        let mut qctx = if let Ok(db) = self.inner.read() {
             let mut qctx = QueryExecutionContext::new(
                 db.config.max_query_ms,
                 db.config.max_query_memory_bytes,
@@ -30565,7 +30655,9 @@ impl TrajectDb {
             qctx
         } else {
             QueryExecutionContext::new(None, 256 * 1024 * 1024, cancel)
-        }
+        };
+        qctx.shutdown = Some(self.shutdown_cancel_flag());
+        qctx
     }
 
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
@@ -31280,12 +31372,19 @@ impl TrajectDb {
                 }
 
                 let cancel_flag = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                let stmt_max_query_ms =
+                    if matches!(stmt, crate::query::ast::Statement::CopyFrom { .. }) {
+                        None
+                    } else {
+                        max_query_ms
+                    };
                 let mut qctx = QueryExecutionContext::new(
-                    max_query_ms,
+                    stmt_max_query_ms,
                     max_query_memory_bytes,
                     Some(cancel_flag.clone()),
                 )
-                .with_start_deadline(q_start, max_query_ms);
+                .with_start_deadline(q_start, stmt_max_query_ms);
+                qctx.shutdown = Some(self.shutdown_cancel_flag());
                 if let Some(db_name) = active_database {
                     qctx = qctx.with_active_database(db_name);
                 }
@@ -32338,17 +32437,33 @@ impl TrajectDb {
 
     pub fn compact(&self) -> Result<(usize, usize)> {
         self.ensure_writable()?;
+        let check_shutdown = || -> Result<()> {
+            if self.is_shutting_down() {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         self.flush_internal(false, false)?;
+        check_shutdown()?;
         if self.merges_paused() {
             return Ok((0, 0));
         }
         let (remote, _) = self.maintain_stateless_segments()?;
+        check_shutdown()?;
         let local = self.merge_hot_segments()?;
+        check_shutdown()?;
         if let Ok(db) = self.inner.read()
             && let Err(e) = db.columnar.compact_lazy_catalog_if_dead()
         {
             eprintln!("[WARN] catalog.zidx compaction failed during maintenance: {e}");
         }
+        check_shutdown()?;
         Ok((remote.saturating_add(local), self.merge_eval_ssts(true, true)?))
     }
 
@@ -32470,13 +32585,27 @@ impl TrajectDb {
     /// rows (each project group is merged in memory), and free disk of about the hot segment size
     /// is needed, since the new segments are written before the old ones are unlinked.
     pub fn reconcile_lww_full(&self) -> Result<Option<(usize, usize, bool)>> {
+        let check_shutdown = || -> Result<()> {
+            if self.is_shutting_down() {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         self.flush()?;
+        check_shutdown()?;
         if self.merges_paused() || self.stateless_s3.is_some() {
             return Ok(None);
         }
         // Gate before inner; the gate guard must live until the dedup flag decision below (see
         // `lock_for_lww_clear_decision`).
         let (_flush_write_guard, mut db) = self.lock_for_lww_clear_decision()?;
+        check_shutdown()?;
         if self.merges_paused()
             || !db.lww_read_dedup_needed.load(Ordering::Acquire)
             || db.config.object_store_primary
@@ -32495,9 +32624,10 @@ impl TrajectDb {
         let barriers = self.active_iceberg_watermark_barriers();
         let (report, superseded_refs) = db
             .columnar
-            .compact_tenant_partitioned_with_reclaim_and_barriers(
+            .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 LWW_FULL_RECONCILE_TARGET_ROWS,
                 &barriers,
+                Some(&self.shutdown_cancel),
             )?;
         if !superseded_refs.is_empty()
             && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
@@ -32520,7 +32650,11 @@ impl TrajectDb {
         let had_unreconciled_lww = db.lww_read_dedup_needed.load(Ordering::Acquire);
         clear_lww_dedup_if_fully_reconciled(&db, report.fully_reconciled);
         let dedup_cleared = !db.lww_read_dedup_needed.load(Ordering::Acquire);
-        let ssts_compacted = db.eval_lsm.compact_all()?;
+        check_shutdown()?;
+        let ssts_compacted = db
+            .eval_lsm
+            .compact_all_cancellable(Some(&self.shutdown_cancel))?;
+        check_shutdown()?;
         if let Err(e) = db.columnar.compact_lazy_catalog_if_dead() {
             eprintln!("[WARN] catalog.zidx compaction failed during vacuum: {e}");
         }
@@ -38891,6 +39025,7 @@ impl WriteScopeType<'_> {
             JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => false,
             JsonValue::String(s) => !s.trim().is_empty() && allows(s),
             JsonValue::Int(i) => allowed.iter().any(|v| v.integer == Some(*i)),
+            JsonValue::UInt(u) => allows(&u.to_string()),
             JsonValue::Bool(b) => allows(if *b { "true" } else { "false" }),
             JsonValue::Float(f) if !f.is_finite() => false,
             JsonValue::Float(f) if matches!(self, Self::Attribute(_) | Self::DictionaryKey) => {

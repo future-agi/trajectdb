@@ -4428,29 +4428,30 @@ fn resolve_local_insert_target(
         return Ok((InsertTargetKind::Dictionary, typed));
     }
 
-    // Check generic legacy user table via stateless DESCRIBE so uncommitted DDL on `__default__`
-    // cannot leak into or block ClickHouse Native TCP streaming inserts (`TRA-23`).
+    // Check generic legacy user table directly without stateless DESCRIBE fallback so missing
+    // tables return NotFound (ClickHouse exception code 60) before sending a sample header block.
     if !db.role_can_write(role, &[table]) {
         return Err(DbError::PermissionDenied(format!("missing WRITE on '{table}'")));
     }
-    let quoted_table = table
-        .split('.')
-        .map(|seg| format!("`{}`", seg.replace('`', "``")))
-        .collect::<Vec<_>>()
-        .join(".");
-    let desc = db.query_stateless_as_role(&format!("DESCRIBE {quoted_table}"), role)?;
-    if desc.rows.is_empty() {
-        return Err(DbError::NotFound(format!("Table {table} does not exist")));
+    let Some(user_cols) = db.describe_user_table_stateless(table) else {
+        return Err(DbError::NotFound(format!(
+            "Table {database}.{table} does not exist"
+        )));
+    };
+    if user_cols.is_empty() {
+        return Err(DbError::NotFound(format!(
+            "Table {database}.{table} does not exist"
+        )));
     }
     let mut schema_map: BTreeMap<String, ChType> = BTreeMap::new();
-    let mut all_cols = Vec::new();
-    for row in &desc.rows {
-        if let Some(cname) = row.first().and_then(|v| v.as_str()) {
-            let ctype_str = row.get(1).and_then(|v| v.as_str()).unwrap_or("TEXT");
-            let ch_ty = parse_sql_type_to_ch(ctype_str);
-            schema_map.insert(cname.to_string(), ch_ty);
-            all_cols.push(cname.to_string());
-        }
+    let mut all_cols = Vec::with_capacity(user_cols.len());
+    for (cname, ctype_str) in user_cols {
+        let normalized = crate::storage::custom_tables::CustomColType::parse_ch_type(&ctype_str)
+            .map(|ct| ct.to_ch_type_str())
+            .unwrap_or_else(|_| ctype_str.clone());
+        let ch_ty = parse_sql_type_to_ch(&normalized);
+        schema_map.insert(cname.clone(), ch_ty);
+        all_cols.push(cname);
     }
     let cols = if requested_cols.is_empty() {
         all_cols
@@ -5491,6 +5492,9 @@ fn infer_clickhouse_type(col_name: &str, rows: &[Vec<JsonValue>], col_idx: usize
                 if *i < 0 {
                     has_neg_int = true;
                 }
+            }
+            Some(JsonValue::UInt(_)) => {
+                has_int = true;
             }
             Some(JsonValue::Float(_)) => has_float = true,
             Some(JsonValue::Bool(_)) => has_bool = true,
@@ -8241,7 +8245,11 @@ const MAX_EXPANDED_SQL_BYTES: usize = 16 * 1024 * 1024;
 fn json_value_approx_bytes(v: &JsonValue) -> usize {
     const BASE: usize = std::mem::size_of::<JsonValue>();
     match v {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => BASE,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => BASE,
         JsonValue::String(s) => BASE.saturating_add(s.len()),
         JsonValue::Array(arr) => arr
             .iter()

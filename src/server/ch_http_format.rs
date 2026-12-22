@@ -109,6 +109,320 @@ fn date_text(v: &JsonValue, col_type: Option<&str>) -> Option<String> {
     col_type.and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(v, t))
 }
 
+/// Escape a string inside a ClickHouse single-quoted literal (`'...'`) for composite text formats.
+fn write_ch_quoted_str(s: &str, out: &mut String) {
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+}
+
+/// Strip `Nullable(...)` / `LowCardinality(...)` outer wrappers from a ClickHouse type name.
+fn unwrap_ch_type_wrapper(mut ty: &str) -> &str {
+    loop {
+        let t = ty.trim();
+        if let Some(inner) = t
+            .strip_prefix("Nullable(")
+            .or_else(|| t.strip_prefix("LowCardinality("))
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            ty = inner;
+        } else {
+            return t;
+        }
+    }
+}
+
+/// Split `Array(T)` -> `Some(T)`.
+fn split_ch_array_elem_type(col_type: Option<&str>) -> Option<&str> {
+    let t = unwrap_ch_type_wrapper(col_type?);
+    let inner = t.strip_prefix("Array(")?.strip_suffix(')')?;
+    Some(inner.trim())
+}
+
+/// Split `Map(K, V)` -> `Some((K, V))`, respecting nested parentheses.
+fn split_ch_map_kv_types(col_type: Option<&str>) -> Option<(&str, &str)> {
+    let t = unwrap_ch_type_wrapper(col_type?);
+    let inner = t.strip_prefix("Map(")?.strip_suffix(')')?;
+    let mut depth = 0usize;
+    for (idx, b) in inner.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                return Some((inner[..idx].trim(), inner[idx + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split `Tuple(T1, T2, ...)` or `Tuple(name1 T1, name2 T2, ...)` -> `Some(vec![T1, T2, ...])`,
+/// respecting nested parentheses and quoted field names.
+fn split_ch_tuple_elem_types(col_type: Option<&str>) -> Option<Vec<&str>> {
+    let t = unwrap_ch_type_wrapper(col_type?);
+    let inner = t.strip_prefix("Tuple(")?.strip_suffix(')')?;
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'`' => in_backtick = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(strip_ch_tuple_field_name(inner[start..i].trim()));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    parts.push(strip_ch_tuple_field_name(inner[start..].trim()));
+    Some(parts)
+}
+
+/// Strip an optional named-tuple field prefix (`field_name Type`, `` `field name` Type ``, or
+/// `"field name" Type`), leaving the ClickHouse element type intact.
+fn strip_ch_tuple_field_name(spec: &str) -> &str {
+    let s = spec.trim();
+    if let Some(rest) = s.strip_prefix('`')
+        && let Some(end) = rest.find('`')
+    {
+        let tail = rest[end + 1..].trim();
+        if !tail.is_empty() {
+            return tail;
+        }
+    }
+    if let Some(rest) = s.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        let tail = rest[end + 1..].trim();
+        if !tail.is_empty() {
+            return tail;
+        }
+    }
+    // Unquoted named tuple element: `<ident> <Type>` where `<ident>` has no '(' before whitespace.
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        let tail = s[i..].trim();
+        if !tail.is_empty() {
+            return tail;
+        }
+    }
+    s
+}
+
+fn is_ch_int_key_type(key_type: Option<&str>) -> bool {
+    let Some(t) = key_type.map(unwrap_ch_type_wrapper) else {
+        return false;
+    };
+    matches!(
+        t,
+        "Int8" | "Int16" | "Int32" | "Int64" | "Int128" | "Int256"
+            | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt128" | "UInt256"
+    )
+}
+
+/// Returns `true` when `col_type` declares a ClickHouse composite column (`Array(...)`,
+/// `Map(...)`, or `Tuple(...)`, after unwrapping `Nullable`/`LowCardinality`) whose text-format
+/// representation uses ClickHouse single-quoted composite syntax (`['a','b']`, `{'k':'v'}`).
+/// Non-composite types (`String`, `Nullable(String)`, `JSON`, `Object('json')`, `Dynamic`, or
+/// unknown) retain JSON text syntax.
+pub(crate) fn is_composite_col_type(col_type: Option<&str>) -> bool {
+    let Some(t) = col_type.map(unwrap_ch_type_wrapper) else {
+        return false;
+    };
+    t.starts_with("Array(") || t.starts_with("Map(") || t.starts_with("Tuple(")
+}
+
+/// Returns `true` when `col_type` declares a ClickHouse string element/value type (`String` or
+/// `FixedString(...)`, after unwrapping `Nullable`/`LowCardinality`).
+fn is_ch_string_type(col_type: Option<&str>) -> bool {
+    let Some(t) = col_type.map(unwrap_ch_type_wrapper) else {
+        return false;
+    };
+    t == "String" || t.starts_with("FixedString(")
+}
+
+/// Returns `true` when `col_type` declares a ClickHouse `JSON` / `Object('json')` / `Dynamic`
+/// column whose text-format representation must remain JSON (`{"a":1}`) rather than ClickHouse
+/// single-quoted `Map` / `Array` syntax (`{'a':1}`).
+fn is_json_col_type(col_type: Option<&str>) -> bool {
+    let Some(t) = col_type.map(unwrap_ch_type_wrapper) else {
+        return false;
+    };
+    let upper = t.to_ascii_uppercase();
+    upper == "JSON"
+        || upper == "OBJECT('JSON')"
+        || upper.starts_with("JSON(")
+        || upper == "DYNAMIC"
+}
+
+/// Render a composite value (`Array` or `Map`) or nested element in ClickHouse text syntax
+/// (`['a','b']`, `{'k':'v'}`), with ClickHouse single-quote escaping for nested strings.
+fn write_ch_text_element(v: &JsonValue, col_type: Option<&str>, out: &mut String) {
+    if is_json_col_type(col_type) && matches!(v, JsonValue::Array(_) | JsonValue::Object(_)) {
+        write_ch_quoted_str(&v.to_canonical_string(), out);
+        return;
+    }
+    if is_ch_string_type(col_type) {
+        match v {
+            JsonValue::Null => out.push_str("NULL"),
+            JsonValue::String(s) => write_ch_quoted_str(s, out),
+            other => write_ch_quoted_str(&other.to_canonical_string(), out),
+        }
+        return;
+    }
+    match v {
+        JsonValue::Null => out.push_str("NULL"),
+        JsonValue::String(s) => write_ch_quoted_str(s, out),
+        JsonValue::Int(i) => {
+            if let Some(date) = date_text(v, col_type) {
+                write_ch_quoted_str(&date, out);
+            } else {
+                out.push_str(&i.to_string());
+            }
+        }
+        JsonValue::UInt(u) => out.push_str(&u.to_string()),
+        JsonValue::Float(f) => out.push_str(&crate::codec::json::format_f64_shortest(*f)),
+        JsonValue::Bool(b) => {
+            if col_type.is_some_and(|t| unwrap_ch_type_wrapper(t).eq_ignore_ascii_case("UInt8")) {
+                out.push(if *b { '1' } else { '0' });
+            } else {
+                out.push_str(if *b { "true" } else { "false" });
+            }
+        }
+        JsonValue::Array(items) => {
+            if let Some(tuple_tys) = split_ch_tuple_elem_types(col_type) {
+                out.push('(');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_ch_text_element(item, tuple_tys.get(idx).copied(), out);
+                }
+                out.push(')');
+            } else {
+                let elem_ty = split_ch_array_elem_type(col_type);
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_ch_text_element(item, elem_ty, out);
+                }
+                out.push(']');
+            }
+        }
+        JsonValue::Object(map) => {
+            let kv_ty = split_ch_map_kv_types(col_type);
+            let key_is_int = is_ch_int_key_type(kv_ty.map(|(k, _)| k));
+            let val_ty = kv_ty.map(|(_, val)| val);
+            out.push('{');
+            for (idx, (k, val)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if key_is_int && (k.parse::<i128>().is_ok() || k.parse::<u128>().is_ok()) {
+                    out.push_str(k);
+                } else {
+                    write_ch_quoted_str(k, out);
+                }
+                out.push(':');
+                write_ch_text_element(val, val_ty, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Format an `Array` or `Map` cell in ClickHouse text syntax (`['a','b']`, `{'k':'v'}`) when
+/// `col_type` is a composite ClickHouse type (`Array(...)`, `Map(...)`, `Tuple(...)`). Columns
+/// declared `String`, `Nullable(String)`, `JSON`, `Object('json')`, or `Dynamic` keep JSON text.
+pub(crate) fn format_clickhouse_composite_text(v: &JsonValue, col_type: Option<&str>) -> String {
+    if !is_composite_col_type(col_type) {
+        return v.to_canonical_string();
+    }
+    let mut out = String::new();
+    write_ch_text_element(v, col_type, &mut out);
+    out
+}
+
+/// RFC 4180 CSV field escaping for ClickHouse HTTP `CSV` / `CSVWithNames`, rendering `Array`
+/// and `Map` values in ClickHouse text syntax instead of JSON syntax.
+pub(crate) fn escape_clickhouse_csv_cell(v: &JsonValue, col_type: Option<&str>) -> String {
+    let s = match v {
+        JsonValue::Null => String::new(),
+        JsonValue::Bool(b) => {
+            if col_type.is_some_and(|t| unwrap_ch_type_wrapper(t).eq_ignore_ascii_case("UInt8")) {
+                if *b { "1".into() } else { "0".into() }
+            } else {
+                b.to_string()
+            }
+        }
+        JsonValue::Int(i) => date_text(v, col_type).unwrap_or_else(|| i.to_string()),
+        JsonValue::UInt(u) => u.to_string(),
+        JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
+        JsonValue::String(x) => x.clone(),
+        JsonValue::Array(_) | JsonValue::Object(_) => format_clickhouse_composite_text(v, col_type),
+    };
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
 /// One `JSONStringsEachRow` cell: every non-null value is rendered as a JSON string.
 pub(crate) fn json_strings_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
     match v {
@@ -117,6 +431,7 @@ pub(crate) fn json_strings_cell(v: &JsonValue, col_type: Option<&str>) -> JsonVa
         JsonValue::Int(i) => {
             JsonValue::String(date_text(v, col_type).unwrap_or_else(|| i.to_string()))
         }
+        JsonValue::UInt(u) => JsonValue::String(u.to_string()),
         JsonValue::Float(f) => JsonValue::String(crate::codec::json::format_f64_shortest(*f)),
         JsonValue::Bool(b) => {
             if col_type.is_some_and(|t| {
@@ -127,7 +442,9 @@ pub(crate) fn json_strings_cell(v: &JsonValue, col_type: Option<&str>) -> JsonVa
                 JsonValue::String(b.to_string())
             }
         }
-        other => JsonValue::String(other.to_canonical_string()),
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            JsonValue::String(format_clickhouse_composite_text(v, col_type))
+        }
     }
 }
 
@@ -190,6 +507,7 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
                 Some(date) => escape_tsv(&date),
                 None => i.to_string(),
             },
+            JsonValue::UInt(u) => u.to_string(),
             JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
             JsonValue::Bool(b) => {
                 if types.get(idx).is_some_and(|t| {
@@ -200,7 +518,15 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
                     b.to_string()
                 }
             }
-            other => escape_tsv(&sanitize_public_cell(other).to_canonical_string()),
+            JsonValue::Array(_) | JsonValue::Object(_) => {
+                let sanitized = sanitize_public_cell(v);
+                let col_ty = types.get(idx).map(String::as_str);
+                if is_composite_col_type(col_ty) {
+                    format_clickhouse_composite_text(&sanitized, col_ty)
+                } else {
+                    escape_tsv(&sanitized.to_canonical_string())
+                }
+            }
         })
         .collect();
     let mut line = cells.join("\t");

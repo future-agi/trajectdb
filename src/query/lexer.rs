@@ -10,6 +10,7 @@ pub enum Token {
     QuotedIdent(String),
     StringLit(String),
     IntLit(i64),
+    UintLit(u64),
     FloatLit(f64),
     // Symbols & operators
     Comma,
@@ -321,6 +322,7 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                         Token::Ident(_)
                             | Token::QuotedIdent(_)
                             | Token::IntLit(_)
+                            | Token::UintLit(_)
                             | Token::FloatLit(_)
                             | Token::StringLit(_)
                             | Token::RParen
@@ -632,10 +634,20 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                         .map_err(|_| DbError::QueryParse(format!("invalid float '{num}'")))?;
                     tokens.push(Token::FloatLit(f));
                 } else {
-                    let iv = num
-                        .parse::<i64>()
-                        .map_err(|_| DbError::QueryParse(format!("invalid integer '{num}'")))?;
-                    tokens.push(Token::IntLit(iv));
+                    if let Ok(iv) = num.parse::<i64>() {
+                        tokens.push(Token::IntLit(iv));
+                    } else {
+                        #[cfg(feature = "full")]
+                        let allow_uint =
+                            !crate::cluster::apply_level::legacy_uint64_literals_and_json_active();
+                        #[cfg(not(feature = "full"))]
+                        let allow_uint = true;
+                        if allow_uint && let Ok(uv) = num.parse::<u64>() {
+                            tokens.push(Token::UintLit(uv));
+                        } else {
+                            return Err(DbError::QueryParse(format!("invalid integer '{num}'")));
+                        }
+                    }
                 }
             }
             c if c.is_ascii_alphabetic()

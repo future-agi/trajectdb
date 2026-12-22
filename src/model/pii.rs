@@ -211,7 +211,11 @@ pub fn redact_json_value_pii(v: &mut crate::codec::json::JsonValue) -> u64 {
         JsonValue::String(s) => redact_string(s),
         JsonValue::Array(arr) => arr.iter_mut().map(redact_json_value_pii).sum(),
         JsonValue::Object(map) => map.values_mut().map(redact_json_value_pii).sum(),
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => 0,
     }
 }
 

@@ -13,6 +13,14 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut allow_reconcile = true;
         for _ in 0..MAX_ATTEMPTS {
+            if self.is_shutting_down() {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
             let (plan, generation) = {
                 let (_gate, mut db) = self.lock_for_lww_clear_decision()?;
                 if self.merges_paused() {
@@ -36,7 +44,7 @@ impl TrajectDb {
             }
             #[cfg(test)]
             self.pause_maintenance("merge");
-            let mut output = plan.build()?;
+            let mut output = plan.build_cancellable(Some(&self.shutdown_cancel))?;
             // Staged outputs now sit in segments/ without being in the catalog.
             #[cfg(test)]
             self.pause_maintenance("merge_built");
@@ -158,6 +166,14 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         for _ in 0..MAX_ATTEMPTS {
+            if self.is_shutting_down() {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
             let mut plan = {
                 let mut db = self
                     .inner
@@ -176,7 +192,7 @@ impl TrajectDb {
             };
             #[cfg(test)]
             self.pause_maintenance("eval");
-            let built = plan.build();
+            let built = plan.build_cancellable(Some(&self.shutdown_cancel));
             let _publish = self
                 .s3_publish_lock
                 .lock()
@@ -194,6 +210,14 @@ impl TrajectDb {
                 continue;
             }
             built?;
+            if self.is_shutting_down() {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
             let count = plan.commit(&mut db.eval_lsm)?;
             db.data_generation.fetch_add(1, Ordering::Release);
             return Ok(count);

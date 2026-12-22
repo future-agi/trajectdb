@@ -192,13 +192,250 @@ function apiFetch(input, init = {}) {
   });
 }
 
+class ExactInt {
+  constructor(raw) { this.raw = raw; }
+  toString() { return this.raw; }
+  valueOf() { return Number(this.raw); }
+}
+
+// Iterative lossless RFC 8259 JSON parser: uses an explicit stack (no call-stack recursion)
+// so deeply nested trace trees (e.g. 50,000-deep parent chains) never overflow the JS stack,
+// while preserving integer tokens outside IEEE-754 safe-integer precision as ExactInt(raw).
+function parseJsonLossless(text) {
+  let i = 0;
+  const n = text.length;
+  function skipWs() {
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+      else break;
+    }
+  }
+  function parseString() {
+    const start = i;
+    i++; // opening '"'
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 92) { i += 2; continue; }
+      if (c === 34) { i++; return JSON.parse(text.slice(start, i)); }
+      i++;
+    }
+    throw new SyntaxError('Unterminated JSON string');
+  }
+  function parseNumber() {
+    const start = i;
+    if (text.charCodeAt(i) === 45) i++;
+    let isFloat = false;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c >= 48 && c <= 57) { i++; }
+      else if (c === 46 || c === 101 || c === 69) {
+        isFloat = true;
+        i++;
+        if (i < n && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i++;
+      } else break;
+    }
+    const raw = text.slice(start, i);
+    const num = Number(raw);
+    if (!isFloat && (!Number.isSafeInteger(num) || String(num) !== raw)) {
+      return new ExactInt(raw);
+    }
+    return num;
+  }
+
+  // Stack frames: { type: 'obj', container, key } or { type: 'arr', container }
+  const stack = [];
+  let root;
+  let hasRoot = false;
+  let expectingValue = true;
+
+  function attach(val) {
+    if (stack.length === 0) {
+      root = val;
+      hasRoot = true;
+    } else {
+      const top = stack[stack.length - 1];
+      if (top.type === 'arr') {
+        top.container.push(val);
+      } else {
+        top.container[top.key] = val;
+        top.key = null;
+      }
+    }
+  }
+
+  while (true) {
+    skipWs();
+    if (expectingValue) {
+      if (i >= n) throw new SyntaxError('Unexpected end of JSON');
+      const c = text.charCodeAt(i);
+      if (c === 123) {
+        i++;
+        const obj = {};
+        attach(obj);
+        skipWs();
+        if (i < n && text.charCodeAt(i) === 125) {
+          i++;
+          expectingValue = false;
+        } else {
+          if (i >= n || text.charCodeAt(i) !== 34) throw new SyntaxError('Expected object key');
+          const k = parseString();
+          skipWs();
+          if (i >= n || text.charCodeAt(i) !== 58) throw new SyntaxError('Expected :');
+          i++;
+          stack.push({ type: 'obj', container: obj, key: k });
+          expectingValue = true;
+        }
+      } else if (c === 91) {
+        i++;
+        const arr = [];
+        attach(arr);
+        skipWs();
+        if (i < n && text.charCodeAt(i) === 93) {
+          i++;
+          expectingValue = false;
+        } else {
+          stack.push({ type: 'arr', container: arr });
+          expectingValue = true;
+        }
+      } else {
+        let val;
+        if (c === 34) val = parseString();
+        else if (c === 116 && text.slice(i, i + 4) === 'true') { i += 4; val = true; }
+        else if (c === 102 && text.slice(i, i + 5) === 'false') { i += 5; val = false; }
+        else if (c === 110 && text.slice(i, i + 4) === 'null') { i += 4; val = null; }
+        else if (c === 45 || (c >= 48 && c <= 57)) val = parseNumber();
+        else throw new SyntaxError('Unexpected token in JSON');
+        attach(val);
+        expectingValue = false;
+      }
+    } else {
+      if (stack.length === 0) break;
+      const top = stack[stack.length - 1];
+      if (i >= n) throw new SyntaxError('Unexpected end of JSON');
+      const sep = text.charCodeAt(i);
+      if (top.type === 'arr') {
+        if (sep === 44) {
+          i++;
+          expectingValue = true;
+        } else if (sep === 93) {
+          i++;
+          stack.pop();
+        } else {
+          throw new SyntaxError('Expected , or ]');
+        }
+      } else {
+        if (sep === 44) {
+          i++;
+          skipWs();
+          if (i >= n || text.charCodeAt(i) !== 34) throw new SyntaxError('Expected object key');
+          top.key = parseString();
+          skipWs();
+          if (i >= n || text.charCodeAt(i) !== 58) throw new SyntaxError('Expected :');
+          i++;
+          expectingValue = true;
+        } else if (sep === 125) {
+          i++;
+          stack.pop();
+        } else {
+          throw new SyntaxError('Expected , or }');
+        }
+      }
+    }
+  }
+  skipWs();
+  if (!hasRoot || i !== n) throw new SyntaxError('Trailing characters in JSON');
+  return root;
+}
+
+// Iterative lossless JSON serializer so deep objects never overflow the call stack.
+function stringifyJsonLossless(val, space = 0) {
+  const out = [];
+  const stack = [{ kind: 'val', val, depth: 0 }];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame.kind === 'lit') {
+      out.push(frame.text);
+      continue;
+    }
+    const v = frame.val;
+    const depth = frame.depth;
+    if (v === null || v === undefined) { out.push('null'); continue; }
+    if (v instanceof ExactInt) { out.push(v.raw); continue; }
+    if (typeof v === 'boolean') { out.push(v ? 'true' : 'false'); continue; }
+    if (typeof v === 'number') { out.push(Number.isFinite(v) ? String(v) : 'null'); continue; }
+    if (typeof v === 'string') { out.push(JSON.stringify(v)); continue; }
+    if (Array.isArray(v)) {
+      if (v.length === 0) { out.push('[]'); continue; }
+      const pad = space ? '\n' + ' '.repeat(space * (depth + 1)) : '';
+      const closePad = space ? '\n' + ' '.repeat(space * depth) : '';
+      out.push('[' + pad);
+      stack.push({ kind: 'lit', text: closePad + ']' });
+      for (let idx = v.length - 1; idx >= 0; idx--) {
+        stack.push({ kind: 'val', val: v[idx], depth: depth + 1 });
+        if (idx > 0) stack.push({ kind: 'lit', text: ',' + pad });
+      }
+      continue;
+    }
+    if (typeof v === 'object') {
+      const keys = Object.keys(v).filter(k => v[k] !== undefined);
+      if (keys.length === 0) { out.push('{}'); continue; }
+      const pad = space ? '\n' + ' '.repeat(space * (depth + 1)) : '';
+      const closePad = space ? '\n' + ' '.repeat(space * depth) : '';
+      const colon = space ? ': ' : ':';
+      out.push('{' + pad);
+      stack.push({ kind: 'lit', text: closePad + '}' });
+      for (let idx = keys.length - 1; idx >= 0; idx--) {
+        const k = keys[idx];
+        stack.push({ kind: 'val', val: v[k], depth: depth + 1 });
+        stack.push({ kind: 'lit', text: JSON.stringify(k) + colon });
+        if (idx > 0) stack.push({ kind: 'lit', text: ',' + pad });
+      }
+      continue;
+    }
+    out.push('null');
+  }
+  return out.join('');
+}
+
+function formatQueryCell(v) {
+  if (v === null || v === undefined) return 'NULL';
+  if (v instanceof ExactInt) return v.raw;
+  if (typeof v === 'number') return !Number.isInteger(v) ? v.toFixed(4) : String(v);
+  if (typeof v === 'object') return stringifyJsonLossless(v, 0);
+  return String(v);
+}
+
+function renderQueryResultHtml(d) {
+  const cols = d.columns || [];
+  let html = '<table><thead><tr>' + cols.map(c => `<th>${escapeHtml(c)}</th>`).join('') + '</tr></thead><tbody>';
+  for (const row of (d.rows || [])) {
+    html += '<tr>' + cols.map((c, i) => {
+      // Rows are positional arrays when a column label repeats (e.g. JOIN a.id, b.id).
+      const v = Array.isArray(row) ? row[i] : row[c];
+      const str = formatQueryCell(v);
+      if (c === 'trace_id' && str.length >= 16) {
+        return `<td><a href="#" class="trace-jump" data-trace-id="${escapeHtml(str)}" style="color:var(--accent)">${escapeHtml(str.slice(0,16))}...</a></td>`;
+      }
+      const cls = c === 'status' ? (str === 'ERROR' ? 'err' : 'ok') : '';
+      return `<td class="${cls}">${escapeHtml(str)}</td>`;
+    }).join('') + '</tr>';
+  }
+  html += '</tbody></table>';
+  return html;
+}
+
+async function readJsonLossless(resp) {
+  return parseJsonLossless(await resp.text());
+}
+
 async function loadStats() {
   const r = await apiFetch('/api/v1/stats');
   if (!r.ok) {
     document.getElementById('statsGrid').innerHTML = '';
     return;
   }
-  const s = await r.json();
+  const s = await readJsonLossless(r);
   const cards = [
     ['Traces / Spans', `${s.total_traces} / ${s.total_spans}`, `${s.columnar_segments} .tseg segs`],
     ['Merkle-DAG Dedup', `${(s.merkle_dedup_savings_ratio||1).toFixed(2)}x`, `${s.merkle_unique_chunks} chunks (${s.merkle_dedup_message_refs} deduped)`],
@@ -217,7 +454,7 @@ async function executeQuery(q, { readOnly = false, recordExplicit = false } = {}
   const headers = {'Content-Type':'application/json'};
   if (readOnly) headers['X-TrajectDB-Read-Only'] = '1';
   const r = await apiFetch('/api/v1/query', { method: 'POST', headers, body: JSON.stringify({query: q}) });
-  const d = await r.json();
+  const d = await readJsonLossless(r);
   if (d.error) {
     if (recordExplicit && !readOnly) lastExplicitReadQuery = null;
     document.getElementById('queryMeta').innerHTML = `<span class="err">Error: ${escapeHtml(d.error)}</span>`;
@@ -228,27 +465,12 @@ async function executeQuery(q, { readOnly = false, recordExplicit = false } = {}
     const head = q.trim().replace(/^(--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/g, '').split(/\s+/)[0]?.toUpperCase();
     lastExplicitReadQuery = (head === 'SELECT' || head === 'WITH' || head === 'SHOW' || head === 'DESCRIBE' || head === 'EXPLAIN') ? q : null;
   }
-  document.getElementById('queryMeta').textContent = `${d.row_count} rows in ${(d.elapsed_ms||0).toFixed(2)} ms · segments scanned=${d.segments_scanned}, pruned=${d.segments_pruned}`;
+  document.getElementById('queryMeta').textContent = `${d.row_count} rows in ${(Number(d.elapsed_ms)||0).toFixed(2)} ms · segments scanned=${d.segments_scanned}, pruned=${d.segments_pruned}`;
   if (d.text) {
     document.getElementById('queryResult').innerHTML = `<pre>${escapeHtml(d.text)}</pre>`;
     return;
   }
-  const cols = d.columns || [];
-  let html = '<table><thead><tr>' + cols.map(c => `<th>${escapeHtml(c)}</th>`).join('') + '</tr></thead><tbody>';
-  for (const row of (d.rows || [])) {
-    html += '<tr>' + cols.map((c, i) => {
-      // Rows are positional arrays when a column label repeats (e.g. JOIN a.id, b.id).
-      const v = Array.isArray(row) ? row[i] : row[c];
-      let str = v === null || v === undefined ? 'NULL' : (typeof v === 'number' && !Number.isInteger(v) ? v.toFixed(4) : String(v));
-      if (c === 'trace_id' && str.length >= 16) {
-        return `<td><a href="#" class="trace-jump" data-trace-id="${escapeHtml(str)}" style="color:var(--accent)">${escapeHtml(str.slice(0,16))}...</a></td>`;
-      }
-      const cls = c === 'status' ? (str === 'ERROR' ? 'err' : 'ok') : '';
-      return `<td class="${cls}">${escapeHtml(str)}</td>`;
-    }).join('') + '</tr>';
-  }
-  html += '</tbody></table>';
-  document.getElementById('queryResult').innerHTML = html;
+  document.getElementById('queryResult').innerHTML = renderQueryResultHtml(d);
 }
 
 async function runQuery() {
@@ -269,12 +491,12 @@ async function inspectTrace() {
   const view = document.getElementById('traceView');
   try {
     const [tr, ca] = await Promise.all([
-      apiFetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
-      apiFetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
+      apiFetch(`/api/v1/traces/${enc}/tree`).then(readJsonLossless),
+      apiFetch(`/api/v1/traces/${enc}/cache`).then(readJsonLossless),
     ]);
     view.innerHTML =
       `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(traceTreeText(tr))}</pre>` +
-      `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(JSON.stringify(ca, null, 2))}</pre>`;
+      `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(stringifyJsonLossless(ca, 2))}</pre>`;
   } catch (e) {
     view.innerHTML = `<span class="err">Trace view failed: ${escapeHtml(e && e.message ? e.message : e)}</span>`;
   }
@@ -287,10 +509,10 @@ const TRACE_TREE_JSON_MAX_DEPTH = 64;
 const TRACE_TREE_INDENT_CAP = 32;
 
 function traceTreeText(tr) {
-  if (!tr || typeof tr !== 'object' || !Array.isArray(tr.roots)) return JSON.stringify(tr, null, 2);
+  if (!tr || typeof tr !== 'object' || !Array.isArray(tr.roots)) return stringifyJsonLossless(tr, 2);
   if (Number(tr.max_depth) <= TRACE_TREE_JSON_MAX_DEPTH) {
     try {
-      return JSON.stringify(tr, null, 2);
+      return stringifyJsonLossless(tr, 2);
     } catch (_) {
       // Fall through to the flat listing.
     }
@@ -299,7 +521,7 @@ function traceTreeText(tr) {
   for (const k of Object.keys(tr)) {
     if (k !== 'roots') summary[k] = tr[k];
   }
-  const lines = [JSON.stringify(summary, null, 2), `spans (one per line, depth-first; * = critical path; indentation stops at depth ${TRACE_TREE_INDENT_CAP}):`];
+  const lines = [stringifyJsonLossless(summary, 2), `spans (one per line, depth-first; * = critical path; indentation stops at depth ${TRACE_TREE_INDENT_CAP}):`];
   const stack = [];
   for (let i = tr.roots.length - 1; i >= 0; i--) stack.push(tr.roots[i]);
   while (stack.length) {
@@ -308,7 +530,7 @@ function traceTreeText(tr) {
     const depth = Number(n.depth) || 0;
     let span;
     try {
-      span = JSON.stringify(n.span);
+      span = stringifyJsonLossless(n.span, 0);
     } catch (_) {
       span = '(span too deeply nested to show)';
     }
@@ -323,8 +545,8 @@ async function createReplay() {
   const tid = document.getElementById('traceIdInput').value.trim();
   const step = document.getElementById('replayStepInput').value || 1;
   if (!tid) return;
-  const r = await apiFetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} }).then(r => r.json());
-  document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${escapeHtml(step)})</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  const r = await apiFetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} }).then(readJsonLossless);
+  document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${escapeHtml(step)})</h3><pre>${escapeHtml(stringifyJsonLossless(r, 2))}</pre>`;
 }
 
 async function runDiff() {
@@ -334,8 +556,8 @@ async function runDiff() {
   const r = await apiFetch('/api/v1/experiments/diff', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({exp_a, exp_b, metric})
-  }).then(r => r.json());
-  document.getElementById('diffView').innerHTML = `<pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  }).then(readJsonLossless);
+  document.getElementById('diffView').innerHTML = `<pre>${escapeHtml(stringifyJsonLossless(r, 2))}</pre>`;
 }
 
 async function runHybrid() {
@@ -343,16 +565,16 @@ async function runHybrid() {
   const r = await apiFetch('/api/v1/search/hybrid', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({query, limit: 15})
-  }).then(r => r.json());
-  document.getElementById('clusterView').innerHTML = `<h3>Hybrid BM25 + HNSW RRF Results</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  }).then(readJsonLossless);
+  document.getElementById('clusterView').innerHTML = `<h3>Hybrid BM25 + HNSW RRF Results</h3><pre>${escapeHtml(stringifyJsonLossless(r, 2))}</pre>`;
 }
 
 async function runClusters() {
   const r = await apiFetch('/api/v1/failures/cluster', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({k: 3})
-  }).then(r => r.json());
-  document.getElementById('clusterView').innerHTML = `<h3>Semantic Failure Clusters (k-means++ over HNSW/Sketch Embeddings)</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+  }).then(readJsonLossless);
+  document.getElementById('clusterView').innerHTML = `<h3>Semantic Failure Clusters (k-means++ over HNSW/Sketch Embeddings)</h3><pre>${escapeHtml(stringifyJsonLossless(r, 2))}</pre>`;
 }
 
 async function compactDb() {
