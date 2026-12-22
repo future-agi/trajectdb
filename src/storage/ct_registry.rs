@@ -191,7 +191,33 @@ pub(super) struct Registry {
     maintenance_waiting: std::sync::atomic::AtomicUsize,
     // Bumped by an operation after which no export that started earlier may finish (a key purge).
     export_cancels: std::sync::atomic::AtomicU64,
+    // Per-table writer pause set used only during the final off-lock catch-up stage of a TDE
+    // upgrade so dirty tables can be staged off `tables.write()` without blocking unrelated tables.
+    paused_writers: (Mutex<HashSet<String>>, Condvar),
     writes: WriteCounter,
+}
+
+pub(super) struct PausedWritersGuard<'a> {
+    registry: &'a Registry,
+    names: Vec<String>,
+}
+
+impl Drop for PausedWritersGuard<'_> {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        let mut paused = self
+            .registry
+            .paused_writers
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for name in &self.names {
+            paused.remove(name);
+        }
+        self.registry.paused_writers.1.notify_all();
+    }
 }
 
 impl Registry {
@@ -210,7 +236,30 @@ impl Registry {
             ddl: Mutex::new(()),
             maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
             export_cancels: std::sync::atomic::AtomicU64::new(0),
+            paused_writers: (Mutex::new(HashSet::new()), Condvar::new()),
             writes,
+        }
+    }
+
+    /// Pause new [`Self::lease`] acquisitions for the specified table names only, without holding
+    /// the maintenance gate or blocking reads/writes on any other table.
+    pub fn pause_writers(&self, names: &[String]) -> PausedWritersGuard<'_> {
+        let mut inserted = Vec::with_capacity(names.len());
+        if !names.is_empty() {
+            let mut paused = self
+                .paused_writers
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for name in names {
+                if paused.insert(name.clone()) {
+                    inserted.push(name.clone());
+                }
+            }
+        }
+        PausedWritersGuard {
+            registry: self,
+            names: inserted,
         }
     }
 
@@ -271,6 +320,15 @@ impl Registry {
     }
 
     pub fn lease(&self, name: &str, fold: bool) -> Result<Lease<'_>> {
+        {
+            let mut paused = self.paused_writers.0.lock().map_err(poison)?;
+            while !paused.is_empty()
+                && (paused.contains(name)
+                    || (fold && paused.iter().any(|p| p.eq_ignore_ascii_case(name))))
+            {
+                paused = self.paused_writers.1.wait(paused).map_err(poison)?;
+            }
+        }
         let gate = self.maintenance.read().map_err(poison)?;
         let slot = self
             .names

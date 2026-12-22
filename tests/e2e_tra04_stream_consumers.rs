@@ -1871,3 +1871,229 @@ fn kafka_consumer_routes_offsets_to_remote_coordinator_and_retries_load_in_progr
     boot_thread.join().unwrap();
     coord_thread.join().unwrap();
 }
+
+#[test]
+fn kafka_find_coordinator_unreachable_host_falls_back_to_bootstrap() {
+    use trajectdb::{DbConfig, TrajectDb};
+
+    // Simulate a Kafka proxy / port-forward setup where `FindCoordinator` returns an advertised
+    // host:port that is unreachable from TrajectDB (here a closed localhost port). The consumer
+    // must fall back cleanly to the bootstrap connection (`brokers[0]`) and complete OffsetFetch,
+    // Fetch, ingest, and OffsetCommit rather than aborting all ingest.
+    let unreachable_port = i32::from(free_port());
+    let payload = r#"{"name":"fallback_coord_span","start_ns":1700000000000000100,"end_ns":1700000000000000200}"#;
+    let batch = encode_record_batch_v2_with_codec(
+        0,
+        &[KafkaProduceRecord {
+            key: None,
+            value: Some(payload.as_bytes().to_vec()),
+            timestamp_ms: None,
+            headers: Vec::new(),
+        }],
+        0,
+    )
+    .unwrap();
+
+    let topic = "fallback-coord-topic".to_string();
+    let committed = Arc::new(Mutex::new(HashMap::<i32, i64>::new()));
+    let find_calls = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let boot_addr = listener.local_addr().unwrap().to_string();
+
+    let t_bg = topic.clone();
+    let b_bg = batch.clone();
+    let comm_bg = Arc::clone(&committed);
+    let find_bg = Arc::clone(&find_calls);
+    let stop_bg = Arc::clone(&stop);
+    let broker_thread = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let t_c = t_bg.clone();
+                    let b_c = b_bg.clone();
+                    let comm_c = Arc::clone(&comm_bg);
+                    let find_c = Arc::clone(&find_bg);
+                    let stop_c = Arc::clone(&stop_bg);
+                    workers.push(thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                        while !stop_c.load(Ordering::Acquire) {
+                            let mut len_buf = [0u8; 4];
+                            match sock.read_exact(&mut len_buf) {
+                                Ok(()) => {}
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let frame_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; frame_len];
+                            if sock.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let mut r = KafkaWireReader::new(&body);
+                            let api_key = r.read_i16().unwrap();
+                            let _api_ver = r.read_i16().unwrap();
+                            let corr_id = r.read_i32().unwrap();
+                            let _client_id = r.read_nullable_string().unwrap();
+
+                            let mut w = KafkaWireWriter::new();
+                            w.write_i32(corr_id);
+                            match api_key {
+                                KAFKA_API_FIND_COORDINATOR => {
+                                    let _group = r.read_string().unwrap();
+                                    find_c.fetch_add(1, Ordering::AcqRel);
+                                    w.write_i16(0);
+                                    w.write_i32(99);
+                                    w.write_string("127.0.0.1").unwrap();
+                                    w.write_i32(unreachable_port);
+                                }
+                                9 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let cur = comm_c
+                                        .lock()
+                                        .unwrap()
+                                        .get(&pidx)
+                                        .copied()
+                                        .unwrap_or(-1);
+                                    w.write_i32(1);
+                                    w.write_string(&t_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i64(cur);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i16(0);
+                                }
+                                2 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    w.write_i32(1);
+                                    w.write_string(&t_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(-1);
+                                    w.write_i64(0);
+                                }
+                                1 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _mw = r.read_i32().unwrap();
+                                    let _mb = r.read_i32().unwrap();
+                                    let _maxb = r.read_i32().unwrap();
+                                    let _iso = r.read_i8().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let fetch_off = r.read_i64().unwrap();
+                                    w.write_i32(0);
+                                    w.write_i32(1);
+                                    w.write_string(&t_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(1);
+                                    w.write_i64(1);
+                                    w.write_i32(0);
+                                    w.write_nullable_bytes(if fetch_off == 0 {
+                                        Some(&b_c)
+                                    } else {
+                                        None
+                                    })
+                                    .unwrap();
+                                }
+                                8 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _gen = r.read_i32().unwrap();
+                                    let _mem = r.read_string().unwrap();
+                                    let _ret = r.read_i64().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let off = r.read_i64().unwrap();
+                                    let _meta = r.read_nullable_string().unwrap();
+                                    comm_c.lock().unwrap().insert(pidx, off);
+                                    w.write_i32(1);
+                                    w.write_string(&t_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                }
+                                _ => break,
+                            }
+                            let resp = w.into_bytes();
+                            let mut framed = Vec::with_capacity(4 + resp.len());
+                            framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&resp);
+                            if sock.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let dir = TempDirGuard::new("coord_unreachable_fallback");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.set_allow_private_stream_brokers(true);
+    db.register_stream_source(StreamSourceDef {
+        source_id: "fallback_coord_src".into(),
+        tenant_id: "acme".into(),
+        org_id: None,
+        payload_format: PayloadFormat::TrajectJson,
+        kind: StreamSourceKind::Kafka {
+            brokers: vec![boot_addr],
+            topic,
+            partitions: vec![0],
+            consumer_group: "cg-fallback".into(),
+            sasl_plain: None,
+            use_tls: false,
+            tls_server_name: None,
+            timeout_ms: 3000,
+            allow_private_endpoints_for_test: true,
+        },
+        enabled: true,
+        created_ns: 1,
+    })
+    .unwrap();
+
+    let summary = db.poll_stream_sources_once().unwrap();
+    assert!(
+        summary.errors.is_empty(),
+        "unreachable advertised coordinator must fall back to bootstrap without error: {:?}",
+        summary.errors
+    );
+    assert_eq!(summary.spans_ingested, 1);
+    assert!(find_calls.load(Ordering::Acquire) >= 1);
+    assert_eq!(committed.lock().unwrap().get(&0), Some(&1));
+
+    let cnt = db.query("SELECT COUNT(*) FROM spans WHERE name = 'fallback_coord_span'").unwrap();
+    assert_eq!(cnt.rows[0][0], JsonValue::Int(1));
+
+    stop.store(true, Ordering::Release);
+    broker_thread.join().unwrap();
+}

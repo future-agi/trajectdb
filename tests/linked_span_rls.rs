@@ -688,10 +688,19 @@ fn snapshot_materialized_view_enforces_spans_rls() -> Result<()> {
             .rows;
         assert_eq!(su_rows.len(), 2);
 
-        // Verify level-1 replicated apply parity vs level-2 enforcement.
+        // Verify level-1 replicated apply parity vs level-2 enforcement with real MV reads:
+        // level 1 preserves the earlier permissive behavior, while level 2 fails closed.
         {
             let _lvl1 = ApplyLevelScope::enter(1);
             assert!(replicated_apply_below(LEVEL_MV_SNAPSHOT_RLS));
+            let lvl1_rows = db
+                .query_as_role("SELECT * FROM hidden_mv", Some("tenant_a"))?
+                .rows;
+            assert_eq!(
+                lvl1_rows.len(),
+                2,
+                "level 1 replicated apply must preserve legacy un-filtered snapshot MV reads"
+            );
         }
         {
             let _lvl2 = ApplyLevelScope::enter(2);

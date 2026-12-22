@@ -10709,8 +10709,40 @@ impl ShardRaftGroup {
                         .is_ok()
                     && self.leader_ready_for_catalog_check()?
                     && self.db.custom_tables().describe_table(name).is_err()
-                    && !has_legacy_user_table(name)?
-                    && !is_known_builtin_or_mv(name)?
+                    && !{
+                        let low = name.trim().to_ascii_lowercase();
+                        crate::storage::custom_tables::is_reserved_table_name(&low)
+                            || matches!(
+                                low.as_str(),
+                                "memories"
+                                    | "datasets"
+                                    | "media_assets"
+                                    | "media_tracks"
+                                    | "media_chunks"
+                                    | "computer_actions"
+                                    | "voice_sessions"
+                                    | "voice_turns"
+                                    | "sensor_frames"
+                                    | "plan_graphs"
+                                    | "rl_signals"
+                                    | "checkpoints"
+                                    | "generations"
+                                    | "dictionaries"
+                                    | "alerts"
+                                    | "branches"
+                                    | "rollups"
+                            )
+                            || self.db.mv_catalog().get_mv(name)?.is_some()
+                            || {
+                                let guard = self
+                                    .db
+                                    .inner
+                                    .read()
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                guard.eval_lsm.get_materialized_view(&low)?.is_some()
+                                    || guard.eval_lsm.get_user_table(&low)?.is_some()
+                            }
+                    }
                 {
                     // Refuse before the log: apply would treat a missing table as an already
                     // applied DROP and report success. The check reads the catalog only once

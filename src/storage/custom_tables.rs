@@ -12826,23 +12826,40 @@ impl CustomTableStore {
         }))
     }
 
-    /// Phase 2 of 2-phase lock-free monotonic remote refresh: acquires `self.tables.write()`,
-    /// atomically re-checks `staged.epoch > mounted_epoch` (returning `false` with ZERO rollback
-    /// if superseded), swaps updated tables, updates `mounted_epoch`, and invalidates affected
-    /// tables in `self.block_cache` BEFORE dropping `tables.write()`.
+    /// Phase 2 of 2-phase lock-free monotonic remote refresh: acquires `self.tables.ddl()`
+    /// (never taking the whole-store `tables.write()` maintenance barrier so unrelated tables
+    /// continue serving reads and writes concurrently), atomically re-checks
+    /// `staged.epoch > mounted_epoch` (returning `false` with ZERO rollback if superseded),
+    /// swaps only changed/added/removed tables, updates `mounted_epoch`, and invalidates affected
+    /// tables in `self.block_cache`.
     pub fn commit_remote_refresh(&self, staged: StagedCustomTableRefresh) -> bool {
-        let Ok(mut guard) = self.tables.write() else {
+        let Ok(ddl) = self.tables.ddl() else {
             return false;
         };
         if staged.epoch <= self.mounted_epoch.load(AtomicOrdering::Acquire) {
             return false;
         }
+        #[cfg(test)]
+        COMMIT_REMOTE_REFRESH_PAUSE.with(|hook| {
+            if let Some(cb) = hook.take() {
+                cb();
+            }
+        });
 
+        let Ok(current_slots) = ddl.slots() else {
+            return false;
+        };
+        let mut new_tables = staged.new_tables;
         let mut to_invalidate: HashSet<String> = staged.invalidated_tables.into_iter().collect();
-        for (old_name, old_st) in guard.iter() {
-            match staged.new_tables.get(old_name) {
+        for (old_name, old_slot) in current_slots {
+            let Ok(Some(old_st)) = old_slot.snapshot() else {
+                continue;
+            };
+            match new_tables.remove(&old_name) {
                 None => {
+                    drop(old_st);
                     to_invalidate.insert(old_name.clone());
+                    let _ = ddl.replace(&old_name, &old_slot, None);
                 }
                 Some(new_st) => {
                     let changed = old_st.schema.schema_version != new_st.schema.schema_version
@@ -12862,14 +12879,19 @@ impl CustomTableStore {
                                     _ => true,
                                 }
                         });
+                    drop(old_st);
                     if changed {
                         to_invalidate.insert(old_name.clone());
+                        let _ = ddl.replace(&old_name, &old_slot, Some(new_st));
                     }
                 }
             }
         }
+        for (new_name, new_st) in new_tables {
+            to_invalidate.insert(new_name.clone());
+            let _ = ddl.insert(new_name, new_st);
+        }
 
-        *guard = staged.new_tables;
         if let Ok(mut rs) = self.remote_store.write() {
             *rs = Some(staged.store);
         }
@@ -12881,7 +12903,7 @@ impl CustomTableStore {
         for tname in to_invalidate {
             self.block_cache.invalidate_table(&tname);
         }
-        drop(guard);
+        drop(ddl);
         true
     }
 
@@ -13026,31 +13048,53 @@ impl CustomTableStore {
 
     pub(crate) fn try_purge_memtables_for_key(&self, key_name: &str) -> Result<()> {
         // A snapshot export that started before the purge may already hold values read with
-        // the purged key. It stops at its next check instead of finishing, and this purge waits
-        // for at most the export's current segment decode and chunk write.
+        // the purged key. It stops at its next check instead of finishing, and this purge runs
+        // under `ddl()` plus per-table locks only on tables that actually reference `key_name`
+        // so unrelated tables keep serving reads and writes concurrently.
         self.tables.cancel_exports();
-        let guard = self.tables.write();
+        let ddl = self.tables.ddl()?;
         self.block_cache.clear();
-        let mut guard = guard?;
-        for state in guard.values_mut() {
-            let matching_cols: Vec<(String, u32)> = state
-                .schema
-                .columns
-                .iter()
-                .filter_map(|c| match &c.encryption {
-                    Some(ColumnEncryption::NamedKey(k)) if k == key_name => {
-                        Some((c.name.clone(), c.col_id))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if matching_cols.is_empty() || state.memtable.is_empty() {
+        for (tname, slot) in ddl.slots()? {
+            let matching_cols: Vec<(String, u32)> = {
+                let Some(snap) = slot.snapshot()? else {
+                    continue;
+                };
+                if snap.memtable.is_empty() {
+                    continue;
+                }
+                snap.schema
+                    .columns
+                    .iter()
+                    .filter_map(|c| match &c.encryption {
+                        Some(ColumnEncryption::NamedKey(k)) if k == key_name => {
+                            Some((c.name.clone(), c.col_id))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            if matching_cols.is_empty() {
+                continue;
+            }
+            #[cfg(test)]
+            PURGE_MEMTABLES_FOR_KEY_PAUSE.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+            let mut edit = match slot.edit(&tname) {
+                Ok(e) => e,
+                Err(DbError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if edit.memtable.is_empty() {
+                edit.discard();
                 continue;
             }
             for (_, col_id) in &matching_cols {
-                state.shredded_memtable_col_ids.insert(*col_id);
+                edit.shredded_memtable_col_ids.insert(*col_id);
             }
-            for row in &mut state.memtable {
+            for row in &mut edit.memtable {
                 if let Some(map) = Arc::get_mut(&mut row.data) {
                     for (col_name, _) in &matching_cols {
                         if let Some(mut old_val) = map.remove(col_name) {
@@ -13246,16 +13290,18 @@ impl CustomTableStore {
 
         // Phase 3: Atomically swap staged files and in-memory states under a brief `tables.write()`.
         // If a concurrent write advanced any table between releasing `ddl` and taking `tables.write()`,
-        // re-stage only the affected table(s) off-lock and retry. Under sustained continuous write
-        // load, fall back on the final attempt to re-staging the remaining dirty table(s) under the
-        // write guard so TDE upgrade always completes rather than failing with `Conflict`.
+        // re-stage only the affected table(s) off-lock and retry. After `MAX_OPTIMISTIC_SWAP_ATTEMPTS`,
+        // pause writers only on the dirty table(s) via `pause_writers` (leaving unrelated tables
+        // completely unblocked) while re-staging them off `tables.write()`, so segment reads and
+        // re-encryption NEVER run under `tables.write()`.
         let mut trash_idx = 0usize;
         let has_tables = {
-            const MAX_OPTIMISTIC_SWAP_ATTEMPTS: usize = 8;
+            const MAX_OPTIMISTIC_SWAP_ATTEMPTS: usize = 3;
             let mut attempt = 0usize;
+            let mut paused_guards = Vec::new();
+            let mut paused_names: HashSet<String> = HashSet::new();
             loop {
                 attempt += 1;
-                let final_fallback = attempt > MAX_OPTIMISTIC_SWAP_ATTEMPTS;
                 let mismatch: Option<(Vec<String>, Vec<String>)> = {
                     let mut guard = self
                         .tables
@@ -13284,23 +13330,6 @@ impl CustomTableStore {
                     for tname in staged.keys() {
                         if !guard.contains_key(tname) {
                             to_drop.push(tname.clone());
-                        }
-                    }
-                    if final_fallback && (!to_restage.is_empty() || !to_drop.is_empty()) {
-                        for tname in to_drop.drain(..) {
-                            staged.remove(&tname);
-                            let _ = remove_dir_if_exists(&stage_cleanup.path().join(&tname));
-                            let _ = remove_file_if_exists(
-                                &stage_cleanup.path().join(format!("{tname}.wal")),
-                            );
-                        }
-                        for tname in to_restage.drain(..) {
-                            if let Some(cur) = guard.get(&tname) {
-                                let fresh_rows =
-                                    read_all_rows_evolved_locked(cur, true, old_kr.as_ref())?;
-                                let entry = stage_table(&tname, cur, &fresh_rows, cur.clean_deduped)?;
-                                staged.insert(tname, entry);
-                            }
                         }
                     }
                     if to_restage.is_empty() && to_drop.is_empty() {
@@ -13353,6 +13382,16 @@ impl CustomTableStore {
                             &stage_cleanup.path().join(format!("{tname}.wal")),
                         );
                     }
+                    if attempt >= MAX_OPTIMISTIC_SWAP_ATTEMPTS {
+                        let newly_paused: Vec<String> = to_restage
+                            .iter()
+                            .filter(|t| paused_names.insert((*t).clone()))
+                            .cloned()
+                            .collect();
+                        if !newly_paused.is_empty() {
+                            paused_guards.push(self.tables.pause_writers(&newly_paused));
+                        }
+                    }
                     let retry_ddl = self.tables.ddl()?;
                     for tname in to_restage {
                         let Some(slot) = retry_ddl.find(&tname, false)? else {
@@ -13363,6 +13402,10 @@ impl CustomTableStore {
                             );
                             continue;
                         };
+                        if paused_names.contains(&tname) {
+                            // Drain any writer that entered `lease()` before `pause_writers`.
+                            let _ = slot.lock(&tname);
+                        }
                         let Some(cur) = slot.snapshot()? else {
                             continue;
                         };
@@ -26718,6 +26761,7 @@ impl CustomTableStore {
         state.rebuild_col_types();
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -26839,6 +26883,7 @@ impl CustomTableStore {
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -26909,6 +26954,7 @@ impl CustomTableStore {
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -27034,6 +27080,7 @@ impl CustomTableStore {
         state.rebuild_col_types();
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -27117,6 +27164,7 @@ impl CustomTableStore {
             state.record_raft_step(shard_id, raft_index, step);
         }
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -27396,6 +27444,7 @@ impl CustomTableStore {
             }
         };
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         if updated_count > 0 {
             self.checkpoint_catalog_after_delta()?;
@@ -27535,6 +27584,7 @@ impl CustomTableStore {
         if surviving.is_empty() {
             self.persist_entry(state, None)?;
             drop(guard);
+            drop(_publish_guard);
             drop(lease);
             self.checkpoint_catalog_after_delta()?;
         }
@@ -29775,6 +29825,7 @@ impl CustomTableStore {
         }
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -29921,6 +29972,7 @@ impl CustomTableStore {
         self.flush_state_locked(table, state, false)?;
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -103436,6 +103488,8 @@ thread_local! {
     /// Off-lock I/O pause hooks used to verify that whole-store maintenance operations do not
     /// block unrelated custom table reads or writes during file or object-store I/O.
     static REMOTE_REFRESH_PREPARE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static COMMIT_REMOTE_REFRESH_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static PURGE_MEMTABLES_FOR_KEY_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static SET_KEY_RING_PGM_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static TDE_UPGRADE_REWRITE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static SNAPSHOT_LOCK_PREFLUSH_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -117737,6 +117791,108 @@ mod maintenance_io_concurrency_tests {
 
         assert_eq!(store.mounted_epoch(), 1);
         assert_eq!(store.scan_rows("remote_a", false).unwrap().len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_remote_refresh_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("commit_remote_refresh");
+        let writer = CustomTableStore::open(dir.join("writer")).unwrap();
+        writer.create_table(id_schema("remote_a"), false).unwrap();
+        writer
+            .insert_rows("remote_a", vec![id_row(1), id_row(2)])
+            .unwrap();
+        writer.flush_all().unwrap();
+        let obj: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 1)
+            .unwrap();
+        drop(writer);
+
+        let store = Arc::new(CustomTableStore::open(dir.join("local")).unwrap());
+        store.create_table(id_schema("other"), false).unwrap();
+        store.insert_rows("other", vec![id_row(10)]).unwrap();
+
+        let staged = store
+            .prepare_remote_refresh(&obj, "tenant", None)
+            .unwrap()
+            .expect("epoch 1 refresh staged");
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let commit_thread = thread::spawn(move || {
+            COMMIT_REMOTE_REFRESH_PAUSE.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            assert!(s.commit_remote_refresh(staged));
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "other", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        commit_thread.join().unwrap();
+
+        assert_eq!(store.mounted_epoch(), 1);
+        assert_eq!(store.scan_rows("remote_a", false).unwrap().len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_purge_memtables_for_key_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("purge_key_memtables");
+        let kr = KeyRing::new(1, [42u8; 32]);
+        kr.register_named_key("tenant-k1", [33u8; 32]).unwrap();
+        let store = Arc::new(CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap());
+        let mut secret_col = CustomColDef::new("secret", CustomColType::String);
+        secret_col.encryption = Some(ColumnEncryption::NamedKey("tenant-k1".into()));
+        let secret_schema = CustomTableSchema::new(
+            "secret_t",
+            vec![CustomColDef::new("id", CustomColType::Int64), secret_col],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(secret_schema, false).unwrap();
+        store.create_table(id_schema("other"), false).unwrap();
+        let mut srow = BTreeMap::new();
+        srow.insert("id".into(), JsonValue::Int(1));
+        srow.insert("secret".into(), JsonValue::String("classified".into()));
+        store.insert_rows("secret_t", vec![srow]).unwrap();
+        store.insert_rows("other", vec![id_row(10)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let purger = thread::spawn(move || {
+            PURGE_MEMTABLES_FOR_KEY_PAUSE.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.try_purge_memtables_for_key("tenant-k1").unwrap();
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "other", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        purger.join().unwrap();
+
+        let secret_err = store
+            .scan_rows("secret_t", false)
+            .expect_err("purged named-key column must fail closed as cryptographically shredded");
+        assert!(
+            secret_err.to_string().contains("cryptographically shredded"),
+            "unexpected error after try_purge_memtables_for_key: {secret_err}"
+        );
+        assert_eq!(store.scan_rows("other", false).unwrap().len(), 2);
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }

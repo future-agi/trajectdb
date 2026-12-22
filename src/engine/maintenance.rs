@@ -275,6 +275,7 @@ impl TrajectDb {
                 stage.0.join(SKETCH_INPUT_STAMP_FILE),
                 sketch_input_stamp(&stage.0.join("vectors.thnsw"))?,
             )?;
+            fs::write(stage.0.join(VECTOR_PARTITIONS_MARKER_FILE), "1\n")?;
             fs::write(stage.0.join("watermark.lsn"), format!("{watermark}\n"))?;
 
             // Spans whose winning row is a delete, before the tombstones and the journal (which
@@ -425,6 +426,8 @@ impl TrajectDb {
             let ivf_delta_overflowed =
                 carried_overflowed && (next_ivf.is_some() || remote_dim.is_some());
             let linked_vector_ids = std::mem::take(&mut indexes.linked_vector_ids);
+            let remote_excluded_ids = std::mem::take(&mut indexes.remote_excluded_ids);
+            let remote_excluded_traces = std::mem::take(&mut indexes.remote_excluded_traces);
             let old = std::mem::replace(
                 &mut *indexes,
                 SecondaryIndexes {
@@ -437,6 +440,8 @@ impl TrajectDb {
                     linked_vector_ids,
                     compression_profile: db.config.compression_profile,
                     remote_ivf_dim: remote_dim,
+                    remote_excluded_ids,
+                    remote_excluded_traces,
                     ivf_vector: next_ivf,
                     ivf_covered_segments: coverage,
                     sketches_current: true,
@@ -469,6 +474,7 @@ impl TrajectDb {
                 "fulltext.tidx",
                 "vectors.thnsw",
                 SKETCH_INPUT_STAMP_FILE,
+                VECTOR_PARTITIONS_MARKER_FILE,
                 "watermark.lsn",
             ] {
                 fs::rename(stage.0.join(file), dir.join(file))?;

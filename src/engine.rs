@@ -822,6 +822,11 @@ pub(crate) struct SecondaryIndexes {
     /// made while the remote index is detached stay tracked in `ivf_delta` across restarts and
     /// remote reattaches.
     pub remote_ivf_dim: Option<usize>,
+    /// Excluded packed `(trace_id, span_id)` IDs and traces known for the persisted remote `.tivf`
+    /// descriptor so detached remote indexing tracks only genuine LWW updates, replacements, and
+    /// post-purge trace reuses rather than ordinary brand-new inserts.
+    pub remote_excluded_ids: HashSet<[u8; 24]>,
+    pub remote_excluded_traces: HashSet<TraceId>,
     pub ivf_vector: Option<Arc<IvfVectorIndex>>,
     /// Exact set of flushed columnar `segment_id`s whose live matching-dimension embeddings are
     /// 100% present in `ivf_vector` (persisted in `indexes/ivf_coverage.bin` bound to the `.tivf`
@@ -942,9 +947,13 @@ impl SecondaryIndexes {
             self.skipped_explicit_dims.insert(emb.len());
             return;
         }
-        if !append_mode {
-            self.remove_span_vector_identity(trace_id, span_id);
-        }
+        let packed = pack_ivf_id(trace_id, span_id);
+        let was_in_delta = self.ivf_delta.contains(&packed);
+        let had_prev_vector = if !append_mode {
+            self.remove_span_vector_identity(trace_id, span_id)
+        } else {
+            false
+        };
         let primary_dim = self.vector.dim();
         if emb.len() == primary_dim {
             self.vector.insert(trace_id, span_id, emb);
@@ -974,11 +983,13 @@ impl SecondaryIndexes {
             && target_dim == emb.len()
         {
             let should_note = match &self.ivf_vector {
-                Some(ivf) => {
-                    ivf.is_deleted(trace_id, span_id)
-                        || self.ivf_delta.contains(&pack_ivf_id(trace_id, span_id))
+                Some(ivf) => ivf.is_deleted(trace_id, span_id) || was_in_delta,
+                None => {
+                    had_prev_vector
+                        || was_in_delta
+                        || self.remote_excluded_ids.contains(&packed)
+                        || self.remote_excluded_traces.contains(&trace_id)
                 }
-                None => true,
             };
             if should_note {
                 let overflowed = ivf_delta::note_indexed_for_dim(
@@ -4913,6 +4924,39 @@ impl TrajectDb {
             || (need_full_rebuild && !config.object_store_primary && !read_only);
         let rebuild_stale_sketches_after_open =
             !sketches_current && !config.object_store_primary && !read_only;
+        // Stores created before per-dimension HNSW partitions have persisted segments and
+        // `vectors.thnsw` without `indexes/vector_partitions.v1`; run one complete rebuild after
+        // open (preserving linked multimodal vectors) so non-default explicit widths are
+        // backfilled cleanly instead of returning empty or partial top-k results.
+        let rebuild_partitions_after_open = !need_full_rebuild
+            && !config.disable_inmem_secondary_indexes
+            && !config.object_store_primary
+            && !read_only
+            && !columnar.segments.is_empty()
+            && !idx_dir.join(VECTOR_PARTITIONS_MARKER_FILE).exists();
+
+        let mut linked_vector_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        if let Ok(turns) = eval_lsm.all_voice_turns() {
+            for turn in turns {
+                if let Some(sid) = turn.span_id {
+                    linked_vector_ids.insert((turn.trace_id, sid));
+                }
+            }
+        }
+        if let Ok(assets) = eval_lsm.all_media_assets() {
+            for asset in assets {
+                if let Some(sid) = asset.span_id {
+                    linked_vector_ids.insert((asset.trace_id, sid));
+                }
+            }
+        }
+        if let Ok(actions) = eval_lsm.all_computer_actions() {
+            for action in actions {
+                if let Some(sid) = action.span_id {
+                    linked_vector_ids.insert((action.trace_id, sid));
+                }
+            }
+        }
 
         // Incremental watermark-based secondary index catch-up:
         // - If persisted indexes loaded cleanly and watermark.lsn exists, ONLY index segments with
@@ -4983,6 +5027,7 @@ impl TrajectDb {
                             &mut vector,
                             &mut vector_partitions,
                             &mut vector_partition_dims,
+                            Some(&linked_vector_ids),
                             config.compression_profile,
                             config.auto_sketch_embeddings,
                             false,
@@ -6069,6 +6114,7 @@ impl TrajectDb {
                             &mut vector,
                             &mut vector_partitions,
                             &mut vector_partition_dims,
+                            None,
                             config.compression_profile,
                             config.auto_sketch_embeddings,
                             true,
@@ -6096,6 +6142,7 @@ impl TrajectDb {
                         &mut vector,
                         &mut vector_partitions,
                         &mut vector_partition_dims,
+                        Some(&linked_vector_ids),
                         config.compression_profile,
                         config.auto_sketch_embeddings,
                         false,
@@ -6141,6 +6188,7 @@ impl TrajectDb {
                     &mut vector,
                     &mut vector_partitions,
                     &mut vector_partition_dims,
+                    Some(&linked_vector_ids),
                     config.compression_profile,
                     config.auto_sketch_embeddings,
                     false,
@@ -6238,6 +6286,10 @@ impl TrajectDb {
             .exists()
             .then(|| IvfVectorIndex::file_fingerprint(&tivf_path).ok())
             .flatten();
+        let mut open_reconciled_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut open_reconciled_traces: HashSet<TraceId> = HashSet::new();
+        let mut remote_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut remote_excluded_traces: HashSet<TraceId> = HashSet::new();
         let ivf_vector = if tivf_path.exists() {
             // Fail loudly on any `.tivf` open/decrypt/corruption error (no silent unlink!).
             let idx = IvfVectorIndex::open_with_keyring(&tivf_path, active_kr.cloned())?;
@@ -6272,6 +6324,8 @@ impl TrajectDb {
                 }
                 let mut merged_traces = ivf_journal.excluded_traces;
                 merged_traces.extend(replayed_ivf_excluded_traces.iter().copied());
+                open_reconciled_ids = merged_ids.clone();
+                open_reconciled_traces = merged_traces.clone();
                 if read_only {
                     idx.mark_deleted_packed(&merged_ids);
                     idx.mark_deleted_traces(&merged_traces);
@@ -6306,7 +6360,13 @@ impl TrajectDb {
             // shows was deleted or superseded, so attaching the index again masks those vectors
             // even if the process stopped between the WAL commit and the journal write. With no
             // build LSN for a remote index, every replayed superseding update counts.
-            if !read_only && remote_ivf_descriptor_path(&storage_root).exists() {
+            if remote_ivf_dim.is_some() {
+                remote_excluded_ids.extend(ivf_journal.excluded_ids.iter().copied());
+                remote_excluded_traces.extend(ivf_journal.excluded_traces.iter().copied());
+                if let Ok(rj) = load_ivf_remote_exclusions(&storage_root, active_kr) {
+                    remote_excluded_ids.extend(rj.excluded_ids);
+                    remote_excluded_traces.extend(rj.excluded_traces);
+                }
                 let mut ids = replayed_ivf_excluded_ids.clone();
                 ids.extend(replayed_lww_superseded_ids(
                     &span_memtable,
@@ -6317,12 +6377,16 @@ impl TrajectDb {
                 for k in lww_tombstones.keys() {
                     ids.insert(pack_ivf_id(k.trace_id, k.span_id));
                 }
-                record_ivf_exclusions_durable(
-                    &storage_root,
-                    &ids,
-                    &replayed_ivf_excluded_traces,
-                    active_kr,
-                )?;
+                remote_excluded_ids.extend(ids.iter().copied());
+                remote_excluded_traces.extend(replayed_ivf_excluded_traces.iter().copied());
+                if !read_only && remote_ivf_descriptor_path(&storage_root).exists() {
+                    record_ivf_exclusions_durable(
+                        &storage_root,
+                        &ids,
+                        &replayed_ivf_excluded_traces,
+                        active_kr,
+                    )?;
+                }
             }
             None
         };
@@ -6418,20 +6482,19 @@ impl TrajectDb {
                 if emb.len() != tdim {
                     continue;
                 }
-                let sp_lsn = replay_span_lsn
-                    .get(&(sp.trace_id, sp.span_id))
-                    .copied()
-                    .unwrap_or(0);
-                let after_delta_wm = sp_lsn > loaded_delta.watermark_lsn;
+                let packed = pack_ivf_id(sp.trace_id, sp.span_id);
                 let masked_in_ivf = ivf_vector
                     .as_ref()
                     .is_some_and(|v| v.is_deleted(sp.trace_id, sp.span_id));
-                let already_in_delta =
-                    ivf_delta_set.contains(&pack_ivf_id(sp.trace_id, sp.span_id));
+                let already_in_delta = ivf_delta_set.contains(&packed);
+                let was_reconciled_at_open = open_reconciled_ids.contains(&packed)
+                    || open_reconciled_traces.contains(&sp.trace_id);
+                let is_remote_excluded = remote_excluded_ids.contains(&packed)
+                    || remote_excluded_traces.contains(&sp.trace_id);
                 let should_note_at_open = if ivf_vector.is_some() {
-                    masked_in_ivf || already_in_delta
+                    masked_in_ivf || already_in_delta || was_reconciled_at_open
                 } else {
-                    after_delta_wm
+                    already_in_delta || is_remote_excluded
                 };
                 if should_note_at_open {
                     let tags = extract_ivf_tenant_tags(sp);
@@ -6478,28 +6541,6 @@ impl TrajectDb {
         {
             ivf_delta_dirty = true;
         }
-        let mut linked_vector_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-        if let Ok(turns) = eval_lsm.all_voice_turns() {
-            for turn in turns {
-                if let Some(sid) = turn.span_id {
-                    linked_vector_ids.insert((turn.trace_id, sid));
-                }
-            }
-        }
-        if let Ok(assets) = eval_lsm.all_media_assets() {
-            for asset in assets {
-                if let Some(sid) = asset.span_id {
-                    linked_vector_ids.insert((asset.trace_id, sid));
-                }
-            }
-        }
-        if let Ok(actions) = eval_lsm.all_computer_actions() {
-            for action in actions {
-                if let Some(sid) = action.span_id {
-                    linked_vector_ids.insert((action.trace_id, sid));
-                }
-            }
-        }
         let indexes = Arc::new(RwLock::new(SecondaryIndexes {
             fulltext,
             fulltext_complete,
@@ -6510,6 +6551,8 @@ impl TrajectDb {
             linked_vector_ids,
             compression_profile: config.compression_profile,
             remote_ivf_dim,
+            remote_excluded_ids,
+            remote_excluded_traces,
             ivf_vector,
             ivf_covered_segments,
             sketches_current,
@@ -7152,14 +7195,36 @@ impl TrajectDb {
         if opened.stateless_s3.is_some() {
             opened.recover_stateless_rollups_at_open();
         }
-        if rebuild_stale_sketches_after_open {
-            // Replace a vector index written under another sketch input rule with a complete
-            // rebuild, so one index never holds sketches made by two rules. On failure the
-            // loaded index is kept, stays unstamped, and the next writable open tries again.
-            if let Err(e) = opened.rebuild_secondary_indexes() {
-                eprintln!(
-                    "[trajectdb] could not rebuild the vector index written under another sketch input rule: {e}"
-                );
+        if rebuild_stale_sketches_after_open || rebuild_partitions_after_open {
+            // Replace a vector index written under another sketch input rule or before
+            // per-dimension vector partitions existed with a complete rebuild (including linked
+            // multimodal vectors). On failure the loaded index is kept and the next writable open
+            // tries again.
+            match opened.rebuild_secondary_indexes() {
+                Ok(_) if rebuild_partitions_after_open => {
+                    if let Ok(db) = opened.inner.read()
+                        && let Ok(idx) = db.indexes.read()
+                    {
+                        let idx_dir = db.config.data_dir.join("indexes");
+                        let kr = db.config.resolved_key_ring();
+                        let _ = save_secondary_vector_partitions(
+                            &idx.vector_partitions,
+                            &idx_dir,
+                            kr.as_ref(),
+                        );
+                        let _ = save_skipped_explicit_dims(
+                            &idx_dir,
+                            &idx.skipped_explicit_dims,
+                            kr.as_ref(),
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[trajectdb] could not rebuild secondary vector indexes on open: {e}"
+                    );
+                }
             }
         }
         if !is_stateless && !read_only {
@@ -12945,10 +13010,13 @@ impl TrajectDb {
                     for &(tid, sid) in &replaced_pairs {
                         excluded.insert(pack_ivf_id(tid, sid));
                     }
-                    if let Ok(idx) = db.indexes.read()
-                        && let Some(ref ivf) = idx.ivf_vector
-                    {
-                        ivf.mark_deleted(&replaced_pairs);
+                    if let Ok(mut idx) = db.indexes.write() {
+                        if let Some(ref ivf) = idx.ivf_vector {
+                            ivf.mark_deleted(&replaced_pairs);
+                        }
+                        if idx.remote_ivf_dim.is_some() {
+                            idx.remote_excluded_ids.extend(excluded.iter().copied());
+                        }
                     }
                     let _ = record_ivf_exclusions_durable_ex(
                         &db.config.data_dir,
@@ -13389,6 +13457,21 @@ impl TrajectDb {
                         }
 
                         if let Ok(mut db) = inner_arc.write() {
+                            // Persist whole-row LWW delete floors strictly BEFORE publishing the
+                            // segment and advancing `flushed_lsn` so a crash between segment
+                            // publication and WAL checkpoint can never lose an absent-key floor.
+                            let kr = db.config.resolved_key_ring();
+                            let lww_res = if !db.lww_tombstones.is_empty()
+                                || lww_tombstones_path(&db.config.data_dir).exists()
+                            {
+                                save_lww_tombstones_atomic(
+                                    &db.config.data_dir,
+                                    &db.lww_tombstones,
+                                    kr.as_ref(),
+                                )
+                            } else {
+                                Ok(())
+                            };
                             match db.columnar.commit_prebuilt_segment(seg, job.max_lsn) {
                                 Ok(arc_seg) => {
                                     if let Some(fname) =
@@ -13406,18 +13489,6 @@ impl TrajectDb {
                                     }
                                     db.span_memtable.clear_flushing();
                                     if job.target_lsn > 0 && mv_sync_ok && rollup_sync_ok {
-                                        let kr = db.config.resolved_key_ring();
-                                        let lww_res = if !db.lww_tombstones.is_empty()
-                                            || lww_tombstones_path(&db.config.data_dir).exists()
-                                        {
-                                            save_lww_tombstones_atomic(
-                                                &db.config.data_dir,
-                                                &db.lww_tombstones,
-                                                kr.as_ref(),
-                                            )
-                                        } else {
-                                            Ok(())
-                                        };
                                         // Drain queued async index items when an IVF index or
                                         // remote descriptor is configured, then persist
                                         // `ivf_delta.bin` + `skipped_explicit_dims.json` before
@@ -17447,22 +17518,31 @@ impl TrajectDb {
             self.query_as_role(query_sql, role)?
         };
         let now = now_unix_nanos();
-        // Only superusers (or unauthenticated admin calls) omit `owner_role`; a non-superuser
-        // `can_admin` role still had its MV body filtered by its own RLS policies on SELECT, so
-        // recording its role as `owner_role` preserves owner readability and DEFINER refresh.
-        let caller_is_superuser = match role {
-            None => true,
-            Some(rname) => {
-                let db = self
-                    .inner
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                db.eval_lsm
-                    .get_role(rname)?
-                    .is_some_and(|r| r.is_superuser)
-            }
+        // Level-2+ semantics: only superusers (or unauthenticated admin calls) omit `owner_role`;
+        // a non-superuser `can_admin` role still had its MV body filtered by its own RLS policies
+        // on SELECT, so recording its role as `owner_role` preserves owner readability and DEFINER
+        // refresh. Level-1 replicated apply retains legacy `caller_is_admin` parity.
+        let owner_role = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_MV_SNAPSHOT_RLS,
+        ) {
+            let caller_is_superuser = match role {
+                None => true,
+                Some(rname) => {
+                    let db = self
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    db.eval_lsm
+                        .get_role(rname)?
+                        .is_some_and(|r| r.is_superuser)
+                }
+            };
+            if caller_is_superuser { None } else { caller_low }
+        } else if caller_is_admin {
+            None
+        } else {
+            caller_low
         };
-        let owner_role = if caller_is_superuser { None } else { caller_low };
         let mv = MaterializedView {
             name: name.to_string(),
             query_sql: query_sql.to_string(),
@@ -21829,6 +21909,11 @@ impl TrajectDb {
                             if replaced_in_ivf {
                                 let mut excl = HashSet::with_capacity(1);
                                 excl.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                                if let Ok(mut idx) = db.indexes.write()
+                                    && idx.remote_ivf_dim.is_some()
+                                {
+                                    idx.remote_excluded_ids.extend(excl.iter().copied());
+                                }
                                 let _ = record_ivf_exclusions_durable_ex(
                                     &db.config.data_dir,
                                     &excl,
@@ -23534,6 +23619,8 @@ impl TrajectDb {
             idx.ivf_delta_tenants = carried_tenants;
             idx.ivf_delta_overflowed = false;
             idx.remote_ivf_dim = None;
+            idx.remote_excluded_ids.clear();
+            idx.remote_excluded_traces.clear();
             idx.ivf_vector = Some(built);
             idx.ivf_covered_segments = covered_segments;
             clear_ivf_dropped(&data_dir);
@@ -23644,6 +23731,9 @@ impl TrajectDb {
                 true,
             )?;
         }
+        // Drain any queued async indexing work before reading `indexes` and stamping the WAL head
+        // into `ivf_delta.bin` so no in-flight update falls behind the saved watermark.
+        db.indexer.sync_barrier();
         // After masking, so `masked_vectors` counts what was masked.
         let summary = remote.summary();
         let mut idx = db
@@ -23697,11 +23787,17 @@ impl TrajectDb {
             &idx.vector_partitions,
             true,
         );
+        if kept_delta.is_empty() {
+            overflowed = false;
+        }
         ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
         idx.ivf_delta = kept_delta;
         idx.ivf_delta_tenants = carried_tenants;
         idx.ivf_delta_overflowed = overflowed;
         idx.remote_ivf_dim = Some(summary.dim);
+        idx.remote_excluded_ids.extend(masked_ids.iter().copied());
+        idx.remote_excluded_traces
+            .extend(masked_traces.iter().copied());
         idx.ivf_vector = Some(remote);
         idx.ivf_covered_segments.clear();
         clear_ivf_dropped(&db.config.data_dir);
@@ -23771,6 +23867,8 @@ impl TrajectDb {
                     db.data_generation.fetch_add(1, Ordering::Relaxed);
                 }
                 idx.remote_ivf_dim = None;
+                idx.remote_excluded_ids.clear();
+                idx.remote_excluded_traces.clear();
             }
             // The journal first: while either file exists every write keeps journaling, so a
             // stop between the two removals leaves journaling on.
@@ -23780,6 +23878,8 @@ impl TrajectDb {
             }
         } else if let Ok(mut idx) = db.indexes.write() {
             idx.remote_ivf_dim = None;
+            idx.remote_excluded_ids.clear();
+            idx.remote_excluded_traces.clear();
         }
         for dir in &dirs {
             clear_remote_ivf_descriptor(dir)?;
@@ -26335,7 +26435,8 @@ impl TrajectDb {
                         (false, crate::query::lexer::SqlDialect::ClickHouse) => "ch_sql",
                         (false, crate::query::lexer::SqlDialect::Standard) => "std",
                     };
-                    Some(format!("{role_tag}\0{db_tag}\0{actor_tag}\0{dialect_tag}\0{trimmed}"))
+                    let level_tag = crate::cluster::apply_level::current_apply_level();
+                    Some(format!("{role_tag}\0{db_tag}\0{actor_tag}\0{dialect_tag}\0{level_tag}\0{trimmed}"))
                 } else {
                     None
                 };
@@ -29802,12 +29903,15 @@ impl TrajectDb {
                 for k in live_updates_to_prune.keys() {
                     ivf_invalidated.insert(pack_ivf_id(k.trace_id, k.span_id));
                 }
-                let has_remote_ivf = db
-                    .indexes
-                    .read()
-                    .ok()
-                    .and_then(|g| g.ivf_vector.as_ref().map(|v| v.summary().is_remote))
-                    .unwrap_or(false);
+                let has_remote_ivf = if let Ok(mut g) = db.indexes.write() {
+                    if g.remote_ivf_dim.is_some() {
+                        g.remote_excluded_ids
+                            .extend(ivf_invalidated.iter().copied());
+                    }
+                    g.ivf_vector.as_ref().is_some_and(|v| v.summary().is_remote)
+                } else {
+                    false
+                };
                 if let Err(e) = record_ivf_exclusions_durable_ex(
                     &db.config.data_dir,
                     &ivf_invalidated,
@@ -31286,6 +31390,19 @@ fn flush_local_data(
     db.merkle.sync_local_only()?;
     let target_lsn = db.wal.last_lsn();
 
+    // Persist the whole-row LWW delete floor strictly BEFORE publishing any segment (which
+    // advances `flushed_lsn` and causes open-time WAL replay to skip records `<= flushed_lsn`)
+    // so a crash mid-flush can never lose an absent-key or post-delete LWW floor.
+    if db.config.stateless_s3.is_none()
+        && (!db.lww_tombstones.is_empty() || lww_tombstones_path(&db.config.data_dir).exists())
+    {
+        save_lww_tombstones_atomic(
+            &db.config.data_dir,
+            &db.lww_tombstones,
+            db.config.resolved_key_ring().as_ref(),
+        )?;
+    }
+
     if !db.span_memtable.active_is_empty() {
         // Do not publish a segment watermark ahead of unsynced WAL bytes.
         db.wal.sync_pending().inspect_err(|_| {
@@ -31364,19 +31481,6 @@ fn flush_local_data(
     }
 
     let lsm_flushed = db.eval_lsm.flush_inner(auto_compact_eval)?;
-
-    // Persist the whole-row LWW delete floor strictly before any WAL checkpoint/prune so
-    // absent-key and post-delete floors survive graceful shutdown and restart even on plain
-    // stores without span materialized views or rollups.
-    if db.config.stateless_s3.is_none()
-        && (!db.lww_tombstones.is_empty() || lww_tombstones_path(&db.config.data_dir).exists())
-    {
-        save_lww_tombstones_atomic(
-            &db.config.data_dir,
-            &db.lww_tombstones,
-            db.config.resolved_key_ring().as_ref(),
-        )?;
-    }
 
     if db.config.stateless_s3.is_none()
         && db
@@ -31849,6 +31953,8 @@ fn parse_vector_partition_filename(fname: &str) -> Option<usize> {
     (dim > 0 && dim <= 65_536).then_some(dim)
 }
 
+const VECTOR_PARTITIONS_MARKER_FILE: &str = "vector_partitions.v1";
+
 fn save_secondary_vector_partitions(
     partitions: &BTreeMap<usize, HnswIndex>,
     idx_dir: &Path,
@@ -31860,6 +31966,7 @@ fn save_secondary_vector_partitions(
         }
     }
     prune_stale_vector_partition_files(idx_dir, partitions);
+    write_watermark_atomic(&idx_dir.join(VECTOR_PARTITIONS_MARKER_FILE), "1\n")?;
     Ok(())
 }
 
@@ -34142,8 +34249,12 @@ fn append_ivf_exclusions_delta_file(
             .create(true)
             .append(true)
             .open(&log_path)?;
-        f.write_all(&frame)?;
-        f.sync_data()?;
+        let prev_len = f.metadata()?.len();
+        if let Err(err) = f.write_all(&frame).and_then(|()| f.sync_data()) {
+            let _ = f.set_len(prev_len);
+            let _ = f.sync_data();
+            return Err(err.into());
+        }
     }
     if !existed {
         let _ = crate::storage::kernel_io::sync_dir(data_dir);
@@ -35198,6 +35309,15 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         };
         let remote_dim = load_remote_ivf_descriptor_dim(&db.config.data_dir, active_kr.as_ref());
         idx.remote_ivf_dim = remote_dim;
+        if remote_dim.is_some() {
+            idx.remote_excluded_ids
+                .extend(explicit_excluded_ids.iter().copied());
+            idx.remote_excluded_traces
+                .extend(excluded_traces.iter().copied());
+        } else {
+            idx.remote_excluded_ids.clear();
+            idx.remote_excluded_traces.clear();
+        }
         // Updated spans the IVF index cannot return stay scored from the rebuilt HNSW index or
         // matching per-dimension HNSW partition, also after compaction removes their old vector.
         // The IDs this rebuild's caller erased are dropped first: a linked voice turn, media asset
@@ -43569,22 +43689,36 @@ fn index_span_with_handle_partitioned(
     vector: &mut HnswIndex,
     vector_partitions: &mut BTreeMap<usize, HnswIndex>,
     vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    linked_vector_ids: Option<&HashSet<(TraceId, SpanId)>>,
     compression_profile: crate::codec::compress::CompressionProfile,
     auto_sketch: bool,
     first_wins: bool,
 ) -> bool {
     let has_explicit_emb = sp.embedding.is_some();
+    let preserve_linked = !has_explicit_emb
+        && linked_vector_ids.is_some_and(|l| l.contains(&(sp.trace_id, sp.span_id)));
     let already_placed = first_wins
         && (vector.get_exact_vector_for_span(sp.trace_id, sp.span_id).is_some()
             || vector_partition_dims.contains_key(&(sp.trace_id, sp.span_id)));
     if !first_wins {
-        remove_span_from_hnsw_parts(
-            sp.trace_id,
-            sp.span_id,
-            vector,
-            vector_partitions,
-            vector_partition_dims,
-        );
+        if preserve_linked {
+            if let Some(old_dim) = vector_partition_dims.remove(&(sp.trace_id, sp.span_id))
+                && let Some(part) = vector_partitions.get_mut(&old_dim)
+            {
+                let _ = part.remove(sp.trace_id, sp.span_id);
+                if part.is_empty() {
+                    vector_partitions.remove(&old_dim);
+                }
+            }
+        } else {
+            remove_span_from_hnsw_parts(
+                sp.trace_id,
+                sp.span_id,
+                vector,
+                vector_partitions,
+                vector_partition_dims,
+            );
+        }
     }
     if !already_placed
         && let Some(emb) = &sp.embedding
@@ -43607,6 +43741,7 @@ fn index_span_with_handle_partitioned(
     }
     let need_ft = fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS;
     let need_sketch = !has_explicit_emb
+        && !preserve_linked
         && !already_placed
         && auto_sketch
         && vector.len() < MAX_AUTO_SKETCH_HNSW_NODES
@@ -50680,6 +50815,112 @@ mod tests {
         let result = result.unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0][0].as_str(), Some(expected.as_str()));
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Verify that `flush_with_mode(false)` (auto-flush / background-flush mode without
+    /// `indexer.sync_barrier()` when no IVF index is configured) cannot lose fulltext, primary
+    /// HNSW, or per-dimension HNSW partition entries across WAL pruning and crash-reopen:
+    /// `indexes/watermark.lsn` does not advance on `include_secondary_indexes=false`, so open-time
+    /// post-watermark catch-up rebuilds them from the durable flushed columnar segment.
+    #[test]
+    fn flush_without_secondary_index_barrier_recovers_fulltext_and_vectors_on_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "queued_flush_reopen_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let t_seed = TraceId::new_random();
+        let t_128 = TraceId::new_random();
+        let t_3 = TraceId::new_random();
+        let s_128;
+        let s_3;
+        {
+            let db = TrajectDb::open_path(&dir).unwrap();
+            // Establish a persisted baseline `indexes/watermark.lsn > 0` first.
+            let mut seed = make_test_span(t_seed, "baseline_seed", 1);
+            seed.output_text = "baseline_marker".into();
+            db.ingest_span(seed).unwrap();
+            db.flush().unwrap();
+
+            // Hold all subsequent async indexer work so `flush_with_mode(false)` flushes to
+            // columnar storage and prunes WAL while secondary-index items are still queued.
+            let (tx, rx) = std::sync::mpsc::sync_channel(16);
+            let original = db.indexer.tx.lock().unwrap().replace(tx).unwrap();
+            let discard = std::thread::spawn(move || {
+                // Drain and discard queued batches on drop (simulating process crash before the
+                // background indexer applied them); still unblock Shutdown cleanly.
+                for msg in rx {
+                    if matches!(msg, IndexMsg::Shutdown) {
+                        let _ = original.send(IndexMsg::Shutdown);
+                        break;
+                    }
+                }
+            });
+
+            let mut sp128 = make_test_span(t_128, "queued_vec_128", 2);
+            sp128.output_text = "uniquexyzqueuedft".into();
+            let mut v128 = vec![0.0f32; DEFAULT_SKETCH_DIM];
+            v128[3] = 1.0;
+            sp128.embedding = Some(v128);
+            s_128 = sp128.span_id;
+
+            let mut sp3 = make_test_span(t_3, "queued_vec_3d", 3);
+            sp3.output_text = "secondaryabcpartition".into();
+            sp3.embedding = Some(vec![0.0, 1.0, 0.0]);
+            s_3 = sp3.span_id;
+
+            db.ingest_spans(vec![sp128, sp3]).unwrap();
+            db.flush_with_mode(false).unwrap();
+            {
+                let inner = db.inner.read().unwrap();
+                assert_eq!(inner.columnar.total_rows(), 3);
+                let idx = inner.indexes.read().unwrap();
+                assert!(
+                    !idx.contains_span_vector(t_128, s_128),
+                    "without IVF attached, flush_with_mode(false) must not barrier the async indexer"
+                );
+                assert!(!idx.contains_span_vector(t_3, s_3));
+            }
+            drop(db);
+            discard.join().unwrap();
+        }
+
+        // Reopen: WAL was already pruned by `flush_with_mode(false)`, yet post-watermark catch-up
+        // from the flushed columnar segment must restore fulltext, 128D HNSW, and 3D partition!
+        let db = TrajectDb::open_path(&dir).unwrap();
+        let mut q128 = vec![0.0f32; DEFAULT_SKETCH_DIM];
+        q128[3] = 1.0;
+        let out128 = db
+            .search_vector_index(&q128, 5, 4, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out128.hits.first().map(|h| h.span_id), Some(s_128));
+        assert!(out128.hits[0].distance < 1e-4);
+
+        let out3 = db
+            .search_vector_index(&[0.0, 1.0, 0.0], 5, 4, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out3.hits.first().map(|h| h.span_id), Some(s_3));
+        assert!(out3.hits[0].distance < 1e-4);
+
+        {
+            let inner = db.inner.read().unwrap();
+            let idx = inner.indexes.read().unwrap();
+            let ft_hits = idx.fulltext.search("uniquexyzqueuedft", 5);
+            assert!(
+                ft_hits.iter().any(|h| h.doc_ref.span_id == s_128),
+                "reopen post-watermark catch-up must restore fulltext index entry: {ft_hits:?}"
+            );
+        }
+        let ft_res = db
+            .query("SELECT span_id FROM spans WHERE MATCHES 'uniquexyzqueuedft'")
+            .unwrap();
+        assert_eq!(ft_res.rows.len(), 1);
+        assert_eq!(ft_res.rows[0][0].as_str(), Some(s_128.to_hex().as_str()));
+
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }

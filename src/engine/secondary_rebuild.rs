@@ -136,6 +136,7 @@ impl Sources {
             &mut out.vector,
             &mut out.vector_partitions,
             &mut out.vector_partition_dims,
+            None,
             self.profile,
             self.auto_sketch,
             true,

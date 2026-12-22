@@ -3236,9 +3236,19 @@ impl KafkaCoordinatorSession {
         }
         let mut coord_cfg = ctx.base_cfg.clone();
         coord_cfg.broker = format_kafka_host_port(&coord.host, coord_port);
-        let coord_client = KafkaWireClient::connect(&coord_cfg, ctx.tls_cfg)?;
-        self.dedicated = Some((endpoint, coord_client));
-        self.uses_bootstrap = Some(false);
+        match KafkaWireClient::connect(&coord_cfg, ctx.tls_cfg) {
+            Ok(coord_client) => {
+                self.dedicated = Some((endpoint, coord_client));
+                self.uses_bootstrap = Some(false);
+            }
+            Err(_) => {
+                // When the broker-advertised coordinator host:port is unreachable from TrajectDB
+                // (e.g. private/internal advertised listener behind a TCP proxy or port-forward),
+                // fall back cleanly to the already-connected bootstrap broker.
+                self.dedicated = None;
+                self.uses_bootstrap = Some(true);
+            }
+        }
         Ok(())
     }
 
