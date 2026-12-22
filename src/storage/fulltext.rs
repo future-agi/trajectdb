@@ -863,6 +863,24 @@ impl FullTextIndex {
 
     /// Return ALL live matching `(TraceId, SpanId)` documents for `query` without any top-K cap
     /// (used by SQL `WHERE MATCHES '...'` when the in-memory index has complete corpus coverage — `TRA-11`).
+    /// Returns `true` if any live (non-deleted) document in this index contains a JSON-path
+    /// posting under `attr_key` (`jp:<attr_key>=...`, `jp:<attr_key>:...`, `jp:<attr_key>....`,
+    /// or `jp:<attr_key>[...`).
+    pub fn has_live_json_path_attr(&self, attr_key: &str) -> bool {
+        let pfx = format!("jp:{}", attr_key.to_ascii_lowercase());
+        for (term, list) in self.postings.range(pfx.clone()..) {
+            let Some(rest) = term.strip_prefix(pfx.as_str()) else {
+                break;
+            };
+            if matches!(rest.as_bytes().first(), Some(b'=' | b':' | b'.' | b'['))
+                && self.live_df(list) > 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn matching_docs(&self, query: &str) -> Vec<(TraceId, SpanId)> {
         if self.doc_count() == 0 || query.trim().is_empty() {
             return Vec::new();

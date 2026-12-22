@@ -32746,9 +32746,15 @@ fn execute_select_leaf_inner(
         }
         let mut exact_ft_queries: Vec<String> = Vec::new();
         if let Ok(idx) = guard.indexes.read() {
+            let ft_wan_hidden =
+                !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                    && idx
+                        .fulltext
+                        .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
             let ft_is_complete = db.stateless_s3().is_none()
                 && idx.fulltext_complete
                 && !lww_dedup_ft
+                && !ft_wan_hidden
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows_ft;
             for q in &all_hints.fulltext_queries {
                 if ft_is_complete {
@@ -108497,8 +108503,14 @@ fn try_execute_cbo_hybrid_search(
             .read()
             .map(|idx| {
                 let dc = idx.fulltext.doc_count();
+                let ft_wan_hidden =
+                    !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                        && idx
+                            .fulltext
+                            .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
                 let complete = idx.fulltext_complete
                     && !lww_dedup_chk
+                    && !ft_wan_hidden
                     && (idx.fulltext.primary_doc_count() as u64) == corpus_rows
                     && !idx.fulltext.has_non_primary_docs();
                 (

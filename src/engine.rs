@@ -11558,7 +11558,7 @@ impl TrajectDb {
                         let visible_attr_count = sp
                             .attributes
                             .keys()
-                            .filter(|k| !crate::model::ids::is_internal_raw_id_attr(k))
+                            .filter(|k| k.as_str() != crate::model::ids::ATTR_RLS_TENANT_SCOPE)
                             .count();
                         if visible_attr_count > MAX_SPAN_JSON_PATHS
                             || (jp_budget == 0 && visible_attr_count > 0)
@@ -11570,7 +11570,7 @@ impl TrajectDb {
                             for (k, v) in sp
                                 .attributes
                                 .iter()
-                                .filter(|(k, _)| !crate::model::ids::is_internal_raw_id_attr(k))
+                                .filter(|(k, _)| k.as_str() != crate::model::ids::ATTR_RLS_TENANT_SCOPE)
                                 .take(MAX_SPAN_JSON_PATHS)
                             {
                                 if span_jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN
@@ -23590,8 +23590,14 @@ impl TrajectDb {
                 .indexes
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let ft_wan_hidden =
+                !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                    && idx
+                        .fulltext
+                        .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
             let ft_is_complete = idx.fulltext_complete
                 && !lww_dedup
+                && !ft_wan_hidden
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows;
             if ft_is_complete {
                 Some(idx.fulltext.search(query, eff_limit))
@@ -24350,8 +24356,14 @@ impl TrajectDb {
                 .indexes
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let ft_wan_hidden =
+                !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                    && idx
+                        .fulltext
+                        .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
             let ft_is_complete = idx.fulltext_complete
                 && !lww_dedup
+                && !ft_wan_hidden
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows;
             let b = if ft_is_complete {
                 Some(idx.fulltext.search(query, fetch))
@@ -43480,7 +43492,7 @@ fn index_span_with_handle(
         let visible_attr_count = sp
             .attributes
             .keys()
-            .filter(|k| !crate::model::ids::is_internal_raw_id_attr(k))
+            .filter(|k| k.as_str() != crate::model::ids::ATTR_RLS_TENANT_SCOPE)
             .count();
         if visible_attr_count > 64 {
             ft_complete = false;
@@ -43489,7 +43501,7 @@ fn index_span_with_handle(
         for (k, v) in sp
             .attributes
             .iter()
-            .filter(|(k, _)| !crate::model::ids::is_internal_raw_id_attr(k))
+            .filter(|(k, _)| k.as_str() != crate::model::ids::ATTR_RLS_TENANT_SCOPE)
             .take(64)
         {
             if jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN {
@@ -53512,9 +53524,9 @@ mod tests {
         );
 
         // 4. Flush follower outside any apply scope (just like background `BgFlushJob` /
-        //    compaction, where `.tidx` skips `__trajectdb_wan_tenant`), then run a level-1 SQL
-        //    LIKE filter on `attributes.__trajectdb_wan_tenant` and `JSONExtractString`: FST
-        //    must NOT false-negative prune the flushed segment!
+        //    compaction); `.tidx` indexes `__trajectdb_wan_tenant` uniformly across flush
+        //    threads, so level-1 SQL LIKE filters on `attributes.__trajectdb_wan_tenant` and
+        //    `JSONExtractString` never false-negative prune the flushed segment.
         follower.flush().unwrap();
         {
             let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
@@ -53670,8 +53682,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
-        // Ingest and flush INSIDE level 1 so `.tidx` indexes `__trajectdb_wan_tenant` and all its
-        // tokens (identical to a pre-upgrade `v1.12.0` or level-1 flushed segment).
+        // Ingest under level 1 and flush so `.tidx` indexes `__trajectdb_wan_tenant` and all its
+        // tokens uniformly (matching `v1.12.0` and all flush threads).
         {
             let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
             let mut sp_single = Span {
@@ -53771,6 +53783,169 @@ mod tests {
         );
 
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_fulltext_matches_and_bm25_parity_across_rebuilds() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::model::ids::{ATTR_RAW_SPAN_ID, ATTR_WAN_TENANT_PROVENANCE};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_ft_matches_bm25_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let assert_queries = |db: &TrajectDb, stage: &str| {
+            // Level 1: `__trajectdb_wan_tenant` and `__trajectdb_raw_span_id` remain searchable
+            // via the complete in-memory `FullTextIndex` both before and after rebuilds, matching
+            // `v1.12.0`/`dev` identically.
+            {
+                let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+                let wan_cnt = db
+                    .query("SELECT count() FROM spans WHERE MATCHES 'zelkova99wan'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    wan_cnt, 1,
+                    "{stage}: level-1 MATCHES on __trajectdb_wan_tenant must return 1"
+                );
+                let raw_cnt = db
+                    .query("SELECT count() FROM spans WHERE MATCHES 'quasar88raw'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    raw_cnt, 1,
+                    "{stage}: level-1 MATCHES on __trajectdb_raw_span_id must preserve base fast-path parity"
+                );
+            }
+
+            // Direct and level 2: `__trajectdb_wan_tenant` is hidden across SQL `MATCHES`,
+            // `BM25_SCORE`, `search_fulltext`, and `search_hybrid` (zero leak from `idx.fulltext`).
+            let check_hidden = |mode: &str| {
+                let m_cnt = db
+                    .query("SELECT count() FROM spans WHERE MATCHES 'zelkova99wan'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    m_cnt, 0,
+                    "{stage} ({mode}): MATCHES must not expose hidden __trajectdb_wan_tenant"
+                );
+                let bm25_rows = db
+                    .query("SELECT span_id FROM spans WHERE BM25_SCORE('zelkova99wan') > 0 ORDER BY BM25_SCORE('zelkova99wan') DESC LIMIT 10")
+                    .unwrap()
+                    .rows
+                    .len();
+                assert_eq!(
+                    bm25_rows, 0,
+                    "{stage} ({mode}): BM25_SCORE must not expose hidden __trajectdb_wan_tenant"
+                );
+                assert!(
+                    db.search_fulltext("zelkova99wan", 10).unwrap().is_empty(),
+                    "{stage} ({mode}): search_fulltext must not expose hidden __trajectdb_wan_tenant"
+                );
+                let hyb = db.search_hybrid("zelkova99wan", 10).unwrap();
+                assert!(
+                    hyb.iter().all(|h| h.bm25_rank.is_none()),
+                    "{stage} ({mode}): search_hybrid BM25 leg must not match hidden __trajectdb_wan_tenant (got {hyb:?})"
+                );
+                let vis_cnt = db
+                    .query("SELECT count() FROM spans WHERE MATCHES 'cobalt77vis'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    vis_cnt, 1,
+                    "{stage} ({mode}): visible attribute MATCHES must still return 1"
+                );
+            };
+
+            check_hidden("direct");
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+                check_hidden("level-2");
+            }
+        };
+
+        let open_cfg = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg
+        };
+
+        {
+            let db = TrajectDb::open(open_cfg()).unwrap();
+            {
+                let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+                let mut sp_wan = Span {
+                    trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000901").unwrap(),
+                    span_id: SpanId::from_hex("5c0e0000000d0001").unwrap(),
+                    name: "alpha".into(),
+                    start_ns: 1_760_000_000_000_000_001,
+                    end_ns: 1_760_000_000_000_500_001,
+                    ..Span::default()
+                };
+                sp_wan.attributes.insert(
+                    ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                    JsonValue::String("zelkova99wan".to_string()),
+                );
+
+                let mut sp_raw = Span {
+                    trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000902").unwrap(),
+                    span_id: SpanId::from_hex("5c0e0000000d0002").unwrap(),
+                    name: "beta".into(),
+                    start_ns: 1_760_000_000_000_000_002,
+                    end_ns: 1_760_000_000_000_500_002,
+                    ..Span::default()
+                };
+                sp_raw.attributes.insert(
+                    ATTR_RAW_SPAN_ID.to_string(),
+                    JsonValue::String("quasar88raw".to_string()),
+                );
+
+                let mut sp_vis = Span {
+                    trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000903").unwrap(),
+                    span_id: SpanId::from_hex("5c0e0000000d0003").unwrap(),
+                    name: "gamma".into(),
+                    start_ns: 1_760_000_000_000_000_003,
+                    end_ns: 1_760_000_000_000_500_003,
+                    ..Span::default()
+                };
+                sp_vis.attributes.insert(
+                    "env".to_string(),
+                    JsonValue::String("cobalt77vis".to_string()),
+                );
+                db.ingest_spans(vec![sp_wan, sp_raw, sp_vis]).unwrap();
+            }
+
+            assert_queries(&db, "in-memory after level-1 ingest");
+            db.flush().unwrap();
+            assert_queries(&db, "after flush");
+        }
+
+        // Remove persisted `indexes/fulltext.tidx` before reopening outside any apply scope so
+        // open-time secondary-index rebuild (`index_span_with_handle`) actually runs with
+        // `fulltext_complete = true`, then also run `VACUUM` to verify maintenance rebuild parity.
+        let _ = fs::remove_file(dir.join("indexes").join("fulltext.tidx"));
+        {
+            let reopened = TrajectDb::open(open_cfg()).unwrap();
+            assert_queries(&reopened, "after reopen open-time rebuild");
+            reopened.query("VACUUM").unwrap();
+            assert_queries(&reopened, "after VACUUM secondary rebuild");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
