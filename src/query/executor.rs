@@ -1017,6 +1017,11 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
                 "compression_ratio" => return Some("Nullable(Float64)".into()),
                 _ => {}
             },
+            "system.settings" => match low.as_str() {
+                "name" | "value" | "description" | "type" => return Some("String".into()),
+                "changed" | "readonly" => return Some("UInt8".into()),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -108607,26 +108612,28 @@ fn materialize_system_table(
                 "changed".into(),
                 "description".into(),
                 "type".into(),
+                "readonly".into(),
             ];
-            let entries: Vec<(&str, String, bool, &str, &str)> = vec![
-                ("version", env!("CARGO_PKG_VERSION").to_string(), false, "TrajectDB server version", "String"),
-                ("default_database", "default".into(), false, "Default logical database", "String"),
-                ("merges_paused", db.merges_paused().to_string(), db.merges_paused(), "Pause background compaction merges", "Bool"),
-                ("stateless_s3", db.is_stateless_s3().to_string(), db.is_stateless_s3(), "Stateless S3 mode: spans in object storage, WAL in per-process scratch", "Bool"),
-                ("standard_conforming_strings", "on".into(), false, "Treat backslashes literally in standard SQL strings", "String"),
-                ("allow_extra_columns", "1".into(), false, "Preserve undeclared JSON columns in custom tables", "Bool"),
-                ("max_query_depth", "64".into(), false, "Maximum SQL AST nesting depth", "UInt64"),
-                ("max_expr_nodes", "2048".into(), false, "Maximum AST nodes per expression", "UInt64"),
+            let entries: Vec<(&str, String, bool, &str, &str, i64)> = vec![
+                ("version", env!("CARGO_PKG_VERSION").to_string(), false, "TrajectDB server version", "String", 1),
+                ("default_database", "default".into(), false, "Default logical database", "String", 0),
+                ("merges_paused", db.merges_paused().to_string(), db.merges_paused(), "Pause background compaction merges", "Bool", 0),
+                ("stateless_s3", db.is_stateless_s3().to_string(), db.is_stateless_s3(), "Stateless S3 mode: spans in object storage, WAL in per-process scratch", "Bool", 1),
+                ("standard_conforming_strings", "on".into(), false, "Treat backslashes literally in standard SQL strings", "String", 0),
+                ("allow_extra_columns", "1".into(), false, "Preserve undeclared JSON columns in custom tables", "Bool", 0),
+                ("max_query_depth", "64".into(), false, "Maximum SQL AST nesting depth", "UInt64", 0),
+                ("max_expr_nodes", "2048".into(), false, "Maximum AST nodes per expression", "UInt64", 0),
             ];
             let rows = entries
                 .into_iter()
-                .map(|(n, v, ch, d, t)| {
+                .map(|(n, v, ch, d, t, ro)| {
                     let mut r = BTreeMap::new();
                     r.insert("name".into(), JsonValue::String(n.into()));
                     r.insert("value".into(), JsonValue::String(v));
                     r.insert("changed".into(), JsonValue::Bool(ch));
                     r.insert("description".into(), JsonValue::String(d.into()));
                     r.insert("type".into(), JsonValue::String(t.into()));
+                    r.insert("readonly".into(), JsonValue::Int(ro));
                     r
                 })
                 .collect();
@@ -121278,6 +121285,48 @@ mod tests {
                 "Array(Dynamic)"
             );
         }
+    }
+
+    #[test]
+    fn system_settings_includes_non_null_readonly_uint8_column() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_system_settings_readonly_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let sql = "SELECT name, value, readonly FROM system.settings";
+        let res = db.query(sql).expect("SELECT system.settings");
+        assert_eq!(res.columns, vec!["name", "value", "readonly"]);
+        assert!(!res.rows.is_empty(), "system.settings must return rows");
+
+        let mut saw_version = false;
+        let mut saw_default_db = false;
+        for row in &res.rows {
+            let name = row[0].as_str().expect("name must be a string");
+            assert!(row[1].as_str().is_some(), "value for {name} must be a string");
+            let ro = row[2]
+                .as_i64()
+                .unwrap_or_else(|| panic!("readonly for {name} must be an integer, got {:?}", row[2]));
+            assert!(ro == 0 || ro == 1, "readonly for {name} must be 0 or 1, got {ro}");
+            if name == "version" {
+                saw_version = true;
+                assert_eq!(ro, 1, "version setting must be read-only");
+            }
+            if name == "default_database" {
+                saw_default_db = true;
+                assert_eq!(ro, 0, "default_database setting must be mutable (0)");
+            }
+        }
+        assert!(saw_version && saw_default_db);
+
+        let ch_types = res.clickhouse_column_types_with_db(&db, Some(sql));
+        assert_eq!(ch_types, vec!["String", "String", "UInt8"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 #[cfg(test)]
