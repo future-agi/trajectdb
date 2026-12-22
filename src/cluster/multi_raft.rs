@@ -6316,22 +6316,36 @@ struct PendingStreamInstall {
     total_chunks: usize,
     next_chunk_seq: usize,
     /// Sequence numbers of staged chunks that carry catalog state, replayed in this order
-    /// once the last chunk has arrived (`TRA-199`).
+    /// once the last chunk has arrived.
     catalog_chunks: Vec<usize>,
     /// Sequence numbers of staged chunks that carry keyed-table state, replayed in this
-    /// order once the last chunk has arrived (`TRA-15`).
+    /// order once the last chunk has arrived.
     keyed_chunks: Vec<usize>,
     /// Sequence numbers of staged chunks that carry spans or scores, replayed in this order
-    /// once the last chunk has arrived (`TRA-15`).
+    /// once the last chunk has arrived.
     data_chunks: Vec<usize>,
+    /// Total number of spans staged across `data_chunks`, used to select bounded-memory
+    /// bulk replay without holding span keys in RAM during chunk staging.
+    staged_span_count: usize,
     fencing_term: u64,
     fencing_leader_id: u64,
     apply_level: u32,
-    seen_traces: HashSet<TraceId>,
-    seen_span_traces: HashSet<TraceId>,
-    seen_span_keys: HashSet<SpanLwwKey>,
-    seen_eval_keys: HashSet<String>,
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn maybe_trim_snapshot_allocator() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint asking arenas to release
+    // unused top-of-heap pages back to the OS after large streaming snapshot chunks.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn maybe_trim_snapshot_allocator() {}
 
 fn snapshot_score_key(score: &EvalScore) -> String {
     let mut key = score.lsm_key();
@@ -8590,13 +8604,10 @@ impl ShardRaftGroup {
                     catalog_chunks: Vec::new(),
                     keyed_chunks: Vec::new(),
                     data_chunks: Vec::new(),
+                    staged_span_count: 0,
                     fencing_term: chunk.fencing_term,
                     fencing_leader_id: chunk.fencing_leader_id,
                     apply_level: chunk_apply_level,
-                    seen_traces: HashSet::new(),
-                    seen_span_traces: HashSet::new(),
-                    seen_span_keys: HashSet::new(),
-                    seen_eval_keys: HashSet::new(),
                 }
             } else {
                 let Some(s) = slot.take() else {
@@ -8655,27 +8666,22 @@ impl ShardRaftGroup {
         }
         if !chunk.spans.is_empty() || !chunk.scores.is_empty() {
             session.data_chunks.push(chunk.chunk_seq);
+            session.staged_span_count = session
+                .staged_span_count
+                .saturating_add(chunk.spans.len());
         }
 
-        // Track trace ownership and the snapshot's keys now, but keep every write staged until
-        // the last chunk: a sender that disconnects or is superseded must not leave a partial
-        // install visible to reads (`TRA-15`).
-        for sp in &chunk.spans {
-            session.seen_traces.insert(sp.trace_id);
-            session.seen_span_traces.insert(sp.trace_id);
-            session.seen_span_keys.insert(sp.lww_key());
-        }
-        for sc in &chunk.scores {
-            session.seen_traces.insert(sc.trace_id);
-            session.seen_eval_keys.insert(snapshot_score_key(sc));
-        }
         // Every chunk of a stream carries the same activated features and shard apply level;
-        // the last one installs them.
+        // the last one installs them. Per-row tracking is deferred until replay so staging
+        // holds only chunk sequence metadata in memory.
         session.apply_level = session.apply_level.max(chunk_apply_level);
         let carried_features = chunk.active_features.clone();
-        // The rows are on disk; free the decoded chunk before any replay below.
+        // The rows are on disk; free the decoded chunk before returning or replaying.
         drop(chunk);
         session.next_chunk_seq += 1;
+        if session.next_chunk_seq.is_multiple_of(32) {
+            maybe_trim_snapshot_allocator();
+        }
 
         if !done && session.next_chunk_seq < session.total_chunks {
             if let Ok(mut slot) = self.pending_stream_snapshot.lock() {
@@ -8689,7 +8695,7 @@ impl ShardRaftGroup {
 
         // Final chunk received: reconcile full AND partial-trace deletions strictly within this
         // shard's trace ownership (`owned_traces ∪ seen_traces`), promote staged chunks, and commit Raft state!
-        let (resp, did_install, next_owned, features_to_persist) = {
+        let (resp, did_install, features_to_persist) = {
             let mut rt = self
                 .runtime
                 .lock()
@@ -8712,92 +8718,205 @@ impl ShardRaftGroup {
 
             // Every chunk is now staged and the term has been rechecked, so the payload is
             // applied only from here on, from disk, one chunk at a time and in chunk order. A
-            // stream that stopped early or was restarted at chunk 0 left local reads untouched
-            // (`TRA-15`, `TRA-199`).
-            //
-            // Keyed state goes first, as in a single-payload install: it adds the leader's live
-            // overlay keys to `seen_eval_keys`, which the trace purge below must keep.
-            for &seq in &session.keyed_chunks {
-                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                if let Some(ref kt_json) = part.keyed_tables_json {
-                    self.db
-                        .import_snapshot_keys(kt_json, Some(&mut session.seen_eval_keys))?;
-                }
-            }
+            // stream that stopped early or was restarted at chunk 0 left local reads untouched.
+            let (has_local_spans, has_local_keyed) = self.db.has_any_local_snapshot_rows()?;
+            let needs_reconcile =
+                !rt.owned_traces.is_empty() || has_local_spans || has_local_keyed;
+            let bulk_span_replay =
+                session.staged_span_count > 4_096 || session.data_chunks.len() > 4;
 
-            let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
-            let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
-            let mut candidate_traces: HashSet<TraceId> = rt.owned_traces.clone();
-            candidate_traces.extend(session.seen_traces.iter().copied());
-            // While cold segments are detached a trace purge refuses, so a purge here would fail
-            // every install until the cold store is attached. Meanwhile only the keys a read
-            // returns count, as in earlier releases: a local row that reads hide (a tombstone, or
-            // a version it superseded) for a key the snapshot does not carry hides nothing the
-            // leader has, so it is kept.
-            let cold_detached = self.db.has_pending_cold_segments()?;
+            let mut seen_traces: HashSet<TraceId> = HashSet::new();
 
-            for tid in candidate_traces {
-                if !session.seen_traces.contains(&tid) {
-                    stale_full_traces.insert(tid);
-                    continue;
-                }
-                // Otherwise every stored row counts, tombstones included: a local tombstone row
-                // for a key the snapshot does not carry (one replayed from the WAL at open, for
-                // example) must go too, or the replica keeps a row the leader does not have.
-                let local_keys: Vec<SpanLwwKey> = if cold_detached {
-                    self.db
-                        .get_trace_spans(&tid)?
-                        .iter()
-                        .map(Span::lww_key)
-                        .collect()
+            if needs_reconcile {
+                let local_span_traces = if has_local_spans {
+                    self.db.local_span_trace_ids()?
                 } else {
-                    self.db.trace_row_lww_keys(&tid)?
+                    HashSet::new()
                 };
-                if !session.seen_span_traces.contains(&tid) {
-                    if !local_keys.is_empty() {
+                let mut seen_eval_keys: HashSet<String> = HashSet::new();
+                // Keyed state goes first, as in a single-payload install: it adds the leader's live
+                // overlay keys to `seen_eval_keys`, which the trace purge below must keep.
+                for (i, &seq) in session.keyed_chunks.iter().enumerate() {
+                    let part =
+                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    if let Some(ref kt_json) = part.keyed_tables_json {
+                        self.db
+                            .import_snapshot_keys(kt_json, Some(&mut seen_eval_keys))?;
+                    }
+                    drop(part);
+                    if (i + 1).is_multiple_of(32) {
+                        maybe_trim_snapshot_allocator();
+                    }
+                }
+
+                // Only track per-span keys for traces that already exist locally, keeping
+                // reconciliation memory bounded to the existing local overlap.
+                let mut seen_span_traces: HashSet<TraceId> = HashSet::new();
+                let mut seen_span_keys: HashSet<SpanLwwKey> = HashSet::new();
+                for (i, &seq) in session.data_chunks.iter().enumerate() {
+                    let part =
+                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    for sp in &part.spans {
+                        seen_traces.insert(sp.trace_id);
+                        if local_span_traces.contains(&sp.trace_id) {
+                            seen_span_traces.insert(sp.trace_id);
+                            seen_span_keys.insert(sp.lww_key());
+                        }
+                    }
+                    for sc in &part.scores {
+                        seen_traces.insert(sc.trace_id);
+                        if rt.owned_traces.contains(&sc.trace_id)
+                            || local_span_traces.contains(&sc.trace_id)
+                        {
+                            seen_eval_keys.insert(snapshot_score_key(sc));
+                        }
+                    }
+                    drop(part);
+                    if (i + 1).is_multiple_of(32) {
+                        maybe_trim_snapshot_allocator();
+                    }
+                }
+
+                let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
+                let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
+                let mut candidate_traces: HashSet<TraceId> = rt.owned_traces.clone();
+                candidate_traces.extend(local_span_traces.iter().copied());
+                // While cold segments are detached a trace purge refuses, so a purge here would fail
+                // every install until the cold store is attached. Meanwhile only the keys a read
+                // returns count, as in earlier releases: a local row that reads hide (a tombstone, or
+                // a version it superseded) for a key the snapshot does not carry hides nothing the
+                // leader has, so it is kept.
+                let cold_detached = self.db.has_pending_cold_segments()?;
+
+                for tid in candidate_traces {
+                    if !seen_traces.contains(&tid) {
+                        if rt.owned_traces.contains(&tid) {
+                            stale_full_traces.insert(tid);
+                        }
+                        continue;
+                    }
+                    if !local_span_traces.contains(&tid) {
+                        continue;
+                    }
+                    // Otherwise every stored row counts, tombstones included: a local tombstone row
+                    // for a key the snapshot does not carry (one replayed from the WAL at open, for
+                    // example) must go too, or the replica keeps a row the leader does not have.
+                    let local_keys: Vec<SpanLwwKey> = if cold_detached {
+                        self.db
+                            .get_trace_spans(&tid)?
+                            .iter()
+                            .map(Span::lww_key)
+                            .collect()
+                    } else {
+                        self.db.trace_row_lww_keys(&tid)?
+                    };
+                    if !seen_span_traces.contains(&tid) {
+                        if !local_keys.is_empty() {
+                            partially_deleted_traces.insert(tid);
+                        }
+                    } else if local_keys
+                        .iter()
+                        .any(|key| !seen_span_keys.contains(key))
+                    {
                         partially_deleted_traces.insert(tid);
                     }
-                } else if local_keys
-                    .iter()
-                    .any(|key| !session.seen_span_keys.contains(key))
+                }
+
+                // Snapshot reconciliation runs under the effective apply level
+                // `max(rt.active_apply_level, session.apply_level)` so installing a level-1 snapshot
+                // on a level-1 shard keeps legacy V3 format while installing a level-2 snapshot on a
+                // lagging level-1 follower reconciles stale traces with level-2 trace-linked erasure.
                 {
-                    partially_deleted_traces.insert(tid);
+                    let _apply_level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                        rt.active_apply_level.max(session.apply_level),
+                    );
+                    for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
+                        self.db.purge_trace_except(tid, Some(&seen_eval_keys))?;
+                    }
+                }
+                drop(local_span_traces);
+                drop(seen_span_traces);
+                drop(seen_span_keys);
+                drop(seen_eval_keys);
+                drop(stale_full_traces);
+                drop(partially_deleted_traces);
+
+                // Spans and scores replay after the purge, so the surviving spans of a partially
+                // deleted trace come back with the rest of the snapshot.
+                for (i, &seq) in session.data_chunks.iter().enumerate() {
+                    let part =
+                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    if !part.spans.is_empty() {
+                        self.db
+                            .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                    }
+                    if !part.scores.is_empty() {
+                        self.db.put_scores(part.scores)?;
+                    }
+                    if bulk_span_replay {
+                        self.db.flush_snapshot_import_buffers(false)?;
+                    }
+                    if (i + 1).is_multiple_of(32) {
+                        maybe_trim_snapshot_allocator();
+                    }
+                }
+            } else {
+                // Empty/wiped follower: zero stale local rows exist, so replay keyed chunks and
+                // data chunks directly in a single pass with zero per-span reconciliation sets.
+                for (i, &seq) in session.keyed_chunks.iter().enumerate() {
+                    let part =
+                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    if let Some(ref kt_json) = part.keyed_tables_json {
+                        self.db.import_snapshot_keys(kt_json, None)?;
+                    }
+                    drop(part);
+                    if (i + 1).is_multiple_of(32) {
+                        maybe_trim_snapshot_allocator();
+                    }
+                }
+                for (i, &seq) in session.data_chunks.iter().enumerate() {
+                    let part =
+                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    for sp in &part.spans {
+                        seen_traces.insert(sp.trace_id);
+                    }
+                    for sc in &part.scores {
+                        seen_traces.insert(sc.trace_id);
+                    }
+                    if !part.spans.is_empty() {
+                        self.db
+                            .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                    }
+                    if !part.scores.is_empty() {
+                        self.db.put_scores(part.scores)?;
+                    }
+                    if bulk_span_replay {
+                        self.db.flush_snapshot_import_buffers(false)?;
+                    }
+                    if (i + 1).is_multiple_of(32) {
+                        maybe_trim_snapshot_allocator();
+                    }
                 }
             }
 
-            // Snapshot reconciliation runs under the effective apply level
-            // `max(rt.active_apply_level, session.apply_level)` so installing a level-1 snapshot
-            // on a level-1 shard keeps legacy V3 format while installing a level-2 snapshot on a
-            // lagging level-1 follower reconciles stale traces with level-2 trace-linked erasure.
-            {
-                let _apply_level = crate::cluster::apply_level::ApplyLevelScope::enter(
-                    rt.active_apply_level.max(session.apply_level),
-                );
-                for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
-                    self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
-                }
+            if bulk_span_replay {
+                self.db.flush_snapshot_import_buffers(true)?;
+                maybe_trim_snapshot_allocator();
             }
 
-            // Spans and scores replay after the purge, so the surviving spans of a partially
-            // deleted trace come back with the rest of the snapshot.
-            for &seq in &session.data_chunks {
-                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                if !part.spans.is_empty() {
-                    self.db.import_stored_spans(part.spans)?;
-                }
-                if !part.scores.is_empty() {
-                    self.db.put_scores(part.scores)?;
-                }
-            }
-
-            // The catalog replays last, in chunk order (`TRA-199`). MV and dictionary parts
+            // The catalog replays last, in chunk order. MV and dictionary parts
             // are rebuilt one chunk at a time and installed together after the last of them.
             let mut catalog_import = StreamCatalogImport::default();
-            for &seq in &session.catalog_chunks {
+            for (i, &seq) in session.catalog_chunks.iter().enumerate() {
                 let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                 self.apply_stream_snapshot_catalog(&part, &mut catalog_import)?;
+                drop(part);
+                if (i + 1).is_multiple_of(32) {
+                    maybe_trim_snapshot_allocator();
+                }
             }
             self.finish_stream_snapshot_catalog(catalog_import)?;
+            maybe_trim_snapshot_allocator();
 
             // Atomically promote staged `snapshot_stream_v2.incoming/` into an immutable versioned
             // `snapshot_stream_v2/snap_<idx>_<nonce>/` dir so concurrent readers NEVER hit ENOENT!
@@ -8831,13 +8950,21 @@ impl ShardRaftGroup {
             let ok = resp.success;
             let mut features_to_persist = None;
             if ok {
+                // Persist `owned_traces.state` strictly before `applied_index.state`, then move
+                // `seen_traces` into `rt.owned_traces` without duplicating the set in RAM.
+                persist_owned_traces(
+                    &self.persist_dir.join("owned_traces.state"),
+                    self.shard_id,
+                    &seen_traces,
+                    self.key_ring.as_ref(),
+                )?;
                 rt.active_apply_level = rt.active_apply_level.max(session.apply_level);
                 rt.persisted_applied_index =
                     rt.persisted_applied_index.max(req.last_included_index);
                 rt.applied_terms
                     .insert(req.last_included_index, req.last_included_term);
                 rt.apply_results.restart_at(req.last_included_index);
-                rt.owned_traces = session.seen_traces.clone();
+                rt.owned_traces = seen_traces;
                 rt.last_apply_error = None;
                 rt.snapshot_install_blocked_reason = None;
                 rt.snapshot_install_blocked_index = None;
@@ -8860,17 +8987,11 @@ impl ShardRaftGroup {
                     features_to_persist = Some(rt.active_features.clone());
                 }
             }
-            (resp, ok, session.seen_traces, features_to_persist)
+            (resp, ok, features_to_persist)
         };
 
         if did_install {
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
-            persist_owned_traces(
-                &self.persist_dir.join("owned_traces.state"),
-                self.shard_id,
-                &next_owned,
-                self.key_ring.as_ref(),
-            )?;
             if let Some(ref features) = features_to_persist {
                 persist_active_features(&self.persist_dir.join("features.state"), features)?;
             }
@@ -8880,12 +9001,13 @@ impl ShardRaftGroup {
             )?;
             record_applied(req.last_included_index);
             // As on the single-shot path: the chunk's `fencing_term` stays out of the fencing
-            // guard, which records only the window-checked RPC term (`TRA-65`).
+            // guard, which records only the window-checked RPC term.
             self.record_observed_term(req.term, req.leader_id, req.last_included_index);
             self.commit_cv.notify_all();
             drop(_apply_guard);
             let _ = self.apply_committed();
             *installed_index = Some(req.last_included_index);
+            maybe_trim_snapshot_allocator();
         }
         Ok(resp)
     }
@@ -20292,22 +20414,50 @@ fn persist_owned_traces(
     owned: &HashSet<TraceId>,
     key_ring: Option<&KeyRing>,
 ) -> Result<()> {
-    let mut hexes: Vec<String> = owned.iter().map(|t| t.to_hex()).collect();
-    hexes.sort();
-    let mut content = String::with_capacity(hexes.len() * 33);
-    for h in hexes {
-        content.push_str(&h);
-        content.push('\n');
-    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut raw_ids: Vec<[u8; 16]> = owned.iter().map(|t| t.0).collect();
+    raw_ids.sort_unstable();
+    let mut line = [0u8; 33];
+    line[32] = b'\n';
+    let encode_line = |id: &[u8; 16], out: &mut [u8; 33]| {
+        for (i, &b) in id.iter().enumerate() {
+            out[i * 2] = HEX[(b >> 4) as usize];
+            out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+    };
     if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
         let aad = owned_traces_aad(shard_id);
-        let mut plain = content.into_bytes();
+        let mut plain = Vec::with_capacity(raw_ids.len() * 33);
+        for id in &raw_ids {
+            encode_line(id, &mut line);
+            plain.extend_from_slice(&line);
+        }
+        drop(raw_ids);
         let sealed_res = kr.encrypt(&aad, &plain);
         crate::crypto::aead::zeroize_bytes(&mut plain);
         let sealed = sealed_res?;
         atomic_write_file(path, &sealed)
     } else {
-        atomic_write_file(path, content.as_bytes())
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let tmp = path.with_extension("tmp");
+        {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)?;
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            for id in &raw_ids {
+                encode_line(id, &mut line);
+                writer.write_all(&line)?;
+            }
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+        }
+        fs::rename(&tmp, path)?;
+        crate::storage::kernel_io::sync_dir(parent)?;
+        Ok(())
     }
 }
 
@@ -48788,6 +48938,137 @@ mod routed_replication_tests {
             ProposerHttpIdempCheck::Proceed
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A non-empty follower whose local spans are in the immutable `flushing` memtable (with
+    /// `active` empty and zero `.tseg` segments) must still detect those spans during Snapshot v2
+    /// reconciliation so a partially deleted span is purged instead of surviving snapshot install.
+    #[test]
+    fn test_stream_snapshot_reconciles_partial_delete_in_flushing_memtable() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_snap_flushing_partial_del_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let tid = TraceId::new_random();
+        let keep_id = SpanId::new_random();
+        let drop_id = SpanId::new_random();
+        let keep_span = Span {
+            trace_id: tid,
+            span_id: keep_id,
+            name: "keep_span".into(),
+            ..Span::default()
+        };
+        let drop_span = Span {
+            trace_id: tid,
+            span_id: drop_id,
+            name: "drop_span".into(),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![keep_span.clone(), drop_span]).unwrap();
+
+        // Open shard group with empty `owned_traces` and move all local spans into `flushing` so
+        // `active` is empty and no `.tseg` exists yet.
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(group.owned_traces().is_empty());
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(inner.span_memtable.drain_for_flush().is_some());
+            assert!(inner.span_memtable.active_is_empty());
+            assert!(!inner.span_memtable.is_empty());
+            assert!(inner.columnar.segments.is_empty());
+        }
+
+        let chunk0 = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 0,
+            total_chunks: 2,
+            applied_index: 10,
+            fencing_term: 2,
+            fencing_leader_id: 1,
+            spans: vec![keep_span],
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let chunk1 = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 1,
+            total_chunks: 2,
+            applied_index: 10,
+            fencing_term: 2,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let req0 = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 10,
+            last_included_term: 2,
+            data: chunk0.to_bytes(),
+        };
+        let req1 = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 10,
+            last_included_term: 2,
+            data: chunk1.to_bytes(),
+        };
+
+        assert!(
+            group
+                .handle_install_snapshot_chunk(&req0, 0, 2, false)
+                .unwrap()
+                .success
+        );
+        assert!(
+            group
+                .handle_install_snapshot_chunk(&req1, 1, 2, true)
+                .unwrap()
+                .success
+        );
+
+        let spans_after = db.get_trace_spans(&tid).unwrap();
+        assert_eq!(spans_after.len(), 1, "deleted span in flushing memtable must be purged");
+        assert_eq!(spans_after[0].span_id, keep_id);
+        db.flush().unwrap();
+        let spans_after_flush = db.get_trace_spans(&tid).unwrap();
+        assert_eq!(spans_after_flush.len(), 1);
+        assert_eq!(spans_after_flush[0].span_id, keep_id);
+
+        drop(group);
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

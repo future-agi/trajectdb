@@ -581,6 +581,87 @@ impl WriteAheadLog {
         Ok((start_lsn, lsn - 1))
     }
 
+    /// Group-commit batch append for heterogeneous record types: encodes all `(record_type, payload)`
+    /// entries into one contiguous write buffer (one `write_all` and at most one `sync_data`),
+    /// rolling back to `prev_size` on any I/O or fsync failure.
+    pub fn append_mixed_batch(
+        &mut self,
+        records: &[(WalRecordType, Vec<u8>)],
+    ) -> Result<(u64, u64)> {
+        if records.is_empty() {
+            return Ok((self.last_lsn(), self.last_lsn()));
+        }
+        self.check_no_sync_fault()?;
+        #[cfg(test)]
+        if let Some(fail_rt) = FAIL_NEXT_APPEND_OF.get()
+            && records.iter().any(|(rt, _)| *rt == fail_rt)
+        {
+            FAIL_NEXT_APPEND_OF.set(None);
+            return Err(std::io::Error::other("injected WAL append failure").into());
+        }
+        if let Some(ref kr) = self.key_ring {
+            refuse_vault_only_frame_sealing(kr)?;
+        }
+        let start_lsn = self.next_lsn;
+        let est_bytes: usize = records.iter().map(|(_, p)| p.len() + 96).sum();
+        let mut batch_buf = Vec::with_capacity(est_bytes);
+
+        let mut lsn = start_lsn;
+        for (record_type, payload) in records {
+            let sealed_buf: Vec<u8>;
+            let stored_payload: &[u8] = if let Some(ref kr) = self.key_ring {
+                let aad = wal_frame_aad(lsn, *record_type);
+                sealed_buf = kr.encrypt(&aad, payload)?;
+                &sealed_buf
+            } else {
+                payload.as_slice()
+            };
+            let body_len = 8 + 1 + stored_payload.len();
+            let body_len_u32 = u32::try_from(body_len)
+                .map_err(|_| DbError::Storage("WAL record exceeds u32::MAX".into()))?;
+            let hdr_pos = batch_buf.len();
+            batch_buf.extend_from_slice(&body_len_u32.to_le_bytes());
+            batch_buf.extend_from_slice(&[0u8; 4]);
+            let body_start = batch_buf.len();
+            batch_buf.extend_from_slice(&lsn.to_le_bytes());
+            batch_buf.push(*record_type as u8);
+            batch_buf.extend_from_slice(stored_payload);
+            let checksum = crc32c(&batch_buf[body_start..]);
+            batch_buf[hdr_pos + 4..hdr_pos + 8].copy_from_slice(&checksum.to_le_bytes());
+            lsn += 1;
+        }
+
+        if self.file_size + (batch_buf.len() as u64) > self.max_segment_bytes
+            && self.file_size > FILE_HEADER_LEN as u64
+        {
+            self.rotate()?;
+        }
+
+        let prev_size = self.file_size;
+        self.write_frames(&batch_buf, prev_size)?;
+
+        let count = records.len() as u64;
+        let needs_sync = match self.sync_mode {
+            SyncMode::Always => true,
+            SyncMode::EveryN(n) if n > 0 && self.writes_since_sync + count >= n => true,
+            _ => false,
+        };
+        if needs_sync {
+            if let Err(e) = self.sync_data_tracked() {
+                let _ = self.file.set_len(prev_size);
+                let _ = self.file.seek(SeekFrom::Start(prev_size));
+                return Err(wal_sync_failed_error(&e));
+            }
+            self.writes_since_sync = 0;
+        } else {
+            self.writes_since_sync += count;
+        }
+
+        self.file_size = prev_size + batch_buf.len() as u64;
+        self.next_lsn = lsn;
+        Ok((start_lsn, lsn - 1))
+    }
+
     /// Returns `true` if `append_batch` for `batch_count` records (~`approx_payload_bytes`) will
     /// fsync or rotate the WAL — callers MUST fsync referenced Merkle pack/DAG files first!
     pub fn will_sync_on_batch(&self, batch_count: usize, approx_payload_bytes: usize) -> bool {

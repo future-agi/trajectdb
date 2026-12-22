@@ -6557,6 +6557,14 @@ impl MerkleDagStore {
         self.max_ram_index_entries
     }
 
+    /// Release cached decompressed solid blocks from RAM without affecting durable pack files.
+    pub fn clear_solid_block_cache(&self) {
+        if let Ok(mut idx) = self.index.write() {
+            idx.solid_block_cache.clear();
+            idx.solid_cache_bytes = 0;
+        }
+    }
+
     /// Current number of chunk + DAG node index entries held in hot RAM.
     pub fn ram_index_entries(&self) -> usize {
         self.index

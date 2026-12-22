@@ -1564,7 +1564,7 @@ pub(crate) struct DbInner {
     pub pii_redactions_total: u64,
     pub recovery_report: WalRecoveryReport,
     pub data_generation: Arc<AtomicU64>,
-    pub queries_total: AtomicU64,
+    pub queries_total: Arc<AtomicU64>,
     pub query_cache_hits: AtomicU64,
     pub sketch_input_errors_total: Arc<AtomicU64>,
     pub ingests_total: AtomicU64,
@@ -1844,6 +1844,68 @@ impl GroupCommitQueue {
     }
 }
 
+struct PreparedScoreItem {
+    score: EvalScore,
+    is_del: bool,
+    lsm_key: String,
+    legacy_key: String,
+    raw_legacy_key: Option<String>,
+    encoded_bin: Vec<u8>,
+}
+
+struct ScoreCommitAck {
+    live_scores_for_mv: Vec<EvalScore>,
+    score_deletes_for_mv: Vec<(String, u64)>,
+    last_lsn: u64,
+}
+
+type ScoreGroupCommitDone = Arc<(Mutex<Option<Result<ScoreCommitAck>>>, std::sync::Condvar)>;
+
+struct ScoreGroupCommitReq {
+    items: Vec<PreparedScoreItem>,
+    retire_in_apply: bool,
+    retire_candidates: bool,
+    replicated_apply_ns: Option<u64>,
+    has_mvs: bool,
+    done: ScoreGroupCommitDone,
+}
+
+struct ScoreGroupCommitInner {
+    leader_active: bool,
+    pending: VecDeque<ScoreGroupCommitReq>,
+}
+
+/// Leader-follower WAL group commit queue for score batches: concurrent score writers
+/// encode payloads off-lock, coalesce into a single `DbInner::write()` + single
+/// `wal.append_mixed_batch` + single `fdatasync`, and never queue multiple waiting writers
+/// behind `DbInner`'s `RwLock` (preventing reader starvation for concurrent SQL and POPULATE).
+pub(crate) struct ScoreGroupCommitQueue {
+    state: Mutex<ScoreGroupCommitInner>,
+}
+
+impl ScoreGroupCommitQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ScoreGroupCommitInner {
+                leader_active: false,
+                pending: VecDeque::new(),
+            }),
+        }
+    }
+}
+
+/// Immutable query-execution config defaults mirrored on `TrajectDb` so SQL entry paths
+/// construct their deadline context without taking `DbInner::read()`.
+#[derive(Clone)]
+struct QueryConfigDefaults {
+    enable_query_cache: bool,
+    query_cache_capacity: usize,
+    max_query_ms: Option<u64>,
+    max_query_memory_bytes: usize,
+    query_spill_threshold_bytes: Option<usize>,
+    data_dir: PathBuf,
+}
+
 /// Immutable fast-path ingest configuration flags cached directly on `TrajectDb`
 /// so concurrent writers run CPU prep completely lock-free!
 #[derive(Clone, Copy)]
@@ -1864,9 +1926,14 @@ enum SpanWriteSource {
     Versioned,
     Stream,
     StoredRow,
+    SnapshotBulk,
 }
 
 impl SpanWriteSource {
+    fn is_stored_row(self) -> bool {
+        matches!(self, Self::StoredRow | Self::SnapshotBulk)
+    }
+
     fn estimate_missing_cost(self, flags: IngestPrepFlags, span: &mut Span) {
         let use_v1 = crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_PER_MODEL_PRICING,
@@ -1880,7 +1947,7 @@ impl SpanWriteSource {
         span: &mut Span,
         use_v1: bool,
     ) {
-        if self != Self::StoredRow
+        if !self.is_stored_row()
             && flags.auto_cost_estimation
             && span.cost_usd == 0.0
             && !span.model.is_empty()
@@ -3351,6 +3418,9 @@ pub struct TrajectDb {
     /// Shared write-generation counter (identical `Arc` as `DbInner::data_generation`) bumped
     /// strictly after parallel striped memtable insertion for immediate query-cache invalidation.
     data_generation: Arc<AtomicU64>,
+    queries_total: Arc<AtomicU64>,
+    active_tx_count: Arc<AtomicUsize>,
+    query_config: QueryConfigDefaults,
     flush_rows_threshold: usize,
     flush_bytes_threshold: usize,
     /// Indexed auth & RLS lookup cache, separate from `self.inner`.
@@ -3372,6 +3442,7 @@ pub struct TrajectDb {
     indexer: Arc<AsyncIndexer>,
     idempotency: Arc<Mutex<IdempotencyStore>>,
     group_commit: Arc<GroupCommitQueue>,
+    score_group_commit: Arc<ScoreGroupCommitQueue>,
     dedup_import_lock: Arc<Mutex<()>>,
     otlp_dedup_locks: Arc<[Mutex<()>; OTLP_DEDUP_LOCK_SHARDS]>,
     rebalance_export_snaps: Arc<Mutex<ExportSnapshotMap>>,
@@ -6490,6 +6561,15 @@ impl TrajectDb {
             cached_triggers.iter().any(|t| t.table_name == "spans"),
         ));
         let data_generation = Arc::new(AtomicU64::new(1));
+        let queries_total = Arc::new(AtomicU64::new(0));
+        let query_config = QueryConfigDefaults {
+            enable_query_cache: config.enable_query_cache,
+            query_cache_capacity: config.query_cache_capacity,
+            max_query_ms: config.max_query_ms,
+            max_query_memory_bytes: config.max_query_memory_bytes,
+            query_spill_threshold_bytes: config.query_spill_threshold_bytes,
+            data_dir: config.data_dir.clone(),
+        };
         let flush_rows_threshold = config.span_memtable_flush_rows;
         let flush_bytes_threshold = config.span_memtable_flush_bytes;
         let bg_flush_state = Arc::new((
@@ -6580,7 +6660,7 @@ impl TrajectDb {
                 pii_redactions_total: 0,
                 recovery_report,
                 data_generation: data_generation.clone(),
-                queries_total: AtomicU64::new(0),
+                queries_total: queries_total.clone(),
                 query_cache_hits: AtomicU64::new(0),
                 sketch_input_errors_total: Arc::new(AtomicU64::new(0)),
                 ingests_total: AtomicU64::new(0),
@@ -6871,6 +6951,9 @@ impl TrajectDb {
             active_ingest_writers: Arc::new(AtomicUsize::new(0)),
             has_span_triggers,
             data_generation,
+            queries_total,
+            active_tx_count: Arc::new(AtomicUsize::new(0)),
+            query_config,
             flush_rows_threshold,
             flush_bytes_threshold,
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
@@ -6881,6 +6964,7 @@ impl TrajectDb {
             indexer,
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
             group_commit: Arc::new(GroupCommitQueue::new()),
+            score_group_commit: Arc::new(ScoreGroupCommitQueue::new()),
             dedup_import_lock: Arc::new(Mutex::new(())),
             otlp_dedup_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             rebalance_export_snaps: Arc::new(Mutex::new(ExportSnapshotMap::new())),
@@ -11581,8 +11665,10 @@ impl TrajectDb {
         // Phase 1: 100% LOCK-FREE parallel CPU preparation outside `DbInner::write()`!
         let is_stateless = self.stateless_s3.is_some();
         let flags = self.ingest_flags;
-        let skip_ft = self.indexer.fulltext_full.load(Ordering::Relaxed);
-        let skip_vec_sketch = self.indexer.vector_full.load(Ordering::Relaxed);
+        let skip_ft = self.indexer.fulltext_full.load(Ordering::Relaxed)
+            || source == SpanWriteSource::SnapshotBulk;
+        let skip_vec_sketch = self.indexer.vector_full.load(Ordering::Relaxed)
+            || source == SpanWriteSource::SnapshotBulk;
         let now_ns_batch = now_unix_nanos();
         // Capture replicated apply level on the caller thread before any `std::thread::scope`
         // worker fan-out, because `CURRENT_APPLY_LEVEL` is thread-local.
@@ -11940,7 +12026,7 @@ impl TrajectDb {
                     .fetch_add(out.len() as u64, Ordering::Relaxed);
                 db.data_generation.fetch_add(1, Ordering::Relaxed);
             }
-            if source != SpanWriteSource::StoredRow && self.streaming_alerts.has_active_rules() {
+            if !source.is_stored_row() && self.streaming_alerts.has_active_rules() {
                 let alert_oidc_col = self.configured_oidc_tenant_col();
                 for sp in &prepared_spans {
                     if span_is_deleted(sp) {
@@ -12052,7 +12138,7 @@ impl TrajectDb {
         // Stored-row imports (shard rebalance backfill and Multi-Raft snapshot install) restore
         // already-ingested historical spans and do not re-evaluate live alerts.
         let alert_events: Option<Vec<StreamingEvent>> =
-            if source != SpanWriteSource::StoredRow && self.streaming_alerts.has_active_rules() {
+            if !source.is_stored_row() && self.streaming_alerts.has_active_rules() {
             let alert_oidc_col = self.configured_oidc_tenant_col();
             Some(
                 prepared_spans
@@ -14099,170 +14185,54 @@ impl TrajectDb {
         let count = items.len();
         let _cut = self.mv_catalog.source_write(&MvSourceTable::Scores)?;
         let has_mvs = self.mv_catalog.has_scores_mvs();
-        let mut live_scores_for_mv: Vec<EvalScore> = Vec::new();
-        let mut score_deletes_for_mv: Vec<(String, u64)> = Vec::new();
         // While a replicated entry is applied, whether a raw-span row exists must be read from
         // every stored row. A replica whose remote Eval SSTs are detached would miss some, so it
         // halts here, before this batch writes anything, until the store is attached.
         let retire_in_apply = repair_raw_span_legacy
             && (in_replicated_apply()
                 || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
-        let retire_candidates = retire_in_apply
-            && items.iter().any(|(sc, _)| {
-                let lsm_key = sc.lsm_key();
-                let legacy_key = sc.legacy_unscoped_lsm_key();
+        let replicated_apply_ns = if retire_in_apply {
+            Some(replicated_apply_or_local_ns())
+        } else {
+            None
+        };
+
+        // Pre-compute keys and binary encodings off-lock before entering score group commit.
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut retire_candidates = false;
+        for (sc, is_del_flag) in items {
+            let is_del = is_del_flag || eval_score_is_deleted(&sc);
+            let lsm_key = sc.lsm_key();
+            let legacy_key = sc.legacy_unscoped_lsm_key();
+            let raw_legacy_key = if repair_raw_span_legacy {
                 sc.legacy_unscoped_raw_span_lsm_key()
-                    .is_some_and(|k| k != lsm_key && k != legacy_key)
+                    .filter(|k| *k != lsm_key && *k != legacy_key)
+            } else {
+                None
+            };
+            if retire_in_apply && raw_legacy_key.is_some() {
+                retire_candidates = true;
+            }
+            let encoded_bin = if is_del { Vec::new() } else { sc.encode_bin() };
+            prepared.push(PreparedScoreItem {
+                score: sc,
+                is_del,
+                lsm_key,
+                legacy_key,
+                raw_legacy_key,
+                encoded_bin,
             });
-        {
-            let mut db = self
-                .inner
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if retire_candidates {
-                db.eval_lsm.ensure_remote_ssts_attached()?;
-            }
-            for (sc, is_del) in items {
-                let lsm_key = sc.lsm_key();
-                let legacy_key = sc.legacy_unscoped_lsm_key();
-                let raw_legacy_key = if repair_raw_span_legacy {
-                    sc.legacy_unscoped_raw_span_lsm_key()
-                        .filter(|k| *k != lsm_key && *k != legacy_key)
-                } else {
-                    None
-                };
-                if is_del || eval_score_is_deleted(&sc) {
-                    let ver = if sc.version_ns > 0 {
-                        sc.version_ns
-                    } else {
-                        now_unix_nanos()
-                    };
-                    let mut payload = Vec::with_capacity(8 + lsm_key.len());
-                    payload.extend_from_slice(&ver.to_le_bytes());
-                    payload.extend_from_slice(lsm_key.as_bytes());
-                    db.wal
-                        .append(WalRecordType::EvalDelete, &payload)
-                        .inspect_err(|_| {
-                            db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
-                        })?;
-                    db.eval_lsm.delete_score(&lsm_key, ver)?;
-                    if has_mvs {
-                        score_deletes_for_mv.push((lsm_key.clone(), ver));
-                    }
-                    if legacy_key != lsm_key {
-                        let mut leg_payload = Vec::with_capacity(8 + legacy_key.len());
-                        leg_payload.extend_from_slice(&ver.to_le_bytes());
-                        leg_payload.extend_from_slice(legacy_key.as_bytes());
-                        db.wal
-                            .append(WalRecordType::EvalDelete, &leg_payload)
-                            .inspect_err(|_| {
-                                db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
-                            })?;
-                        db.eval_lsm.delete_score(&legacy_key, ver)?;
-                        if has_mvs {
-                            score_deletes_for_mv.push((legacy_key, ver));
-                        }
-                    }
-                    // Identical on every replica while a replicated entry is applied; outside
-                    // one, the same version as the scoped tombstone above.
-                    let raw_floor = if sc.version_ns == 0 && retire_in_apply {
-                        replicated_apply_or_local_ns()
-                    } else {
-                        ver
-                    };
-                    // In apply, the version also beats the live row's, read from every stored
-                    // row (the attach check above), so the tombstone wins on every replica.
-                    let raw_retire = match raw_legacy_key {
-                        Some(raw_key) if retire_in_apply => db
-                            .eval_lsm
-                            .live_score_retire_version(&raw_key, raw_floor)?
-                            .map(|v| (raw_key, v)),
-                        Some(raw_key) => db
-                            .eval_lsm
-                            .has_live_score(&raw_key)?
-                            .then_some((raw_key, raw_floor)),
-                        None => None,
-                    };
-                    if let Some((raw_key, raw_ver)) = raw_retire {
-                        let mut raw_payload = Vec::with_capacity(8 + raw_key.len());
-                        raw_payload.extend_from_slice(&raw_ver.to_le_bytes());
-                        raw_payload.extend_from_slice(raw_key.as_bytes());
-                        db.wal
-                            .append(WalRecordType::EvalDelete, &raw_payload)
-                            .inspect_err(|_| {
-                                db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
-                            })?;
-                        db.eval_lsm.delete_score(&raw_key, raw_ver)?;
-                        if has_mvs {
-                            score_deletes_for_mv.push((raw_key, raw_ver));
-                        }
-                    }
-                } else {
-                    // The entry's leader timestamp while a replicated entry is applied,
-                    // otherwise the local clock. In apply, the version also beats the live
-                    // row's, read from every stored row, so the tombstone wins on every replica.
-                    let raw_floor = if sc.version_ns > 0 {
-                        sc.version_ns
-                    } else {
-                        replicated_apply_or_local_ns()
-                    };
-                    let raw_retire = match raw_legacy_key {
-                        Some(raw_key) if retire_in_apply => db
-                            .eval_lsm
-                            .live_score_retire_version(&raw_key, raw_floor)?
-                            .map(|v| (raw_key, v)),
-                        Some(raw_key) => db
-                            .eval_lsm
-                            .has_live_score(&raw_key)?
-                            .then_some((raw_key, raw_floor)),
-                        None => None,
-                    };
-                    if let Some((raw_key, ver)) = raw_retire {
-                        let mut raw_payload = Vec::with_capacity(8 + raw_key.len());
-                        raw_payload.extend_from_slice(&ver.to_le_bytes());
-                        raw_payload.extend_from_slice(raw_key.as_bytes());
-                        db.wal
-                            .append(WalRecordType::EvalDelete, &raw_payload)
-                            .inspect_err(|_| {
-                                db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
-                            })?;
-                        db.eval_lsm.delete_score(&raw_key, ver)?;
-                        if has_mvs {
-                            score_deletes_for_mv.push((raw_key, ver));
-                        }
-                    }
-                    if legacy_key != lsm_key && db.eval_lsm.has_live_score(&legacy_key)? {
-                        let ver = if sc.version_ns > 0 {
-                            sc.version_ns
-                        } else {
-                            now_unix_nanos()
-                        };
-                        let mut leg_payload = Vec::with_capacity(8 + legacy_key.len());
-                        leg_payload.extend_from_slice(&ver.to_le_bytes());
-                        leg_payload.extend_from_slice(legacy_key.as_bytes());
-                        db.wal
-                            .append(WalRecordType::EvalDelete, &leg_payload)
-                            .inspect_err(|_| {
-                                db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
-                            })?;
-                        db.eval_lsm.delete_score(&legacy_key, ver)?;
-                        if has_mvs {
-                            score_deletes_for_mv.push((legacy_key, ver));
-                        }
-                    }
-                    db.wal
-                        .append(WalRecordType::EvalPut, &sc.encode_bin())
-                        .inspect_err(|_| {
-                            db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
-                        })?;
-                    db.eval_lsm.put_score(&sc)?;
-                    if has_mvs {
-                        live_scores_for_mv.push(sc);
-                    }
-                }
-            }
-            db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
+
+        let ack = self.commit_score_batch_grouped(
+            prepared,
+            retire_in_apply,
+            retire_candidates,
+            replicated_apply_ns,
+            has_mvs,
+        )?;
+        let live_scores_for_mv = ack.live_scores_for_mv;
+        let score_deletes_for_mv = ack.score_deletes_for_mv;
         if !live_scores_for_mv.is_empty() || !score_deletes_for_mv.is_empty() {
             if !live_scores_for_mv.is_empty() {
                 self.mv_catalog.on_scores_ingested(&live_scores_for_mv)?;
@@ -14270,13 +14240,517 @@ impl TrajectDb {
             if !score_deletes_for_mv.is_empty() {
                 self.mv_catalog.on_score_deletes(&score_deletes_for_mv)?;
             }
-            if let Ok(db) = self.inner.read() {
-                write_watermark_atomic(&self.mv_watermark_path, &db.wal.last_lsn().to_string())?;
-            }
+            write_watermark_atomic(&self.mv_watermark_path, &ack.last_lsn.to_string())?;
             self.sync_stateless_catalog_state()?;
         }
         self.sync_stateless_scores_state()?;
         Ok(count)
+    }
+
+    fn commit_score_batch_grouped(
+        &self,
+        items: Vec<PreparedScoreItem>,
+        retire_in_apply: bool,
+        retire_candidates: bool,
+        replicated_apply_ns: Option<u64>,
+        has_mvs: bool,
+    ) -> Result<ScoreCommitAck> {
+        let done: ScoreGroupCommitDone = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+        let req = ScoreGroupCommitReq {
+            items,
+            retire_in_apply,
+            retire_candidates,
+            replicated_apply_ns,
+            has_mvs,
+            done: done.clone(),
+        };
+
+        let is_leader = {
+            let mut st = self
+                .score_group_commit
+                .state
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.pending.push_back(req);
+            if !st.leader_active {
+                st.leader_active = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if is_leader {
+            struct LeaderGuard<'a> {
+                queue: &'a ScoreGroupCommitQueue,
+                disarmed: bool,
+            }
+            impl Drop for LeaderGuard<'_> {
+                fn drop(&mut self) {
+                    if self.disarmed {
+                        return;
+                    }
+                    if let Ok(mut st) = self.queue.state.lock() {
+                        st.leader_active = false;
+                        while let Some(r) = st.pending.pop_front() {
+                            let (m, cv) = &*r.done;
+                            if let Ok(mut slot) = m.lock() {
+                                *slot = Some(Err(DbError::Storage(
+                                    "score group commit leader aborted".into(),
+                                )));
+                                cv.notify_one();
+                            }
+                        }
+                    }
+                }
+            }
+            struct BatchGuard(Vec<ScoreGroupCommitReq>);
+            impl Drop for BatchGuard {
+                fn drop(&mut self) {
+                    for r in self.0.drain(..) {
+                        let (m, cv) = &*r.done;
+                        if let Ok(mut slot) = m.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(Err(DbError::Storage(
+                                "score group commit batch aborted".into(),
+                            )));
+                            cv.notify_one();
+                        }
+                    }
+                }
+            }
+            let mut leader_guard = LeaderGuard {
+                queue: &self.score_group_commit,
+                disarmed: false,
+            };
+
+            loop {
+                let mut batch_guard = BatchGuard(Vec::with_capacity(16));
+                let mut total_items = 0usize;
+                {
+                    let mut st = self
+                        .score_group_commit
+                        .state
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    while let Some(next) = st.pending.pop_front() {
+                        total_items += next.items.len();
+                        batch_guard.0.push(next);
+                        if batch_guard.0.len() >= 64 || total_items >= 4_096 {
+                            break;
+                        }
+                    }
+                    if batch_guard.0.is_empty() {
+                        st.leader_active = false;
+                        leader_guard.disarmed = true;
+                        break;
+                    }
+                }
+
+                let outcomes = self.commit_score_group_batch(&mut batch_guard.0);
+                match outcomes {
+                    Ok(results) => {
+                        for (r, res) in batch_guard.0.drain(..).zip(results) {
+                            let (m, cv) = &*r.done;
+                            if let Ok(mut slot) = m.lock() {
+                                *slot = Some(res);
+                                cv.notify_one();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        for r in batch_guard.0.drain(..) {
+                            let (m, cv) = &*r.done;
+                            if let Ok(mut slot) = m.lock() {
+                                *slot = Some(Err(e.clone_class()));
+                                cv.notify_one();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (m, cv) = &*done;
+        let mut slot = m
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        while slot.is_none() {
+            slot = cv
+                .wait(slot)
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        }
+        slot.take().unwrap()
+    }
+
+    fn commit_score_group_batch(
+        &self,
+        batch: &mut [ScoreGroupCommitReq],
+    ) -> Result<Vec<Result<ScoreCommitAck>>> {
+        enum LsmOp {
+            Put(EvalScore),
+            Delete(String, u64),
+        }
+        type ScoreMvFeed = (Vec<EvalScore>, Vec<(String, u64)>);
+
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let mut wal_records: Vec<(WalRecordType, Vec<u8>)> = Vec::new();
+        let mut lsm_ops: Vec<LsmOp> = Vec::new();
+        let mut per_req: Vec<Result<ScoreMvFeed>> = Vec::with_capacity(batch.len());
+        // Track highest-version `(version_ns, deleted)` state committed by earlier succeeded
+        // requests in this coalesced batch so legacy-key retirement sees the exact same LWW
+        // state as sequential execution. Per-request mutations are staged in a local overlay
+        // and merged only when the request succeeds without error.
+        let mut batch_revisions: HashMap<String, (u64, bool)> = HashMap::new();
+
+        let resolve_revision = |eval_lsm: &EvalLsmStore,
+                                batch_rev: &HashMap<String, (u64, bool)>,
+                                req_rev: &HashMap<String, (u64, bool)>,
+                                key: &str|
+         -> Result<Option<(u64, bool)>> {
+            if let Some(&rev) = req_rev.get(key) {
+                return Ok(Some(rev));
+            }
+            if let Some(&rev) = batch_rev.get(key) {
+                return Ok(Some(rev));
+            }
+            eval_lsm.score_revision_state(key)
+        };
+
+        let stage_revision = |eval_lsm: &EvalLsmStore,
+                              batch_rev: &HashMap<String, (u64, bool)>,
+                              req_rev: &mut HashMap<String, (u64, bool)>,
+                              key: String,
+                              ver: u64,
+                              deleted: bool|
+         -> Result<()> {
+            let cur = resolve_revision(eval_lsm, batch_rev, req_rev, &key)?;
+            // Match `EvalLsmStore::{put_raw, delete_composite}` LWW monotonicity: a mutation
+            // replaces the winning revision only when `ver >= cur_ver`.
+            if cur.is_none_or(|(cur_ver, _)| ver >= cur_ver) {
+                req_rev.insert(key, (ver, deleted));
+            }
+            Ok(())
+        };
+
+        let live_version_of = |eval_lsm: &EvalLsmStore,
+                               batch_rev: &HashMap<String, (u64, bool)>,
+                               req_rev: &HashMap<String, (u64, bool)>,
+                               key: &str|
+         -> Result<Option<u64>> {
+            Ok(match resolve_revision(eval_lsm, batch_rev, req_rev, key)? {
+                Some((ver, false)) => Some(ver),
+                _ => None,
+            })
+        };
+
+        for req in batch.iter_mut() {
+            if req.retire_candidates
+                && let Err(e) = db.eval_lsm.ensure_remote_ssts_attached()
+            {
+                per_req.push(Err(e));
+                continue;
+            }
+            let items = std::mem::take(&mut req.items);
+            let mut live_scores_for_mv: Vec<EvalScore> = Vec::new();
+            let mut score_deletes_for_mv: Vec<(String, u64)> = Vec::new();
+            let mut req_wal: Vec<(WalRecordType, Vec<u8>)> = Vec::with_capacity(items.len());
+            let mut req_lsm: Vec<LsmOp> = Vec::with_capacity(items.len());
+            let mut req_revisions: HashMap<String, (u64, bool)> = HashMap::new();
+            let mut req_err: Option<DbError> = None;
+
+            for item in items {
+                let PreparedScoreItem {
+                    score: sc,
+                    is_del,
+                    lsm_key,
+                    legacy_key,
+                    raw_legacy_key,
+                    encoded_bin,
+                } = item;
+                if is_del {
+                    let ver = if sc.version_ns > 0 {
+                        sc.version_ns
+                    } else {
+                        now_unix_nanos()
+                    };
+                    if let Err(e) = stage_revision(
+                        &db.eval_lsm,
+                        &batch_revisions,
+                        &mut req_revisions,
+                        lsm_key.clone(),
+                        ver,
+                        true,
+                    ) {
+                        req_err = Some(e);
+                        break;
+                    }
+                    let mut payload = Vec::with_capacity(8 + lsm_key.len());
+                    payload.extend_from_slice(&ver.to_le_bytes());
+                    payload.extend_from_slice(lsm_key.as_bytes());
+                    req_wal.push((WalRecordType::EvalDelete, payload));
+                    req_lsm.push(LsmOp::Delete(lsm_key.clone(), ver));
+                    if req.has_mvs {
+                        score_deletes_for_mv.push((lsm_key.clone(), ver));
+                    }
+                    if legacy_key != lsm_key {
+                        if let Err(e) = stage_revision(
+                            &db.eval_lsm,
+                            &batch_revisions,
+                            &mut req_revisions,
+                            legacy_key.clone(),
+                            ver,
+                            true,
+                        ) {
+                            req_err = Some(e);
+                            break;
+                        }
+                        let mut leg_payload = Vec::with_capacity(8 + legacy_key.len());
+                        leg_payload.extend_from_slice(&ver.to_le_bytes());
+                        leg_payload.extend_from_slice(legacy_key.as_bytes());
+                        req_wal.push((WalRecordType::EvalDelete, leg_payload));
+                        req_lsm.push(LsmOp::Delete(legacy_key.clone(), ver));
+                        if req.has_mvs {
+                            score_deletes_for_mv.push((legacy_key, ver));
+                        }
+                    }
+                    let raw_floor = if sc.version_ns == 0 && req.retire_in_apply {
+                        req.replicated_apply_ns.unwrap_or_else(now_unix_nanos)
+                    } else {
+                        ver
+                    };
+                    let raw_retire = match raw_legacy_key {
+                        Some(raw_key) if req.retire_in_apply => {
+                            if let Err(e) = db.eval_lsm.ensure_purge_ready() {
+                                req_err = Some(e);
+                                break;
+                            }
+                            match live_version_of(
+                                &db.eval_lsm,
+                                &batch_revisions,
+                                &req_revisions,
+                                &raw_key,
+                            ) {
+                                Ok(Some(live_ver)) => {
+                                    Some((raw_key, raw_floor.max(live_ver.saturating_add(1))))
+                                }
+                                Ok(None) => None,
+                                Err(e) => {
+                                    req_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        Some(raw_key) => {
+                            match live_version_of(
+                                &db.eval_lsm,
+                                &batch_revisions,
+                                &req_revisions,
+                                &raw_key,
+                            ) {
+                                Ok(Some(_)) => Some((raw_key, raw_floor)),
+                                Ok(None) => None,
+                                Err(e) => {
+                                    req_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    if let Some((raw_key, raw_ver)) = raw_retire {
+                        if let Err(e) = stage_revision(
+                            &db.eval_lsm,
+                            &batch_revisions,
+                            &mut req_revisions,
+                            raw_key.clone(),
+                            raw_ver,
+                            true,
+                        ) {
+                            req_err = Some(e);
+                            break;
+                        }
+                        let mut raw_payload = Vec::with_capacity(8 + raw_key.len());
+                        raw_payload.extend_from_slice(&raw_ver.to_le_bytes());
+                        raw_payload.extend_from_slice(raw_key.as_bytes());
+                        req_wal.push((WalRecordType::EvalDelete, raw_payload));
+                        req_lsm.push(LsmOp::Delete(raw_key.clone(), raw_ver));
+                        if req.has_mvs {
+                            score_deletes_for_mv.push((raw_key, raw_ver));
+                        }
+                    }
+                } else {
+                    let raw_floor = if sc.version_ns > 0 {
+                        sc.version_ns
+                    } else {
+                        req.replicated_apply_ns.unwrap_or_else(now_unix_nanos)
+                    };
+                    let raw_retire = match raw_legacy_key {
+                        Some(raw_key) if req.retire_in_apply => {
+                            if let Err(e) = db.eval_lsm.ensure_purge_ready() {
+                                req_err = Some(e);
+                                break;
+                            }
+                            match live_version_of(
+                                &db.eval_lsm,
+                                &batch_revisions,
+                                &req_revisions,
+                                &raw_key,
+                            ) {
+                                Ok(Some(live_ver)) => {
+                                    Some((raw_key, raw_floor.max(live_ver.saturating_add(1))))
+                                }
+                                Ok(None) => None,
+                                Err(e) => {
+                                    req_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        Some(raw_key) => {
+                            match live_version_of(
+                                &db.eval_lsm,
+                                &batch_revisions,
+                                &req_revisions,
+                                &raw_key,
+                            ) {
+                                Ok(Some(_)) => Some((raw_key, raw_floor)),
+                                Ok(None) => None,
+                                Err(e) => {
+                                    req_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    if let Some((raw_key, ver)) = raw_retire {
+                        if let Err(e) = stage_revision(
+                            &db.eval_lsm,
+                            &batch_revisions,
+                            &mut req_revisions,
+                            raw_key.clone(),
+                            ver,
+                            true,
+                        ) {
+                            req_err = Some(e);
+                            break;
+                        }
+                        let mut raw_payload = Vec::with_capacity(8 + raw_key.len());
+                        raw_payload.extend_from_slice(&ver.to_le_bytes());
+                        raw_payload.extend_from_slice(raw_key.as_bytes());
+                        req_wal.push((WalRecordType::EvalDelete, raw_payload));
+                        req_lsm.push(LsmOp::Delete(raw_key.clone(), ver));
+                        if req.has_mvs {
+                            score_deletes_for_mv.push((raw_key, ver));
+                        }
+                    }
+                    if legacy_key != lsm_key {
+                        match live_version_of(
+                            &db.eval_lsm,
+                            &batch_revisions,
+                            &req_revisions,
+                            &legacy_key,
+                        ) {
+                            Ok(Some(_)) => {
+                                let ver = if sc.version_ns > 0 {
+                                    sc.version_ns
+                                } else {
+                                    now_unix_nanos()
+                                };
+                                if let Err(e) = stage_revision(
+                                    &db.eval_lsm,
+                                    &batch_revisions,
+                                    &mut req_revisions,
+                                    legacy_key.clone(),
+                                    ver,
+                                    true,
+                                ) {
+                                    req_err = Some(e);
+                                    break;
+                                }
+                                let mut leg_payload = Vec::with_capacity(8 + legacy_key.len());
+                                leg_payload.extend_from_slice(&ver.to_le_bytes());
+                                leg_payload.extend_from_slice(legacy_key.as_bytes());
+                                req_wal.push((WalRecordType::EvalDelete, leg_payload));
+                                req_lsm.push(LsmOp::Delete(legacy_key.clone(), ver));
+                                if req.has_mvs {
+                                    score_deletes_for_mv.push((legacy_key, ver));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                req_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Err(e) = stage_revision(
+                        &db.eval_lsm,
+                        &batch_revisions,
+                        &mut req_revisions,
+                        lsm_key,
+                        sc.version_ns,
+                        false,
+                    ) {
+                        req_err = Some(e);
+                        break;
+                    }
+                    req_wal.push((WalRecordType::EvalPut, encoded_bin));
+                    if req.has_mvs {
+                        live_scores_for_mv.push(sc.clone());
+                    }
+                    req_lsm.push(LsmOp::Put(sc));
+                }
+            }
+
+            if let Some(e) = req_err {
+                per_req.push(Err(e));
+            } else {
+                batch_revisions.extend(req_revisions);
+                wal_records.extend(req_wal);
+                lsm_ops.extend(req_lsm);
+                per_req.push(Ok((live_scores_for_mv, score_deletes_for_mv)));
+            }
+        }
+
+        if !wal_records.is_empty() {
+            let append_res = db.wal.append_mixed_batch(&wal_records);
+            if let Err(e) = append_res {
+                db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+                if db.wal.sync_fault() && !self.wal_sync_faulted.swap(true, Ordering::AcqRel) {
+                    eprintln!(
+                        "[trajectdb] ERROR: WAL fsync or write failed; the node refuses writes until it restarts"
+                    );
+                }
+                return Err(e);
+            }
+            for op in lsm_ops {
+                match op {
+                    LsmOp::Put(sc) => db.eval_lsm.put_score(&sc)?,
+                    LsmOp::Delete(key, ver) => db.eval_lsm.delete_score(&key, ver)?,
+                }
+            }
+            db.data_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        let last_lsn = db.wal.last_lsn();
+        drop(db);
+
+        Ok(per_req
+            .into_iter()
+            .map(|r| {
+                r.map(|(live_scores_for_mv, score_deletes_for_mv)| ScoreCommitAck {
+                    live_scores_for_mv,
+                    score_deletes_for_mv,
+                    last_lsn,
+                })
+            })
+            .collect())
     }
 
     pub fn delete_score(&self, lsm_key: &str) -> Result<()> {
@@ -20644,6 +21118,8 @@ impl TrajectDb {
             session_id.to_string(),
             TransactionState::new_with_mode(tx_id, read_only || self.read_only),
         );
+        self.active_tx_count
+            .store(db.active_txs.len(), Ordering::Release);
         Ok(tx_id)
     }
 
@@ -20719,6 +21195,8 @@ impl TrajectDb {
                     TransactionState::new_with_mode(tx_id, prev.read_only),
                 );
             }
+            self.active_tx_count
+                .store(db.active_txs.len(), Ordering::Release);
         }
         Ok(())
     }
@@ -20741,6 +21219,8 @@ impl TrajectDb {
             // `COMMIT` with no active transaction succeeds cleanly with 0 committed objects.
             return Ok(0);
         };
+        self.active_tx_count
+            .store(db.active_txs.len(), Ordering::Release);
         let prev_read_only = tx.read_only;
         if tx.has_writes() && (self.read_only || prev_read_only) {
             return Err(DbError::PermissionDenied(if self.read_only {
@@ -21349,6 +21829,8 @@ impl TrajectDb {
                 session_id.to_string(),
                 TransactionState::new_with_mode(tx_id, prev_read_only),
             );
+            self.active_tx_count
+                .store(db.active_txs.len(), Ordering::Release);
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(committed)
@@ -27145,21 +27627,18 @@ impl TrajectDb {
     /// Construct a `QueryExecutionContext` inheriting `max_query_ms` and `max_query_memory_bytes`
     /// from `DbConfig` plus an optional external cancellation flag (e.g., PGwire `CancelRequest`).
     pub fn default_query_ctx(&self, cancel: Option<Arc<AtomicBool>>) -> QueryExecutionContext {
-        if let Ok(db) = self.inner.read() {
-            let mut qctx = QueryExecutionContext::new(
-                db.config.max_query_ms,
-                db.config.max_query_memory_bytes,
-                cancel,
-            );
-            if let Some(thresh) = db.config.query_spill_threshold_bytes {
-                qctx = qctx
-                    .with_spill(db.config.data_dir.clone(), thresh)
-                    .with_spill_key_ring(db.config.resolved_key_ring());
+        let mut qctx = QueryExecutionContext::new(
+            self.query_config.max_query_ms,
+            self.query_config.max_query_memory_bytes,
+            cancel,
+        );
+        if let Some(thresh) = self.query_config.query_spill_threshold_bytes {
+            qctx = qctx.with_spill(self.query_config.data_dir.clone(), thresh);
+            if let Ok(db) = self.inner.read() {
+                qctx = qctx.with_spill_key_ring(db.config.resolved_key_ring());
             }
-            qctx
-        } else {
-            QueryExecutionContext::new(None, 256 * 1024 * 1024, cancel)
         }
+        qctx
     }
 
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
@@ -27733,33 +28212,23 @@ impl TrajectDb {
                     None
                 }
             });
-        let (
-            cache_enabled,
-            cache_cap,
-            gen_now,
-            start_quiescent,
-            max_query_ms,
-            max_query_memory_bytes,
-            session_has_tx,
-        ) = {
+        self.queries_total.fetch_add(1, Ordering::Relaxed);
+        // Read `data_generation` strictly BEFORE checking `in_flight_inserts == 0` to pair
+        // with writers' `in_flight += 1 -> data_generation += 1 -> stripes -> data_generation += 1 -> in_flight -= 1`.
+        let gen_now = self.data_generation.load(Ordering::SeqCst);
+        let start_quiescent = self.span_memtable.in_flight_inserts() == 0;
+        let cache_enabled = self.query_config.enable_query_cache;
+        let cache_cap = self.query_config.query_cache_capacity;
+        let max_query_ms = self.query_config.max_query_ms;
+        let max_query_memory_bytes = self.query_config.max_query_memory_bytes;
+        let session_has_tx = if self.active_tx_count.load(Ordering::Acquire) > 0 {
             let db = self
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            db.queries_total.fetch_add(1, Ordering::Relaxed);
-            // Read `data_generation` strictly BEFORE checking `in_flight_inserts == 0` to pair
-            // with writers' `in_flight += 1 -> data_generation += 1 -> stripes -> data_generation += 1 -> in_flight -= 1`.
-            let g = db.data_generation.load(Ordering::SeqCst);
-            let q = self.span_memtable.in_flight_inserts() == 0;
-            (
-                db.config.enable_query_cache,
-                db.config.query_cache_capacity,
-                g,
-                q,
-                db.config.max_query_ms,
-                db.config.max_query_memory_bytes,
-                db.active_txs.contains_key(session_id),
-            )
+            db.active_txs.contains_key(session_id)
+        } else {
+            false
         };
         // Parse AST BEFORE query-cache lookup so whitespace/comment `AS\nOF` time-travel
         // syntax and plain `SELECT * FROM <external_iceberg_table>` (including CTEs, subqueries,
@@ -30356,6 +30825,124 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
+    /// Streaming snapshot span import: when `bulk` is true, skips in-memory full-text and
+    /// auto-sketch HNSW population (marking `fulltext_complete = false` so BM25/MATCHES queries
+    /// transparently stream over all hydrated spans) while preserving explicit embeddings.
+    pub(crate) fn import_stored_spans_for_snapshot(
+        &self,
+        spans: Vec<Span>,
+        bulk: bool,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        if bulk {
+            if let Ok(db) = self.inner.read()
+                && let Ok(mut idx) = db.indexes.write()
+            {
+                idx.fulltext_complete = false;
+                idx.sketches_current = false;
+            }
+            let (live_ids, _) =
+                self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::SnapshotBulk)?;
+            return Ok(live_ids);
+        }
+        let (live_ids, _) = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow)?;
+        Ok(live_ids)
+    }
+
+    /// Synchronously drain span memtable and Merkle RAM index during large streaming snapshot
+    /// replay so follower working-set memory stays bounded.
+    pub(crate) fn flush_snapshot_import_buffers(&self, force: bool) -> Result<()> {
+        const SNAPSHOT_FLUSH_ROWS: usize = 8_192;
+        const SNAPSHOT_FLUSH_BYTES: usize = 4 * 1024 * 1024;
+        const SNAPSHOT_MERKLE_RAM_CAP: usize = 8_192;
+
+        let mem_needs_flush = (!self.span_memtable.active_is_empty()
+            && (force
+                || self.span_memtable.active_len() >= SNAPSHOT_FLUSH_ROWS
+                || self.span_memtable.active_bytes() >= SNAPSHOT_FLUSH_BYTES))
+            || (force && !self.span_memtable.is_empty());
+        let merkle_needs_spill = self
+            .inner
+            .read()
+            .map(|db| {
+                let ram = db.merkle.ram_index_entries();
+                (force && ram > 0) || ram >= SNAPSHOT_MERKLE_RAM_CAP
+            })
+            .unwrap_or(false);
+        if !mem_needs_flush && !merkle_needs_spill && !force {
+            return Ok(());
+        }
+        let (_flush_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+        if !db.span_memtable.active_is_empty()
+            && (force
+                || db.span_memtable.active_len() >= SNAPSHOT_FLUSH_ROWS
+                || db.span_memtable.active_bytes() >= SNAPSHOT_FLUSH_BYTES)
+        {
+            flush_local_data_inner(&mut db, false)?;
+        }
+        if (force && db.merkle.ram_index_entries() > 0)
+            || db.merkle.ram_index_entries() >= SNAPSHOT_MERKLE_RAM_CAP
+        {
+            db.merkle.spill_ram_index_to_disk()?;
+        }
+        if force {
+            db.merkle.clear_solid_block_cache();
+        }
+        Ok(())
+    }
+
+    /// Fast check for whether the local store currently holds any spans (including in-flight
+    /// immutable flushing memtable entries or detached cold segments) or keyed/score entries.
+    /// Returns `(has_spans, has_keyed_or_scores)` without scanning rows.
+    pub(crate) fn has_any_local_snapshot_rows(&self) -> Result<(bool, bool)> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let has_spans = !db.columnar.segments.is_empty()
+            || !db.span_memtable.is_empty()
+            || db.columnar.has_pending_cold();
+        let has_keyed = db.eval_lsm.has_any_entries();
+        Ok((has_spans, has_keyed))
+    }
+
+    /// Return the set of distinct `TraceId`s that currently have at least one span stored locally
+    /// across columnar segments, active memtable stripes, and the immutable flushing memtable.
+    pub(crate) fn local_span_trace_ids(&self) -> Result<HashSet<TraceId>> {
+        use crate::storage::columnar_seg::ColMask;
+
+        let (segments, mem_spans) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db.columnar.segments.is_empty() && db.span_memtable.is_empty() {
+                return Ok(HashSet::new());
+            }
+            (db.columnar.segments.clone(), db.snapshot_all_memtable())
+        };
+        let mut traces = HashSet::new();
+        for sp in &mem_spans {
+            traces.insert(sp.trace_id);
+        }
+        let mut mask = ColMask::default();
+        mask.add(ColMask::TRACE_ID);
+        for seg in &segments {
+            if seg.zonemap.row_count == 0 || seg.live_row_count() == 0 {
+                continue;
+            }
+            let proj = seg.read_projected_columns(mask)?;
+            if let Some(tids) = proj.trace_ids.as_ref() {
+                for &tid in tids.iter() {
+                    traces.insert(tid);
+                }
+            }
+        }
+        Ok(traces)
+    }
+
     /// Role-scoped version-aware idempotent span import (`TRA-13`) enforcing server-stamped
     /// `__trajectdb_rls_scope` and existing-row RLS ownership verification.
     pub fn ingest_spans_dedup_as_role(
@@ -30987,7 +31574,7 @@ impl TrajectDb {
                 let late_rollups =
                     rollup_guard.is_none() && self.has_rollup_views.load(Ordering::Acquire);
                 let has_mvs = self.mv_catalog.has_spans_mvs();
-                let alerts = source != SpanWriteSource::StoredRow
+                let alerts = !source.is_stored_row()
                     && self.streaming_alerts.has_active_rules();
                 let cdc_sinks = self.cdc_outbox_enabled();
                 // The synchronous writer only borrows the batch. Buffered ingest
@@ -57370,5 +57957,251 @@ mod tests {
         drop(follower2);
         let _ = fs::remove_dir_all(&dir_leader);
         let _ = fs::remove_dir_all(&dir_follower);
+    }
+
+    /// Coalesced score group commit must preserve LWW version monotonicity across requests,
+    /// discard per-request staged revisions on error without polluting later requests, and
+    /// propagate WAL append failures to all coalesced callers with zero LSM mutation.
+    #[test]
+    fn score_group_commit_lww_monotonicity_error_rollback_and_wal_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_score_gc_lww_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+
+        let make_score = |score_id: &str, version_ns: u64, tenant: Option<&str>| {
+            let extra = match tenant {
+                Some(t) => format!(r#","project_id":"{t}""#),
+                None => String::new(),
+            };
+            let v = crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{}","score_id":"{score_id}","name":"grade","version_ns":{version_ns},"value_num":0.9{extra}}}"#,
+                tid.to_hex()
+            ))
+            .unwrap();
+            EvalScore::from_json(&v).unwrap()
+        };
+        let prep = |sc: EvalScore, is_del: bool| {
+            let lsm_key = sc.lsm_key();
+            let legacy_key = sc.legacy_unscoped_lsm_key();
+            let encoded_bin = if is_del { Vec::new() } else { sc.encode_bin() };
+            PreparedScoreItem {
+                score: sc,
+                is_del,
+                lsm_key,
+                legacy_key,
+                raw_legacy_key: None,
+                encoded_bin,
+            }
+        };
+        let make_req = |items: Vec<PreparedScoreItem>, has_mvs: bool| ScoreGroupCommitReq {
+            items,
+            retire_in_apply: false,
+            retire_candidates: false,
+            replicated_apply_ns: None,
+            has_mvs,
+            done: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
+        };
+
+        // 1. Intra-batch LWW monotonicity:
+        //    - Req A puts unscoped legacy key at v=100.
+        //    - Req B sends stale delete for that key at v=50 (< 100): must NOT hide v=100.
+        //    - Req C puts scoped score for the same score_id at v=150: must still see the
+        //      unscoped legacy key as live and emit its retirement delete!
+        //    - Req D puts a stale live write for another key at v=80 after Req C deleted it at
+        //      v=120: must NOT flip the key back to live in the batch overlay!
+        let legacy_live = make_score("s1", 100, None);
+        let legacy_key_s1 = legacy_live.lsm_key();
+        let stale_del_s1 = make_score("s1", 50, None);
+        let scoped_s1 = make_score("s1", 150, Some("tenant-a"));
+        assert_eq!(scoped_s1.legacy_unscoped_lsm_key(), legacy_key_s1);
+        assert_ne!(scoped_s1.lsm_key(), legacy_key_s1);
+
+        let del_s2_v120 = make_score("s2", 120, None);
+        let stale_put_s2_v80 = make_score("s2", 80, None);
+        let scoped_s2_v160 = make_score("s2", 160, Some("tenant-a"));
+
+        let mut batch = vec![
+            make_req(vec![prep(legacy_live, false)], true),
+            make_req(vec![prep(stale_del_s1, true)], true),
+            make_req(vec![prep(scoped_s1, false), prep(del_s2_v120, true)], true),
+            make_req(vec![prep(stale_put_s2_v80, false), prep(scoped_s2_v160, false)], true),
+        ];
+        let outcomes = db.commit_score_group_batch(&mut batch).unwrap();
+        assert_eq!(outcomes.len(), 4);
+        let ack_c = outcomes[2].as_ref().expect("req C must succeed");
+        assert!(
+            ack_c
+                .score_deletes_for_mv
+                .iter()
+                .any(|(k, v)| k == &legacy_key_s1 && *v == 150),
+            "stale v=50 delete must not suppress legacy retirement of v=100 live score"
+        );
+        let ack_d = outcomes[3].as_ref().expect("req D must succeed");
+        assert!(
+            !ack_d
+                .score_deletes_for_mv
+                .iter()
+                .any(|(k, _)| k.contains("s2")),
+            "stale v=80 put after v=120 delete must not be treated as live for retirement"
+        );
+        assert!(
+            !db.inner
+                .read()
+                .unwrap()
+                .eval_lsm
+                .has_live_score(&legacy_key_s1)
+                .unwrap(),
+            "legacy s1 must be retired after scoped s1 write"
+        );
+
+        // 2. Per-request error rollback isolation:
+        //    Seed and flush an SST containing `s_corrupt`, then corrupt that `.tsst` file on disk
+        //    so looking up `s_corrupt` returns an error mid-request AFTER item 0 staged a put on
+        //    `s_rollback` into the failing request's local overlay. A following coalesced request
+        //    writing scoped `s_rollback` must NOT see the aborted request's overlay mutation.
+        let s_corrupt_seed = make_score("s_corrupt", 10, None);
+        let corrupt_legacy_key = s_corrupt_seed.lsm_key();
+        db.put_score(s_corrupt_seed).unwrap();
+        db.inner.write().unwrap().eval_lsm.flush().unwrap();
+        let eval_dir = dir.join("eval_lsm");
+        let mut corrupted_any = false;
+        for entry in fs::read_dir(&eval_dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("tsst") {
+                fs::write(&p, b"corrupted_sst_bytes").unwrap();
+                corrupted_any = true;
+            }
+        }
+        assert!(corrupted_any, "expected flushed .tsst file");
+
+        let s_rb_unscoped = make_score("s_rollback", 200, None);
+        let s_rb_legacy_key = s_rb_unscoped.lsm_key();
+        let s_corrupt_scoped = make_score("s_corrupt", 210, Some("tenant-a"));
+        assert_eq!(s_corrupt_scoped.legacy_unscoped_lsm_key(), corrupt_legacy_key);
+        let s_rb_scoped = make_score("s_rollback", 220, Some("tenant-a"));
+
+        let mut err_batch = vec![
+            make_req(
+                vec![prep(s_rb_unscoped, false), prep(s_corrupt_scoped, false)],
+                true,
+            ),
+            make_req(vec![prep(s_rb_scoped, false)], true),
+        ];
+        let err_outcomes = db.commit_score_group_batch(&mut err_batch).unwrap();
+        assert!(
+            err_outcomes[0].is_err(),
+            "first request must fail on corrupted SST lookup"
+        );
+        let ok_ack = err_outcomes[1]
+            .as_ref()
+            .expect("second coalesced request must still succeed");
+        assert!(
+            !ok_ack
+                .score_deletes_for_mv
+                .iter()
+                .any(|(k, _)| k == &s_rb_legacy_key),
+            "aborted request's staged put must not poison batch_revisions for later requests"
+        );
+
+        // 3. WAL append error propagation to coalesced callers with zero LSM mutation:
+        let s_wal_a = make_score("s_wal_a", 300, None);
+        let s_wal_b = make_score("s_wal_b", 301, None);
+        let key_a = s_wal_a.lsm_key();
+        let key_b = s_wal_b.lsm_key();
+        let wal_errs_before = db
+            .inner
+            .read()
+            .unwrap()
+            .wal_errors_total
+            .load(Ordering::Relaxed);
+        crate::storage::wal::fail_next_append_of(WalRecordType::EvalPut);
+        let mut wal_fail_batch = vec![
+            make_req(vec![prep(s_wal_a, false)], false),
+            make_req(vec![prep(s_wal_b, false)], false),
+        ];
+        let wal_res = db.commit_score_group_batch(&mut wal_fail_batch);
+        assert!(
+            wal_res.is_err(),
+            "injected WAL failure must fail the entire coalesced batch"
+        );
+        let wal_errs_after = db
+            .inner
+            .read()
+            .unwrap()
+            .wal_errors_total
+            .load(Ordering::Relaxed);
+        assert!(
+            wal_errs_after > wal_errs_before,
+            "WAL append error must increment wal_errors_total"
+        );
+        drop(db);
+
+        // Clean DB check for zero LSM mutation on WAL failure:
+        let dir2 = std::env::temp_dir().join(format!(
+            "tdb_score_gc_wal_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir2);
+        let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+        crate::storage::wal::fail_next_append_of(WalRecordType::EvalPut);
+        let mut wal_fail_batch2 = vec![
+            make_req(vec![prep(make_score("s_wal_a", 300, None), false)], false),
+            make_req(vec![prep(make_score("s_wal_b", 301, None), false)], false),
+        ];
+        assert!(db2.commit_score_group_batch(&mut wal_fail_batch2).is_err());
+        assert!(!db2.inner.read().unwrap().eval_lsm.has_live_score(&key_a).unwrap());
+        assert!(!db2.inner.read().unwrap().eval_lsm.has_live_score(&key_b).unwrap());
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    /// Snapshot local-row detection and trace enumeration must see spans moved into the
+    /// immutable `flushing` memtable while `active` is empty and no `.tseg` exists yet.
+    #[test]
+    fn snapshot_local_row_detection_includes_flushing_memtable_spans() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_snap_flushing_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+        let sp = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "in_flushing".into(),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp]).unwrap();
+
+        // Drain active stripes into the immutable `flushing` memtable without writing `.tseg`.
+        let drained = db.span_memtable.drain_for_flush();
+        assert!(drained.is_some());
+        assert!(db.span_memtable.active_is_empty());
+        assert!(!db.span_memtable.is_empty());
+        assert!(db.inner.read().unwrap().columnar.segments.is_empty());
+
+        let (has_spans, _) = db.has_any_local_snapshot_rows().unwrap();
+        assert!(
+            has_spans,
+            "has_any_local_snapshot_rows must detect spans in immutable flushing memtable"
+        );
+        let traces = db.local_span_trace_ids().unwrap();
+        assert!(
+            traces.contains(&tid),
+            "local_span_trace_ids must include trace IDs held in immutable flushing memtable"
+        );
+
+        db.span_memtable.restore_flushing_to_active();
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
