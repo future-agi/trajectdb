@@ -1973,7 +1973,12 @@ impl EvalLsmStore {
         let mut tracked_fnames: HashSet<String> = HashSet::new();
         let manifest = dir.join("LSM_MANIFEST");
         if manifest.exists() {
-            let text = fs::read_to_string(&manifest)?;
+            let text = fs::read_to_string(&manifest).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt LSM_MANIFEST at '{}': {e}; restore from backup or inspect .tsst files before restarting",
+                    manifest.display()
+                ))
+            })?;
             let parsed = parse_lsm_manifest_strict(&text)?;
             next_sst_id = parsed.next_sst_id;
             pending_remote = parsed.pending_remote;
@@ -2005,6 +2010,21 @@ impl EvalLsmStore {
                 }
                 next_sst_id = next_sst_id.max(id + 1);
                 ssts.push(meta);
+            }
+            if !manifest_has_checksum {
+                let max_disk_sst_id = max_sst_id_on_disk(&dir);
+                if ssts.is_empty() && pending_remote.is_empty() && max_disk_sst_id > 0 {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt truncated LSM_MANIFEST at '{}': lists no SSTables while .tsst files exist on disk (max id {max_disk_sst_id}); restore from backup or inspect .tsst files before restarting",
+                        manifest.display()
+                    )));
+                }
+                next_sst_id = next_sst_id.max(max_disk_sst_id.saturating_add(1));
+            }
+        } else {
+            let max_disk_sst_id = max_sst_id_on_disk(&dir);
+            if max_disk_sst_id > 0 {
+                next_sst_id = next_sst_id.max(max_disk_sst_id.saturating_add(1));
             }
         }
         // Reclaim crash-leftover retired/staged `.tsst`, `.tmp`, and staging directories once a
@@ -6895,6 +6915,27 @@ impl EvalLsmStore {
     }
 }
 
+fn max_sst_id_on_disk(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_id = 0u64;
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".tsst") else {
+            continue;
+        };
+        let id_str = stem.rsplit('_').next().unwrap_or(stem);
+        if let Ok(id) = id_str.parse::<u64>() {
+            max_id = max_id.max(id);
+        }
+    }
+    max_id
+}
+
 fn sweep_lsm_crash_leftovers(dir: &Path, tracked_fnames: &HashSet<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -6944,6 +6985,18 @@ pub(crate) struct ParsedLsmManifest {
 /// Strictly parse `eval_lsm/LSM_MANIFEST` (verifying `checksum_blake3=` when present and
 /// rejecting ANY unknown or malformed non-empty line fail-closed with `DbError::Corruption`).
 pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest> {
+    if text.trim().is_empty() {
+        return Err(DbError::Corruption(
+            "corrupt empty eval_lsm/LSM_MANIFEST: refusing to open eval store as empty; restore from backup or inspect .tsst files before restarting"
+                .into(),
+        ));
+    }
+    if !text.ends_with('\n') {
+        return Err(DbError::Corruption(
+            "corrupt truncated eval_lsm/LSM_MANIFEST: missing trailing newline; restore from backup or inspect .tsst files before restarting"
+                .into(),
+        ));
+    }
     let (body, has_valid_checksum) =
         crate::storage::columnar_seg::verify_and_strip_manifest_checksum(
             text,
@@ -6954,6 +7007,7 @@ pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest>
         has_valid_checksum,
         ..ParsedLsmManifest::default()
     };
+    let mut saw_next_id = false;
     for (idx, raw_line) in body.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -6961,11 +7015,18 @@ pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest>
             continue;
         }
         if let Some(rest) = line.strip_prefix("next_id=") {
-            parsed.next_sst_id = rest.parse::<u64>().map_err(|e| {
+            let next_id = rest.parse::<u64>().map_err(|e| {
                 DbError::Corruption(format!(
                     "eval_lsm/LSM_MANIFEST line {line_no}: invalid next_id {rest:?}: {e}"
                 ))
             })?;
+            if next_id == 0 {
+                return Err(DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: next_id must be >= 1"
+                )));
+            }
+            parsed.next_sst_id = next_id;
+            saw_next_id = true;
         } else if let Some(rest) = line.strip_prefix("sst=") {
             let parts: Vec<&str> = rest.split('|').collect();
             if parts.len() != 3 {
@@ -7065,6 +7126,12 @@ pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest>
                 "eval_lsm/LSM_MANIFEST line {line_no}: unrecognized or malformed entry {line:?}"
             )));
         }
+    }
+    if !saw_next_id {
+        return Err(DbError::Corruption(
+            "corrupt truncated eval_lsm/LSM_MANIFEST: missing required next_id= header; restore from backup or inspect .tsst files before restarting"
+                .into(),
+        ));
     }
     Ok(parsed)
 }

@@ -1352,6 +1352,7 @@ fn test_v190_e2e_09_otlp_ingest_streaming_alerts_and_stateless_compactor_pin_gua
         ],
         catalog_v3_root_key: None,
         custom_tables_manifest_key: None,
+        span_dedup_needed: None,
     };
     assert!(compactor.catalog().try_commit(&manifest).unwrap());
 

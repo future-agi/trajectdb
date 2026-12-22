@@ -1375,13 +1375,8 @@ fn dispatch_http_route(
                     503,
                     &crate::cluster::multi_raft::apply_halted_readiness_message(db),
                 )
-            } else if let Some(problem) = db.audit_logger().checkpoint_problem() {
-                HttpResponse::error_json(503, &format!("not ready: audit ledger degraded: {problem}"))
-            } else if db.oidc_settings_reload_degraded() {
-                HttpResponse::error_json(
-                    503,
-                    "not ready: saved OIDC settings could not be reloaded; the settings in force are kept",
-                )
+            } else if let Some(reason) = crate::server::http::db_not_ready_reason(db) {
+                HttpResponse::error_json(503, &format!("not ready: {reason}"))
             } else if let Some(reason) = db.write_fault_reason() {
                 HttpResponse::error_json(503, &format!("not ready: writes refused: {reason}"))
                     .with_header("Retry-After", "10")
@@ -5233,7 +5228,8 @@ mod otlp_decoder_error_mapping_tests {
         ));
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
         let principal = principal();
-        let count = |db: &TrajectDb| -> i64 {
+        let physical_count = |db: &TrajectDb| -> usize { db.stats().unwrap().total_spans };
+        let sql_count = |db: &TrajectDb| -> i64 {
             match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
                 JsonValue::Int(n) => n,
                 ref other => panic!("expected int row count, got {other:?}"),
@@ -5248,26 +5244,36 @@ mod otlp_decoder_error_mapping_tests {
                 .into(),
         );
 
-        // Outside Multi-Raft apply: identical retry is skipped, changed payload is appended.
+        // Outside Multi-Raft apply: identical retry is skipped, changed payload is appended
+        // physically while SQL queries reconcile the unversioned rewrite to the latest row.
         assert_eq!(handle_otlp_traces(&db, &payload_v1, &principal).status, 200);
         assert_eq!(handle_otlp_traces(&db, &payload_v1, &principal).status, 200);
-        assert_eq!(count(&db), 1);
+        assert_eq!(physical_count(&db), 1);
+        assert_eq!(sql_count(&db), 1);
         assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
-        assert_eq!(count(&db), 2);
+        assert_eq!(physical_count(&db), 2);
+        assert_eq!(sql_count(&db), 1);
+        assert_eq!(
+            db.query("SELECT output_text FROM spans").unwrap().rows[0][0],
+            JsonValue::String("corrected".into())
+        );
         assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
-        assert_eq!(count(&db), 2);
+        assert_eq!(physical_count(&db), 2);
+        assert_eq!(sql_count(&db), 1);
 
         // Inside Multi-Raft apply at BOTH level 1 and level 2, `POST /v1/traces` stays
         // append-only so replicas never diverge due to node-local tiering, compaction, or config.
         {
             let _level = ApplyLevelScope::enter(1);
             assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
-            assert_eq!(count(&db), 3);
+            assert_eq!(physical_count(&db), 3);
+            assert_eq!(sql_count(&db), 1);
         }
         {
             let _level = ApplyLevelScope::enter(2);
             assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
-            assert_eq!(count(&db), 4);
+            assert_eq!(physical_count(&db), 4);
+            assert_eq!(sql_count(&db), 1);
         }
 
         drop(db);
@@ -5301,7 +5307,8 @@ mod otlp_decoder_error_mapping_tests {
         let tape_db = TrajectDb::open(make_cfg(&tape_dir, None)).unwrap();
         let principal = principal();
 
-        let count = |db: &TrajectDb| -> i64 {
+        let physical_count = |db: &TrajectDb| -> usize { db.stats().unwrap().total_spans };
+        let sql_count = |db: &TrajectDb| -> i64 {
             match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
                 JsonValue::Int(n) => n,
                 ref other => panic!("expected int row count, got {other:?}"),
@@ -5373,10 +5380,13 @@ mod otlp_decoder_error_mapping_tests {
                 .unwrap(),
             1
         );
-        assert_eq!(count(&hot_db), 2);
-        assert_eq!(count(&detached_cold_db), 2);
+        assert_eq!(physical_count(&hot_db), 2);
+        assert_eq!(physical_count(&detached_cold_db), 2);
         // Tape replica archived the first segment to `.ttape` and appended the retry locally.
-        assert_eq!(count(&tape_db), 1);
+        assert_eq!(physical_count(&tape_db), 1);
+        assert_eq!(sql_count(&hot_db), 1);
+        assert_eq!(sql_count(&detached_cold_db), 1);
+        assert_eq!(sql_count(&tape_db), 1);
 
         drop(hot_db);
         drop(detached_cold_db);
@@ -5414,6 +5424,7 @@ mod otlp_decoder_error_mapping_tests {
         let r2 = TrajectDb::open(r2_cfg).unwrap();
         let principal = principal();
 
+        let physical_count = |db: &TrajectDb| -> usize { db.stats().unwrap().total_spans };
         let count_key = |db: &TrajectDb, tid: &str| -> i64 {
             match db
                 .query(&format!("SELECT count(*) FROM spans WHERE trace_id = '{tid}'"))
@@ -5480,19 +5491,21 @@ mod otlp_decoder_error_mapping_tests {
         let _ = r1.compact().unwrap();
         let _ = r2.compact().unwrap();
 
-        let before_r1 = count_key(&r1, "00000000000000000000000000000031");
-        let before_r2 = count_key(&r2, "00000000000000000000000000000031");
+        let before_r1 = physical_count(&r1);
+        let before_r2 = physical_count(&r2);
         {
             let _level = ApplyLevelScope::enter(2);
             assert_eq!(handle_otlp_traces(&r1, &retry_v1, &principal).status, 200);
             assert_eq!(handle_otlp_traces(&r2, &retry_v1, &principal).status, 200);
         }
+        assert_eq!(physical_count(&r1) - before_r1, 1);
+        assert_eq!(physical_count(&r2) - before_r2, 1);
         assert_eq!(
-            count_key(&r1, "00000000000000000000000000000031") - before_r1,
+            count_key(&r1, "00000000000000000000000000000031"),
             1
         );
         assert_eq!(
-            count_key(&r2, "00000000000000000000000000000031") - before_r2,
+            count_key(&r2, "00000000000000000000000000000031"),
             1
         );
 
@@ -5521,13 +5534,15 @@ mod otlp_decoder_error_mapping_tests {
             assert_eq!(handle_otlp_traces(&pii_on, &email_b, &principal).status, 200);
             assert_eq!(handle_otlp_traces(&pii_off, &email_b, &principal).status, 200);
         }
+        assert_eq!(physical_count(&pii_on), 2);
+        assert_eq!(physical_count(&pii_off), 2);
         assert_eq!(
             count_key(&pii_on, "00000000000000000000000000000034"),
-            2
+            1
         );
         assert_eq!(
             count_key(&pii_off, "00000000000000000000000000000034"),
-            2
+            1
         );
 
         drop(r1);
@@ -5565,7 +5580,8 @@ mod otlp_decoder_error_mapping_tests {
         .unwrap();
         let principal = principal();
 
-        let count = |db: &TrajectDb| -> i64 {
+        let physical_count = |db: &TrajectDb| -> u64 { db.stats().unwrap().total_spans as u64 };
+        let sql_count = |db: &TrajectDb| -> i64 {
             match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
                 JsonValue::Int(n) => n,
                 ref other => panic!("expected int row count, got {other:?}"),
@@ -5596,16 +5612,18 @@ mod otlp_decoder_error_mapping_tests {
             assert_eq!(handle_otlp_traces(&local_db, &payload_v1, &principal).status, 200);
             assert_eq!(handle_otlp_traces(&s3_db, &payload_v1, &principal).status, 200);
         }
-        assert_eq!(count(&local_db), 2);
+        assert_eq!(physical_count(&local_db), 2);
         assert_eq!(s3_physical_rows(&s3_db), 2);
+        assert_eq!(sql_count(&local_db), 1);
 
         {
             let _level = ApplyLevelScope::enter(1);
             assert_eq!(handle_otlp_traces(&local_db, &payload_v2, &principal).status, 200);
             assert_eq!(handle_otlp_traces(&s3_db, &payload_v2, &principal).status, 200);
         }
-        assert_eq!(count(&local_db), 3);
+        assert_eq!(physical_count(&local_db), 3);
         assert_eq!(s3_physical_rows(&s3_db), 3);
+        assert_eq!(sql_count(&local_db), 1);
 
         drop(local_db);
         drop(s3_db);

@@ -8813,6 +8813,68 @@ impl CustomColDef {
         }
     }
 
+    /// Reject malformed date or timestamp strings (and non-scalar values) written into a
+    /// temporal column (`Date`, `Date32`, `DateTime`, `DateTime64`, `DateTime64Tz`).
+    /// Used by leader and coordinator schema pre-checks: wall-clock keywords (`'now'`, `'today'`,
+    /// `'tomorrow'`, `'yesterday'`) are accepted as valid temporal syntax here because the leader
+    /// materializes them into concrete ISO values before proposing into the Raft log.
+    pub fn reject_invalid_temporal_value(&self, value: &JsonValue) -> Result<()> {
+        let mut ty = &self.col_type;
+        while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
+            ty = inner;
+        }
+        if matches!(
+            ty,
+            CustomColType::Date
+                | CustomColType::Date32
+                | CustomColType::DateTime(_)
+                | CustomColType::DateTime64(_)
+                | CustomColType::DateTime64Tz(_, _)
+        ) {
+            validate_temporal_value_for_type_name(
+                &self.name,
+                &self.col_type.to_ch_type_str(),
+                value,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Validate and normalize a value written into a temporal column at write time.
+    /// Direct non-replicated writes and single-node migrations resolve wall-clock keywords
+    /// (`'now'`, `'today'`, `'tomorrow'`, `'yesterday'`) once per statement into concrete ISO
+    /// values; genuine Multi-Raft apply refuses un-materialized keywords deterministically.
+    /// Basic-ISO 8-digit dates (`'20240115'`) on `Date`/`Date32` columns are normalized to
+    /// `'YYYY-MM-DD'` before numeric coercion so they never turn into epoch-day integers.
+    pub fn validate_and_normalize_temporal_value_at(
+        &self,
+        value: &JsonValue,
+        stmt_now_ns: &mut Option<i128>,
+    ) -> Result<Option<JsonValue>> {
+        let mut ty = &self.col_type;
+        while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
+            ty = inner;
+        }
+        if matches!(
+            ty,
+            CustomColType::Date
+                | CustomColType::Date32
+                | CustomColType::DateTime(_)
+                | CustomColType::DateTime64(_)
+                | CustomColType::DateTime64Tz(_, _)
+        ) {
+            let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
+            return validate_and_normalize_temporal_value_for_type_name_at(
+                &self.name,
+                &self.col_type.to_ch_type_str(),
+                value,
+                allow_wall_clock,
+                stmt_now_ns,
+            );
+        }
+        Ok(None)
+    }
+
     fn materialize_default(&self) -> JsonValue {
         if let Some(ref expr) = self.default_expr {
             self.col_type.coerce_value(&eval_default_expr(expr))
@@ -14193,6 +14255,28 @@ impl CustomTableStore {
         Ok(self.tables.get(table)?.schema.clone())
     }
 
+    /// O(1) by-name temporal-column lookup (exact or ASCII case-insensitive, without cloning
+    /// unrelated table schemas), returning `(database_name, columns)`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn table_temporal_columns_with_database(
+        &self,
+        table: &str,
+    ) -> Option<(String, Vec<(String, Option<TemporalColKind>)>)> {
+        let state = self.tables.lookup(table, true).ok()??;
+        let cols = state
+            .schema
+            .columns
+            .iter()
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    temporal_kind_for_type_name(&c.col_type.to_ch_type_str()),
+                )
+            })
+            .collect();
+        Some((state.schema.database_name().to_string(), cols))
+    }
+
     /// TRA-308: reject caller rows whose `Array`/`Tuple`/`Map` strings are not JSON text of the
     /// column's shape, before the rows are proposed to Raft (the apply path keeps the legacy
     /// coercion). The name resolves like an insert (exact, then ASCII case-insensitive); an
@@ -14205,6 +14289,11 @@ impl CustomTableStore {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
                     col.reject_undecodable_container_text(value)?;
+                    if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                        crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                    ) {
+                        col.reject_invalid_temporal_value(value)?;
+                    }
                 }
             }
         }
@@ -14451,16 +14540,41 @@ impl CustomTableStore {
                     .map(|e| (c.name.as_str(), &c.col_type, e))
             })
             .collect();
-        if dynamic_cols.is_empty() {
+        let temporal_cols: Vec<(&str, TemporalColKind)> = state
+            .schema
+            .columns
+            .iter()
+            .filter_map(|c| {
+                temporal_kind_for_type_name(&c.col_type.to_ch_type_str())
+                    .map(|kind| (c.name.as_str(), kind))
+            })
+            .collect();
+        if dynamic_cols.is_empty() && temporal_cols.is_empty() {
             return Ok(false);
         }
         let mut changed = false;
+        let mut batch_now_ns: Option<i128> = None;
         for row in rows {
             for &(col_name, col_type, expr) in &dynamic_cols {
                 if !row.contains_key(col_name) {
                     let raw = eval_default_expr(expr);
                     let coerced = col_type.coerce_value(&raw);
                     row.insert(col_name.to_string(), coerced);
+                    changed = true;
+                }
+            }
+            for &(col_name, kind) in &temporal_cols {
+                if let Some(JsonValue::String(s)) = row.get(col_name)
+                    && let Ok(ParsedTemporal::RelativeKeyword(kw)) =
+                        parse_strict_temporal_detailed(s)
+                {
+                    let now_ns = *batch_now_ns.get_or_insert_with(current_utc_nanos_ct);
+                    let ((y, m, d), utc_ns) = kw.resolve_at(now_ns);
+                    let materialized = match kind {
+                        TemporalColKind::Date => format!("{y:04}-{m:02}-{d:02}"),
+                        TemporalColKind::Timestamp => format_utc_ns_iso_micros(utc_ns),
+                    };
+                    row.insert(col_name.to_string(), JsonValue::String(materialized));
                     changed = true;
                 }
             }
@@ -24989,6 +25103,7 @@ impl CustomTableStore {
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
                     let dt_legacy = legacy_ct_temporal_apply();
+                    let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
                     let hastoken_legacy =
                         crate::cluster::apply_level::hastoken_legacy_for_current_thread();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
@@ -24998,22 +25113,27 @@ impl CustomTableStore {
                                     crate::cluster::apply_level::with_inherited_hastoken_legacy(
                                         hastoken_legacy,
                                         || {
-                                            with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
-                                                let mut b_file = seg.open_reader()?;
-                                                let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
-                                                    HashMap::new();
-                                                filter_segment_surviving_rows_plan(
-                                                    &mut b_file,
-                                                    seg,
-                                                    schema_ref,
-                                                    b_preds,
-                                                    b_plan_ref,
-                                                    &empty_keep,
-                                                    &mut b_cache,
-                                                    None,
-                                                    None,
-                                                    kr_ref,
-                                                    bc_ref,
+                                            with_ct_worker_cap_pin(cap_pin, || {
+                                                crate::cluster::apply_level::with_forwarded_apply_level(
+                                                    fwd_level,
+                                                    || -> Result<Vec<usize>> {
+                                                        let mut b_file = seg.open_reader()?;
+                                                        let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
+                                                            HashMap::new();
+                                                        filter_segment_surviving_rows_plan(
+                                                            &mut b_file,
+                                                            seg,
+                                                            schema_ref,
+                                                            b_preds,
+                                                            b_plan_ref,
+                                                            &empty_keep,
+                                                            &mut b_cache,
+                                                            None,
+                                                            None,
+                                                            kr_ref,
+                                                            bc_ref,
+                                                        )
+                                                    },
                                                 )
                                             })
                                         },
@@ -28761,6 +28881,7 @@ impl CustomTableStore {
                 let mut updated_rows = Vec::with_capacity(live.len());
                 let mut updated_count = 0usize;
                 let mut next_seq = state.next_seq;
+                let mut stmt_now_ns: Option<i128> = None;
                 for row in live {
                     if predicate(&row.data)? {
                         let mut mutated = (*row.data).clone();
@@ -28770,6 +28891,7 @@ impl CustomTableStore {
                             &row.data,
                             &state.schema,
                             &declared_names,
+                            &mut stmt_now_ns,
                         )?;
                         let seq = next_seq;
                         next_seq = next_seq.saturating_add(1);
@@ -28807,6 +28929,7 @@ impl CustomTableStore {
                 let mut next_seq = state.next_seq;
                 let mut next_seg_id = state.next_seg_id;
                 let mut updated_count = 0usize;
+                let mut stmt_now_ns: Option<i128> = None;
                 let mut new_segments: Vec<CtsegMeta> = Vec::with_capacity(state.segments.len());
                 let mut old_paths_to_remove: Vec<PathBuf> = Vec::new();
                 let mut written_new_paths: Vec<PathBuf> = Vec::new();
@@ -28835,6 +28958,7 @@ impl CustomTableStore {
                                     &row.data,
                                     &state.schema,
                                     &declared_names,
+                                    &mut stmt_now_ns,
                                 )
                             }) {
                                 for p in &written_new_paths {
@@ -33343,11 +33467,12 @@ impl CustomTableStore {
             return Ok(());
         }
         let kr = self.key_ring_clone();
+        let catalog_path = self.root_dir.join("catalog.json");
         self.catalog_log.fold(
-            &self.root_dir.join("catalog.json"),
+            &catalog_path,
             b"ct:catalog:v1",
             kr.as_ref(),
-            |raw| decode_catalog_root(raw, kr.as_ref()),
+            |raw| decode_catalog_root(&catalog_path, raw, kr.as_ref()),
         )?;
         #[cfg(test)]
         CATALOG_FOLDED.with(|hook| {
@@ -33567,6 +33692,7 @@ fn normalize_mutated_row(
     original: &CustomRow,
     schema: &CustomTableSchema,
     declared_names: &HashSet<String>,
+    stmt_now_ns: &mut Option<i128>,
 ) -> Result<()> {
     if !schema.allow_extra_columns {
         row.retain(|k, _| declared_names.contains(k));
@@ -33586,16 +33712,32 @@ fn normalize_mutated_row(
     let strict = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+    );
     for col in &schema.columns {
         if let Some(existing) = row.get(&col.name) {
             let changed = original.get(&col.name) != Some(existing);
             if strict && changed {
                 col.reject_undecodable_container_text(existing)?;
             }
-            let coerced = if strict && changed {
-                col.prepare_insert_value(existing)?
+            let normalized_temporal;
+            let effective = if strict_temporal && changed {
+                if let Some(norm) =
+                    col.validate_and_normalize_temporal_value_at(existing, stmt_now_ns)?
+                {
+                    normalized_temporal = norm;
+                    &normalized_temporal
+                } else {
+                    existing
+                }
             } else {
-                col.col_type.coerce_value(existing)
+                existing
+            };
+            let coerced = if strict && changed {
+                col.prepare_insert_value(effective)?
+            } else {
+                col.col_type.coerce_value(effective)
             };
             row.insert(col.name.clone(), coerced);
         }
@@ -33680,10 +33822,24 @@ fn read_table_manifest(
     } else {
         raw_bytes
     };
-    let text = std::str::from_utf8(&json_bytes)
-        .map_err(|e| DbError::Corruption(format!("manifest.json invalid UTF-8: {e}")))?;
-    let val = json::parse(text)?;
-    TableManifest::from_json(&val)
+    let text = std::str::from_utf8(&json_bytes).map_err(|e| {
+        DbError::Corruption(format!(
+            "corrupt custom-table manifest metadata for table '{table_name}' at '{}' (invalid UTF-8): {e}; restore from backup or inspect/repair the manifest file before restarting",
+            manifest_path.display()
+        ))
+    })?;
+    let val = json::parse(text).map_err(|e| {
+        DbError::Corruption(format!(
+            "corrupt custom-table manifest metadata for table '{table_name}' at '{}': {e}; restore from backup or inspect/repair the manifest file before restarting",
+            manifest_path.display()
+        ))
+    })?;
+    TableManifest::from_json(&val).map_err(|e| {
+        DbError::Corruption(format!(
+            "corrupt custom-table manifest metadata for table '{table_name}' at '{}': {e}; restore from backup or inspect/repair the manifest file before restarting",
+            manifest_path.display()
+        ))
+    })
 }
 
 fn parse_seg_id_from_filename(name: &str) -> Option<u64> {
@@ -36382,29 +36538,47 @@ mod local_segment_open_tests {
 /// key and decrypts under `ct:catalog:v1`, a plaintext catalog is refused while a master key
 /// is configured (no downgrade), and the result must be UTF-8 JSON. Used by open and by the
 /// catalog fold (`TRA-283`), so both read the root under the same rules.
-fn decode_catalog_root(raw_bytes: &[u8], key_ring: Option<&KeyRing>) -> Result<JsonValue> {
+fn decode_catalog_root(
+    catalog_path: &Path,
+    raw_bytes: &[u8],
+    key_ring: Option<&KeyRing>,
+) -> Result<JsonValue> {
     let has_master = key_ring.is_some_and(|k| k.has_master_key());
     let decrypted;
     let json_bytes: &[u8] = if is_aead_envelope(raw_bytes) {
         let kr = key_ring.filter(|k| k.has_master_key()).ok_or_else(|| {
-            DbError::PermissionDenied(
-                "custom_tables catalog.json is TDE-encrypted; database master KMS KeyRing is required"
-                    .into(),
-            )
+            DbError::PermissionDenied(format!(
+                "custom_tables catalog at '{}' is TDE-encrypted; database master KMS KeyRing is required",
+                catalog_path.display()
+            ))
         })?;
-        decrypted = kr.decrypt(b"ct:catalog:v1", raw_bytes)?;
+        decrypted = kr.decrypt(b"ct:catalog:v1", raw_bytes).map_err(|e| {
+            DbError::Corruption(format!(
+                "corrupt or undecryptable custom-table catalog metadata at '{}': {e}; verify KMS key configuration or restore from backup before restarting",
+                catalog_path.display()
+            ))
+        })?;
         decrypted.as_slice()
     } else if has_master {
-        return Err(DbError::Corruption(
-            "plaintext downgrade rejected: unencrypted custom_tables catalog.json under active Whole-DB TDE"
-                .into(),
-        ));
+        return Err(DbError::Corruption(format!(
+            "plaintext downgrade rejected: unencrypted custom_tables catalog at '{}' under active Whole-DB TDE",
+            catalog_path.display()
+        )));
     } else {
         raw_bytes
     };
-    let raw = std::str::from_utf8(json_bytes)
-        .map_err(|e| DbError::Corruption(format!("custom_tables catalog.json invalid UTF-8: {e}")))?;
-    json::parse(raw)
+    let raw = std::str::from_utf8(json_bytes).map_err(|e| {
+        DbError::Corruption(format!(
+            "corrupt custom-table catalog metadata at '{}' (invalid UTF-8): {e}; restore from backup or inspect/repair the catalog file before restarting",
+            catalog_path.display()
+        ))
+    })?;
+    json::parse(raw).map_err(|e| {
+        DbError::Corruption(format!(
+            "corrupt custom-table catalog metadata at '{}': {e}; restore from backup or inspect/repair the catalog file before restarting",
+            catalog_path.display()
+        ))
+    })
 }
 
 #[allow(clippy::type_complexity)]
@@ -36414,7 +36588,7 @@ fn load_catalog_entries(
     log: &super::catalog_log::CatalogLog,
 ) -> Result<(Vec<(CustomTableSchema, u64)>, HashMap<String, (String, JsonValue)>)> {
     let raw_bytes = fs::read(catalog_path)?;
-    let parsed = decode_catalog_root(&raw_bytes, key_ring)?;
+    let parsed = decode_catalog_root(catalog_path, &raw_bytes, key_ring)?;
     let arr = parsed
         .get("tables")
         .and_then(|x| x.as_array())
@@ -69486,22 +69660,28 @@ fn execute_segment_ctidx_agg(
             HashMap::with_capacity(prefetch_cids.len());
         let cap_pin = ct_worker_cap_to_pin();
         let dt_legacy = legacy_ct_temporal_apply();
+        let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
         let (doc_ids_res, prefetch_res): (Result<Vec<u32>>, Result<()>) =
             std::thread::scope(|scope| {
                 let prefetch_handle = scope.spawn(|| -> Result<()> {
                     with_ct_datetime64_legacy(dt_legacy, || {
-                        with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
-                            let mut pfile = seg.open_reader()?;
-                            read_ctseg_raw_blocks_selective(
-                                &mut pfile,
-                                seg,
-                                &prefetch_cids,
-                                None,
-                                row_count,
-                                &mut prefetched_blocks,
-                                schema,
-                                key_ring,
-                                block_cache,
+                        with_ct_worker_cap_pin(cap_pin, || {
+                            crate::cluster::apply_level::with_forwarded_apply_level(
+                                fwd_level,
+                                || -> Result<()> {
+                                    let mut pfile = seg.open_reader()?;
+                                    read_ctseg_raw_blocks_selective(
+                                        &mut pfile,
+                                        seg,
+                                        &prefetch_cids,
+                                        None,
+                                        row_count,
+                                        &mut prefetched_blocks,
+                                        schema,
+                                        key_ring,
+                                        block_cache,
+                                    )
+                                },
                             )
                         })
                     })
@@ -76848,6 +77028,8 @@ fn is_valid_utc_sec_tail(tail: &[u8]) -> bool {
 
 /// Signed ISO-8601 / ClickHouse `DateTime64` parser into Unix nanoseconds (supports pre-1970
 /// dates and strictly rejects malformed seconds/dates/tails).
+/// Keeps exact level-1 semantics (`sec` in `0..=59`, `Z` only, extended ISO) so custom-table
+/// minute-bucket fast paths match prior releases identically.
 fn parse_timestamp_str_to_i64_ns(raw: &str) -> Option<i64> {
     let t = raw.trim();
     if t.len() < 10 || !t.is_ascii() {
@@ -76932,6 +77114,1247 @@ fn parse_timestamp_str_to_i64_ns(raw: &str) -> Option<i64> {
         .checked_add(h * 3600 + mi * 60 + sec)?
         .checked_sub(tz_offset_secs)?;
     utc_secs.checked_mul(1_000_000_000)?.checked_add(frac_ns)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemporalParseError {
+    /// Malformed syntax (SQLSTATE `22007` `invalid_datetime_format`).
+    Syntax,
+    /// Valid syntax with an out-of-range calendar, clock, or timezone field
+    /// (SQLSTATE `22008` `datetime_field_overflow`).
+    OutOfRange,
+}
+
+/// Wall-clock-relative PostgreSQL temporal special keywords (`'now'`, `'today'`, `'tomorrow'`,
+/// `'yesterday'`). Kept distinct in [`ParsedTemporal`] so validation and replicated-apply checks
+/// remain 100% deterministic without reading the host clock, while direct single-node statements
+/// and client-facing wire decoders resolve them via [`Self::resolve_wall_clock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelativeTemporalKeyword {
+    Now,
+    Today,
+    Tomorrow,
+    Yesterday,
+}
+
+impl RelativeTemporalKeyword {
+    pub(crate) fn resolve_at(self, utc_ns_now: i128) -> ((i64, u32, u32), i128) {
+        match self {
+            Self::Now => {
+                let days = (utc_ns_now.div_euclid(86_400_000_000_000i128)) as i64;
+                (civil_from_days_ct(days), utc_ns_now)
+            }
+            Self::Today | Self::Tomorrow | Self::Yesterday => {
+                let mut days = (utc_ns_now.div_euclid(86_400_000_000_000i128)) as i64;
+                match self {
+                    Self::Tomorrow => days += 1,
+                    Self::Yesterday => days -= 1,
+                    _ => {}
+                }
+                (
+                    civil_from_days_ct(days),
+                    (days as i128) * 86_400_000_000_000i128,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn resolve_wall_clock(self) -> ((i64, u32, u32), i128) {
+        self.resolve_at(current_utc_nanos_ct())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemporalColKind {
+    Date,
+    Timestamp,
+}
+
+pub(crate) fn temporal_kind_for_type_name(col_type: &str) -> Option<TemporalColKind> {
+    let mut ty = col_type.trim();
+    while let Some(inner) = ty
+        .strip_prefix("Nullable(")
+        .or_else(|| ty.strip_prefix("nullable("))
+        .or_else(|| ty.strip_prefix("LowCardinality("))
+        .or_else(|| ty.strip_prefix("lowcardinality("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ty = inner.trim();
+    }
+    let low = ty.to_ascii_lowercase();
+    if matches!(low.as_str(), "date" | "date32") {
+        Some(TemporalColKind::Date)
+    } else if matches!(
+        low.as_str(),
+        "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp without time zone"
+            | "datetime"
+    ) || low.starts_with("timestamp(")
+        || low.starts_with("timestamptz(")
+        || low.starts_with("datetime(")
+        || low.starts_with("datetime64")
+    {
+        Some(TemporalColKind::Timestamp)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn current_utc_nanos_for_temporal() -> i128 {
+    current_utc_nanos_ct()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedTemporal {
+    /// Exact calendar date `(year, month, day)` as written (pre-timezone conversion) and exact
+    /// UTC Unix timestamp in nanoseconds (`i128`, supporting the full `0001-01-01`..`9999-12-31`
+    /// range and beyond without `i64` nanosecond overflow).
+    DateTime {
+        local_ymd: (i64, u32, u32),
+        utc_ns: i128,
+        has_time: bool,
+    },
+    /// PostgreSQL special value `'infinity'` (`true`) or `'-infinity'` (`false`).
+    Infinity(bool),
+    /// PostgreSQL wall-clock-relative special keyword (`'now'`, `'today'`, `'tomorrow'`,
+    /// `'yesterday'`).
+    RelativeKeyword(RelativeTemporalKeyword),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TzifType {
+    utoff: i64,
+    is_dst: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PosixRuleDay {
+    /// `Mm.n.d` (`m` in 1..=12, `n` in 1..=5 where 5 = last, `d` in 0..=6 where 0 = Sun).
+    MonthWeekDay { month: u32, week: u32, weekday: u32 },
+    /// `Jn` (1..=365, ignoring Feb 29).
+    Julian1(u32),
+    /// `n` (0..=365, counting Feb 29).
+    ZeroBased(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PosixRule {
+    day: PosixRuleDay,
+    /// Transition time in local seconds (RFC 8536 TZif v3 allows `-167h..=+167h`).
+    time_secs: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PosixTz {
+    std_utoff: i64,
+    dst: Option<(i64, PosixRule, PosixRule)>,
+}
+
+impl PosixTz {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let rest = Self::skip_abbr(s)?;
+        let (std_posix_secs, rest) = Self::parse_hms_secs(rest, false)?;
+        // POSIX TZ offsets are inverted relative to ISO-8601 (`EST5` = UTC-5, `CET-1` = UTC+1).
+        let std_utoff = -std_posix_secs;
+        if rest.is_empty() {
+            return Some(Self {
+                std_utoff,
+                dst: None,
+            });
+        }
+        let rest = Self::skip_abbr(rest)?;
+        let (dst_utoff, rest) = if rest.is_empty() || rest.starts_with(',') {
+            (std_utoff + 3600, rest)
+        } else {
+            let (dst_posix_secs, r) = Self::parse_hms_secs(rest, false)?;
+            (-dst_posix_secs, r)
+        };
+        let rest = rest.strip_prefix(',')?;
+        let (start_str, end_str) = rest.split_once(',')?;
+        let start = Self::parse_rule(start_str)?;
+        let end = Self::parse_rule(end_str)?;
+        Some(Self {
+            std_utoff,
+            dst: Some((dst_utoff, start, end)),
+        })
+    }
+
+    fn skip_abbr(s: &str) -> Option<&str> {
+        if let Some(after_lt) = s.strip_prefix('<') {
+            let close = after_lt.find('>')?;
+            if close == 0 {
+                return None;
+            }
+            Some(&after_lt[close + 1..])
+        } else {
+            let len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            if len == 0 {
+                return None;
+            }
+            Some(&s[len..])
+        }
+    }
+
+    fn parse_hms_secs(s: &str, allow_wide_hours: bool) -> Option<(i64, &str)> {
+        let (sign, mut rem) = if let Some(r) = s.strip_prefix('+') {
+            (1i64, r)
+        } else if let Some(r) = s.strip_prefix('-') {
+            (-1i64, r)
+        } else {
+            (1i64, s)
+        };
+        let h_len = rem.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if h_len == 0 {
+            return None;
+        }
+        let h: i64 = rem[..h_len].parse().ok()?;
+        let max_h = if allow_wide_hours { 167 } else { 24 };
+        if !(0..=max_h).contains(&h) {
+            return None;
+        }
+        rem = &rem[h_len..];
+        let mut m = 0i64;
+        let mut sec = 0i64;
+        if let Some(after_c) = rem.strip_prefix(':') {
+            let m_len = after_c.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if m_len == 0 {
+                return None;
+            }
+            m = after_c[..m_len].parse().ok()?;
+            if !(0..=59).contains(&m) {
+                return None;
+            }
+            rem = &after_c[m_len..];
+            if let Some(after_c2) = rem.strip_prefix(':') {
+                let s_len = after_c2.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if s_len == 0 {
+                    return None;
+                }
+                sec = after_c2[..s_len].parse().ok()?;
+                if !(0..=59).contains(&sec) {
+                    return None;
+                }
+                rem = &after_c2[s_len..];
+            }
+        }
+        Some((sign * (h * 3600 + m * 60 + sec), rem))
+    }
+
+    fn parse_rule(s: &str) -> Option<PosixRule> {
+        let (day_part, time_part) = match s.split_once('/') {
+            Some((d, t)) => (d, Some(t)),
+            None => (s, None),
+        };
+        let day = if let Some(rest) = day_part.strip_prefix('M') {
+            let mut it = rest.split('.');
+            let month: u32 = it.next()?.parse().ok()?;
+            let week: u32 = it.next()?.parse().ok()?;
+            let weekday: u32 = it.next()?.parse().ok()?;
+            if it.next().is_some()
+                || !(1..=12).contains(&month)
+                || !(1..=5).contains(&week)
+                || weekday > 6
+            {
+                return None;
+            }
+            PosixRuleDay::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            }
+        } else if let Some(rest) = day_part.strip_prefix('J') {
+            let n: u32 = rest.parse().ok()?;
+            if !(1..=365).contains(&n) {
+                return None;
+            }
+            PosixRuleDay::Julian1(n)
+        } else {
+            let n: u32 = day_part.parse().ok()?;
+            if n > 365 {
+                return None;
+            }
+            PosixRuleDay::ZeroBased(n)
+        };
+        let time_secs = match time_part {
+            Some(t) => {
+                let (secs, rem) = Self::parse_hms_secs(t, true)?;
+                if !rem.is_empty() {
+                    return None;
+                }
+                secs
+            }
+            None => 2 * 3600,
+        };
+        Some(PosixRule { day, time_secs })
+    }
+
+    fn rule_local_secs(year: i64, rule: PosixRule) -> i64 {
+        let day_num = match rule.day {
+            PosixRuleDay::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            } => {
+                let first_days = days_from_civil_ct(year, month, 1);
+                let first_dow = (first_days + 4).rem_euclid(7) as u32; // 1970-01-01 was Thu (4)
+                let first_match = 1 + (weekday + 7 - first_dow) % 7;
+                let max_d = days_in_month_ct(year, month);
+                let d = if week == 5 {
+                    first_match + ((max_d - first_match) / 7) * 7
+                } else {
+                    (first_match + (week - 1) * 7).min(max_d)
+                };
+                days_from_civil_ct(year, month, d)
+            }
+            PosixRuleDay::Julian1(n) => {
+                let is_leap = days_in_month_ct(year, 2) == 29;
+                let doy0 = if is_leap && n >= 60 { n } else { n - 1 };
+                days_from_civil_ct(year, 1, 1) + doy0 as i64
+            }
+            PosixRuleDay::ZeroBased(n) => days_from_civil_ct(year, 1, 1) + n as i64,
+        };
+        day_num * 86_400 + rule.time_secs
+    }
+
+    fn offset_for_local(&self, year: i64, local_secs: i64) -> i64 {
+        let Some((dst_utoff, start, end)) = self.dst else {
+            return self.std_utoff;
+        };
+        let std_ty = TzifType {
+            utoff: self.std_utoff,
+            is_dst: false,
+        };
+        let dst_ty = TzifType {
+            utoff: dst_utoff,
+            is_dst: true,
+        };
+        let mut events: Vec<(i64, u8)> = Vec::with_capacity(6);
+        for y in (year - 1)..=(year + 1) {
+            let start_utc = Self::rule_local_secs(y, start) - self.std_utoff;
+            let end_utc = Self::rule_local_secs(y, end) - dst_utoff;
+            events.push((start_utc, 1));
+            events.push((end_utc, 0));
+        }
+        events.sort_by_key(|&(u, _)| u);
+        let initial = if events.first().is_some_and(|&(_, idx)| idx == 1) {
+            std_ty
+        } else {
+            dst_ty
+        };
+        let transitions: Vec<i64> = events.iter().map(|&(u, _)| u).collect();
+        let type_idxs: Vec<u8> = events.iter().map(|&(_, idx)| idx).collect();
+        resolve_local_offset(&transitions, &type_idxs, &[std_ty, dst_ty], initial, local_secs)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TzifZone {
+    transitions: Vec<i64>,
+    type_idxs: Vec<u8>,
+    types: Vec<TzifType>,
+    initial_type: TzifType,
+    posix_footer: Option<PosixTz>,
+}
+
+fn resolve_local_offset(
+    transitions: &[i64],
+    type_idxs: &[u8],
+    types: &[TzifType],
+    initial_type: TzifType,
+    local_secs: i64,
+) -> i64 {
+    let n = transitions.len();
+    let type_for_interval = |k: usize| -> TzifType {
+        if k == 0 {
+            initial_type
+        } else {
+            types[type_idxs[k - 1] as usize]
+        }
+    };
+    let lo = transitions.partition_point(|&t| t < local_secs.saturating_sub(86_400));
+    let hi = transitions.partition_point(|&t| t <= local_secs.saturating_add(86_400));
+    let mut matches: Vec<TzifType> = Vec::with_capacity(2);
+    for k in lo..=hi {
+        let ty = type_for_interval(k);
+        let u = local_secs - ty.utoff;
+        let ge_prev = k == 0 || u >= transitions[k - 1];
+        let lt_next = k == n || u < transitions[k];
+        if ge_prev && lt_next {
+            matches.push(ty);
+        }
+    }
+    match matches.len() {
+        1 => matches[0].utoff,
+        2.. => {
+            // Ambiguous fall-back hour: PostgreSQL prefers standard time (non-DST), else smaller
+            // UTC offset (later UTC instant).
+            if let Some(std_m) = matches.iter().find(|m| !m.is_dst) {
+                std_m.utoff
+            } else {
+                matches.iter().map(|m| m.utoff).min().unwrap_or(0)
+            }
+        }
+        0 => {
+            // Spring-forward gap: subtract the pre-transition offset (matches PostgreSQL).
+            for (idx, &tr) in transitions.iter().enumerate().take(hi.min(n)).skip(lo) {
+                let prev = type_for_interval(idx);
+                let next = type_for_interval(idx + 1);
+                let lo_local = tr + prev.utoff;
+                let hi_local = tr + next.utoff;
+                if local_secs >= lo_local && local_secs < hi_local {
+                    return prev.utoff;
+                }
+            }
+            type_for_interval(hi).utoff
+        }
+    }
+}
+
+impl TzifZone {
+    fn parse_embedded_line(line: &str) -> Option<Self> {
+        let mut parts = line.splitn(4, '|');
+        if parts.next()? != "Z" {
+            return None;
+        }
+        let types_str = parts.next()?;
+        let footer_str = parts.next()?;
+        let trans_str = parts.next()?;
+        let mut types = Vec::new();
+        for tok in types_str.split(',') {
+            if tok.is_empty() {
+                continue;
+            }
+            let (ut_s, dst_s) = tok.split_once(':')?;
+            let utoff: i64 = ut_s.parse().ok()?;
+            let is_dst = match dst_s {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            };
+            types.push(TzifType { utoff, is_dst });
+        }
+        if types.is_empty() {
+            return None;
+        }
+        let mut transitions = Vec::new();
+        let mut type_idxs = Vec::new();
+        let mut acc = 0i64;
+        if !trans_str.is_empty() {
+            for tok in trans_str.split(',') {
+                let (delta_s, idx_s) = tok.split_once(':')?;
+                let delta: i64 = delta_s.parse().ok()?;
+                let idx: u8 = idx_s.parse().ok()?;
+                if (idx as usize) >= types.len() {
+                    return None;
+                }
+                acc = acc.checked_add(delta)?;
+                transitions.push(acc);
+                type_idxs.push(idx);
+            }
+        }
+        let posix_footer = if footer_str.is_empty() {
+            None
+        } else {
+            PosixTz::parse(footer_str)
+        };
+        let initial_type = types
+            .iter()
+            .copied()
+            .find(|t| !t.is_dst)
+            .unwrap_or(types[0]);
+        Some(Self {
+            transitions,
+            type_idxs,
+            types,
+            initial_type,
+            posix_footer,
+        })
+    }
+
+    fn offset_for_local(&self, year: i64, local_secs: i64) -> i64 {
+        let use_footer = match self.transitions.last() {
+            None => true,
+            Some(&last) => local_secs.saturating_sub(86_400) > last,
+        };
+        if use_footer
+            && let Some(ref footer) = self.posix_footer
+        {
+            return footer.offset_for_local(year, local_secs);
+        }
+        resolve_local_offset(
+            &self.transitions,
+            &self.type_idxs,
+            &self.types,
+            self.initial_type,
+            local_secs,
+        )
+    }
+}
+
+/// Deterministic, compiled-in IANA TZDB (tzdata 2026f slim, public domain).
+/// Resolves every IANA zone name identically across Linux, macOS, Windows, minimal containers,
+/// and all Raft replicas with zero dependency on host `/usr/share/zoneinfo` or `TZDIR`.
+const EMBEDDED_IANA_TZDB_RAW: &str = include_str!("iana_tzdb.txt");
+
+struct EmbeddedIanaTzdb {
+    zones: Vec<TzifZone>,
+    /// Sorted `(lowercase_iana_name, zone_idx)` pairs for O(log N) lookup.
+    by_name: Vec<(&'static str, usize)>,
+}
+
+fn embedded_iana_tzdb() -> &'static EmbeddedIanaTzdb {
+    static DB: std::sync::OnceLock<EmbeddedIanaTzdb> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut zones = Vec::with_capacity(384);
+        let mut by_name = Vec::with_capacity(640);
+        for line in EMBEDDED_IANA_TZDB_RAW.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with("Z|") {
+                if let Some(z) = TzifZone::parse_embedded_line(line) {
+                    zones.push(z);
+                }
+            } else if let Some(rest) = line.strip_prefix("N|")
+                && let Some((name, id_s)) = rest.split_once('|')
+                && let Ok(id) = id_s.parse::<usize>()
+                && id < zones.len()
+            {
+                by_name.push((name, id));
+            }
+        }
+        by_name.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        EmbeddedIanaTzdb { zones, by_name }
+    })
+}
+
+fn load_embedded_iana_zone(lower_tz: &str) -> Option<&'static TzifZone> {
+    let db = embedded_iana_tzdb();
+    let pos = db
+        .by_name
+        .binary_search_by(|(name, _)| (*name).cmp(lower_tz))
+        .ok()?;
+    db.zones.get(db.by_name[pos].1)
+}
+
+fn parse_named_tz_offset_secs(
+    tz: &str,
+    y: i64,
+    mo: u32,
+    d: u32,
+    h: i64,
+    mi: i64,
+    sec: i64,
+) -> Option<i64> {
+    let low = tz.to_ascii_lowercase();
+    // Fast path for unambiguous fixed-offset abbreviations (PostgreSQL Default tznames).
+    let fixed = match low.as_str() {
+        "z" | "utc" | "gmt" | "etc/utc" | "etc/gmt" | "etc/gmt+0" | "etc/gmt-0" | "etc/uct"
+        | "uct" | "wet" => Some(0),
+        "west" | "bst" | "cet" => Some(3600),
+        // PostgreSQL's Default tznames maps `IST` to Israel Standard Time (+02:00).
+        "cest" | "eet" | "ist" => Some(2 * 3600),
+        "eest" | "msk" => Some(3 * 3600),
+        "hkt" | "sgt" => Some(8 * 3600),
+        "jst" | "kst" => Some(9 * 3600),
+        "aest" => Some(10 * 3600),
+        "aedt" => Some(11 * 3600),
+        "nzst" => Some(12 * 3600),
+        "nzdt" => Some(13 * 3600),
+        "adt" => Some(-3 * 3600),
+        "ast" | "edt" => Some(-4 * 3600),
+        "est" | "cdt" => Some(-5 * 3600),
+        "cst" | "mdt" => Some(-6 * 3600),
+        "mst" | "pdt" => Some(-7 * 3600),
+        "pst" | "akdt" => Some(-8 * 3600),
+        "akst" => Some(-9 * 3600),
+        "hst" => Some(-10 * 3600),
+        _ if low.starts_with("etc/gmt+") || low.starts_with("etc/gmt-") => {
+            let sign = if low.as_bytes()[7] == b'+' { -1i64 } else { 1i64 };
+            let hrs: i64 = low[8..].parse().ok()?;
+            if !(0..=14).contains(&hrs) {
+                return None;
+            }
+            Some(sign * hrs * 3600)
+        }
+        _ => None,
+    };
+    if let Some(off) = fixed {
+        return Some(off);
+    }
+    // Resolve every IANA zone name deterministically from the compiled-in IANA TZDB
+    // (exact historical transitions + POSIX DST footer; zero host tzdata dependency, identical
+    // on Windows, macOS, Linux, and across all Raft replicas). Unknown names such as
+    // `Europe/Nowhere` return `None` -> SQLSTATE `22007`.
+    if let Some(zone) = load_embedded_iana_zone(&low) {
+        let local_secs = days_from_civil_ct(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec;
+        return Some(zone.offset_for_local(y, local_secs));
+    }
+    None
+}
+
+fn current_utc_nanos_ct() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+/// Strictly parse an ISO-8601 / PostgreSQL / ClickHouse date or timestamp string into full
+/// calendar + `i128` nanosecond components.
+/// Accepts:
+/// - Special values: `'epoch'`, `'infinity'`, `'+infinity'`, `'-infinity'`
+/// - Extended and basic ISO dates: `'YYYY-MM-DD'`, `'YYYYMMDD'`
+/// - Date + time with `'T'`, `'t'`, or `' '`: `HH:MM` or `HH:MM:SS[.frac]`
+/// - Leap second `:60`, midnight `'24:00[:00]'`
+/// - Timezones: `'Z'`, `'UTC'`, `'GMT'`, numeric offsets `±H`, `±HH`, `±HHMM`, `±HH:MM[:SS]`,
+///   and valid IANA / common named timezones (e.g. `'Europe/Paris'`, `'America/New_York'`)
+///
+/// Distinguishes syntax errors ([`TemporalParseError::Syntax`] -> SQLSTATE `22007`) from
+/// out-of-range fields ([`TemporalParseError::OutOfRange`] -> SQLSTATE `22008`).
+pub(crate) fn parse_strict_temporal_detailed(
+    raw: &str,
+) -> std::result::Result<ParsedTemporal, TemporalParseError> {
+    let t = raw.trim();
+    if t.is_empty() || !t.is_ascii() {
+        return Err(TemporalParseError::Syntax);
+    }
+    if t.eq_ignore_ascii_case("epoch") || t.eq_ignore_ascii_case("allballs") {
+        return Ok(ParsedTemporal::DateTime {
+            local_ymd: (1970, 1, 1),
+            utc_ns: 0,
+            has_time: true,
+        });
+    }
+    if t.eq_ignore_ascii_case("now") {
+        return Ok(ParsedTemporal::RelativeKeyword(RelativeTemporalKeyword::Now));
+    }
+    if t.eq_ignore_ascii_case("today") {
+        return Ok(ParsedTemporal::RelativeKeyword(
+            RelativeTemporalKeyword::Today,
+        ));
+    }
+    if t.eq_ignore_ascii_case("tomorrow") {
+        return Ok(ParsedTemporal::RelativeKeyword(
+            RelativeTemporalKeyword::Tomorrow,
+        ));
+    }
+    if t.eq_ignore_ascii_case("yesterday") {
+        return Ok(ParsedTemporal::RelativeKeyword(
+            RelativeTemporalKeyword::Yesterday,
+        ));
+    }
+    if t.eq_ignore_ascii_case("infinity") || t.eq_ignore_ascii_case("+infinity") {
+        return Ok(ParsedTemporal::Infinity(true));
+    }
+    if t.eq_ignore_ascii_case("-infinity") {
+        return Ok(ParsedTemporal::Infinity(false));
+    }
+    // Support basic ISO `YYYYMMDD` (date-only), `YYYYMMDDTHHMMSS...`, and `YYYYMMDDTHHMM...`.
+    let extended;
+    let t = if t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()) {
+        extended = format!("{}-{}-{}", &t[..4], &t[4..6], &t[6..8]);
+        extended.as_str()
+    } else if t.len() >= 15
+        && matches!(t.as_bytes()[8], b'T' | b't')
+        && t[..8].bytes().all(|b| b.is_ascii_digit())
+        && t[9..15].bytes().all(|b| b.is_ascii_digit())
+    {
+        extended = format!(
+            "{}-{}-{}T{}:{}:{}",
+            &t[..4], &t[4..6], &t[6..8], &t[9..11], &t[11..13], &t[13..]
+        );
+        extended.as_str()
+    } else if t.len() >= 13
+        && matches!(t.as_bytes()[8], b'T' | b't')
+        && t[..8].bytes().all(|b| b.is_ascii_digit())
+        && t[9..13].bytes().all(|b| b.is_ascii_digit())
+    {
+        extended = format!(
+            "{}-{}-{}T{}:{}{}",
+            &t[..4], &t[4..6], &t[6..8], &t[9..11], &t[11..13], &t[13..]
+        );
+        extended.as_str()
+    } else {
+        t
+    };
+    let bytes = t.as_bytes();
+    if bytes.len() < 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err(TemporalParseError::Syntax);
+    }
+    let y: i64 = t[0..4].parse().map_err(|_| TemporalParseError::Syntax)?;
+    let mo: u32 = t[5..7].parse().map_err(|_| TemporalParseError::Syntax)?;
+    let d: u32 = t[8..10].parse().map_err(|_| TemporalParseError::Syntax)?;
+    let max_d = days_in_month_ct(y, mo);
+    if max_d == 0 || d < 1 || d > max_d {
+        return Err(TemporalParseError::OutOfRange);
+    }
+    let local_ymd = (y, mo, d);
+    if t.len() == 10 {
+        let days = days_from_civil_ct(y, mo, d) as i128;
+        let utc_ns = days * 86_400i128 * 1_000_000_000i128;
+        return Ok(ParsedTemporal::DateTime {
+            local_ymd,
+            utc_ns,
+            has_time: false,
+        });
+    }
+    if t.len() < 16
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+    {
+        return Err(TemporalParseError::Syntax);
+    }
+    let h: i64 = t[11..13].parse().map_err(|_| TemporalParseError::Syntax)?;
+    let mi: i64 = t[14..16].parse().map_err(|_| TemporalParseError::Syntax)?;
+    let (sec, mut tail) = if t.len() >= 19 && bytes[16] == b':' {
+        if !bytes[17..19].iter().all(u8::is_ascii_digit) {
+            return Err(TemporalParseError::Syntax);
+        }
+        let s: i64 = t[17..19].parse().map_err(|_| TemporalParseError::Syntax)?;
+        (s, &t[19..])
+    } else if t.len() == 16 || !matches!(bytes[16], b':') {
+        // Accept `YYYY-MM-DD HH:MM[frac/tz]` (seconds default to 0).
+        (0i64, &t[16..])
+    } else {
+        return Err(TemporalParseError::Syntax);
+    };
+    let mut frac_ns: i64 = 0;
+    if let Some(after_dot) = tail.strip_prefix('.') {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if frac_len == 0 {
+            return Err(TemporalParseError::Syntax);
+        }
+        let mut scale = 100_000_000i64;
+        for &b in after_dot.as_bytes()[..frac_len].iter().take(9) {
+            frac_ns += ((b - b'0') as i64) * scale;
+            scale /= 10;
+        }
+        tail = &after_dot[frac_len..];
+    }
+    let is_2400 = h == 24 && mi == 0 && sec == 0 && frac_ns == 0;
+    if (!is_2400 && !(0..=23).contains(&h)) || !(0..=59).contains(&mi) || !(0..=60).contains(&sec) {
+        return Err(TemporalParseError::OutOfRange);
+    }
+    let local_ymd = if is_2400 {
+        civil_from_days_ct(days_from_civil_ct(y, mo, d) + 1)
+    } else {
+        local_ymd
+    };
+    let tail = tail.trim();
+    let tz_offset_secs = if tail.is_empty() {
+        0i64
+    } else if let Some(sign_b) = tail.as_bytes().first().copied()
+        && (sign_b == b'+' || sign_b == b'-')
+    {
+        let sign: i64 = if sign_b == b'+' { 1 } else { -1 };
+        let tz = &tail[1..];
+        let (tzh, tzm, tzs): (i64, i64, i64) = if let Some((h_s, rest)) = tz.split_once(':') {
+            if h_s.is_empty() || h_s.len() > 2 || !h_s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(TemporalParseError::Syntax);
+            }
+            if let Some((m_s, s_s)) = rest.split_once(':') {
+                if m_s.len() != 2
+                    || s_s.len() != 2
+                    || !m_s.bytes().all(|b| b.is_ascii_digit())
+                    || !s_s.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(TemporalParseError::Syntax);
+                }
+                (
+                    h_s.parse().map_err(|_| TemporalParseError::Syntax)?,
+                    m_s.parse().map_err(|_| TemporalParseError::Syntax)?,
+                    s_s.parse().map_err(|_| TemporalParseError::Syntax)?,
+                )
+            } else {
+                if rest.len() != 2 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(TemporalParseError::Syntax);
+                }
+                (
+                    h_s.parse().map_err(|_| TemporalParseError::Syntax)?,
+                    rest.parse().map_err(|_| TemporalParseError::Syntax)?,
+                    0,
+                )
+            }
+        } else if tz.len() == 4 && tz.bytes().all(|b| b.is_ascii_digit()) {
+            (
+                tz[0..2].parse().map_err(|_| TemporalParseError::Syntax)?,
+                tz[2..4].parse().map_err(|_| TemporalParseError::Syntax)?,
+                0,
+            )
+        } else if (tz.len() == 1 || tz.len() == 2) && tz.bytes().all(|b| b.is_ascii_digit()) {
+            (tz.parse().map_err(|_| TemporalParseError::Syntax)?, 0, 0)
+        } else {
+            return Err(TemporalParseError::Syntax);
+        };
+        if !(0..=23).contains(&tzh) || !(0..=59).contains(&tzm) || !(0..=59).contains(&tzs) {
+            return Err(TemporalParseError::OutOfRange);
+        }
+        sign * (tzh * 3600 + tzm * 60 + tzs)
+    } else if let Some(off) = parse_named_tz_offset_secs(
+        tail,
+        local_ymd.0,
+        local_ymd.1,
+        local_ymd.2,
+        if is_2400 { 0 } else { h },
+        mi,
+        sec.min(59),
+    ) {
+        off
+    } else {
+        return Err(TemporalParseError::Syntax);
+    };
+    let extra_leap = if sec == 60 { 1i128 } else { 0 };
+    let days = days_from_civil_ct(y, mo, d) as i128;
+    let utc_secs = days * 86_400i128
+        + (h * 3600 + mi * 60 + sec.min(59) - tz_offset_secs) as i128
+        + extra_leap;
+    let utc_ns = utc_secs * 1_000_000_000i128 + frac_ns as i128;
+    Ok(ParsedTemporal::DateTime {
+        local_ymd,
+        utc_ns,
+        has_time: true,
+    })
+}
+
+fn is_valid_hms_interval_token(tok: &str) -> bool {
+    let s = tok.strip_prefix(['+', '-']).unwrap_or(tok);
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return false;
+    }
+    if parts[0].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if parts[0].parse::<u64>().is_err() {
+        return false;
+    }
+    if parts[1].is_empty()
+        || parts[1].len() > 2
+        || !parts[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(mm) = parts[1].parse::<u32>() else {
+        return false;
+    };
+    if mm > 59 {
+        return false;
+    }
+    if let Some(sec_part) = parts.get(2) {
+        let (sec_str, frac_opt) = match sec_part.split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (*sec_part, None),
+        };
+        if sec_str.is_empty()
+            || sec_str.len() > 2
+            || !sec_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let Ok(ss) = sec_str.parse::<u32>() else {
+            return false;
+        };
+        if ss > 59 {
+            return false;
+        }
+        if let Some(frac) = frac_opt
+            && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_iso8601_duration(raw: &str) -> bool {
+    let s = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    let Some(rest) = s.strip_prefix(['P', 'p']) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut in_time = false;
+    let mut saw_any = false;
+    let mut saw_time_part = false;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'T' | b't') {
+            if in_time {
+                return false;
+            }
+            in_time = true;
+            i += 1;
+            continue;
+        }
+        if matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let num_start = i;
+        let mut saw_dot = false;
+        let mut saw_digit = false;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                saw_digit = true;
+                i += 1;
+            } else if bytes[i] == b'.' && !saw_dot {
+                saw_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_digit || i == num_start || i >= bytes.len() {
+            return false;
+        }
+        let unit = bytes[i].to_ascii_uppercase();
+        let valid_unit = if in_time {
+            matches!(unit, b'H' | b'M' | b'S')
+        } else {
+            matches!(unit, b'Y' | b'M' | b'W' | b'D')
+        };
+        if !valid_unit {
+            return false;
+        }
+        saw_any = true;
+        if in_time {
+            saw_time_part = true;
+        }
+        i += 1;
+    }
+    saw_any && (!in_time || saw_time_part)
+}
+
+fn is_valid_interval_number(tok: &str) -> bool {
+    let s = tok.strip_prefix(['+', '-']).unwrap_or(tok);
+    if s.is_empty() {
+        return false;
+    }
+    let mut saw_dot = false;
+    let mut saw_digit = false;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            saw_digit = true;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_digit && tok.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn is_valid_interval_unit(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "nanosecond"
+            | "nanoseconds"
+            | "ns"
+            | "nsec"
+            | "nsecs"
+            | "microsecond"
+            | "microseconds"
+            | "us"
+            | "usec"
+            | "usecs"
+            | "millisecond"
+            | "milliseconds"
+            | "ms"
+            | "msec"
+            | "msecs"
+            | "second"
+            | "seconds"
+            | "sec"
+            | "secs"
+            | "s"
+            | "minute"
+            | "minutes"
+            | "min"
+            | "mins"
+            | "m"
+            | "hour"
+            | "hours"
+            | "hr"
+            | "hrs"
+            | "h"
+            | "day"
+            | "days"
+            | "d"
+            | "week"
+            | "weeks"
+            | "w"
+            | "month"
+            | "months"
+            | "mon"
+            | "mons"
+            | "quarter"
+            | "quarters"
+            | "q"
+            | "year"
+            | "years"
+            | "yr"
+            | "yrs"
+            | "y"
+            | "decade"
+            | "decades"
+            | "century"
+            | "centuries"
+            | "millennium"
+            | "millennia"
+    )
+}
+
+/// Strictly validate SQL / PostgreSQL / ISO-8601 interval strings (e.g. `'1 day'`, `'-2 hours'`,
+/// `'1 year 2 months 3 days 04:05:06'`, `'01:30:00'`, `'PT1H30M'`, `'1 day ago'`).
+/// Rejects malformed text such as `'not-an-interval'`, `''`, `'10 bananas'`, or `'12:99:00'`.
+pub(crate) fn is_valid_interval_str(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || !s.is_ascii() {
+        return false;
+    }
+    if is_valid_hms_interval_token(s) {
+        return true;
+    }
+    if s.starts_with(['P', 'p'])
+        || (s.starts_with(['+', '-'])
+            && s.as_bytes()
+                .get(1)
+                .is_some_and(|b| matches!(b, b'P' | b'p')))
+    {
+        return is_valid_iso8601_duration(s);
+    }
+    let mut tokens: Vec<&str> = s.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens
+        .last()
+        .is_some_and(|t| t.eq_ignore_ascii_case("ago"))
+    {
+        tokens.pop();
+        if tokens.is_empty() {
+            return false;
+        }
+    }
+    let mut i = 0usize;
+    let mut saw_component = false;
+    while i < tokens.len() {
+        let tok = tokens[i].trim_end_matches(',');
+        if tok.contains(':') && is_valid_hms_interval_token(tok) {
+            saw_component = true;
+            i += 1;
+            continue;
+        }
+        if is_valid_interval_number(tok) {
+            let Some(unit_raw) = tokens.get(i + 1) else {
+                return false;
+            };
+            let unit = unit_raw.trim_end_matches(',');
+            if !is_valid_interval_unit(unit) {
+                return false;
+            }
+            saw_component = true;
+            i += 2;
+            continue;
+        }
+        return false;
+    }
+    saw_component
+}
+
+/// Format a UTC Unix timestamp in nanoseconds as a canonical ISO-8601 UTC string with
+/// microsecond precision (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
+pub(crate) fn format_utc_ns_iso_micros(utc_ns: i128) -> String {
+    let total_micros = utc_ns.div_euclid(1_000);
+    let total_secs = total_micros.div_euclid(1_000_000);
+    let rem_micros = total_micros.rem_euclid(1_000_000) as u32;
+    let days = total_secs.div_euclid(86_400) as i64;
+    let sod = total_secs.rem_euclid(86_400) as u32;
+    let (y, m, d) = civil_from_days_ct(days);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{rem_micros:06}Z")
+}
+
+/// Validate a value written into a temporal column (by SQL type name string) for leader and
+/// coordinator schema pre-checks. Wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`,
+/// `'yesterday'`) are accepted as valid temporal syntax here because the leader materializes them
+/// into concrete ISO dates/timestamps before proposing into the Raft log (matching `now()`).
+pub(crate) fn validate_temporal_value_for_type_name(
+    col_name: &str,
+    col_type: &str,
+    val: &JsonValue,
+) -> Result<()> {
+    let mut dummy_now = Some(0i128);
+    validate_and_normalize_temporal_value_for_type_name_at(
+        col_name,
+        col_type,
+        val,
+        true,
+        &mut dummy_now,
+    )
+    .map(|_| ())
+}
+
+/// Validate and optionally normalize a value written into a temporal column (by SQL type name
+/// string) for both ClickHouse-style custom tables and PostgreSQL-style relational `UserTable`s.
+///
+/// - When `allow_wall_clock_resolve` is `true` (direct non-replicated writes and single-node
+///   migrations), PostgreSQL wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`, `'yesterday'`)
+///   are resolved using a single statement-level timestamp (`stmt_now_ns`) into concrete ISO
+///   date/timestamp strings so stored rows never drift on reads.
+/// - When `allow_wall_clock_resolve` is `false` (genuine Multi-Raft apply), un-materialized
+///   wall-clock keywords are refused deterministically with
+///   [`crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG`].
+/// - Basic-ISO 8-digit dates (`'YYYYMMDD'`, e.g. `'20240115'`) on `Date`/`Date32` columns are
+///   normalized to `'YYYY-MM-DD'` so downstream integer coercion never treats them as epoch days.
+pub(crate) fn validate_and_normalize_temporal_value_for_type_name_at(
+    col_name: &str,
+    col_type: &str,
+    val: &JsonValue,
+    allow_wall_clock_resolve: bool,
+    stmt_now_ns: &mut Option<i128>,
+) -> Result<Option<JsonValue>> {
+    if matches!(val, JsonValue::Null) {
+        return Ok(None);
+    }
+    let mut ty = col_type.trim();
+    while let Some(inner) = ty
+        .strip_prefix("Nullable(")
+        .or_else(|| ty.strip_prefix("nullable("))
+        .or_else(|| ty.strip_prefix("LowCardinality("))
+        .or_else(|| ty.strip_prefix("lowcardinality("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ty = inner.trim();
+    }
+    let low = ty.to_ascii_lowercase();
+    if matches!(low.as_str(), "date" | "date32") {
+        match val {
+            JsonValue::Int(_) => Ok(None),
+            JsonValue::Float(f) if f.is_finite() => Ok(None),
+            JsonValue::String(s) => match parse_strict_temporal_detailed(s) {
+                Ok(ParsedTemporal::RelativeKeyword(kw)) => {
+                    if !allow_wall_clock_resolve {
+                        return Err(DbError::InvalidArgument(
+                            crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                        ));
+                    }
+                    let now_ns = *stmt_now_ns.get_or_insert_with(current_utc_nanos_ct);
+                    let ((y, m, d), _) = kw.resolve_at(now_ns);
+                    Ok(Some(JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))))
+                }
+                Ok(ParsedTemporal::DateTime {
+                    local_ymd: (y, m, d),
+                    ..
+                }) => {
+                    let tr = s.trim();
+                    let is_basic_iso8 = tr.len() == 8 && tr.bytes().all(|b| b.is_ascii_digit());
+                    if is_basic_iso8
+                        || tr.eq_ignore_ascii_case("epoch")
+                        || tr.eq_ignore_ascii_case("allballs")
+                    {
+                        Ok(Some(JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(ParsedTemporal::Infinity(_)) => Ok(None),
+                Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
+                    "column '{col_name}' of type {col_type}: date/time field value out of range: '{s}'"
+                ))),
+                Err(TemporalParseError::Syntax) => Err(DbError::InvalidArgument(format!(
+                    "column '{col_name}' of type {col_type}: invalid input syntax for type date: '{s}'"
+                ))),
+            },
+            _ => Err(DbError::InvalidArgument(format!(
+                "column '{col_name}' of type {col_type}: invalid input syntax for type date"
+            ))),
+        }
+    } else if matches!(
+        low.as_str(),
+        "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp without time zone"
+            | "datetime"
+    ) || low.starts_with("timestamp(")
+        || low.starts_with("timestamptz(")
+        || low.starts_with("datetime(")
+        || low.starts_with("datetime64")
+    {
+        match val {
+            JsonValue::Int(_) => Ok(None),
+            JsonValue::Float(f) if f.is_finite() => Ok(None),
+            JsonValue::String(s) => {
+                // ClickHouse accepts signed integer Unix-epoch strings into DateTime / DateTime64.
+                if s.trim().parse::<i64>().is_ok() {
+                    return Ok(None);
+                }
+                match parse_strict_temporal_detailed(s) {
+                    Ok(ParsedTemporal::RelativeKeyword(kw)) => {
+                        if !allow_wall_clock_resolve {
+                            return Err(DbError::InvalidArgument(
+                                crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                            ));
+                        }
+                        let now_ns = *stmt_now_ns.get_or_insert_with(current_utc_nanos_ct);
+                        let (_, utc_ns) = kw.resolve_at(now_ns);
+                        Ok(Some(JsonValue::String(format_utc_ns_iso_micros(utc_ns))))
+                    }
+                    Ok(ParsedTemporal::DateTime { utc_ns, .. }) => {
+                        if s.trim().eq_ignore_ascii_case("allballs") {
+                            Ok(Some(JsonValue::String(format_utc_ns_iso_micros(utc_ns))))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Ok(ParsedTemporal::Infinity(_)) => Ok(None),
+                    Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
+                        "column '{col_name}' of type {col_type}: date/time field value out of range: '{s}'"
+                    ))),
+                    Err(TemporalParseError::Syntax) => Err(DbError::InvalidArgument(format!(
+                        "column '{col_name}' of type {col_type}: invalid input syntax for type timestamp: '{s}'"
+                    ))),
+                }
+            }
+            _ => Err(DbError::InvalidArgument(format!(
+                "column '{col_name}' of type {col_type}: invalid input syntax for type timestamp"
+            ))),
+        }
+    } else if low == "interval" || low.starts_with("interval ") || low.starts_with("interval(") {
+        match val {
+            JsonValue::String(s) if is_valid_interval_str(s) => Ok(None),
+            JsonValue::String(s) => Err(DbError::InvalidArgument(format!(
+                "column '{col_name}' of type {col_type}: invalid input syntax for type interval: '{s}'"
+            ))),
+            _ => Err(DbError::InvalidArgument(format!(
+                "column '{col_name}' of type {col_type}: invalid input syntax for type interval"
+            ))),
+        }
+    } else {
+        Ok(None)
+    }
 }
 
 /// Fast exact UTC nanosecond parser with 16-byte `YYYY-MM-DD<sep>HH:MM` minute prefix cache.
@@ -106675,6 +108098,10 @@ fn coerce_custom_rows_for_schema(
     let check_container_text = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    let check_temporal_values = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+    );
+    let mut stmt_now_ns: Option<i128> = None;
     let fill_omitted_type_defaults = !crate::cluster::apply_level::replicated_apply_below(
         crate::cluster::apply_level::LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS,
     );
@@ -106688,7 +108115,20 @@ fn coerce_custom_rows_for_schema(
                 if check_container_text {
                     col.reject_undecodable_container_text(existing)?;
                 }
-                let coerced = col.prepare_insert_value(existing)?;
+                let normalized_temporal;
+                let effective = if check_temporal_values {
+                    if let Some(norm) =
+                        col.validate_and_normalize_temporal_value_at(existing, &mut stmt_now_ns)?
+                    {
+                        normalized_temporal = norm;
+                        &normalized_temporal
+                    } else {
+                        existing
+                    }
+                } else {
+                    existing
+                };
+                let coerced = col.prepare_insert_value(effective)?;
                 row.insert(col.name.clone(), coerced);
             } else if let Some(ref expr) = col.default_expr {
                 let raw = eval_default_expr(expr);
@@ -106876,7 +108316,8 @@ fn update_strict_container_text_follows_the_entry_apply_level() {
             ("id".into(), JsonValue::Int(id)),
             ("vals".into(), JsonValue::String(vals.into())),
         ]);
-        normalize_mutated_row(&mut row, &original, &schema, &declared)
+        let mut stmt_now_ns = None;
+        normalize_mutated_row(&mut row, &original, &schema, &declared, &mut stmt_now_ns)
     };
     // `vals` changed to other undecodable text, or left as stored while `id` changed.
     let changed = || update(1, "[3,4");
@@ -109014,7 +110455,7 @@ mod tests {
 
         // 2013-07-14 20:38:47 UTC = 1_373_834_327 (minute = 38, minute_ns = 1_373_834_280_000_000_000)
         // 2013-07-14 20:39:10 UTC = 1_373_834_350 (minute = 39, minute_ns = 1_373_834_340_000_000_000)
-        let batch = vec![
+        let valid_batch = vec![
             make_row(
                 62,
                 1001,
@@ -109063,20 +110504,34 @@ mod tests {
                 "https://example.org/b",
                 Some("not_a_url"),
             ),
-            make_row(
-                99,
-                1003,
-                700,
-                1_373_834_355,
-                "2013-07-14 20:39:99", // malformed -> NULL minute!
-                0,
-                0,
-                "other",
-                "https://other.org/c",
-                None,
-            ),
         ];
-        store.insert_rows("hits_keys", batch).unwrap();
+        let legacy_malformed_row = make_row(
+            99,
+            1003,
+            700,
+            1_373_834_355,
+            "2013-07-14 20:39:99", // malformed -> NULL minute!
+            0,
+            0,
+            "other",
+            "https://other.org/c",
+            None,
+        );
+        store.insert_rows("hits_keys", valid_batch).unwrap();
+        // Direct strict insert into DateTime64(6) refuses the malformed second `:99`, while a
+        // legacy level-1 row stored in the DateTime64(6) column still hashes to the NULL minute.
+        assert!(
+            store
+                .insert_rows("hits_keys", vec![legacy_malformed_row.clone()])
+                .is_err(),
+            "strict DateTime64(6) insert must refuse malformed '2013-07-14 20:39:99'"
+        );
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            store
+                .insert_rows("hits_keys", vec![legacy_malformed_row])
+                .unwrap();
+        }
         store.flush_table("hits_keys").unwrap();
 
         // Q18: (UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase), COUNT(*) + Top-K
@@ -109309,6 +110764,115 @@ mod tests {
         assert_eq!(q42_smap.get(&None), Some(&1));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_iana_tzdb_parses_all_zones_and_resolves_deterministically() {
+        let db = embedded_iana_tzdb();
+        assert_eq!(
+            db.by_name.len(),
+            597,
+            "all 597 IANA zone names must be compiled in (zero host tzdata dependency)"
+        );
+        assert_eq!(db.zones.len(), 344, "all 344 unique slim zones must parse");
+        for (idx, z) in db.zones.iter().enumerate() {
+            assert!(
+                z.posix_footer.is_some(),
+                "zone {idx} must have a parsed POSIX footer for future years"
+            );
+        }
+        // Historical + future DST checks across diverse IANA rules (Windows/host-independent).
+        assert_eq!(
+            parse_named_tz_offset_secs("Europe/Paris", 2024, 1, 15, 10, 0, 0),
+            Some(3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("europe/paris", 2050, 7, 15, 10, 0, 0),
+            Some(7200)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("Asia/Dubai", 2024, 1, 15, 10, 0, 0),
+            Some(4 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("America/Sao_Paulo", 2024, 1, 15, 10, 0, 0),
+            Some(-3 * 3600)
+        );
+        // 2005 (pre-2007 US DST rule: March 20 is EST = -5h) vs 2024 (March 20 is EDT = -4h).
+        assert_eq!(
+            parse_named_tz_offset_secs("America/New_York", 2005, 3, 20, 12, 0, 0),
+            Some(-5 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("America/New_York", 2024, 3, 20, 12, 0, 0),
+            Some(-4 * 3600)
+        );
+        // America/Mexico_City abolished DST in Oct 2022.
+        assert_eq!(
+            parse_named_tz_offset_secs("America/Mexico_City", 2022, 7, 15, 12, 0, 0),
+            Some(-5 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("America/Mexico_City", 2024, 7, 15, 12, 0, 0),
+            Some(-6 * 3600)
+        );
+        // Half-hour / 45-minute / unusual transition-hour POSIX rules.
+        assert_eq!(
+            parse_named_tz_offset_secs("Australia/Lord_Howe", 2025, 1, 15, 12, 0, 0),
+            Some(11 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("Australia/Lord_Howe", 2025, 7, 15, 12, 0, 0),
+            Some(10 * 3600 + 1800)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("Pacific/Chatham", 2025, 1, 15, 12, 0, 0),
+            Some(13 * 3600 + 2700)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("Europe/Dublin", 2025, 7, 15, 12, 0, 0),
+            Some(3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("EST5EDT", 2024, 7, 15, 12, 0, 0),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("IST", 2024, 1, 15, 12, 0, 0),
+            Some(2 * 3600)
+        );
+        // Unknown zone must be rejected (SQLSTATE 22007), never mapped to UTC.
+        assert_eq!(
+            parse_named_tz_offset_secs("Europe/Nowhere", 2024, 1, 15, 10, 0, 0),
+            None
+        );
+        assert_eq!(
+            parse_strict_temporal_detailed("2024-01-15 10:00:00 Europe/Nowhere"),
+            Err(TemporalParseError::Syntax)
+        );
+        // Relative keywords parse purely without calling wall clock.
+        assert_eq!(
+            parse_strict_temporal_detailed("now"),
+            Ok(ParsedTemporal::RelativeKeyword(RelativeTemporalKeyword::Now))
+        );
+        assert_eq!(
+            parse_strict_temporal_detailed("TODAY"),
+            Ok(ParsedTemporal::RelativeKeyword(
+                RelativeTemporalKeyword::Today
+            ))
+        );
+        assert_eq!(
+            parse_strict_temporal_detailed("tomorrow"),
+            Ok(ParsedTemporal::RelativeKeyword(
+                RelativeTemporalKeyword::Tomorrow
+            ))
+        );
+        assert_eq!(
+            parse_strict_temporal_detailed("yesterday"),
+            Ok(ParsedTemporal::RelativeKeyword(
+                RelativeTemporalKeyword::Yesterday
+            ))
+        );
     }
 
     #[test]
@@ -118599,8 +120163,9 @@ fn tra283_record_seq(record: &str) -> u64 {
 /// `catalog_seq` of `data_dir`'s `catalog.json`.
 #[cfg(test)]
 fn tra283_catalog_seq(data_dir: &Path, kr: Option<&KeyRing>) -> u64 {
-    let raw = fs::read(data_dir.join("custom_tables").join("catalog.json")).unwrap();
-    decode_catalog_root(&raw, kr)
+    let catalog_path = data_dir.join("custom_tables").join("catalog.json");
+    let raw = fs::read(&catalog_path).unwrap();
+    decode_catalog_root(&catalog_path, &raw, kr)
         .unwrap()
         .get("catalog_seq")
         .and_then(JsonValue::as_u64)

@@ -171,6 +171,8 @@ mod eval_purge_versions;
 mod exact_rank_selection;
 #[path = "flat_boolean_filters.rs"]
 mod flat_boolean_filters;
+#[path = "e2e_unversioned_span_rewrites_and_temporal_pgwire.rs"]
+mod e2e_unversioned_span_rewrites_and_temporal_pgwire;
 #[path = "function_inventory.rs"]
 mod function_inventory;
 #[path = "group_by_attr_agg_memory_budget.rs"]

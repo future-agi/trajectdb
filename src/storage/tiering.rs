@@ -499,10 +499,16 @@ impl TierManager {
         let mut tape_hashes = BTreeMap::new();
 
         if manifest_path.exists() {
-            let txt = fs::read_to_string(&manifest_path)?;
+            let txt = fs::read_to_string(&manifest_path).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt TIER_MANIFEST.json at '{}' (refusing silent reset to default policy): {e}; restore from backup or inspect/repair the manifest file before restarting",
+                    manifest_path.display()
+                ))
+            })?;
             let v = json::parse(&txt).map_err(|e| {
                 DbError::Corruption(format!(
-                    "corrupt TIER_MANIFEST.json (refusing silent reset to default policy): {e}"
+                    "corrupt TIER_MANIFEST.json at '{}' (refusing silent reset to default policy): {e}; restore from backup or inspect/repair the manifest file before restarting",
+                    manifest_path.display()
                 ))
             })?;
             if let Some(p) = v.get("policy") {

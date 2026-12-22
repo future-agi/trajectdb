@@ -1225,6 +1225,7 @@ struct LazyCatalogInner {
     file: File,
     file_len: u64,
     headers: BTreeMap<u64, SegmentHotHeader>,
+    dead_records: u64,
 }
 
 /// Disk-backed segment catalog (`catalog.zidx`) that keeps ONLY 48-byte hot headers in RAM
@@ -1238,6 +1239,46 @@ pub struct LazySegmentCatalog {
     misses: AtomicU64,
 }
 
+type CatalogFaultMap = Mutex<HashMap<PathBuf, Arc<AtomicU64>>>;
+static CATALOG_COMPACT_FAULT_PATHS: std::sync::OnceLock<CatalogFaultMap> =
+    std::sync::OnceLock::new();
+
+/// Test hook: arm or disarm an injected compaction failure for a specific `catalog.zidx` path.
+/// Scoped by path so parallel tests never interfere with each other. Returns the fault-hit
+/// counter for that path when armed.
+#[doc(hidden)]
+pub fn set_catalog_compact_fail_for_test_path(
+    zidx_path: &Path,
+    fail: bool,
+) -> Option<Arc<AtomicU64>> {
+    let map = CATALOG_COMPACT_FAULT_PATHS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().ok()?;
+    let key = zidx_path.to_path_buf();
+    if fail {
+        let counter = g
+            .entry(key)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        Some(counter)
+    } else {
+        g.remove(&key);
+        None
+    }
+}
+
+fn check_catalog_compact_fault_for_test(zidx_path: &Path) -> bool {
+    let Some(map) = CATALOG_COMPACT_FAULT_PATHS.get() else {
+        return false;
+    };
+    if let Ok(g) = map.lock()
+        && let Some(counter) = g.get(zidx_path)
+    {
+        counter.fetch_add(1, AtomicOrdering::Relaxed);
+        return true;
+    }
+    false
+}
+
 impl LazySegmentCatalog {
     /// Open or create `<dir>/catalog.zidx` with LRU cache strictly capped at `max_cached_zonemaps`.
     pub fn open(dir: impl AsRef<Path>, max_cached_zonemaps: usize) -> Result<Self> {
@@ -1246,6 +1287,7 @@ impl LazySegmentCatalog {
         let path = dir.join("catalog.zidx");
 
         let mut headers = BTreeMap::new();
+        let mut dead_records = 0u64;
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1327,21 +1369,27 @@ impl LazySegmentCatalog {
 
                 if tag == ZIDX_TAG_PUT {
                     let payload_crc = crc32c(&scratch[ZIDX_REC_HEADER_LEN..body_end]);
-                    headers.insert(
-                        seg_id,
-                        SegmentHotHeader {
+                    if headers
+                        .insert(
                             seg_id,
-                            min_ts,
-                            max_ts,
-                            disk_offset: pos + ZIDX_REC_HEADER_LEN as u64,
-                            row_count,
-                            disk_len: payload_len as u32,
-                            payload_crc,
-                            flags: 1,
-                        },
-                    );
+                            SegmentHotHeader {
+                                seg_id,
+                                min_ts,
+                                max_ts,
+                                disk_offset: pos + ZIDX_REC_HEADER_LEN as u64,
+                                row_count,
+                                disk_len: payload_len as u32,
+                                payload_crc,
+                                flags: 1,
+                            },
+                        )
+                        .is_some()
+                    {
+                        dead_records = dead_records.saturating_add(1);
+                    }
                 } else {
                     headers.remove(&seg_id);
+                    dead_records = dead_records.saturating_add(1);
                 }
 
                 pos = rec_end;
@@ -1363,6 +1411,7 @@ impl LazySegmentCatalog {
                 file,
                 file_len,
                 headers,
+                dead_records,
             }),
             cache: Mutex::new(ZonemapLru::new(max_cached_zonemaps)),
             hits: AtomicU64::new(0),
@@ -1410,19 +1459,24 @@ impl LazySegmentCatalog {
             }
             let payload_offset = orig_len + ZIDX_REC_HEADER_LEN as u64;
             g.file_len = orig_len + rec.len() as u64;
-            g.headers.insert(
-                zonemap.segment_id,
-                SegmentHotHeader {
-                    seg_id: zonemap.segment_id,
-                    min_ts: zonemap.min_start_ns,
-                    max_ts: zonemap.max_start_ns,
-                    disk_offset: payload_offset,
-                    row_count: zonemap.row_count,
-                    disk_len: payload_len,
-                    payload_crc,
-                    flags: 1,
-                },
-            );
+            if g.headers
+                .insert(
+                    zonemap.segment_id,
+                    SegmentHotHeader {
+                        seg_id: zonemap.segment_id,
+                        min_ts: zonemap.min_start_ns,
+                        max_ts: zonemap.max_start_ns,
+                        disk_offset: payload_offset,
+                        row_count: zonemap.row_count,
+                        disk_len: payload_len,
+                        payload_crc,
+                        flags: 1,
+                    },
+                )
+                .is_some()
+            {
+                g.dead_records = g.dead_records.saturating_add(1);
+            }
         }
 
         if let Ok(mut cache) = self.cache.lock() {
@@ -1457,6 +1511,7 @@ impl LazySegmentCatalog {
             }
             g.file_len = orig_len + rec.len() as u64;
             g.headers.remove(&seg_id);
+            g.dead_records = g.dead_records.saturating_add(1);
             had
         };
         if let Ok(mut cache) = self.cache.lock() {
@@ -1573,6 +1628,11 @@ impl LazySegmentCatalog {
 
     /// Atomically compact `catalog.zidx` (reclaiming deleted/overwritten zonemap records).
     pub fn compact(&self) -> Result<()> {
+        if check_catalog_compact_fault_for_test(&self.path) {
+            return Err(DbError::Io(std::io::Error::other(
+                "injected catalog.zidx compaction failure",
+            )));
+        }
         let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
         let tmp_path = self.dir.join(format!(
             "catalog.zidx.tmp.{}.{seq}",
@@ -1647,7 +1707,61 @@ impl LazySegmentCatalog {
         g.file = reopened;
         g.file_len = new_len;
         g.headers = new_headers;
+        g.dead_records = 0;
         Ok(())
+    }
+
+    /// Compact `catalog.zidx` if any removed or overwritten historical zonemap records exist,
+    /// ensuring retired segment metadata cannot linger on disk after erasure or compaction.
+    pub fn compact_if_dead(&self) -> Result<bool> {
+        let has_dead = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            g.dead_records > 0
+        };
+        if has_dead {
+            self.compact()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Reconcile `catalog.zidx` against `live_ids`: drop any stale segment headers not in
+    /// `live_ids` and atomically rewrite `catalog.zidx` whenever stale or dead records exist.
+    pub fn retain_segments(&self, live_ids: &std::collections::HashSet<u64>) -> Result<bool> {
+        let mut stale: Vec<u64> = Vec::new();
+        let needs_compact = {
+            let mut g = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for &seg_id in g.headers.keys() {
+                if !live_ids.contains(&seg_id) {
+                    stale.push(seg_id);
+                }
+            }
+            for &seg_id in &stale {
+                g.headers.remove(&seg_id);
+                g.dead_records = g.dead_records.saturating_add(1);
+            }
+            g.dead_records > 0
+        };
+        if !stale.is_empty()
+            && let Ok(mut cache) = self.cache.lock()
+        {
+            for seg_id in stale {
+                cache.remove(seg_id);
+            }
+        }
+        if needs_compact {
+            self.compact()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 

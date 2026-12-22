@@ -1,7 +1,7 @@
 //! Immutable Columnar Analytical Segment Store (`.tseg`) with Zonemaps, Bloom Filters,
 //! Column Projection, Atomic Manifest Commits, and Size-Tiered Compaction.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -251,6 +251,18 @@ fn is_valid_manifest_filename(fname: &str) -> bool {
 /// Strictly parse `segments/MANIFEST` (verifying `checksum_blake3=` when present and rejecting
 /// ANY unknown or malformed non-empty line fail-closed with `DbError::Corruption`).
 pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegmentsManifest> {
+    if content.trim().is_empty() {
+        return Err(DbError::Corruption(
+            "corrupt empty segments/MANIFEST: refusing to open store as empty; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
+    }
+    if !content.ends_with('\n') {
+        return Err(DbError::Corruption(
+            "corrupt truncated segments/MANIFEST: missing trailing newline; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
+    }
     let (body, has_valid_checksum) =
         verify_and_strip_manifest_checksum(content, "segments/MANIFEST")?;
     let mut parsed = ParsedSegmentsManifest {
@@ -258,6 +270,8 @@ pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegm
         has_valid_checksum,
         ..ParsedSegmentsManifest::default()
     };
+    let mut saw_flushed_lsn = false;
+    let mut saw_next_seg = false;
     for (idx, raw_line) in body.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -270,12 +284,19 @@ pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegm
                     "segments/MANIFEST line {line_no}: invalid flushed_lsn {rest:?}: {e}"
                 ))
             })?;
+            saw_flushed_lsn = true;
         } else if let Some(rest) = line.strip_prefix("next_seg=") {
             parsed.next_segment_id = rest.parse::<u64>().map_err(|e| {
                 DbError::Corruption(format!(
                     "segments/MANIFEST line {line_no}: invalid next_seg {rest:?}: {e}"
                 ))
             })?;
+            if parsed.next_segment_id == 0 {
+                return Err(DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: next_seg must be >= 1"
+                )));
+            }
+            saw_next_seg = true;
         } else if let Some(fname) = line.strip_prefix("seg=") {
             if !is_valid_manifest_filename(fname) {
                 return Err(DbError::Corruption(format!(
@@ -338,6 +359,12 @@ pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegm
                 "segments/MANIFEST line {line_no}: unrecognized or malformed entry {line:?}"
             )));
         }
+    }
+    if !saw_flushed_lsn || !saw_next_seg {
+        return Err(DbError::Corruption(
+            "corrupt truncated segments/MANIFEST: missing required flushed_lsn= or next_seg= header; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
     }
     Ok(parsed)
 }
@@ -682,6 +709,11 @@ pub struct SegmentZoneMap {
     /// Defaults to `false` on segments without TLV tag 11. Text filters that can match input
     /// text are not pruned through the payload Bloom of such segments.
     pub payload_bloom_effective_text: bool,
+    /// `true` if this segment may contain duplicate `(trace_id, span_id)` pairs internally.
+    /// Computed exactly at segment write time (`false` when all rows in this segment have
+    /// distinct `(trace_id, span_id)` pairs). Defaults to `true` on legacy segments without
+    /// TLV tag 12.
+    pub may_have_duplicate_span_ids: bool,
 }
 
 /// Returns `true` if `s` contains any non-ASCII character whose Unicode uppercase mapping expands
@@ -772,6 +804,10 @@ const LEGACY_USER_INDEX_TAG: u8 = 8;
 /// Zonemap TLV tag of [`SegmentZoneMap::payload_bloom_effective_text`] (one byte). Readers that
 /// predate it skip it, like any unknown tag.
 const PAYLOAD_EFFECTIVE_TEXT_TAG: u8 = 11;
+
+/// Zonemap TLV tag of [`SegmentZoneMap::may_have_duplicate_span_ids`] (one byte). Readers that
+/// predate it skip it, like any unknown tag.
+const MAY_HAVE_DUP_SPAN_IDS_TAG: u8 = 12;
 
 #[derive(Clone)]
 enum LegacyUserIndex {
@@ -1044,6 +1080,9 @@ impl SegmentZoneMap {
             &[u8::from(self.has_upper_case_expansion), UPPER_FLAG_COVERS_OFFLOADED],
             &mut out,
         );
+        // Written before tag 11 and tag 10, which stay the last two TLVs.
+        out.push(MAY_HAVE_DUP_SPAN_IDS_TAG);
+        write_bytes(&[u8::from(self.may_have_duplicate_span_ids)], &mut out);
         // Written before tag 10, which stays the last TLV.
         out.push(PAYLOAD_EFFECTIVE_TEXT_TAG);
         write_bytes(&[u8::from(self.payload_bloom_effective_text)], &mut out);
@@ -1101,6 +1140,7 @@ impl SegmentZoneMap {
         let mut has_upper_case_expansion = true;
         let mut unicode_folded_blooms = false;
         let mut payload_bloom_effective_text = false;
+        let mut may_have_duplicate_span_ids = true;
         while pos < data.len() {
             let tag = data[pos];
             pos += 1;
@@ -1145,6 +1185,10 @@ impl SegmentZoneMap {
                 PAYLOAD_EFFECTIVE_TEXT_TAG => {
                     let bytes = read_bytes(data, &mut pos)?;
                     payload_bloom_effective_text = bytes.first().copied().unwrap_or(0) != 0;
+                }
+                MAY_HAVE_DUP_SPAN_IDS_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    may_have_duplicate_span_ids = bytes.first().copied().unwrap_or(1) != 0;
                 }
                 0 => break,
                 _ => {
@@ -1192,6 +1236,7 @@ impl SegmentZoneMap {
             has_upper_case_expansion,
             unicode_folded_blooms,
             payload_bloom_effective_text,
+            may_have_duplicate_span_ids,
         };
         Ok((zonemap, legacy_users))
     }
@@ -2150,8 +2195,23 @@ impl ColumnarSegment {
 
         // Trace index (trace_id -> (start_row, count))
         let mut trace_row_ranges: BTreeMap<TraceId, (u32, u32)> = BTreeMap::new();
+        // Because `sorted` groups all rows of each `trace_id` contiguously, tracking seen
+        // `span_id`s for the current `trace_id` detects intra-segment duplicates in O(n) time
+        // and O(spans-per-trace) memory.
+        let mut may_have_duplicate_span_ids = false;
+        let mut cur_dup_trace: Option<TraceId> = None;
+        let mut cur_dup_spans: HashSet<SpanId> = HashSet::new();
 
         for (idx, s) in sorted.iter().enumerate() {
+            if !may_have_duplicate_span_ids {
+                if cur_dup_trace != Some(s.trace_id) {
+                    cur_dup_trace = Some(s.trace_id);
+                    cur_dup_spans.clear();
+                    cur_dup_spans.insert(s.span_id);
+                } else if !cur_dup_spans.insert(s.span_id) {
+                    may_have_duplicate_span_ids = true;
+                }
+            }
             span_bloom.insert(&s.span_id.0);
             for field in [
                 s.name.as_str(),
@@ -2590,6 +2650,7 @@ impl ColumnarSegment {
             has_upper_case_expansion,
             unicode_folded_blooms: true,
             payload_bloom_effective_text: true,
+            may_have_duplicate_span_ids,
         };
 
         // Encode trace index section + pre-computed O(1) `trace_id_hll` sketch (~6 KiB LZ4) so
@@ -6480,6 +6541,7 @@ fn segment_to_catalog_input(
 /// Phase 2 uploads `.tseg` + `.tidx` files to `ObjectStore` in parallel and commits CAS manifest!
 pub struct OffLockColumnarPublishPlan {
     pub(crate) raft_publish: Option<(crate::storage::compactor::RaftCheckpoint, bool)>,
+    pub(crate) span_dedup_needed: Option<bool>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     flushed_lsn: u64,
@@ -6514,6 +6576,7 @@ impl OffLockColumnarPublishPlan {
 
         let mut catalog = ManifestCatalog::new(self.store.clone(), &self.prefix);
         catalog.raft_publish = self.raft_publish;
+        catalog.span_dedup_needed = self.span_dedup_needed;
         if !self.staged.is_empty() {
             let upload_res: Result<()> = if self.staged.len() == 1 {
                 let item = &self.staged[0];
@@ -6797,7 +6860,12 @@ impl ColumnarStore {
         let mut manifest_has_checksum = false;
 
         if manifest_path.exists() {
-            let content = fs::read_to_string(&manifest_path)?;
+            let content = fs::read_to_string(&manifest_path).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt segments MANIFEST at '{}': {e}; restore from backup or inspect segment files before restarting",
+                    manifest_path.display()
+                ))
+            })?;
             let parsed = parse_segments_manifest_strict(&content)?;
             flushed_lsn = parsed.flushed_lsn;
             next_segment_id = parsed.next_segment_id;
@@ -6809,6 +6877,24 @@ impl ColumnarStore {
             pending_cold_purge_traces = parsed.pending_cold_purge_traces;
             legacy_manifest_deferred = parsed.legacy_manifest_deferred;
             manifest_has_checksum = parsed.has_valid_checksum;
+            // For pre-checksum legacy manifests (where crash-leftover sweeping is inactive),
+            // scan existing segment files on disk so we never reuse an existing segment ID and
+            // detect truncated legacy manifests that lost all segment entries.
+            if !manifest_has_checksum {
+                let max_disk_seg_id = max_seg_id_on_disk(&dir);
+                if local_seg_fnames.is_empty() && pending_cold.is_empty() && max_disk_seg_id > 0 {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt truncated segments MANIFEST at '{}': lists no segments while seg_*.tseg files exist on disk (max id {max_disk_seg_id}); restore from backup or inspect segment files before restarting",
+                        manifest_path.display()
+                    )));
+                }
+                next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
+            }
+        } else {
+            let max_disk_seg_id = max_seg_id_on_disk(&dir);
+            if max_disk_seg_id > 0 {
+                next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
+            }
         }
         // A key whose delete has started is no longer held.
         held_remote_deletes.retain(|k| !pending_remote_deletes.contains(k));
@@ -6832,6 +6918,9 @@ impl ColumnarStore {
                 max_cached_zonemaps.max(1),
             )?))
         } else {
+            if !read_only {
+                let _ = fs::remove_file(dir.join("catalog.zidx"));
+            }
             None
         };
 
@@ -6910,8 +6999,28 @@ impl ColumnarStore {
             }
             segments.push(Arc::new(seg));
         }
-        if catalog_dirty && let Some(ref cat) = lazy_catalog {
-            let _ = cat.sync();
+        if let Some(ref cat) = lazy_catalog {
+            if !read_only {
+                let compact_res = if pending_cold.is_empty() {
+                    let live_ids: HashSet<u64> =
+                        segments.iter().map(|s| s.zonemap.segment_id).collect();
+                    cat.retain_segments(&live_ids)
+                } else {
+                    cat.compact_if_dead()
+                };
+                let compacted = match compact_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[WARN] catalog.zidx compaction skipped on open: {e}");
+                        false
+                    }
+                };
+                if catalog_dirty && !compacted {
+                    let _ = cat.sync();
+                }
+            } else if catalog_dirty {
+                let _ = cat.sync();
+            }
         }
         // Reclaim crash-leftover retired/staged `.tseg` (+ companion `.tdv`/`.tidx`) and `.tmp`
         // files once a checksum-verified MANIFEST and every referenced segment opened cleanly, so
@@ -7047,6 +7156,28 @@ impl ColumnarStore {
         self.lazy_catalog.as_ref()
     }
 
+    /// Reconcile and compact `catalog.zidx` if any retired/overwritten segment records remain.
+    /// On TDE-encrypted stores where `lazy_catalog` is disabled, removes any legacy plaintext
+    /// `catalog.zidx` left behind by an earlier release.
+    pub fn compact_lazy_catalog_if_dead(&self) -> Result<bool> {
+        let Some(ref cat) = self.lazy_catalog else {
+            if self.key_ring.is_some() {
+                let _ = fs::remove_file(self.dir.join("catalog.zidx"));
+            }
+            return Ok(false);
+        };
+        if self.pending_cold.is_empty() {
+            let live_ids: HashSet<u64> = self
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            cat.retain_segments(&live_ids)
+        } else {
+            cat.compact_if_dead()
+        }
+    }
+
     /// Retrieve a segment's full `SegmentZoneMap` via the bounded-RAM `LazySegmentCatalog`
     /// (falling back to in-memory segment handles when encrypted).
     pub fn zonemap_for_segment(&self, seg_id: u64) -> Result<Option<Arc<SegmentZoneMap>>> {
@@ -7180,6 +7311,7 @@ impl ColumnarStore {
         }
         if key_ring.is_some() {
             self.lazy_catalog = None;
+            let _ = fs::remove_file(self.dir.join("catalog.zidx"));
         }
         for seg in &mut self.segments {
             Arc::make_mut(seg).key_ring = key_ring.clone();
@@ -8369,7 +8501,9 @@ impl ColumnarStore {
         for seg in &final_mounted {
             self.record_catalog_insert(&seg.zonemap);
         }
-        if let Some(ref cat) = self.lazy_catalog {
+        if let Some(ref cat) = self.lazy_catalog
+            && !cat.compact_if_dead().unwrap_or(false)
+        {
             let _ = cat.sync();
         }
         self.segments = final_mounted;
@@ -8543,6 +8677,7 @@ impl ColumnarStore {
 
         Ok(OffLockColumnarPublishPlan {
             raft_publish: None,
+            span_dedup_needed: None,
             store,
             prefix: prefix.to_string(),
             flushed_lsn: self.flushed_lsn,
@@ -8584,6 +8719,7 @@ impl ColumnarStore {
                     }
                 }
                 self.segments = kept;
+                let _ = self.compact_lazy_catalog_if_dead();
             }
             return Ok(0);
         }
@@ -8670,6 +8806,7 @@ impl ColumnarStore {
         self.next_segment_id = self.next_segment_id.max(pub_res.next_id);
         self.cold_store = Some(store);
         self.commit_manifest()?;
+        let _ = self.compact_lazy_catalog_if_dead();
         for old_seg in retired_segs {
             old_seg.mark_unlink_on_drop();
         }
@@ -8788,7 +8925,9 @@ impl ColumnarStore {
         self.segments = final_segs;
         self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
-        if let Some(ref cat) = self.lazy_catalog {
+        if let Some(ref cat) = self.lazy_catalog
+            && !cat.compact_if_dead().unwrap_or(false)
+        {
             let _ = cat.sync();
         }
         Ok(())
@@ -9550,11 +9689,20 @@ impl ColumnarStore {
         }
         final_segs.extend(new_segs);
         self.segments = final_segs;
+        self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
         if let Some(ref cat) = self.lazy_catalog {
-            let _ = cat.sync();
+            match cat.compact_if_dead() {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = cat.sync();
+                }
+                Err(e) => {
+                    eprintln!("[WARN] catalog.zidx compaction failed after hot compaction: {e}");
+                    let _ = cat.sync();
+                }
+            }
         }
-        self.next_segment_id = next_id;
         let fully_reconciled =
             !retain_tombstones && self.pending_cold.is_empty() && !scope_split_across_groups;
         Ok((
@@ -10255,12 +10403,8 @@ impl ColumnarStore {
                 }
             }
             self.segments = final_segs;
-            self.set_max_mmap_segments(self.max_mmap_segments);
-            if let Some(ref cat) = self.lazy_catalog {
-                let _ = cat.sync();
-            }
             self.next_segment_id = next_id;
-
+            self.set_max_mmap_segments(self.max_mmap_segments);
             for local_p in local_temp_to_unlink {
                 let _ = fs::remove_file(&local_p);
                 let _ = fs::remove_file(tidx_path_for_segment(&local_p));
@@ -10268,6 +10412,32 @@ impl ColumnarStore {
             for (rkey, store) in old_remote_to_delete {
                 let _ = store.delete(&rkey);
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+            }
+            if let Some(ref cat) = self.lazy_catalog {
+                let live_ids: HashSet<u64> = self
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                let compact_res = if self.pending_cold.is_empty() {
+                    cat.retain_segments(&live_ids)
+                } else {
+                    cat.compact_if_dead()
+                };
+                let compacted = match compact_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] catalog.zidx compaction failed after segment rewrite: {e}"
+                        );
+                        false
+                    }
+                };
+                if !compacted {
+                    let _ = cat.sync();
+                }
+            } else if self.key_ring.is_some() {
+                let _ = fs::remove_file(self.dir.join("catalog.zidx"));
             }
         }
         Ok((rewritten, removed_rows))
@@ -10296,9 +10466,6 @@ impl ColumnarStore {
             self.commit_manifest_refs(&staged_refs, self.next_segment_id)?;
             let seg = self.segments.remove(idx);
             self.record_catalog_remove(seg.zonemap.segment_id);
-            if let Some(ref cat) = self.lazy_catalog {
-                let _ = cat.sync();
-            }
             let remote_del = if delete_remote {
                 seg.remote_key.clone().zip(seg.remote_store.clone())
             } else {
@@ -10309,6 +10476,20 @@ impl ColumnarStore {
             if let Some((rkey, store)) = remote_del {
                 store.delete(&rkey)?;
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+            }
+            if let Some(ref cat) = self.lazy_catalog {
+                match cat.compact_if_dead() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = cat.sync();
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] catalog.zidx compaction failed after removing segment {segment_id}: {e}"
+                        );
+                        let _ = cat.sync();
+                    }
+                }
             }
             Ok(true)
         } else {
@@ -11002,6 +11183,19 @@ fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
     let fname = path.file_name()?.to_str()?;
     let inner = fname.strip_prefix("seg_")?.strip_suffix(".tseg")?;
     inner.split('_').next()?.parse::<u64>().ok()
+}
+
+fn max_seg_id_on_disk(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_id = 0u64;
+    for entry in rd.flatten() {
+        if let Some(id) = infer_seg_id_from_path(&entry.path()) {
+            max_id = max_id.max(id);
+        }
+    }
+    max_id
 }
 
 const SECTION_CRCS_MAGIC: &[u8; 4] = b"SCRC";

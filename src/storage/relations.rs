@@ -203,8 +203,34 @@ impl UserTable {
             .map(|c| c.name.as_str())
     }
 
-    pub fn validate_and_insert(&mut self, mut row: BTreeMap<String, JsonValue>) -> Result<()> {
+    pub fn validate_and_insert(&mut self, row: BTreeMap<String, JsonValue>) -> Result<()> {
+        let mut stmt_now_ns: Option<i128> = None;
+        self.validate_and_insert_at(row, &mut stmt_now_ns)
+    }
+
+    pub fn validate_and_insert_at(
+        &mut self,
+        mut row: BTreeMap<String, JsonValue>,
+        stmt_now_ns: &mut Option<i128>,
+    ) -> Result<()> {
+        let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+        );
+        let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
         for col in &self.columns {
+            if strict_temporal
+                && let Some(cur) = row.get(&col.name)
+                && let Some(norm) =
+                    crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
+                        &col.name,
+                        &col.col_type,
+                        cur,
+                        allow_wall_clock,
+                        stmt_now_ns,
+                    )?
+            {
+                row.insert(col.name.clone(), norm);
+            }
             let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
             if (col.not_null || col.primary_key) && matches!(val, JsonValue::Null) {
                 return Err(DbError::InvalidArgument(format!(
@@ -910,8 +936,26 @@ impl LiveUserTable {
         let mut prepared = Vec::with_capacity(rows.len());
         let mut next_rowid = self.table.next_rowid.max(1);
         let mut batch_pks: HashMap<String, HashSet<PkKey>> = HashMap::new();
+        let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+        );
+        let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
+        let mut stmt_now_ns: Option<i128> = None;
         for mut row in rows {
             for col in &self.table.columns {
+                if strict_temporal
+                    && let Some(cur) = row.get(&col.name)
+                    && let Some(norm) =
+                        crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
+                            &col.name,
+                            &col.col_type,
+                            cur,
+                            allow_wall_clock,
+                            &mut stmt_now_ns,
+                        )?
+                {
+                    row.insert(col.name.clone(), norm);
+                }
                 let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
                 if (col.not_null || col.primary_key) && matches!(val, JsonValue::Null) {
                     return Err(DbError::InvalidArgument(format!(
@@ -1577,8 +1621,26 @@ impl StagedTableOverlay {
         .max(1);
         let mut prepared = Vec::with_capacity(rows.len());
         let mut batch_pks: HashMap<String, HashSet<PkKey>> = HashMap::new();
+        let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+        );
+        let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
+        let mut stmt_now_ns: Option<i128> = None;
         for mut row in rows {
             for col in &cols {
+                if strict_temporal
+                    && let Some(cur) = row.get(&col.name)
+                    && let Some(norm) =
+                        crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
+                            &col.name,
+                            &col.col_type,
+                            cur,
+                            allow_wall_clock,
+                            &mut stmt_now_ns,
+                        )?
+                {
+                    row.insert(col.name.clone(), norm);
+                }
                 let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
                 if (col.not_null || col.primary_key) && matches!(val, JsonValue::Null) {
                     return Err(DbError::InvalidArgument(format!(

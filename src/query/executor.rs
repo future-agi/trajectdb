@@ -5398,6 +5398,11 @@ pub(crate) fn pre_check_container_text_for_columns(
         for col in &cols {
             if let Some(value) = row.get(&col.name) {
                 col.reject_undecodable_container_text(value)?;
+                if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                    crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                ) {
+                    col.reject_invalid_temporal_value(value)?;
+                }
             }
         }
     }
@@ -8999,6 +9004,7 @@ fn execute_statement_inner_body(
                                     .chain(assignments.iter_mut().map(|(_, e)| e)),
                             );
                             coerce_numeric_predicates(&mut where_clause, &|c| numeric_custom_column(&schema, c))?;
+                            validate_temporal_predicates(&where_clause, &|c| temporal_custom_column(&schema, c))?;
                             validate_constant_regexes_in_expr(&where_clause)?;
                             for (_, expr) in &assignments {
                                 validate_constant_regexes_in_expr(expr)?;
@@ -9076,6 +9082,7 @@ fn execute_statement_inner_body(
                                 std::iter::once(&mut where_clause),
                             );
                             coerce_numeric_predicates(&mut where_clause, &|c| numeric_custom_column(&schema, c))?;
+                            validate_temporal_predicates(&where_clause, &|c| temporal_custom_column(&schema, c))?;
                             validate_constant_regexes_in_expr(&where_clause)?;
                             ctx.clear_dml_subquery_cache();
                             precompute_dml_subqueries(
@@ -9432,14 +9439,15 @@ fn execute_statement_inner_body(
                                 action_qctx,
                             )?;
                         }
+                        let mut stmt_now_ns: Option<i128> = None;
                         let updated = db.update_user_table_in(
                             session_id,
                             &table,
                             move |cols| {
                                 prepare_relational_comparisons(&mut where_clause, cols)?;
-                                Ok(where_clause)
+                                Ok((where_clause, cols.to_vec()))
                             },
-                            |wc, row| {
+                            |(wc, cols), row| {
                                 if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies)
                                 {
                                     return Ok(None);
@@ -9451,11 +9459,32 @@ fn execute_statement_inner_body(
                                 if !matches {
                                     return Ok(None);
                                 }
+                                let strict_temporal =
+                                    crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                                        crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                                    );
+                                let allow_wall_clock =
+                                    crate::cluster::apply_level::forwarded_apply_level().is_none();
                                 let mut next_row = row.clone();
                                 for (col, expr) in &assignments {
-                                    let val = eval_expr_temp(expr, row, &ctx);
+                                    let mut val = eval_expr_temp(expr, row, &ctx);
                                     if let Some(err) = ctx.take_eval_error() {
                                         return Err(err);
+                                    }
+                                    if strict_temporal
+                                        && let Some(cdef) = cols
+                                            .iter()
+                                            .find(|c| c.name.eq_ignore_ascii_case(col))
+                                        && let Some(norm) =
+                                            crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
+                                                &cdef.name,
+                                                &cdef.col_type,
+                                                &val,
+                                                allow_wall_clock,
+                                                &mut stmt_now_ns,
+                                            )?
+                                    {
+                                        val = norm;
                                     }
                                     next_row.insert(col.clone(), val);
                                 }
@@ -9910,6 +9939,7 @@ fn execute_statement_inner_body(
                 );
                 if let Some(w) = &mut where_clause {
                     coerce_numeric_predicates(w, &|col| numeric_custom_column(&schema, col))?;
+                    validate_temporal_predicates(w, &|col| temporal_custom_column(&schema, col))?;
                 }
                 custom_schema = Some(schema);
             }
@@ -9995,14 +10025,15 @@ fn execute_statement_inner_body(
                 return Ok(ok_status_res("UPDATE", updated as i64, start));
             }
             qctx.check()?;
+            let mut stmt_now_ns: Option<i128> = None;
             let updated = match db.update_user_table_in(
                 session_id,
                 &table,
                 move |cols| {
                     prepare_user_predicate(&mut where_clause, cols)?;
-                    Ok(where_clause)
+                    Ok((where_clause, cols.to_vec()))
                 },
-                |wc, row| {
+                |(wc, cols), row| {
                     if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
                         return Ok(None);
                     }
@@ -10013,11 +10044,32 @@ fn execute_statement_inner_body(
                     if !matches {
                         return Ok(None);
                     }
+                    let strict_temporal =
+                        crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                            crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                        );
+                    let allow_wall_clock =
+                        crate::cluster::apply_level::forwarded_apply_level().is_none();
                     let mut next_row = row.clone();
                     for (col, expr) in &assignments {
-                        let val = eval_expr_temp(expr, row, &ctx);
+                        let mut val = eval_expr_temp(expr, row, &ctx);
                         if let Some(err) = ctx.take_eval_error() {
                             return Err(err);
+                        }
+                        if strict_temporal
+                            && let Some(cdef) = cols
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(col))
+                            && let Some(norm) =
+                                crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
+                                    &cdef.name,
+                                    &cdef.col_type,
+                                    &val,
+                                    allow_wall_clock,
+                                    &mut stmt_now_ns,
+                                )?
+                        {
+                            val = norm;
                         }
                         next_row.insert(col.clone(), val);
                     }
@@ -10071,6 +10123,7 @@ fn execute_statement_inner_body(
                 );
                 if let Some(w) = &mut where_clause {
                     coerce_numeric_predicates(w, &|col| numeric_custom_column(&schema, col))?;
+                    validate_temporal_predicates(w, &|col| temporal_custom_column(&schema, col))?;
                 }
                 custom_schema = Some(schema);
             }
@@ -25900,17 +25953,63 @@ pub(crate) fn is_volatile_function_name(name: &str) -> bool {
     )
 }
 
+fn is_volatile_temporal_literal_str(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "now" | "today" | "tomorrow" | "yesterday"
+    )
+}
+
+fn is_temporal_cast_target(target_type: &str) -> bool {
+    let mut ty = target_type.trim();
+    while let Some(inner) = ty
+        .strip_prefix("Nullable(")
+        .or_else(|| ty.strip_prefix("nullable("))
+        .or_else(|| ty.strip_prefix("LowCardinality("))
+        .or_else(|| ty.strip_prefix("lowcardinality("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ty = inner.trim();
+    }
+    let low = ty.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "date"
+            | "date32"
+            | "datetime"
+            | "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp without time zone"
+    ) || low.starts_with("datetime(")
+        || low.starts_with("datetime64")
+        || low.starts_with("timestamp(")
+        || low.starts_with("timestamptz(")
+}
+
 fn expr_contains_volatile_function(expr: &Expr) -> bool {
     match expr {
         Expr::Function { name, args } => {
-            is_volatile_function_name(name) || args.iter().any(expr_contains_volatile_function)
+            is_volatile_function_name(name)
+                || (matches!(name.as_str(), "DATE_LIT" | "TIMESTAMP_LIT")
+                    && args.first().is_some_and(|a| {
+                        matches!(a, Expr::Literal(Literal::Str(s)) if is_volatile_temporal_literal_str(s))
+                    }))
+                || args.iter().any(expr_contains_volatile_function)
+        }
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => {
+            (is_temporal_cast_target(target_type)
+                && matches!(e.as_ref(), Expr::Literal(Literal::Str(s)) if is_volatile_temporal_literal_str(s)))
+                || expr_contains_volatile_function(e)
         }
         Expr::Binary { left, right, .. } => {
             expr_contains_volatile_function(left) || expr_contains_volatile_function(right)
         }
         Expr::Not(e)
         | Expr::UnaryNeg(e)
-        | Expr::Cast { expr: e, .. }
         | Expr::IsNull { expr: e, .. }
         | Expr::CountDistinct(e)
         | Expr::InList { expr: e, .. }
@@ -33804,11 +33903,175 @@ fn prepare_user_predicate(predicate: &mut Option<Expr>, columns: &[ColumnDef]) -
     Ok(())
 }
 
+fn temporal_col_kind_by_type_name(col_type: &str) -> Option<&'static str> {
+    let mut ty = col_type.trim();
+    while let Some(inner) = ty
+        .strip_prefix("Nullable(")
+        .or_else(|| ty.strip_prefix("nullable("))
+        .or_else(|| ty.strip_prefix("LowCardinality("))
+        .or_else(|| ty.strip_prefix("lowcardinality("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ty = inner.trim();
+    }
+    let low = ty.to_ascii_lowercase();
+    if matches!(low.as_str(), "date" | "date32") {
+        Some("date")
+    } else if matches!(
+        low.as_str(),
+        "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp without time zone"
+            | "datetime"
+    ) || low.starts_with("timestamp(")
+        || low.starts_with("timestamptz(")
+        || low.starts_with("datetime(")
+        || low.starts_with("datetime64")
+    {
+        Some("timestamp")
+    } else if low == "interval" || low.starts_with("interval ") || low.starts_with("interval(") {
+        Some("interval")
+    } else {
+        None
+    }
+}
+
+fn validate_temporal_literal_for_kind(kind: &'static str, s: &str) -> Result<()> {
+    use crate::storage::custom_tables::{
+        is_valid_interval_str, parse_strict_temporal_detailed, TemporalParseError,
+    };
+    match kind {
+        "date" => match parse_strict_temporal_detailed(s) {
+            Ok(_) => Ok(()),
+            Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
+                "date/time field value out of range: '{s}'"
+            ))),
+            Err(TemporalParseError::Syntax) => Err(DbError::InvalidArgument(format!(
+                "invalid input syntax for type date: '{s}'"
+            ))),
+        },
+        "timestamp" => {
+            if Literal::parse_numeric(s).is_some() {
+                return Ok(());
+            }
+            match parse_strict_temporal_detailed(s) {
+                Ok(_) => Ok(()),
+                Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
+                    "date/time field value out of range: '{s}'"
+                ))),
+                Err(TemporalParseError::Syntax) => Err(DbError::InvalidArgument(format!(
+                    "invalid input syntax for type timestamp: '{s}'"
+                ))),
+            }
+        }
+        "interval" => {
+            if is_valid_interval_str(s) {
+                Ok(())
+            } else {
+                Err(DbError::InvalidArgument(format!(
+                    "invalid input syntax for type interval: '{s}'"
+                )))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_temporal_predicates(
+    expr: &Expr,
+    temporal_col: &dyn Fn(&str) -> Option<&'static str>,
+) -> Result<()> {
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+    ) {
+        return Ok(());
+    }
+    let operand_kind = |e: &Expr| -> Option<&'static str> {
+        match e {
+            Expr::Column(c) => temporal_col(c),
+            Expr::Cast { target_type, .. } => temporal_col_kind_by_type_name(target_type),
+            _ => None,
+        }
+    };
+    let check_bound = |operand: &Expr, bound: &Expr| -> Result<()> {
+        if let Expr::Literal(Literal::Str(s)) = bound
+            && let Some(kind) = operand_kind(operand)
+        {
+            validate_temporal_literal_for_kind(kind, s)?;
+        }
+        Ok(())
+    };
+    match expr {
+        Expr::Binary { left, op, right } => {
+            validate_temporal_predicates(left, temporal_col)?;
+            validate_temporal_predicates(right, temporal_col)?;
+            if flip_cmp_op(*op).is_some() {
+                check_bound(left, right)?;
+                check_bound(right, left)?;
+            }
+        }
+        Expr::Between { expr, low, high, .. } => {
+            validate_temporal_predicates(expr, temporal_col)?;
+            validate_temporal_predicates(low, temporal_col)?;
+            validate_temporal_predicates(high, temporal_col)?;
+            check_bound(expr, low)?;
+            check_bound(expr, high)?;
+        }
+        Expr::InList { expr, list } | Expr::NotInList { expr, list } => {
+            validate_temporal_predicates(expr, temporal_col)?;
+            if let Some(kind) = operand_kind(expr) {
+                for lit in list {
+                    if let Literal::Str(s) = lit {
+                        validate_temporal_literal_for_kind(kind, s)?;
+                    }
+                }
+            }
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::CountDistinct(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => validate_temporal_predicates(e, temporal_col)?,
+        Expr::Function { args, .. } | Expr::Window { args, .. } => {
+            for arg in args {
+                validate_temporal_predicates(arg, temporal_col)?;
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(e) = operand {
+                validate_temporal_predicates(e, temporal_col)?;
+            }
+            for (cond, value) in branches {
+                validate_temporal_predicates(cond, temporal_col)?;
+                validate_temporal_predicates(value, temporal_col)?;
+            }
+            if let Some(e) = else_expr {
+                validate_temporal_predicates(e, temporal_col)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn prepare_relational_comparisons(expr: &mut Expr, columns: &[ColumnDef]) -> Result<()> {
     coerce_numeric_predicates(expr, &|name| {
         columns.iter().any(|col| {
             col.name.eq_ignore_ascii_case(name) && numeric_type_name(&col.col_type)
         })
+    })?;
+    validate_temporal_predicates(expr, &|name| {
+        columns
+            .iter()
+            .find(|col| col.name.eq_ignore_ascii_case(name))
+            .and_then(|col| temporal_col_kind_by_type_name(&col.col_type))
     })
 }
 
@@ -33817,6 +34080,21 @@ fn numeric_custom_column(schema: &CustomTableSchema, name: &str) -> bool {
         col.name.eq_ignore_ascii_case(name)
             && ct_col_cmp_family(unwrap_custom_col_type(&col.col_type)) == Some(1)
     })
+}
+
+fn temporal_custom_column(schema: &CustomTableSchema, name: &str) -> Option<&'static str> {
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    schema
+        .columns
+        .iter()
+        .find(|col| col.name.eq_ignore_ascii_case(bare))
+        .and_then(|col| match unwrap_custom_col_type(&col.col_type) {
+            CustomColType::Date | CustomColType::Date32 => Some("date"),
+            CustomColType::DateTime(_)
+            | CustomColType::DateTime64(_)
+            | CustomColType::DateTime64Tz(_, _) => Some("timestamp"),
+            _ => None,
+        })
 }
 
 fn numeric_builtin_column(table: &TableRef, name: &str) -> bool {
@@ -33959,8 +34237,43 @@ fn prepare_numeric_predicates(stmt: &mut SelectStmt, schema: Option<&CustomTable
             None => numeric_builtin_column(&stmt.from, bare),
         }
     };
+    let temporal_col = |col: &str| -> Option<&'static str> {
+        if !stmt.joins.is_empty() || !stmt.from_column_aliases.is_empty() {
+            return None;
+        }
+        let bare = match col.rsplit_once('.') {
+            Some((prefix, name))
+                if stmt
+                    .from_alias
+                    .as_deref()
+                    .or(stmt.from_raw_name.as_deref())
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(prefix)) =>
+            {
+                name
+            }
+            Some(_) => return None,
+            None => col,
+        };
+        match schema {
+            Some(schema) => schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(bare))
+                .and_then(|c| temporal_col_kind_by_type_name(&c.col_type.to_ch_type_str())),
+            None => {
+                if !matches!(&stmt.from, TableRef::MaterializedView(_))
+                    && is_timestamp_col_name(bare)
+                {
+                    Some("timestamp")
+                } else {
+                    None
+                }
+            }
+        }
+    };
     for expr in stmt.where_clause.iter_mut().chain(&mut stmt.having).chain(&mut stmt.group_by_exprs) {
         coerce_numeric_predicates(expr, &numeric_col)?;
+        validate_temporal_predicates(expr, &temporal_col)?;
     }
     for projection in &mut stmt.projections {
         if let SelectItem::Expr { expr, .. } = projection {
@@ -34921,11 +35234,6 @@ fn execute_select_leaf_inner(
         }
     }
 
-    let segs_may_have_lww = guard
-        .columnar
-        .segments
-        .iter()
-        .any(|seg| seg_may_have_lww_attrs_fast(seg));
     let memtable_has_lww_flag = guard.memtable_has_lww_attrs();
     let memtable_has_raw_id_flag = guard.memtable_has_raw_id_attrs();
     let raw_id_bloom_hit = memtable_has_raw_id_flag
@@ -35046,11 +35354,10 @@ fn execute_select_leaf_inner(
         } else {
             None
         };
-        let eff_lww_bloom_hit =
-            eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww || fast_has_lww_tombs);
+        let eff_lww_active = eff_lww_read_dedup || eff_memtable_has_lww || fast_has_lww_tombs;
         // This list replaces `matching_segs` when LWW is active, so it keeps every segment for
         // BM25 statements too, as the standard path's copy does (`TRA-28`).
-        let lww_candidate_segs: Vec<Arc<ColumnarSegment>> = if eff_lww_bloom_hit {
+        let lww_candidate_segs: Vec<Arc<ColumnarSegment>> = if eff_lww_active {
             let mut segs: Vec<Arc<ColumnarSegment>> = g
                 .columnar
                 .segments
@@ -35082,16 +35389,7 @@ fn execute_select_leaf_inner(
         let merkle_handle_fast = g.merkle.read_handle();
         drop(g);
 
-        let is_lww_now = eff_lww_bloom_hit
-            && (fast_has_lww_tombs
-                || confirm_lww_active(
-                    &lww_candidate_segs,
-                    if eff_memtable_has_lww {
-                        &memtable_snap
-                    } else {
-                        &[]
-                    },
-                ));
+        let is_lww_now = eff_lww_active;
 
         if is_lww_now {
             if let Some(ref flag) = qctx.lww_scan_used {
@@ -35949,8 +36247,7 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 };
-                let eff_lww_bloom_hit = eff_lww_read_dedup
-                    && (eff_memtable_has_lww || segs_may_have_lww || has_lww_tombs);
+                let eff_lww_active = eff_lww_read_dedup || eff_memtable_has_lww || has_lww_tombs;
 
                 // PETABYTE LOCK-FREE COLUMNAR ENTITY ROLLUP for `traces`, `users`, `sessions`/`conversations`!
                 // Rolls up directly from ProjectedColumns + targeted ShreddedAttrBlock (ZERO Span::decode_bin!),
@@ -35968,7 +36265,7 @@ fn execute_select_leaf_inner(
                     && all_hints.vector_queries.is_empty()
                     && can_use_vectorized_entity_rollup(&stmt);
                 let needs_scores_for_entity = !entity_fast_eligible
-                    || eff_lww_bloom_hit
+                    || eff_lww_active
                     || stmt_references_scores(&stmt);
 
                 // SAFETY (Finding #2): When reading entity tables (`traces`/`users`/`conversations`) WITH scores
@@ -35991,7 +36288,7 @@ fn execute_select_leaf_inner(
                     for seg in &g.columnar.segments {
                         seg.verify_legacy_crc()?;
                         if let Some(min_lsn_ex) = qctx.min_lsn_exclusive
-                            && !eff_lww_bloom_hit
+                            && !eff_lww_active
                             && !stmt_uses_bm25
                             && all_hints.fulltext_queries.is_empty()
                             && all_hints.vector_queries.is_empty()
@@ -36031,7 +36328,7 @@ fn execute_select_leaf_inner(
                     plan.segments_scanned = matching_segs.len();
                     plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
                 }
-                let lww_candidate_segs: Vec<Arc<ColumnarSegment>> = if eff_lww_bloom_hit {
+                let lww_candidate_segs: Vec<Arc<ColumnarSegment>> = if eff_lww_active {
                     let mut segs: Vec<Arc<ColumnarSegment>> = g
                         .columnar
                         .segments
@@ -36075,8 +36372,7 @@ fn execute_select_leaf_inner(
                 // Release global `DbInner` read lock BEFORE disk/S3 row-group & Merkle-DAG hydration I/O!
                 drop(g);
 
-                let lww_active = eff_lww_bloom_hit
-                    && (has_lww_tombs || confirm_lww_active(&lww_candidate_segs, &memtable_snap));
+                let lww_active = eff_lww_active;
                 if lww_active {
                     if let Some(ref flag) = qctx.lww_scan_used {
                         flag.store(true, AtomicOrdering::Release);
@@ -45056,7 +45352,32 @@ fn compare_sql(
     let equality = equality.map(|(l, r)| (l, r, &ctx.comparison_sources));
     let ord = compare_predicate_values(lv, rv, is_ts_col, equality);
     if ord.is_none() {
-        ctx.record_eval_error(invalid_numeric_comparison());
+        let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+        );
+        if strict_temporal
+            && is_ts_col
+            && let Some(s) = match (lv, rv) {
+                (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::String(s))
+                | (JsonValue::String(s), JsonValue::Int(_) | JsonValue::Float(_)) => Some(s.as_str()),
+                _ => None,
+            }
+        {
+            match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
+                    ctx.record_eval_error(DbError::InvalidArgument(format!(
+                        "date/time field value out of range: '{s}'"
+                    )));
+                }
+                _ => {
+                    ctx.record_eval_error(DbError::InvalidArgument(format!(
+                        "invalid input syntax for type timestamp: '{s}'"
+                    )));
+                }
+            }
+        } else {
+            ctx.record_eval_error(invalid_numeric_comparison());
+        }
     }
     ord
 }
@@ -48262,10 +48583,68 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     &hex[20..32]
                 ))
             }
-            lit @ ("DATE_LIT" | "TIMESTAMP_LIT") => args
-                .first()
-                .map(|a| eval_time_literal(lit, eval_expr(a, row, ctx)))
-                .unwrap_or(JsonValue::Null),
+            lit @ ("DATE_LIT" | "TIMESTAMP_LIT") => {
+                if let Some(a) = args.first() {
+                    let raw = eval_expr(a, row, ctx);
+                    if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                        crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                    ) && let JsonValue::String(ref s) = raw
+                    {
+                        match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                            Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(
+                                kw,
+                            )) => {
+                                if crate::cluster::apply_level::forwarded_apply_level().is_some() {
+                                    ctx.record_eval_error(DbError::InvalidArgument(
+                                        REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                                    ));
+                                    return JsonValue::Null;
+                                }
+                                if lit == "DATE_LIT" {
+                                    let ((y, m, d), _) = kw.resolve_wall_clock();
+                                    return JsonValue::String(format!("{y:04}-{m:02}-{d:02}"));
+                                }
+                            }
+                            Ok(parsed) => {
+                                if lit == "DATE_LIT" {
+                                    return match parsed {
+                                        crate::storage::custom_tables::ParsedTemporal::DateTime {
+                                            local_ymd: (y, m, d),
+                                            ..
+                                        } => JsonValue::String(format!("{y:04}-{m:02}-{d:02}")),
+                                        crate::storage::custom_tables::ParsedTemporal::Infinity(
+                                            pos,
+                                        ) => JsonValue::String(if pos {
+                                            "infinity".into()
+                                        } else {
+                                            "-infinity".into()
+                                        }),
+                                        crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(_) => {
+                                            unreachable!()
+                                        }
+                                    };
+                                }
+                            }
+                            Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
+                                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                                    "date/time field value out of range: '{s}'"
+                                )));
+                                return JsonValue::Null;
+                            }
+                            Err(crate::storage::custom_tables::TemporalParseError::Syntax) => {
+                                let ty = if lit == "DATE_LIT" { "date" } else { "timestamp" };
+                                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                                    "invalid input syntax for type {ty}: '{s}'"
+                                )));
+                                return JsonValue::Null;
+                            }
+                        }
+                    }
+                    eval_time_literal(lit, raw)
+                } else {
+                    JsonValue::Null
+                }
+            }
             "__CORR_SCALAR_LOOKUP" => {
                 if args.len() < 2 {
                     return JsonValue::Null;
@@ -52596,8 +52975,53 @@ pub fn sql_function_kind(name: &str, window: bool) -> Option<&'static str> {
     }
 }
 
+/// Test helper evaluating a `DATE_LIT` / `TIMESTAMP_LIT` expression via `eval_expr` and surfacing
+/// any recorded evaluation error so worker-thread tests verify literal handling directly.
+#[cfg(test)]
+pub(crate) fn eval_temporal_literal_for_test(lit_fn: &str, raw: &str) -> Result<JsonValue> {
+    let expr = Expr::Function {
+        name: lit_fn.to_string(),
+        args: vec![Expr::Literal(Literal::Str(raw.to_string()))],
+    };
+    let row = RowMap::new();
+    let ctx = EvalContext::default();
+    let val = eval_expr(&expr, &row, &ctx);
+    if let Some(err) = ctx.take_eval_error() {
+        return Err(err);
+    }
+    Ok(val)
+}
+
 /// Shared SQL `CAST(expr AS T)` / `expr::T` evaluator backed by `CustomColType::parse_ch_type`.
 pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonValue> {
+    let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+    );
+    let target_trim = target_type.trim();
+    let target_low = target_trim.to_ascii_lowercase();
+    if strict_temporal
+        && (target_low == "interval"
+            || target_low.starts_with("interval ")
+            || target_low.starts_with("interval("))
+    {
+        if matches!(v, JsonValue::Null) {
+            return Ok(JsonValue::Null);
+        }
+        return match v {
+            JsonValue::String(s) => {
+                if crate::storage::custom_tables::is_valid_interval_str(&s) {
+                    Ok(JsonValue::String(s))
+                } else {
+                    Err(DbError::InvalidArgument(format!(
+                        "invalid input syntax for type interval: '{s}'"
+                    )))
+                }
+            }
+            _ => Err(DbError::InvalidArgument(
+                "invalid input syntax for type interval".into(),
+            )),
+        };
+    }
     let parsed = CustomColType::parse_ch_type(target_type).map_err(|_| {
         DbError::QueryExec(format!("unsupported CAST target type '{target_type}'"))
     })?;
@@ -52665,10 +53089,43 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
             }
         },
         CustomColType::Date | CustomColType::Date32 => {
-            if let JsonValue::String(ref s) = v
-                && let Some((y, m, d)) = parse_iso_date_ymd(s)
-            {
-                return Ok(JsonValue::String(format!("{y:04}-{m:02}-{d:02}")));
+            if let JsonValue::String(ref s) = v {
+                if strict_temporal {
+                    match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                        Ok(crate::storage::custom_tables::ParsedTemporal::DateTime {
+                            local_ymd: (y, m, d),
+                            ..
+                        }) => return Ok(JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))),
+                        Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
+                            return Ok(JsonValue::String(if pos {
+                                "infinity".into()
+                            } else {
+                                "-infinity".into()
+                            }));
+                        }
+                        Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                            if crate::cluster::apply_level::forwarded_apply_level().is_some() {
+                                return Err(DbError::InvalidArgument(
+                                    REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                                ));
+                            }
+                            let ((y, m, d), _) = kw.resolve_wall_clock();
+                            return Ok(JsonValue::String(format!("{y:04}-{m:02}-{d:02}")));
+                        }
+                        Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "date/time field value out of range: '{s}'"
+                            )));
+                        }
+                        Err(crate::storage::custom_tables::TemporalParseError::Syntax) => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "invalid input syntax for type date: '{s}'"
+                            )));
+                        }
+                    }
+                } else if let Some((y, m, d)) = parse_iso_date_ymd(s) {
+                    return Ok(JsonValue::String(format!("{y:04}-{m:02}-{d:02}")));
+                }
             }
             value_to_unix_ns(&v)
                 .map(|ns| {
@@ -52680,9 +53137,53 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
         }
         CustomColType::DateTime(_)
         | CustomColType::DateTime64(_)
-        | CustomColType::DateTime64Tz(_, _) => value_to_unix_ns(&v)
-            .map(JsonValue::Int)
-            .unwrap_or(JsonValue::Null),
+        | CustomColType::DateTime64Tz(_, _) => {
+            if strict_temporal
+                && let JsonValue::String(ref s) = v
+                && s.trim().parse::<i64>().is_err()
+            {
+                match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                    Ok(crate::storage::custom_tables::ParsedTemporal::DateTime {
+                        utc_ns, ..
+                    }) => {
+                        return Ok(i64::try_from(utc_ns)
+                            .map(JsonValue::Int)
+                            .unwrap_or_else(|_| JsonValue::String(s.clone())));
+                    }
+                    Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
+                        return Ok(JsonValue::String(if pos {
+                            "infinity".into()
+                        } else {
+                            "-infinity".into()
+                        }));
+                    }
+                    Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                        if crate::cluster::apply_level::forwarded_apply_level().is_some() {
+                            return Err(DbError::InvalidArgument(
+                                REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                            ));
+                        }
+                        let (_, utc_ns) = kw.resolve_wall_clock();
+                        return Ok(i64::try_from(utc_ns)
+                            .map(JsonValue::Int)
+                            .unwrap_or_else(|_| JsonValue::String(s.clone())));
+                    }
+                    Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "date/time field value out of range: '{s}'"
+                        )));
+                    }
+                    Err(crate::storage::custom_tables::TemporalParseError::Syntax) => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "invalid input syntax for type timestamp: '{s}'"
+                        )));
+                    }
+                }
+            }
+            value_to_unix_ns(&v)
+                .map(JsonValue::Int)
+                .unwrap_or(JsonValue::Null)
+        }
         CustomColType::Int8
         | CustomColType::Int16
         | CustomColType::Int32
@@ -52889,9 +53390,28 @@ fn validate_expr_functions_depth(
             if name == "DATE_LIT"
                 && args.len() == 1
                 && let Expr::Literal(Literal::Str(s)) = &args[0]
-                && parse_iso_date_ymd(s).is_none()
             {
-                return Err(DbError::InvalidArgument(format!("invalid DATE literal {s}")));
+                if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                    crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                ) {
+                    match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                        Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(_))
+                            if crate::cluster::apply_level::forwarded_apply_level().is_some() =>
+                        {
+                            return Err(DbError::InvalidArgument(
+                                REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "invalid DATE literal {s}"
+                            )));
+                        }
+                    }
+                } else if parse_iso_date_ymd(s).is_none() {
+                    return Err(DbError::InvalidArgument(format!("invalid DATE literal {s}")));
+                }
             }
             if name != "INDEXHINT" {
                 for a in args {
@@ -52934,9 +53454,17 @@ fn validate_expr_functions_depth(
             expr: inner,
             target_type,
         } => {
-            CustomColType::parse_ch_type(target_type).map_err(|_| {
-                DbError::QueryExec(format!("unsupported CAST target type '{target_type}'"))
-            })?;
+            let target_low = target_type.trim().to_ascii_lowercase();
+            let allow_interval = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+            ) && (target_low == "interval"
+                || target_low.starts_with("interval ")
+                || target_low.starts_with("interval("));
+            if !allow_interval {
+                CustomColType::parse_ch_type(target_type).map_err(|_| {
+                    DbError::QueryExec(format!("unsupported CAST target type '{target_type}'"))
+                })?;
+            }
             validate_expr_functions_depth(inner, allow_mv_state, next)
         }
         Expr::UnaryNeg(inner)
@@ -81628,6 +82156,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
             let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
             let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+            let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
             let join_legacy = join_exact_int_agg_legacy();
             let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
@@ -81644,27 +82173,32 @@ fn try_execute_vectorized_ctseg_join_agg(
                                             crate::storage::custom_tables::with_ct_datetime64_legacy(
                                                 dt_legacy,
                                                 || {
-                                                    with_join_exact_int_agg_legacy(
-                                                        join_legacy,
+                                                    crate::cluster::apply_level::with_forwarded_apply_level(
+                                                        fwd_level,
                                                         || {
-                                                            if track_enc {
-                                                                crate::storage::custom_tables::track_named_encrypted_col_reads(
-                                                                    || {
-                                                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                                            cap_pin,
-                                                                            || load_fn(u, &u_preds),
+                                                            with_join_exact_int_agg_legacy(
+                                                                join_legacy,
+                                                                || {
+                                                                    if track_enc {
+                                                                        crate::storage::custom_tables::track_named_encrypted_col_reads(
+                                                                            || {
+                                                                                crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                                                    cap_pin,
+                                                                                    || load_fn(u, &u_preds),
+                                                                                )
+                                                                            },
                                                                         )
-                                                                    },
-                                                                )
-                                                            } else {
-                                                                (
-                                                                    crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                                        cap_pin,
-                                                                        || load_fn(u, &u_preds),
-                                                                    ),
-                                                                    false,
-                                                                )
-                                                            }
+                                                                    } else {
+                                                                        (
+                                                                            crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                                                cap_pin,
+                                                                                || load_fn(u, &u_preds),
+                                                                            ),
+                                                                            false,
+                                                                        )
+                                                                    }
+                                                                },
+                                                            )
                                                         },
                                                     )
                                                 },
@@ -85612,7 +86146,11 @@ fn fold_query_clock_consts(expr: Expr, query_now_ns: i64) -> Expr {
 fn fold_pure_vec_value(expr: Expr) -> Expr {
     let empty_row = BTreeMap::new();
     let empty_ctx = EvalContext::default();
-    match eval_expr(&expr, &empty_row, &empty_ctx) {
+    let val = eval_expr(&expr, &empty_row, &empty_ctx);
+    if empty_ctx.take_eval_error().is_some() {
+        return expr;
+    }
+    match val {
         JsonValue::Int(i) => Expr::Literal(Literal::Int(i)),
         JsonValue::Float(f) if f.is_finite() => Expr::Literal(Literal::Float(f)),
         JsonValue::Bool(b) => Expr::Literal(Literal::Bool(b)),
@@ -124348,7 +124886,7 @@ mod tests {
 
         // Helper: deterministic pseudo-shuffled duration_ns = 1000 * k for k in 1..=n
         // across `num_segs` flushed segments so cross-segment merges are always exercised.
-        let ingest_group = |grp: &str, n: usize, num_segs: usize| -> Vec<f64> {
+        let ingest_group = |grp: &str, grp_tag: u8, n: usize, num_segs: usize| -> Vec<f64> {
             let mut expected = Vec::with_capacity(n);
             let per_seg = n.div_ceil(num_segs);
             for s in 0..num_segs {
@@ -124366,7 +124904,16 @@ mod tests {
                     let ts = base_ts + (i as u64) * 10;
                     let mut sp = make_test_span(
                         tid,
-                        SpanId([(i as u8), ((i >> 8) as u8), ((i >> 16) as u8), (s as u8), 0, 0, 0, 1]),
+                        SpanId([
+                            (i as u8),
+                            ((i >> 8) as u8),
+                            ((i >> 16) as u8),
+                            (s as u8),
+                            0,
+                            0,
+                            0,
+                            grp_tag,
+                        ]),
                         "q",
                         SpanKind::Llm,
                         ts,
@@ -124390,8 +124937,8 @@ mod tests {
         ];
 
         // 1) Group of 3,000 values across 3 segments (`g3k`) and 50,000 values across 4 segments (`g50k`)
-        let v3k = ingest_group("g3k", 3_000, 3);
-        let v50k = ingest_group("g50k", 50_000, 4);
+        let v3k = ingest_group("g3k", 1, 3_000, 3);
+        let v50k = ingest_group("g50k", 2, 50_000, 4);
 
         let check_group_exact = |where_clause: &str, vals: &[f64], check_distinct: bool, label: &str| {
             let sql = format!(

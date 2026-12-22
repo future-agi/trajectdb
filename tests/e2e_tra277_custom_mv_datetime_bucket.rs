@@ -160,12 +160,20 @@ fn tra277_custom_table_mv_datetime_strings_bucket_correctly() {
     assert_eq!(qr_64.rows[0][0], JsonValue::Int(H10_NS));
     assert_eq!(qr_64.rows[0][1], JsonValue::Int(1));
 
-    // 5. Unparseable DateTime string NEVER lands in 1970-01-01 (Int(0)); key is NULL.
+    // 5. Unparseable DateTime strings are rejected on strict insert, and when a legacy level-1
+    //    row reaches MV bucketing it NEVER lands in 1970-01-01 (Int(0)); key is NULL.
     let mut bad_row = BTreeMap::new();
     bad_row.insert("ts".into(), JsonValue::String("not-a-timestamp".into()));
     bad_row.insert("kind".into(), JsonValue::String("bad".into()));
-    db.insert_custom_rows("events", vec![bad_row])
-        .expect("insert bad row");
+    assert!(
+        db.insert_custom_rows("events", vec![bad_row.clone()]).is_err(),
+        "strict DateTime insert must reject unparseable timestamp string"
+    );
+    {
+        let _l1 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+        db.insert_custom_rows("events", vec![bad_row])
+            .expect("legacy level-1 insert bad row");
+    }
     let qr_bad = db
         .query("SELECT h, countMerge(c) FROM ev_hourly_t WHERE kind = 'bad' GROUP BY h")
         .expect("query bad row");

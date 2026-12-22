@@ -127,6 +127,7 @@ fn make_synthetic_zonemap(seg_id: u64) -> (SegmentZoneMap, TraceId, String, Stri
         has_upper_case_expansion: false,
         unicode_folded_blooms: true,
         payload_bloom_effective_text: true,
+        may_have_duplicate_span_ids: false,
     };
     (zm, trace_id, user_id, model)
 }
