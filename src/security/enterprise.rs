@@ -16,13 +16,13 @@
 //!   deduplication savings with strict fail-closed cross-tenant isolation.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hkdf::Hkdf;
@@ -9929,6 +9929,57 @@ fn lock_audit_writer(path: &Path, anchor_path: &Path) -> Result<File> {
     Ok(file)
 }
 
+const MAX_AUDIT_GROUP_BATCH: usize = 256;
+
+struct AuditWaitSlot {
+    promoted: bool,
+    result: Option<Result<AuditEvent>>,
+}
+
+type AuditWaiter = Arc<(Mutex<AuditWaitSlot>, Condvar)>;
+
+struct AuditGroupCommitReq {
+    actor: String,
+    role: String,
+    tenant: String,
+    action: String,
+    resource: String,
+    outcome: String,
+    allow_fsync: bool,
+    migration: bool,
+    waiter: AuditWaiter,
+}
+
+struct AuditGroupCommitState {
+    leader_active: bool,
+    pending: VecDeque<AuditGroupCommitReq>,
+}
+
+struct AuditGroupCommitQueue {
+    state: Mutex<AuditGroupCommitState>,
+    batches_committed: AtomicU64,
+    events_committed: AtomicU64,
+}
+
+impl AuditGroupCommitQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AuditGroupCommitState {
+                leader_active: false,
+                pending: VecDeque::new(),
+            }),
+            batches_committed: AtomicU64::new(0),
+            events_committed: AtomicU64::new(0),
+        }
+    }
+}
+
+struct AuditLedgerShared {
+    inner: Mutex<AuditLoggerInner>,
+    group_commit: AuditGroupCommitQueue,
+    checkpoints_synced: Arc<AtomicU64>,
+}
+
 struct AuditLoggerInner {
     /// Keep the OS lock through the last handle, including during checkpoints.
     _writer_lock: File,
@@ -9944,6 +9995,7 @@ struct AuditLoggerInner {
     anchored_head: String,
     checkpoint_problem: Option<String>,
     transient_problem: bool,
+    checkpoints_synced: Arc<AtomicU64>,
 }
 
 /// What an authenticated HTTP request does when its `auth.success` record cannot be appended to
@@ -10000,15 +10052,15 @@ impl AuditFailurePolicy {
 
 /// SIEM audit logger with a local authenticated checkpoint.
 pub struct AuditLogger {
-    inner: Arc<Mutex<AuditLoggerInner>>,
+    shared: Arc<AuditLedgerShared>,
     /// [`AuditFailurePolicy`] of this handle, stored as its `to_u8` code.
     failure_policy: std::sync::atomic::AtomicU8,
 }
 
 impl AuditLogger {
-    fn from_ledger(inner: Arc<Mutex<AuditLoggerInner>>) -> Self {
+    fn from_ledger(shared: Arc<AuditLedgerShared>) -> Self {
         Self {
-            inner,
+            shared,
             failure_policy: std::sync::atomic::AtomicU8::new(
                 AuditFailurePolicy::FailOperation.to_u8(),
             ),
@@ -10074,7 +10126,7 @@ impl AuditLogger {
         database: bool,
     ) -> Result<Self> {
         use std::sync::{OnceLock, Weak};
-        type Ledger = Mutex<AuditLoggerInner>;
+        type Ledger = AuditLedgerShared;
         static LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Weak<Ledger>>>> = OnceLock::new();
 
         if let Some(parent) = path.parent() {
@@ -10126,8 +10178,9 @@ impl AuditLogger {
             load_or_create_audit_mac_key(&key_path, anchored)?
         };
 
-        if let Some(inner) = existing {
-            let mut state = inner
+        if let Some(shared) = existing {
+            let mut state = shared
+                .inner
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if !ct_bytes_eq(&state.mac_key, &mac_key) {
@@ -10137,7 +10190,7 @@ impl AuditLogger {
             }
             state.fsync |= fsync;
             drop(state);
-            return Ok(Self::from_ledger(inner));
+            return Ok(Self::from_ledger(shared));
         }
 
         let recovered = if anchored {
@@ -10180,36 +10233,64 @@ impl AuditLogger {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(e.into()),
         };
-        let inner = Arc::new(Mutex::new(AuditLoggerInner {
-            committed_bytes,
-            _writer_lock: writer_lock.expect("new audit ledger owns a writer lock"),
-            path: path.clone(),
-            append_failures: 0,
-            anchor_path,
-            mac_key,
-            fsync,
-            next_seq: anchored_count + 1,
-            anchored_count,
-            anchored_head: head_hash.clone(),
-            head_hash,
-            checkpoint_problem,
-            transient_problem: false,
-        }));
-        registry.insert(path, Arc::downgrade(&inner));
-        Ok(Self::from_ledger(inner))
+        let checkpoints_synced = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(AuditLedgerShared {
+            inner: Mutex::new(AuditLoggerInner {
+                committed_bytes,
+                _writer_lock: writer_lock.expect("new audit ledger owns a writer lock"),
+                path: path.clone(),
+                append_failures: 0,
+                anchor_path,
+                mac_key,
+                fsync,
+                next_seq: anchored_count + 1,
+                anchored_count,
+                anchored_head: head_hash.clone(),
+                head_hash,
+                checkpoint_problem,
+                transient_problem: false,
+                checkpoints_synced: checkpoints_synced.clone(),
+            }),
+            group_commit: AuditGroupCommitQueue::new(),
+            checkpoints_synced,
+        });
+        registry.insert(path, Arc::downgrade(&shared));
+        Ok(Self::from_ledger(shared))
     }
 
     pub fn path(&self) -> PathBuf {
-        self.inner
+        self.shared
+            .inner
             .lock()
             .map(|g| g.path.clone())
             .unwrap_or_default()
     }
 
+    /// Number of durable ledger `sync_data()` / checkpoint operations completed since this
+    /// ledger handle was opened.
+    pub fn sync_count(&self) -> u64 {
+        self.shared.checkpoints_synced.load(AtomicOrdering::Acquire)
+    }
+
+    /// Group-commit statistics for this audit ledger: `(batches_committed, events_committed)`.
+    pub fn group_commit_stats(&self) -> (u64, u64) {
+        (
+            self.shared
+                .group_commit
+                .batches_committed
+                .load(AtomicOrdering::Relaxed),
+            self.shared
+                .group_commit
+                .events_committed
+                .load(AtomicOrdering::Relaxed),
+        )
+    }
+
     /// Sanitized startup or interrupted-write diagnostic. Excludes key
     /// bytes, event payloads and checkpoint contents.
     pub fn checkpoint_problem(&self) -> Option<String> {
-        self.inner
+        self.shared
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .checkpoint_problem
@@ -10219,7 +10300,7 @@ impl AuditLogger {
     /// Returns `true` if the audit ledger is currently degraded due to a transient I/O
     /// error that can be recovered automatically once the underlying storage fault clears.
     pub fn is_transient_degraded(&self) -> bool {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.checkpoint_problem.is_some() && g.transient_problem
     }
 
@@ -10230,6 +10311,7 @@ impl AuditLogger {
     /// Permanent corruption/tampering remains latched and is never cleared.
     pub fn try_recover_transient(&self) -> Result<bool> {
         let mut g = self
+            .shared
             .inner
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -10286,6 +10368,7 @@ impl AuditLogger {
     /// Intended for clean server shutdown so no trailing buffered suffix remains unanchored.
     pub fn flush_checkpoint(&self) -> Result<()> {
         let mut g = self
+            .shared
             .inner
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -10301,14 +10384,19 @@ impl AuditLogger {
 
     /// Count append errors observed since the current ledger handle was opened.
     pub fn append_failures(&self) -> u64 {
-        self.inner
+        self.shared
+            .inner
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .append_failures
     }
 
     fn report_append_failure(&self, err: &DbError) {
-        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut state = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         state.append_failures = state.append_failures.saturating_add(1);
         if state.append_failures.is_power_of_two() {
             eprintln!(
@@ -10378,15 +10466,208 @@ impl AuditLogger {
         allow_fsync: bool,
         migration: bool,
     ) -> Result<AuditEvent> {
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let waiter: AuditWaiter = Arc::new((
+            Mutex::new(AuditWaitSlot {
+                promoted: false,
+                result: None,
+            }),
+            Condvar::new(),
+        ));
+        let req = AuditGroupCommitReq {
+            actor,
+            role,
+            tenant,
+            action,
+            resource,
+            outcome,
+            allow_fsync,
+            migration,
+            waiter: waiter.clone(),
+        };
+
+        let mut is_leader = {
+            let mut st = self
+                .shared
+                .group_commit
+                .state
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.pending.push_back(req);
+            if !st.leader_active {
+                st.leader_active = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !is_leader {
+            let (m, cv) = &*waiter;
+            let mut state = m
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            loop {
+                if let Some(res) = state.result.take() {
+                    return res;
+                }
+                if state.promoted {
+                    state.promoted = false;
+                    is_leader = true;
+                    break;
+                }
+                state = cv
+                    .wait(state)
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            }
+        }
+
+        debug_assert!(is_leader);
+
+        // Panic-safe RAII guards ensure `leader_active` never stays stuck true and neither
+        // queued nor already-dequeued followers can ever be stranded if an unexpected panic occurs.
+        struct LeaderGuard<'a> {
+            queue: &'a AuditGroupCommitQueue,
+            disarmed: bool,
+        }
+        impl Drop for LeaderGuard<'_> {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                if let Ok(mut st) = self.queue.state.lock() {
+                    st.leader_active = false;
+                    while let Some(r) = st.pending.pop_front() {
+                        let (m, cv) = &*r.waiter;
+                        if let Ok(mut slot) = m.lock() {
+                            slot.result = Some(Err(DbError::Storage(
+                                "audit group commit leader aborted".into(),
+                            )));
+                            cv.notify_one();
+                        }
+                    }
+                }
+            }
+        }
+        struct BatchGuard(Vec<AuditGroupCommitReq>);
+        impl Drop for BatchGuard {
+            fn drop(&mut self) {
+                for r in self.0.drain(..) {
+                    let (m, cv) = &*r.waiter;
+                    if let Ok(mut slot) = m.lock()
+                        && slot.result.is_none()
+                    {
+                        slot.result = Some(Err(DbError::Storage(
+                            "audit group commit batch aborted".into(),
+                        )));
+                        cv.notify_one();
+                    }
+                }
+            }
+        }
+
+        let mut leader_guard = LeaderGuard {
+            queue: &self.shared.group_commit,
+            disarmed: false,
+        };
+        let mut batch_guard = BatchGuard(Vec::with_capacity(16));
+        {
+            let mut st = self
+                .shared
+                .group_commit
+                .state
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            while batch_guard.0.len() < MAX_AUDIT_GROUP_BATCH {
+                match st.pending.pop_front() {
+                    Some(next) => batch_guard.0.push(next),
+                    None => break,
+                }
+            }
+            if batch_guard.0.is_empty() {
+                st.leader_active = false;
+                leader_guard.disarmed = true;
+            }
+        }
+
+        let mut own_result: Option<Result<AuditEvent>> = None;
+        if !batch_guard.0.is_empty() {
+            let outcomes = self.commit_audit_batch(&mut batch_guard.0);
+            for (r, outcome) in batch_guard.0.drain(..).zip(outcomes) {
+                if Arc::ptr_eq(&r.waiter, &waiter) {
+                    own_result = Some(outcome);
+                } else {
+                    let (m, cv) = &*r.waiter;
+                    if let Ok(mut slot) = m.lock() {
+                        slot.result = Some(outcome);
+                        cv.notify_one();
+                    }
+                }
+            }
+
+            // Hand off leadership directly to the next queued waiter (if any) so this
+            // caller returns as soon as its own batch is durable without starvation.
+            let mut st = self
+                .shared
+                .group_commit
+                .state
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(next_leader) = st.pending.front() {
+                let (m, cv) = &*next_leader.waiter;
+                let mut ws = m.lock().unwrap_or_else(|e| e.into_inner());
+                ws.promoted = true;
+                cv.notify_one();
+            } else {
+                st.leader_active = false;
+            }
+            leader_guard.disarmed = true;
+        }
+
+        match own_result {
+            Some(res) => res,
+            None => {
+                let (m, cv) = &*waiter;
+                let mut state = m
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                loop {
+                    if let Some(res) = state.result.take() {
+                        return res;
+                    }
+                    state = cv
+                        .wait(state)
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                }
+            }
+        }
+    }
+
+    fn commit_audit_batch(&self, batch: &mut [AuditGroupCommitReq]) -> Vec<Result<AuditEvent>> {
+        fn fail_all(len: usize, err: DbError) -> Vec<Result<AuditEvent>> {
+            (0..len).map(|_| Err(err.clone_class())).collect()
+        }
+
+        fn fail_remaining(
+            mut outcomes: Vec<Option<Result<AuditEvent>>>,
+            valid_indices: &[usize],
+            err: DbError,
+        ) -> Vec<Result<AuditEvent>> {
+            for &idx in valid_indices {
+                outcomes[idx] = Some(Err(err.clone_class()));
+            }
+            outcomes.into_iter().map(Option::unwrap).collect()
+        }
+
+        let mut g = match self.shared.inner.lock() {
+            Ok(g) => g,
+            Err(e) => return fail_all(batch.len(), DbError::LockPoisoned(e.to_string())),
+        };
         let recovering_transient = if let Some(reason) = &g.checkpoint_problem {
             if !g.transient_problem {
-                return Err(DbError::Storage(format!(
-                    "audit checkpoint unavailable: {reason}"
-                )));
+                return fail_all(
+                    batch.len(),
+                    DbError::Storage(format!("audit checkpoint unavailable: {reason}")),
+                );
             }
             if let Err(reconcile_err) = audit_recovery::verify_committed_prefix(
                 &g.path,
@@ -10402,39 +10683,34 @@ impl AuditLogger {
                     g.checkpoint_problem = Some(reconcile_err.to_string());
                     g.transient_problem = false;
                 }
-                return Err(reconcile_err);
+                return fail_all(batch.len(), reconcile_err);
             }
             true
         } else {
             false
         };
-        if action == audit_upgrade::MARKER && (!migration || g.next_seq != 1) {
-            return Err(DbError::InvalidArgument(
-                "audit migration requires a fresh ledger".into(),
-            ));
+
+        let mut outcomes: Vec<Option<Result<AuditEvent>>> =
+            (0..batch.len()).map(|_| None).collect();
+        let mut valid_indices: Vec<usize> = Vec::with_capacity(batch.len());
+        let mut planned_seq = g.next_seq;
+        for (idx, req) in batch.iter().enumerate() {
+            if req.action == audit_upgrade::MARKER && (!req.migration || planned_seq != 1) {
+                outcomes[idx] = Some(Err(DbError::InvalidArgument(
+                    "audit migration requires a fresh ledger".into(),
+                )));
+            } else {
+                valid_indices.push(idx);
+                planned_seq += 1;
+            }
         }
-        let seq = g.next_seq;
-        let ts_ns = now_unix_nanos();
-        let prev_hash = g.head_hash.clone();
-        let entry_hash = compute_audit_entry_hash_keyed(
-            &g.mac_key, seq, ts_ns, &prev_hash, &actor, &role, &tenant, &action, &resource, &outcome,
-        );
-        let ev = AuditEvent {
-            seq,
-            ts_ns,
-            actor,
-            role,
-            tenant,
-            action,
-            resource,
-            outcome,
-            prev_hash,
-            entry_hash: entry_hash.clone(),
-        };
-        let mut line = ev.to_json().to_canonical_string();
-        line.push('\n');
+        if valid_indices.is_empty() {
+            return outcomes.into_iter().map(Option::unwrap).collect();
+        }
+
+        let first_seq = g.next_seq;
         let mut file = match OpenOptions::new()
-            .create(seq == 1)
+            .create(first_seq == 1)
             .append(true)
             .open(&g.path)
         {
@@ -10442,7 +10718,7 @@ impl AuditLogger {
             Err(e) => {
                 g.checkpoint_problem = Some(format!("transient audit I/O failure: {e}"));
                 g.transient_problem = true;
-                return Err(DbError::Io(e));
+                return fail_remaining(outcomes, &valid_indices, DbError::Io(e));
             }
         };
         let file_len = match file.metadata() {
@@ -10450,15 +10726,19 @@ impl AuditLogger {
             Err(e) => {
                 g.checkpoint_problem = Some(format!("transient audit I/O failure: {e}"));
                 g.transient_problem = true;
-                return Err(DbError::Io(e));
+                return fail_remaining(outcomes, &valid_indices, DbError::Io(e));
             }
         };
         if file_len != g.committed_bytes {
             g.checkpoint_problem = Some("audit ledger length changed".into());
             g.transient_problem = false;
-            return Err(DbError::Corruption("audit ledger length changed".into()));
+            return fail_remaining(
+                outcomes,
+                &valid_indices,
+                DbError::Corruption("audit ledger length changed".into()),
+            );
         }
-        if seq == 1 {
+        if first_seq == 1 {
             // Establish a durable empty prefix before even a buffered first
             // record. Reopening a nonempty, unanchored ledger remains unsafe.
             let init_res = (|| -> Result<()> {
@@ -10476,24 +10756,78 @@ impl AuditLogger {
                         Some("interrupted audit write; reopen for reconciliation".into());
                     g.transient_problem = false;
                 }
-                return Err(err);
+                return fail_remaining(outcomes, &valid_indices, err);
             }
         }
+
+        // Compute the keyed HMAC-SHA256 chain sequentially in memory across the whole batch
+        // and serialize every canonical JSONL line into a single contiguous buffer.
+        let mut events: Vec<AuditEvent> = Vec::with_capacity(valid_indices.len());
+        let mut buf: Vec<u8> = Vec::with_capacity(valid_indices.len() * 256);
+        let mut cur_seq = g.next_seq;
+        let mut cur_prev_hash = g.head_hash.clone();
+        let mut needs_checkpoint = recovering_transient;
+        for &idx in &valid_indices {
+            let req = &mut batch[idx];
+            let ts_ns = now_unix_nanos();
+            let actor = std::mem::take(&mut req.actor);
+            let role = std::mem::take(&mut req.role);
+            let tenant = std::mem::take(&mut req.tenant);
+            let action = std::mem::take(&mut req.action);
+            let resource = std::mem::take(&mut req.resource);
+            let outcome = std::mem::take(&mut req.outcome);
+            let entry_hash = compute_audit_entry_hash_keyed(
+                &g.mac_key,
+                cur_seq,
+                ts_ns,
+                &cur_prev_hash,
+                &actor,
+                &role,
+                &tenant,
+                &action,
+                &resource,
+                &outcome,
+            );
+            let ev = AuditEvent {
+                seq: cur_seq,
+                ts_ns,
+                actor,
+                role,
+                tenant,
+                action,
+                resource,
+                outcome,
+                prev_hash: cur_prev_hash,
+                entry_hash: entry_hash.clone(),
+            };
+            let line = ev.to_json().to_canonical_string();
+            buf.extend_from_slice(line.as_bytes());
+            buf.push(b'\n');
+            if req.allow_fsync && (g.fsync || ev.action == "mutation.intent") {
+                needs_checkpoint = true;
+            }
+            cur_prev_hash = entry_hash;
+            cur_seq += 1;
+            events.push(ev);
+        }
+        let last_seq = cur_seq - 1;
+        if last_seq - g.anchored_count >= 256 {
+            needs_checkpoint = true;
+        }
+
         let prev_committed_bytes = g.committed_bytes;
         let prev_next_seq = g.next_seq;
         let prev_head_hash = g.head_hash.clone();
+        let new_head_hash = cur_prev_hash;
         let append = (|| -> Result<()> {
-            file.write_all(line.as_bytes())?;
+            file.write_all(&buf)?;
             file.flush()?;
             g.committed_bytes = file.stream_position()?;
-            g.next_seq = seq + 1;
-            g.head_hash = entry_hash;
+            g.next_seq = cur_seq;
+            g.head_hash = new_head_hash;
             // Never publish a checkpoint ahead of its synchronized data.
             // Bound the unsynced suffix for buffered read outcomes.
-            if recovering_transient
-                || (allow_fsync && (g.fsync || ev.action == "mutation.intent"))
-                || seq - g.anchored_count >= 256
-            {
+            if needs_checkpoint {
                 g.checkpoint(&file)?;
             }
             Ok(())
@@ -10512,19 +10846,31 @@ impl AuditLogger {
                     Some("interrupted audit write; reopen for reconciliation".into());
                 g.transient_problem = false;
             }
-            return Err(err);
+            return fail_remaining(outcomes, &valid_indices, err);
         }
         if recovering_transient {
             g.checkpoint_problem = None;
             g.transient_problem = false;
         }
-        Ok(ev)
+        self.shared
+            .group_commit
+            .batches_committed
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        self.shared
+            .group_commit
+            .events_committed
+            .fetch_add(events.len() as u64, AtomicOrdering::Relaxed);
+        for (idx, ev) in valid_indices.into_iter().zip(events) {
+            outcomes[idx] = Some(Ok(ev));
+        }
+        outcomes.into_iter().map(Option::unwrap).collect()
     }
 
     /// Serialize online backup pinning with audit appends so `siem_audit.jsonl` and its
     /// authenticated checkpoint always represent the exact same consistent prefix.
     pub(crate) fn with_snapshot_lock<R>(&self, f: impl FnOnce() -> Result<R>) -> Result<R> {
         let mut g = self
+            .shared
             .inner
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -10554,6 +10900,7 @@ impl AuditLogger {
         found: &mut bool,
     ) -> Result<AuditVerifyReport> {
         let g = self
+            .shared
             .inner
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -10716,6 +11063,7 @@ impl AuditLogger {
     ) -> Result<Vec<AuditEvent>> {
         let (path, mut end, next_seq) = {
             let g = self
+                .shared
                 .inner
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -11757,6 +12105,276 @@ mod tests {
         assert!(!al.is_transient_degraded());
         assert!(al.checkpoint_problem().is_none());
         assert!(al.verify_chain().unwrap().valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audit_group_commit_coalesces_concurrent_writers_and_preserves_chain() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_audit_gc_coalesce_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let audit_path = dir.join("siem_audit.jsonl");
+
+        let al = Arc::new(AuditLogger::open(&audit_path, true).unwrap());
+        let seed = al
+            .log_event("admin", "admin", "*", "mutation.intent", "seed", "requested")
+            .unwrap();
+        assert_eq!(seed.seq, 1);
+
+        let syncs_before = al.sync_count();
+        let (batches_before, events_before) = al.group_commit_stats();
+
+        // Hold the inner ledger mutex so the first writer becomes leader and blocks on `inner`
+        // while the remaining 15 writers deterministically queue in `group_commit.pending`.
+        let guard = al.shared.inner.lock().unwrap();
+        let writers = 16usize;
+        let mut handles = Vec::with_capacity(writers);
+        for i in 0..writers {
+            let logger = Arc::clone(&al);
+            handles.push(std::thread::spawn(move || {
+                logger
+                    .log_event(
+                        format!("writer-{i}"),
+                        "writer",
+                        "tenant_a",
+                        "mutation.intent",
+                        format!("INSERT INTO t_{i} VALUES ({i})"),
+                        "requested",
+                    )
+                    .unwrap()
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = al.shared.group_commit.state.lock().unwrap();
+            if st.leader_active && st.pending.len() == writers - 1 {
+                break;
+            }
+            drop(st);
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for followers to queue in audit group commit"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(guard);
+
+        let mut events: Vec<AuditEvent> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        events.sort_by_key(|e| e.seq);
+
+        let syncs_after = al.sync_count();
+        let (batches_after, events_after) = al.group_commit_stats();
+
+        // Exactly 2 batches / 2 syncs: 1 for the leader + 1 coalesced batch for all 15 followers.
+        assert_eq!(events_after - events_before, writers as u64);
+        assert_eq!(batches_after - batches_before, 2);
+        assert_eq!(syncs_after - syncs_before, 2);
+
+        // Verify strict contiguous sequence numbering and unbroken HMAC-SHA256 chaining.
+        let mut expected_prev = seed.entry_hash;
+        for (offset, ev) in events.iter().enumerate() {
+            assert_eq!(ev.seq, 2 + offset as u64);
+            assert_eq!(ev.prev_hash, expected_prev);
+            expected_prev = ev.entry_hash.clone();
+        }
+        let rep = al.verify_chain().unwrap();
+        assert!(rep.valid);
+        assert_eq!(rep.total_entries, 1 + writers as u64);
+        assert_eq!(rep.head_hash, expected_prev);
+
+        // Reopen from disk and confirm every coalesced record is durable and verified.
+        drop(al);
+        let reopened = AuditLogger::open(&audit_path, true).unwrap();
+        let reopened_rep = reopened.verify_chain().unwrap();
+        assert!(reopened_rep.valid);
+        assert_eq!(reopened_rep.total_entries, 1 + writers as u64);
+        assert_eq!(reopened_rep.head_hash, expected_prev);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audit_group_commit_propagates_io_error_to_all_waiters_and_recovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_audit_gc_err_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let audit_path = dir.join("siem_audit.jsonl");
+        let (_, anchor_path) = audit_anchor_paths(&audit_path);
+        let anchor_tmp = anchor_path.with_extension("json.tmp");
+
+        let al = Arc::new(AuditLogger::open(&audit_path, true).unwrap());
+        let seed = al
+            .log_event("admin", "admin", "*", "mutation.intent", "seed", "requested")
+            .unwrap();
+        assert_eq!(seed.seq, 1);
+
+        // Inject a transient checkpoint I/O error while 8 concurrent writers coalesce.
+        fs::create_dir_all(&anchor_tmp).unwrap();
+        let guard = al.shared.inner.lock().unwrap();
+        let writers = 8usize;
+        let mut handles = Vec::with_capacity(writers);
+        for i in 0..writers {
+            let logger = Arc::clone(&al);
+            handles.push(std::thread::spawn(move || {
+                logger.log_event(
+                    format!("writer-{i}"),
+                    "writer",
+                    "tenant_a",
+                    "mutation.intent",
+                    format!("INSERT INTO fail_{i} VALUES (1)"),
+                    "requested",
+                )
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = al.shared.group_commit.state.lock().unwrap();
+            if st.leader_active && st.pending.len() == writers - 1 {
+                break;
+            }
+            drop(st);
+            assert!(Instant::now() < deadline, "timed out waiting for queued writers");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(guard);
+
+        for h in handles {
+            let err = h
+                .join()
+                .unwrap()
+                .expect_err("all coalesced writers must receive the I/O failure");
+            assert!(matches!(err, DbError::Io(_)), "expected DbError::Io, got {err:?}");
+        }
+        assert_eq!(al.append_failures(), writers as u64);
+        assert!(al.is_transient_degraded());
+
+        // Clear the fault and verify concurrent writers recover cleanly in coalesced batches.
+        fs::remove_dir(&anchor_tmp).unwrap();
+        let guard = al.shared.inner.lock().unwrap();
+        let mut recovery_handles = Vec::with_capacity(writers);
+        for i in 0..writers {
+            let logger = Arc::clone(&al);
+            recovery_handles.push(std::thread::spawn(move || {
+                logger
+                    .log_event(
+                        format!("recover-{i}"),
+                        "writer",
+                        "tenant_a",
+                        "mutation.intent",
+                        format!("INSERT INTO ok_{i} VALUES (2)"),
+                        "requested",
+                    )
+                    .unwrap()
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = al.shared.group_commit.state.lock().unwrap();
+            if st.leader_active && st.pending.len() == writers - 1 {
+                break;
+            }
+            drop(st);
+            assert!(Instant::now() < deadline, "timed out waiting for recovery writers");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(guard);
+
+        let mut recovered: Vec<AuditEvent> = recovery_handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        recovered.sort_by_key(|e| e.seq);
+        assert_eq!(recovered.len(), writers);
+        assert_eq!(recovered[0].seq, 2);
+        assert_eq!(recovered[0].prev_hash, seed.entry_hash);
+        assert!(!al.is_transient_degraded());
+        assert!(al.checkpoint_problem().is_none());
+
+        let rep = al.verify_chain().unwrap();
+        assert!(rep.valid);
+        assert_eq!(rep.total_entries, 1 + writers as u64);
+
+        drop(al);
+        let reopened = AuditLogger::open(&audit_path, true).unwrap();
+        let rep2 = reopened.verify_chain().unwrap();
+        assert!(rep2.valid);
+        assert_eq!(rep2.total_entries, 1 + writers as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audit_group_commit_isolates_invalid_migration_marker_in_batch() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_audit_gc_marker_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let audit_path = dir.join("siem_audit.jsonl");
+
+        let al = Arc::new(AuditLogger::open(&audit_path, true).unwrap());
+        al.log_event("admin", "admin", "*", "mutation.intent", "seed", "requested")
+            .unwrap();
+
+        let guard = al.shared.inner.lock().unwrap();
+        let l1 = Arc::clone(&al);
+        let h_leader = std::thread::spawn(move || {
+            l1.log_event("u0", "writer", "*", "mutation.intent", "leader", "requested")
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if al.shared.group_commit.state.lock().unwrap().leader_active {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Queue both an invalid migration marker and a valid mutation in the same follower batch.
+        let l2 = Arc::clone(&al);
+        let h_bad = std::thread::spawn(move || {
+            l2.log_event(
+                "u1",
+                "writer",
+                "*",
+                audit_upgrade::MARKER,
+                "forged",
+                "verified_v1",
+            )
+        });
+        let l3 = Arc::clone(&al);
+        let h_good = std::thread::spawn(move || {
+            l3.log_event("u2", "writer", "*", "mutation.intent", "valid", "requested")
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if al.shared.group_commit.state.lock().unwrap().pending.len() == 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(guard);
+
+        let ev_leader = h_leader.join().unwrap().unwrap();
+        let err_bad = h_bad.join().unwrap().unwrap_err();
+        let ev_good = h_good.join().unwrap().unwrap();
+        assert!(matches!(err_bad, DbError::InvalidArgument(_)));
+        assert_eq!(ev_leader.seq, 2);
+        assert_eq!(ev_good.seq, 3);
+        assert_eq!(ev_good.prev_hash, ev_leader.entry_hash);
+        let rep = al.verify_chain().unwrap();
+        assert!(rep.valid);
+        assert_eq!(rep.total_entries, 3);
 
         let _ = fs::remove_dir_all(&dir);
     }
