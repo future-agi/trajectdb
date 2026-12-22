@@ -23353,17 +23353,11 @@ fn handle_edge_sync_push_with_compat(
                 }
             }
 
-            let batch_ingested = if repair_keys.is_empty() {
-                match db.ingest_spans_dedup_as_role(batch_spans, edge_role) {
-                    Ok(ids) => ids.len(),
-                    Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
-                }
-            } else {
+            let batch_ingested =
                 match db.ingest_spans_edge_sync_as_role(batch_spans, &repair_keys, edge_role) {
                     Ok(ids) => ids.len(),
                     Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
-                }
-            };
+                };
             ingested_spans += batch_ingested;
             cursor = batch_end;
         }

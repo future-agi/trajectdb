@@ -34404,15 +34404,19 @@ impl TrajectDb {
         repair_keys: &HashSet<SpanLwwKey>,
         role: Option<&str>,
     ) -> Result<Vec<(TraceId, SpanId)>> {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        ) {
+            validate_spans_i64_timestamps(&spans)?;
+        }
         self.validate_span_write_scope(&mut spans, role)?;
         let write_policies = self.resolve_span_write_rls_policies(role)?;
-        let repair_opt = (!repair_keys.is_empty()).then_some(repair_keys);
         let res = self.ingest_spans_lww_inner_with_repairs(
             spans,
             &write_policies,
             SpanWriteSource::Versioned,
             None,
-            repair_opt,
+            Some(repair_keys),
         );
         self.flush_wan_lww_feed();
         let (live_ids, _) = res?;
@@ -36241,8 +36245,10 @@ impl TrajectDb {
                         );
                         sp.attributes.remove("_peerdb_version");
                     }
+                    let effective_allow_eqver =
+                        allow_equal_version_replace.is_none() && allow_equal_ver_replace;
                     let incoming_rank = usize::from(
-                        allow_equal_ver_replace
+                        effective_allow_eqver
                             || in_del
                             || allow_equal_version_replace
                                 .is_some_and(|keys| keys.contains(&key)),
@@ -36261,7 +36267,7 @@ impl TrajectDb {
                         // or a Multi-Raft entry below `LEVEL_EQUAL_VERSION_SPAN_REPLACE`.
                         continue;
                     }
-                    let eqver_replaces_ambiguous_cost = allow_equal_ver_replace
+                    let eqver_replaces_ambiguous_cost = effective_allow_eqver
                         && in_ver == ex.max_ver
                         && !ex.max_ver_has_tombstone
                         && ex.max_ver_span.as_ref().is_some_and(
@@ -43071,6 +43077,11 @@ fn prune_secondary_indexes_for_erasure(
     if let Ok(mut idx) = db.indexes.write() {
         if !id_pairs.is_empty() {
             apply_remove_index_ids(&mut idx, &id_pairs);
+        }
+        if idx.remote_ivf_dim.is_some() {
+            idx.remote_excluded_ids.extend(excluded_ids.iter().copied());
+            idx.remote_excluded_traces
+                .extend(excluded_traces.iter().copied());
         }
         if !excluded_traces.is_empty() {
             idx.fulltext.remove_traces(excluded_traces);

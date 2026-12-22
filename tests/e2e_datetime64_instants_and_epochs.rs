@@ -730,13 +730,13 @@ fn datetime_integer_epochs_agree_across_all_readers_and_precisions() {
         {
             assert_eq!(
                 pg_cell_str(c0),
-                "2026-01-01 00:00:00",
-                "[{phase}] PG text row 1 col={} must match row 2 canonical timestamp",
+                "2026-01-01 00:00:00+00",
+                "[{phase}] PG text row 1 col={} must match row 2 canonical timestamptz",
                 col_idx + 1
             );
             assert_eq!(
                 pg_cell_str(c1),
-                "2026-01-01 00:00:00",
+                "2026-01-01 00:00:00+00",
                 "[{phase}] PG text row 2 col={}",
                 col_idx + 1
             );
@@ -1196,12 +1196,12 @@ fn datetime64_all_precisions_0_to_9_exact_epochs_zonemaps_and_conditional_exprs(
         for (idx, (col, _)) in cols_and_vals.iter().enumerate() {
             assert_eq!(
                 pg_cell_str(&pg_txt.rows[0][idx + 1]),
-                "2026-01-01 00:00:00",
+                "2026-01-01 00:00:00+00",
                 "[{phase}] PG text row 1 {col}"
             );
             assert_eq!(
                 pg_cell_str(&pg_txt.rows[1][idx + 1]),
-                "2026-01-01 00:00:00",
+                "2026-01-01 00:00:00+00",
                 "[{phase}] PG text row 2 {col}"
             );
         }
@@ -1420,16 +1420,23 @@ fn datetime64_flushed_p7_p8_zonemap_topk_pgwire_cast_coalesce_and_join() {
         assert!(pg_txt.error.is_none(), "[{phase}] PG text cond/cast: {:?}", pg_txt.error);
         assert_eq!(pg_txt.rows.len(), 2);
         for (row_idx, row) in pg_txt.rows.iter().enumerate() {
-            for col_idx in [1usize, 2, 3, 4, 5, 7, 8, 9, 10, 11] {
+            for col_idx in [1usize, 2, 3, 4, 5, 7, 9, 11] {
+                assert_eq!(
+                    pg_cell_str(&row[col_idx]),
+                    "2026-01-01 00:00:00+00",
+                    "[{phase}] PG text row={row_idx} col={col_idx}"
+                );
+            }
+            for col_idx in [8usize, 10] {
                 assert_eq!(
                     pg_cell_str(&row[col_idx]),
                     "2026-01-01 00:00:00",
-                    "[{phase}] PG text row={row_idx} col={col_idx}"
+                    "[{phase}] PG text row={row_idx} col={col_idx} (TIMESTAMP)"
                 );
             }
             assert_eq!(
                 pg_cell_str(&row[6]),
-                "1990-01-01 00:00:00",
+                "1990-01-01 00:00:00+00",
                 "[{phase}] PG text row={row_idx} CAST 1990 AS DateTime64(8)"
             );
         }
@@ -1522,7 +1529,7 @@ fn datetime64_flushed_p7_p8_zonemap_topk_pgwire_cast_coalesce_and_join() {
             let col_idx = offset + 1;
             assert_eq!(
                 pg_cell_str(cell),
-                "2026-01-01 00:00:00",
+                "2026-01-01 00:00:00+00",
                 "[{phase}] PG text JOIN col={col_idx}"
             );
         }
@@ -1728,8 +1735,8 @@ fn pgwire_epoch_boundary_timestamp_casts_and_p78_ns_roundtrip() {
                 &format!("SELECT d7, d8 FROM p78_ns WHERE id = {id}"),
             );
             assert!(pg_r.error.is_none(), "[{phase}] PG p78_ns id={id} error: {:?}", pg_r.error);
-            assert_eq!(pg_cell_str(&pg_r.rows[0][0]), d7_txt, "[{phase}] PG d7 id={id}");
-            assert_eq!(pg_cell_str(&pg_r.rows[0][1]), d8_txt, "[{phase}] PG d8 id={id}");
+            assert_eq!(pg_cell_str(&pg_r.rows[0][0]), format!("{d7_txt}+00"), "[{phase}] PG d7 id={id}");
+            assert_eq!(pg_cell_str(&pg_r.rows[0][1]), format!("{d8_txt}+00"), "[{phase}] PG d8 id={id}");
         }
     }
 
@@ -1740,8 +1747,8 @@ fn pgwire_epoch_boundary_timestamp_casts_and_p78_ns_roundtrip() {
         "SELECT CAST('1980-01-01 00:00:00' AS DateTime64(8)), CAST('1970-02-01 00:00:00' AS DateTime64(7))",
     );
     assert!(pg_cast_80.error.is_none(), "PG cast 1980/1970 error: {:?}", pg_cast_80.error);
-    assert_eq!(pg_cell_str(&pg_cast_80.rows[0][0]), "1980-01-01 00:00:00");
-    assert_eq!(pg_cell_str(&pg_cast_80.rows[0][1]), "1970-02-01 00:00:00");
+    assert_eq!(pg_cell_str(&pg_cast_80.rows[0][0]), "1980-01-01 00:00:00+00");
+    assert_eq!(pg_cell_str(&pg_cast_80.rows[0][1]), "1970-02-01 00:00:00+00");
 
     // Near-epoch ISO string parsing via toDateTime64 / toDateTime / parseDateTime64BestEffort
     // must return exact Unix nanoseconds without rescaling < 1e16 ns values.
@@ -2185,8 +2192,13 @@ fn datetime64_pre1970_and_unparseable_min_max_matches_across_permutations_and_fl
              ENGINE = MergeTree ORDER BY id"
         ))
         .unwrap();
-        db.query(&format!("INSERT INTO {tbl} VALUES {rows_sql}"))
-            .unwrap();
+        {
+            let _legacy = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                trajectdb::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES - 1,
+            );
+            db.query(&format!("INSERT INTO {tbl} VALUES {rows_sql}"))
+                .unwrap();
+        }
         for phase in ["memtable", "flushed", "compacted"] {
             if phase == "flushed" {
                 db.custom_tables().flush_table(tbl).unwrap();
@@ -2616,8 +2628,13 @@ fn datetime64_storage_topk_malformed_offset_does_not_false_prune() {
         // Unflushed (memtable/executor) baseline: unparseable offset sorts before parsed instants.
         db.query(&format!("INSERT INTO {tbl} VALUES (1, '2024-01-01 00:00:00')"))
             .unwrap();
-        db.query(&format!("INSERT INTO {tbl} VALUES (2, '{bad_ts}')"))
-            .unwrap();
+        {
+            let _legacy = ApplyLevelScope::enter(
+                trajectdb::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES - 1,
+            );
+            db.query(&format!("INSERT INTO {tbl} VALUES (2, '{bad_ts}')"))
+                .unwrap();
+        }
 
         let mem_asc_all = db
             .query(&format!("SELECT id FROM {tbl} ORDER BY ts"))
@@ -2652,8 +2669,13 @@ fn datetime64_storage_topk_malformed_offset_does_not_false_prune() {
         ))
         .unwrap();
         db.custom_tables().flush_table(&tbl_f).unwrap();
-        db.query(&format!("INSERT INTO {tbl_f} VALUES (2, '{bad_ts}')"))
-            .unwrap();
+        {
+            let _legacy = ApplyLevelScope::enter(
+                trajectdb::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES - 1,
+            );
+            db.query(&format!("INSERT INTO {tbl_f} VALUES (2, '{bad_ts}')"))
+                .unwrap();
+        }
         db.custom_tables().flush_table(&tbl_f).unwrap();
 
         // Direct query must match memtable/executor identically.

@@ -13536,7 +13536,21 @@ fn execute_statement_inner_body(
                         }
                         DictValue::from_json(&jv)
                     } else {
-                        if let Some(err) = empty_ctx.take_eval_error() {
+                        if crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                        ) && let Some(msg) = empty_ctx.permission_error.get()
+                        {
+                            return Err(DbError::PermissionDenied(msg.clone()));
+                        }
+                        if let Some(err) = empty_ctx.take_eval_error()
+                            && matches!(
+                                err,
+                                DbError::PermissionDenied(_)
+                                    | DbError::Timeout(_)
+                                    | DbError::QueryCancelled(_)
+                                    | DbError::ResourceExhausted(_)
+                            )
+                        {
                             return Err(err);
                         }
                         if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
