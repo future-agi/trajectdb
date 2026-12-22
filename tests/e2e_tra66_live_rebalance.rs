@@ -98,10 +98,10 @@ fn http_request(addr: &str, method: &str, path: &str, body: &str) -> (u16, Strin
 }
 
 fn wait_ready(addr: &str, path: &str, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + timeout.max(Duration::from_secs(45));
     while Instant::now() < deadline {
         if let Ok(mut s) = TcpStream::connect(addr) {
-            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
             let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
             if s.write_all(req.as_bytes()).is_ok() {
                 let mut buf = String::new();

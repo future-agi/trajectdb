@@ -7353,6 +7353,15 @@ fn execute_statement_inner_body(
                                 {
                                     return Err(DbError::PermissionDenied(msg.clone()));
                                 }
+                                if let Some(err) = empty_ctx.take_eval_error()
+                                    && !in_replicated_apply_context()
+                                    && matches!(
+                                        err,
+                                        DbError::Timeout(_) | DbError::QueryCancelled(_)
+                                    )
+                                {
+                                    return Err(err);
+                                }
                                 if !in_replicated_apply_context()
                                     && crate::query::regex::is_tripped()
                                 {
@@ -7428,6 +7437,12 @@ fn execute_statement_inner_body(
                         ) && let Some(msg) = empty_ctx.permission_error.get()
                         {
                             return Err(DbError::PermissionDenied(msg.clone()));
+                        }
+                        if let Some(err) = empty_ctx.take_eval_error()
+                            && !in_replicated_apply_context()
+                            && matches!(err, DbError::Timeout(_) | DbError::QueryCancelled(_))
+                        {
+                            return Err(err);
                         }
                         if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
                             return Err(regex_abort_error(qctx));
@@ -11122,6 +11137,12 @@ fn execute_statement_inner_body(
                     ) && let Some(msg) = empty_ctx.permission_error.get()
                     {
                         return Err(DbError::PermissionDenied(msg.clone()));
+                    }
+                    if let Some(err) = empty_ctx.take_eval_error()
+                        && !in_replicated_apply_context()
+                        && matches!(err, DbError::Timeout(_) | DbError::QueryCancelled(_))
+                    {
+                        return Err(err);
                     }
                     if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
                         return Err(regex_abort_error(qctx));

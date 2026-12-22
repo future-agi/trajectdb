@@ -21256,6 +21256,40 @@ mod tests {
         s.flush().unwrap();
     }
 
+    /// Gracefully terminate a mock PG logical-replication `CopyBoth` stream after sending
+    /// `CopyDone` (`b'c'`). Half-closes the write side and keeps draining client standby-status
+    /// and `Terminate` bytes until the peer closes the socket (or `stop` is signaled), preventing
+    /// Windows loopback from delivering `WSAECONNABORTED` (10053) due to dropping a socket with
+    /// unread data while the client is still reconciling DDL on another connection.
+    fn finish_test_pg_copy_stream(s: &mut std::net::TcpStream, stop: &AtomicBool) {
+        use std::io::{Read, Write};
+        write_test_pg_msg(s, b'c', &[]);
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut drain = [0u8; 256];
+        while Instant::now() < deadline {
+            match s.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     fn send_test_pg_rows(
         s: &mut std::net::TcpStream,
         cols: &[&str],
@@ -22046,6 +22080,7 @@ mod tests {
                         let s_2pc_pre_w = Arc::clone(&s_2pc_pre_bg);
                         let abort_pre_w = Arc::clone(&abort_pre_bg);
                         let lock_before_w = Arc::clone(&lock_before_bg);
+                        let stop_w = Arc::clone(&stop_bg);
                         workers.push(std::thread::spawn(move || {
                             let mut len_buf = [0u8; 4];
                             if s.read_exact(&mut len_buf).is_err() {
@@ -22241,16 +22276,7 @@ mod tests {
                                     );
                                     write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x1350, true));
                                     std::thread::sleep(Duration::from_millis(150));
-                                    write_test_pg_msg(&mut s, b'c', &[]);
-                                    let _ = s.flush();
-                                    let _ = s.shutdown(std::net::Shutdown::Write);
-                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                                    let mut drain = [0u8; 256];
-                                    while let Ok(n) = s.read(&mut drain) {
-                                        if n == 0 {
-                                            break;
-                                        }
-                                    }
+                                    finish_test_pg_copy_stream(&mut s, &stop_w);
                                     break;
                                 } else if sql.starts_with("LOCK TABLE ") {
                                     if sql.contains("s_stream") && cur_phase < 1 {
@@ -22605,6 +22631,7 @@ mod tests {
                         let committed_w = Arc::clone(&committed_bg);
                         let checks_w = Arc::clone(&checks_bg);
                         let lock_before_w = Arc::clone(&lock_before_bg);
+                        let stop_w = Arc::clone(&stop_bg);
                         workers.push(std::thread::spawn(move || {
                             let mut len_buf = [0u8; 4];
                             if s.read_exact(&mut len_buf).is_err() {
@@ -22715,16 +22742,7 @@ mod tests {
                                     );
                                     write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x2180, true));
                                     std::thread::sleep(Duration::from_millis(150));
-                                    write_test_pg_msg(&mut s, b'c', &[]);
-                                    let _ = s.flush();
-                                    let _ = s.shutdown(std::net::Shutdown::Write);
-                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                                    let mut drain = [0u8; 256];
-                                    while let Ok(n) = s.read(&mut drain) {
-                                        if n == 0 {
-                                            break;
-                                        }
-                                    }
+                                    finish_test_pg_copy_stream(&mut s, &stop_w);
                                     break;
                                 } else if sql.starts_with("LOCK TABLE ") {
                                     if !is_committed {
@@ -22963,6 +22981,7 @@ mod tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                        let stop_w = Arc::clone(&stop_bg);
                         workers.push(std::thread::spawn(move || {
                             let mut len_buf = [0u8; 4];
                             if s.read_exact(&mut len_buf).is_err() {
@@ -23153,16 +23172,7 @@ mod tests {
 
                                     write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x3230, true));
                                     std::thread::sleep(Duration::from_millis(150));
-                                    write_test_pg_msg(&mut s, b'c', &[]);
-                                    let _ = s.flush();
-                                    let _ = s.shutdown(std::net::Shutdown::Write);
-                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                                    let mut drain = [0u8; 256];
-                                    while let Ok(n) = s.read(&mut drain) {
-                                        if n == 0 {
-                                            break;
-                                        }
-                                    }
+                                    finish_test_pg_copy_stream(&mut s, &stop_w);
                                     break;
                                 } else if sql.contains("FROM pg_attribute") {
                                     // Live catalog is ALREADY ahead of the WAL decode position:
@@ -23960,6 +23970,7 @@ mod tests {
                             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
                             let dc = Arc::clone(&deferred_checked_bg);
                             let cm = Arc::clone(&committed_bg);
+                            let stop_w = Arc::clone(&stop_bg);
                             workers.push(std::thread::spawn(move || {
                                 let mut len_buf = [0u8; 4];
                                 if s.read_exact(&mut len_buf).is_err() {
@@ -24110,10 +24121,7 @@ mod tests {
                                                 &test_enc_commit(0x5220, 0x5230),
                                             ),
                                         );
-                                        write_test_pg_msg(&mut s, b'c', &[]);
-                                        let _ = s.shutdown(std::net::Shutdown::Write);
-                                        let mut sink_buf = [0u8; 256];
-                                        while s.read(&mut sink_buf).unwrap_or(0) > 0 {}
+                                        finish_test_pg_copy_stream(&mut s, &stop_w);
                                         break;
                                     } else if sql.contains("FROM pg_attribute") {
                                         let is_full_attrs = sql.contains("atttypid");

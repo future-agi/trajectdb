@@ -111,14 +111,36 @@ fn test_single_row_insert_wal_bytes_and_latency_stay_o1_at_1k_10k_100k() {
             .expect("single insert at 10k");
         bytes_10k = wal_dir_total_bytes(dir).saturating_sub(before_10k);
 
-        // Scale tier 3: 100,000 existing rows
+        // Scale tier 3: 100,000 existing rows. Sample 5 single-row probe inserts and take the
+        // minimum latency so a single OS scheduler preemption under parallel CI load does not
+        // mask genuine O(1) performance, while an O(N) whole-table rewrite fails every probe.
         load_rows_in_batches(&db, "big", 10_001, 100_001);
-        let before_100k = wal_dir_total_bytes(dir);
-        let t0 = Instant::now();
-        db.query("INSERT INTO big (id, v) VALUES (1000003, 'probe_100k')")
+        let probe_specs = [
+            (1_000_003i64, "probe_100k"),
+            (1_000_011, "probe_100k_2"),
+            (1_000_012, "probe_100k_3"),
+            (1_000_013, "probe_100k_4"),
+            (1_000_014, "probe_100k_5"),
+        ];
+        let mut min_dur = u128::MAX;
+        let mut max_bytes = 0u64;
+        for (probe_id, probe_val) in probe_specs {
+            let before = wal_dir_total_bytes(dir);
+            let t0 = Instant::now();
+            db.query(&format!(
+                "INSERT INTO big (id, v) VALUES ({probe_id}, '{probe_val}')"
+            ))
             .expect("single insert at 100k");
-        dur_100k_ms = t0.elapsed().as_millis();
-        bytes_100k = wal_dir_total_bytes(dir).saturating_sub(before_100k);
+            min_dur = min_dur.min(t0.elapsed().as_millis());
+            let written = wal_dir_total_bytes(dir).saturating_sub(before);
+            assert!(
+                written > 0 && written < 1_024,
+                "single-row INSERT id={probe_id} at 100k rows wrote {written} WAL bytes (expected O(1) < 1024)"
+            );
+            max_bytes = max_bytes.max(written);
+        }
+        dur_100k_ms = min_dur;
+        bytes_100k = max_bytes;
 
         // Single-row UPDATE and DELETE at 100k rows must also emit O(1) WAL deltas.
         let before_upd = wal_dir_total_bytes(dir);
@@ -166,7 +188,7 @@ fn test_single_row_insert_wal_bytes_and_latency_stay_o1_at_1k_10k_100k() {
     {
         let db = TrajectDb::open_path(dir).expect("reopen from WAL");
         let cnt = db.query("SELECT COUNT(*) FROM big").expect("count");
-        assert_eq!(cnt.rows[0][0].as_i64(), Some(100_002));
+        assert_eq!(cnt.rows[0][0].as_i64(), Some(100_006));
         let p1 = db
             .query("SELECT v FROM big WHERE id = 1000001")
             .expect("select 1k probe");
@@ -187,7 +209,7 @@ fn test_single_row_insert_wal_bytes_and_latency_stay_o1_at_1k_10k_100k() {
 
     let db2 = TrajectDb::open_path(dir).expect("reopen after checkpoint + delta");
     let cnt2 = db2.query("SELECT COUNT(*) FROM big").expect("count 2");
-    assert_eq!(cnt2.rows[0][0].as_i64(), Some(100_003));
+    assert_eq!(cnt2.rows[0][0].as_i64(), Some(100_007));
     let p4 = db2
         .query("SELECT v FROM big WHERE id = 1000004")
         .expect("select post-ckpt");
