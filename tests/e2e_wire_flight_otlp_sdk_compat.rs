@@ -3686,6 +3686,134 @@ fn pgwire_copy_pipelined_sync_single_rfq_text_escapes_unsupported_opts_and_tx_re
         r_leg_tx
     );
     let _ = pg_simple(&mut s, "ROLLBACK");
+
+    // 5. Single-column COPY empty lines and bare `\r` row terminators (text + CSV):
+    //    - Text `'x\n\n'` -> 2 rows (`'x'`, `''`); `'\n'` -> 1 row (`''`); `'a\rb\r'` -> 2 rows (`'a'`, `'b'`)
+    //    - CSV `'a\n\nb\n'` -> 3 rows (`'a'`, `NULL`, `'b'`); `'a\n\n'` -> 2 rows (`'a'`, `NULL`);
+    //      `'a\n'` control -> 1 row (`'a'`)
+    db.query("CREATE TABLE copy_1c (v Nullable(String)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    let run_copy_1c = |s: &mut TcpStream, sql: &str, payload: &[u8]| -> String {
+        let mut q = sql.as_bytes().to_vec();
+        q.push(0);
+        pg_write_msg(s, b'Q', &q);
+        s.flush().unwrap();
+        let (t, b) = pg_read_msg(s);
+        assert_eq!(
+            t,
+            b'G',
+            "expected CopyInResponse for `{sql}`, got {} ({})",
+            t as char,
+            pg_extract_err_field(&b, b'M')
+        );
+        pg_write_msg(s, b'd', payload);
+        pg_write_msg(s, b'c', &[]);
+        s.flush().unwrap();
+        let mut tag = String::new();
+        loop {
+            let (mt, mb) = pg_read_msg(s);
+            if mt == b'C' {
+                tag = String::from_utf8_lossy(&mb).trim_end_matches('\0').to_string();
+            } else if mt == b'E' {
+                panic!("COPY `{sql}` failed: {}", pg_extract_err_field(&mb, b'M'));
+            } else if mt == b'Z' {
+                break;
+            }
+        }
+        tag
+    };
+
+    assert_eq!(
+        run_copy_1c(&mut s, "COPY copy_1c (v) FROM STDIN", b"x\n\n"),
+        "COPY 2"
+    );
+    let r_t1 = db.query("SELECT v FROM copy_1c").unwrap();
+    assert_eq!(
+        r_t1.rows,
+        vec![
+            vec![JsonValue::String("x".into())],
+            vec![JsonValue::String(String::new())],
+        ]
+    );
+
+    db.query("DROP TABLE copy_1c").unwrap();
+    db.query("CREATE TABLE copy_1c (v Nullable(String)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    assert_eq!(
+        run_copy_1c(&mut s, "COPY copy_1c (v) FROM STDIN", b"\n"),
+        "COPY 1"
+    );
+    assert_eq!(
+        db.query("SELECT v FROM copy_1c").unwrap().rows,
+        vec![vec![JsonValue::String(String::new())]]
+    );
+
+    db.query("DROP TABLE copy_1c").unwrap();
+    db.query("CREATE TABLE copy_1c (v Nullable(String)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    assert_eq!(
+        run_copy_1c(&mut s, "COPY copy_1c (v) FROM STDIN", b"a\rb\r"),
+        "COPY 2"
+    );
+    assert_eq!(
+        db.query("SELECT v FROM copy_1c").unwrap().rows,
+        vec![
+            vec![JsonValue::String("a".into())],
+            vec![JsonValue::String("b".into())],
+        ]
+    );
+
+    db.query("DROP TABLE copy_1c").unwrap();
+    db.query("CREATE TABLE copy_1c (v Nullable(String)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    assert_eq!(
+        run_copy_1c(
+            &mut s,
+            "COPY copy_1c (v) FROM STDIN WITH (FORMAT csv)",
+            b"a\n\nb\n",
+        ),
+        "COPY 3"
+    );
+    assert_eq!(
+        db.query("SELECT v FROM copy_1c").unwrap().rows,
+        vec![
+            vec![JsonValue::String("a".into())],
+            vec![JsonValue::Null],
+            vec![JsonValue::String("b".into())],
+        ]
+    );
+
+    db.query("DROP TABLE copy_1c").unwrap();
+    db.query("CREATE TABLE copy_1c (v Nullable(String)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    assert_eq!(
+        run_copy_1c(
+            &mut s,
+            "COPY copy_1c (v) FROM STDIN WITH (FORMAT csv)",
+            b"a\n\n",
+        ),
+        "COPY 2"
+    );
+    assert_eq!(
+        db.query("SELECT v FROM copy_1c").unwrap().rows,
+        vec![vec![JsonValue::String("a".into())], vec![JsonValue::Null]]
+    );
+
+    db.query("DROP TABLE copy_1c").unwrap();
+    db.query("CREATE TABLE copy_1c (v Nullable(String)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    assert_eq!(
+        run_copy_1c(
+            &mut s,
+            "COPY copy_1c (v) FROM STDIN WITH (FORMAT csv)",
+            b"a\n",
+        ),
+        "COPY 1"
+    );
+    assert_eq!(
+        db.query("SELECT v FROM copy_1c").unwrap().rows,
+        vec![vec![JsonValue::String("a".into())]]
+    );
 }
 
 #[test]

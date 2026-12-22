@@ -1632,14 +1632,24 @@ fn unify_two_arrow_data_types(a: &DataType, b: &DataType) -> Option<DataType> {
     {
         return Some(DataType::Utf8);
     }
-    // Mixed scalar vs container across shards (e.g., Int64 vs Struct/Map) degrades cleanly to Utf8.
+    // Rolling-upgrade & mixed-shard container reconciliation: an older v1.12.0 shard emits
+    // `List<...>` for a Tuple column while an upgraded shard emits `Struct<...>`, and any
+    // mismatched container pair or scalar-vs-container pair degrades cleanly to Utf8.
+    let is_container = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Struct(_) | DataType::Map(_, _) | DataType::List(_)
+        )
+    };
+    if is_container(a) && is_container(b) {
+        return Some(DataType::Utf8);
+    }
     let is_scalar = |dt: &DataType| {
         matches!(
             dt,
             DataType::Int64 | DataType::Float64 | DataType::Boolean | DataType::Utf8
         )
     };
-    let is_container = |dt: &DataType| matches!(dt, DataType::Struct(_) | DataType::Map(_, _));
     if (is_scalar(a) && is_container(b)) || (is_scalar(b) && is_container(a)) {
         return Some(DataType::Utf8);
     }
@@ -2185,13 +2195,58 @@ mod tests {
 
         // 3. Int64 vs Struct -> Utf8 fallback
         assert_eq!(
-            unify_arrow_data_types("mixed", &[DataType::Int64, struct_dt], &DataType::Utf8)
+            unify_arrow_data_types("mixed", &[DataType::Int64, struct_dt.clone()], &DataType::Utf8)
                 .unwrap(),
             DataType::Utf8
         );
 
-        // 4. Recursive List(Int64) vs List(Float64) -> List(Float64)
+        // 4. Rolling-upgrade Tuple reconciliation: older shard List<Int64>/List<Utf8> vs
+        //    upgraded shard Struct<...> unifies to Utf8 and casts cleanly!
         let list_i64 = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+        let list_utf8 = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+        assert_eq!(
+            unify_arrow_data_types("tup", &[list_i64.clone(), struct_dt.clone()], &DataType::Utf8)
+                .unwrap(),
+            DataType::Utf8
+        );
+        assert_eq!(
+            unify_arrow_data_types("tup", &[list_utf8, struct_dt.clone()], &DataType::Utf8)
+                .unwrap(),
+            DataType::Utf8
+        );
+        let struct_arr: ArrayRef = Arc::new(
+            StructArray::try_from(vec![
+                (
+                    "_1",
+                    Arc::new(Int64Array::from(vec![Some(7)])) as ArrayRef,
+                ),
+                (
+                    "_2",
+                    Arc::new(arrow_array::StringArray::from(vec![Some("ok")])) as ArrayRef,
+                ),
+            ])
+            .unwrap(),
+        );
+        let cast_struct_utf8 = cast_arrow_array(&struct_arr, &DataType::Utf8).unwrap();
+        let struct_strs = cast_struct_utf8
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        assert_eq!(struct_strs.value(0), "[7,\"ok\"]");
+
+        let mut lb = ListBuilder::new(Int64Builder::new());
+        lb.values().append_value(7);
+        lb.values().append_value(8);
+        lb.append(true);
+        let list_arr: ArrayRef = Arc::new(lb.finish());
+        let cast_list_utf8 = cast_arrow_array(&list_arr, &DataType::Utf8).unwrap();
+        let list_strs = cast_list_utf8
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        assert_eq!(list_strs.value(0), "[7,8]");
+
+        // 5. Recursive List(Int64) vs List(Float64) -> List(Float64)
         let list_f64 = DataType::List(Arc::new(Field::new("item", DataType::Float64, true)));
         assert_eq!(
             unify_arrow_data_types("nums", &[list_i64, list_f64.clone()], &DataType::Utf8).unwrap(),

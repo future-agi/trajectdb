@@ -79131,7 +79131,11 @@ fn expr_is_pure_vec_const(expr: &Expr) -> bool {
         Expr::Cast {
             expr: inner,
             target_type,
-        } => !is_pg_catalog_cast_type(target_type) && expr_is_pure_vec_const(inner),
+        } => {
+            (crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+                || !is_pg_catalog_cast_type(target_type))
+                && expr_is_pure_vec_const(inner)
+        }
         Expr::Binary {
             left,
             op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
@@ -116968,6 +116972,29 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expr_is_pure_vec_const_gates_pg_catalog_casts_by_apply_level() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        for target in ["regclass", "pg_catalog.regtype", "oid", "name"] {
+            let expr = Expr::Cast {
+                expr: Box::new(Expr::Literal(Literal::Str("spans".into()))),
+                target_type: target.into(),
+            };
+            assert!(
+                !expr_is_pure_vec_const(&expr),
+                "at level 2, {target} cast must not be folded with a contextless EvalContext"
+            );
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert!(
+                    expr_is_pure_vec_const(&expr),
+                    "at level 1, {target} cast must match dev folding behavior"
+                );
+            }
+        }
     }
 
     #[test]

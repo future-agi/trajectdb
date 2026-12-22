@@ -4853,25 +4853,9 @@ fn parse_pg_copy_text_rows(
         } else if c == delimiter {
             row_has_chars = true;
             cur_fields.push(std::mem::take(&mut cur_field));
-        } else if c == '\n' {
-            if !row_has_chars && chars.peek().is_none() {
-                break;
-            }
-            let eod = flush_row(
-                &mut cur_fields,
-                &mut cur_field,
-                &mut rows,
-                &mut skipped_header,
-                &mut line_no,
-            )?;
-            row_has_chars = false;
-            if eod {
-                return Ok(rows);
-            }
-        } else if c == '\r' && chars.peek() == Some(&'\n') {
-            chars.next();
-            if !row_has_chars && chars.peek().is_none() {
-                break;
+        } else if c == '\r' || c == '\n' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
             }
             let eod = flush_row(
                 &mut cur_fields,
@@ -4945,10 +4929,8 @@ fn parse_pg_copy_csv_rows(
             if c == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
             }
-            if !cur_row.is_empty() || field_started || !cur_field.is_empty() {
-                cur_row.push((std::mem::take(&mut cur_field), was_quoted));
-                rows.push(std::mem::take(&mut cur_row));
-            }
+            cur_row.push((std::mem::take(&mut cur_field), was_quoted));
+            rows.push(std::mem::take(&mut cur_row));
             was_quoted = false;
             field_started = false;
         } else {
