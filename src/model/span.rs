@@ -1465,18 +1465,12 @@ impl Span {
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
     /// export/import, geo-replication), preserving server-stamped [`ATTR_RLS_TENANT_SCOPE`] and
-    /// [`ATTR_WAN_TENANT_PROVENANCE`] that [`Self::to_json`] intentionally hides from public API
-    /// responses (`TRA-13`).
+    /// verbatim [`ATTR_WAN_TENANT_PROVENANCE`] that [`Self::to_json`] intentionally hides from
+    /// public API responses (`TRA-13`).
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
         let rls_scope = self.rls_tenant_scope().map(str::to_string);
-        let wan_prov = self
-            .attributes
-            .get(ATTR_WAN_TENANT_PROVENANCE)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let wan_prov = self.attributes.get(ATTR_WAN_TENANT_PROVENANCE).cloned();
         if (rls_scope.is_some() || wan_prov.is_some())
             && let JsonValue::Object(ref mut m) = val
         {
@@ -1485,10 +1479,7 @@ impl Span {
                     attrs.insert(ATTR_RLS_TENANT_SCOPE.into(), JsonValue::String(s.clone()));
                 }
                 if let Some(ref p) = wan_prov {
-                    attrs.insert(
-                        ATTR_WAN_TENANT_PROVENANCE.into(),
-                        JsonValue::String(p.clone()),
-                    );
+                    attrs.insert(ATTR_WAN_TENANT_PROVENANCE.into(), p.clone());
                 }
             };
             match m.get_mut("attributes") {
@@ -1504,8 +1495,9 @@ impl Span {
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] and [`ATTR_WAN_TENANT_PROVENANCE`] while public
-    /// [`Self::from_json`] continues to strip them (`TRA-13`).
+    /// [`ATTR_RLS_TENANT_SCOPE`] and verbatim [`ATTR_WAN_TENANT_PROVENANCE`] (including any
+    /// non-string, empty, or padded value emitted by a pre-upgrade peer during mixed-version
+    /// level-1 apply) while public [`Self::from_json`] continues to strip them (`TRA-13`).
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1517,17 +1509,14 @@ impl Span {
         let wan_prov = v
             .get("attributes")
             .and_then(|a| a.get(ATTR_WAN_TENANT_PROVENANCE))
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .cloned();
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
         }
         if let Some(prov) = wan_prov {
             sp.attributes
-                .insert(ATTR_WAN_TENANT_PROVENANCE.into(), JsonValue::String(prov));
+                .insert(ATTR_WAN_TENANT_PROVENANCE.into(), prov);
         }
         Ok(sp)
     }

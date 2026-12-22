@@ -690,8 +690,14 @@ fn extract_wan_tenant_provenance<'a>(
         .attributes
         .get(ATTR_WAN_TENANT_PROVENANCE)
         .and_then(|v| v.as_str())?;
+    if prov.is_empty() || prov != prov.trim() {
+        return None;
+    }
     if let Some(rest) = prov.strip_prefix("col:") {
         let (raw_col, raw_tenant) = rest.rsplit_once('=')?;
+        if raw_col != raw_col.trim() || raw_tenant != raw_tenant.trim() {
+            return None;
+        }
         let col = custom_oidc_tenant_col_name(Some(raw_col))?;
         let tenant = validate_tenant_id(raw_tenant).ok()?;
         if matches!(
@@ -703,6 +709,9 @@ fn extract_wan_tenant_provenance<'a>(
         return None;
     }
     if let Some(raw_tenant) = prov.strip_prefix("user_id=") {
+        if raw_tenant != raw_tenant.trim() {
+            return None;
+        }
         let tenant = validate_tenant_id(raw_tenant).ok()?;
         if !span.user_id.trim().is_empty()
             && validate_tenant_id(&span.user_id).ok().as_deref() == Some(tenant.as_str())
@@ -712,6 +721,9 @@ fn extract_wan_tenant_provenance<'a>(
         return None;
     }
     if let Some(raw_tenant) = prov.strip_prefix("tenant=") {
+        if raw_tenant != raw_tenant.trim() {
+            return None;
+        }
         let tenant = validate_tenant_id(raw_tenant).ok()?;
         if let Some(col) = custom_oidc_tenant_col_name(oidc_tenant_col)
             && matches!(
@@ -12362,5 +12374,66 @@ mod tests {
         drop(db_b);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_internal_json_preserves_verbatim_and_rejects_malformed() {
+        let base_span = || {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "prov_parity".into(),
+                start_ns: 1_760_000_000_000_000_000,
+                end_ns: 1_760_000_000_000_500_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+            sp
+        };
+
+        // Level-1 mixed-version apply parity: non-string, empty, and whitespace-padded
+        // `__trajectdb_wan_tenant` values emitted by a pre-upgrade leader survive
+        // `from_internal_json` -> `to_internal_json` verbatim, while
+        // `extract_wan_tenant_provenance` ignores all malformed values.
+        for malformed in [
+            JsonValue::Int(5),
+            JsonValue::String(String::new()),
+            JsonValue::String(" col:_tenant=acme-eu ".into()),
+            JsonValue::String("col:_tenant=acme-eu ".into()),
+        ] {
+            let mut sp = base_span();
+            sp.attributes
+                .insert(ATTR_WAN_TENANT_PROVENANCE.into(), malformed.clone());
+            let wire = sp.to_internal_json();
+            assert_eq!(
+                wire.get("attributes")
+                    .and_then(|a| a.get(ATTR_WAN_TENANT_PROVENANCE)),
+                Some(&malformed),
+                "to_internal_json must preserve {malformed:?} verbatim"
+            );
+            let decoded = Span::from_internal_json(&wire).unwrap();
+            assert_eq!(
+                decoded.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+                Some(&malformed),
+                "from_internal_json must preserve {malformed:?} verbatim"
+            );
+            assert!(
+                extract_wan_tenant_provenance(&decoded, None).is_none(),
+                "extract_wan_tenant_provenance must reject malformed {malformed:?}"
+            );
+        }
+
+        // Canonical provenance round-trips and validates cleanly.
+        let mut ok_sp = base_span();
+        ok_sp.attributes.insert(
+            ATTR_WAN_TENANT_PROVENANCE.into(),
+            JsonValue::String("col:_tenant=acme-eu".into()),
+        );
+        let decoded_ok = Span::from_internal_json(&ok_sp.to_internal_json()).unwrap();
+        assert_eq!(
+            extract_wan_tenant_provenance(&decoded_ok, Some("org_unit")),
+            Some(("acme-eu".to_string(), Some("_tenant"), false))
+        );
     }
 }

@@ -26,7 +26,9 @@ pub const ATTR_RLS_TENANT_SCOPE: &str = "__trajectdb_rls_scope";
 /// Internal attribute key stamped on WAN-received extended-tenant spans so receiver-initiated
 /// erasures preserve the original WAN tenant and column even when the receiving region has a
 /// different or unset OIDC `tenant_rls_column`. Clients can NEVER set or spoof this key; it is
-/// stripped/rejected on every ingest entrypoint and hidden from public JSON.
+/// stripped/rejected on client JSON/OTLP/ClickHouse ingest and coordinator span writes,
+/// preserved across trusted internal replication/rebalance/shard export-import hops, and hidden
+/// from public JSON.
 pub const ATTR_WAN_TENANT_PROVENANCE: &str = "__trajectdb_wan_tenant";
 
 /// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
