@@ -12,24 +12,38 @@
 //! 6. Equality-correlated `NOT EXISTS`, `EXISTS`, `IN`, and scalar subqueries over `spans`
 //!    decorrelating to linear `O(N)` execution with exact `LEFT JOIN` / `GROUP BY` parity.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-fn require_real_clients() -> bool {
-    std::env::var("TRAJECTDB_REQUIRE_REAL_CLIENTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-fn find_python_with_module(module: &str) -> Option<String> {
+/// Run a Python verification script requiring `module`.
+///
+/// Resolution order:
+/// 1. `TRAJECTDB_TEST_PYTHON` / `TRAJECTDB_PY_VENV` (when set in the environment) or `python3` on
+///    `PATH` if `module` is already importable.
+/// 2. `uv run --with <uv_pkg> python3` when `uv_pkg` is provided and `uv` is on `PATH` (used in
+///    CI where `rust-gate.yml` installs `uv`).
+/// 3. Otherwise delegates to [`crate::require::require_or_skip`], which panics under
+///    `TDB_STRICT_SKIPS=1` (CI) and prints a visible `[SKIP]` line locally — never silently skips.
+fn run_python_with_module(
+    module: &str,
+    uv_pkg: Option<&str>,
+    capability: crate::require::Capability,
+    script: &str,
+    args: &[&str],
+) -> Option<Output> {
     let mut candidates = Vec::new();
-    if let Ok(p) = std::env::var("TRAJECTDB_PY_VENV") {
-        candidates.push(p);
+    for var in ["TRAJECTDB_TEST_PYTHON", "TRAJECTDB_PY_VENV"] {
+        if let Ok(p) = std::env::var(var)
+            && !p.trim().is_empty()
+        {
+            candidates.push(p);
+        }
     }
-    candidates.push("/work/py_test_venv/bin/python3".to_string());
     candidates.push("python3".to_string());
     for py in candidates {
         let ok = Command::new(&py)
@@ -38,29 +52,105 @@ fn find_python_with_module(module: &str) -> Option<String> {
             .map(|o| o.status.success())
             .unwrap_or(false);
         if ok {
-            return Some(py);
+            let mut cmd = Command::new(&py);
+            cmd.arg("-c").arg(script).args(args);
+            return Some(cmd.output().expect("run python3 verification"));
         }
     }
-    None
-}
-
-fn find_node_ch_client_env() -> Option<String> {
-    let mut paths = Vec::new();
-    if let Ok(p) = std::env::var("NODE_PATH") {
-        paths.push(p);
-    }
-    paths.push("/work/ch_js_test/node_modules".to_string());
-    for np in paths {
-        let ok = Command::new("node")
-            .env("NODE_PATH", &np)
-            .args(["-e", "require('@clickhouse/client')"])
+    if let Some(pkg) = uv_pkg {
+        let has_uv = Command::new("uv")
+            .arg("--version")
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
-        if ok {
-            return Some(np);
+        if has_uv {
+            let mut cmd = Command::new("uv");
+            cmd.args(["run", "--with", pkg, "python3", "-c", script])
+                .args(args);
+            return Some(cmd.output().expect("run uv python3 verification"));
         }
     }
+    crate::require::require_or_skip(
+        capability,
+        &format!("python module '{module}' (and fallback launcher) not available"),
+    );
+    None
+}
+
+/// Resolve a `NODE_PATH` that can `require('@clickhouse/client')`, installing into a shared
+/// process-temp cache via `npm` on demand when `node` + `npm` are available on `PATH`.
+/// Delegates to [`crate::require::require_or_skip`] when unavailable (panics under
+/// `TDB_STRICT_SKIPS=1`).
+fn run_node_with_ch_client(script: &str, args: &[&str]) -> Option<Output> {
+    static INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    let node_can_require = |node_path: Option<&str>| -> bool {
+        let mut cmd = Command::new("node");
+        if let Some(np) = node_path {
+            cmd.env("NODE_PATH", np);
+        }
+        cmd.args(["-e", "require('@clickhouse/client')"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+
+    if node_can_require(None) {
+        let mut cmd = Command::new("node");
+        cmd.arg("-e").arg(script).args(args);
+        return Some(cmd.output().expect("run node @clickhouse/client verification"));
+    }
+
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let has_npm = Command::new("npm")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if has_node && has_npm {
+        let _guard = INSTALL_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let cache_dir = std::env::temp_dir().join("tdb_e2e_ch_js_client_1_11_1");
+        let nm_dir = cache_dir.join("node_modules");
+        let nm_str = nm_dir.to_string_lossy().into_owned();
+        if !node_can_require(Some(&nm_str)) {
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let inst = Command::new("npm")
+                .current_dir(&cache_dir)
+                .args([
+                    "install",
+                    "--no-save",
+                    "--no-audit",
+                    "--no-fund",
+                    "@clickhouse/client@1.11.1",
+                ])
+                .output();
+            if inst.as_ref().is_ok_and(|o| o.status.success()) && node_can_require(Some(&nm_str)) {
+                let mut cmd = Command::new("node");
+                cmd.env("NODE_PATH", &nm_str)
+                    .arg("-e")
+                    .arg(script)
+                    .args(args);
+                return Some(cmd.output().expect("run node @clickhouse/client verification"));
+            }
+        } else {
+            let mut cmd = Command::new("node");
+            cmd.env("NODE_PATH", &nm_str)
+                .arg("-e")
+                .arg(script)
+                .args(args);
+            return Some(cmd.output().expect("run node @clickhouse/client verification"));
+        }
+    }
+
+    crate::require::require_or_skip(
+        crate::require::Capability::Node,
+        "node/npm with '@clickhouse/client' not available",
+    );
     None
 }
 
@@ -69,6 +159,8 @@ use trajectdb::cluster::sharding::ConsistentHashRing;
 use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::engine::TrajectDb;
 use trajectdb::server::http::{HttpServerConfig, spawn_server_with_config};
+use trajectdb::streaming::NetworkEndpointPolicy;
+use trajectdb::streaming::pg_cdc::{PgCdcSink, RemoteHttpTrajectDbSink};
 use trajectdb::{DbConfig, Span, SpanId, SpanKind, SpanStatus, TraceId};
 
 struct TempDirGuard(PathBuf);
@@ -580,20 +672,19 @@ fn clickhouse_http_csv_distinguishes_null_and_empty_string() {
     assert_eq!(coord_csv, "id,s,n\n1,\\N,\\N\n2,\"\",0\n3,\"x\",5\n");
 
     // 6. Real external DuckDB CSV oracle verification (both FORMAT CSV and CSVWithNames).
-    if let Some(py) = find_python_with_module("duckdb") {
-        let (st, csv_all_names) = http_call(
-            &srv.addr,
-            "POST",
-            "/",
-            &[],
-            b"SELECT id, s, n FROM t_csv ORDER BY id ASC FORMAT CSVWithNames",
-        );
-        assert_eq!(st, 200, "CSVWithNames all failed: {csv_all_names}");
-        let p_csv = tmp.0.join("out_no_hdr.csv");
-        let p_csv_hdr = tmp.0.join("out_with_hdr.csv");
-        std::fs::write(&p_csv, &csv_all).unwrap();
-        std::fs::write(&p_csv_hdr, &csv_all_names).unwrap();
-        let script = r#"
+    let (st, csv_all_names) = http_call(
+        &srv.addr,
+        "POST",
+        "/",
+        &[],
+        b"SELECT id, s, n FROM t_csv ORDER BY id ASC FORMAT CSVWithNames",
+    );
+    assert_eq!(st, 200, "CSVWithNames all failed: {csv_all_names}");
+    let p_csv = tmp.0.join("out_no_hdr.csv");
+    let p_csv_hdr = tmp.0.join("out_with_hdr.csv");
+    std::fs::write(&p_csv, &csv_all).unwrap();
+    std::fs::write(&p_csv_hdr, &csv_all_names).unwrap();
+    let duckdb_script = r#"
 import sys, duckdb
 p_csv, p_hdr = sys.argv[1], sys.argv[2]
 expected = [(1, None, None), (2, "", 0), (3, "x", 5), (4, 'a,"b"\nc', 9)]
@@ -603,23 +694,19 @@ r2 = duckdb.sql(f"SELECT id, s, n FROM read_csv('{p_hdr}', header=true, nullstr=
 assert r2 == expected, f"CSVWithNames mismatch: {r2!r} != {expected!r}"
 print("duckdb_csv_ok")
 "#;
-        let out = Command::new(&py)
-            .args([
-                "-c",
-                script,
-                p_csv.to_str().unwrap(),
-                p_csv_hdr.to_str().unwrap(),
-            ])
-            .output()
-            .expect("run duckdb python verification");
+    if let Some(out) = run_python_with_module(
+        "duckdb",
+        None,
+        crate::require::Capability::DuckDb,
+        duckdb_script,
+        &[p_csv.to_str().unwrap(), p_csv_hdr.to_str().unwrap()],
+    ) {
         assert!(
             out.status.success(),
             "DuckDB CSV oracle failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-    } else if require_real_clients() {
-        panic!("TRAJECTDB_REQUIRE_REAL_CLIENTS=1 but duckdb python module was not found");
     }
 
     coord.stop();
@@ -847,8 +934,7 @@ fn clickhouse_http_param_tsv_unescaping_and_array_literals() {
 
     // Part C: Real Python `clickhouse-connect` client end-to-end verification against
     // both standalone and coordinator for escaped strings, arrays, and Decimal exponents.
-    if let Some(py) = find_python_with_module("clickhouse_connect") {
-        let script = r#"
+    let cc_script = r#"
 import sys, clickhouse_connect
 for addr in sys.argv[1:]:
     host, port = addr.rsplit(":", 1)
@@ -882,23 +968,23 @@ for addr in sys.argv[1:]:
     client.close()
 print("clickhouse_connect_ok")
 "#;
-        let out = Command::new(&py)
-            .args(["-c", script, &srv.addr, &coord.addr])
-            .output()
-            .expect("run clickhouse-connect verification");
+    if let Some(out) = run_python_with_module(
+        "clickhouse_connect",
+        Some("clickhouse-connect"),
+        crate::require::Capability::Uv,
+        cc_script,
+        &[&srv.addr, &coord.addr],
+    ) {
         assert!(
             out.status.success(),
             "clickhouse-connect verification failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-    } else if require_real_clients() {
-        panic!("TRAJECTDB_REQUIRE_REAL_CLIENTS=1 but clickhouse_connect module was not found");
     }
 
     // Part D: Real Node.js `@clickhouse/client` verification for string parameter escaping.
-    if let Some(node_path) = find_node_ch_client_env() {
-        let script = r#"
+    let js_params_script = r#"
 const { createClient } = require('@clickhouse/client');
 (async () => {
   for (const addr of process.argv.slice(1)) {
@@ -937,19 +1023,13 @@ const { createClient } = require('@clickhouse/client');
   console.log('clickhouse_js_params_ok');
 })().catch((e) => { console.error(e); process.exit(1); });
 "#;
-        let out = Command::new("node")
-            .env("NODE_PATH", &node_path)
-            .args(["-e", script, &srv.addr, &coord.addr])
-            .output()
-            .expect("run @clickhouse/client params verification");
+    if let Some(out) = run_node_with_ch_client(js_params_script, &[&srv.addr, &coord.addr]) {
         assert!(
             out.status.success(),
             "@clickhouse/client param verification failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-    } else if require_real_clients() {
-        panic!("TRAJECTDB_REQUIRE_REAL_CLIENTS=1 but @clickhouse/client was not found");
     }
 
     coord.stop();
@@ -1123,8 +1203,7 @@ fn clickhouse_http_json_quotes_64bit_integers_by_default_and_honours_setting() {
 
     // Real Node.js `@clickhouse/client` verification that 64-bit integers survive JS JSON.parse
     // verbatim as exact strings by default (no IEEE-754 rounding).
-    if let Some(node_path) = find_node_ch_client_env() {
-        let script = r#"
+    let js_q64_script = r#"
 const { createClient } = require('@clickhouse/client');
 (async () => {
   const want = ['9007199254740993', '-9007199254740995', '1234567890123456789'];
@@ -1158,19 +1237,112 @@ const { createClient } = require('@clickhouse/client');
   console.log('clickhouse_js_quote64_ok');
 })().catch((e) => { console.error(e); process.exit(1); });
 "#;
-        let out = Command::new("node")
-            .env("NODE_PATH", &node_path)
-            .args(["-e", script, &srv.addr, &coord.addr])
-            .output()
-            .expect("run @clickhouse/client quote64 verification");
+    if let Some(out) = run_node_with_ch_client(js_q64_script, &[&srv.addr, &coord.addr]) {
         assert!(
             out.status.success(),
             "@clickhouse/client quote64 verification failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-    } else if require_real_clients() {
-        panic!("TRAJECTDB_REQUIRE_REAL_CLIENTS=1 but @clickhouse/client was not found");
+    }
+
+    // Regression: RemoteHttpTrajectDbSink (PG CDC) explicitly requests unquoted 64-bit integers
+    // on its internal JSONEachRow read-backs so Int64 PK parity and shared-destination TRUNCATE
+    // keep exact numeric JsonValue::Int values on both standalone and coordinator.
+    for target_addr in [&srv.addr, &coord.addr] {
+        let sink = RemoteHttpTrajectDbSink::from_url(
+            &format!("http://{target_addr}"),
+            None,
+            None,
+            None,
+            NetworkEndpointPolicy {
+                allow_private_endpoints_for_test: true,
+            },
+        )
+        .unwrap();
+        let tbl = if target_addr == &srv.addr {
+            "cdc_i64_parity_standalone"
+        } else {
+            "cdc_i64_parity_coord"
+        };
+        sink.execute_ddl(&format!(
+            "CREATE TABLE {tbl} (\
+                id Int64, \
+                src String, \
+                amount Int64, \
+                _peerdb_version Int64, \
+                _peerdb_is_deleted UInt8\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY id"
+        ))
+        .unwrap();
+        let mk_row = |id: i64, src: &str, amount: i64, ver: i64, del: i64| {
+            let mut r = BTreeMap::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r.insert("src".into(), JsonValue::String(src.into()));
+            r.insert("amount".into(), JsonValue::Int(amount));
+            r.insert("_peerdb_version".into(), JsonValue::Int(ver));
+            r.insert("_peerdb_is_deleted".into(), JsonValue::Int(del));
+            r
+        };
+        sink.insert_rows(
+            tbl,
+            vec![
+                mk_row(101, "src_a", 5000, 1, 0),
+                mk_row(102, "src_a", 6000, 1, 0),
+                mk_row(201, "src_b", 7000, 1, 0),
+                mk_row(202, "src_b", 8000, 1, 0),
+            ],
+            &format!("seed-{tbl}"),
+        )
+        .unwrap();
+
+        let fetched = sink
+            .fetch_latest_row_by_pk(tbl, &[("id".into(), JsonValue::Int(101))])
+            .unwrap()
+            .expect("row 101 must be found with matching Int64 PK");
+        assert_eq!(fetched.get("id"), Some(&JsonValue::Int(101)));
+        assert_eq!(fetched.get("amount"), Some(&JsonValue::Int(5000)));
+        assert_eq!(sink.count_live_rows(tbl, "_peerdb_is_deleted").unwrap(), 4);
+
+        let live = sink
+            .fetch_live_rows_for_parity(
+                tbl,
+                &["id".into(), "src".into(), "amount".into()],
+                "_peerdb_is_deleted",
+            )
+            .unwrap();
+        assert_eq!(live.len(), 4);
+        assert!(
+            live.iter().all(|r| matches!(r.get("id"), Some(JsonValue::Int(_)))),
+            "fetch_live_rows_for_parity must decode Int64 PKs as JsonValue::Int, got: {live:?}"
+        );
+
+        // Simulate shared-destination TRUNCATE of src_a only: tombstoning src_a IDs leaves src_b intact.
+        let src_a_tombstones: Vec<_> = live
+            .iter()
+            .filter(|r| r.get("src") == Some(&JsonValue::String("src_a".into())))
+            .map(|r| {
+                let id = r.get("id").and_then(JsonValue::as_i64).unwrap();
+                mk_row(id, "src_a", 0, 2, 1)
+            })
+            .collect();
+        assert_eq!(src_a_tombstones.len(), 2);
+        sink.insert_rows(tbl, src_a_tombstones, &format!("trunc-a-{tbl}"))
+            .unwrap();
+
+        assert_eq!(sink.count_live_rows(tbl, "_peerdb_is_deleted").unwrap(), 2);
+        let remaining = sink
+            .fetch_live_rows_for_parity(
+                tbl,
+                &["id".into(), "src".into(), "amount".into()],
+                "_peerdb_is_deleted",
+            )
+            .unwrap();
+        let rem_ids: Vec<i64> = remaining
+            .iter()
+            .filter_map(|r| r.get("id").and_then(JsonValue::as_i64))
+            .collect();
+        assert_eq!(rem_ids, vec![201, 202]);
     }
 
     coord.stop();
@@ -1239,15 +1411,15 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
         let label = format!("N={expected_total}");
         let filter = buckets_in(n_buckets);
 
-        // 1. Correlated NOT EXISTS vs LEFT JOIN ... IS NULL control.
+        // 1. Correlated NOT EXISTS vs LEFT JOIN ... IS NULL control (scaling BOTH outer and inner with N).
         let not_exists_sql = format!(
             "SELECT COUNT(*) FROM spans s \
              WHERE s.user_id IN ({filter}) \
-               AND NOT EXISTS (SELECT 1 FROM spans c WHERE c.parent_span_id = s.span_id)"
+               AND NOT EXISTS (SELECT 1 FROM spans c WHERE c.user_id IN ({filter}) AND c.parent_span_id = s.span_id)"
         );
         let left_join_sql = format!(
             "SELECT COUNT(*) FROM spans s \
-             LEFT JOIN spans c ON c.parent_span_id = s.span_id \
+             LEFT JOIN spans c ON c.parent_span_id = s.span_id AND c.user_id IN ({filter}) \
              WHERE s.user_id IN ({filter}) AND c.span_id IS NULL"
         );
         let t0 = Instant::now();
@@ -1269,9 +1441,10 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
         );
         ne_times_ms.push(ne_elapsed.as_secs_f64() * 1000.0);
 
-        // 2. Correlated scalar COUNT(*) subquery in SELECT vs LEFT JOIN ... GROUP BY control.
+        // 2. Correlated scalar COUNT(*) subquery in SELECT vs LEFT JOIN ... GROUP BY control
+        //    (scaling BOTH outer and inner with N).
         let scalar_sql = format!(
-            "SELECT s.span_id, (SELECT COUNT(*) FROM spans c WHERE c.parent_span_id = s.span_id) AS child_cnt \
+            "SELECT s.span_id, (SELECT COUNT(*) FROM spans c WHERE c.user_id IN ({filter}) AND c.parent_span_id = s.span_id) AS child_cnt \
              FROM spans s \
              WHERE s.user_id IN ({filter}) \
              ORDER BY s.span_id ASC"
@@ -1279,7 +1452,7 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
         let group_ctrl_sql = format!(
             "SELECT s.span_id, COUNT(c.span_id) AS child_cnt \
              FROM spans s \
-             LEFT JOIN spans c ON c.parent_span_id = s.span_id \
+             LEFT JOIN spans c ON c.parent_span_id = s.span_id AND c.user_id IN ({filter}) \
              WHERE s.user_id IN ({filter}) \
              GROUP BY s.span_id \
              ORDER BY s.span_id ASC"
@@ -1478,4 +1651,142 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
         .unwrap();
     assert_eq!(parent_name_res.rows.len(), 5);
     assert!(parent_name_res.rows.iter().all(|r| r[1] == JsonValue::Null));
+
+    // 9. Untyped attribute-backed span column (`project_id = 42` as Int) matched against String
+    //    column (`pid = '42'`) falls back cleanly to SQL `=` numeric-text coercion.
+    let mut attr_span = Span {
+        trace_id: TraceId::from_hex("0000000000000000000000000000bb01").unwrap(),
+        span_id: SpanId::from_hex("000000000000bb01").unwrap(),
+        name: "int_project_span".into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_000_010_000_000,
+        ..Span::default()
+    };
+    attr_span
+        .attributes
+        .insert("project_id".into(), JsonValue::Int(42));
+    db.ingest_spans(vec![attr_span]).unwrap();
+    db.query("CREATE TABLE projects_mix (pid String) ENGINE = MergeTree ORDER BY pid")
+        .unwrap();
+    db.query("INSERT INTO projects_mix VALUES ('42'), ('99')")
+        .unwrap();
+    let proj_ex = db
+        .query(
+            "SELECT p.pid FROM projects_mix p \
+             WHERE EXISTS (SELECT 1 FROM spans s WHERE s.project_id = p.pid) \
+             ORDER BY p.pid ASC",
+        )
+        .unwrap();
+    assert_eq!(proj_ex.rows, vec![vec![JsonValue::String("42".into())]]);
+    let proj_ne = db
+        .query(
+            "SELECT p.pid FROM projects_mix p \
+             WHERE NOT EXISTS (SELECT 1 FROM spans s WHERE s.project_id = p.pid) \
+             ORDER BY p.pid ASC",
+        )
+        .unwrap();
+    assert_eq!(proj_ne.rows, vec![vec![JsonValue::String("99".into())]]);
+
+    // 10. Mixed canonical + dashed raw trace_id spellings for the SAME 16-byte trace ID:
+    //     correlated scalar COUNT(*) must sum ALL 5 spans (3 canonical + 2 dashed), never overwrite.
+    let mut mixed_spans = Vec::new();
+    let shared_tid = TraceId::from_hex("0000000000000000000000000000cc01").unwrap();
+    for i in 1u64..=3 {
+        mixed_spans.push(Span {
+            trace_id: shared_tid,
+            span_id: SpanId::from_hex(&format!("000000000000cc0{i}")).unwrap(),
+            name: format!("canon_{i}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_010_000_000,
+            ..Span::default()
+        });
+    }
+    for i in 4u64..=5 {
+        let mut sp = Span {
+            trace_id: shared_tid,
+            span_id: SpanId::from_hex(&format!("000000000000cc0{i}")).unwrap(),
+            name: format!("dashed_{i}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_010_000_000,
+            ..Span::default()
+        };
+        sp.set_raw_ids(Some("00000000-0000-0000-0000-00000000cc01"), None, None);
+        mixed_spans.push(sp);
+    }
+    db.ingest_spans(mixed_spans).unwrap();
+    db.query("CREATE TABLE fb_mixed_tid (id Int64, trace_id String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO fb_mixed_tid VALUES \
+         (1, '0000000000000000000000000000cc01'), \
+         (2, '00000000-0000-0000-0000-00000000cc01')",
+    )
+    .unwrap();
+    let mixed_cnt = db
+        .query(
+            "SELECT f.id, (SELECT COUNT(*) FROM spans s WHERE s.trace_id = f.trace_id) AS cnt \
+             FROM fb_mixed_tid f ORDER BY f.id ASC",
+        )
+        .unwrap();
+    assert_eq!(
+        mixed_cnt.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(5)],
+            vec![JsonValue::Int(2), JsonValue::Int(5)],
+        ],
+        "mixed canonical + dashed trace_id correlated COUNT(*) must combine all 5 spans"
+    );
+
+    // 11. Tight max_query_memory_bytes on a selective outer query with a large inner `spans` table:
+    //     full-inner `SELECT DISTINCT trace_id FROM spans` cannot fit in the query memory budget,
+    //     so eager decorrelation hits its soft cap and falls back cleanly to per-row evaluation
+    //     instead of failing with ResourceExhausted.
+    let tmp_tight = TempDirGuard::new("corr_tight_mem");
+    let mut tight_cfg = DbConfig::new(&tmp_tight.0);
+    tight_cfg.max_query_memory_bytes = 128 * 1024; // 128 KiB total -> 64 KiB decorrelation soft cap
+    let tight_db = TrajectDb::open(tight_cfg).unwrap();
+    tight_db
+        .query("CREATE TABLE sel_outer (id Int64, trace_id String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    tight_db
+        .query("INSERT INTO sel_outer VALUES (1, '00000000000000000000000000000001'), (2, 'ffffffffffffffffffffffffffffffff')")
+        .unwrap();
+    let mut tight_spans = Vec::with_capacity(4_000);
+    for i in 1u64..=4_000 {
+        tight_spans.push(Span {
+            trace_id: TraceId::from_hex(&format!("{i:032x}")).unwrap(),
+            span_id: SpanId::from_hex(&format!("{i:016x}")).unwrap(),
+            name: format!("s_{i}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_010_000_000,
+            ..Span::default()
+        });
+    }
+    tight_db.ingest_spans(tight_spans).unwrap();
+    tight_db.flush().unwrap();
+    // Prove the full-inner distinct key set genuinely exceeds max_query_memory_bytes.
+    assert!(
+        tight_db.query("SELECT DISTINCT trace_id FROM spans").is_err(),
+        "full-inner DISTINCT over 4,000 traces should exceed tight 128 KiB budget"
+    );
+    let tight_res = tight_db
+        .query(
+            "SELECT o.id FROM sel_outer o \
+             WHERE o.id = 1 \
+               AND EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = o.trace_id)",
+        )
+        .unwrap();
+    assert_eq!(
+        tight_res.rows,
+        vec![vec![JsonValue::Int(1)]],
+        "selective outer query must succeed via per-row fallback when eager decorrelation exceeds soft memory cap"
+    );
 }

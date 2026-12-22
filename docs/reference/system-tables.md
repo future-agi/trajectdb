@@ -43,7 +43,7 @@ The executor defines **15 virtual tables**.
 | `system.columns` | `database`, `table`, `name`, `type`, `position`, `default_kind`, `default_expression`, `compression_codec`, `comment` |
 | `system.parts` | `database`, `table`, `name`, `active`, `rows`, `bytes_on_disk`, `compression_codec`, `schema_version` |
 | `system.metrics` | `metric`, `value`, `description` |
-| `system.settings` | `name`, `value`, `changed`, `description`, `type` |
+| `system.settings` | `name`, `value`, `changed`, `description`, `type`, `readonly` |
 | `system.processes` | `query_id`, `user`, `query`, `elapsed`, `started_ns`, `is_cancelled` |
 | `system.query_log` | `type`, `event_time`, `timestamp_ns`, `query_duration_ms`, `elapsed_ms`, `result_rows`, `row_count`, `segments_scanned`, `segments_pruned`, `fast_path`, `cache_hit`, `query`, `sql` |
 | `system.dictionaries` | `database`, `name`, `status`, `type`, `key`, `attribute_names`, `element_count`, `source`, `lifetime_min`, `lifetime_max` |

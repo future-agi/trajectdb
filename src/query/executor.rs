@@ -5355,7 +5355,7 @@ pub(crate) fn with_pinned_active_query_check<R>(
 /// No-op when no active query context is installed or during replicated apply.
 #[inline]
 pub(crate) fn check_active_query_limits() -> Result<()> {
-    if is_in_replicated_apply() {
+    if crate::storage::custom_tables::ct_int_expr_legacy() {
         return Ok(());
     }
     ACTIVE_QUERY_CHECK.with(|cell| {
@@ -14583,10 +14583,70 @@ impl TupleSubquerySet {
     }
 }
 
+struct DecorrMemLease {
+    qctx: QueryExecutionContext,
+    reserved: usize,
+}
+
+impl Drop for DecorrMemLease {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.qctx.release_memory(self.reserved);
+        }
+    }
+}
+
+struct DecorrMemGuard {
+    qctx: QueryExecutionContext,
+    reserved: usize,
+}
+
+impl DecorrMemGuard {
+    fn new(qctx: &QueryExecutionContext) -> Self {
+        Self {
+            qctx: qctx.clone(),
+            reserved: 0,
+        }
+    }
+
+    fn try_reserve(&mut self, bytes: usize, cap: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if self.reserved.saturating_add(bytes) > cap {
+            return false;
+        }
+        if self.qctx.reserve_memory(bytes).is_err() {
+            return false;
+        }
+        self.reserved = self.reserved.saturating_add(bytes);
+        true
+    }
+
+    fn commit(mut self) -> Arc<DecorrMemLease> {
+        let reserved = self.reserved;
+        self.reserved = 0;
+        Arc::new(DecorrMemLease {
+            qctx: self.qctx.clone(),
+            reserved,
+        })
+    }
+}
+
+impl Drop for DecorrMemGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.qctx.release_memory(self.reserved);
+            self.reserved = 0;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CorrKeySet {
     set: HashSet<Vec<TypedGroupKey>, FastBuildHasher>,
     norm_trace_id: Vec<bool>,
+    _mem_lease: Arc<DecorrMemLease>,
 }
 
 #[derive(Clone)]
@@ -14600,6 +14660,7 @@ struct CorrGenScalarTable {
     map: FastHashMap<Vec<TypedGroupKey>, CorrScalarEntry>,
     default_val: JsonValue,
     norm_trace_id: Vec<bool>,
+    _mem_lease: Arc<DecorrMemLease>,
 }
 
 #[derive(Clone)]
@@ -14608,6 +14669,7 @@ struct CorrInTable {
     map: FastHashMap<Vec<TypedGroupKey>, (HashSet<TypedGroupKey, FastBuildHasher>, bool)>,
     norm_trace_id: Vec<bool>,
     norm_val_trace_id: bool,
+    _mem_lease: Arc<DecorrMemLease>,
 }
 
 type CorrFallbackCacheKey = (usize, Option<usize>, String);
@@ -14616,6 +14678,17 @@ type CorrFallbackCacheKey = (usize, Option<usize>, String);
 struct CorrFallbackCacheState {
     entries: HashMap<CorrFallbackCacheKey, Vec<Vec<JsonValue>>>,
     approx_bytes: usize,
+    qctx: Option<QueryExecutionContext>,
+}
+
+impl Drop for CorrFallbackCacheState {
+    fn drop(&mut self) {
+        if self.approx_bytes > 0
+            && let Some(ref qc) = self.qctx
+        {
+            qc.release_memory(self.approx_bytes);
+        }
+    }
 }
 
 type CorrFallbackCache = Arc<std::sync::Mutex<CorrFallbackCacheState>>;
@@ -14623,6 +14696,30 @@ type CorrFallbackCache = Arc<std::sync::Mutex<CorrFallbackCacheState>>;
 const MAX_CORR_FALLBACK_CACHE_ENTRIES: usize = 4_096;
 const MAX_CORR_FALLBACK_CACHE_ROWS: usize = 64;
 const MAX_CORR_FALLBACK_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CORR_DECORR_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CORR_DECORR_TIME_SECS: u64 = 5;
+
+fn build_decorr_probe_qctx(qctx: &QueryExecutionContext) -> Option<(QueryExecutionContext, usize)> {
+    let remaining = if qctx.max_memory_bytes > 0 {
+        qctx.max_memory_bytes
+            .saturating_sub(qctx.used_bytes.load(AtomicOrdering::Relaxed))
+    } else {
+        MAX_CORR_DECORR_BYTES
+    };
+    let cap = (remaining / 2).min(MAX_CORR_DECORR_BYTES);
+    if cap < 4096 {
+        return None;
+    }
+    let mut probe = qctx.clone();
+    probe.max_memory_bytes = cap;
+    probe.used_bytes = Arc::new(AtomicUsize::new(0));
+    let soft_dl = Instant::now() + std::time::Duration::from_secs(MAX_CORR_DECORR_TIME_SECS);
+    probe.deadline = Some(match qctx.deadline {
+        Some(dl) => dl.min(soft_dl),
+        None => soft_dl,
+    });
+    Some((probe, cap))
+}
 
 #[inline]
 fn to_corr_group_key(v: &JsonValue, norm_trace_id: bool) -> TypedGroupKey {
@@ -22496,6 +22593,7 @@ fn eval_correlated_subquery_rows(
             && guard.approx_bytes.saturating_add(entry_bytes) <= MAX_CORR_FALLBACK_CACHE_BYTES
             && qctx.reserve_memory(entry_bytes).is_ok()
         {
+            guard.qctx.get_or_insert_with(|| qctx.clone());
             guard.approx_bytes = guard.approx_bytes.saturating_add(entry_bytes);
             guard.entries.insert(key, res.rows.clone());
         }
@@ -31756,14 +31854,17 @@ fn resolve_table_ref_col_corr_class(
     }
     match tr {
         TableRef::Spans => match col_low.as_str() {
-            "trace_id" | "span_id" | "parent_span_id" | "id" | "name" | "kind" | "status"
-            | "status_message" | "model" | "provider" | "user_id" | "session_id"
-            | "conversation_id" | "agent_name" | "tool_name" | "mcp_server" | "mcp_method"
-            | "input_text" | "output_text" | "project_id" => Some(CorrColClass::String),
-            "duration_ms" | "duration_ns" | "cost_usd" | "total_tokens" | "prompt_tokens"
-            | "completion_tokens" | "input_tokens" | "output_tokens" | "cached_tokens"
-            | "reasoning_tokens" | "step_index" | "ttft_ms" => Some(CorrColClass::Numeric),
-            "is_deleted" => Some(CorrColClass::Bool),
+            // Strictly typed Rust struct fields on `Span` only (exclude untyped attribute-backed
+            // projections like `project_id`, `ttft_ms`, `org_id`, `workspace_id`).
+            "trace_id" | "span_id" | "parent_span_id" | "name" | "operation_name" | "kind"
+            | "status" | "status_message" | "finish_reason" | "model" | "provider" | "user_id"
+            | "session_id" | "conversation_id" | "agent_name" | "agent_version"
+            | "generation_id" | "rollout_group_id" | "embodiment_id" | "tool_name"
+            | "mcp_method" | "mcp_resource_uri" | "input_text" | "output_text" | "tool_args"
+            | "tool_result" | "experiment_id" | "dataset_item_id" => Some(CorrColClass::String),
+            "duration_ms" | "duration_ns" | "cost_usd" | "total_tokens" | "input_tokens"
+            | "output_tokens" | "cache_read_tokens" | "cache_write_tokens" | "context_depth"
+            | "reasoning_tokens" | "step_index" => Some(CorrColClass::Numeric),
             _ => db
                 .builtin_table_extensions("spans")
                 .into_iter()
@@ -31771,10 +31872,11 @@ fn resolve_table_ref_col_corr_class(
                 .and_then(|e| custom_col_type_to_corr_class(&e.col_type)),
         },
         TableRef::Scores => match col_low.as_str() {
-            "id" | "score_id" | "trace_id" | "span_id" | "name" | "eval_name" | "label"
-            | "comment" | "reason" | "source" | "user_id" | "session_id" | "project_id"
-            | "data_type" => Some(CorrColClass::String),
-            "score" | "value" => Some(CorrColClass::Numeric),
+            // Strictly typed fields on `EvalScore` only (exclude rationale-JSON-backed fields
+            // like `project_id` and `session_id`).
+            "score_id" | "trace_id" | "span_id" | "name" | "label" | "comment" | "source"
+            | "experiment_id" | "dataset_item_id" => Some(CorrColClass::String),
+            "score" | "value_num" => Some(CorrColClass::Numeric),
             _ => db
                 .builtin_table_extensions("scores")
                 .into_iter()
@@ -31783,7 +31885,7 @@ fn resolve_table_ref_col_corr_class(
         },
         TableRef::Traces => match col_low.as_str() {
             "trace_id" | "root_span_id" | "name" | "model" | "status" | "user_id"
-            | "session_id" | "conversation_id" | "project_id" => Some(CorrColClass::String),
+            | "session_id" | "conversation_id" => Some(CorrColClass::String),
             "span_count" | "duration_ms" | "total_tokens" | "cost_usd" | "error_count" => {
                 Some(CorrColClass::Numeric)
             }
@@ -31902,10 +32004,7 @@ fn resolve_stmt_col_corr_class(
 
 #[inline]
 fn should_propagate_decorr_inner_err(err: &DbError) -> bool {
-    matches!(
-        err,
-        DbError::Timeout(_) | DbError::QueryCancelled(_) | DbError::ResourceExhausted(_)
-    )
+    matches!(err, DbError::QueryCancelled(_))
 }
 
 struct GeneralCorrEqs {
@@ -32039,6 +32138,9 @@ fn try_decorrelate_general_exists(
     inner_q.limit = None;
     inner_q.where_clause = combine_predicates(BinOp::And, inner_preds);
 
+    let Some((probe_qctx, decorr_cap)) = build_decorr_probe_qctx(qctx) else {
+        return Ok(None);
+    };
     let res = match execute_select_with_ctes_depth(
         db,
         Box::new(inner_q),
@@ -32046,7 +32148,7 @@ fn try_decorrelate_general_exists(
         start,
         active_role,
         session_id,
-        qctx,
+        &probe_qctx,
         depth + 1,
     ) {
         Ok(r) => r,
@@ -32054,10 +32156,17 @@ fn try_decorrelate_general_exists(
         Err(_) => return Ok(None),
     };
     let n_keys = corr_eqs.len();
+    let mut mem_guard = DecorrMemGuard::new(qctx);
     let mut set: HashSet<Vec<TypedGroupKey>, FastBuildHasher> =
         HashSet::with_capacity_and_hasher(res.rows.len(), FastBuildHasher::new());
     for row in res.rows {
-        qctx.check()?;
+        if let Err(e) = probe_qctx.check() {
+            return if should_propagate_decorr_inner_err(&e) {
+                Err(e)
+            } else {
+                Ok(None)
+            };
+        }
         if row.len() != n_keys || row.iter().any(|v| matches!(v, JsonValue::Null)) {
             continue;
         }
@@ -32067,7 +32176,10 @@ fn try_decorrelate_general_exists(
             .map(|(v, &nt)| to_corr_group_key(v, nt))
             .collect();
         if set.insert(key) {
-            qctx.reserve_memory(32usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row))))?;
+            let delta = 32usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row)));
+            if !mem_guard.try_reserve(delta, decorr_cap) {
+                return Ok(None);
+            }
         }
     }
     if set.is_empty() {
@@ -32080,6 +32192,7 @@ fn try_decorrelate_general_exists(
     ex.corr_key_sets.push(Arc::new(CorrKeySet {
         set,
         norm_trace_id,
+        _mem_lease: mem_guard.commit(),
     }));
     let mut args = Vec::with_capacity(2 + n_keys);
     args.push(Expr::Literal(Literal::Int(slot_id as i64)));
@@ -32144,8 +32257,12 @@ fn try_decorrelate_general_scalar(
         return Ok(None);
     }
 
+    let Some((probe_qctx, decorr_cap)) = build_decorr_probe_qctx(qctx) else {
+        return Ok(None);
+    };
     let n_keys = corr_eqs.len();
     let is_agg = expr_contains_agg(proj_expr);
+    let mut mem_guard = DecorrMemGuard::new(qctx);
     let mut map: FastHashMap<Vec<TypedGroupKey>, CorrScalarEntry> =
         FastHashMap::with_hasher(FastBuildHasher::new());
 
@@ -32186,7 +32303,7 @@ fn try_decorrelate_general_scalar(
             start,
             active_role,
             session_id,
-            qctx,
+            &probe_qctx,
             depth + 1,
         ) {
             Ok(r) => r,
@@ -32195,20 +32312,34 @@ fn try_decorrelate_general_scalar(
         };
         map.reserve(res.rows.len());
         for row in res.rows {
-            qctx.check()?;
+            if let Err(e) = probe_qctx.check() {
+                return if should_propagate_decorr_inner_err(&e) {
+                    Err(e)
+                } else {
+                    Ok(None)
+                };
+            }
             if row.len() != n_keys + 1
                 || row[..n_keys].iter().any(|v| matches!(v, JsonValue::Null))
             {
                 continue;
             }
-            qctx.reserve_memory(
-                48usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row))),
-            )?;
             let key: Vec<TypedGroupKey> = row[..n_keys]
                 .iter()
                 .zip(norm_trace_id.iter())
                 .map(|(v, &nt)| to_corr_group_key(v, nt))
                 .collect();
+            if map.contains_key(&key) {
+                // Distinct raw spellings (e.g. canonical vs dashed trace_id) normalized to the
+                // same correlation key: fall back to per-row evaluation so aggregates combine all
+                // matching spellings without dropping any group.
+                return Ok(None);
+            }
+            let delta =
+                48usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row)));
+            if !mem_guard.try_reserve(delta, decorr_cap) {
+                return Ok(None);
+            }
             map.insert(key, CorrScalarEntry::Value(row[n_keys].clone()));
         }
         def
@@ -32241,7 +32372,7 @@ fn try_decorrelate_general_scalar(
             start,
             active_role,
             session_id,
-            qctx,
+            &probe_qctx,
             depth + 1,
         ) {
             Ok(r) => r,
@@ -32250,7 +32381,13 @@ fn try_decorrelate_general_scalar(
         };
         map.reserve(res.rows.len());
         for row in res.rows {
-            qctx.check()?;
+            if let Err(e) = probe_qctx.check() {
+                return if should_propagate_decorr_inner_err(&e) {
+                    Err(e)
+                } else {
+                    Ok(None)
+                };
+            }
             if row.len() != n_keys + 1
                 || row[..n_keys].iter().any(|v| matches!(v, JsonValue::Null))
             {
@@ -32263,10 +32400,11 @@ fn try_decorrelate_general_scalar(
                 .collect();
             match map.entry(key) {
                 std::collections::hash_map::Entry::Vacant(v) => {
-                    qctx.reserve_memory(
-                        48usize
-                            .saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row))),
-                    )?;
+                    let delta = 48usize
+                        .saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row)));
+                    if !mem_guard.try_reserve(delta, decorr_cap) {
+                        return Ok(None);
+                    }
                     v.insert(CorrScalarEntry::Value(row[n_keys].clone()));
                 }
                 std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -32287,6 +32425,7 @@ fn try_decorrelate_general_scalar(
         map,
         default_val,
         norm_trace_id,
+        _mem_lease: mem_guard.commit(),
     }));
     let mut args = Vec::with_capacity(1 + n_keys);
     args.push(Expr::Literal(Literal::Int(slot_id as i64)));
@@ -32392,6 +32531,9 @@ fn try_decorrelate_general_in(
     inner_q.limit = None;
     inner_q.where_clause = combine_predicates(BinOp::And, inner_preds);
 
+    let Some((probe_qctx, decorr_cap)) = build_decorr_probe_qctx(qctx) else {
+        return Ok(None);
+    };
     let res = match execute_select_with_ctes_depth(
         db,
         Box::new(inner_q),
@@ -32399,23 +32541,31 @@ fn try_decorrelate_general_in(
         start,
         active_role,
         session_id,
-        qctx,
+        &probe_qctx,
         depth + 1,
     ) {
         Ok(r) => r,
         Err(e) if should_propagate_decorr_inner_err(&e) => return Err(e),
         Err(_) => return Ok(None),
     };
+    let mut mem_guard = DecorrMemGuard::new(qctx);
     let mut map: FastHashMap<Vec<TypedGroupKey>, (HashSet<TypedGroupKey, FastBuildHasher>, bool)> =
         FastHashMap::with_hasher(FastBuildHasher::new());
     for row in res.rows {
-        qctx.check()?;
+        if let Err(e) = probe_qctx.check() {
+            return if should_propagate_decorr_inner_err(&e) {
+                Err(e)
+            } else {
+                Ok(None)
+            };
+        }
         if row.len() != n_keys + 1 || row[..n_keys].iter().any(|v| matches!(v, JsonValue::Null)) {
             continue;
         }
-        qctx.reserve_memory(
-            48usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row))),
-        )?;
+        let delta = 48usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row)));
+        if !mem_guard.try_reserve(delta, decorr_cap) {
+            return Ok(None);
+        }
         let key: Vec<TypedGroupKey> = row[..n_keys]
             .iter()
             .zip(norm_trace_id.iter())
@@ -32443,6 +32593,7 @@ fn try_decorrelate_general_in(
         map,
         norm_trace_id,
         norm_val_trace_id,
+        _mem_lease: mem_guard.commit(),
     }));
     let mut args = Vec::with_capacity(3 + n_keys);
     args.push(Expr::Literal(Literal::Int(slot_id as i64)));
@@ -32809,7 +32960,7 @@ fn decorrelate_general_subqueries(
     qctx: &QueryExecutionContext,
     depth: usize,
 ) -> Result<()> {
-    if is_in_replicated_apply() {
+    if crate::storage::custom_tables::ct_int_expr_legacy() {
         return Ok(());
     }
     let outer = build_outer_scope_info(db, stmt, ctes);
@@ -33600,8 +33751,11 @@ fn execute_select_leaf_inner(
             if !ctes.is_empty() {
                 ex.ctes = Some(Arc::new(ctes.clone()));
             }
-            ex.corr_fallback_cache
-                .get_or_insert_with(|| Arc::new(std::sync::Mutex::new(CorrFallbackCacheState::default())));
+            if !crate::storage::custom_tables::ct_int_expr_legacy() {
+                ex.corr_fallback_cache.get_or_insert_with(|| {
+                    Arc::new(std::sync::Mutex::new(CorrFallbackCacheState::default()))
+                });
+            }
         }
         ex.session_id = session_id.to_string();
         ex.depth = depth;

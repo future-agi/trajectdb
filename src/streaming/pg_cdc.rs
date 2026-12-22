@@ -5052,7 +5052,13 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
         let sql = format!(
             "SELECT * FROM `{target_table}` FINAL WHERE {where_clause} LIMIT 1 FORMAT JSONEachRow"
         );
-        let (_, body) = self.http_post("/", sql.as_bytes(), false, None, true)?;
+        let (_, body) = self.http_post(
+            "/?output_format_json_quote_64bit_integers=0",
+            sql.as_bytes(),
+            false,
+            None,
+            true,
+        )?;
         for line in body.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -5072,7 +5078,13 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
         let sql = format!(
             "SELECT COUNT(*) AS cnt FROM `{target_table}` FINAL WHERE `{is_deleted_col}` = 0 FORMAT JSONEachRow"
         );
-        let (_, body) = self.http_post("/", sql.as_bytes(), false, None, true)?;
+        let (_, body) = self.http_post(
+            "/?output_format_json_quote_64bit_integers=0",
+            sql.as_bytes(),
+            false,
+            None,
+            true,
+        )?;
         for line in body.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -5120,7 +5132,13 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
             let sql = format!(
                 "SELECT {col_list} FROM `{target_table}` FINAL WHERE `{is_deleted_col}` = 0{order_clause} LIMIT {page_size} OFFSET {offset} FORMAT JSONEachRow"
             );
-            let body = match self.http_post("/", sql.as_bytes(), false, None, true) {
+            let body = match self.http_post(
+                "/?output_format_json_quote_64bit_integers=0",
+                sql.as_bytes(),
+                false,
+                None,
+                true,
+            ) {
                 Ok((_, b)) => b,
                 Err(DbError::PayloadTooLarge(_)) if page_size > 1 => {
                     page_size = (page_size / 2).max(1);
