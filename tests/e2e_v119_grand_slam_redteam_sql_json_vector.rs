@@ -567,7 +567,7 @@ fn rt_sql_decorrelator_pattern1_pattern2_pattern3_3vl_and_sentinels() {
                 vec![
                     col("id", CustomColType::Int64),
                     col("k", CustomColType::Int64),
-                    col("x", CustomColType::Float64),
+                    col("x", CustomColType::Nullable(Box::new(CustomColType::Float64))),
                     col("v", CustomColType::Int64),
                 ],
                 CustomTableEngine::MergeTree,
@@ -582,7 +582,7 @@ fn rt_sql_decorrelator_pattern1_pattern2_pattern3_3vl_and_sentinels() {
                 "i_tab",
                 vec![
                     col("k", CustomColType::Int64),
-                    col("y", CustomColType::Float64),
+                    col("y", CustomColType::Nullable(Box::new(CustomColType::Float64))),
                     col("v", CustomColType::Int64),
                 ],
                 CustomTableEngine::MergeTree,
@@ -597,7 +597,7 @@ fn rt_sql_decorrelator_pattern1_pattern2_pattern3_3vl_and_sentinels() {
                 "i_empty",
                 vec![
                     col("k", CustomColType::Int64),
-                    col("y", CustomColType::Float64),
+                    col("y", CustomColType::Nullable(Box::new(CustomColType::Float64))),
                     col("v", CustomColType::Int64),
                 ],
                 CustomTableEngine::MergeTree,
@@ -824,7 +824,7 @@ fn rt_sql_decorrelator_pattern1_pattern2_pattern3_3vl_and_sentinels() {
                 "q17_fact",
                 vec![
                     col("fk", CustomColType::Int64),
-                    col("qty", CustomColType::Float64),
+                    col("qty", CustomColType::Nullable(Box::new(CustomColType::Float64))),
                     col("amt", CustomColType::Float64),
                 ],
                 CustomTableEngine::MergeTree,

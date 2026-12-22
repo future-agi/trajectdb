@@ -6159,7 +6159,9 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
             .trim()
             .parse::<f64>()
             .ok()
-            .filter(|f| f.is_finite())
+            .filter(|f| {
+                f.is_finite() || crate::cluster::apply_level::non_finite_float_semantics_enabled()
+            })
             .map(JsonValue::Float)
             .unwrap_or_else(|| val.clone()),
         other => other.clone(),
@@ -6408,7 +6410,7 @@ pub fn eval_default_expr(expr: &str) -> JsonValue {
         return JsonValue::Int(i);
     }
     if let Ok(f) = trimmed.parse::<f64>()
-        && f.is_finite()
+        && (f.is_finite() || crate::cluster::apply_level::non_finite_float_semantics_enabled())
     {
         return JsonValue::Float(f);
     }
@@ -8792,10 +8794,29 @@ impl CustomColDef {
 
     /// Validate before the permissive read-time coercion can turn bad
     /// elements into NULLs. Both WAL and bulk inserts prepare complete batches.
-    fn prepare_insert_value(&self, value: &JsonValue) -> Result<JsonValue> {
+    fn prepare_insert_value_with_options(
+        &self,
+        value: &JsonValue,
+        enforce_non_nullable_float: bool,
+    ) -> Result<JsonValue> {
+        let nullable = self.col_type.is_nullable();
         let mut ty = &self.col_type;
         while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
             ty = inner;
+        }
+        if enforce_non_nullable_float
+            && !nullable
+            && matches!(ty, CustomColType::Float32 | CustomColType::Float64)
+        {
+            let coerced = self.col_type.coerce_value(value);
+            if matches!(coerced, JsonValue::Null) {
+                return Err(DbError::InvalidArgument(format!(
+                    "cannot insert NULL into non-Nullable column '{}' of type {}",
+                    self.name,
+                    self.col_type.to_ch_type_str()
+                )));
+            }
+            return Ok(coerced);
         }
         if matches!(value, JsonValue::Null) {
             return Ok(JsonValue::Null);
@@ -8878,11 +8899,12 @@ impl CustomColDef {
         Ok(JsonValue::Array(elements))
     }
 
-    /// The insert-time value check of [`Self::prepare_insert_value`], whose only refusals are
-    /// for `Vector(N)` values, for a caller that judges a value without storing it, such as a
-    /// coordinator that checks a migration before sending it to the replicas.
+    /// The insert-time value check of [`Self::prepare_insert_value_with_options`], whose only
+    /// refusals are for `Vector(N)` values, for a caller that judges a value without storing it,
+    /// such as a coordinator that checks a migration before sending it to the replicas.
     pub(crate) fn check_insert_value(&self, value: &JsonValue) -> Result<()> {
-        self.prepare_insert_value(value).map(|_| ())
+        self.prepare_insert_value_with_options(value, false)
+            .map(|_| ())
     }
 }
 
@@ -10815,13 +10837,13 @@ impl CustomTablesRemoteManifest {
     }
 
     pub fn to_json_bytes(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        self.to_json().to_tagged_internal_string().into_bytes()
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(bytes)
             .map_err(|e| DbError::Corruption(format!("remote ctseg manifest utf8: {e}")))?;
-        let v = json::parse(s)?;
+        let v = json::parse_tagged_internal(s)?;
         let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(1) as u32;
         if version != Self::CURRENT_VERSION {
             return Err(DbError::Corruption(format!(
@@ -14583,7 +14605,7 @@ impl CustomTableStore {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
                     // Only `Vector(N)` (also inside `Nullable`/`LowCardinality`) can fail here.
-                    col.prepare_insert_value(value)?;
+                    col.prepare_insert_value_with_options(value, false)?;
                 }
             }
         }
@@ -14912,10 +14934,17 @@ impl CustomTableStore {
         &self,
         table: &str,
         database: Option<&str>,
-        rows: Vec<CustomRow>,
+        mut rows: Vec<CustomRow>,
         op_id: Option<&str>,
         capture_coerced: bool,
     ) -> Result<(usize, bool, Vec<CustomRow>)> {
+        if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            for row in &mut rows {
+                for v in row.values_mut() {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
+        }
         if rows.is_empty() {
             if let Some((shard_id, raft_index, step)) =
                 crate::cluster::multi_raft::next_raft_apply_step()
@@ -15055,7 +15084,14 @@ impl CustomTableStore {
 
     /// Ephemeral offline bulk-ingest helper (skips WAL serialization/fsync) for parallel
     /// single-segment builders that immediately compact and publish immutable `.ctseg` files.
-    pub fn insert_rows_bulk_no_wal(&self, table: &str, rows: Vec<CustomRow>) -> Result<usize> {
+    pub fn insert_rows_bulk_no_wal(&self, table: &str, mut rows: Vec<CustomRow>) -> Result<usize> {
+        if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            for row in &mut rows {
+                for v in row.values_mut() {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
+        }
         if rows.is_empty() {
             return Ok(0);
         }
@@ -25373,38 +25409,44 @@ impl CustomTableStore {
                     let cap_pin = ct_worker_cap_to_pin();
                     let dt_legacy = legacy_ct_temporal_apply();
                     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+                    let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
                     let hastoken_legacy =
                         crate::cluster::apply_level::hastoken_legacy_for_current_thread();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
                                 with_ct_datetime64_legacy(dt_legacy, || {
-                                    crate::cluster::apply_level::with_inherited_hastoken_legacy(
-                                        hastoken_legacy,
+                                    crate::cluster::apply_level::with_non_finite_float_legacy(
+                                        nf_legacy,
                                         || {
-                                            with_ct_worker_cap_pin(cap_pin, || {
-                                                crate::cluster::apply_level::with_forwarded_apply_level(
-                                                    fwd_level,
-                                                    || -> Result<Vec<usize>> {
-                                                        let mut b_file = seg.open_reader()?;
-                                                        let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
-                                                            HashMap::new();
-                                                        filter_segment_surviving_rows_plan(
-                                                            &mut b_file,
-                                                            seg,
-                                                            schema_ref,
-                                                            b_preds,
-                                                            b_plan_ref,
-                                                            &empty_keep,
-                                                            &mut b_cache,
-                                                            None,
-                                                            None,
-                                                            kr_ref,
-                                                            bc_ref,
+                                            crate::cluster::apply_level::with_inherited_hastoken_legacy(
+                                                hastoken_legacy,
+                                                || {
+                                                    with_ct_worker_cap_pin(cap_pin, || {
+                                                        crate::cluster::apply_level::with_forwarded_apply_level(
+                                                            fwd_level,
+                                                            || -> Result<Vec<usize>> {
+                                                                let mut b_file = seg.open_reader()?;
+                                                                let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
+                                                                    HashMap::new();
+                                                                filter_segment_surviving_rows_plan(
+                                                                    &mut b_file,
+                                                                    seg,
+                                                                    schema_ref,
+                                                                    b_preds,
+                                                                    b_plan_ref,
+                                                                    &empty_keep,
+                                                                    &mut b_cache,
+                                                                    None,
+                                                                    None,
+                                                                    kr_ref,
+                                                                    bc_ref,
+                                                                )
+                                                            },
                                                         )
-                                                    },
-                                                )
-                                            })
+                                                    })
+                                                },
+                                            )
                                         },
                                     )
                                 })
@@ -32488,6 +32530,15 @@ impl CustomTableStore {
     /// memtable rows) as deterministic JSON bytes for stateless S3 state-object
     /// persistence.
     pub fn export_state_bytes(&self) -> Result<Vec<u8>> {
+        self.export_state_bytes_with_internal_floats(true)
+    }
+
+    /// [`Self::export_state_bytes`], choosing whether non-finite floats use lossless internal
+    /// JSON tags (`use_internal_floats = true`) or legacy canonical RFC-8259 JSON (`false`).
+    pub fn export_state_bytes_with_internal_floats(
+        &self,
+        use_internal_floats: bool,
+    ) -> Result<Vec<u8>> {
         let guard = self
             .tables
             .read()
@@ -32532,7 +32583,20 @@ impl CustomTableStore {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
-        Ok(JsonValue::Object(root).to_canonical_string().into_bytes())
+        let needs_internal = use_internal_floats
+            && root
+                .get("tables")
+                .is_some_and(JsonValue::needs_internal_encoding);
+        if needs_internal {
+            root.insert("internal_floats".into(), JsonValue::Bool(true));
+        }
+        let root_val = JsonValue::Object(root);
+        let text = if needs_internal {
+            root_val.to_internal_string()
+        } else {
+            root_val.to_canonical_string()
+        };
+        Ok(text.into_bytes())
     }
 
     /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`],
@@ -32550,8 +32614,35 @@ impl CustomTableStore {
         &self,
         bytes: &[u8],
     ) -> Result<HashMap<String, String>> {
+        self.import_state_bytes_with_id_remap_and_internal_floats(bytes, true)
+    }
+
+    /// [`Self::import_state_bytes_with_id_remap`], choosing whether internal non-finite float tags
+    /// are decoded (`use_internal_floats = true`) or parsed canonically (`false`).
+    pub fn import_state_bytes_with_id_remap_and_internal_floats(
+        &self,
+        bytes: &[u8],
+        use_internal_floats: bool,
+    ) -> Result<HashMap<String, String>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if use_internal_floats {
+            if text.starts_with(json::INTERNAL_STORAGE_PREFIX) {
+                json::parse_tagged_internal(text)?
+            } else {
+                let raw = json::parse(text)?;
+                if raw
+                    .get("internal_floats")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                {
+                    json::parse_internal(text)?
+                } else {
+                    raw
+                }
+            }
+        } else {
+            json::parse(text)?
+        };
         type ImportedTableState = (CustomTableSchema, u64, Vec<StoredRow>, Vec<(String, usize)>);
         let mut imported: Vec<ImportedTableState> = Vec::new();
         let mut id_remap: HashMap<String, String> = HashMap::new();
@@ -32776,6 +32867,20 @@ impl CustomTableStore {
     pub fn stream_snapshot_chunks<F>(
         &self,
         target_chunk_bytes: usize,
+        emit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String) -> Result<()>,
+    {
+        self.stream_snapshot_chunks_with_internal_floats(target_chunk_bytes, true, emit)
+    }
+
+    /// [`Self::stream_snapshot_chunks`], choosing whether non-finite floats use lossless internal
+    /// JSON tags (`use_internal_floats = true`) or legacy canonical RFC-8259 JSON (`false`).
+    pub fn stream_snapshot_chunks_with_internal_floats<F>(
+        &self,
+        target_chunk_bytes: usize,
+        use_internal_floats: bool,
         mut emit: F,
     ) -> Result<()>
     where
@@ -32827,11 +32932,13 @@ impl CustomTableStore {
             hdr.insert("v".into(), JsonValue::Int(2));
             hdr.insert("reset".into(), JsonValue::Bool(true));
             hdr.insert("schemas".into(), JsonValue::Array(schema_entries));
-            (
-                names,
-                header_schemas,
-                JsonValue::Object(hdr).to_canonical_string(),
-            )
+            let hdr_json = JsonValue::Object(hdr);
+            let header_chunk = if use_internal_floats {
+                hdr_json.to_internal_string()
+            } else {
+                hdr_json.to_canonical_string()
+            };
+            (names, header_schemas, header_chunk)
         };
         emit(header_chunk)?;
 
@@ -32914,7 +33021,12 @@ impl CustomTableStore {
             let mut cur_count = 0usize;
 
             let mut push_row = |row: &StoredRow| -> Result<()> {
-                let row_str = row.to_json().to_canonical_string();
+                let row_json = row.to_json();
+                let row_str = if use_internal_floats {
+                    row_json.to_internal_string()
+                } else {
+                    row_json.to_canonical_string()
+                };
                 let sep_len = usize::from(cur_count > 0);
                 if cur_count > 0 && cur_buf.len() + sep_len + row_str.len() + 2 > budget {
                     cur_buf.push_str("]}");
@@ -32992,8 +33104,22 @@ impl CustomTableStore {
         &self,
         bytes: &[u8],
     ) -> Result<Option<HashMap<String, String>>> {
+        self.import_snapshot_chunk_bytes_with_id_remap_and_internal_floats(bytes, true)
+    }
+
+    /// [`Self::import_snapshot_chunk_bytes_with_id_remap`], choosing whether internal non-finite
+    /// float tags are decoded (`use_internal_floats = true`) or parsed canonically (`false`).
+    pub fn import_snapshot_chunk_bytes_with_id_remap_and_internal_floats(
+        &self,
+        bytes: &[u8],
+        use_internal_floats: bool,
+    ) -> Result<Option<HashMap<String, String>>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if use_internal_floats {
+            json::parse_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         let is_reset = parsed
             .get("reset")
             .and_then(|x| x.as_bool())
@@ -34177,6 +34303,8 @@ fn normalize_mutated_row(
     let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
+    let enforce_non_nullable_float =
+        crate::cluster::apply_level::non_finite_float_semantics_enabled();
     for col in &schema.columns {
         if let Some(existing) = row.get(&col.name) {
             let changed = original.get(&col.name) != Some(existing);
@@ -34196,8 +34324,8 @@ fn normalize_mutated_row(
             } else {
                 existing
             };
-            let coerced = if strict && changed {
-                col.prepare_insert_value(effective)?
+            let coerced = if (strict || enforce_non_nullable_float) && changed {
+                col.prepare_insert_value_with_options(effective, enforce_non_nullable_float)?
             } else {
                 col.col_type.coerce_value(effective)
             };
@@ -34252,7 +34380,7 @@ fn write_table_manifest(
     manifest: &TableManifest,
     key_ring: Option<&KeyRing>,
 ) -> Result<()> {
-    let payload = manifest.to_json().to_canonical_string();
+    let payload = manifest.to_json().to_tagged_internal_string();
     let out_bytes: Vec<u8> = if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
         let aad = format!("ct:manifest:v1:{table_name}");
         kr.encrypt(aad.as_bytes(), payload.as_bytes())?
@@ -34290,7 +34418,7 @@ fn read_table_manifest(
             manifest_path.display()
         ))
     })?;
-    let val = json::parse(text).map_err(|e| {
+    let val = json::parse_tagged_internal(text).map_err(|e| {
         DbError::Corruption(format!(
             "corrupt custom-table manifest metadata for table '{table_name}' at '{}': {e}; restore from backup or inspect/repair the manifest file before restarting",
             manifest_path.display()
@@ -37035,7 +37163,7 @@ fn decode_catalog_root(
             catalog_path.display()
         ))
     })?;
-    json::parse(raw).map_err(|e| {
+    json::parse_tagged_internal(raw).map_err(|e| {
         DbError::Corruption(format!(
             "corrupt custom-table catalog metadata at '{}': {e}; restore from backup or inspect/repair the catalog file before restarting",
             catalog_path.display()
@@ -37407,7 +37535,7 @@ fn encode_json_column_with_profile(
         if matches!(v, JsonValue::Null) {
             buf.extend_from_slice(&0u32.to_le_bytes());
         } else {
-            let s = v.to_canonical_string();
+            let s = v.to_tagged_internal_string();
             let b = s.as_bytes();
             buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
             buf.extend_from_slice(b);
@@ -37601,7 +37729,7 @@ fn encode_shredded_rows_v2(
             }
         } else {
             for &mv in bucket {
-                vals.push(std::borrow::Cow::Owned(mv.to_canonical_string()));
+                vals.push(std::borrow::Cow::Owned(mv.to_tagged_internal_string()));
             }
         }
 
@@ -38308,7 +38436,7 @@ impl<'a> ParsedMapShredded<'a> {
         if self.all_values_str {
             Ok(JsonValue::String(s.to_string()))
         } else {
-            json::parse(s)
+            json::parse_tagged_internal(s)
         }
     }
 
@@ -42238,7 +42366,7 @@ fn encode_extra_column(extras: &[BTreeMap<String, JsonValue>]) -> Vec<u8> {
         if m.is_empty() {
             buf.extend_from_slice(&0u32.to_le_bytes());
         } else {
-            let s = JsonValue::Object(m.clone()).to_canonical_string();
+            let s = JsonValue::Object(m.clone()).to_tagged_internal_string();
             let b = s.as_bytes();
             buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
             buf.extend_from_slice(b);
@@ -42548,7 +42676,7 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                         }
                         let s = std::str::from_utf8(&body[pos..pos + len])
                             .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        let val = json::parse(s)?;
+                        let val = json::parse_tagged_internal(s)?;
                         match val {
                             JsonValue::Object(m) => out.push(m),
                             _ => out.push(BTreeMap::new()),
@@ -42574,7 +42702,7 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                         }
                         let s = std::str::from_utf8(&body[pos..pos + len])
                             .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        out.push(json::parse(s)?);
+                        out.push(json::parse_tagged_internal(s)?);
                         pos += len;
                     }
                 }
@@ -46178,7 +46306,7 @@ fn decompress_ctseg_slice_verified(
 #[derive(Clone, Copy)]
 enum CtColParseKind {
     Int { min: i64, max: i64 },
-    Float { is_f32: bool },
+    Float { is_f32: bool, nullable: bool },
     Bool,
     Str,
 }
@@ -46253,8 +46381,14 @@ impl CtJsonColPlan {
                     min: 0,
                     max: i64::MAX,
                 },
-                CustomColType::Float32 => CtColParseKind::Float { is_f32: true },
-                CustomColType::Float64 => CtColParseKind::Float { is_f32: false },
+                CustomColType::Float32 => CtColParseKind::Float {
+                    is_f32: true,
+                    nullable: col.col_type.is_nullable(),
+                },
+                CustomColType::Float64 => CtColParseKind::Float {
+                    is_f32: false,
+                    nullable: col.col_type.is_nullable(),
+                },
                 CustomColType::Bool => CtColParseKind::Bool,
                 CustomColType::String => CtColParseKind::Str,
                 _ => return None,
@@ -46972,6 +47106,12 @@ fn parse_ndjson_chunk_columnar(
                     let already_seen = row_seen[c_idx];
                     match cur.try_consume_null() {
                         Ok(true) => {
+                            if matches!(
+                                plan.kinds[c_idx],
+                                CtColParseKind::Float { nullable: false, .. }
+                            ) {
+                                return CtChunkParseOutcome::Fallback;
+                            }
                             cols[c_idx].set_explicit_null(row_idx, already_seen);
                             row_seen[c_idx] = true;
                         }
@@ -46997,7 +47137,7 @@ fn parse_ndjson_chunk_columnar(
                                     return CtChunkParseOutcome::SyntaxErr(lineno, e.to_string());
                                 }
                             },
-                            CtColParseKind::Float { is_f32 } => match cur.parse_f64_val(is_f32) {
+                            CtColParseKind::Float { is_f32, .. } => match cur.parse_f64_val(is_f32) {
                                 Ok(v) => {
                                     let CtTypedColBuf::Float64 { vals, nulls, .. } =
                                         &mut cols[c_idx]
@@ -57856,7 +57996,7 @@ fn decode_column_block_selected(
                         if want {
                             let s = std::str::from_utf8(&body[pos..pos + len])
                                 .map_err(|e| DbError::Corruption(e.to_string()))?;
-                            let val = json::parse(s)?;
+                            let val = json::parse_tagged_internal(s)?;
                             match val {
                                 JsonValue::Object(m) => out.push(m),
                                 _ => out.push(BTreeMap::new()),
@@ -57889,7 +58029,7 @@ fn decode_column_block_selected(
                         if want {
                             let s = std::str::from_utf8(&body[pos..pos + len])
                                 .map_err(|e| DbError::Corruption(e.to_string()))?;
-                            out.push(json::parse(s)?);
+                            out.push(json::parse_tagged_internal(s)?);
                         }
                         pos += len;
                     }
@@ -58840,7 +58980,7 @@ fn filter_json_lines_block(
                 let s = std::str::from_utf8(&body[pos..pos + len])
                     .map_err(|e| DbError::Corruption(e.to_string()))?;
                 pos += len;
-                let val = json::parse(s)?;
+                let val = json::parse_tagged_internal(s)?;
                 if ops.iter().all(|op| op.matches_json(&val)) {
                     next.push(i);
                     if early_limit == Some(next.len()) {
@@ -58874,7 +59014,7 @@ fn filter_json_lines_block(
                 if active {
                     let s = std::str::from_utf8(&body[pos..pos + len])
                         .map_err(|e| DbError::Corruption(e.to_string()))?;
-                    let val = json::parse(s)?;
+                    let val = json::parse_tagged_internal(s)?;
                     if ops.iter().all(|op| op.matches_json(&val)) {
                         next.push(i);
                         if early_limit == Some(next.len()) {
@@ -70209,28 +70349,31 @@ fn execute_segment_ctidx_agg(
         let cap_pin = ct_worker_cap_to_pin();
         let dt_legacy = legacy_ct_temporal_apply();
         let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+        let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
         let (doc_ids_res, prefetch_res): (Result<Vec<u32>>, Result<()>) =
             std::thread::scope(|scope| {
                 let prefetch_handle = scope.spawn(|| -> Result<()> {
                     with_ct_datetime64_legacy(dt_legacy, || {
-                        with_ct_worker_cap_pin(cap_pin, || {
-                            crate::cluster::apply_level::with_forwarded_apply_level(
-                                fwd_level,
-                                || -> Result<()> {
-                                    let mut pfile = seg.open_reader()?;
-                                    read_ctseg_raw_blocks_selective(
-                                        &mut pfile,
-                                        seg,
-                                        &prefetch_cids,
-                                        None,
-                                        row_count,
-                                        &mut prefetched_blocks,
-                                        schema,
-                                        key_ring,
-                                        block_cache,
-                                    )
-                                },
-                            )
+                        crate::cluster::apply_level::with_non_finite_float_legacy(nf_legacy, || {
+                            with_ct_worker_cap_pin(cap_pin, || {
+                                crate::cluster::apply_level::with_forwarded_apply_level(
+                                    fwd_level,
+                                    || -> Result<()> {
+                                        let mut pfile = seg.open_reader()?;
+                                        read_ctseg_raw_blocks_selective(
+                                            &mut pfile,
+                                            seg,
+                                            &prefetch_cids,
+                                            None,
+                                            row_count,
+                                            &mut prefetched_blocks,
+                                            schema,
+                                            key_ring,
+                                            block_cache,
+                                        )
+                                    },
+                                )
+                            })
                         })
                     })
                 });
@@ -109035,7 +109178,7 @@ fn read_snapshot_file(path: &Path) -> Result<(Vec<StoredRow>, u64)> {
         )));
     }
     let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
-    let parsed = json::parse(text)?;
+    let parsed = json::parse_tagged_internal(text)?;
     let next_seq = hdr_next_seq
         .or_else(|| parsed.get("next_seq").and_then(|x| x.as_u64()))
         .unwrap_or(1);
@@ -109077,6 +109220,8 @@ fn coerce_custom_rows_for_schema(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
     let mut stmt_now_ns: Option<i128> = None;
+    let enforce_non_nullable_float =
+        crate::cluster::apply_level::non_finite_float_semantics_enabled();
     let fill_omitted_type_defaults = !crate::cluster::apply_level::replicated_apply_below(
         crate::cluster::apply_level::LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS,
     );
@@ -109103,14 +109248,17 @@ fn coerce_custom_rows_for_schema(
                 } else {
                     existing
                 };
-                let coerced = col.prepare_insert_value(effective)?;
+                let coerced =
+                    col.prepare_insert_value_with_options(effective, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
             } else if let Some(ref expr) = col.default_expr {
                 let raw = eval_default_expr(expr);
-                let coerced = col.prepare_insert_value(&raw)?;
+                let coerced =
+                    col.prepare_insert_value_with_options(&raw, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
             } else if let Some(ref def) = col.default_value {
-                let coerced = col.prepare_insert_value(def)?;
+                let coerced =
+                    col.prepare_insert_value_with_options(def, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
             } else if col.col_type.is_nullable() {
                 row.insert(col.name.clone(), JsonValue::Null);
@@ -109262,6 +109410,81 @@ fn strict_container_text_follows_the_entry_apply_level() {
     });
 }
 
+#[cfg(test)]
+#[test]
+fn non_nullable_float_null_refusal_follows_the_entry_apply_level() {
+    use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_NON_NULLABLE_FLOAT_CHECKS};
+    let schema = CustomTableSchema::new(
+        "apply_level_non_nullable_float",
+        vec![
+            CustomColDef::new("id", CustomColType::UInt64),
+            CustomColDef::new("score", CustomColType::Float64),
+            CustomColDef::new("score32", CustomColType::Float32),
+        ],
+        CustomTableEngine::MergeTree,
+        vec!["id".into()],
+    );
+    let declared: HashSet<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+    let rows = || {
+        vec![CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("score".into(), JsonValue::Null),
+            ("score32".into(), JsonValue::Null),
+        ])]
+    };
+    let original = CustomRow::from([
+        ("id".into(), JsonValue::Int(1)),
+        ("score".into(), JsonValue::Float(1.5)),
+        ("score32".into(), JsonValue::Float(2.5)),
+    ]);
+    let update_null = || {
+        let mut row = CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("score".into(), JsonValue::Null),
+            ("score32".into(), JsonValue::Null),
+        ]);
+        normalize_mutated_row(&mut row, &original, &schema, &declared)
+    };
+    assert!(
+        coerce_custom_rows_for_schema(&schema, rows()).is_err(),
+        "a direct insert refuses NULL in non-Nullable Float64/Float32"
+    );
+    assert!(
+        update_null().is_err(),
+        "a direct update refuses NULL in non-Nullable Float64/Float32"
+    );
+    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 12, || {
+        assert!(
+            coerce_custom_rows_for_schema(&schema, rows()).is_ok(),
+            "an unstamped entry keeps permissive coercion"
+        );
+        assert!(
+            update_null().is_ok(),
+            "an unstamped update keeps permissive coercion"
+        );
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_NON_NULLABLE_FLOAT_CHECKS - 1);
+            assert!(
+                coerce_custom_rows_for_schema(&schema, rows()).is_ok(),
+                "an entry below the adopting level keeps permissive coercion"
+            );
+            assert!(
+                update_null().is_ok(),
+                "an update below the adopting level keeps permissive coercion"
+            );
+        }
+        let _level = ApplyLevelScope::enter(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert!(
+            coerce_custom_rows_for_schema(&schema, rows()).is_err(),
+            "an entry at the adopting level refuses NULL in non-Nullable Float64/Float32"
+        );
+        assert!(
+            update_null().is_err(),
+            "an update at the adopting level refuses NULL in non-Nullable Float64/Float32"
+        );
+    });
+}
+
 /// An UPDATE that writes undecodable `Array` text is refused on a direct statement, in a
 /// migration statement and inside a Multi-Raft entry stamped at the apply level that adopts
 /// strict container text, and keeps the permissive coercion inside an entry stamped below it (an
@@ -109349,7 +109572,7 @@ fn encode_wal_batch_rows_json(
                 first.insert("raft_op_count".into(), JsonValue::Int(ocnt as i64));
             }
         }
-        let payload = JsonValue::Array(items).to_canonical_string().into_bytes();
+        let payload = JsonValue::Array(items).to_tagged_internal_string().into_bytes();
         return Ok((payload, false));
     }
     let kr = key_ring.ok_or_else(|| {
@@ -109364,7 +109587,7 @@ fn encode_wal_batch_rows_json(
             // Seal EVERY NamedKey column (including explicit/omitted `null`) so an attacker
             // can never strip a NamedKey field from a WAL frame to silently turn PII into NULL!
             let val = row_data.get(col_name).unwrap_or(&JsonValue::Null);
-            let pt = val.to_canonical_string().into_bytes();
+            let pt = val.to_tagged_internal_string().into_bytes();
             let aad = wal_named_col_aad(table_name, col_id, r.write_seq, key_name);
             let ct = kr.encrypt_named(key_name, &aad, &pt)?;
             let mut env = BTreeMap::new();
@@ -109393,7 +109616,7 @@ fn encode_wal_batch_rows_json(
     }
     Ok((
         JsonValue::Array(sealed_rows)
-            .to_canonical_string()
+            .to_tagged_internal_string()
             .into_bytes(),
         true,
     ))
@@ -109469,7 +109692,7 @@ fn decode_wal_frame_rows(
     };
 
     let text = std::str::from_utf8(json_bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-    let parsed = json::parse(text)?;
+    let parsed = json::parse_tagged_internal(text)?;
     let Some(arr) = parsed.as_array() else {
         return Err(DbError::Corruption(
             "WAL frame payload is not a JSON array".into(),
@@ -109551,7 +109774,7 @@ fn decode_wal_frame_rows(
                 let pt = kr.decrypt_named(key_name, &aad, &ct)?;
                 let pt_str =
                     std::str::from_utf8(&pt).map_err(|e| DbError::Corruption(e.to_string()))?;
-                let unsealed_val = json::parse(pt_str)?;
+                let unsealed_val = json::parse_tagged_internal(pt_str)?;
                 row_data.insert(col_name.to_string(), unsealed_val);
                 changed = true;
             }

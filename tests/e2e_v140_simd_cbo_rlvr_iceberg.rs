@@ -225,7 +225,7 @@ fn test_pillar2_expr_vm_morsel_join_and_cbo_sql_e2e() {
 
     // 1. Create 3 tables with sharply skewed sizes so CBO reorders & pushes Bloom filter!
     db.query(
-        "CREATE TABLE fact_events (id Int64, dim_id Int64, region_id Int64, cost Float64, tokens Int64) ENGINE = MergeTree() ORDER BY id",
+        "CREATE TABLE fact_events (id Int64, dim_id Int64, region_id Int64, cost Nullable(Float64), tokens Int64) ENGINE = MergeTree() ORDER BY id",
     )
     .unwrap();
     db.query(

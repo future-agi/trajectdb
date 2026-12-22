@@ -371,6 +371,7 @@ impl MaterializedViewCatalog {
             .join(format!(".populate-{}.tmp", SpanId::new_random().to_hex()));
         fs::create_dir(&staging)?;
         let mut mv = LoadedMv::new(def);
+        mv.legacy_canonical_def = self.canonical_non_finite_mode();
         if let Some((sid, ridx, step)) = raft_step {
             mv.record_raft_step(sid, ridx, step);
         }
@@ -445,8 +446,15 @@ impl<'a> Population<'a> {
                     .read(self.kr.as_ref())
                     .map_err(|(_, e)| e)?
             };
+            let canonical_mode = self.catalog.canonical_non_finite_mode();
             for sp in chunk {
-                if mv.ingest_span_tracked(sp, &previous, &mut groups, &mut seen) {
+                if mv.ingest_span_tracked(
+                    sp,
+                    &previous,
+                    &mut groups,
+                    &mut seen,
+                    canonical_mode,
+                ) {
                     matched += 1;
                 }
                 for (k, r) in seen.drain(..) {
@@ -495,8 +503,15 @@ impl<'a> Population<'a> {
                 .lookup_keys(&keys)
                 .read(self.kr.as_ref())
                 .map_err(|(_, e)| e)?;
+            let canonical_mode = self.catalog.canonical_non_finite_mode();
             for score in chunk {
-                if mv.ingest_score_tracked(score, &previous, &mut groups, &mut seen) {
+                if mv.ingest_score_tracked(
+                    score,
+                    &previous,
+                    &mut groups,
+                    &mut seen,
+                    canonical_mode,
+                ) {
                     matched += 1;
                 }
                 for (k, r) in seen.drain(..) {
@@ -559,11 +574,12 @@ impl<'a> Population<'a> {
         fold_hook(self.ctx);
         let mut count = 0;
         let mv = self.mv.as_mut().unwrap();
+        let canonical_mode = self.catalog.canonical_non_finite_mode();
         for chunk in rows.chunks(256) {
             self.ctx.check()?;
             for row in chunk {
                 count += usize::from(
-                    mv.ingest_row_returning_key(&CustomRowAccessor(row))
+                    mv.ingest_row_returning_key(&CustomRowAccessor(row), canonical_mode)
                         .is_some(),
                 );
             }
@@ -640,7 +656,7 @@ impl<'a> Population<'a> {
             }
         }
         mv.checkpoint_wal_seq = mv.wal_seq;
-        let state = mv.encode_state_bin();
+        let state = mv.encode_state_bin(catalog.canonical_non_finite_mode());
         self.ctx.check()?;
         let old = [catalog.state_path(&name), catalog.wal_path(&name)];
         for path in &old {

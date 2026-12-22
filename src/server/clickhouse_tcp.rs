@@ -4959,8 +4959,13 @@ fn json_value_to_sql_literal(v: &JsonValue) -> String {
         JsonValue::Null => "NULL".into(),
         JsonValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         JsonValue::Int(i) => i.to_string(),
-        JsonValue::Float(f) if f.is_finite() => format!("{f}"),
-        JsonValue::Float(_) => "NULL".into(),
+        JsonValue::Float(f) => {
+            if f.is_nan() && f.is_sign_negative() {
+                "-nan".into()
+            } else {
+                crate::codec::json::format_f64_shortest(*f)
+            }
+        }
         JsonValue::String(s) => format!("'{}'", s.replace('\'', "''")),
         other => format!("'{}'", other.to_canonical_string().replace('\'', "''")),
     }

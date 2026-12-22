@@ -22,6 +22,8 @@ mod e2e_embedded_memory_symlink_and_cli_jsonl;
 mod e2e_lww_equal_version_tiebreak;
 #[path = "e2e_merkle_lww_reclaim.rs"]
 mod e2e_merkle_lww_reclaim;
+#[path = "e2e_non_finite_float_preservation.rs"]
+mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
 #[path = "e2e_optimize_spans_under_lww_updates.rs"]

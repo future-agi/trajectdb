@@ -524,7 +524,7 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
                 if is_composite_col_type(col_ty) {
                     format_clickhouse_composite_text(&sanitized, col_ty)
                 } else {
-                    escape_tsv(&sanitized.to_canonical_string())
+                    escape_tsv(&sanitized.to_tsv_string())
                 }
             }
         })

@@ -11934,7 +11934,7 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                     None => i.to_string(),
                 },
                 JsonValue::UInt(u) => u.to_string(),
-                JsonValue::Float(f) => format!("{f}"),
+                JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
                 JsonValue::Bool(b) => {
                     if col_types.get(idx).is_some_and(|t| {
                         t.eq_ignore_ascii_case("UInt8")
@@ -11954,7 +11954,7 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                             col_ty,
                         )
                     } else {
-                        escape_clickhouse_tsv(&sanitized.to_canonical_string())
+                        escape_clickhouse_tsv(&sanitized.to_tsv_string())
                     }
                 }
             })

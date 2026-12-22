@@ -2120,6 +2120,30 @@ fn strip_trailing_format_clause(sql: &str) -> &str {
     trimmed
 }
 
+/// Parse an unqualified SQL identifier as an IEEE-754 non-finite float literal
+/// (`inf`, `infinity`, `nan`, case-insensitive). Columns in scope always take precedence.
+#[inline]
+pub(crate) fn parse_non_finite_float_ident(ident: &str) -> Option<f64> {
+    if ident.eq_ignore_ascii_case("inf") || ident.eq_ignore_ascii_case("infinity") {
+        Some(f64::INFINITY)
+    } else if ident.eq_ignore_ascii_case("nan") {
+        Some(f64::NAN)
+    } else {
+        None
+    }
+}
+
+/// Whether SQL evaluation adopts IEEE-754 non-finite float semantics (`inf`/`nan` identifiers,
+/// `toFloat*`/cast non-finite strings, and non-finite arithmetic).
+/// Returns `true` for direct statements (including single-node migrations outside Multi-Raft)
+/// and Multi-Raft entries at or above
+/// [`crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS`], and `false` under legacy
+/// Multi-Raft apply so mixed-version replicas compute identical values.
+#[inline]
+fn non_finite_sql_enabled() -> bool {
+    crate::cluster::apply_level::non_finite_float_semantics_enabled()
+}
+
 fn extract_int_literal(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Literal(Literal::Int(i)) => Some(*i),
@@ -2288,7 +2312,13 @@ fn infer_expr_ch_type_depth(
         return None;
     }
     match expr {
-        Expr::Column(c) => column_type(c),
+        Expr::Column(c) => column_type(c).or_else(|| {
+            if non_finite_sql_enabled() {
+                parse_non_finite_float_ident(c).map(|_| "Float64".into())
+            } else {
+                None
+            }
+        }),
         Expr::Literal(lit) => match lit {
             Literal::Int(_) => Some("Int64".into()),
             Literal::UInt(_) => Some("UInt64".into()),
@@ -2378,11 +2408,11 @@ fn infer_expr_ch_type_depth(
                     ))
                 }
             }
-            "ISNULL" | "ISNOTNULL" | "NOTEMPTY" | "ISNOTEMPTY" | "MAPCONTAINS" | "HAS"
-            | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL"
-            | "MAPCONTAINS_COLUMN" | "JSONHAS" | "SEARCH_TEXT" | "TEXT_SEARCH"
-            | "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" | "PHRASE_SEARCH" | "FUZZY_SEARCH"
-            | "ST_DWITHIN" | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS"
+            "ISNULL" | "ISNOTNULL" | "ISNAN" | "ISFINITE" | "ISINFINITE" | "NOTEMPTY"
+            | "ISNOTEMPTY" | "MAPCONTAINS" | "HAS" | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY"
+            | "HAS_ALL" | "HASALL" | "MAPCONTAINS_COLUMN" | "JSONHAS" | "SEARCH_TEXT"
+            | "TEXT_SEARCH" | "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" | "PHRASE_SEARCH"
+            | "FUZZY_SEARCH" | "ST_DWITHIN" | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS"
             | "HASALLTOKENS" | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => {
                 Some("Bool".into())
             }
@@ -4063,7 +4093,13 @@ pub(crate) fn format_cell(v: &JsonValue) -> String {
         JsonValue::Bool(b) => b.to_string(),
         JsonValue::Int(i) => i.to_string(),
         JsonValue::UInt(u) => u.to_string(),
-        JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
+        JsonValue::Float(f) => {
+            if non_finite_sql_enabled() {
+                crate::codec::json::format_f64_shortest(*f)
+            } else {
+                f.to_string()
+            }
+        }
         JsonValue::String(s) => s.clone(),
         other => other.to_canonical_string(),
     }
@@ -17044,6 +17080,9 @@ struct EvalContextExtras {
     /// Preserves pre-level-2 column-name temporal comparison during replicated DML apply
     /// for entries below [`crate::cluster::apply_level::LEVEL_DATETIME64_DML_INSTANT_COMPARE`].
     legacy_temporal_eval: bool,
+    /// Lowercased column names of the current FROM source, used when an aggregate over zero rows
+    /// must distinguish a real column named `inf`/`infinity`/`nan` from the float identifier.
+    scope_columns: Option<Arc<HashSet<String>>>,
     /// Exact sort-type metadata for columns produced by set operations, subqueries, or wrapper
     /// expressions so ORDER BY preserves numeric ordering without altering `toTypeName`.
     wide_sort_column_types: Option<Arc<HashMap<String, SortExprType>>>,
@@ -17186,6 +17225,25 @@ impl Default for EvalContext {
 }
 
 impl EvalContext {
+    fn has_column_in_scope(&self, col: &str) -> bool {
+        let Some(extras) = self.extras.as_ref() else {
+            return false;
+        };
+        let low = col.to_ascii_lowercase();
+        if let Some(types) = extras.subscript_column_types.as_ref()
+            && types.contains_key(&low)
+        {
+            return true;
+        }
+        if !low.contains('.')
+            && let Some(cols) = extras.scope_columns.as_ref()
+            && cols.contains(&low)
+        {
+            return true;
+        }
+        false
+    }
+
     fn bind_subscript_types(&mut self, schema: &CustomTableSchema, qualifier: &str) {
         let qual_low = qualifier.to_ascii_lowercase();
         let extras = self.extras.get_or_insert_with(Default::default);
@@ -44735,7 +44793,23 @@ fn finish_select_with_scratch(
     let mut proj_scratch = qctx.map(QueryScratch::new_scan);
     let (columns, mut result_rows): (Vec<String>, Vec<ProjectedRow>) =
         if has_agg {
-            let (cols, mut agg_rows) = execute_aggregation(&stmt, &filtered, ctx, qctx)?;
+            let scope_ctx = if filtered.is_empty() && !default_cols.is_empty() {
+                let mut cloned = ctx.clone();
+                let extras = cloned
+                    .extras
+                    .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+                extras.scope_columns = Some(Arc::new(
+                    default_cols
+                        .iter()
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect(),
+                ));
+                Some(cloned)
+            } else {
+                None
+            };
+            let agg_ctx = scope_ctx.as_ref().unwrap_or(ctx);
+            let (cols, mut agg_rows) = execute_aggregation(&stmt, &filtered, agg_ctx, qctx)?;
             if has_window && !agg_rows.is_empty() {
                 let mut sort_envs: Vec<RowMap> = agg_rows
                     .iter_mut()
@@ -47097,6 +47171,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return clone_row_value_checked(v, ctx);
                 }
             }
+            if non_finite_sql_enabled()
+                && let Some(f) = parse_non_finite_float_ident(c)
+            {
+                return JsonValue::Float(f);
+            }
             JsonValue::Null
         }
         Expr::JsonExtract { column, path, .. } => {
@@ -48374,14 +48453,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         _ => JsonValue::Null,
                     }
                 } else if target.starts_with("FLOAT") || target.starts_with("DOUBLE") {
+                    let allow_nf = non_finite_sql_enabled();
                     match val {
                         JsonValue::Int(i) => JsonValue::Float(i as f64),
-                        JsonValue::Float(f) if f.is_finite() => JsonValue::Float(f),
+                        JsonValue::Float(f) if allow_nf || f.is_finite() => JsonValue::Float(f),
                         JsonValue::String(s) => s
                             .trim()
                             .parse::<f64>()
                             .ok()
-                            .filter(|f| f.is_finite())
+                            .filter(|f| allow_nf || f.is_finite())
                             .map(JsonValue::Float)
                             .unwrap_or(JsonValue::Null),
                         _ => JsonValue::Null,
@@ -48468,23 +48548,44 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     }
                 })
                 .unwrap_or(JsonValue::Null),
-            "TOFLOAT64" | "TOFLOAT32" => args
-                .first()
-                .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Null,
-                    JsonValue::Float(f) => JsonValue::Float(f),
-                    JsonValue::Int(i) => JsonValue::Float(i as f64),
-                    JsonValue::Bool(b) => JsonValue::Float(if b { 1.0 } else { 0.0 }),
-                    JsonValue::String(s) => s
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|f| f.is_finite())
-                        .map(JsonValue::Float)
-                        .unwrap_or(JsonValue::Null),
-                    _ => JsonValue::Null,
-                })
-                .unwrap_or(JsonValue::Null),
+            "TOFLOAT64" => {
+                let allow_nf = non_finite_sql_enabled();
+                args.first()
+                    .map(|a| match eval_expr(a, row, ctx) {
+                        JsonValue::Null => JsonValue::Null,
+                        JsonValue::Float(f) => JsonValue::Float(f),
+                        JsonValue::Int(i) => JsonValue::Float(i as f64),
+                        JsonValue::Bool(b) => JsonValue::Float(if b { 1.0 } else { 0.0 }),
+                        JsonValue::String(s) => s
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|f| allow_nf || f.is_finite())
+                            .map(JsonValue::Float)
+                            .unwrap_or(JsonValue::Null),
+                        _ => JsonValue::Null,
+                    })
+                    .unwrap_or(JsonValue::Null)
+            }
+            "TOFLOAT32" => {
+                let allow_nf = non_finite_sql_enabled();
+                args.first()
+                    .map(|a| match eval_expr(a, row, ctx) {
+                        JsonValue::Null => JsonValue::Null,
+                        JsonValue::Float(f) => JsonValue::Float(f),
+                        JsonValue::Int(i) => JsonValue::Float(i as f64),
+                        JsonValue::Bool(b) => JsonValue::Float(if b { 1.0 } else { 0.0 }),
+                        JsonValue::String(s) => s
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|f| allow_nf || f.is_finite())
+                            .map(JsonValue::Float)
+                            .unwrap_or(JsonValue::Null),
+                        _ => JsonValue::Null,
+                    })
+                    .unwrap_or(JsonValue::Null)
+            }
             "DATEDIFF" | "DATE_DIFF" => {
                 if args.len() < 3 {
                     return JsonValue::Null;
@@ -49811,7 +49912,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     unit.as_str(),
                     "month" | "months" | "quarter" | "quarters" | "year" | "years"
                 );
-                let n = match parse_json_to_f64(&count) {
+                let n = match parse_json_to_f64(&count).filter(|f| f.is_finite()) {
                     Some(n) => n,
                     None => {
                         // A NULL count is unknown for every unit, and a nonnumeric count has
@@ -51688,11 +51789,16 @@ fn parse_json_to_i64(v: &JsonValue) -> Option<i64> {
 }
 
 fn parse_json_to_f64(v: &JsonValue) -> Option<f64> {
+    let allow_nf = non_finite_sql_enabled();
     match v {
-        JsonValue::Float(f) if f.is_finite() => Some(*f),
+        JsonValue::Float(f) if allow_nf || f.is_finite() => Some(*f),
         JsonValue::Int(i) => Some(*i as f64),
         JsonValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        JsonValue::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        JsonValue::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| allow_nf || f.is_finite()),
         _ => None,
     }
 }
@@ -51863,7 +51969,7 @@ fn scale_calendar_interval_runtime(
         crate::cluster::apply_level::LEVEL_EXACT_INTERVAL_MULTIPLIER,
     );
     if !replicated_apply
-        && let Some(f) = parse_json_to_f64(k).filter(|f| f.fract() != 0.0)
+        && let Some(f) = parse_json_to_f64(k).filter(|f| f.is_finite() && f.fract() != 0.0)
     {
         if iv.months != 0 {
             return None;
@@ -60359,7 +60465,11 @@ fn to_group_key(v: &JsonValue) -> TypedGroupKey {
             }
         }
         JsonValue::String(s) => TypedGroupKey::Str(s.clone()),
-        other => TypedGroupKey::Str(other.to_canonical_string()),
+        other => TypedGroupKey::Str(if non_finite_sql_enabled() {
+            other.to_internal_string()
+        } else {
+            other.to_canonical_string()
+        }),
     }
 }
 
@@ -62252,6 +62362,19 @@ fn eval_agg_expr(
         Expr::Column(c) => {
             if let Some(v) = projected.get(c) {
                 return Ok(v.clone());
+            }
+            if let Some(r) = group.first()
+                && (r.contains_key(c)
+                    || c.contains("->")
+                    || r.keys().any(|k| k.eq_ignore_ascii_case(c)))
+            {
+                return Ok(lookup_group_col(r, c));
+            }
+            if non_finite_sql_enabled()
+                && !ctx.has_column_in_scope(c)
+                && let Some(f) = parse_non_finite_float_ident(c)
+            {
+                return Ok(JsonValue::Float(f));
             }
             Ok(group
                 .first()
@@ -83454,13 +83577,14 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
         if parallel_leaves.len() >= 2 {
             // Spawned loaders resolve the custom-table worker cap, dedicated DateTime64 legacy
-            // flag, and apply-level context like this thread does, and also propagate named-key
-            // encrypted column read tracking so cache-bypass headers are never lost on parallel
-            // star-join dimension loads.
+            // flag, dedicated non-finite float legacy flag, forwarded apply level, and apply-level
+            // context like this thread does, and also propagate named-key encrypted column read
+            // tracking so cache-bypass headers are never lost on parallel star-join dimension loads.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
             let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
             let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+            let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
             let join_legacy = join_exact_int_agg_legacy();
             let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
@@ -83477,30 +83601,35 @@ fn try_execute_vectorized_ctseg_join_agg(
                                             crate::storage::custom_tables::with_ct_datetime64_legacy(
                                                 dt_legacy,
                                                 || {
-                                                    crate::cluster::apply_level::with_forwarded_apply_level(
-                                                        fwd_level,
+                                                    crate::cluster::apply_level::with_non_finite_float_legacy(
+                                                        nf_legacy,
                                                         || {
-                                                            with_join_exact_int_agg_legacy(
-                                                                join_legacy,
+                                                            crate::cluster::apply_level::with_forwarded_apply_level(
+                                                                fwd_level,
                                                                 || {
-                                                                    if track_enc {
-                                                                        crate::storage::custom_tables::track_named_encrypted_col_reads(
-                                                                            || {
-                                                                                crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                                                    cap_pin,
-                                                                                    || load_fn(u, &u_preds),
+                                                                    with_join_exact_int_agg_legacy(
+                                                                        join_legacy,
+                                                                        || {
+                                                                            if track_enc {
+                                                                                crate::storage::custom_tables::track_named_encrypted_col_reads(
+                                                                                    || {
+                                                                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                                                            cap_pin,
+                                                                                            || load_fn(u, &u_preds),
+                                                                                        )
+                                                                                    },
                                                                                 )
-                                                                            },
-                                                                        )
-                                                                    } else {
-                                                                        (
-                                                                            crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                                                cap_pin,
-                                                                                || load_fn(u, &u_preds),
-                                                                            ),
-                                                                            false,
-                                                                        )
-                                                                    }
+                                                                            } else {
+                                                                                (
+                                                                                    crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                                                        cap_pin,
+                                                                                        || load_fn(u, &u_preds),
+                                                                                    ),
+                                                                                    false,
+                                                                                )
+                                                                            }
+                                                                        },
+                                                                    )
                                                                 },
                                                             )
                                                         },
@@ -105247,7 +105376,7 @@ fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> JsonValue {
         }
         _ => return JsonValue::Null,
     };
-    if r.is_finite() {
+    if r.is_finite() || (non_finite_sql_enabled() && (!a.is_finite() || !b.is_finite())) {
         JsonValue::Float(r)
     } else {
         JsonValue::Null
@@ -127624,6 +127753,66 @@ mod tests {
             "tombstoned key must never be resurrected past 65k rows: {:?}",
             res.rows
         );
+    }
+
+    #[test]
+    fn float32_casts_preserve_finite_values_like_dev() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_f32_finite_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        let qr = db
+            .query(
+                "SELECT toFloat32(0.1) AS a, CAST(0.1 AS Float32) AS b, \
+                 JSONExtract('{\"a\":0.1}', 'a', 'Float32') AS c, \
+                 accurateCastOrNull(0.1, 'Float32') AS e, \
+                 toFloat32(0.1) = 0.1 AS d, \
+                 isInfinite(toFloat32('inf')) AS nf",
+            )
+            .unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0], JsonValue::Float(0.1));
+        assert_eq!(qr.rows[0][1], JsonValue::Float(0.1));
+        assert_eq!(qr.rows[0][2], JsonValue::Float(0.1));
+        assert_eq!(qr.rows[0][3], JsonValue::Float(0.1));
+        assert_eq!(qr.rows[0][4], JsonValue::Bool(true));
+        assert_eq!(qr.rows[0][5], JsonValue::Bool(true));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_aggregate_empty_input_prefers_real_nan_inf_columns() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_empty_agg_nf_col_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE sc_nf (id Int64, nan Nullable(Float64), inf Nullable(Int64)) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        let qr = db
+            .query("SELECT count(), nan, inf FROM sc_nf WHERE id = -1")
+            .unwrap();
+        assert_eq!(
+            qr.rows,
+            vec![vec![JsonValue::Int(0), JsonValue::Null, JsonValue::Null]]
+        );
+        // A table without `nan`/`inf` columns still resolves the float identifiers.
+        let qr_spans = db
+            .query("SELECT count(), isNaN(nan), isInfinite(inf) FROM spans WHERE 1 = 0")
+            .unwrap();
+        assert_eq!(
+            qr_spans.rows,
+            vec![vec![
+                JsonValue::Int(0),
+                JsonValue::Bool(true),
+                JsonValue::Bool(true)
+            ]]
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -127703,6 +127892,30 @@ mod tests {
             res.rows,
             vec![vec![JsonValue::String("b".into()), JsonValue::Int(7)]],
             "FINAL on SummingMergeTree must drop keys whose summed numeric values cancel to 0"
+        );
+    }
+
+    #[test]
+    fn single_node_migration_allows_inf_into_not_null_float() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_nf_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE t_mig_nf (id Int64, f Float64) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        // Outside any Multi-Raft entry, `query_as_role_replicated_apply` enters
+        // `ReplicatedApplyGuard` (the single-node migration path). `inf` must evaluate to +inf
+        // (matching the non-Nullable NULL refusal gate) and store +inf instead of failing.
+        db.query_as_role_replicated_apply("INSERT INTO t_mig_nf VALUES (1, inf)", None)
+            .unwrap();
+        let qr = db.query("SELECT f FROM t_mig_nf WHERE id = 1").unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(
+            qr.rows[0][0].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
         );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

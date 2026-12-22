@@ -199,12 +199,18 @@ LIMIT 10;
 | Integer `a / b` | Floating quotient, including fractional results. Use `intDiv` for truncation. |
 | `a / 0` or `a % 0` | `NULL`. `intDivOrZero` explicitly returns zero. |
 | Int64 `+`, `-`, `*`, unary negation | Wrap on overflow in both SQL dialects. |
-| Non-finite floating arithmetic | `NULL`. |
+| Non-finite floating arithmetic | Propagates IEEE-754 `inf`, `-inf`, and `nan` when an operand is non-finite (standalone queries, migrations outside Multi-Raft, and Multi-Raft entries at or above apply level 2); overflow from finite operands returns `NULL`. Level-1 Multi-Raft entries keep legacy `NULL`. |
 
 <!-- test -->
 ```sql
 -- expect [{"quotient":2.5,"bad":null,"overflow":-9223372036854775808}]
 SELECT 5 / 2 AS quotient, 7 / 0 AS bad, 9223372036854775807 + 1 AS overflow;
+```
+
+<!-- test -->
+```sql
+-- expect [{"a":true,"b":true}]
+SELECT isInfinite(inf + 1.0) AS a, isInfinite(toFloat64('inf')) AS b;
 ```
 
 ## Math & Histogram Bucketing Functions
@@ -358,7 +364,7 @@ ORDER BY bucket_ns DESC;
 | **`toInt32OrNull`** / **`toInt64OrNull`** | `toInt64OrNull(x)` | `Nullable(Int64)` | Returns `NULL` on unparseable string. |
 | **`toUInt8`** / **`toUInt16`** / **`toUInt32`** / **`toUInt64`** | `toUInt32(x)` | `Nullable(Int64)` | Clamps to target unsigned range (`0..=255`, `0..=65535`, `0..=4294967295`, `>= 0`). |
 | **`toUInt32OrZero`** / **`toUInt64OrZero`** | `toUInt64OrZero(x)` | `Int64` | Returns `0` on `NULL`, negative, or unparseable input. |
-| **`toFloat32`** / **`toFloat64`** | `toFloat64(x)` | `Nullable(Float64)` | Parses finite floats; returns `NULL` on invalid input. |
+| **`toFloat32`** / **`toFloat64`** | `toFloat64(x)` | `Nullable(Float64)` | Parses finite and IEEE-754 non-finite (`inf`, `-inf`, `nan`) floats; returns `NULL` on invalid input. Level-1 Multi-Raft entries accept finite floats only. |
 | **`toFloat64OrZero`** | `toFloat64OrZero(x)` | `Float64` | Returns `0.0` on `NULL` or unparseable string. |
 | **`toFloat64OrNull`** | `toFloat64OrNull(x)` | `Nullable(Float64)` | Returns `NULL` on unparseable string. |
 | **`toDecimal32`** / **`toDecimal64`** / **`toDecimal128`** | `toDecimal64(x, scale)` | `Nullable(Float64)` | Parses and rounds `x` to `scale` decimal digits. |

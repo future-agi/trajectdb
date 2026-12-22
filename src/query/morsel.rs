@@ -496,6 +496,7 @@ where
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
@@ -513,15 +514,20 @@ where
                             crate::query::lexer::with_backtick_quoted_ident_legacy(
                                 backtick_legacy,
                                 || {
-                                    crate::cluster::apply_level::with_forwarded_apply_level(
-                                        fwd_level,
+                                    crate::cluster::apply_level::with_non_finite_float_legacy(
+                                        nf_legacy,
                                         || {
-                                            crate::query::executor::with_join_exact_int_agg_legacy(
-                                                join_legacy,
+                                            crate::cluster::apply_level::with_forwarded_apply_level(
+                                                fwd_level,
                                                 || {
-                                                    crate::query::executor::with_trajectory_prefilter_legacy(
-                                                        traj_legacy,
-                                                        || f(idx),
+                                                    crate::query::executor::with_join_exact_int_agg_legacy(
+                                                        join_legacy,
+                                                        || {
+                                                            crate::query::executor::with_trajectory_prefilter_legacy(
+                                                                traj_legacy,
+                                                                || f(idx),
+                                                            )
+                                                        },
                                                     )
                                                 },
                                             )
@@ -550,6 +556,7 @@ where
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
@@ -567,15 +574,20 @@ where
                             crate::query::lexer::with_backtick_quoted_ident_legacy(
                                 backtick_legacy,
                                 || {
-                                    crate::cluster::apply_level::with_forwarded_apply_level(
-                                        fwd_level,
+                                    crate::cluster::apply_level::with_non_finite_float_legacy(
+                                        nf_legacy,
                                         || {
-                                            crate::query::executor::with_join_exact_int_agg_legacy(
-                                                join_legacy,
+                                            crate::cluster::apply_level::with_forwarded_apply_level(
+                                                fwd_level,
                                                 || {
-                                                    crate::query::executor::with_trajectory_prefilter_legacy(
-                                                        traj_legacy,
-                                                        || f(idx),
+                                                    crate::query::executor::with_join_exact_int_agg_legacy(
+                                                        join_legacy,
+                                                        || {
+                                                            crate::query::executor::with_trajectory_prefilter_legacy(
+                                                                traj_legacy,
+                                                                || f(idx),
+                                                            )
+                                                        },
                                                     )
                                                 },
                                             )

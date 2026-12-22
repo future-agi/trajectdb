@@ -4323,7 +4323,27 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         None => None,
     };
 
-    let db = match TrajectDb::open(cfg) {
+    let canonical_mv_non_finite_on_open = if let Some((mr_shard_id, ..)) = &multi_raft_setup {
+        match trajectdb::cluster::multi_raft::shard_requires_canonical_mv_non_finite_on_open(
+            &data_dir,
+            *mr_shard_id,
+        ) {
+            Ok(flag) => flag,
+            Err(e) => {
+                if let Some(ref pre) = early_health {
+                    pre.stop();
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        false
+    };
+
+    let db = match TrajectDb::open_with_canonical_mv_non_finite(
+        cfg,
+        canonical_mv_non_finite_on_open,
+    ) {
         Ok(db) => db,
         Err(e) => {
             if let Some(ref pre) = early_health {
