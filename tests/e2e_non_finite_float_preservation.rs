@@ -836,3 +836,283 @@ fn otlp_attributes_non_finite_survives_all_lifecycle_phases() {
         verify_otlp(&db, true, "after_optimize_restart");
     }
 }
+
+#[test]
+fn pre_upgrade_canonical_reserved_keys_are_not_reinterpreted_on_read() {
+    use trajectdb::Span;
+
+    let literal_bits_key = "\0__tdb_f64_bits";
+    let literal_esc_key = "\0__tdb_esc_foo";
+
+    let expected_bits_obj = JsonValue::Object(BTreeMap::from([(
+        literal_bits_key.to_string(),
+        JsonValue::String("7ff8000000000000".into()),
+    )]));
+    let expected_esc_obj = JsonValue::Object(BTreeMap::from([(
+        literal_esc_key.to_string(),
+        JsonValue::Int(1),
+    )]));
+
+    // 1. Codec-level check: pre-upgrade canonical JSON (no INTERNAL_STORAGE_PREFIX) must NEVER
+    //    be reinterpreted as a float sentinel or unescaped key; normal finite JSON stays
+    //    byte-for-byte canonical without a prefix; new tagged internal JSON round-trips both
+    //    real non-finite floats and literal reserved-prefix user keys losslessly.
+    let pre_upgrade_bits_json = expected_bits_obj.to_canonical_string();
+    let pre_upgrade_esc_json = expected_esc_obj.to_canonical_string();
+    assert!(!pre_upgrade_bits_json.starts_with(json::INTERNAL_STORAGE_PREFIX));
+    assert!(!pre_upgrade_esc_json.starts_with(json::INTERNAL_STORAGE_PREFIX));
+    assert_eq!(
+        json::parse_tagged_internal(&pre_upgrade_bits_json).unwrap(),
+        expected_bits_obj
+    );
+    assert_eq!(
+        json::parse_tagged_internal(&pre_upgrade_esc_json).unwrap(),
+        expected_esc_obj
+    );
+
+    let plain_finite = JsonValue::Object(BTreeMap::from([
+        ("a".into(), JsonValue::Int(1)),
+        ("b".into(), JsonValue::Float(2.5)),
+    ]));
+    assert_eq!(
+        plain_finite.to_tagged_internal_string(),
+        plain_finite.to_canonical_string()
+    );
+
+    let nan_payload = f64::from_bits(0x7ff8_0000_0000_0555);
+    let combined = JsonValue::Object(BTreeMap::from([
+        ("real_nan".into(), JsonValue::Float(nan_payload)),
+        ("real_inf".into(), JsonValue::Float(f64::INFINITY)),
+        ("literal_bits".into(), expected_bits_obj.clone()),
+        ("literal_esc".into(), expected_esc_obj.clone()),
+    ]));
+    let tagged = combined.to_tagged_internal_string();
+    assert!(tagged.starts_with(json::INTERNAL_STORAGE_PREFIX));
+    let decoded = json::parse_tagged_internal(&tagged).unwrap();
+    assert_eq!(
+        decoded.get("real_nan").and_then(JsonValue::as_f64).unwrap().to_bits(),
+        nan_payload.to_bits()
+    );
+    assert_eq!(
+        decoded.get("real_inf").and_then(JsonValue::as_f64).unwrap().to_bits(),
+        f64::INFINITY.to_bits()
+    );
+    assert_eq!(decoded.get("literal_bits"), Some(&expected_bits_obj));
+    assert_eq!(decoded.get("literal_esc"), Some(&expected_esc_obj));
+
+    // 2. Pre-upgrade `Span::encode_bin` payload check: take an encoded span with placeholder
+    //    attributes, splice in exact pre-upgrade canonical JSON (no INTERNAL_STORAGE_PREFIX)
+    //    for `attrs_json`, and verify `Span::decode_bin` returns the literal objects verbatim!
+    let placeholder_attrs_str = r#"{"placeholder":"__LEGACY_SPAN_ATTRS_SLOT__"}"#;
+    let mut base_span = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "legacy_span_bin".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: BTreeMap::from([(
+            "placeholder".into(),
+            JsonValue::String("__LEGACY_SPAN_ATTRS_SLOT__".into()),
+        )]),
+        ..Span::default()
+    };
+    let encoded_base = base_span.encode_bin();
+    let needle = placeholder_attrs_str.as_bytes();
+    let pos = encoded_base
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("locate canonical attrs_json in encode_bin");
+    // Length prefix immediately precedes `needle` as a 1-byte varint (< 128).
+    assert_eq!(encoded_base[pos - 1] as usize, needle.len());
+    let legacy_attrs = JsonValue::Object(BTreeMap::from([
+        ("bits_obj".into(), expected_bits_obj.clone()),
+        ("esc_obj".into(), expected_esc_obj.clone()),
+    ]))
+    .to_canonical_string();
+    assert!(!legacy_attrs.starts_with(json::INTERNAL_STORAGE_PREFIX));
+    let legacy_bytes = legacy_attrs.as_bytes();
+    assert!(legacy_bytes.len() < 128);
+    let mut legacy_encoded = Vec::with_capacity(encoded_base.len() + legacy_bytes.len());
+    legacy_encoded.extend_from_slice(&encoded_base[..pos - 1]);
+    legacy_encoded.push(legacy_bytes.len() as u8);
+    legacy_encoded.extend_from_slice(legacy_bytes);
+    legacy_encoded.extend_from_slice(&encoded_base[pos + needle.len()..]);
+
+    let decoded_legacy_span = Span::decode_bin(&legacy_encoded).unwrap();
+    assert_eq!(
+        decoded_legacy_span.attributes.get("bits_obj"),
+        Some(&expected_bits_obj),
+        "pre-upgrade canonical span must NOT reinterpret literal \\0__tdb_f64_bits as Float"
+    );
+    assert_eq!(
+        decoded_legacy_span.attributes.get("esc_obj"),
+        Some(&expected_esc_obj),
+        "pre-upgrade canonical span must NOT rename literal \\0__tdb_esc_foo"
+    );
+
+    // New span encoded with BOTH real NaN/Inf AND literal reserved-prefix user keys round-trips.
+    base_span.attributes = BTreeMap::from([
+        ("real_nan".into(), JsonValue::Float(nan_payload)),
+        ("real_inf".into(), JsonValue::Float(f64::INFINITY)),
+        ("bits_obj".into(), expected_bits_obj.clone()),
+        ("esc_obj".into(), expected_esc_obj.clone()),
+    ]);
+    let decoded_new_span = Span::decode_bin(&base_span.encode_bin()).unwrap();
+    assert_eq!(
+        decoded_new_span.attributes["real_nan"]
+            .as_f64()
+            .unwrap()
+            .to_bits(),
+        nan_payload.to_bits()
+    );
+    assert_eq!(
+        decoded_new_span.attributes["real_inf"]
+            .as_f64()
+            .unwrap()
+            .to_bits(),
+        f64::INFINITY.to_bits()
+    );
+    assert_eq!(
+        decoded_new_span.attributes.get("bits_obj"),
+        Some(&expected_bits_obj)
+    );
+    assert_eq!(
+        decoded_new_span.attributes.get("esc_obj"),
+        Some(&expected_esc_obj)
+    );
+
+    // 3. Custom-table pre-upgrade state import (no `internal_floats` flag) + live WAL replay +
+    //    flush (.ctseg JSON and Map columns) + restart, alongside newly written real NaN/Inf and
+    //    literal reserved-prefix user keys.
+    let seed_dir = TempDirGuard::new("pre_upgrade_reserved_ct_seed");
+    let dir = TempDirGuard::new("pre_upgrade_reserved_ct");
+    let crash_dir = TempDirGuard::new("pre_upgrade_reserved_ct_crash");
+
+    let legacy_state = {
+        let seed_db = open_db(seed_dir.path());
+        seed_db
+            .query(
+                "CREATE TABLE legacy_reserved_ct (\
+                    id UInt64, \
+                    j JSON, \
+                    mp Map(String, JSON)\
+                ) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+        let mut row1: CustomRow = BTreeMap::new();
+        row1.insert("id".into(), JsonValue::Int(1));
+        row1.insert(
+            "j".into(),
+            JsonValue::Object(BTreeMap::from([
+                ("bits_obj".into(), expected_bits_obj.clone()),
+                ("esc_obj".into(), expected_esc_obj.clone()),
+            ])),
+        );
+        row1.insert(
+            "mp".into(),
+            JsonValue::Object(BTreeMap::from([
+                ("bits_k".into(), expected_bits_obj.clone()),
+                ("esc_k".into(), expected_esc_obj.clone()),
+            ])),
+        );
+        seed_db
+            .custom_tables()
+            .insert_rows("legacy_reserved_ct", vec![row1])
+            .unwrap();
+        // Produce an exact pre-upgrade canonical export (no `internal_floats` flag, no
+        // INTERNAL_STORAGE_PREFIX, literal `\0__tdb_f64_bits` and `\0__tdb_esc_foo` keys).
+        String::from_utf8(
+            seed_db
+                .custom_tables()
+                .export_state_bytes_with_internal_floats(false)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(!legacy_state.contains("internal_floats"));
+    assert!(!legacy_state.starts_with(json::INTERNAL_STORAGE_PREFIX));
+    assert!(!legacy_state.contains("__tdb_esc___tdb_"));
+
+    let verify_ct = |db: &TrajectDb, expect_row2: bool, phase: &str| {
+        let qr = db
+            .query("SELECT id, j, mp FROM legacy_reserved_ct ORDER BY id")
+            .unwrap();
+        assert_eq!(qr.rows.len(), if expect_row2 { 2 } else { 1 }, "{phase}");
+        let r1 = &qr.rows[0];
+        assert_eq!(r1[1].get("bits_obj"), Some(&expected_bits_obj), "{phase}: r1.j.bits_obj");
+        assert_eq!(r1[1].get("esc_obj"), Some(&expected_esc_obj), "{phase}: r1.j.esc_obj");
+        assert_eq!(r1[2].get("bits_k"), Some(&expected_bits_obj), "{phase}: r1.mp.bits_k");
+        assert_eq!(r1[2].get("esc_k"), Some(&expected_esc_obj), "{phase}: r1.mp.esc_k");
+        if expect_row2 {
+            let r2 = &qr.rows[1];
+            assert_eq!(
+                r2[1].get("real_nan").and_then(JsonValue::as_f64).unwrap().to_bits(),
+                nan_payload.to_bits(),
+                "{phase}: r2.j.real_nan"
+            );
+            assert_eq!(
+                r2[1].get("real_inf").and_then(JsonValue::as_f64).unwrap().to_bits(),
+                f64::INFINITY.to_bits(),
+                "{phase}: r2.j.real_inf"
+            );
+            assert_eq!(r2[1].get("bits_obj"), Some(&expected_bits_obj), "{phase}: r2.j.bits_obj");
+            assert_eq!(r2[1].get("esc_obj"), Some(&expected_esc_obj), "{phase}: r2.j.esc_obj");
+            assert_eq!(
+                r2[2].get("nan_k").and_then(JsonValue::as_f64).unwrap().to_bits(),
+                nan_payload.to_bits(),
+                "{phase}: r2.mp.nan_k"
+            );
+            assert_eq!(r2[2].get("bits_k"), Some(&expected_bits_obj), "{phase}: r2.mp.bits_k");
+            assert_eq!(r2[2].get("esc_k"), Some(&expected_esc_obj), "{phase}: r2.mp.esc_k");
+        }
+    };
+
+    {
+        let db = open_db(dir.path());
+        db.custom_tables()
+            .import_state_bytes(legacy_state.as_bytes())
+            .unwrap();
+        verify_ct(&db, false, "after_legacy_import");
+
+        let mut row2: CustomRow = BTreeMap::new();
+        row2.insert("id".into(), JsonValue::Int(2));
+        row2.insert(
+            "j".into(),
+            JsonValue::Object(BTreeMap::from([
+                ("real_nan".into(), JsonValue::Float(nan_payload)),
+                ("real_inf".into(), JsonValue::Float(f64::INFINITY)),
+                ("bits_obj".into(), expected_bits_obj.clone()),
+                ("esc_obj".into(), expected_esc_obj.clone()),
+            ])),
+        );
+        row2.insert(
+            "mp".into(),
+            JsonValue::Object(BTreeMap::from([
+                ("nan_k".into(), JsonValue::Float(nan_payload)),
+                ("bits_k".into(), expected_bits_obj.clone()),
+                ("esc_k".into(), expected_esc_obj.clone()),
+            ])),
+        );
+        db.custom_tables()
+            .insert_rows("legacy_reserved_ct", vec![row2])
+            .unwrap();
+        verify_ct(&db, true, "live_with_row2");
+
+        // Crash snapshot before flush -> pure custom-table WAL replay!
+        copy_crash_snapshot(dir.path(), crash_dir.path());
+        {
+            let crashed_db = open_db(crash_dir.path());
+            verify_ct(&crashed_db, true, "crash_wal_replay");
+        }
+
+        // Flush to `.ctseg` and verify.
+        db.custom_tables().flush_table("legacy_reserved_ct").unwrap();
+        verify_ct(&db, true, "after_flush");
+    }
+
+    // Graceful restart from `.ctseg`.
+    {
+        let db = open_db(dir.path());
+        verify_ct(&db, true, "after_restart");
+    }
+}

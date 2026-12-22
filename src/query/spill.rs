@@ -386,7 +386,7 @@ fn encode_json_val(v: &JsonValue, out: &mut Vec<u8>) {
         }
         JsonValue::Array(_) | JsonValue::Object(_) => {
             out.push(6);
-            let canon = v.to_internal_string();
+            let canon = v.to_tagged_internal_string();
             varint::encode_u64(canon.len() as u64, out);
             out.extend_from_slice(canon.as_bytes());
         }
@@ -443,7 +443,7 @@ fn decode_json_val(buf: &[u8], pos: &mut usize) -> Result<JsonValue> {
             let s = std::str::from_utf8(&buf[*pos..end])
                 .map_err(|e| DbError::Corruption(e.to_string()))?;
             *pos = end;
-            crate::codec::json::parse_internal(s)
+            crate::codec::json::parse_tagged_internal(s)
         }
         _ => Err(DbError::Corruption(format!("invalid spill JsonValue tag {tag}"))),
     }
@@ -1867,7 +1867,7 @@ pub fn canonicalize_join_key(key: &[JsonValue]) -> Option<Vec<JoinKeyAtom>> {
                 }
             }
             JsonValue::String(s) => out.push(JoinKeyAtom::Str(s.clone())),
-            other => out.push(JoinKeyAtom::Complex(other.to_internal_string())),
+            other => out.push(JoinKeyAtom::Complex(other.to_tagged_internal_string())),
         }
     }
     Some(out)
@@ -3938,7 +3938,7 @@ impl CanonicalValue {
                 }
             }
             JsonValue::String(s) => Self::Str(s.clone()),
-            other => Self::Complex(other.to_internal_string()),
+            other => Self::Complex(other.to_tagged_internal_string()),
         }
     }
 
@@ -3949,7 +3949,7 @@ impl CanonicalValue {
             Self::Int(i) => JsonValue::Int(*i),
             Self::FloatBits(bits) => JsonValue::Float(f64::from_bits(*bits)),
             Self::Str(s) => JsonValue::String(s.clone()),
-            Self::Complex(s) => crate::codec::json::parse_internal(s).unwrap_or_else(|_| JsonValue::String(s.clone())),
+            Self::Complex(s) => crate::codec::json::parse_tagged_internal(s).unwrap_or_else(|_| JsonValue::String(s.clone())),
         }
     }
 

@@ -10383,13 +10383,13 @@ impl CustomTablesRemoteManifest {
     }
 
     pub fn to_json_bytes(&self) -> Vec<u8> {
-        self.to_json().to_internal_string().into_bytes()
+        self.to_json().to_tagged_internal_string().into_bytes()
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(bytes)
             .map_err(|e| DbError::Corruption(format!("remote ctseg manifest utf8: {e}")))?;
-        let v = json::parse_internal(s)?;
+        let v = json::parse_tagged_internal(s)?;
         let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(1) as u32;
         if version != Self::CURRENT_VERSION {
             return Err(DbError::Corruption(format!(
@@ -30178,8 +30178,15 @@ impl CustomTableStore {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
+        let needs_internal = use_internal_floats
+            && root
+                .get("tables")
+                .is_some_and(JsonValue::needs_internal_encoding);
+        if needs_internal {
+            root.insert("internal_floats".into(), JsonValue::Bool(true));
+        }
         let root_val = JsonValue::Object(root);
-        let text = if use_internal_floats {
+        let text = if needs_internal {
             root_val.to_internal_string()
         } else {
             root_val.to_canonical_string()
@@ -30214,7 +30221,20 @@ impl CustomTableStore {
     ) -> Result<HashMap<String, String>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = if use_internal_floats {
-            json::parse_internal(text)?
+            if text.starts_with(json::INTERNAL_STORAGE_PREFIX) {
+                json::parse_tagged_internal(text)?
+            } else {
+                let raw = json::parse(text)?;
+                if raw
+                    .get("internal_floats")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                {
+                    json::parse_internal(text)?
+                } else {
+                    raw
+                }
+            }
         } else {
             json::parse(text)?
         };
@@ -31522,7 +31542,7 @@ fn write_table_manifest(
     manifest: &TableManifest,
     key_ring: Option<&KeyRing>,
 ) -> Result<()> {
-    let payload = manifest.to_json().to_internal_string();
+    let payload = manifest.to_json().to_tagged_internal_string();
     let out_bytes: Vec<u8> = if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
         let aad = format!("ct:manifest:v1:{table_name}");
         kr.encrypt(aad.as_bytes(), payload.as_bytes())?
@@ -31556,7 +31576,7 @@ fn read_table_manifest(
     };
     let text = std::str::from_utf8(&json_bytes)
         .map_err(|e| DbError::Corruption(format!("manifest.json invalid UTF-8: {e}")))?;
-    let val = json::parse_internal(text)?;
+    let val = json::parse_tagged_internal(text)?;
     TableManifest::from_json(&val)
 }
 
@@ -34274,7 +34294,7 @@ fn decode_catalog_root(raw_bytes: &[u8], key_ring: Option<&KeyRing>) -> Result<J
     };
     let raw = std::str::from_utf8(json_bytes)
         .map_err(|e| DbError::Corruption(format!("custom_tables catalog.json invalid UTF-8: {e}")))?;
-    json::parse_internal(raw)
+    json::parse_tagged_internal(raw)
 }
 
 #[allow(clippy::type_complexity)]
@@ -34584,7 +34604,7 @@ fn encode_json_column_with_profile(
         if matches!(v, JsonValue::Null) {
             buf.extend_from_slice(&0u32.to_le_bytes());
         } else {
-            let s = v.to_internal_string();
+            let s = v.to_tagged_internal_string();
             let b = s.as_bytes();
             buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
             buf.extend_from_slice(b);
@@ -34778,7 +34798,7 @@ fn encode_shredded_rows_v2(
             }
         } else {
             for &mv in bucket {
-                vals.push(std::borrow::Cow::Owned(mv.to_internal_string()));
+                vals.push(std::borrow::Cow::Owned(mv.to_tagged_internal_string()));
             }
         }
 
@@ -35485,7 +35505,7 @@ impl<'a> ParsedMapShredded<'a> {
         if self.all_values_str {
             Ok(JsonValue::String(s.to_string()))
         } else {
-            json::parse_internal(s)
+            json::parse_tagged_internal(s)
         }
     }
 
@@ -39415,7 +39435,7 @@ fn encode_extra_column(extras: &[BTreeMap<String, JsonValue>]) -> Vec<u8> {
         if m.is_empty() {
             buf.extend_from_slice(&0u32.to_le_bytes());
         } else {
-            let s = JsonValue::Object(m.clone()).to_internal_string();
+            let s = JsonValue::Object(m.clone()).to_tagged_internal_string();
             let b = s.as_bytes();
             buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
             buf.extend_from_slice(b);
@@ -39725,7 +39745,7 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                         }
                         let s = std::str::from_utf8(&body[pos..pos + len])
                             .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        let val = json::parse_internal(s)?;
+                        let val = json::parse_tagged_internal(s)?;
                         match val {
                             JsonValue::Object(m) => out.push(m),
                             _ => out.push(BTreeMap::new()),
@@ -39751,7 +39771,7 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                         }
                         let s = std::str::from_utf8(&body[pos..pos + len])
                             .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        out.push(json::parse_internal(s)?);
+                        out.push(json::parse_tagged_internal(s)?);
                         pos += len;
                     }
                 }
@@ -53931,7 +53951,7 @@ fn decode_column_block_selected(
                         if want {
                             let s = std::str::from_utf8(&body[pos..pos + len])
                                 .map_err(|e| DbError::Corruption(e.to_string()))?;
-                            let val = json::parse_internal(s)?;
+                            let val = json::parse_tagged_internal(s)?;
                             match val {
                                 JsonValue::Object(m) => out.push(m),
                                 _ => out.push(BTreeMap::new()),
@@ -53964,7 +53984,7 @@ fn decode_column_block_selected(
                         if want {
                             let s = std::str::from_utf8(&body[pos..pos + len])
                                 .map_err(|e| DbError::Corruption(e.to_string()))?;
-                            out.push(json::parse_internal(s)?);
+                            out.push(json::parse_tagged_internal(s)?);
                         }
                         pos += len;
                     }
@@ -54915,7 +54935,7 @@ fn filter_json_lines_block(
                 let s = std::str::from_utf8(&body[pos..pos + len])
                     .map_err(|e| DbError::Corruption(e.to_string()))?;
                 pos += len;
-                let val = json::parse_internal(s)?;
+                let val = json::parse_tagged_internal(s)?;
                 if ops.iter().all(|op| op.matches_json(&val)) {
                     next.push(i);
                     if early_limit == Some(next.len()) {
@@ -54949,7 +54969,7 @@ fn filter_json_lines_block(
                 if active {
                     let s = std::str::from_utf8(&body[pos..pos + len])
                         .map_err(|e| DbError::Corruption(e.to_string()))?;
-                    let val = json::parse_internal(s)?;
+                    let val = json::parse_tagged_internal(s)?;
                     if ops.iter().all(|op| op.matches_json(&val)) {
                         next.push(i);
                         if early_limit == Some(next.len()) {
@@ -102593,7 +102613,7 @@ fn read_snapshot_file(path: &Path) -> Result<(Vec<StoredRow>, u64)> {
         )));
     }
     let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
-    let parsed = json::parse_internal(text)?;
+    let parsed = json::parse_tagged_internal(text)?;
     let next_seq = hdr_next_seq
         .or_else(|| parsed.get("next_seq").and_then(|x| x.as_u64()))
         .unwrap_or(1);
@@ -102969,7 +102989,7 @@ fn encode_wal_batch_rows_json(
                 first.insert("raft_op_count".into(), JsonValue::Int(ocnt as i64));
             }
         }
-        let payload = JsonValue::Array(items).to_internal_string().into_bytes();
+        let payload = JsonValue::Array(items).to_tagged_internal_string().into_bytes();
         return Ok((payload, false));
     }
     let kr = key_ring.ok_or_else(|| {
@@ -102984,7 +103004,7 @@ fn encode_wal_batch_rows_json(
             // Seal EVERY NamedKey column (including explicit/omitted `null`) so an attacker
             // can never strip a NamedKey field from a WAL frame to silently turn PII into NULL!
             let val = row_data.get(col_name).unwrap_or(&JsonValue::Null);
-            let pt = val.to_internal_string().into_bytes();
+            let pt = val.to_tagged_internal_string().into_bytes();
             let aad = wal_named_col_aad(table_name, col_id, r.write_seq, key_name);
             let ct = kr.encrypt_named(key_name, &aad, &pt)?;
             let mut env = BTreeMap::new();
@@ -103013,7 +103033,7 @@ fn encode_wal_batch_rows_json(
     }
     Ok((
         JsonValue::Array(sealed_rows)
-            .to_internal_string()
+            .to_tagged_internal_string()
             .into_bytes(),
         true,
     ))
@@ -103089,7 +103109,7 @@ fn decode_wal_frame_rows(
     };
 
     let text = std::str::from_utf8(json_bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-    let parsed = json::parse_internal(text)?;
+    let parsed = json::parse_tagged_internal(text)?;
     let Some(arr) = parsed.as_array() else {
         return Err(DbError::Corruption(
             "WAL frame payload is not a JSON array".into(),
@@ -103171,7 +103191,7 @@ fn decode_wal_frame_rows(
                 let pt = kr.decrypt_named(key_name, &aad, &ct)?;
                 let pt_str =
                     std::str::from_utf8(&pt).map_err(|e| DbError::Corruption(e.to_string()))?;
-                let unsealed_val = json::parse_internal(pt_str)?;
+                let unsealed_val = json::parse_tagged_internal(pt_str)?;
                 row_data.insert(col_name.to_string(), unsealed_val);
                 changed = true;
             }

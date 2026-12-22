@@ -44,6 +44,13 @@ const INTERNAL_F64_BITS_KEY: &str = "\0__tdb_f64_bits";
 const INTERNAL_KEY_PREFIX: &str = "\0__tdb_";
 #[cfg(feature = "full")]
 const INTERNAL_KEY_ESCAPE_PREFIX: &str = "\0__tdb_esc_";
+/// Per-record format marker prefixed by [`JsonValue::to_tagged_internal_string`] ONLY when a
+/// stored JSON payload uses internal non-finite float / key-escape encoding. Because RFC-8259
+/// JSON can never start with a NUL byte (`0x00`), [`parse_tagged_internal`] can distinguish
+/// newly encoded records from every pre-upgrade canonical record without ever reinterpreting
+/// literal `\0__tdb_f64_bits` or `\0__tdb_esc_*` keys stored before the upgrade.
+#[cfg(feature = "full")]
+pub const INTERNAL_STORAGE_PREFIX: &str = "\0__tdb_v1:";
 
 #[cfg(feature = "full")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,12 +267,30 @@ impl JsonValue {
     /// Deterministic compact internal JSON string that preserves exact IEEE-754 64-bit
     /// representations of non-finite floats (`+inf`, `-inf`, `NaN` with payloads) via a
     /// valid RFC-8259 tagged object, decoded back by [`parse_internal`].
-    /// For finite values, output is byte-for-byte identical to [`Self::to_canonical_string`].
+    /// For finite values containing no `\0__tdb_`-prefixed keys, output is byte-for-byte
+    /// identical to [`Self::to_canonical_string`].
     #[cfg(feature = "full")]
     pub fn to_internal_string(&self) -> String {
         let mut out = String::new();
         self.write_compact_internal(&mut out);
         out
+    }
+
+    /// Self-delimited internal storage string paired with [`parse_tagged_internal`].
+    /// When [`Self::needs_internal_encoding`] is `true` (the value contains a non-finite float
+    /// or a `\0__tdb_`-prefixed object key), emits [`INTERNAL_STORAGE_PREFIX`] followed by
+    /// [`Self::to_internal_string`]. Otherwise emits plain canonical RFC-8259 JSON
+    /// ([`Self::to_canonical_string`]) with zero prefix, preserving byte-for-byte compatibility
+    /// with pre-upgrade records.
+    #[cfg(feature = "full")]
+    pub fn to_tagged_internal_string(&self) -> String {
+        if self.needs_internal_encoding() {
+            let mut out = String::from(INTERNAL_STORAGE_PREFIX);
+            self.write_compact_internal(&mut out);
+            out
+        } else {
+            self.to_canonical_string()
+        }
     }
 
     /// Deterministic compact text formatting for non-JSON text formats (e.g. ClickHouse
@@ -583,12 +608,31 @@ pub fn parse(input: &str) -> Result<JsonValue> {
     }
 }
 
-/// Parse an internal JSON string produced by [`JsonValue::to_internal_string`] (or legacy
-/// [`JsonValue::to_canonical_string`]), decoding exact IEEE-754 non-finite float bit tags
-/// while remaining strictly backward-compatible with all existing JSON records.
+/// Parse an internal JSON string produced by [`JsonValue::to_internal_string`], decoding
+/// exact IEEE-754 non-finite float bit tags (`\u0000__tdb_f64_bits`) and unescaping
+/// `\u0000__tdb_esc_*` keys.
+///
+/// Callers MUST gate calls on an explicit format marker or replicated feature/apply-level gate
+/// so pre-upgrade canonical JSON records containing literal `\0__tdb_f64_bits` or
+/// `\0__tdb_esc_*` keys are never reinterpreted. For self-delimited storage payloads, use
+/// [`parse_tagged_internal`] paired with [`JsonValue::to_tagged_internal_string`].
 #[cfg(feature = "full")]
 pub fn parse_internal(input: &str) -> Result<JsonValue> {
     parse_with_mode(input, true)
+}
+
+/// Parse a storage JSON string produced by [`JsonValue::to_tagged_internal_string`] or a
+/// pre-upgrade canonical JSON record. Sentinel float decoding and key unescaping run ONLY when
+/// `input` starts with the explicit per-record [`INTERNAL_STORAGE_PREFIX`] marker; any record
+/// without that marker (including every pre-upgrade record on disk) is parsed strictly as plain
+/// canonical RFC-8259 JSON via [`parse`].
+#[cfg(feature = "full")]
+pub fn parse_tagged_internal(input: &str) -> Result<JsonValue> {
+    if let Some(rest) = input.strip_prefix(INTERNAL_STORAGE_PREFIX) {
+        parse_with_mode(rest, true)
+    } else {
+        parse_with_mode(input, false)
+    }
 }
 
 fn parse_with_mode(

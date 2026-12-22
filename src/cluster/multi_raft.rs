@@ -20012,7 +20012,7 @@ fn http_write_needs_non_finite_float(req: &HttpRequest, apply_level: u32) -> boo
             let Ok(s) = std::str::from_utf8(body_bytes) else {
                 return false;
             };
-            json::parse_internal(s)
+            json::parse(s)
                 .ok()
                 .is_some_and(|v| v.needs_internal_encoding())
         }

@@ -1440,7 +1440,7 @@ impl ShreddedAttrBlock {
             } else {
                 let tail_entries = entries
                     .into_iter()
-                    .map(|(r, v)| (r, typed_to_json(&v).to_internal_string()))
+                    .map(|(r, v)| (r, typed_to_json(&v).to_tagged_internal_string()))
                     .collect();
                 tail_map.insert(key, tail_entries);
             }
@@ -2998,7 +2998,7 @@ fn decode_tail_bucket_slice(comp: &[u8], target_key: &str) -> Result<DecodedAttr
                 let s = std::str::from_utf8(&raw[pos..vend])
                     .map_err(|e| DbError::Corruption(e.to_string()))?;
                 pos = vend;
-                let jv = json::parse_internal(s).unwrap_or_else(|_| JsonValue::String(s.to_string()));
+                let jv = json::parse_tagged_internal(s).unwrap_or_else(|_| JsonValue::String(s.to_string()));
                 map.insert(r, jv);
             }
             break;
