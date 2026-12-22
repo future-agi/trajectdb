@@ -152,7 +152,7 @@ fn main() {
         "unpack" => cmd_unpack(&args[2..]),
         "embedded-recover" => cmd_embedded_recover(&args[2..]),
         #[cfg(unix)]
-        "embedded-open" | "embedded-pack" => cmd_embedded_bundle(&args[1..]),
+        "embedded-open" | "embedded-pack" | "embedded-retire" => cmd_embedded_bundle(&args[1..]),
         "embedded-session" => cmd_embedded_session(&args[2..]),
         "scrub" | "verify" => cmd_scrub(&args[2..]),
         "-h" | "--help" | "help" => {
@@ -531,8 +531,9 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
 }
 
 fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
-    let db =
-        TrajectDb::open(DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?))?;
+    let mut cfg = DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?);
+    cfg.wal_sync_mode = trajectdb::storage::wal::SyncMode::Always;
+    let db = TrajectDb::open(cfg)?;
     // Statements run here (including migration files) on one node only. On a Multi-Raft
     // replica's directory, custom-table compaction therefore merges and sorts segments without
     // applying TTL or dropping delete rows, so this node keeps the rows its peers keep.
@@ -9397,7 +9398,9 @@ fn cmd_ingest(args: &[String]) -> Result<()> {
         .val("--file")
         .ok_or_else(|| DbError::InvalidArgument("missing --file <path>".into()))?;
     let content = fs::read_to_string(&file)?;
-    let db = TrajectDb::open_path(dir)?;
+    let mut cfg = DbConfig::new(dir);
+    cfg.wal_sync_mode = trajectdb::storage::wal::SyncMode::Always;
+    let db = TrajectDb::open(cfg)?;
     let trimmed = content.trim();
     if !trimmed.is_empty() && classify_ingest_payload(trimmed)? == IngestPayloadKind::OtlpJson {
         let count = db.ingest_otlp_json(trimmed)?;
@@ -11565,17 +11568,62 @@ fn cmd_embedded_bundle(args: &[String]) -> Result<()> {
     use std::os::fd::AsFd;
     use trajectdb::storage::bundle::LockedBundle;
 
-    let [action, target, work_dir] = args else {
-        return Err(DbError::InvalidArgument(
-            "expected a bundle and work directory".into(),
-        ));
+    let (action, target, work_dir) = match args {
+        [action, target] if action == "embedded-open" => (action.as_str(), target.as_str(), None),
+        [action, target, work_dir] => (action.as_str(), target.as_str(), Some(work_dir.as_str())),
+        _ => {
+            return Err(DbError::InvalidArgument(
+                "expected a bundle and work directory".into(),
+            ));
+        }
     };
     let lock = io::stdin().as_fd().try_clone_to_owned()?;
     let bundle = LockedBundle::acquire(Path::new(target), Some(lock.into()))?;
-    if action == "embedded-open" {
-        bundle.unpack_if_present(Path::new(work_dir))?;
-    } else {
-        bundle.pack(Path::new(work_dir))?;
+    match action {
+        "embedded-open" => {
+            if let Some(dir) = work_dir {
+                bundle.unpack_if_present(Path::new(dir))?;
+            } else {
+                let prepared = bundle.prepare_workspace()?;
+                let display = bundle.display_entry(&prepared);
+                let work_str = display.to_str().ok_or_else(|| {
+                    DbError::Storage(format!(
+                        "prepared workspace path '{}' is not valid UTF-8",
+                        display.display()
+                    ))
+                })?;
+                println!(
+                    "{}",
+                    JsonValue::String(work_str.to_owned()).to_canonical_string()
+                );
+            }
+        }
+        "embedded-pack" => {
+            let dir = work_dir.ok_or_else(|| {
+                DbError::InvalidArgument("embedded-pack requires a work directory".into())
+            })?;
+            bundle.pack(Path::new(dir))?;
+        }
+        "embedded-retire" => {
+            let dir = work_dir.ok_or_else(|| {
+                DbError::InvalidArgument("embedded-retire requires a work directory".into())
+            })?;
+            let work_path = Path::new(dir);
+            if !bundle.is_owned_ready_workspace(work_path) {
+                return Err(DbError::InvalidArgument(format!(
+                    "refusing to retire path '{}' outside bundle workspace",
+                    work_path.display()
+                )));
+            }
+            if work_path.try_exists()? {
+                bundle.retire_workspace(work_path)?;
+            }
+        }
+        other => {
+            return Err(DbError::InvalidArgument(format!(
+                "unknown embedded bundle action '{other}'"
+            )));
+        }
     }
     Ok(())
 }
@@ -11586,13 +11634,18 @@ fn cmd_embedded_bundle(args: &[String]) -> Result<()> {
 fn cmd_embedded_session(args: &[String]) -> Result<()> {
     use trajectdb::storage::bundle::LockedBundle;
 
-    let [target, work_dir, control_dir] = args else {
-        return Err(DbError::InvalidArgument(
-            "usage: trajectdb embedded-session <target.tdb> <work_dir> <control_dir>".into(),
-        ));
+    let (target, external_work_dir, control_dir) = match args {
+        [target, control_dir] => (target.as_str(), None, control_dir.as_str()),
+        [target, work_dir, control_dir] => {
+            (target.as_str(), Some(work_dir.as_str()), control_dir.as_str())
+        }
+        _ => {
+            return Err(DbError::InvalidArgument(
+                "usage: trajectdb embedded-session <target.tdb> [<work_dir>] <control_dir>".into(),
+            ));
+        }
     };
     let target_path = Path::new(target);
-    let work_path = Path::new(work_dir);
     let ctrl_path = Path::new(control_dir);
     fs::create_dir_all(ctrl_path)?;
 
@@ -11604,21 +11657,55 @@ fn cmd_embedded_session(args: &[String]) -> Result<()> {
         Ok(())
     };
 
-    let bundle = match LockedBundle::acquire(target_path, None)
-        .and_then(|b| b.unpack_if_present(work_path).map(|()| b))
-    {
-        Ok(b) => {
-            write_res(0, "OK")?;
-            b
+    let (bundle, work_path, owns_workspace) = match external_work_dir {
+        Some(work_dir) => {
+            let work_path = PathBuf::from(work_dir);
+            let bundle = match LockedBundle::acquire(target_path, None)
+                .and_then(|b| b.unpack_if_present(&work_path).map(|()| b))
+            {
+                Ok(b) => {
+                    write_res(0, "OK")?;
+                    b
+                }
+                Err(e) => {
+                    let _ = write_res(0, &format!("ERR:{e}"));
+                    std::process::exit(1);
+                }
+            };
+            (bundle, work_path, false)
         }
-        Err(e) => {
-            let _ = write_res(0, &format!("ERR:{e}"));
-            std::process::exit(1);
+        None => {
+            let opened = LockedBundle::acquire(target_path, None).and_then(|b| {
+                let work = b.prepare_workspace()?;
+                let display = b.display_entry(&work);
+                let work_str = display
+                    .to_str()
+                    .ok_or_else(|| {
+                        DbError::Storage(format!(
+                            "prepared workspace path '{}' is not valid UTF-8",
+                            display.display()
+                        ))
+                    })?
+                    .to_owned();
+                Ok((b, work, work_str))
+            });
+            match opened {
+                Ok((b, work, work_str)) => {
+                    let encoded = JsonValue::String(work_str).to_canonical_string();
+                    write_res(0, &format!("OK:{encoded}"))?;
+                    (b, work, true)
+                }
+                Err(e) => {
+                    let _ = write_res(0, &format!("ERR:{e}"));
+                    std::process::exit(1);
+                }
+            }
         }
     };
 
     // Parent liveness watchdog: when parent closes stdin or crashes, exit immediately so the OS
-    // releases LockFileEx/flock on the bundle sidecar.
+    // releases LockFileEx/flock on the bundle sidecar while leaving any owned workspace in place
+    // for crash recovery on the next open.
     thread::spawn(|| {
         let mut stdin = io::stdin();
         let mut buf = [0u8; 64];
@@ -11638,7 +11725,7 @@ fn cmd_embedded_session(args: &[String]) -> Result<()> {
                 let _ = fs::remove_file(&req_path);
                 let cmd = cmd_raw.trim();
                 match cmd {
-                    "PACK" => match bundle.pack(work_path) {
+                    "PACK" => match bundle.pack(&work_path) {
                         Ok(_) => {
                             let _ = write_res(seq, "OK");
                         }
@@ -11647,11 +11734,24 @@ fn cmd_embedded_session(args: &[String]) -> Result<()> {
                         }
                     },
                     "CLOSE" => {
+                        let retire_res = if owns_workspace && work_path.exists() {
+                            bundle.retire_workspace(&work_path)
+                        } else {
+                            Ok(())
+                        };
                         // Release the lock before replying so a reopen right after
                         // `close()` returns never sees "already locked".
                         drop(bundle);
-                        let _ = write_res(seq, "OK");
-                        std::process::exit(0);
+                        match retire_res {
+                            Ok(()) => {
+                                let _ = write_res(seq, "OK");
+                                std::process::exit(0);
+                            }
+                            Err(e) => {
+                                let _ = write_res(seq, &format!("ERR:{e}"));
+                                std::process::exit(1);
+                            }
+                        }
                     }
                     other => {
                         let _ = write_res(seq, &format!("ERR:unknown session command '{other}'"));

@@ -190,6 +190,152 @@ if (process.platform !== "win32") {
     assert.equal(child.status, 0, child.stderr);
     check(open(), "committed");
   });
+
+  test("SIGKILL after acknowledged write without save enforces lock and recovers rows (ts and dist)", async (t) => {
+    for (const [label, sdkHref] of [
+      ["source", new URL("../sdk/typescript/trajectdb.ts", import.meta.url).href],
+      ["dist", new URL("../sdk/typescript/dist/trajectdb.js", import.meta.url).href],
+    ] as const) {
+      const { dir, file, open } = fixture(t);
+      const script = `
+        const { openEmbedded, newTraceId } = await import(process.argv[1]);
+        const db = openEmbedded(process.argv[2], { binaryPath: process.argv[3] });
+        db.ingestSpans([{ trace_id: newTraceId(), name: "unsaved_${label}", kind: "TOOL" }]);
+        process.stdout.write("READY\\n");
+        setInterval(() => {}, 10_000);
+      `;
+      const child = spawn(process.execPath, [
+        "--experimental-strip-types", "--input-type=module", "-e", script, sdkHref, file, binaryPath,
+      ], { stdio: ["ignore", "pipe", "pipe"] });
+      const exited = once(child, "close");
+      try {
+        const [chunk] = await Promise.race([once(child.stdout, "data"), exited]);
+        assert.equal(String(chunk).trim(), "READY", `child (${label}) did not report READY`);
+        // While the writer process is alive, a concurrent open must be refused.
+        assert.throws(() => open(), /already locked/);
+        assert.throws(() => openShipped(file, { binaryPath }), /already locked/);
+        child.kill("SIGKILL");
+        const [, signal] = await exited;
+        assert.equal(signal, "SIGKILL");
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await exited;
+        }
+      }
+      // Next open must acquire the lock immediately and recover the acknowledged unsaved span.
+      const recovered = open();
+      check(recovered, `unsaved_${label}`);
+      add(recovered, `after_recover_${label}`);
+      recovered.close();
+      // Clean close must retire the workspace and leave only the bundle and lock sidecar.
+      const leftovers = fs.readdirSync(dir).filter((name) => name !== "runs.tdb" && name !== ".runs.tdb.lock");
+      assert.deepEqual(leftovers, [], `unexpected leftovers after close (${label}): ${leftovers.join(", ")}`);
+      check(open(), `after_recover_${label}`, `unsaved_${label}`);
+    }
+  });
+
+  test("SIGKILL after save plus subsequent acknowledged write recovers both rows", async (t) => {
+    const { file, open } = fixture(t);
+    const sdkHref = new URL("../sdk/typescript/trajectdb.ts", import.meta.url).href;
+    const script = `
+      const { openEmbedded, newTraceId } = await import(process.argv[1]);
+      const db = openEmbedded(process.argv[2], { binaryPath: process.argv[3] });
+      db.ingestSpans([{ trace_id: newTraceId(), name: "before_save", kind: "TOOL" }]);
+      db.save();
+      db.ingestSpans([{ trace_id: newTraceId(), name: "after_save", kind: "TOOL" }]);
+      process.stdout.write("READY\\n");
+      setInterval(() => {}, 10_000);
+    `;
+    const child = spawn(process.execPath, [
+      "--experimental-strip-types", "--input-type=module", "-e", script, sdkHref, file, binaryPath,
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    const exited = once(child, "close");
+    try {
+      const [chunk] = await Promise.race([once(child.stdout, "data"), exited]);
+      assert.equal(String(chunk).trim(), "READY");
+      assert.throws(() => open(), /already locked/);
+      child.kill("SIGKILL");
+      await exited;
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    }
+    const reopened = open();
+    check(reopened, "after_save", "before_save");
+    reopened.close();
+  });
+
+  test("SIGKILL after acknowledged SQL writes without save recovers custom table rows", async (t) => {
+    const { file, open } = fixture(t);
+    const sdkHref = new URL("../sdk/typescript/trajectdb.ts", import.meta.url).href;
+    const script = `
+      const { openEmbedded } = await import(process.argv[1]);
+      const db = openEmbedded(process.argv[2], { binaryPath: process.argv[3] });
+      db.query("CREATE TABLE notes (id Int64, body String) ENGINE = MergeTree ORDER BY id");
+      db.query("INSERT INTO notes VALUES (1, 'durable_sql')");
+      process.stdout.write("READY\\n");
+      setInterval(() => {}, 10_000);
+    `;
+    const child = spawn(process.execPath, [
+      "--experimental-strip-types", "--input-type=module", "-e", script, sdkHref, file, binaryPath,
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    const exited = once(child, "close");
+    try {
+      const [chunk] = await Promise.race([once(child.stdout, "data"), exited]);
+      assert.equal(String(chunk).trim(), "READY");
+      child.kill("SIGKILL");
+      await exited;
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    }
+    const reopened = open();
+    assert.deepEqual(reopened.query("SELECT id, body FROM notes ORDER BY id").rows, [[1, "durable_sql"]]);
+    reopened.close();
+  });
+
+  test("native Python client recovers a crashed Node writer's unsaved rows", async (t) => {
+    const { dir, file } = fixture(t);
+    const sdkHref = new URL("../sdk/typescript/trajectdb.ts", import.meta.url).href;
+    const script = `
+      const { openEmbedded, newTraceId } = await import(process.argv[1]);
+      const db = openEmbedded(process.argv[2], { binaryPath: process.argv[3] });
+      db.ingestSpans([{ trace_id: newTraceId(), name: "node_unsaved", kind: "TOOL" }]);
+      process.stdout.write("READY\\n");
+      setInterval(() => {}, 10_000);
+    `;
+    const child = spawn(process.execPath, [
+      "--experimental-strip-types", "--input-type=module", "-e", script, sdkHref, file, binaryPath,
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    const exited = once(child, "close");
+    try {
+      const [chunk] = await Promise.race([once(child.stdout, "data"), exited]);
+      assert.equal(String(chunk).trim(), "READY");
+      child.kill("SIGKILL");
+      await exited;
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    }
+    const pyCheck = spawnSync("python3", ["-I", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import trajectdb
+with trajectdb.open("runs.tdb", lib_path=sys.argv[2]) as db:
+    res = db.query("SELECT name FROM spans ORDER BY name")
+    print(json.dumps(res["rows"]))
+`, path.join(root, "sdk/python"), library], { cwd: dir, encoding: "utf8" });
+    assert.equal(pyCheck.status, 0, pyCheck.stderr);
+    const parsed = JSON.parse(pyCheck.stdout.trim());
+    assert.deepEqual(parsed, [{ name: "node_unsaved" }]);
+  });
 }
 
 // TRA-293: a sidecar left by any earlier client (native open, pack, Node) never blocks an open.
@@ -310,7 +456,23 @@ os._exit(0)
     linkHandle.close();
 
     assert.ok(fs.lstatSync(linkFile).isSymbolicLink(), "save/close must preserve symlink");
-    check(open(realFile), "via_real", "via_symlink");
+    const verified = open(realFile);
+    check(verified, "via_real", "via_symlink");
+    verified.close();
+
+    // Crash recovery through a symlinked target recovers unsaved writes and preserves the symlink.
+    const sdkHref = new URL("../sdk/typescript/trajectdb.ts", import.meta.url).href;
+    const crashChild = spawnSync(process.execPath, [
+      "--experimental-strip-types", "--input-type=module", "-e", `
+        const { openEmbedded, newTraceId } = await import(process.argv[1]);
+        const db = openEmbedded(process.argv[2], { binaryPath: process.argv[3] });
+        db.ingestSpans([{ trace_id: newTraceId(), name: "via_symlink_crash", kind: "TOOL" }]);
+        process.exit(0);
+      `, sdkHref, linkFile, binaryPath,
+    ], { encoding: "utf8" });
+    assert.equal(crashChild.status, 0, crashChild.stderr);
+    assert.ok(fs.lstatSync(linkFile).isSymbolicLink(), "crash recovery must preserve symlink");
+    check(open(realFile), "via_real", "via_symlink", "via_symlink_crash");
   });
 }
 

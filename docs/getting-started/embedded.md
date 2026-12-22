@@ -29,10 +29,11 @@ tests. Treat Windows
 embedded mode as experimental until the `windows-embedded` job is required on
 every pull request.
 
-A native open extracts into a private directory before publishing a complete
-working copy. If extraction stops early, the next open uses the original
-bundle. If a native writer exits without closing, the next open by a native
-or matching Node client replays that working copy and repacks the bundle.
+Both native and matching Node opens extract into a private directory before
+publishing a complete sibling working copy. If extraction stops early, the next
+open uses the original bundle. If a native or Node writer exits or crashes
+without closing, the next open by a native or matching Node client replays that
+working copy and repacks the bundle.
 
 An older client may have left a partial extraction or unsaved writes in a
 directory such as `.agent.tdb.work.123.0`. If opening reports an unverified

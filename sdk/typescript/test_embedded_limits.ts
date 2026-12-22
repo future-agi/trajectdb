@@ -26,7 +26,7 @@ function run(): void {
     const db = new EmbeddedTrajectDb(target, { binaryPath });
     assert.equal(Object.values(db.query("SELECT count() AS n FROM spans").rows[0])[0], 1);
     db.ingestSpans([{ trace_id: "2".padStart(32, "0"), name: "second" }]);
-    const work = path.join(root, fs.readdirSync(root).find(x => x.startsWith("trajectdb-tdb-"))!);
+    const work = path.join(root, fs.readdirSync(root).find(x => x.startsWith(".agent.tdb.work.ready-v1."))!);
     // A directory replacing the destination simulates a publish failure even when run as root.
     const saved = target + ".saved";
     fs.renameSync(target, saved);

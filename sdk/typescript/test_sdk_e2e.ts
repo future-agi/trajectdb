@@ -7,9 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { TrajectClient, newTraceId, openEmbedded, stringifyJsonLossless } from "./trajectdb.ts";
 import { TrajectClient as DistTrajectClient } from "./dist/trajectdb.js";
-// Synchronous and evaluated first: it swaps TMPDIR while it runs (TRA-303).
+// Synchronous and evaluated first: it swaps TMPDIR while it runs.
 import "./test_embedded_limits.ts";
-import "../../tests/embedded_bundle.mts";
 import { runRetryAndBatchSafetyTests } from "./test_retry_and_batch_safety.ts";
 
 function getFreePort(): Promise<number> {
@@ -351,7 +350,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+main()
+  .then(async () => {
+    // Run node:test embedded bundle suite after timing-sensitive HTTP retry tests
+    // so synchronous CLI spawns do not stall mock-server timers.
+    await import("../../tests/embedded_bundle.mts");
+  })
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
