@@ -326,15 +326,24 @@ impl ScopedWorkerPool {
         let apply_ctx = crate::cluster::apply_level::capture_apply_context();
         let legacy_array_temporal = crate::query::executor::array_temporal_norm_legacy_to_pin();
         let qcheck_opt = crate::query::executor::active_query_check_to_pin();
+        let regex_hook = crate::query::regex::current_abort_hook();
         if cap.is_none()
             && !apply_ctx.is_active()
             && !legacy_array_temporal
             && qcheck_opt.is_none()
+            && regex_hook.is_none()
         {
             self.dispatch_to_helpers(eff_workers, num_tasks, f);
             return;
         }
         self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+            let _regex_guard = regex_hook.as_ref().map(|(dl, cancel, tripped)| {
+                crate::query::regex::install_abort_shared(
+                    *dl,
+                    Arc::clone(cancel),
+                    Arc::clone(tripped),
+                )
+            });
             let run_qcheck = || match qcheck_opt.as_ref() {
                 Some(qcheck) => {
                     crate::query::executor::with_pinned_active_query_check(qcheck, || f(task_idx))
@@ -461,6 +470,7 @@ where
     // caller, so they inherit the caller's dedicated replicated-apply compatibility flags (without
     // forwarding the full apply context) and any active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
@@ -476,9 +486,14 @@ where
                         crate::query::lexer::with_backtick_quoted_ident_legacy(
                             backtick_legacy,
                             || {
-                                crate::query::executor::with_trajectory_prefilter_legacy(
-                                    traj_legacy,
-                                    || f(idx),
+                                crate::query::executor::with_join_exact_int_agg_legacy(
+                                    join_legacy,
+                                    || {
+                                        crate::query::executor::with_trajectory_prefilter_legacy(
+                                            traj_legacy,
+                                            || f(idx),
+                                        )
+                                    },
                                 )
                             },
                         )
@@ -500,6 +515,7 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
@@ -515,9 +531,14 @@ where
                         crate::query::lexer::with_backtick_quoted_ident_legacy(
                             backtick_legacy,
                             || {
-                                crate::query::executor::with_trajectory_prefilter_legacy(
-                                    traj_legacy,
-                                    || f(idx),
+                                crate::query::executor::with_join_exact_int_agg_legacy(
+                                    join_legacy,
+                                    || {
+                                        crate::query::executor::with_trajectory_prefilter_legacy(
+                                            traj_legacy,
+                                            || f(idx),
+                                        )
+                                    },
                                 )
                             },
                         )

@@ -5027,7 +5027,7 @@ fn exec_pg_sql(
                     "RELEASE SAVEPOINT can only be used in transaction blocks".into(),
                 ));
             };
-            if let Some(pos) = tx.savepoints.iter().rposition(|(n, _)| n == &target) {
+            if let Some(pos) = tx.savepoints.iter().rposition(|(n, _, _)| n == &target) {
                 // Pop the named savepoint and any later nested savepoints while keeping staged writes.
                 tx.savepoints.truncate(pos);
                 true
@@ -10207,6 +10207,31 @@ fn resolve_table_pg_columns_in_database(
 
     if let Some(cols) = virtual_pg_columns(&low, short) {
         return Some(cols.into_iter().map(|(name, oid)| (name, oid.into())).collect());
+    }
+
+    // Fast O(1) lookup for relational user tables so extended-protocol Parse/Bind never clones
+    // table rows or enumerates unrelated catalog relations (built-in tables keep precedence).
+    // Skip when a non-default database is active so database-qualified lookup runs first.
+    let in_non_default_db =
+        active_database.is_some_and(|d| !d.is_empty() && !d.eq_ignore_ascii_case("default"));
+    if !in_non_default_db
+        && catalog_access.allows_table(short)
+        && !crate::engine::is_builtin_table_name(short)
+        && let Some(cols) = db.get_user_table_schema(short)
+    {
+        return Some(
+            cols.into_iter()
+                .map(|(cname, dtype)| {
+                    if for_prepared_describe && is_nested_array_sql_type(&dtype) {
+                        (cname, OID_JSONB.into())
+                    } else {
+                        let (_, _, oid) = ch_or_sql_type_to_pg(&dtype);
+                        let scale = PgResultType::from_cast(&dtype).scale;
+                        (cname, PgResultType { oid, scale })
+                    }
+                })
+                .collect(),
+        );
     }
 
     // Live TrajectDB tables (built-in, user, custom, MVs).
