@@ -2563,6 +2563,7 @@ fn coordinator_oidc_apply_hook(
     directory: Option<PathBuf>,
     startup: Option<OidcConfig>,
     ring: Option<KeyRing>,
+    has_raft_control_plane: bool,
 ) -> trajectdb::cluster::coordinator::CoordinatorOidcApply {
     Arc::new(move |next: Option<OidcConfig>| {
         let applied = TrajectDb::apply_coordinator_oidc_settings(
@@ -2572,10 +2573,10 @@ fn coordinator_oidc_apply_hook(
             next,
             ring.as_ref(),
         );
-        // Warn only about a change that actually applied.
-        if applied.is_ok() && directory.is_none() {
+        // Warn only about a change that actually applied in memory only.
+        if applied.is_ok() && directory.is_none() && !has_raft_control_plane {
             eprintln!(
-                "[trajectdb-coord] warning: OIDC settings posted through this coordinator apply to its ClickHouse TCP and PGwire listeners in memory only; pass --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir) to keep them across a restart"
+                "[trajectdb-coord] warning: OIDC settings posted through this coordinator apply to its HTTP, ClickHouse TCP and PGwire listeners in memory only; pass --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir / --raft-endpoints) to keep them across a restart"
             );
         }
         applied
@@ -5823,20 +5824,28 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     // The HTTP listener verifies JWTs before decoding a body with the same Arc as the PGwire and
     // ClickHouse TCP listeners, so the settings hook below updates all three.
     cfg.oidc_verifier = Some(Arc::clone(&oidc_verifier));
-    // A POST through this coordinator also updates the verifier used by its own ClickHouse TCP
-    // and PGwire listeners, saved under the explicit state directory that
-    // `coordinator_oidc_settings` reads at the next start. The hook is installed even when the
-    // coordinator started without OIDC, so OIDC configured later reaches those listeners too.
+    // A POST through this coordinator also updates the verifier used by its own HTTP,
+    // ClickHouse TCP and PGwire listeners, saved under the explicit state directory that
+    // `coordinator_oidc_settings` reads at the next start and replicated via the Raft control
+    // plane when one is attached. The hook is installed even when the coordinator started
+    // without OIDC, so OIDC configured later reaches all listeners too.
+    let has_raft_control_plane =
+        cfg.control_plane.is_some() || !cfg.raft_http_endpoints.is_empty();
+    cfg.oidc_startup_config = startup_oidc.clone();
+    cfg.oidc_settings_key_ring = coordinator_ring.clone();
+    cfg.oidc_settings_sync_dir = explicit_state_dir.clone();
     cfg.oidc_settings_apply = Some(coordinator_oidc_apply_hook(
         Arc::clone(&oidc_verifier),
         explicit_state_dir.clone(),
         startup_oidc,
         coordinator_ring.clone(),
+        has_raft_control_plane,
     ));
-    // Without a place to save them, settings posted here would last only until a restart, while
-    // every shard keeps them. Refuse such a POST before any shard is changed, unless the operator
-    // opts in to memory-only settings (tests and throwaway clusters).
-    let oidc_settings_durable = explicit_state_dir.is_some();
+    // Without a place to save them (explicit --state-dir/--raft-dir or a Raft control plane),
+    // settings posted here would last only until a restart, while every shard keeps them.
+    // Refuse such a POST before any shard is changed, unless the operator opts in to
+    // memory-only settings (tests and throwaway clusters).
+    let oidc_settings_durable = explicit_state_dir.is_some() || has_raft_control_plane;
     cfg.refuse_memory_only_oidc_settings = !oidc_settings_durable
         && !parsed.bool_or_env("--allow-ephemeral-oidc", "TRAJECTDB_ALLOW_EPHEMERAL_OIDC");
     // A coordinator started with --oidc-* settings but without --state-dir or --raft-dir cannot
@@ -13189,7 +13198,7 @@ mod tests {
         coord_cfg.workers = 2;
         coord_cfg.oidc_enabled = verifier.is_configured();
         coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
-        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None);
+        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None, false);
         coord_cfg.oidc_settings_apply = Some(Arc::clone(&hook));
         let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), coord_cfg)?;
         let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();
@@ -13265,7 +13274,7 @@ mod tests {
         // `cmd_coordinator` sets this from the verifier it built from the saved record.
         coord_cfg.oidc_enabled = verifier.is_configured();
         coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
-        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None);
+        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None, false);
         coord_cfg.oidc_settings_apply = Some(Arc::clone(&hook));
         let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), coord_cfg)?;
         let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();

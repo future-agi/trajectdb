@@ -715,8 +715,19 @@ pub struct CoordinatorConfig {
     /// [`ShardSplitController`] (`Rebalancer::prometheus_metrics()`).
     pub rebalancer_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     /// Applies `POST /api/v1/security/oidc` to the coordinator's own OIDC verifier (used by
-    /// its ClickHouse Native TCP and PGwire listeners) after every shard accepted it (TRA-341).
+    /// its HTTP, ClickHouse Native TCP and PGwire listeners) after every shard accepted it.
     pub oidc_settings_apply: Option<CoordinatorOidcApply>,
+    /// Startup OIDC configuration for this coordinator, restored when a synced reset record
+    /// (`{"reset_to_startup":true}`) is applied from a shared state directory or Raft catalog.
+    pub oidc_startup_config: Option<crate::security::OidcConfig>,
+    /// Optional `KeyRing` used to seal and unseal OIDC settings replicated across coordinator
+    /// replicas through the Raft control plane or reloaded from a shared state directory.
+    pub oidc_settings_key_ring: Option<KeyRing>,
+    /// Optional explicit persistent directory containing `oidc_settings.bin` watched for live
+    /// OIDC updates written by sibling coordinators when no Raft control plane is attached.
+    pub oidc_settings_sync_dir: Option<PathBuf>,
+    /// Poll interval in milliseconds for `oidc_settings_sync_dir` (default 500 ms).
+    pub oidc_settings_poll_interval_ms: u64,
     /// Refuse `POST /api/v1/security/oidc` with 400 before any shard is changed, because
     /// `oidc_settings_apply` could keep the change only in memory and a restart would bring
     /// back the previous settings on this coordinator while the shards keep the new ones. The
@@ -793,6 +804,10 @@ impl CoordinatorConfig {
             broadcast_dimension_tables: HashSet::new(),
             rebalancer_metrics: None,
             oidc_settings_apply: None,
+            oidc_startup_config: None,
+            oidc_settings_key_ring: None,
+            oidc_settings_sync_dir: None,
+            oidc_settings_poll_interval_ms: DEFAULT_OIDC_SETTINGS_POLL_INTERVAL_MS,
             refuse_memory_only_oidc_settings: false,
             reader_max_staleness_ms: 0,
             oidc_settings_memory_only: false,
@@ -1310,6 +1325,20 @@ pub struct CoordinatorState {
     rebalancer_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     automatic_split: Option<Arc<AutomaticSplit>>,
     oidc_settings_apply: Option<CoordinatorOidcApply>,
+    oidc_startup_config: Option<crate::security::OidcConfig>,
+    oidc_settings_key_ring: Option<KeyRing>,
+    oidc_settings_sync_dir: Option<PathBuf>,
+    oidc_settings_poll_interval: Duration,
+    /// Serializes concurrent `POST /api/v1/security/oidc` updates and peer OIDC sync applies.
+    oidc_settings_write_lock: Mutex<()>,
+    /// Monotonic Raft catalog epoch and BLAKE3 digest of the last Raft OIDC settings payload
+    /// applied or published. Any Raft snapshot with a lower epoch is ignored so a lagging peer
+    /// or concurrent poll can never roll back a newer OIDC generation.
+    synced_raft_oidc: Mutex<SyncedRaftOidcState>,
+    /// BLAKE3 digest of the last `oidc_settings.bin` bytes loaded, saved, or reloaded.
+    synced_file_oidc_digest: Mutex<Option<[u8; 32]>>,
+    /// Count of failed OIDC settings synchronization attempts across coordinator replicas.
+    oidc_sync_failures: AtomicU64,
     /// [`CoordinatorConfig::oidc_enabled`] as it was when the coordinator started: OIDC
     /// settings were in force then. While set, [`Self::oidc_active`] is `true` whatever the
     /// verifier holds, so a reset never makes HTTP admission credential-free before a restart.
@@ -1463,6 +1492,11 @@ impl CoordinatorState {
             Some(verifier) => self.started_with_oidc || verifier.is_configured(),
             None => self.oidc_enabled,
         }
+    }
+
+    /// Number of failed OIDC settings sync attempts from Raft or a shared state directory.
+    pub fn oidc_sync_failures(&self) -> u64 {
+        self.oidc_sync_failures.load(Ordering::Relaxed)
     }
 
     /// Bump mutation epoch and clear the coordinator distributed query cache immediately.
@@ -2214,14 +2248,24 @@ impl CoordinatorState {
             .is_some_and(|claims| claims.is_admin && claims.tenant_id.is_none())
     }
 
-    /// `true` when this coordinator started with OIDC enabled and has no API keys, so its HTTP
-    /// listener checks credentials with [`Self::check_coord_oidc_credential`]. It reads the
-    /// start-time `oidc_enabled`, not [`Self::oidc_active`]: OIDC posted after startup, or an
-    /// apply that failed on this coordinator only, still refuses requests without a credential
-    /// in `serve_single_coord_request`, but leaves JWT checks to the shards, so a corrective
-    /// settings POST is not refused by a verifier that does not hold the shards' settings.
+    /// `true` when this coordinator authenticates HTTP traffic with OIDC (either started with
+    /// OIDC or configured after startup via `POST /api/v1/security/oidc` or peer sync) and has no
+    /// API keys, so its HTTP listener verifies credentials with
+    /// [`Self::check_coord_oidc_credential`] before decoding the request body.
+    ///
+    /// A failed sync or save keeps an already-configured verifier active (never disabling
+    /// pre-decode JWT verification), while a coordinator that started without OIDC and has never
+    /// successfully configured a verifier still allows a corrective settings POST to reach the
+    /// shards while refusing anonymous requests via `oidc_active()`.
     fn oidc_only_http_auth(&self) -> bool {
-        self.oidc_enabled && self.api_key_hashes.is_empty() && self.api_key_policies.is_empty()
+        if !self.api_key_hashes.is_empty() || !self.api_key_policies.is_empty() {
+            return false;
+        }
+        self.oidc_enabled
+            || self
+                .oidc_verifier
+                .as_ref()
+                .is_some_and(|v| v.is_configured())
     }
 
     /// Check the credential of a request to a coordinator with OIDC and no API keys, before its
@@ -3046,6 +3090,7 @@ pub struct CoordinatorHandle {
     roll_forward_join: Option<thread::JoinHandle<()>>,
     reader_dns_join: Option<thread::JoinHandle<()>>,
     raft_sync_join: Option<thread::JoinHandle<()>>,
+    oidc_sync_join: Option<thread::JoinHandle<()>>,
     worker_joins: Vec<thread::JoinHandle<()>>,
     overflow_joins: Vec<thread::JoinHandle<()>>,
 }
@@ -3060,6 +3105,39 @@ impl CoordinatorHandle {
     /// same process.
     pub fn body_decompression_count(&self) -> u64 {
         self.state.body_decompressions.load(Ordering::Relaxed)
+    }
+
+    /// Synchronize OIDC settings immediately from the attached Raft control plane or shared
+    /// `oidc_settings_sync_dir`. Returns `Ok(true)` when a new settings record was applied.
+    pub fn sync_oidc_settings_now(&self) -> Result<bool> {
+        if let Some(ref cp) = self.state.control_plane {
+            let cat = cp.catalog_quorum_checked()?;
+            return sync_oidc_from_raft_metadata(
+                &self.state,
+                cat.epoch,
+                cat.metadata.get(COORD_OIDC_SETTINGS_META_KEY).map(String::as_str),
+            );
+        }
+        if !self.state.raft_http_endpoints.is_empty() {
+            let before = self
+                .state
+                .synced_raft_oidc
+                .lock()
+                .ok()
+                .map(|g| (g.epoch, g.digest));
+            let _ = sync_ring_from_raft_http(&self.state)?;
+            let after = self
+                .state
+                .synced_raft_oidc
+                .lock()
+                .ok()
+                .map(|g| (g.epoch, g.digest));
+            return Ok(after != before);
+        }
+        if self.state.oidc_settings_sync_dir.is_some() {
+            return sync_oidc_from_state_dir(&self.state);
+        }
+        Ok(false)
     }
 
     /// Configured Coordinator working-memory budget before NVMe spill engages (default `256 MiB`).
@@ -3253,6 +3331,9 @@ impl CoordinatorHandle {
             let _ = j.join();
         }
         if let Some(j) = self.raft_sync_join.take() {
+            let _ = j.join();
+        }
+        if let Some(j) = self.oidc_sync_join.take() {
             let _ = j.join();
         }
         for w in self.worker_joins.drain(..) {
@@ -3598,6 +3679,21 @@ pub fn spawn_coordinator_with_config(
         rebalancer_metrics: cfg.rebalancer_metrics,
         automatic_split: cfg.automatic_split,
         oidc_settings_apply: cfg.oidc_settings_apply,
+        oidc_startup_config: cfg.oidc_startup_config,
+        oidc_settings_key_ring: cfg.oidc_settings_key_ring,
+        synced_file_oidc_digest: Mutex::new(
+            cfg.oidc_settings_sync_dir
+                .as_deref()
+                .and_then(|d| crate::engine::oidc_settings::read_local_raw(d).ok().flatten())
+                .map(|b| crate::crypto::blake3::hash(&b)),
+        ),
+        oidc_settings_sync_dir: cfg.oidc_settings_sync_dir,
+        oidc_settings_poll_interval: Duration::from_millis(
+            cfg.oidc_settings_poll_interval_ms.max(25),
+        ),
+        oidc_settings_write_lock: Mutex::new(()),
+        synced_raft_oidc: Mutex::new(SyncedRaftOidcState::default()),
+        oidc_sync_failures: AtomicU64::new(0),
         started_with_oidc: cfg.oidc_enabled,
         refuse_memory_only_oidc_settings: cfg.refuse_memory_only_oidc_settings,
         oidc_apply_failed: AtomicBool::new(false),
@@ -3993,6 +4089,33 @@ pub fn spawn_coordinator_with_config(
         None
     };
 
+    let oidc_sync_join = if state.oidc_settings_sync_dir.is_some()
+        && state.oidc_verifier.is_some()
+        && !has_raft_control_plane(&state)
+    {
+        let st_o = state.clone();
+        let sd_o = shutdown.clone();
+        let interval = state.oidc_settings_poll_interval;
+        Some(
+            thread::Builder::new()
+                .name("trajectdb-coord-oidc-sync".into())
+                .spawn(move || {
+                    let mut last_check = Instant::now();
+                    while !sd_o.load(Ordering::Acquire) {
+                        if last_check.elapsed() >= interval {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = sync_oidc_from_state_dir(&st_o);
+                            }));
+                            last_check = Instant::now();
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
+
     // Optional dedicated plaintext probe/metrics listener (`--health-bind`)
     // Uses the non-blocking concurrent health probe reactor (`TRA-111`) so slowloris/idle clients
     // or slow `/metrics` scrapes cannot block `/healthz` or `/readyz`.
@@ -4082,6 +4205,7 @@ pub fn spawn_coordinator_with_config(
         roll_forward_join,
         reader_dns_join,
         raft_sync_join,
+        oidc_sync_join,
         worker_joins,
         overflow_joins,
     })
@@ -4161,6 +4285,9 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
          trajectdb_coordinator_rebalance_active {rebal_active}\n\
          # TYPE trajectdb_coordinator_rebalance_spans_migrated_total counter\n\
          trajectdb_coordinator_rebalance_spans_migrated_total {rebal_migrated}\n\
+         # HELP trajectdb_coordinator_oidc_sync_failures_total Failed OIDC settings synchronization attempts on this coordinator\n\
+         # TYPE trajectdb_coordinator_oidc_sync_failures_total counter\n\
+         trajectdb_coordinator_oidc_sync_failures_total {}\n\
          # HELP trajectdb_reader_pool_size Number of configured/discovered stateless cold reader pods\n\
          # TYPE trajectdb_reader_pool_size gauge\n\
          trajectdb_reader_pool_size {reader_pool_size}\n\
@@ -4181,6 +4308,7 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
         state.coord_query_cache_hits.load(Ordering::Relaxed),
         state.replica_failovers.load(Ordering::Relaxed),
         state.pooled_reuses.load(Ordering::Relaxed),
+        state.oidc_sync_failures.load(Ordering::Relaxed),
         state.reader_routed_queries.load(Ordering::Relaxed),
         state.reader_fallback_queries.load(Ordering::Relaxed),
         state.reader_stale_replies.load(Ordering::Relaxed),
@@ -4445,6 +4573,15 @@ fn sync_ring_from_raft_http_with_min_epoch(
                         *ep_w = next_epoch;
                     }
                 }
+                if epoch >= state.synced_catalog_epoch.load(Ordering::Acquire)
+                    && min_epoch.is_none_or(|req_ep| epoch >= req_ep)
+                {
+                    let raft_oidc_meta = val
+                        .get("metadata")
+                        .and_then(|m| m.get(COORD_OIDC_SETTINGS_META_KEY))
+                        .and_then(|v| v.as_str());
+                    let _ = sync_oidc_from_raft_metadata(state, epoch, raft_oidc_meta);
+                }
                 best_epoch = Some(best_epoch.map_or(epoch, |b| b.max(epoch)));
                 if min_epoch.is_none_or(|req_ep| epoch >= req_ep) {
                     return Ok(best_epoch.unwrap_or(epoch));
@@ -4552,6 +4689,13 @@ fn sync_ring_from_control_plane(state: &CoordinatorState) -> Result<u64> {
                 .store(cat.epoch, Ordering::Release);
         }
     }
+    let _ = sync_oidc_from_raft_metadata(
+        state,
+        cat.epoch,
+        cat.metadata
+            .get(COORD_OIDC_SETTINGS_META_KEY)
+            .map(String::as_str),
+    );
     Ok(cat.epoch)
 }
 
@@ -4708,13 +4852,12 @@ fn serve_single_coord_request(
             && keep_alive;
     }
     // With API keys configured, the gate above accepts only those keys (a JWT gets 401 there).
-    // With OIDC at startup and no API keys, the coordinator verifies the credential itself,
-    // before it decodes the body (`check_coord_oidc_credential`). OIDC that is active only
-    // because settings were posted after startup, or because the shards accepted settings this
-    // coordinator failed to apply (`oidc_active`), still refuses a request that carries no
-    // credential at all before its body is decoded (`TRA-100`): it can never pass a shard's
-    // check. The shards verify any other credential, so a corrective settings POST still
-    // reaches them. Public probe and static UI GETs are served without a credential in either
+    // With OIDC active (either from startup or applied live via `POST /api/v1/security/oidc` or
+    // peer sync) and no API keys, the coordinator verifies the credential itself before decoding
+    // the body (`check_coord_oidc_credential`). When a coordinator that started without OIDC
+    // failed to apply a shard-accepted update (`oidc_apply_failed`), it still refuses requests
+    // carrying no credential before decoding while allowing a corrective settings POST to reach
+    // the shards. Public probe and static UI GETs are served without a credential in either
     // mode; they never read a body, so it is dropped undecoded.
     let oidc_only = !is_probe && state.oidc_only_http_auth();
     let anonymous_oidc =
@@ -10337,8 +10480,312 @@ fn parse_oidc_settings_body(
     }
 }
 
+/// Monotonic Raft catalog epoch and BLAKE3 digest of the last Raft OIDC settings payload
+/// applied or published by this coordinator.
+#[derive(Default)]
+struct SyncedRaftOidcState {
+    epoch: u64,
+    digest: Option<[u8; 32]>,
+}
+
+/// Raft catalog metadata key carrying the sealed, base64-encoded OIDC settings record shared
+/// across peer coordinator replicas.
+const COORD_OIDC_SETTINGS_META_KEY: &str = "security.oidc_settings";
+/// Upper bound on the base64-encoded Raft catalog metadata value for OIDC settings so the
+/// surrounding `/propose` and `/topology` JSON stays well inside the 1 MiB transport cap.
+const MAX_RAFT_OIDC_META_BYTES: usize = 512 * 1024;
+/// Default poll interval for reloading `oidc_settings.bin` from a shared `--state-dir`.
+const DEFAULT_OIDC_SETTINGS_POLL_INTERVAL_MS: u64 = 500;
+
+/// Encode an OIDC settings override (or `None` for a reset) into the base64 Raft catalog
+/// metadata value. Symmetric secret material requires an active `KeyRing`.
+fn encode_raft_oidc_settings_value(
+    cfg: Option<&crate::security::OidcConfig>,
+    ring: Option<&KeyRing>,
+) -> Result<String> {
+    let mut envelope = crate::engine::oidc_settings::encode_record(cfg, ring, true)?;
+    let encoded = crate::codec::base64::base64_encode(&envelope);
+    crate::crypto::aead::zeroize_bytes(&mut envelope);
+    if encoded.len() > MAX_RAFT_OIDC_META_BYTES {
+        return Err(DbError::PayloadTooLarge(
+            "OIDC settings exceed the Raft control-plane metadata size limit".into(),
+        ));
+    }
+    Ok(encoded)
+}
+
+/// Apply OIDC settings to this coordinator's local verifier (and local `--state-dir` when
+/// configured).
+fn apply_local_oidc_settings(
+    state: &CoordinatorState,
+    cfg: Option<crate::security::OidcConfig>,
+) -> Result<()> {
+    if let Some(apply) = state.oidc_settings_apply.as_ref() {
+        apply(cfg)
+    } else if let Some(verifier) = state.oidc_verifier.as_ref() {
+        crate::engine::TrajectDb::apply_coordinator_oidc_settings(
+            state.oidc_settings_sync_dir.as_deref(),
+            verifier,
+            state.oidc_startup_config.as_ref(),
+            cfg,
+            state.oidc_settings_key_ring.as_ref(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Update `synced_file_oidc_digest` to reflect what is currently saved in `oidc_settings_sync_dir`.
+fn refresh_synced_file_oidc_digest(state: &CoordinatorState) {
+    let Some(dir) = state.oidc_settings_sync_dir.as_deref() else {
+        return;
+    };
+    if let Ok(raw) = crate::engine::oidc_settings::read_local_raw(dir)
+        && let Ok(mut guard) = state.synced_file_oidc_digest.lock()
+    {
+        *guard = raw.as_deref().map(crate::crypto::blake3::hash);
+    }
+}
+
+/// Synchronize this coordinator's verifier from the Raft catalog `security.oidc_settings`
+/// metadata value at `catalog_epoch`. Runs outside shard-ring write locks. Snapshots with a
+/// `catalog_epoch` older than the last applied or published Raft OIDC epoch are ignored so a
+/// lagging follower or concurrent background poll can never roll back a newer OIDC generation.
+/// On decode or apply errors at a current or newer epoch, existing verifier settings stay in
+/// force and `oidc_apply_failed` fails closed.
+fn sync_oidc_from_raft_metadata(
+    state: &CoordinatorState,
+    catalog_epoch: u64,
+    raw_b64: Option<&str>,
+) -> Result<bool> {
+    if state.oidc_settings_apply.is_none() && state.oidc_verifier.is_none() {
+        return Ok(false);
+    }
+    let candidate_digest = raw_b64.map(|b64| crate::crypto::blake3::hash(b64.as_bytes()));
+    if let Ok(mut g) = state.synced_raft_oidc.lock() {
+        if catalog_epoch < g.epoch {
+            return Ok(false);
+        }
+        if let Some(digest) = candidate_digest {
+            if g.digest == Some(digest) {
+                g.epoch = g.epoch.max(catalog_epoch);
+                return Ok(false);
+            }
+        } else if g.digest.is_none() {
+            return Ok(false);
+        }
+    }
+
+    let _write_guard = state
+        .oidc_settings_write_lock
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+    // Re-check monotonicity and digest under `oidc_settings_write_lock` so a concurrent
+    // `broadcast_oidc_settings` commit at a higher epoch is never rolled back by a stale poll.
+    if let Ok(mut g) = state.synced_raft_oidc.lock() {
+        if catalog_epoch < g.epoch {
+            return Ok(false);
+        }
+        match (raw_b64, candidate_digest) {
+            (None, _) => {
+                if g.digest.is_some() {
+                    drop(g);
+                    state.oidc_apply_failed.store(true, Ordering::Release);
+                    let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                    if failures.is_power_of_two() {
+                        eprintln!(
+                            "[trajectdb-coord] warning: Raft catalog OIDC settings record is missing ({failures} total sync failures); keeping current settings"
+                        );
+                    }
+                    return Err(DbError::Storage(
+                        "Raft catalog OIDC settings record is missing; current settings kept"
+                            .into(),
+                    ));
+                }
+                return Ok(false);
+            }
+            (Some(_), Some(digest)) if g.digest == Some(digest) => {
+                g.epoch = g.epoch.max(catalog_epoch);
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+
+    let b64 = raw_b64.expect("checked Some above");
+    let digest = candidate_digest.expect("checked Some above");
+    let decoded_bytes = match crate::codec::base64::base64_decode(b64.trim()) {
+        Ok(b) => b,
+        Err(_) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
+            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                eprintln!(
+                    "[trajectdb-coord] warning: could not base64-decode Raft catalog OIDC settings ({failures} total sync failures); keeping current settings"
+                );
+            }
+            return Err(DbError::Corruption(
+                "cannot decode Raft catalog OIDC settings".into(),
+            ));
+        }
+    };
+    let parsed = match crate::engine::oidc_settings::decode_record(
+        &decoded_bytes,
+        state.oidc_settings_key_ring.as_ref(),
+        true,
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
+            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                eprintln!(
+                    "[trajectdb-coord] warning: could not unseal Raft catalog OIDC settings ({failures} total sync failures); keeping current settings: {e}"
+                );
+            }
+            return Err(e);
+        }
+    };
+    match apply_local_oidc_settings(state, parsed) {
+        Ok(()) => {
+            if let Ok(mut g) = state.synced_raft_oidc.lock() {
+                g.epoch = g.epoch.max(catalog_epoch);
+                g.digest = Some(digest);
+            }
+            refresh_synced_file_oidc_digest(state);
+            state.oidc_apply_failed.store(false, Ordering::Release);
+            Ok(true)
+        }
+        Err(e) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
+            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                eprintln!(
+                    "[trajectdb-coord] warning: could not apply synced Raft OIDC settings ({failures} total sync failures); keeping current settings: {e}"
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Reload OIDC settings from a shared `--state-dir` (`oidc_settings.bin`) into this coordinator's
+/// verifier without rewriting the shared file. On missing or unreadable records after a record
+/// was previously loaded, existing settings stay in force and `oidc_apply_failed` fails closed.
+fn sync_oidc_from_state_dir(state: &CoordinatorState) -> Result<bool> {
+    let (Some(dir), Some(verifier)) = (
+        state.oidc_settings_sync_dir.as_deref(),
+        state.oidc_verifier.as_ref(),
+    ) else {
+        return Ok(false);
+    };
+    // Fast unlocked probe so steady-state polling does not contend on `oidc_settings_write_lock`.
+    let initial_raw = match crate::engine::oidc_settings::read_local_raw(dir) {
+        Ok(raw) => raw,
+        Err(e) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
+            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                eprintln!(
+                    "[trajectdb-coord] warning: could not read shared OIDC settings file ({failures} total sync failures); keeping current settings: {e}"
+                );
+            }
+            return Err(e);
+        }
+    };
+    let initial_digest = initial_raw.as_deref().map(crate::crypto::blake3::hash);
+    if state
+        .synced_file_oidc_digest
+        .lock()
+        .ok()
+        .is_some_and(|g| *g == initial_digest)
+    {
+        return Ok(false);
+    }
+
+    let _write_guard = state
+        .oidc_settings_write_lock
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    // Re-read the file under `oidc_settings_write_lock` so a concurrent local POST cannot be
+    // overwritten by stale bytes captured before the lock was acquired.
+    let raw = match crate::engine::oidc_settings::read_local_raw(dir) {
+        Ok(raw) => raw,
+        Err(e) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
+            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                eprintln!(
+                    "[trajectdb-coord] warning: could not read shared OIDC settings file ({failures} total sync failures); keeping current settings: {e}"
+                );
+            }
+            return Err(e);
+        }
+    };
+    let digest = raw.as_deref().map(crate::crypto::blake3::hash);
+    if state
+        .synced_file_oidc_digest
+        .lock()
+        .ok()
+        .is_some_and(|g| *g == digest)
+    {
+        return Ok(false);
+    }
+    let Some(bytes) = raw else {
+        state.oidc_apply_failed.store(true, Ordering::Release);
+        let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures.is_power_of_two() {
+            eprintln!(
+                "[trajectdb-coord] warning: shared OIDC settings file is missing ({failures} total sync failures); keeping current settings"
+            );
+        }
+        return Err(DbError::Storage(
+            "the saved OIDC settings file is missing; current settings kept".into(),
+        ));
+    };
+    let decoded = match crate::engine::oidc_settings::decode_record(
+        &bytes,
+        state.oidc_settings_key_ring.as_ref(),
+        false,
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
+            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                eprintln!(
+                    "[trajectdb-coord] warning: could not decode shared OIDC settings file ({failures} total sync failures); keeping current settings: {e}"
+                );
+            }
+            return Err(e);
+        }
+    };
+    let next = decoded.or_else(|| state.oidc_startup_config.clone());
+    match verifier.replace_after_save(next, || Ok(())) {
+        Ok(()) => {
+            if let Ok(mut g) = state.synced_file_oidc_digest.lock() {
+                *g = digest;
+            }
+            state.oidc_apply_failed.store(false, Ordering::Release);
+            Ok(true)
+        }
+        Err(e) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
+            let failures = state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                eprintln!(
+                    "[trajectdb-coord] warning: could not apply shared OIDC settings ({failures} total sync failures); keeping current settings: {e}"
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Broadcast `POST /api/v1/security/oidc` to every shard, then apply the same settings to
-/// the coordinator's own verifier (TRA-341). A body the coordinator cannot parse is still
+/// the coordinator's own verifier and replicate them across peer coordinators via the Raft
+/// control plane (or a shared `--state-dir`). A body the coordinator cannot parse is still
 /// forwarded, so shards authenticate the caller and return their own error. The
 /// coordinator's settings change only after every shard answered 2xx. A coordinator that
 /// could keep the change only in memory refuses the request with 400 before any shard is
@@ -10352,13 +10799,46 @@ fn broadcast_oidc_settings(
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let Some(apply) = state.oidc_settings_apply.as_ref() else {
+    if state.oidc_settings_apply.is_none() && state.oidc_verifier.is_none() {
         return broadcast_write_all_shards(state, req, fwd_hdrs);
+    }
+    let Ok(_write_guard) = state.oidc_settings_write_lock.lock() else {
+        return HttpResponse::error_json(500, "OIDC settings write lock poisoned");
     };
     if state.refuse_memory_only_oidc_settings || state.oidc_settings_memory_only {
         return refuse_memory_only_oidc_settings(state, fwd_hdrs);
     }
     let parsed = parse_oidc_settings_body(&req.body);
+    // When a Raft control plane is attached, pre-encode the replicated metadata record before
+    // mutating any shard so symmetric secrets without a KeyRing or oversized payloads fail
+    // cleanly without diverging shards from peer coordinators. Non-superusers still receive
+    // the shard's own 401/403 from `probe_shard_oidc_superuser`.
+    let raft_meta_value = if has_raft_control_plane(state) {
+        match &parsed {
+            Ok(cfg) => match encode_raft_oidc_settings_value(
+                cfg.as_ref(),
+                state.oidc_settings_key_ring.as_ref(),
+            ) {
+                Ok(b64) => Some(b64),
+                Err(DbError::PayloadTooLarge(msg)) => {
+                    return refuse_oidc_after_superuser_probe(state, fwd_hdrs, 413, &msg);
+                }
+                Err(e) => {
+                    return refuse_oidc_after_superuser_probe(
+                        state,
+                        fwd_hdrs,
+                        400,
+                        &format!(
+                            "OIDC settings change refused before modifying any shard: {e}"
+                        ),
+                    );
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let resp = broadcast_write_all_shards(state, req, fwd_hdrs);
     if !(200..300).contains(&resp.status) {
         return resp;
@@ -10373,40 +10853,56 @@ fn broadcast_oidc_settings(
             "shards accepted OIDC settings that the coordinator could not parse; the coordinator kept its previous OIDC settings and refuses requests without credentials until an OIDC change applies",
         );
     };
-    match apply(cfg) {
-        Ok(()) => {
-            state.oidc_apply_failed.store(false, Ordering::Release);
-            resp
-        }
-        Err(e) => {
-            state.oidc_apply_failed.store(true, Ordering::Release);
-            eprintln!(
-                "[trajectdb-coord] shards accepted OIDC settings but the coordinator could not apply them: {e}"
-            );
-            HttpResponse::error_json(
-                500,
-                "shards saved the OIDC settings but the coordinator could not save or apply its copy; the coordinator kept its previous OIDC settings and refuses requests without credentials until an OIDC change applies",
-            )
+    if let Err(e) = apply_local_oidc_settings(state, cfg) {
+        state.oidc_apply_failed.store(true, Ordering::Release);
+        eprintln!(
+            "[trajectdb-coord] shards accepted OIDC settings but the coordinator could not apply them: {e}"
+        );
+        return HttpResponse::error_json(
+            500,
+            "shards saved the OIDC settings but the coordinator could not save or apply its copy; the coordinator kept its previous OIDC settings and refuses requests without credentials until an OIDC change applies",
+        );
+    }
+    refresh_synced_file_oidc_digest(state);
+    if let Some(b64) = raft_meta_value {
+        let digest = crate::crypto::blake3::hash(b64.as_bytes());
+        let cmd = ClusterCatalogCommand::SetMetadata {
+            key: COORD_OIDC_SETTINGS_META_KEY.to_string(),
+            value: b64,
+        };
+        let (committed_epoch, _) = match propose_catalog_command_via_raft(
+            state,
+            &cmd,
+            Duration::from_secs(10),
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                state.oidc_sync_failures.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "[trajectdb-coord] shards and this coordinator applied OIDC settings, but Raft replication to peer coordinators failed: {e}"
+                );
+                return HttpResponse::error_json(
+                    500,
+                    "shards and this coordinator applied the OIDC settings, but replicating them through the Raft control plane to peer coordinators failed; repeat the POST once Raft quorum is healthy",
+                );
+            }
+        };
+        if let Ok(mut g) = state.synced_raft_oidc.lock() {
+            g.epoch = g.epoch.max(committed_epoch);
+            g.digest = Some(digest);
         }
     }
+    state.oidc_apply_failed.store(false, Ordering::Release);
+    resp
 }
 
-/// Answer `POST /api/v1/security/oidc` on a coordinator whose OIDC verifier cannot be saved
-/// (no `--state-dir` and no `--raft-dir`). Applying the change would leave the shards on the
-/// new settings while a restarted coordinator returns to its startup flags, so its ClickHouse
-/// Native TCP and PostgreSQL listeners could again accept a key the change removed, or accept
-/// no JWT at all. The request is refused and no shard is contacted with it. The caller is
-/// first checked with the superuser-only `GET /api/v1/security/oidc` on the first shard, so a
-/// caller without that privilege receives the shard's own `401` or `403` answer instead of
-/// this refusal, and is not told how this coordinator stores its settings.
-///
-/// The refusal is `400`: the request cannot succeed on this coordinator until it is restarted
-/// with a state directory, so a client must not retry it unchanged. `409` is not used, because
-/// this API answers `409` with `Retry-After` for a request it expects to succeed when sent
-/// again (an `Idempotency-Key` still in flight).
-fn refuse_memory_only_oidc_settings(
+/// Verify caller superuser authorization with a read-only `GET /api/v1/security/oidc` on the
+/// first shard, then return `(refuse_status, refuse_msg)` only if the shard accepted the caller.
+fn refuse_oidc_after_superuser_probe(
     state: &CoordinatorState,
     fwd_hdrs: &[(String, String)],
+    refuse_status: u16,
+    refuse_msg: &str,
 ) -> HttpResponse {
     let endpoints = {
         let Ok(ring) = state.ring.read() else {
@@ -10435,13 +10931,37 @@ fn refuse_memory_only_oidc_settings(
         true,
         state.max_fanin_bytes,
     ) {
-        Ok((status, _)) if (200..300).contains(&status) => HttpResponse::error_json(
-            400,
-            "OIDC settings change refused: this coordinator has no --state-dir / TRAJECTDB_STATE_DIR and no --raft-dir / TRAJECTDB_RAFT_DIR, so it could keep the change only in memory. After a restart its ClickHouse Native TCP and PostgreSQL listeners would return to the OIDC settings it was started with (none without --oidc-* flags), including any key this change removes, while the shards keep the new settings. No shard was changed. Restart the coordinator with a persistent --state-dir and repeat the POST, or POST the settings to each shard and restart every coordinator with matching --oidc-* flags",
-        ),
+        Ok((status, _)) if (200..300).contains(&status) => {
+            HttpResponse::error_json(refuse_status, refuse_msg)
+        }
         Ok((status, body)) => HttpResponse::bytes(status, "application/json; charset=utf-8", body),
         Err(e) => HttpResponse::error_json(502, &e.to_string()),
     }
+}
+
+/// Answer `POST /api/v1/security/oidc` on a coordinator whose OIDC verifier cannot be saved
+/// (no `--state-dir`, no `--raft-dir`, and no Raft control plane). Applying the change would
+/// leave the shards on the new settings while a restarted coordinator returns to its startup
+/// flags, so its ClickHouse Native TCP and PostgreSQL listeners could again accept a key the
+/// change removed, or accept no JWT at all. The request is refused and no shard is contacted
+/// with it. The caller is first checked with the superuser-only `GET /api/v1/security/oidc` on
+/// the first shard, so a caller without that privilege receives the shard's own `401` or `403`
+/// answer instead of this refusal, and is not told how this coordinator stores its settings.
+///
+/// The refusal is `400`: the request cannot succeed on this coordinator until it is restarted
+/// with a state directory or Raft control plane, so a client must not retry it unchanged. `409`
+/// is not used, because this API answers `409` with `Retry-After` for a request it expects to
+/// succeed when sent again (an `Idempotency-Key` still in flight).
+fn refuse_memory_only_oidc_settings(
+    state: &CoordinatorState,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    refuse_oidc_after_superuser_probe(
+        state,
+        fwd_hdrs,
+        400,
+        "OIDC settings change refused: this coordinator has no --state-dir / TRAJECTDB_STATE_DIR, no --raft-dir / TRAJECTDB_RAFT_DIR, and no Raft control plane, so it could keep the change only in memory. After a restart its HTTP, ClickHouse Native TCP and PostgreSQL listeners would return to the OIDC settings it was started with (none without --oidc-* flags), including any key this change removes, while the shards keep the new settings. No shard was changed. Restart the coordinator with a persistent --state-dir or Raft control plane and repeat the POST, or POST the settings to each shard and restart every coordinator with matching --oidc-* flags",
+    )
 }
 
 fn route_media_track_chunk_or_slice(
