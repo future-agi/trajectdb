@@ -1947,7 +1947,7 @@ def write_initial_metric_badges(metrics_dir: Path) -> list[Path]:
     specs = [
         ("downloads.svg", "downloads", "live via CI", "#8FB0FF", "#F4F6FA"),
         ("docker-pulls.svg", "ghcr / docker", "amd64 + arm64", "#8FB0FF", "#F4F6FA"),
-        ("packages.svg", "private sdks", "py · npm · go", "#4F7BFF", "#F4F6FA"),
+        ("packages.svg", "sdks", "py · npm · go", "#4F7BFF", "#F4F6FA"),
     ]
     written: list[Path] = []
     for fname, label, val, dot_hex, val_hex in specs:

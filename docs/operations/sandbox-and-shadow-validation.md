@@ -29,7 +29,7 @@ flowchart TB
         TDBCoord["trajectdb-sandbox Coordinator\nHTTPS :4318 | TCP :9000 | PG :5432"]
         TDBShards["3-Replica Multi-Raft Shards\nTLS 1.3 + mTLS + KMS"]
         ShadowCron["Shadow-Diff CronJob (*/15m)\n--shadow-diff -> JSON + Prometheus"]
-        SoakJob["Sandbox Soak & Chaos Job\n7-Gate Validation + Pod-Kill + RSS Check"]
+        SoakJob["Sandbox Soak Job\nEmbedded Gates + Cluster Load & RSS Check"]
 
         CHSand --> Migrate
         Migrate --> TDBCoord
@@ -37,7 +37,6 @@ flowchart TB
         CHSand --> ShadowCron
         TDBCoord --> ShadowCron
         SoakJob --> TDBCoord
-        SoakJob -. "Namespace-Scoped\nPod-Kill Chaos" .-> TDBShards
     end
 
     ShadowCron --> Prom["Monitoring Namespace\nPrometheus :8081 / :9108"]
@@ -51,7 +50,7 @@ flowchart TB
 | **Dedicated Namespace** | `trajectdb-sandbox` (`namespace.yaml`) | Shared secrets, PVCs, or accidental service-DNS collisions with production |
 | **Default-Deny Cross-NS Egress** | `NetworkPolicy/sandbox-isolate-egress-block-prod` | Blocks pod-to-pod egress to all other namespaces and blocks RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) cluster-internal production CIDRs; permits only intra-namespace traffic, CoreDNS (`kube-system:53`), and external HTTPS `:443` |
 | **Namespace ResourceQuota** | `ResourceQuota/trajectdb-sandbox-quota` | Caps total sandbox usage (`24` CPU req / `32` CPU limit, `48Gi` mem req / `64Gi` mem limit, `16` PVCs, `30` pods) so soak tests cannot starve a shared staging cluster |
-| **Scoped Chaos RBAC** | Namespace-scoped `Role/trajectdb-sandbox-pod-chaos` | Grants pod delete ONLY inside `trajectdb-sandbox` (zero cluster-wide permissions) |
+| **Zero Job K8s API Permissions** | `automountServiceAccountToken: false` on both sandbox Jobs (zero RBAC `Role` / `ClusterRole` bindings) | Prevents sandbox validation and shadow-diff Jobs from authenticating to the Kubernetes API or modifying pods in any namespace |
 | **Isolated Sandbox Bucket** | `objectStore.uri` in the sandbox overlay set to a dedicated bucket you own, for example `s3://my-sandbox-bucket` (`prefixRoot: sandbox-replay`) | Guarantees zero writes or GC sweeps against production S3 buckets |
 
 ---
@@ -121,7 +120,7 @@ Use `deploy/k8s-sandbox/` to run a production-mirrored staging environment on `k
 | `deploy/k8s-sandbox/clickhouse-sandbox.yaml` | Ephemeral ClickHouse `StatefulSet` + `Service` (`:8123` HTTP, `:9000` Native TCP) with `20Gi` PVC and `sandbox` user (`sandbox_ro` profile) |
 | `deploy/k8s-sandbox/trajectdb-values-sandbox.yaml` | Helm overlay for `deploy/helm/trajectdb`: 3-replica Multi-Raft (`:7200`), 2 Coordinators, TLS 1.3 mTLS, ClickHouse Native TCP (`:9000`), KMS encryption, Compactor, and Prometheus `ServiceMonitor` (`15s`) |
 | `deploy/k8s-sandbox/shadow-diff-cronjob.yaml` | `CronJob` running every 15 minutes (`*/15 * * * *`) executing `clickhouse_to_trajectdb.py --shadow-diff` and emitting Prometheus pass/mismatch metrics |
-| `deploy/k8s-sandbox/sandbox-soak-job.yaml` | Kubernetes `Job` supporting both `SOAK_MODE=embedded` (full 7-gate harness A–G) and `SOAK_MODE=cluster` (live cluster load + pod-kill chaos + RSS monitoring) |
+| `deploy/k8s-sandbox/sandbox-soak-job.yaml` | Kubernetes `Job` (`automountServiceAccountToken: false`, zero RBAC Roles) supporting `SOAK_MODE=embedded` (self-contained harness gates `A,C,D,E,F` by default, including in-pod process `SIGKILL` failover) and `SOAK_MODE=cluster` (sustained live coordinator HTTP/SQL load + `OPTIMIZE`/`CHECK` + RSS monitoring; no Kubernetes pod deletion) |
 | `deploy/k8s-sandbox/kustomization.yaml` | Kustomize assembly for `namespace.yaml`, `clickhouse-sandbox.yaml`, `shadow-diff-cronjob.yaml`, and `sandbox-soak-job.yaml` |
 
 ### Step-by-Step Deployment

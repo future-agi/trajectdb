@@ -2,7 +2,7 @@
 
 This directory holds the raw outputs of the benchmark runs behind figures in the README and the benchmark pages. Run timestamps recorded in the files span 2026-12-03T01:02Z to 2026-12-05T09:15Z; where a host is recorded it is a GCP VM, and the table marks files that record none. They are copied unchanged from the working directory of the engineer who ran them. The curated artifacts in the other `benchmarks/` directories remain the primary sources. These files back the figures that had no committed artifact; the run scripts among them record method only.
 
-Eight files were redacted to remove cloud project names, a storage bucket name, two VM host names, internal and external IP addresses, user names, home-directory paths and a local checkout path. Everything else in them is unchanged. The ephemeral VM names in run_gcp_multinode.sh (tdb-mn-*) were left in place. The table at the end gives the SHA-256 of each original and each committed copy.
+Eight files were redacted to remove cloud project names, a storage bucket name, two VM host names, internal and external IP addresses, user names, home-directory paths and a local checkout path (`run_gcp_multinode.sh` also adds `GCP_PROJECT` / `--dry-run` guards before calling `gcloud`). Everything else in them is unchanged. The ephemeral VM names in run_gcp_multinode.sh (tdb-mn-*) were left in place. The table at the end gives the SHA-256 of each original and each committed copy.
 
 ## What each file backs
 
@@ -66,7 +66,7 @@ SHA-256 of the eight redacted files, before and after redaction:
 | `tpch_sf10_gcp/vm_specs.txt` | `22bf34d714c7f2ed74b8421663d0792e47cbde2056e4d1868022b7775ffb74c3` | `632dcb001b95b6df696163e0f811cf28d2574f0c17dcc2be06e1c1e544cbc4f6` |
 | `v180_bench/00_host_info.txt` | `e0ed1039cbde0597acc0e89c924d2261ba9c88ff1ac43ebb6c65a9f976e6439e` | `29138263827d28f3532235ffcb039c2cfeadfc6b0146ecbc442524d2f8e246d2` |
 | `v180_bench/run_vm_v180.sh` | `d468299a00c2b51fc3f966a92c1df04c6ba50981c51c32fd071ccc1874200811` | `848468176789be5a774d66a9b124bb96a91f9f0499666435ac13b97d62512573` |
-| `run_gcp_multinode.sh` | `f668bb339063111a0efcf05a00ca31d53f050bb819e54998b1e1ef63de82a5a1` | `d5f340d3c2fca85b8af56857195587cbb497a79e10cfde45ada9e97154a3ebfa` |
+| `run_gcp_multinode.sh` | `f668bb339063111a0efcf05a00ca31d53f050bb819e54998b1e1ef63de82a5a1` | `d5423c38c60ac5818cd0b822813f8512c3079fbc22586d5bc68b6fd4cff65156` |
 | `multinode_gcp/run_gcp_multinode.output.log` | `2a39ef46c46b4362ce26ffc3df11a42951eb43e838e662cf97ab446c4844795d` | `9e593ad4c162aa59dc1736fd700ab144a40ae0bd749bdd9fa485264cd422d23e` |
 
 The other 37 report files are byte-for-byte copies.

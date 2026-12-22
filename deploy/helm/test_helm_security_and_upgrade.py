@@ -14,6 +14,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHART_DIR = REPO_ROOT / "deploy" / "helm" / "trajectdb"
 VALUES_FILE = CHART_DIR / "values.yaml"
 V1_12_0_VALUES_FILE = REPO_ROOT / "deploy" / "helm" / "fixtures" / "v1.12.0-values.yaml"
+LEGACY_SHARED_LEAF_VALUES_FILE = (
+    REPO_ROOT / "deploy" / "helm" / "fixtures" / "pre-per-pod-certs-values.yaml"
+)
 K8S_DOC = REPO_ROOT / "docs" / "operations" / "kubernetes.md"
 
 
@@ -86,11 +89,50 @@ class TestHelmValuesStatic(unittest.TestCase):
         self.assertIn("--set meshTls.perPodCerts=false", upgrades_text)
         self.assertNotIn("helm diff", upgrades_text)
 
+    @staticmethod
+    def _parse_values_keys(values_text: str) -> set[tuple[str, ...]]:
+        keys: set[tuple[str, ...]] = set()
+        stack: list[tuple[int, str]] = []
+        for raw in values_text.splitlines():
+            line = raw.split("#", 1)[0].rstrip()
+            if not line.strip():
+                continue
+            m = re.match(r"^( *)([A-Za-z0-9_]+):", line)
+            if not m:
+                continue
+            indent, key = len(m.group(1)), m.group(2)
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            stack.append((indent, key))
+            keys.add(tuple(k for _, k in stack))
+        return keys
+
+    @staticmethod
+    def _find_unguarded_dereferences(base_keys: set[tuple[str, ...]]) -> list[str]:
+        unguarded: list[str] = []
+        for tmpl in sorted((CHART_DIR / "templates").iterdir()):
+            text = tmpl.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for m in re.finditer(r"\$?\.Values((?:\.[A-Za-z0-9_]+)+)", line):
+                    parts = tuple(m.group(1).lstrip(".").split("."))
+                    if parts in base_keys:
+                        continue
+                    parent_exists = len(parts) == 1 or parts[:-1] in base_keys
+                    if not parent_exists and parts[0] != "pgMirror":
+                        unguarded.append(f"{tmpl.name}:{lineno}: .Values.{'.'.join(parts)}")
+        return unguarded
+
     def test_v1_12_0_reuse_values_fixture_and_nil_map_guards(self):
-        """Every nested map added to values.yaml after v1.12.0 must be nil-safe in templates so
-        `helm upgrade --reuse-values` from v1.12.0 renders without nil-pointer errors."""
+        """Every nested map added to values.yaml after v1.12.0 (and after pre-perPodCerts
+        releases) must be nil-safe in templates so `helm upgrade --reuse-values` renders
+        without nil-pointer errors."""
         self.assertTrue(V1_12_0_VALUES_FILE.is_file(), "missing v1.12.0 values fixture")
+        self.assertTrue(
+            LEGACY_SHARED_LEAF_VALUES_FILE.is_file(),
+            "missing pre-per-pod-certs values fixture",
+        )
         fixture_text = V1_12_0_VALUES_FILE.read_text(encoding="utf-8")
+        legacy_text = LEGACY_SHARED_LEAF_VALUES_FILE.read_text(encoding="utf-8")
 
         # When the v1.12.0 tag is present locally, confirm the fixture matches it byte-for-byte.
         tag_check = subprocess.run(
@@ -107,22 +149,27 @@ class TestHelmValuesStatic(unittest.TestCase):
             )
             self.assertEqual(fixture_text, v112_from_git)
 
-        # Parse all dotted key paths defined by v1.12.0 values.yaml.
-        v112_keys = set()
-        stack = []
-        for raw in fixture_text.splitlines():
-            line = raw.split("#", 1)[0].rstrip()
-            if not line.strip():
-                continue
-            m = re.match(r"^( *)([A-Za-z0-9_]+):", line)
-            if not m:
-                continue
-            indent, key = len(m.group(1)), m.group(2)
-            while stack and stack[-1][0] >= indent:
-                stack.pop()
-            stack.append((indent, key))
-            v112_keys.add(tuple(k for _, k in stack))
+        # Published v1.12.0 values.yaml predates shards.rolesCheck, readers.persistence, and pgMirror.spill.
+        v112_keys = self._parse_values_keys(fixture_text)
+        for absent_path in (
+            ("shards", "rolesCheck"),
+            ("readers", "persistence"),
+            ("pgMirror", "spill"),
+        ):
+            self.assertNotIn(
+                absent_path,
+                v112_keys,
+                f"v1.12.0 values.yaml did not define {'.'.join(absent_path)}",
+            )
+        unguarded_v112 = self._find_unguarded_dereferences(v112_keys)
+        self.assertEqual(
+            unguarded_v112,
+            [],
+            f"unguarded post-v1.12.0 map dereferences: {unguarded_v112}",
+        )
 
+        # Pre-perPodCerts legacy values.yaml predates meshTls.perPodCerts/csi, startupProbes, stateDir, and pgMirror.
+        legacy_keys = self._parse_values_keys(legacy_text)
         for absent_path in (
             ("meshTls", "perPodCerts"),
             ("meshTls", "csi"),
@@ -133,24 +180,16 @@ class TestHelmValuesStatic(unittest.TestCase):
         ):
             self.assertNotIn(
                 absent_path,
-                v112_keys,
-                f"v1.12.0 values.yaml did not define {'.'.join(absent_path)}",
+                legacy_keys,
+                f"pre-per-pod-certs values.yaml did not define {'.'.join(absent_path)}",
             )
 
-        # No template outside a guarded pgMirror block may dereference a key whose parent map
-        # does not exist in v1.12.0 values.yaml.
-        unguarded = []
-        for tmpl in sorted((CHART_DIR / "templates").iterdir()):
-            text = tmpl.read_text(encoding="utf-8")
-            for lineno, line in enumerate(text.splitlines(), 1):
-                for m in re.finditer(r"\$?\.Values((?:\.[A-Za-z0-9_]+)+)", line):
-                    parts = tuple(m.group(1).lstrip(".").split("."))
-                    if parts in v112_keys:
-                        continue
-                    parent_exists = len(parts) == 1 or parts[:-1] in v112_keys
-                    if not parent_exists and parts[0] != "pgMirror":
-                        unguarded.append(f"{tmpl.name}:{lineno}: .Values.{'.'.join(parts)}")
-        self.assertEqual(unguarded, [], f"unguarded post-v1.12.0 map dereferences: {unguarded}")
+        unguarded_legacy = self._find_unguarded_dereferences(legacy_keys)
+        self.assertEqual(
+            unguarded_legacy,
+            [],
+            f"unguarded post-legacy map dereferences: {unguarded_legacy}",
+        )
 
         # Verify pgMirror blocks themselves guard nil .Values.pgMirror at entry.
         for name in ("pg-mirror-deployment.yaml", "networkpolicy.yaml"):
@@ -223,11 +262,12 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
         self.assertNotIn("csi.cert-manager.io", out)
 
     def test_upgrade_with_unset_per_pod_certs_keeps_v1_12_shared_leaf(self):
-        """Render against the actual v1.12.0 values.yaml as base chart values (as Helm's
-        `--reuse-values` does): all post-v1.12.0 maps are absent, and the upgrade renders cleanly
-        while keeping the v1.12.0 shared leaf when multiRaft.enabled=false."""
-        # 1. Default v1.12.0 release upgraded with --reuse-values (no overrides at all).
-        res = self._helm_template_with_base_values(V1_12_0_VALUES_FILE, "--is-upgrade")
+        """Render against both legacy pre-perPodCerts values and the published v1.12.0
+        values.yaml as base chart values (as Helm's `--reuse-values` does): all post-release
+        nested maps are absent, upgrades render cleanly without nil-pointer errors, and
+        pre-perPodCerts upgrades keep the shared leaf when multiRaft.enabled=false."""
+        # 1. Default legacy release upgraded with --reuse-values (no overrides at all).
+        res = self._helm_template_with_base_values(LEGACY_SHARED_LEAF_VALUES_FILE, "--is-upgrade")
         self.assertEqual(res.returncode, 0, res.stderr)
         shard = self._shard_statefulset(res.stdout)
         self.assertRegex(shard, r"- --tls-cert\n\s+- /etc/trajectdb/mesh-tls/tls\.crt\n")
@@ -241,10 +281,10 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
         self.assertIn("secretName: trajectdb-mesh-tls", self._coordinator_deployment(res.stdout))
         self.assertNotIn("name: trajectdb-pg-mirror", res.stdout)
 
-        # 2. v1.12.0 release with optional v1.12.0 features enabled (raft off, readers + HPA,
+        # 2. Legacy release with optional features enabled (raft off, readers + HPA,
         # backupVerify, PrometheusRule) also renders cleanly with --reuse-values.
-        full_v112 = self._helm_template_with_base_values(
-            V1_12_0_VALUES_FILE,
+        full_legacy = self._helm_template_with_base_values(
+            LEGACY_SHARED_LEAF_VALUES_FILE,
             "--is-upgrade",
             "--set", "raft.enabled=false",
             "--set", "readers.enabled=true",
@@ -253,30 +293,30 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
             "--set", "backupVerify.sharedBackupClaimName=backup-pvc",
             "--set", "monitoring.prometheusRule.enabled=true",
         )
-        self.assertEqual(full_v112.returncode, 0, full_v112.stderr)
+        self.assertEqual(full_legacy.returncode, 0, full_legacy.stderr)
         for kind, name in (
             ("StatefulSet", "trajectdb-shard"),
             ("Deployment", "trajectdb-coordinator"),
             ("StatefulSet", "trajectdb-readers"),
             ("CronJob", "trajectdb-backup-verify"),
         ):
-            doc = self._rendered_doc(full_v112.stdout, kind, name)
+            doc = self._rendered_doc(full_legacy.stdout, kind, name)
             self.assertIn("secretName: trajectdb-mesh-tls", doc)
-        readers = self._rendered_doc(full_v112.stdout, "StatefulSet", "trajectdb-readers")
+        readers = self._rendered_doc(full_legacy.stdout, "StatefulSet", "trajectdb-readers")
         self.assertRegex(readers, r"startupProbe:\n(?:\s+.*\n)*?\s+periodSeconds: 5\n\s+failureThreshold: 60\n")
         self.assertRegex(readers, r"- --data\n\s+- /data\n")
-        coord = self._coordinator_deployment(full_v112.stdout)
+        coord = self._coordinator_deployment(full_legacy.stdout)
         self.assertRegex(coord, r'- name: TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR\n\s+value: "true"')
         self.assertNotRegex(coord, r"(?m)^  strategy:")
 
         # 3. Fresh install without perPodCerts still defaults to per-pod certs.
-        fresh = self._helm_template_with_base_values(V1_12_0_VALUES_FILE)
+        fresh = self._helm_template_with_base_values(LEGACY_SHARED_LEAF_VALUES_FILE)
         self.assertEqual(fresh.returncode, 0, fresh.stderr)
         self.assertIn("/etc/trajectdb/mesh-tls/$(POD_NAME).crt", self._shard_statefulset(fresh.stdout))
 
-        # 4. Multi-Raft upgrade with v1.12.0 values still fails closed with migration guidance.
+        # 4. Multi-Raft upgrade with legacy values still fails closed with migration guidance.
         mr = self._helm_template_with_base_values(
-            V1_12_0_VALUES_FILE,
+            LEGACY_SHARED_LEAF_VALUES_FILE,
             "--is-upgrade",
             "--set", "multiRaft.enabled=true",
         )
@@ -284,10 +324,10 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
         self.assertIn("perPodCerts=true", mr.stderr)
         self.assertIn("docs/operations/upgrades.md#mesh-tls", mr.stderr)
 
-        # 5. Multi-Raft upgrade with v1.12.0 values succeeds once explicit per-pod certs and
+        # 5. Multi-Raft upgrade with legacy values succeeds once explicit per-pod certs and
         # dedicated role Secrets are provided.
         mr_ok = self._helm_template_with_base_values(
-            V1_12_0_VALUES_FILE,
+            LEGACY_SHARED_LEAF_VALUES_FILE,
             "--is-upgrade",
             "--set", "multiRaft.enabled=true",
             "--set", "meshTls.perPodCerts=true",
@@ -298,6 +338,32 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
         self.assertEqual(mr_ok.returncode, 0, mr_ok.stderr)
         self.assertIn("/etc/trajectdb/mesh-tls/$(POD_NAME).crt", self._shard_statefulset(mr_ok.stdout))
         self.assertIn("secretName: coord-mesh", self._coordinator_deployment(mr_ok.stdout))
+
+        # 6. Published v1.12.0 release upgraded with --reuse-values (including optional
+        # readers, HPA, pgMirror, backupVerify, and PrometheusRule) renders cleanly without
+        # nil-pointer errors on post-v1.12.0 maps (shards.rolesCheck, readers.persistence, pgMirror.spill).
+        v112_default = self._helm_template_with_base_values(V1_12_0_VALUES_FILE, "--is-upgrade")
+        self.assertEqual(v112_default.returncode, 0, v112_default.stderr)
+        self.assertIn("/etc/trajectdb/mesh-tls/$(POD_NAME).crt", self._shard_statefulset(v112_default.stdout))
+
+        v112_full = self._helm_template_with_base_values(
+            V1_12_0_VALUES_FILE,
+            "--is-upgrade",
+            "--set", "readers.enabled=true",
+            "--set", "readers.hpa.enabled=true",
+            "--set", "pgMirror.enabled=true",
+            "--set", "pgMirror.credentialsSecret=pg-mirror-creds",
+            "--set", "backupVerify.enabled=true",
+            "--set", "backupVerify.sharedBackupClaimName=backup-pvc",
+            "--set", "monitoring.prometheusRule.enabled=true",
+        )
+        self.assertEqual(v112_full.returncode, 0, v112_full.stderr)
+        v112_readers = self._rendered_doc(v112_full.stdout, "StatefulSet", "trajectdb-readers")
+        self.assertRegex(v112_readers, r"- --data\n\s+- /data\n")
+        self.assertIn('storage: "10Gi"', v112_readers)
+        v112_pg = self._rendered_doc(v112_full.stdout, "Deployment", "trajectdb-pg-mirror")
+        self.assertIn('sizeLimit: "8192Mi"', v112_pg)
+        self.assertIn("ephemeral-storage: 8192Mi", v112_pg)
 
     def test_multiraft_keeps_parallel_pod_management_policy_by_default(self):
         res = self._helm_template("--set", "multiRaft.enabled=true")

@@ -1,13 +1,76 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT="<project>"
-ZONE="europe-west3-a"
+DRY_RUN=0
+usage() {
+  cat <<'EOF'
+Usage: GCP_PROJECT=<gcp-project-id> [GCP_ZONE=europe-west3-a] [REPO_DIR=/path/to/trajectdb] \
+  benchmarks/raw/agy/run_gcp_multinode.sh [--dry-run]
+
+Provisions 3 ephemeral GCP ARM64 VMs, builds and runs the multi-node cluster benchmark,
+and deletes the VMs on exit.
+
+Options:
+  --dry-run   Validate settings and print the planned steps without calling gcloud.
+  -h, --help  Show this help message and exit.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+ZONE="${GCP_ZONE:-europe-west3-a}"
 VMS=(tdb-mn-coord tdb-mn-s0 tdb-mn-s1)
-REPO_DIR="<local-repo-dir>"
-TMP_BIN="/tmp/trajectdb_arm64_mn_bin"
+REPO_DIR="${REPO_DIR:-$DEFAULT_REPO_DIR}"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  PROJECT="${GCP_PROJECT:-<set-GCP_PROJECT>}"
+else
+  : "${GCP_PROJECT:?set GCP_PROJECT}"
+  PROJECT="$GCP_PROJECT"
+  if [[ "$PROJECT" == *"<"* || "$PROJECT" == *">"* ]]; then
+    echo "error: GCP_PROJECT must be a real GCP project ID, not a placeholder: $PROJECT" >&2
+    exit 2
+  fi
+  if ! command -v gcloud >/dev/null 2>&1; then
+    echo "error: gcloud CLI not found in PATH" >&2
+    exit 127
+  fi
+fi
+
+if [[ "$REPO_DIR" == *"<"* || "$REPO_DIR" == *">"* || ! -f "$REPO_DIR/Cargo.toml" ]]; then
+  echo "error: REPO_DIR must point to a trajectdb checkout containing Cargo.toml (got: $REPO_DIR)" >&2
+  exit 2
+fi
+
 SSH_FLAGS=(--project="$PROJECT" --zone="$ZONE" --tunnel-through-iap --quiet)
 SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o ServerAliveInterval=30)
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] project=$PROJECT zone=$ZONE repo_dir=$REPO_DIR vms=(${VMS[*]})"
+  echo "[dry-run] would create 3 c4a-standard-8 VMs via gcloud compute instances create"
+  echo "[dry-run] would upload $REPO_DIR to tdb-mn-coord, build release binaries, distribute to shards, run benchmark, and delete VMs on exit"
+  exit 0
+fi
+
+TMP_BIN="$(mktemp /tmp/trajectdb_arm64_mn_bin.XXXXXX)"
 
 cleanup() {
   echo "=== TEARDOWN: deleting all 3 VMs (${VMS[*]}) in $ZONE ==="

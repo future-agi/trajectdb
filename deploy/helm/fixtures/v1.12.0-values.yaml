@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/future-agi/trajectdb
-  tag: "" # Defaults to Chart.appVersion (1.12.0)
+  tag: "" # Defaults to v<Chart.appVersion> (v1.12.0)
   digest: "" # Recommended for production: pin immutable sha256:...
   pullPolicy: IfNotPresent
 
@@ -14,14 +14,22 @@ serviceAccount:
 
 objectStore:
   primary: true
-  uri: "s3://trajectdb-petabyte-prod"
-  endpoint: "https://s3.us-east-1.amazonaws.com"
+  # Timed object-store publication interval in ms when objectStore.primary=true (default: 1000, 0 disables).
+  # Each publishing flush rotates a WAL segment into wal_archive/; see docs/operations/backup-restore-pitr.md.
+  publishIntervalMs: 1000
+  # Set to your own bucket, for example `--set objectStore.uri=s3://BUCKET` or `gs://BUCKET`.
+  # The placeholder below is not a valid bucket name.
+  uri: "s3://<your-bucket>"
+  endpoint: ""
   region: "us-east-1"
   prefixRoot: "cluster-v3"
   # Set true when using AWS EKS IRSA (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN auto-injected)
   useIrsa: false
   # Secret containing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY when useIrsa=false
   credentialsSecret: "trajectdb-s3-creds"
+  # Optional Secret with a `ca.crt` key for a private object-store CA (MinIO, Ceph RGW, S3 gateway).
+  # Mounted read-only on shard, reader, compactor, gc and pg-mirror pods; sets TRAJECTDB_S3_CA_CERT.
+  caSecret: ""
 
 tls:
   enabled: true
@@ -32,9 +40,32 @@ tls:
     enabled: false
     caSecret: "trajectdb-public-client-ca"
 
-# Dedicated internal mTLS CA/certs for Coordinator <-> Shard traffic (isolated from public & Raft CAs)
+# Local-dev-only escape hatch: when true (and tls.enabled=false), passes `--allow-insecure-bind`
+# so pods can bind 0.0.0.0 without TLS/auth on isolated Kind/Minikube clusters. NEVER enable in prod.
+allowInsecureBind: false
+
+# Dedicated internal mTLS CA/certs for Coordinator <-> Shard & Multi-Raft traffic (isolated from public & Raft CAs).
+# Default mounts `existingSecret` (`trajectdb-mesh-tls`) containing `ca.crt` + per-pod leaf certs
+# (`<pod-name>.crt`, `<pod-name>.key`) where each shard cert carries ONLY that pod's exact FQDN SAN.
+# For stricter per-pod private key isolation, set `meshTls.csi.enabled=true` (requires `cert-manager-csi-driver`).
+# When `tls.enabled=true` and `multiRaft.enabled=true`, Helm enforces `meshTls.perPodCerts=true` and
+# dedicated non-empty role Secrets distinct from `existingSecret` so non-peer pods can never authenticate as Raft peers.
 meshTls:
   existingSecret: "trajectdb-mesh-tls"
+  perPodCerts: true
+  # Opt-in ephemeral per-pod CSI certificate volume so no shard pod mounts another shard's private key
+  # (enable only on clusters with `cert-manager-csi-driver` installed).
+  csi:
+    enabled: false
+    driver: "csi.cert-manager.io"
+    issuerName: "" # Defaults to "<release>-mesh-ca"
+    issuerKind: "Issuer"
+    issuerGroup: "cert-manager.io"
+    extraVolumeAttributes: {}
+  # Dedicated role-scoped client Secrets so non-peer pods never hold a shard peer identity:
+  coordinatorSecret: "trajectdb-coordinator-mesh-tls"
+  readersSecret: "trajectdb-readers-mesh-tls"
+  backupVerifySecret: "trajectdb-backup-mesh-tls"
 
 auth:
   enabled: true
@@ -79,10 +110,18 @@ pgwire:
 
 shards:
   replicas: 3
+  # StatefulSet podManagementPolicy ("Parallel" or "OrderedReady"). Default "Parallel", also with multiRaft.enabled=true.
+  # Kubernetes rejects changes to this field on an existing StatefulSet, so an upgrade must keep the live value:
+  # if `kubectl get statefulset <release>-shard -o jsonpath="{.spec.podManagementPolicy}"` prints OrderedReady, set OrderedReady here.
+  # Choose OrderedReady on fresh installs only.
+  podManagementPolicy: "Parallel"
   storageClassName: "fast-nvme"
   storageSize: "200Gi"
   terminationGracePeriodSeconds: 120
   minAvailable: 2
+  startupProbe:
+    periodSeconds: 5
+    failureThreshold: 60
   resources:
     requests:
       cpu: "4"
@@ -101,6 +140,11 @@ coordinator:
     minReplicas: 2
     maxReplicas: 20
     targetCPUUtilizationPercentage: 70
+  # Only used with raft.enabled=false. Live rebalance keeps its state in --state-dir; without a
+  # persistent volume the coordinator refuses rebalance, because /tmp is an emptyDir lost on pod
+  # replacement. Set an existing ReadWriteOnce PVC (with coordinator.replicas=1) to allow it.
+  stateDir:
+    existingClaim: ""
   resources:
     requests:
       cpu: "2"
@@ -186,6 +230,9 @@ readers:
   readRoutingPolicy: "prefer_readers"
   syncIntervalSecs: 5
   terminationGracePeriodSeconds: 60
+  startupProbe:
+    periodSeconds: 5
+    failureThreshold: 60
   nvmeCache:
     enabled: true
     sizeLimit: "50Gi"
@@ -205,7 +252,8 @@ readers:
     maxReplicas: 24
     targetCPUUtilizationPercentage: 70
     targetMemoryUtilizationPercentage: 80
-    # Opt-in custom Pods QPS metric (requires Prometheus Adapter / custom.metrics.k8s.io).
+    # Opt-in derived Pods QPS metric (custom.metrics.k8s.io). Install the Prometheus Adapter rule in
+    # docs/operations/monitoring-and-alerts.md ("Reader query rate") first.
     customQpsMetric:
       enabled: false
       metricName: "trajectdb_queries_per_second"
@@ -232,14 +280,20 @@ monitoring:
   prometheusRule:
     enabled: false
     additionalLabels: {}
-    runbookBaseUrl: "https://docs.futureagi.com/trajectdb/runbooks"
+    runbookBaseUrl: "https://future-agi.github.io/trajectdb/operations/alerts"
     thresholds:
       shardSkewRatio: 1.8
       columnCacheMinHitRatio: 0.70
+      # TrajectDbCompactorStalled fires when a compactor prefix has finished no error-free
+      # cycle for this many seconds since its worker started or last succeeded.
+      compactorStallSecs: 900
 
-# Scheduled PITR backup + BLAKE3 verification CronJob (`templates/backup-verify-cronjob.yaml`).
+# Verify-only backup drill CronJob (`templates/backup-verify-cronjob.yaml`). Each run takes an online
+# backup of each shard, checks it with `trajectdb verify-backup` (BLAKE3), then DELETES it. It keeps
+# no backup and is not a backup schedule; see docs/operations/backup-restore-pitr.md for retained backups.
 # Opt-in: requires `sharedBackupClaimName` (a ReadWriteMany PVC mounted at `/scratch` on BOTH
 # shard pods and the backup-verify CronJob so backups work with `readOnlyRootFilesystem: true`).
+# Requires auth.enabled. Enabling this sets each shard's --copy-allowed-dir to /scratch/<pod-name>.
 backupVerify:
   enabled: false
   schedule: "0 */6 * * *"
@@ -255,3 +309,88 @@ backupVerify:
     limits:
       cpu: "2"
       memory: "4Gi"
+
+# Native pure-Rust PostgreSQL Logical Replication (`pgoutput`) CDC Mirror
+# (`templates/pg-mirror-deployment.yaml`). Opt-in: replaces PeerDB / Debezium containers for
+# Postgres-owned OLTP tables while keeping Postgres as OLTP source of truth.
+# Always single-replica with `Recreate` strategy so two pods never contend on the same PG slot.
+#
+# pg-mirror is part of the 1.12.0 release, but a package built before it was added can report the
+# same version. Before enabling it, check `pg-mirror --help` on the image selected with
+# `image.tag` or `image.digest`. The checkpoint in
+# `/var/run/trajectdb` lives on `emptyDir`, so a replacement Pod loses it. Set `objectStore.uri`
+# in production so the mirror can restore the remote copy. That copy can lag the acknowledged
+# LSN. Compare its position with the slot's `confirmed_flush_lsn` before resuming.
+pgMirror:
+  enabled: false
+  slotName: "trajectdb_pg_mirror"
+  publicationName: "trajectdb_pub"
+  # Comma-separated schema.table allowlist (empty = all tables in publication).
+  tables: ""
+  # Optional destination table name prefix in TrajectDB (empty = no prefix).
+  targetPrefix: ""
+  # Optional TrajectDB target database name forwarded via `X-ClickHouse-Database` (empty = default).
+  targetDatabase: ""
+  compatColumns: "peerdb"
+  autoCreatePublication: false
+  ignoreTruncate: false
+  # Fail closed if the checkpoint file is missing while the PG slot still exists (default: false).
+  allowRebootstrapOnMissingCheckpoint: false
+  # pgoutput protocol version (1..4), streaming large TXs, 2PC, and parallel CTID snapshots.
+  pgoutputProtoVersion: 1
+  pgoutputStreaming: false
+  pgoutputTwoPhase: false
+  publishViaPartitionRoot: false
+  snapshotParallelism: 1
+  # Row poison-pill policy: "fail-closed" or "dead-letter".
+  errorPolicy: "fail-closed"
+  dlqTable: "pg_cdc_dlq"
+  # Optional comma-separated schema.table=dest_table route overrides.
+  tableRouteOverrides: ""
+  # PostgreSQL TLS mode (`disable|prefer|require|verify-ca|verify-full`).
+  # NOTE: `require`, `verify-ca`, `verify-full` (and `prefer` when PG offers TLS `'S'`) ALL enforce
+  # full WebPKI CA + hostname verification (`verify-full`) via `rustls`. Provide `pgCaSecret` for
+  # private/Cloud SQL/RDS CAs and `pgTlsServerName` if connecting by IP/tunnel.
+  pgTlsMode: "require"
+  # Optional K8s Secret containing a `ca.crt` key for external PostgreSQL TLS verification (e.g. Cloud SQL / RDS CA).
+  pgCaSecret: ""
+  # Optional TLS SNI hostname override for external PostgreSQL connections.
+  pgTlsServerName: ""
+  # Optional K8s Secret for Coordinator HTTPS verification; MUST contain a `ca.crt` key
+  # (defaults to `tls.existingSecret` when `tls.enabled=true` — set this explicitly if
+  # `tls.existingSecret` only contains `tls.crt`/`tls.key` without `ca.crt`).
+  targetCaSecret: ""
+  # Required when `tls.enabled=true` and `tls.clientAuth.enabled=true`: K8s Secret containing `tls.crt` + `tls.key`.
+  targetClientTlsSecret: ""
+  # MUST remain `true` when connecting to the in-cluster Coordinator Service (`*.svc.cluster.local`),
+  # which resolves to cluster-private RFC1918 IP addresses blocked by the default SSRF policy.
+  allowPrivateEndpoints: true
+  flushIntervalMs: 250
+  flushMaxRows: 4096
+  maxTxBufferMb: 64
+  maxTxBufferOps: 250000
+  # Spill uncommitted transactions exceeding this threshold to disk (0 = disable spill).
+  txSpillThresholdMb: 32
+  # Hard disk spill ceiling per transaction in MiB.
+  maxTxSpillMb: 4096
+  maxSlotLagMb: 4096
+  # Use non-negative whole numbers. Null, an empty string and false omit the argument; any other
+  # value fails the render. Explicit 0 disables the feature even if its environment variable
+  # enables it. A positive WAL lag ceiling (MiB) stops the mirror; the slot still retains WAL.
+  maxSlotLagHardAbortMb: null
+  # A positive interval (seconds) enables pg_logical_emit_message heartbeats.
+  heartbeatIntervalSecs: null
+  # Interval in seconds between periodic PostgreSQL StandbyStatusUpdate heartbeats.
+  statusIntervalSecs: 10
+  metricsPort: 8082
+  # REQUIRED when `pgMirror.enabled: true`: existing Kubernetes Secret containing `TRAJECTDB_PG_DSN`
+  # AND `TRAJECTDB_API_KEY` (REQUIRED whenever `auth.enabled: true` on TrajectDB).
+  # Credentials are NEVER stored in plain Helm values.
+  credentialsSecret: ""
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
