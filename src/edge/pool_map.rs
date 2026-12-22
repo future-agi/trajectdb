@@ -21,6 +21,33 @@ impl<K, V> Default for PoolMap<K, V> {
     }
 }
 
+#[inline(never)]
+fn index_slot<K: Eq + Hash>(index: &mut HashMap<K, usize>, key: K, next_slot: usize) -> usize {
+    *index.entry(key).or_insert(next_slot)
+}
+
+#[inline(never)]
+fn index_get<K: Eq + Hash + Borrow<Q>, Q: ?Sized + Eq + Hash>(
+    index: &HashMap<K, usize>,
+    key: &Q,
+) -> Option<usize> {
+    index.get(key).copied()
+}
+
+#[inline(never)]
+fn index_sorted_keys<K: Ord>(index: &HashMap<K, usize>) -> Vec<&K> {
+    let mut keys: Vec<&K> = index.keys().collect();
+    super::heapsort_ord(&mut keys);
+    keys
+}
+
+#[inline(never)]
+fn index_sorted_str_keys(index: &HashMap<String, usize>) -> Vec<&str> {
+    let mut keys: Vec<&str> = index.keys().map(String::as_str).collect();
+    super::heapsort_ord(&mut keys);
+    keys
+}
+
 impl<K: Eq + Hash, V> PoolMap<K, V> {
     pub(super) fn len(&self) -> usize {
         self.rows.len()
@@ -30,12 +57,19 @@ impl<K: Eq + Hash, V> PoolMap<K, V> {
         self.index.keys()
     }
 
+    pub(super) fn sorted_keys(&self) -> Vec<&K>
+    where
+        K: Ord,
+    {
+        index_sorted_keys(&self.index)
+    }
+
     pub(super) fn values(&self) -> std::slice::Iter<'_, V> {
         self.rows.iter()
     }
 
     pub(super) fn insert(&mut self, key: K, value: V) {
-        let slot = *self.index.entry(key).or_insert(self.rows.len());
+        let slot = index_slot(&mut self.index, key, self.rows.len());
         if slot == self.rows.len() {
             self.rows.push(value);
         } else {
@@ -47,7 +81,7 @@ impl<K: Eq + Hash, V> PoolMap<K, V> {
     where
         V: Default,
     {
-        let slot = *self.index.entry(key).or_insert(self.rows.len());
+        let slot = index_slot(&mut self.index, key, self.rows.len());
         if slot == self.rows.len() {
             self.rows.push(V::default());
         }
@@ -58,28 +92,34 @@ impl<K: Eq + Hash, V> PoolMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.rows.get(*self.index.get(key)?)
+        self.rows.get(index_get(&self.index, key)?)
     }
 
     pub(super) fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
     {
-        self.rows.get_mut(*self.index.get(key)?)
+        self.rows.get_mut(index_get(&self.index, key)?)
     }
 
     pub(super) fn contains_key<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
     {
-        self.index.contains_key(key)
+        index_get(&self.index, key).is_some()
+    }
+}
+
+impl<V> PoolMap<String, V> {
+    pub(super) fn sorted_str_keys(&self) -> Vec<&str> {
+        index_sorted_str_keys(&self.index)
     }
 }
 
 impl<K: Eq + Hash + Borrow<Q>, V, Q: ?Sized + Eq + Hash> Index<&Q> for PoolMap<K, V> {
     type Output = V;
     fn index(&self, key: &Q) -> &V {
-        &self.rows[self.index[key]]
+        &self.rows[index_get(&self.index, key).unwrap()]
     }
 }
 
@@ -130,6 +170,8 @@ mod tests {
         assert_eq!(map["document-default"], [99]);
         assert_eq!(map.len(), 2049);
         assert_eq!(map.keys().count(), map.len());
+        assert_eq!(map.sorted_keys().len(), map.len());
+        assert_eq!(map.sorted_str_keys().len(), map.len());
         assert_eq!(map.values().len(), map.len());
         assert_eq!((&map).into_iter().count(), map.len());
         assert!(map.contains_key("document-1"));

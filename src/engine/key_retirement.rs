@@ -231,8 +231,48 @@ impl TrajectDb {
         };
 
         // A durable pending reservation survives failures in any of these
-        // steps. Repeating the two cleanup operations is safe on retry.
+        // steps. Repeating the cleanup operations is safe on retry.
+        // Gate only the flush_table loop on LEVEL_RETIRED_KEY_MAINTENANCE so level-1 SHRED
+        // preserves pre-level-2 behavior; once durable retirement completes (`pending = false`),
+        // mark the key in `custom_tables` unconditionally so the in-memory set matches the
+        // durable ledger across restarts and subsequent level-2 maintenance entries.
+        let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+        );
+        let was_retired = self.is_named_key_retired(&name);
+        struct RetiredKeyRollback<'a> {
+            ct: &'a crate::storage::custom_tables::CustomTableStore,
+            name: &'a str,
+            active: bool,
+        }
+        impl Drop for RetiredKeyRollback<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.ct.unmark_retired_named_key(self.name);
+                }
+            }
+        }
+        let mut rollback = RetiredKeyRollback {
+            ct: &self.custom_tables,
+            name: &name,
+            active: false,
+        };
+        if allow_retired_maintenance && !was_retired {
+            self.custom_tables.mark_retired_named_key(&name);
+            rollback.active = true;
+        }
         self.custom_tables.try_purge_memtables_for_key(&name)?;
+        if allow_retired_maintenance {
+            // Flush affected tables so unencrypted & active-key columns are checkpointed into
+            // `.ctseg` (omitting the shredded column) and custom-table WAL frames are truncated
+            // cleanly.
+            for table_name in &record.affected_tables {
+                match self.custom_tables.flush_table(table_name) {
+                    Ok(()) | Err(DbError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         {
             let db = self
                 .inner
@@ -265,6 +305,8 @@ impl TrajectDb {
             .ok_or_else(|| DbError::Storage("invalid audit receipt for erasure".into()))?;
         record.pending = false;
         self.save_retirement(&guard, &ring, record)?;
+        rollback.active = false;
+        self.custom_tables.mark_retired_named_key(&name);
         Ok(true)
     }
 
@@ -430,10 +472,24 @@ impl TrajectDb {
         let db = TrajectDb::open_inner(config, true)?;
         let (erasures_reapplied, names_reserved) = db.reapply_shredded_key_records(ledger)?;
         for user_id in &history.users {
-            db.delete_user_data(user_id)?;
+            if user_id.is_empty() {
+                db.delete_user_data_legacy_empty()?;
+            } else {
+                db.delete_user_data(user_id)?;
+            }
         }
         for trace_id in &history.traces {
-            db.purge_trace(trace_id)?;
+            if trace_id.is_zero() {
+                db.purge_trace_legacy_zero()?;
+            } else {
+                db.purge_trace(trace_id)?;
+            }
+        }
+        // Flush eval tombstones when a legacy zero-trace purge ran: WAL replay skips zero-trace
+        // `GdprPurgeTrace` records for `dev` parity, so flushing before removing the marker keeps
+        // those tombstones durable across reopen.
+        if history.traces.iter().any(|t| t.is_zero()) {
+            db.flush()?;
         }
         // Removing the marker is the commit point. The re-applied erasures are WAL records that
         // the configured sync mode may not have written to disk yet, and replay restores them
@@ -550,7 +606,39 @@ impl TrajectDb {
             }
             // As SHRED does, purge for every re-applied record, including a pending one whose
             // key is already gone, before the receipt records the memtables as zeroized.
+            let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+            );
+            struct ReapplyRetiredKeyRollback<'a> {
+                ct: &'a crate::storage::custom_tables::CustomTableStore,
+                name: &'a str,
+                active: bool,
+            }
+            impl Drop for ReapplyRetiredKeyRollback<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        self.ct.unmark_retired_named_key(self.name);
+                    }
+                }
+            }
+            let mut rollback = ReapplyRetiredKeyRollback {
+                ct: &self.custom_tables,
+                name: &name,
+                active: false,
+            };
+            if allow_retired_maintenance && !retired_here {
+                self.custom_tables.mark_retired_named_key(&name);
+                rollback.active = true;
+            }
             self.custom_tables.try_purge_memtables_for_key(&name)?;
+            if allow_retired_maintenance {
+                for table_name in &record.affected_tables {
+                    match self.custom_tables.flush_table(table_name) {
+                        Ok(()) | Err(DbError::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             record.memtables_zeroized = true;
             record.query_cache_invalidated = true;
             record.shredded_at_ns = now_unix_nanos();
@@ -572,6 +660,8 @@ impl TrajectDb {
                 .ok_or_else(|| DbError::Storage("invalid audit receipt for erasure".into()))?;
             record.pending = false;
             self.save_retirement(&guard, &ring, record)?;
+            rollback.active = false;
+            self.custom_tables.mark_retired_named_key(&name);
             if has_key {
                 reapplied += 1;
             } else {
@@ -789,6 +879,85 @@ mod tests {
                 db.prove_erasure("sample").unwrap().audit_chain_tip,
                 receipt.audit_chain_tip
             );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A process crash or restart mid-SHRED (after `reserve_and_remove` persisted a `pending = true`
+    /// ledger record and removed the key from the vault, while custom-table WAL frames sealed under
+    /// that key still sit on disk) must reopen cleanly via `wal_replay_retired_named_keys`, keep the
+    /// pending key out of the post-open `retired_named_keys` maintenance set, preserve unencrypted
+    /// columns, and allow retrying `SHRED ENCRYPTION KEY` to finalize the retirement.
+    #[test]
+    fn mid_shred_crash_restart_with_custom_table_wal_reopens_and_completes_shred() {
+        let dir = std::env::temp_dir().join(SpanId::new_random().to_hex());
+        let open = || {
+            let mut config = DbConfig::new(&dir);
+            config.key_ring = Some(KeyRing::new(1, [0x42; 32]));
+            TrajectDb::open(config).unwrap()
+        };
+        {
+            let db = open();
+            db.query("CREATE ENCRYPTION KEY 'pii'").unwrap();
+            db.query(
+                "CREATE TABLE ct_mid_shred (id Int64, label String, secret String ENCRYPTED WITH KEY 'pii') ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO ct_mid_shred VALUES (1, 'alpha', 's1'), (2, 'beta', 's2')")
+                .unwrap();
+            // Simulate a crash right after vault key removal while the pending retirement record is
+            // durable and the unflushed custom-table WAL still contains frames sealed under 'pii'.
+            let guard = db.kms_vault_lock.lock().unwrap();
+            let (ring, _) = db.ensure_named_key_ring().unwrap();
+            let pending = db
+                .reserve_and_remove(&guard, &ring, "pii")
+                .unwrap()
+                .expect("pending reservation created");
+            assert!(pending.pending);
+        }
+        {
+            // Reopen must succeed even though 'pii' is pending and no longer in the vault.
+            let db = open();
+            assert!(
+                !db.is_named_key_retired("pii"),
+                "pending retirement must not report as committed retired"
+            );
+            assert!(
+                !db.custom_tables().is_retired_named_key("pii"),
+                "pending retirement must not enter the post-open retired_named_keys maintenance set"
+            );
+            let visible = db
+                .query("SELECT id, label FROM ct_mid_shred ORDER BY id")
+                .unwrap();
+            assert_eq!(visible.rows.len(), 2);
+            assert_eq!(visible.rows[0][1].as_str(), Some("alpha"));
+            assert_eq!(visible.rows[1][1].as_str(), Some("beta"));
+            assert!(
+                db.query("SELECT secret FROM ct_mid_shred").is_err(),
+                "shredded column must remain unreadable after mid-SHRED reopen"
+            );
+            assert!(matches!(
+                db.prove_erasure("pii"),
+                Err(DbError::InvalidArgument(m)) if m.contains("pending")
+            ));
+
+            // Retrying SHRED completes the pending retirement and flushes affected tables.
+            db.query("SHRED ENCRYPTION KEY 'pii'").unwrap();
+            assert!(db.is_named_key_retired("pii"));
+            assert!(db.custom_tables().is_retired_named_key("pii"));
+            let receipt = db.prove_erasure("pii").unwrap();
+            assert_eq!(receipt.key_version, 1);
+        }
+        {
+            // A subsequent restart sees the committed retirement and keeps unencrypted columns.
+            let db = open();
+            assert!(db.is_named_key_retired("pii"));
+            assert!(db.custom_tables().is_retired_named_key("pii"));
+            let visible = db
+                .query("SELECT id, label FROM ct_mid_shred ORDER BY id")
+                .unwrap();
+            assert_eq!(visible.rows.len(), 2);
+            assert!(db.query("SELECT secret FROM ct_mid_shred").is_err());
         }
         fs::remove_dir_all(dir).unwrap();
     }

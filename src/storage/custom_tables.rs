@@ -815,6 +815,62 @@ fn decrypt_and_validate_string_tiled_hdr(
     Ok((hdr, comp_lens))
 }
 
+thread_local! {
+    static TRACK_NAMED_ENCRYPTED_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SAW_NAMED_ENCRYPTED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that the current query touched an `ENCRYPTED WITH KEY` (named-key encrypted) column.
+/// Used by HTTP query routes to emit `X-TrajectDB-No-Coord-Cache: 1` so coordinators with
+/// `--coord-query-cache` never cache decrypted named-key column plaintext across out-of-band
+/// shard-direct `SHRED ENCRYPTION KEY` operations.
+#[inline]
+pub(crate) fn mark_named_encrypted_col_read() {
+    TRACK_NAMED_ENCRYPTED_READS.with(|depth| {
+        if depth.get() > 0 {
+            SAW_NAMED_ENCRYPTED_READ.with(|saw| saw.set(true));
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn current_named_encrypted_col_tracking() -> bool {
+    TRACK_NAMED_ENCRYPTED_READS.with(|depth| depth.get() > 0)
+}
+
+/// Execute `f` while tracking whether any `ENCRYPTED WITH KEY` column was accessed.
+/// Supports nested scopes cleanly (propagating `true` to outer scopes).
+pub(crate) fn track_named_encrypted_col_reads<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    struct Guard {
+        prev_saw: bool,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TRACK_NAMED_ENCRYPTED_READS.with(|d| d.set(d.get().saturating_sub(1)));
+            if self.prev_saw {
+                SAW_NAMED_ENCRYPTED_READ.with(|s| s.set(true));
+            }
+        }
+    }
+    let prev_saw = SAW_NAMED_ENCRYPTED_READ.with(|s| s.replace(false));
+    TRACK_NAMED_ENCRYPTED_READS.with(|d| d.set(d.get().saturating_add(1)));
+    let _guard = Guard { prev_saw };
+    let out = f();
+    let saw_inner = SAW_NAMED_ENCRYPTED_READ.with(|s| s.get());
+    (out, saw_inner)
+}
+
+fn is_retired_missing_named_key(
+    col: &CustomColDef,
+    key_ring: Option<&KeyRing>,
+    retired_keys: &HashSet<String>,
+) -> bool {
+    let Some(ColumnEncryption::NamedKey(k)) = col.encryption.as_ref() else {
+        return false;
+    };
+    retired_keys.contains(k) && !key_ring.is_some_and(|kr| kr.has_named_key(k).unwrap_or(false))
+}
+
 fn validate_col_encryption_key(col: &CustomColDef, key_ring: Option<&KeyRing>) -> Result<()> {
     let Some(ref enc) = col.encryption else {
         return Ok(());
@@ -829,6 +885,7 @@ fn validate_col_encryption_key(col: &CustomColDef, key_ring: Option<&KeyRing>) -
             }
         }
         ColumnEncryption::NamedKey(k) => {
+            mark_named_encrypted_col_read();
             let has = match key_ring {
                 Some(kr) => kr.has_named_key(k)?,
                 None => false,
@@ -846,6 +903,20 @@ fn validate_col_encryption_key(col: &CustomColDef, key_ring: Option<&KeyRing>) -
 
 fn validate_schema_write_keys(schema: &CustomTableSchema, key_ring: Option<&KeyRing>) -> Result<()> {
     for col in &schema.columns {
+        validate_col_encryption_key(col, key_ring)?;
+    }
+    Ok(())
+}
+
+fn validate_schema_write_keys_for_maintenance(
+    schema: &CustomTableSchema,
+    key_ring: Option<&KeyRing>,
+    retired_keys: &HashSet<String>,
+) -> Result<()> {
+    for col in &schema.columns {
+        if is_retired_missing_named_key(col, key_ring, retired_keys) {
+            continue;
+        }
         validate_col_encryption_key(col, key_ring)?;
     }
     Ok(())
@@ -11076,6 +11147,10 @@ pub struct CustomTableStore {
     remote_prefix: RwLock<Option<String>>,
     mounted_epoch: AtomicU64,
     key_ring: RwLock<Option<KeyRing>>,
+    /// Named encryption keys recorded as retired/shredded in the durable retirement ledger.
+    /// Allows WAL replay, flush, and compaction to omit shredded column payloads while keeping
+    /// non-shredded columns intact and keeping reads of shredded columns failing closed (403).
+    retired_named_keys: RwLock<HashSet<String>>,
     require_master_for_named_keys: std::sync::atomic::AtomicBool,
     /// `true` on a Multi-Raft replica: a compaction run outside a Raft log entry (a migration
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
@@ -11835,6 +11910,31 @@ impl CustomTableStore {
         key_ring: Option<KeyRing>,
         profile: CompressionProfile,
     ) -> Result<Self> {
+        let empty = HashSet::new();
+        Self::open_with_keyring_profile_and_retired_keys(
+            data_dir,
+            key_ring,
+            profile,
+            &empty,
+            HashSet::new(),
+        )
+    }
+
+    /// Open `<data_dir>/custom_tables/` with separate retired-key sets:
+    /// - `wal_replay_retired_named_keys`: every named key in `kms/shredded_keys.tae2` (committed
+    ///   and pending) so WAL replay scrubs columns sealed under a key whose vault slot was already
+    ///   removed (including across a crash mid-SHRED) while still failing closed on missing master
+    ///   keys or un-retired missing named keys.
+    /// - `retired_named_keys`: only durably committed (`!pending`) retired keys retained in memory
+    ///   for post-open maintenance (flush, compaction, writes) so visibility matches the committed
+    ///   ledger deterministically across replicas.
+    pub(crate) fn open_with_keyring_profile_and_retired_keys(
+        data_dir: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+        profile: CompressionProfile,
+        wal_replay_retired_named_keys: &HashSet<String>,
+        retired_named_keys: HashSet<String>,
+    ) -> Result<Self> {
         let root_dir = data_dir.as_ref().join("custom_tables");
         fs::create_dir_all(&root_dir)?;
 
@@ -11935,11 +12035,20 @@ impl CustomTableStore {
 
             // Fail closed on ANY WAL replay error (mid-file corruption, bad opcode, decode error,
             // crypto error, or I/O error): never quarantine `.wal` or drop acknowledged rows (`TRA-40`).
-            let (wal_rows, wal_frames, wal_bytes, wal_raft_steps, wal_raft_ops) =
+            // Columns sealed under a named key recorded in `wal_replay_retired_named_keys` (committed
+            // or pending after vault removal) are scrubbed rather than aborting open, preserving
+            // unencrypted and active-key columns.
+            let (wal_rows, wal_frames, wal_bytes, wal_raft_steps, wal_raft_ops, wal_shredded_cols) =
                 if path_exists_checked(&wal_path)? {
-                    replay_wal_file(&wal_path, &schema.name, &schema, key_ring.as_ref())?
+                    replay_wal_file(
+                        &wal_path,
+                        &schema.name,
+                        &schema,
+                        key_ring.as_ref(),
+                        wal_replay_retired_named_keys,
+                    )?
                 } else {
-                    (Vec::new(), 0, 0, BTreeMap::new(), Vec::new())
+                    (Vec::new(), 0, 0, BTreeMap::new(), Vec::new(), HashSet::new())
                 };
             if table_dir_missing
                 && let Some(reason) =
@@ -12010,6 +12119,9 @@ impl CustomTableStore {
             if !st.memtable.is_empty() && has_master {
                 st.tde_encrypted_memtable = true;
             }
+            if !st.memtable.is_empty() && !wal_shredded_cols.is_empty() {
+                st.shredded_memtable_col_ids = wal_shredded_cols;
+            }
             st.corrupt_segments = corrupt_segments;
             tables.insert(name, st);
         }
@@ -12023,6 +12135,7 @@ impl CustomTableStore {
             remote_prefix: RwLock::new(None),
             mounted_epoch: AtomicU64::new(0),
             key_ring: RwLock::new(key_ring),
+            retired_named_keys: RwLock::new(retired_named_keys),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             catalog_log,
@@ -12646,6 +12759,7 @@ impl CustomTableStore {
             remote_prefix: RwLock::new(Some(clean_prefix)),
             mounted_epoch: AtomicU64::new(epoch),
             key_ring: RwLock::new(key_ring),
+            retired_named_keys: RwLock::new(HashSet::new()),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             tables: ct_registry::Registry::new(tables),
@@ -12972,6 +13086,44 @@ impl CustomTableStore {
             }
             self.block_cache.clear();
         }
+    }
+
+    /// Record a named encryption key as durably retired/shredded so flush, compaction, and
+    /// integrity checks omit columns sealed under it while preserving non-shredded columns.
+    pub(crate) fn mark_retired_named_key(&self, key_name: &str) {
+        if let Ok(mut g) = self.retired_named_keys.write() {
+            g.insert(key_name.to_owned());
+        }
+    }
+
+    /// Remove a speculatively marked named encryption key if a retirement failed before its
+    /// durable completion (`pending = false`) was persisted.
+    pub(crate) fn unmark_retired_named_key(&self, key_name: &str) {
+        if let Ok(mut g) = self.retired_named_keys.write() {
+            g.remove(key_name);
+        }
+    }
+
+    /// Replace the known set of durably retired/shredded named keys (used on remote mount).
+    pub(crate) fn set_retired_named_keys(&self, keys: HashSet<String>) {
+        if let Ok(mut g) = self.retired_named_keys.write() {
+            *g = keys;
+        }
+    }
+
+    fn retired_named_keys_snapshot(&self) -> HashSet<String> {
+        self.retired_named_keys
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_retired_named_key(&self, key_name: &str) -> bool {
+        self.retired_named_keys
+            .read()
+            .map(|g| g.contains(key_name))
+            .unwrap_or(false)
     }
 
     /// Clear buffered values and mark the affected columns as purged.
@@ -13368,6 +13520,36 @@ impl CustomTableStore {
         let mut out: Vec<CustomTableSchema> =
             guard.values().map(|s| s.schema.clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
+    /// name. Used to authorize dictionary reads (source-table ownership and `ON spans` RLS
+    /// column applicability) without re-entering registry locks during DML row mutation.
+    pub fn source_table_meta_snapshot(
+        &self,
+    ) -> Result<HashMap<String, crate::storage::dictionaries::SourceTableMeta>> {
+        let guard = self.tables.read()?;
+        let mut out = HashMap::with_capacity(guard.len());
+        for (name, snap) in guard {
+            let declared_columns_lower = snap
+                .schema
+                .columns
+                .iter()
+                .map(|c| c.name.to_ascii_lowercase())
+                .collect();
+            out.insert(
+                name.to_ascii_lowercase(),
+                crate::storage::dictionaries::SourceTableMeta {
+                    owner_role: snap.schema.owner_role.clone(),
+                    tenant_scope: snap.schema.tenant_scope.clone(),
+                    declared_columns_lower,
+                    allow_extra_columns: snap.schema.allow_extra_columns,
+                    table_uuid: snap.schema.table_uuid.clone(),
+                    created_ns: snap.schema.created_ns,
+                },
+            );
+        }
         Ok(out)
     }
 
@@ -27869,9 +28051,62 @@ impl CustomTableStore {
         }
 
         let kr = self.key_ring_clone();
-        validate_table_read_access(state, None, kr.as_ref())?;
+        let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+        );
+        let retired_keys = if allow_retired_maintenance {
+            self.retired_named_keys_snapshot()
+        } else {
+            HashSet::new()
+        };
+        let retired_col_names: HashSet<String> = state
+            .schema
+            .columns
+            .iter()
+            .filter(|c| is_retired_missing_named_key(c, kr.as_ref(), &retired_keys))
+            .map(|c| c.name.clone())
+            .collect();
+        let required_compact_cols: Option<HashSet<String>> = if retired_col_names.is_empty() {
+            None
+        } else {
+            let retired_low: HashSet<String> = retired_col_names
+                .iter()
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let mut engine_req: HashSet<String> = HashSet::new();
+            collect_lww_required_cols(&state.schema, &mut engine_req);
+            let mut needed_for_engine_or_ttl = engine_req
+                .iter()
+                .any(|c| retired_low.contains(&c.to_ascii_lowercase()));
+            if !needed_for_engine_or_ttl && let Some(ref ttl_expr) = state.schema.ttl {
+                needed_for_engine_or_ttl = expr_mentions_any_ident(ttl_expr, &retired_low);
+            }
+            if !needed_for_engine_or_ttl && let Some(ref part_expr) = state.schema.partition_by {
+                needed_for_engine_or_ttl = expr_mentions_any_ident(part_expr, &retired_low);
+            }
+            if needed_for_engine_or_ttl {
+                None
+            } else {
+                Some(
+                    state
+                        .schema
+                        .columns
+                        .iter()
+                        .filter(|c| !retired_col_names.contains(&c.name))
+                        .map(|c| c.name.clone())
+                        .collect(),
+                )
+            }
+        };
+        validate_table_read_access(state, required_compact_cols.as_ref(), kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
-        let all_rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
+        let all_rows = read_all_rows_evolved_projected_locked(
+            state,
+            required_compact_cols.as_ref(),
+            true,
+            true,
+            kr.as_ref(),
+        )?;
         let rows_read = all_rows.len();
         let rmt_delete_col = match &state.schema.engine {
             CustomTableEngine::ReplacingMergeTree { is_deleted_col, .. } => {
@@ -28041,6 +28276,19 @@ impl CustomTableStore {
         let segs_ref = state.segments.as_slice();
         let files_ref = seg_files.as_slice();
         let kr = self.key_ring_clone();
+        if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+        ) {
+            let retired_keys = self.retired_named_keys_snapshot();
+            if state
+                .schema
+                .columns
+                .iter()
+                .any(|c| is_retired_missing_named_key(c, kr.as_ref(), &retired_keys))
+            {
+                return Ok(false);
+            }
+        }
         if (state.tde_encrypted_memtable || state.segments.iter().any(|s| s.tde_encrypted))
             && !kr.as_ref().is_some_and(|k| k.has_master_key())
         {
@@ -29761,6 +30009,7 @@ impl CustomTableStore {
         let table_scope = ctidx_table_scope(&state.schema);
         let has_master = kr.as_ref().is_some_and(|k| k.has_master_key());
         let master_kr = kr.as_ref().filter(|k| k.has_master_key());
+        let retired_keys = self.retired_named_keys_snapshot();
         for seg in &state.segments {
             reports.push(check_ctseg_file_integrity(
                 &seg.path,
@@ -29768,6 +30017,7 @@ impl CustomTableStore {
                 seg.row_count,
                 &state.schema,
                 kr.as_ref(),
+                &retired_keys,
             ));
             let mut checked_cids: HashSet<u32> = HashSet::new();
             for spec in &text_specs {
@@ -29847,6 +30097,7 @@ impl CustomTableStore {
                 table,
                 &state.schema,
                 kr.as_ref(),
+                &retired_keys,
             ));
         }
 
@@ -30006,10 +30257,23 @@ impl CustomTableStore {
     /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`],
     /// writing rows directly into compressed `.ctseg` segments on disk.
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _ = self.import_state_bytes_with_id_remap(bytes)?;
+        Ok(())
+    }
+
+    /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`], returning a map
+    /// from each imported table's previous source identity (`table_uuid` or `legacy:<created_ns>`)
+    /// to its newly assigned `table_uuid` so dictionary source bindings stay valid across snapshot
+    /// installs without weakening `DROP TABLE` + `CREATE TABLE` invalidation.
+    pub fn import_state_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+    ) -> Result<HashMap<String, String>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         type ImportedTableState = (CustomTableSchema, u64, Vec<StoredRow>, Vec<(String, usize)>);
         let mut imported: Vec<ImportedTableState> = Vec::new();
+        let mut id_remap: HashMap<String, String> = HashMap::new();
         if let Some(arr) = parsed.get("tables").and_then(|x| x.as_array()) {
             for item in arr {
                 let schema_val = item
@@ -30018,8 +30282,18 @@ impl CustomTableStore {
                 let mut schema = CustomTableSchema::from_json(schema_val)?;
                 validate_identifier(&schema.name)?;
                 schema.ensure_col_ids();
+                let old_id = if !schema.table_uuid.is_empty() {
+                    Some(schema.table_uuid.clone())
+                } else if schema.created_ns > 0 {
+                    Some(format!("legacy:{}", schema.created_ns))
+                } else {
+                    None
+                };
                 // Fresh UUID on snapshot import since imported segments start at seg_id = 1.
                 schema.table_uuid = generate_table_uuid();
+                if let Some(old) = old_id {
+                    id_remap.insert(old, schema.table_uuid.clone());
+                }
                 let mut next_seq = item.get("next_seq").and_then(|x| x.as_u64()).unwrap_or(1);
                 let mut rows = Vec::new();
                 if let Some(rarr) = item.get("rows").and_then(|x| x.as_array()) {
@@ -30096,7 +30370,7 @@ impl CustomTableStore {
         *guard = new_tables;
         self.block_cache.clear();
         self.persist_catalog_locked(&guard)?;
-        Ok(())
+        Ok(id_remap)
     }
 
     /// Stream the custom-table store as JSON chunks for Multi-Raft Snapshot v2, so the leader
@@ -30336,12 +30610,23 @@ impl CustomTableStore {
     /// Incrementally import a single bounded custom-table snapshot chunk produced by
     /// [`Self::stream_snapshot_chunks`] without holding the full table store in RAM.
     pub fn import_snapshot_chunk_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _ = self.import_snapshot_chunk_bytes_with_id_remap(bytes)?;
+        Ok(())
+    }
+
+    /// Variant of [`Self::import_snapshot_chunk_bytes`] that returns the
+    /// `old_identity -> new_table_uuid` map when the chunk is a reset chunk carrying schemas.
+    pub fn import_snapshot_chunk_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Option<HashMap<String, String>>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         let is_reset = parsed
             .get("reset")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let mut id_remap: Option<HashMap<String, String>> = None;
         // Only a reset chunk replaces every table, so only it may clear the holds that guard a
         // missing directory (`clear_missing_dir_holds_for_reset`). Any other chunk is refused
         // while a table is held.
@@ -30368,6 +30653,7 @@ impl CustomTableStore {
                 .ok_or_else(|| {
                     DbError::Corruption("snapshot reset chunk missing schemas array".into())
                 })?;
+            let mut remap = HashMap::new();
             for item in arr {
                 let schema_val = item.get("schema").ok_or_else(|| {
                     DbError::Corruption("snapshot chunk schema entry missing schema".into())
@@ -30375,7 +30661,17 @@ impl CustomTableStore {
                 let mut schema = CustomTableSchema::from_json(schema_val)?;
                 validate_identifier(&schema.name)?;
                 schema.ensure_col_ids();
+                let old_id = if !schema.table_uuid.is_empty() {
+                    Some(schema.table_uuid.clone())
+                } else if schema.created_ns > 0 {
+                    Some(format!("legacy:{}", schema.created_ns))
+                } else {
+                    None
+                };
                 schema.table_uuid = generate_table_uuid();
+                if let Some(old) = old_id {
+                    remap.insert(old, schema.table_uuid.clone());
+                }
                 let next_seq = item
                     .get("next_seq")
                     .and_then(|x| x.as_u64())
@@ -30384,6 +30680,7 @@ impl CustomTableStore {
                 let applied_op_ids = Self::decode_applied_op_ids_json(item);
                 new_schemas.push((schema, next_seq, applied_op_ids));
             }
+            id_remap = Some(remap);
             let mut guard = self
                 .tables
                 .write()
@@ -30516,7 +30813,7 @@ impl CustomTableStore {
             state.clean_deduped = clean_snap;
             self.block_cache.clear();
         }
-        Ok(())
+        Ok(id_remap)
     }
 
     // -------------------------------------------------------------------------
@@ -30546,13 +30843,32 @@ impl CustomTableStore {
         if state.memtable.is_empty() {
             return Ok(());
         }
-        if !state.shredded_memtable_col_ids.is_empty() {
-            return Err(DbError::Corruption(format!(
-                "cannot flush memtable for table '{}': contains cryptographically shredded column data",
-                state.schema.name
-            )));
-        }
         let kr = self.key_ring_clone();
+        let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+        );
+        let retired_keys = if allow_retired_maintenance {
+            self.retired_named_keys_snapshot()
+        } else {
+            HashSet::new()
+        };
+        if !state.shredded_memtable_col_ids.is_empty() {
+            let has_unretired_purge = !allow_retired_maintenance
+                || state.shredded_memtable_col_ids.iter().any(|cid| {
+                    !state
+                        .schema
+                        .columns
+                        .iter()
+                        .find(|c| c.col_id == *cid)
+                        .is_some_and(|c| is_retired_missing_named_key(c, kr.as_ref(), &retired_keys))
+                });
+            if has_unretired_purge {
+                return Err(DbError::Corruption(format!(
+                    "cannot flush memtable for table '{}': contains cryptographically shredded column data",
+                    state.schema.name
+                )));
+            }
+        }
         if (state.tde_encrypted_memtable || state.segments.iter().any(|s| s.tde_encrypted))
             && !kr.as_ref().is_some_and(|k| k.has_master_key())
         {
@@ -30561,7 +30877,7 @@ impl CustomTableStore {
                 state.schema.name
             )));
         }
-        validate_schema_write_keys(&state.schema, kr.as_ref())?;
+        validate_schema_write_keys_for_maintenance(&state.schema, kr.as_ref(), &retired_keys)?;
         let table_dir = self.table_dir(table);
         fs::create_dir_all(&table_dir)?;
 
@@ -30608,7 +30924,7 @@ impl CustomTableStore {
                     let seg_id = next_seg_id;
                     next_seg_id = next_seg_id.saturating_add(1);
                     let seg_path = ctseg_path_in(&table_dir, seg_id);
-                    let meta = match write_ctseg_file_with_profile(
+                    let meta = match write_ctseg_file_with_profile_and_retired_keys(
                         &seg_path,
                         seg_id,
                         &state.schema,
@@ -30616,6 +30932,7 @@ impl CustomTableStore {
                         chunk_next_seq,
                         kr.as_ref(),
                         self.compression_profile(),
+                        &retired_keys,
                     ) {
                         Ok(m) => m,
                         Err(err) => {
@@ -30650,7 +30967,7 @@ impl CustomTableStore {
                 let seg_id = next_seg_id;
                 next_seg_id = next_seg_id.saturating_add(1);
                 let seg_path = ctseg_path_in(&table_dir, seg_id);
-                let meta = match write_ctseg_file_with_profile(
+                let meta = match write_ctseg_file_with_profile_and_retired_keys(
                     &seg_path,
                     seg_id,
                     &state.schema,
@@ -30658,6 +30975,7 @@ impl CustomTableStore {
                     chunk_next_seq,
                     kr.as_ref(),
                     self.compression_profile(),
+                    &retired_keys,
                 ) {
                     Ok(m) => m,
                     Err(err) => {
@@ -30836,8 +31154,15 @@ impl CustomTableStore {
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
         let kr = self.key_ring_clone();
+        let retired_keys = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+        ) {
+            self.retired_named_keys_snapshot()
+        } else {
+            HashSet::new()
+        };
         if !rows.is_empty() {
-            validate_schema_write_keys(&state.schema, kr.as_ref())?;
+            validate_schema_write_keys_for_maintenance(&state.schema, kr.as_ref(), &retired_keys)?;
         }
         let table_dir = table_dir.to_path_buf();
         fs::create_dir_all(&table_dir)?;
@@ -30878,7 +31203,7 @@ impl CustomTableStore {
                         let seg_id = next_seg_id;
                         next_seg_id = next_seg_id.saturating_add(1);
                         let seg_path = ctseg_path_in(&table_dir, seg_id);
-                        let meta = match write_ctseg_file_with_profile(
+                        let meta = match write_ctseg_file_with_profile_and_retired_keys(
                             &seg_path,
                             seg_id,
                             &state.schema,
@@ -30886,6 +31211,7 @@ impl CustomTableStore {
                             state.next_seq,
                             kr.as_ref(),
                             self.compression_profile(),
+                            &retired_keys,
                         ) {
                             Ok(m) => m,
                             Err(err) => {
@@ -30908,7 +31234,7 @@ impl CustomTableStore {
                     let seg_id = next_seg_id;
                     next_seg_id = next_seg_id.saturating_add(1);
                     let seg_path = ctseg_path_in(&table_dir, seg_id);
-                    let meta = match write_ctseg_file_with_profile(
+                    let meta = match write_ctseg_file_with_profile_and_retired_keys(
                         &seg_path,
                         seg_id,
                         &state.schema,
@@ -30916,6 +31242,7 @@ impl CustomTableStore {
                         state.next_seq,
                         kr.as_ref(),
                         self.compression_profile(),
+                        &retired_keys,
                     ) {
                         Ok(m) => m,
                         Err(err) => {
@@ -42506,7 +42833,30 @@ fn write_ctseg_file_with_profile(
     key_ring: Option<&KeyRing>,
     profile: CompressionProfile,
 ) -> Result<CtsegMeta> {
-    validate_schema_write_keys(schema, key_ring)?;
+    write_ctseg_file_with_profile_and_retired_keys(
+        path,
+        seg_id,
+        schema,
+        rows,
+        next_write_seq,
+        key_ring,
+        profile,
+        &HashSet::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_ctseg_file_with_profile_and_retired_keys(
+    path: &Path,
+    seg_id: u64,
+    schema: &CustomTableSchema,
+    rows: &[StoredRow],
+    next_write_seq: u64,
+    key_ring: Option<&KeyRing>,
+    profile: CompressionProfile,
+    retired_keys: &HashSet<String>,
+) -> Result<CtsegMeta> {
+    validate_schema_write_keys_for_maintenance(schema, key_ring, retired_keys)?;
     let has_master_key = key_ring.is_some_and(|kr| kr.has_master_key());
     let row_count = rows.len() as u64;
     let rows_len_u32 = u32::try_from(rows.len()).map_err(|_| {
@@ -42640,7 +42990,9 @@ fn write_ctseg_file_with_profile(
         .columns
         .iter()
         .enumerate()
-        .filter(|(_, c)| !is_shreddable_json(c))
+        .filter(|(_, c)| {
+            !is_shreddable_json(c) && !is_retired_missing_named_key(c, key_ring, retired_keys)
+        })
         .map(|(i, _)| i)
         .collect();
     if rows.len() >= 1_024 && non_shred_indices.len() >= 2 {
@@ -99285,6 +99637,27 @@ fn resolve_needed_col_set(
     })
 }
 
+fn expr_mentions_any_ident(expr: &str, idents_low: &HashSet<String>) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if idents_low.contains(&expr[start..i].to_ascii_lowercase()) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn collect_lww_required_cols(schema: &CustomTableSchema, set: &mut HashSet<String>) {
     match &schema.engine {
         CustomTableEngine::ReplacingMergeTree {
@@ -101476,6 +101849,24 @@ fn read_segment_rows_evolved(
     need_write_seq: bool,
     key_ring: Option<&KeyRing>,
 ) -> Result<Vec<StoredRow>> {
+    read_segment_rows_evolved_with_extra(
+        seg,
+        schema,
+        required_names,
+        false,
+        need_write_seq,
+        key_ring,
+    )
+}
+
+fn read_segment_rows_evolved_with_extra(
+    seg: &CtsegMeta,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    preserve_extra_columns: bool,
+    need_write_seq: bool,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<StoredRow>> {
     let row_count = seg.row_count as usize;
     if row_count == 0 {
         return Ok(Vec::new());
@@ -101514,15 +101905,19 @@ fn read_segment_rows_evolved(
     }
 
     if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
-        match required_names {
-            None => {
-                if schema.allow_extra_columns {
-                    need_extra = true;
+        if preserve_extra_columns && schema.allow_extra_columns {
+            need_extra = true;
+        } else {
+            match required_names {
+                None => {
+                    if schema.allow_extra_columns {
+                        need_extra = true;
+                    }
                 }
-            }
-            Some(req) => {
-                if req.iter().any(|name| !declared_names.contains(name.as_str())) {
-                    need_extra = true;
+                Some(req) => {
+                    if req.iter().any(|name| !declared_names.contains(name.as_str())) {
+                        need_extra = true;
+                    }
                 }
             }
         }
@@ -101638,7 +102033,8 @@ fn read_segment_rows_evolved(
                 if declared_names.contains(k.as_str()) {
                     continue;
                 }
-                if let Some(req) = required_names
+                if !preserve_extra_columns
+                    && let Some(req) = required_names
                     && !req.contains(&k)
                 {
                     continue;
@@ -101660,6 +102056,15 @@ fn materialize_memtable_row(
     mr: &StoredRow,
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
+) -> StoredRow {
+    materialize_memtable_row_with_extra(mr, schema, required_names, false)
+}
+
+fn materialize_memtable_row_with_extra(
+    mr: &StoredRow,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    preserve_extra_columns: bool,
 ) -> StoredRow {
     if required_names.is_none() && schema.col_cleared_before_seq.is_empty() {
         return mr.clone();
@@ -101689,7 +102094,8 @@ fn materialize_memtable_row(
             if declared_names.contains(k.as_str()) {
                 continue;
             }
-            if let Some(req) = required_names
+            if !preserve_extra_columns
+                && let Some(req) = required_names
                 && !req.contains(k)
             {
                 continue;
@@ -101716,18 +102122,34 @@ fn read_all_rows_evolved_locked(
     need_write_seq: bool,
     key_ring: Option<&KeyRing>,
 ) -> Result<Vec<StoredRow>> {
+    read_all_rows_evolved_projected_locked(state, None, false, need_write_seq, key_ring)
+}
+
+fn read_all_rows_evolved_projected_locked(
+    state: &TableState,
+    required_names: Option<&HashSet<String>>,
+    preserve_extra_columns: bool,
+    need_write_seq: bool,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<StoredRow>> {
     let mut combined = Vec::with_capacity(state.total_row_count());
     for seg in &state.segments {
-        combined.extend(read_segment_rows_evolved(
+        combined.extend(read_segment_rows_evolved_with_extra(
             seg,
             &state.schema,
-            None,
+            required_names,
+            preserve_extra_columns,
             need_write_seq,
             key_ring,
         )?);
     }
     for mr in &state.memtable {
-        combined.push(materialize_memtable_row(mr, &state.schema, None));
+        combined.push(materialize_memtable_row_with_extra(
+            mr,
+            &state.schema,
+            required_names,
+            preserve_extra_columns,
+        ));
     }
     Ok(combined)
 }
@@ -102754,6 +103176,7 @@ fn check_ctseg_file_integrity(
     expected_rows: u64,
     schema: &CustomTableSchema,
     key_ring: Option<&KeyRing>,
+    retired_keys: &HashSet<String>,
 ) -> TableCheckPartReport {
     let part_name = path
         .file_name()
@@ -102954,6 +103377,16 @@ fn check_ctseg_file_integrity(
             // Column was dropped via `ALTER TABLE ... DROP COLUMN`: block CRC32C is verified
             // above, and decryption is skipped because the column's schema & named key metadata
             // are no longer active.
+            continue;
+        }
+        if schema
+            .columns
+            .iter()
+            .find(|c| c.col_id == entry.col_id)
+            .is_some_and(|c| is_retired_missing_named_key(c, key_ring, retired_keys))
+        {
+            // Column's named encryption key was durably retired/shredded: block CRC32C is
+            // verified above and decryption is skipped.
             continue;
         }
         let raw = match decompress_ctseg_block_with_crypto(
@@ -103168,6 +103601,7 @@ fn check_wal_file_integrity(
     table: &str,
     schema: &CustomTableSchema,
     key_ring: Option<&KeyRing>,
+    retired_keys: &HashSet<String>,
 ) -> TableCheckPartReport {
     let part_name = format!("{table}.wal");
     let data = match fs::read(path) {
@@ -103256,8 +103690,16 @@ fn check_wal_file_integrity(
             op,
             WAL_OP_INSERT_BATCH | WAL_OP_INSERT_BATCH_AEAD | WAL_OP_INSERT_BATCH_SEALED_COLS
         ) {
-            match decode_wal_frame_rows(op, payload, frame_start, table, schema, key_ring) {
-                Ok((decoded, _, _)) => rows += decoded.len() as u64,
+            match decode_wal_frame_rows(
+                op,
+                payload,
+                frame_start,
+                table,
+                schema,
+                key_ring,
+                retired_keys,
+            ) {
+                Ok((decoded, _, _, _)) => rows += decoded.len() as u64,
                 Err(err) => {
                     return TableCheckPartReport {
                         part_name,
@@ -103823,10 +104265,12 @@ fn decode_wal_frame_rows(
     table_name: &str,
     schema: &CustomTableSchema,
     key_ring: Option<&KeyRing>,
+    retired_named_keys: &HashSet<String>,
 ) -> Result<(
     Vec<StoredRow>,
     Option<(u32, u64, u32)>,
     Option<(String, usize)>,
+    HashSet<u32>,
 )> {
     let has_master = key_ring.is_some_and(|k| k.has_master_key());
     let has_db_key_cols = schema
@@ -103912,6 +104356,7 @@ fn decode_wal_frame_rows(
     });
 
     let mut out = Vec::with_capacity(arr.len());
+    let mut shredded_col_ids: HashSet<u32> = HashSet::new();
     for item in arr {
         let mut sr = StoredRow::from_json(item)?;
         if !named_cols.is_empty() {
@@ -103951,6 +104396,14 @@ fn decode_wal_frame_rows(
                         "missing ct field in WAL envelope for ENCRYPTED column '{col_name}'"
                     ))
                 })?;
+                if retired_named_keys.contains(key_name) && !kr.has_named_key(key_name)? {
+                    if let Some(mut old_val) = row_data.remove(col_name) {
+                        zeroize_json_value(&mut old_val);
+                    }
+                    shredded_col_ids.insert(col_id);
+                    changed = true;
+                    continue;
+                }
                 let ct = base64_decode(ct_b64)?;
                 let aad = wal_named_col_aad(table_name, col_id, sr.write_seq, key_name);
                 let pt = kr.decrypt_named(key_name, &aad, &ct)?;
@@ -103966,7 +104419,7 @@ fn decode_wal_frame_rows(
         }
         out.push(sr);
     }
-    Ok((out, raft_step, raft_op))
+    Ok((out, raft_step, raft_op, shredded_col_ids))
 }
 
 const MAX_CUSTOM_WAL_FRAME_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
@@ -104102,12 +104555,14 @@ fn replay_wal_file(
     table_name: &str,
     schema: &CustomTableSchema,
     key_ring: Option<&KeyRing>,
+    retired_named_keys: &HashSet<String>,
 ) -> Result<(
     Vec<StoredRow>,
     usize,
     u64,
     BTreeMap<u32, (u64, u32)>,
     Vec<(String, usize)>,
+    HashSet<u32>,
 )> {
     let raw = fs::read(path)?;
     let file_len = raw.len();
@@ -104117,7 +104572,14 @@ fn replay_wal_file(
             path.display()
         );
         init_wal_file(path)?;
-        return Ok((Vec::new(), 0, WAL_HEADER_LEN as u64, BTreeMap::new(), Vec::new()));
+        return Ok((
+            Vec::new(),
+            0,
+            WAL_HEADER_LEN as u64,
+            BTreeMap::new(),
+            Vec::new(),
+            HashSet::new(),
+        ));
     }
     if file_len < WAL_HEADER_LEN {
         if raw.iter().all(|&b| b == 0) {
@@ -104126,7 +104588,14 @@ fn replay_wal_file(
                 path.display()
             );
             init_wal_file(path)?;
-            return Ok((Vec::new(), 0, WAL_HEADER_LEN as u64, BTreeMap::new(), Vec::new()));
+            return Ok((
+                Vec::new(),
+                0,
+                WAL_HEADER_LEN as u64,
+                BTreeMap::new(),
+                Vec::new(),
+                HashSet::new(),
+            ));
         }
         return Err(DbError::Corruption(format!(
             "custom table WAL '{}' has truncated/corrupt header ({file_len} < {WAL_HEADER_LEN} bytes)",
@@ -104151,6 +104620,7 @@ fn replay_wal_file(
     let mut valid_offset = WAL_HEADER_LEN;
     let mut raft_steps: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
     let mut raft_ops: Vec<(String, usize)> = Vec::new();
+    let mut shredded_col_ids: HashSet<u32> = HashSet::new();
 
     while valid_offset < file_len {
         let rem = &raw[valid_offset..];
@@ -104221,15 +104691,17 @@ fn replay_wal_file(
                 path.display()
             )));
         }
-        let (decoded, frame_raft, frame_op) = decode_wal_frame_rows(
+        let (decoded, frame_raft, frame_op, frame_shredded) = decode_wal_frame_rows(
             op,
             payload,
             valid_offset as u64,
             table_name,
             schema,
             key_ring,
+            retired_named_keys,
         )?;
         rows.extend(decoded);
+        shredded_col_ids.extend(frame_shredded);
         if let Some((sid, ridx, step)) = frame_raft {
             raft_steps
                 .entry(sid)
@@ -104247,7 +104719,7 @@ fn replay_wal_file(
         frames += 1;
     }
 
-    Ok((rows, frames, valid_offset as u64, raft_steps, raft_ops))
+    Ok((rows, frames, valid_offset as u64, raft_steps, raft_ops, shredded_col_ids))
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<()> {
@@ -104451,7 +104923,13 @@ pub(crate) fn scrub_custom_tables_dir(
             if let Some(table_name) = fname.strip_suffix(".wal")
                 && let Some(schema) = schemas_by_table.get(table_name)
             {
-                let rep = check_wal_file_integrity(&path, table_name, schema, key_ring);
+                let rep = check_wal_file_integrity(
+                    &path,
+                    table_name,
+                    schema,
+                    key_ring,
+                    &HashSet::new(),
+                );
                 if !rep.passed {
                     corruptions_found.push(format!("custom_tables/{fname}: {}", rep.message));
                 }
@@ -104520,7 +104998,14 @@ pub(crate) fn scrub_custom_tables_dir(
             }
             *segments_checked += 1;
             if let Some(schema) = schema_opt {
-                let rep = check_ctseg_file_integrity(&seg_path, seg_id, 0, schema, key_ring);
+                let rep = check_ctseg_file_integrity(
+                    &seg_path,
+                    seg_id,
+                    0,
+                    schema,
+                    key_ring,
+                    &HashSet::new(),
+                );
                 if !rep.passed {
                     corruptions_found.push(format!(
                         "custom_tables/{table_name}/{}: {}",
@@ -115156,8 +115641,14 @@ mod tests {
             None,
         )
         .unwrap();
-        let (_, _, _, wal_steps, _) =
-            replay_wal_file(&wal_path, "old_wal", &schema("old_wal"), None).unwrap();
+        let (_, _, _, wal_steps, _, _) = replay_wal_file(
+            &wal_path,
+            "old_wal",
+            &schema("old_wal"),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(
             wal_steps.get(&0),
             Some(&(41, u32::MAX)),

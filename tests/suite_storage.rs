@@ -196,6 +196,8 @@ mod frontier_lab_hardening;
 mod frontier_v2_production_e2e;
 #[path = "frontier_v3_holistic_e2e.rs"]
 mod frontier_v3_holistic_e2e;
+#[path = "gdpr_purge_trace_linked_lsm.rs"]
+mod gdpr_purge_trace_linked_lsm;
 #[path = "manifest_wal_recovery.rs"]
 mod manifest_wal_recovery;
 #[path = "multimodal_tiering_enterprise.rs"]

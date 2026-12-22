@@ -22,10 +22,11 @@ use crate::codec::base64::{base64_decode, base64_decode_bounded, base64_encode};
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::xchacha20;
 use crate::edge::{
-    frozen_clips_batch_to_json, inv_arg, j_bool, j_f64, j_int, j_ints, j_opt_s, j_str, j_str_arr,
-    j_str_opt, j_str_req, j_strict_opt_i64, j_strict_opt_usize, j_u64, lock_poisoned, parse_hash32,
-    parse_span_from_json, too_large, EdgeDedupStats, EdgeDistanceMetric, EdgeKvCacheStats,
-    EdgeSearchHit, EdgeSpanMeta, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, TrajectEdgeDb,
+    frozen_clips_batch_to_json, inv_arg, j_bool, j_f64, j_f64s, j_int, j_ints, j_set, j_str,
+    j_str_arr, j_str_opt, j_str_req, j_strs, j_strict_opt_i64, j_strict_opt_usize, j_u64,
+    lock_poisoned, parse_hash32, parse_messages_arr, parse_span_from_json,
+    parse_span_meta_from_json, too_large, EdgeDedupStats, EdgeDistanceMetric, EdgeKvCacheStats,
+    EdgeSearchHit, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, TrajectEdgeDb,
     DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, MAX_EDGE_SNAPSHOT_BYTES,
 };
 use crate::edge_compaction::EDGE_MAX_LEDGER_BYTES;
@@ -59,7 +60,7 @@ fn set_last_error_str(msg: &str) {
 
 #[inline(never)]
 fn set_last_error_db(err: &DbError) {
-    set_last_error_str(&err.to_string());
+    set_last_error_str(&err.format_edge_error());
 }
 
 #[inline]
@@ -244,8 +245,7 @@ pub unsafe extern "C" fn traject_edge_seed_entropy(ptr: *const u8, len: usize) -
         return -1;
     }
     if let Err(e) = validate_ffi_byte_slice(ptr, len, 64 * 1024) {
-        set_last_error(e.to_string());
-        return -1;
+        return set_err_rc(e);
     }
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         // SAFETY: caller guarantees `ptr` is valid for `len` bytes and bounds were validated.
@@ -254,10 +254,7 @@ pub unsafe extern "C" fn traject_edge_seed_entropy(ptr: *const u8, len: usize) -
     }));
     match res {
         Ok(Ok(())) => 0,
-        Ok(Err(e)) => {
-            set_last_error(e.to_string());
-            -1
-        }
+        Ok(Err(e)) => set_err_rc(e),
         Err(_) => {
             set_last_error("panic in FFI");
             -1
@@ -691,7 +688,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_hex(
         return ptr::null_mut();
     }
     if let Err(e) = validate_ffi_byte_slice(bytes_ptr, bytes_len, MAX_EDGE_SNAPSHOT_BYTES + 1024) {
-        set_last_error(e.to_string());
+        set_last_error_db(&e);
         return ptr::null_mut();
     }
     let has_key = !(key_hex_ptr.is_null() && key_hex_len == 0);
@@ -701,7 +698,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_hex(
             return ptr::null_mut();
         }
         if let Err(e) = validate_ffi_byte_slice(key_hex_ptr as *const u8, key_hex_len, 64) {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             return ptr::null_mut();
         }
     }
@@ -727,7 +724,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_hex(
     match res {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             ptr::null_mut()
         }
         Err(_) => {
@@ -795,7 +792,7 @@ pub unsafe extern "C" fn traject_edge_save_bytes(
             buf
         }
         Ok(Err(e)) => {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             ptr::null_mut()
         }
         Err(_) => {
@@ -829,7 +826,6 @@ unsafe fn run_handle_json_export(
     json_ptr: *const c_char,
     json_len: usize,
     needs_input: bool,
-    panic_label: &'static str,
     f: fn(&mut TrajectEdgeDb, Option<&JsonValue>) -> Result<JsonValue>,
 ) -> *mut c_char {
     clear_last_error();
@@ -874,7 +870,7 @@ unsafe fn run_handle_json_export(
             ptr::null_mut()
         }
         Err(_) => {
-            set_last_error_str(panic_label);
+            set_last_error_str("panic in FFI");
             ptr::null_mut()
         }
     }
@@ -900,7 +896,6 @@ pub unsafe extern "C" fn traject_edge_exec_json(
             op_json_ptr,
             op_json_len,
             true,
-            "panic in FFI",
             |db, req| dispatch_json_op(db, req.unwrap()),
         )
     }
@@ -923,7 +918,6 @@ pub unsafe extern "C" fn traject_edge_prolly_summary_json(
             ptr::null(),
             0,
             false,
-            "panic in FFI",
             |db, _| Ok(db.prolly_sync_summary().to_json()),
         )
     }
@@ -948,7 +942,6 @@ pub unsafe extern "C" fn traject_edge_prolly_children_json(
             hashes_json_ptr,
             hashes_json_len,
             true,
-            "panic in FFI",
             |db, val| prolly_children_json_from_val(db, val.unwrap()),
         )
     }
@@ -973,7 +966,6 @@ pub unsafe extern "C" fn traject_edge_build_delta_for_keys_json(
             keys_json_ptr,
             keys_json_len,
             true,
-            "panic in FFI",
             |db, val| build_delta_for_keys_json_from_val(db, val.unwrap()),
         )
     }
@@ -1225,12 +1217,7 @@ pub unsafe extern "C" fn traject_edge_ingest_span_json(
             out_len,
             |db, raw| {
                 let val = json::parse(raw)?;
-                let span = parse_span_from_json(&val)?;
-                db.ingest_span(span)?;
-                let mut m = BTreeMap::new();
-                j_bool(&mut m, "ok", true);
-                j_int(&mut m, "spans", db.stats().spans as i64);
-                Ok(JsonValue::Object(m).to_canonical_string())
+                Ok(ingest_span_val(db, &val)?.to_canonical_string())
             },
         )
     }
@@ -1416,8 +1403,7 @@ pub unsafe extern "C" fn tdb_edge_flight_drain_clips_json(
 ) -> i32 {
     clear_last_error();
     if let Err(e) = unsafe { init_out_buf(out_ptr, out_len) } {
-        set_last_error(e.to_string());
-        return -1;
+        return set_err_rc(e);
     }
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
@@ -1503,8 +1489,9 @@ fn prolly_children_json_from_val(db: &TrajectEdgeDb, val: &JsonValue) -> Result<
     }
     let details = db.prolly_children_for_hashes(&hashes);
     let mut m = BTreeMap::new();
-    m.insert(
-        "nodes".into(),
+    j_set(
+        &mut m,
+        "nodes",
         JsonValue::Array(details.iter().map(|d| d.to_json()).collect()),
     );
     Ok(JsonValue::Object(m))
@@ -1577,6 +1564,16 @@ fn ok_json() -> JsonValue {
     JsonValue::Object(m)
 }
 
+#[inline(never)]
+fn ingest_span_val(db: &mut TrajectEdgeDb, val: &JsonValue) -> Result<JsonValue> {
+    let span = parse_span_from_json(val)?;
+    db.ingest_span(span)?;
+    let mut m = BTreeMap::new();
+    j_bool(&mut m, "ok", true);
+    j_int(&mut m, "spans", db.stats().spans as i64);
+    Ok(JsonValue::Object(m))
+}
+
 pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Result<JsonValue> {
     let obj = req
         .as_object()
@@ -1587,65 +1584,25 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
         .ok_or_else(|| inv_arg("missing string field 'op'"))?;
 
     match op {
-        "ingest_span" => {
-            let span_val = obj.get("span").unwrap_or(req);
-            let span = parse_span_from_json(span_val)?;
-            db.ingest_span(span)?;
-            let mut m = BTreeMap::new();
-            j_bool(&mut m, "ok", true);
-            j_int(&mut m, "spans", db.stats().spans as i64);
-            Ok(JsonValue::Object(m))
-        }
+        "ingest_span" => ingest_span_val(db, obj.get("span").unwrap_or(req)),
         "ingest_messages" => {
             let trace_id = j_str_opt(req, "trace_id").unwrap_or("");
             let msgs_arr = obj
                 .get("messages")
                 .and_then(JsonValue::as_array)
                 .ok_or_else(|| inv_arg("missing array 'messages'"))?;
-            let mut role_contents = Vec::with_capacity(msgs_arr.len());
-            for item in msgs_arr {
-                if item.as_object().is_some() {
-                    role_contents.push((
-                        j_str_opt(item, "role").unwrap_or("user").to_string(),
-                        j_str_opt(item, "content").unwrap_or("").to_string(),
-                    ));
-                } else if let Some(pair) = item.as_array()
-                    && pair.len() == 2
-                {
-                    role_contents.push((
-                        pair[0].as_str().unwrap_or("user").to_string(),
-                        pair[1].as_str().unwrap_or("").to_string(),
-                    ));
-                }
-            }
-            let meta = EdgeSpanMeta {
-                span_id: j_opt_s(req, "span_id"),
-                parent_span_id: j_opt_s(req, "parent_span_id"),
-                name: j_opt_s(req, "name"),
-                kind: j_opt_s(req, "kind"),
-                model: j_opt_s(req, "model"),
-                tool_name: j_opt_s(req, "tool_name"),
-                tool_args: j_opt_s(req, "tool_args"),
-                tool_result: j_opt_s(req, "tool_result"),
-                status: j_opt_s(req, "status"),
-                error_message: j_opt_s(req, "error_message"),
-                timestamp_ms: j_u64(req, "timestamp_ms"),
-                latency_ms: obj.get("latency_ms").and_then(JsonValue::as_f64).unwrap_or(0.0),
-                input_tokens: j_u64(req, "input_tokens"),
-                output_tokens: j_u64(req, "output_tokens"),
-                cost_usd: obj.get("cost_usd").and_then(JsonValue::as_f64).unwrap_or(0.0),
-                output_text: j_opt_s(req, "output_text"),
-                attrs: obj
-                    .get("attrs")
-                    .and_then(JsonValue::as_object)
-                    .cloned()
-                    .unwrap_or_default(),
-            };
+            let role_contents = parse_messages_arr(msgs_arr);
+            let meta = parse_span_meta_from_json(req);
             let res = db.ingest_messages(trace_id, &role_contents, meta)?;
             let mut m = BTreeMap::new();
-            j_str(&mut m, "span_id", &res.span_id);
-            j_str(&mut m, "trace_id", &res.trace_id);
-            j_str(&mut m, "head_hash", &res.head_hash);
+            j_strs(
+                &mut m,
+                &[
+                    ("span_id", &res.span_id),
+                    ("trace_id", &res.trace_id),
+                    ("head_hash", &res.head_hash),
+                ],
+            );
             j_ints(
                 &mut m,
                 &[
@@ -1664,12 +1621,11 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             let mut arr = Vec::with_capacity(msgs.len());
             for (role, content) in msgs {
                 let mut o = BTreeMap::new();
-                j_str(&mut o, "role", &role);
-                j_str(&mut o, "content", &content);
+                j_strs(&mut o, &[("role", &role), ("content", &content)]);
                 arr.push(JsonValue::Object(o));
             }
             let mut m = BTreeMap::new();
-            m.insert("messages".into(), JsonValue::Array(arr));
+            j_set(&mut m, "messages", JsonValue::Array(arr));
             Ok(JsonValue::Object(m))
         }
         "put_blob" | "put_frame" => {
@@ -1811,35 +1767,42 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             let mut arr = Vec::with_capacity(hits.len());
             for h in hits {
                 let mut o = BTreeMap::new();
-                j_str(&mut o, "id", &h.id);
-                j_str(&mut o, "user_id", &h.user_id);
-                j_str(&mut o, "content", &h.content);
-                j_f64(&mut o, "score", h.score);
+                j_strs(
+                    &mut o,
+                    &[("id", &h.id), ("user_id", &h.user_id), ("content", &h.content)],
+                );
+                j_f64s(&mut o, &[("score", h.score), ("importance", h.importance as f64)]);
                 j_int(&mut o, "valid_from_ms", h.valid_from_ms as i64);
-                o.insert(
-                    "valid_until_ms".into(),
+                j_set(
+                    &mut o,
+                    "valid_until_ms",
                     h.valid_until_ms
                         .map(|v| JsonValue::Int(v as i64))
                         .unwrap_or(JsonValue::Null),
                 );
-                j_f64(&mut o, "importance", h.importance as f64);
                 let mut nbrs = Vec::with_capacity(h.neighbors.len());
                 for n in h.neighbors {
                     let mut no = BTreeMap::new();
-                    j_str(&mut no, "relation", &n.relation);
-                    j_str(&mut no, "direction", &n.direction);
-                    j_str(&mut no, "target_id", &n.target_id);
-                    no.insert(
-                        "target_content".into(),
+                    j_strs(
+                        &mut no,
+                        &[
+                            ("relation", &n.relation),
+                            ("direction", &n.direction),
+                            ("target_id", &n.target_id),
+                        ],
+                    );
+                    j_set(
+                        &mut no,
+                        "target_content",
                         n.target_content.map_or(JsonValue::Null, JsonValue::String),
                     );
                     nbrs.push(JsonValue::Object(no));
                 }
-                o.insert("neighbors".into(), JsonValue::Array(nbrs));
+                j_set(&mut o, "neighbors", JsonValue::Array(nbrs));
                 arr.push(JsonValue::Object(o));
             }
             let mut m = BTreeMap::new();
-            m.insert("hits".into(), JsonValue::Array(arr));
+            j_set(&mut m, "hits", JsonValue::Array(arr));
             Ok(JsonValue::Object(m))
         }
         "invalidate_memory" => {
@@ -1875,24 +1838,23 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             let mut arr = Vec::with_capacity(frames.len());
             for f in frames {
                 let mut o = BTreeMap::new();
-                j_str(&mut o, "episode_id", &f.episode_id);
+                j_strs(&mut o, &[("episode_id", &f.episode_id), ("modality", &f.modality)]);
                 j_int(&mut o, "timestamp_ms", f.timestamp_ms as i64);
-                j_str(&mut o, "modality", &f.modality);
                 let mut vs = Vec::with_capacity(f.values.len());
                 for v in f.values {
                     vs.push(JsonValue::Float(v as f64));
                 }
-                o.insert("values".into(), JsonValue::Array(vs));
+                j_set(&mut o, "values", JsonValue::Array(vs));
                 arr.push(JsonValue::Object(o));
             }
             let mut m = BTreeMap::new();
-            m.insert("frames".into(), JsonValue::Array(arr));
+            j_set(&mut m, "frames", JsonValue::Array(arr));
             Ok(JsonValue::Object(m))
         }
         "match_trajectory" => {
             let traces = db.match_trajectory(j_str_req(req, "pattern")?);
             let mut m = BTreeMap::new();
-            m.insert("traces".into(), j_str_arr(&traces));
+            j_set(&mut m, "traces", j_str_arr(&traces));
             Ok(JsonValue::Object(m))
         }
         "detect_agent_loops" => {
@@ -1901,15 +1863,25 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             let mut arr = Vec::with_capacity(loops.len());
             for lp in loops {
                 let mut o = BTreeMap::new();
-                j_str(&mut o, "trace_id", &lp.trace_id);
-                j_str(&mut o, "step_signature", &lp.step_signature);
-                j_int(&mut o, "repeat_count", lp.repeat_count as i64);
-                j_int(&mut o, "start_index", lp.start_index as i64);
-                o.insert("span_ids".into(), j_str_arr(&lp.span_ids));
+                j_strs(
+                    &mut o,
+                    &[
+                        ("trace_id", &lp.trace_id),
+                        ("step_signature", &lp.step_signature),
+                    ],
+                );
+                j_ints(
+                    &mut o,
+                    &[
+                        ("repeat_count", lp.repeat_count as i64),
+                        ("start_index", lp.start_index as i64),
+                    ],
+                );
+                j_set(&mut o, "span_ids", j_str_arr(&lp.span_ids));
                 arr.push(JsonValue::Object(o));
             }
             let mut m = BTreeMap::new();
-            m.insert("loops".into(), JsonValue::Array(arr));
+            j_set(&mut m, "loops", JsonValue::Array(arr));
             Ok(JsonValue::Object(m))
         }
         "kv_cache_stats" => Ok(kv_cache_stats_to_json(&db.kv_cache_stats())),
@@ -1918,9 +1890,10 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             let qr = db.query_sql(j_str_req(req, "sql")?)?;
             let row_count = qr.rows.len();
             let mut m = BTreeMap::new();
-            m.insert("columns".into(), j_str_arr(&qr.columns));
-            m.insert(
-                "rows".into(),
+            j_set(&mut m, "columns", j_str_arr(&qr.columns));
+            j_set(
+                &mut m,
+                "rows",
                 JsonValue::Array(qr.rows.into_iter().map(JsonValue::Array).collect()),
             );
             j_int(&mut m, "row_count", row_count as i64);
@@ -1944,6 +1917,9 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             }
             let enabled = obj.get("enabled").and_then(JsonValue::as_bool).unwrap_or(true);
             db.enable_wal(enabled);
+            if obj.get("bind_identity").and_then(JsonValue::as_bool) == Some(true) {
+                db.bind_wal_identity();
+            }
             if let Some(sync) = obj.get("sync").and_then(JsonValue::as_bool) {
                 db.set_wal_sync(sync);
             }
@@ -1965,7 +1941,7 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             let mut m = BTreeMap::new();
             j_int(&mut m, "bytes", wal.len() as i64);
             j_str(&mut m, "data_b64", &base64_encode(&wal));
-            m.insert("wal_stats".into(), db.wal_stats().to_json());
+            j_set(&mut m, "wal_stats", db.wal_stats().to_json());
             Ok(JsonValue::Object(m))
         }
         "apply_wal_bytes" => {
@@ -2213,16 +2189,17 @@ fn hits_to_json(hits: Vec<EdgeSearchHit>) -> JsonValue {
     let mut arr = Vec::with_capacity(hits.len());
     for h in hits {
         let mut o = BTreeMap::new();
-        j_str(&mut o, "id", &h.id);
-        j_str(&mut o, "kind", &h.kind);
-        j_str(&mut o, "namespace", &h.namespace);
+        j_strs(
+            &mut o,
+            &[("id", &h.id), ("kind", &h.kind), ("namespace", &h.namespace)],
+        );
         j_f64(&mut o, "score", h.score);
-        o.insert("text".into(), h.text.map_or(JsonValue::Null, JsonValue::String));
-        o.insert("metadata".into(), JsonValue::Object(h.metadata));
+        j_set(&mut o, "text", h.text.map_or(JsonValue::Null, JsonValue::String));
+        j_set(&mut o, "metadata", JsonValue::Object(h.metadata));
         arr.push(JsonValue::Object(o));
     }
     let mut m = BTreeMap::new();
-    m.insert("hits".into(), JsonValue::Array(arr));
+    j_set(&mut m, "hits", JsonValue::Array(arr));
     JsonValue::Object(m)
 }
 
@@ -2240,13 +2217,17 @@ pub fn kv_cache_stats_to_json(kv: &EdgeKvCacheStats) -> JsonValue {
             ("reused_prefix_turns", kv.reused_prefix_turns as i64),
         ],
     );
-    j_f64(&mut m, "compression_dedup_ratio", kv.compression_dedup_ratio);
-    j_f64(&mut m, "kv_cache_reuse_ratio", kv.kv_cache_reuse_ratio);
+    j_f64s(
+        &mut m,
+        &[
+            ("compression_dedup_ratio", kv.compression_dedup_ratio),
+            ("kv_cache_reuse_ratio", kv.kv_cache_reuse_ratio),
+        ],
+    );
     let mut cliffs = Vec::with_capacity(kv.cache_bust_cliffs.len());
     for c in &kv.cache_bust_cliffs {
         let mut co = BTreeMap::new();
-        j_str(&mut co, "trace_id", &c.trace_id);
-        j_str(&mut co, "span_id", &c.span_id);
+        j_strs(&mut co, &[("trace_id", &c.trace_id), ("span_id", &c.span_id)]);
         j_ints(
             &mut co,
             &[
@@ -2255,11 +2236,16 @@ pub fn kv_cache_stats_to_json(kv: &EdgeKvCacheStats) -> JsonValue {
                 ("busted_tokens_est", c.busted_tokens_est as i64),
             ],
         );
-        j_f64(&mut co, "previous_reuse_ratio", c.previous_reuse_ratio);
-        j_f64(&mut co, "current_reuse_ratio", c.current_reuse_ratio);
+        j_f64s(
+            &mut co,
+            &[
+                ("previous_reuse_ratio", c.previous_reuse_ratio),
+                ("current_reuse_ratio", c.current_reuse_ratio),
+            ],
+        );
         cliffs.push(JsonValue::Object(co));
     }
-    m.insert("cache_bust_cliffs".into(), JsonValue::Array(cliffs));
+    j_set(&mut m, "cache_bust_cliffs", JsonValue::Array(cliffs));
     JsonValue::Object(m)
 }
 
@@ -2312,8 +2298,8 @@ pub fn edge_stats_to_json(s: &EdgeStats) -> JsonValue {
             ("sensor_frames_trimmed_on_load", s.sensor_frames_trimmed_on_load as i64),
         ],
     );
-    m.insert("kv_cache".into(), kv_cache_stats_to_json(&s.kv_cache));
-    m.insert("dedup".into(), dedup_stats_to_json(&s.dedup));
+    j_set(&mut m, "kv_cache", kv_cache_stats_to_json(&s.kv_cache));
+    j_set(&mut m, "dedup", dedup_stats_to_json(&s.dedup));
     JsonValue::Object(m)
 }
 
