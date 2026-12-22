@@ -12645,4 +12645,178 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wan_tenant_provenance_level_1_forwards_to_parallel_ch_jsoneachrow_workers() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::server::http::HttpRequest;
+        use crate::server::routes::handle_request;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_ch_ndjson_workers_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        // Create a custom table with `DEFAULT ''` so `CtJsonColPlan::build` returns `None`,
+        // forcing the `use_parallel_ndjson` (`count >= 2 && len >= 128 KiB`) `parse_custom_slice`
+        // `std::thread::scope` worker path on ClickHouse HTTP JSONEachRow inserts.
+        db.query(
+            "CREATE TABLE ct_wan_prov_par (id Int64, pad String DEFAULT '', __trajectdb_wan_tenant String DEFAULT '') ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
+
+        let big_pad = "x".repeat(40 * 1024);
+
+        let build_spans_ch_req = |trace_hex: &str, sid_prefix: u64, tag: &str| -> HttpRequest {
+            let mut body = String::from("INSERT INTO spans FORMAT JSONEachRow\n");
+            for i in 0..4u64 {
+                let sid = format!("{:016x}", sid_prefix + i);
+                body.push_str(&format!(
+                    r#"{{"trace_id":"{trace_hex}","span_id":"{sid}","name":"ch_{tag}_{i}","start_ns":{},"end_ns":{},"output_text":"{big_pad}","attributes":{{"__trajectdb_wan_tenant":"{tag}_{i}"}}}}"#,
+                    1_760_000_000_000_000_000u64 + i,
+                    1_760_000_000_000_500_000u64 + i
+                ));
+                body.push('\n');
+            }
+            assert!(body.len() >= 128 * 1024);
+            HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.into_bytes(),
+            }
+        };
+
+        let build_ct_ch_req = |id_base: i64, tag: &str| -> HttpRequest {
+            let mut body = String::from("INSERT INTO ct_wan_prov_par FORMAT JSONEachRow\n");
+            for i in 0..4i64 {
+                body.push_str(&format!(
+                    r#"{{"id":{},"pad":"{big_pad}","__trajectdb_wan_tenant":"{tag}_{i}"}}"#,
+                    id_base + i
+                ));
+                body.push('\n');
+            }
+            assert!(body.len() >= 128 * 1024);
+            HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.into_bytes(),
+            }
+        };
+
+        // 1. Level-1 replicated apply: BOTH parallel ClickHouse HTTP JSONEachRow parsers
+        //    (spans and custom table) must preserve `__trajectdb_wan_tenant` verbatim.
+        let tid_l1 = "5c0e0000000000000000000000000301";
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let resp_sp = handle_request(
+                &db,
+                &build_spans_ch_req(tid_l1, 0x5c0e_0000_0004_0000, "l1_span"),
+            );
+            assert!(
+                (200..300).contains(&resp_sp.status),
+                "level-1 spans CH JSONEachRow failed: status={} body={}",
+                resp_sp.status,
+                String::from_utf8_lossy(&resp_sp.body)
+            );
+            let resp_ct = handle_request(&db, &build_ct_ch_req(100, "l1_ct"));
+            assert!(
+                (200..300).contains(&resp_ct.status),
+                "level-1 custom table CH JSONEachRow failed: status={} body={}",
+                resp_ct.status,
+                String::from_utf8_lossy(&resp_ct.body)
+            );
+        }
+
+        let l1_spans = db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l1).unwrap())
+            .unwrap();
+        assert_eq!(l1_spans.len(), 4);
+        for sp in &l1_spans {
+            let val = sp
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str())
+                .expect("level-1 parallel CH JSONEachRow spans must keep __trajectdb_wan_tenant");
+            assert!(
+                val.starts_with("l1_span_"),
+                "unexpected level-1 span provenance value: {val:?}"
+            );
+        }
+
+        let l1_ct_res = db
+            .query(
+                "SELECT id, __trajectdb_wan_tenant FROM ct_wan_prov_par WHERE id >= 100 AND id < 104 ORDER BY id",
+            )
+            .unwrap();
+        assert_eq!(l1_ct_res.rows.len(), 4);
+        for (i, row) in l1_ct_res.rows.iter().enumerate() {
+            assert_eq!(
+                row[1].as_str(),
+                Some(format!("l1_ct_{i}").as_str()),
+                "level-1 parallel CH JSONEachRow custom-table worker must keep __trajectdb_wan_tenant"
+            );
+        }
+
+        // 2. Level-2 replicated apply: BOTH parallel ClickHouse HTTP JSONEachRow parsers
+        //    must strip `__trajectdb_wan_tenant`.
+        let tid_l2 = "5c0e0000000000000000000000000302";
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            let resp_sp = handle_request(
+                &db,
+                &build_spans_ch_req(tid_l2, 0x5c0e_0000_0005_0000, "l2_span"),
+            );
+            assert!(
+                (200..300).contains(&resp_sp.status),
+                "level-2 spans CH JSONEachRow failed: status={} body={}",
+                resp_sp.status,
+                String::from_utf8_lossy(&resp_sp.body)
+            );
+            let resp_ct = handle_request(&db, &build_ct_ch_req(200, "l2_ct"));
+            assert!(
+                (200..300).contains(&resp_ct.status),
+                "level-2 custom table CH JSONEachRow failed: status={} body={}",
+                resp_ct.status,
+                String::from_utf8_lossy(&resp_ct.body)
+            );
+        }
+
+        let l2_spans = db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l2).unwrap())
+            .unwrap();
+        assert_eq!(l2_spans.len(), 4);
+        assert!(
+            l2_spans
+                .iter()
+                .all(|sp| !sp.attributes.contains_key(ATTR_WAN_TENANT_PROVENANCE)),
+            "level-2 parallel CH JSONEachRow spans must strip __trajectdb_wan_tenant"
+        );
+
+        let l2_ct_res = db
+            .query(
+                "SELECT id, __trajectdb_wan_tenant FROM ct_wan_prov_par WHERE id >= 200 AND id < 204 ORDER BY id",
+            )
+            .unwrap();
+        assert_eq!(l2_ct_res.rows.len(), 4);
+        for row in &l2_ct_res.rows {
+            assert_eq!(
+                row[1].as_str(),
+                Some(""),
+                "level-2 parallel CH JSONEachRow custom-table worker must strip __trajectdb_wan_tenant to DEFAULT ''"
+            );
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
