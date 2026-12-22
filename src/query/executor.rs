@@ -79582,6 +79582,14 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     let mut order_specs: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
         let pos: Option<usize> = match ob.expr.as_ref() {
+            Some(Expr::Literal(_)) => {
+                // Positional ordinals (`ORDER BY 1`, `ORDER BY 2`) and constant keys route to the
+                // generic path so an ordinal never binds to a projected literal expression.
+                return Ok(None);
+            }
+            None if ob.column.trim().parse::<i64>().is_ok() => {
+                return Ok(None);
+            }
             None | Some(Expr::Column(_)) => {
                 let raw = match ob.expr.as_ref() {
                     Some(Expr::Column(c)) => c.as_str(),
@@ -80453,8 +80461,10 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         Vec::with_capacity(outer.order_by.len());
     for ob in &outer.order_by {
         let key_name = match &ob.expr {
+            Some(Expr::Literal(_)) => return Ok(None),
             Some(Expr::Column(c)) => c.clone(),
             Some(other) => default_expr_name(other),
+            None if ob.column.trim().parse::<i64>().is_ok() => return Ok(None),
             None => ob.column.clone(),
         };
         let bare = strip_outer_alias(&key_name).unwrap_or(key_name);

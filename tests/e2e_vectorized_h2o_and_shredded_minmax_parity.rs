@@ -762,6 +762,16 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
              FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
              GROUP BY x.grp ORDER BY SUM(r.id2) DESC LIMIT 2",
         ),
+        (
+            "left_join_order_by_positional_ordinal_with_literal_projection",
+            "SELECT x.grp, SUM(x.id2), 1 AS one \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+             GROUP BY x.grp ORDER BY 1 DESC LIMIT 2",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT x.grp, SUM(x.id2), 1 AS one \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
+             GROUP BY x.grp ORDER BY 1 DESC LIMIT 2",
+        ),
     ];
     for (label, sql, gen_sql) in fallback_queries {
         let before = vectorized_perf_path_hits();
