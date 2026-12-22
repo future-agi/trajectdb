@@ -39606,7 +39606,7 @@ fn span_matches_tenant_filter(sp: &Span, target_t: &str, allow_qualified: bool) 
             let (col_enc, val_enc) = part.split_once('=')?;
             let col = decode_branch_scope_component(col_enc.trim());
             let val = decode_branch_scope_component(val_enc.trim());
-            if col.is_empty() || val.is_empty() {
+            if val.is_empty() {
                 return None;
             }
             Some(RlsPolicy {
@@ -55355,9 +55355,10 @@ mod tests {
             ));
         }
 
-        // Two-custom-column admin preserves existing non-alert Merkle/branch compatibility (no
-        // resolved tenant candidate falls through for `can_admin` roles on non-alert paths), while
-        // failing closed on alert scope above.
+        // Two-custom-column admin (`bar='X'`, `foo='A'`) preserves existing non-alert Merkle
+        // compatibility (no resolved tenant candidate falls through for `can_admin` roles on
+        // Merkle paths), scopes branch operations to `bar=X;foo=A` (rejecting cross-tenant `B`),
+        // and fails closed on alert scope above.
         assert_eq!(
             crate::query::executor::resolve_merkle_tenant_scope_candidates(
                 &db,
@@ -55377,7 +55378,15 @@ mod tests {
             Some(vec!["B".to_string()])
         );
         assert!(
-            db.query_as_role("SHOW BRANCHES TENANT 'B'", Some("admin_two_custom"))
+            db.query_as_role("SHOW BRANCHES TENANT 'X'", Some("admin_two_custom"))
+                .is_ok()
+        );
+        assert!(matches!(
+            db.query_as_role("SHOW BRANCHES TENANT 'B'", Some("admin_two_custom")),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(
+            db.query_as_role("SCAN MERKLE_PII TENANT 'B' LIMIT 5", Some("admin_two_custom"))
                 .is_ok()
         );
 
@@ -55631,11 +55640,26 @@ mod tests {
                 db.query_as_role("SHOW BRANCHES", Some(role)).is_ok(),
                 "SHOW BRANCHES must succeed for {role}"
             );
-            assert!(
-                db.query_as_role("SHOW BRANCHES TENANT 'B'", Some(role))
-                    .is_ok(),
-                "SHOW BRANCHES TENANT 'B' must succeed for {role}"
-            );
+            if role == "admin_two_custom" {
+                assert!(
+                    db.query_as_role("SHOW BRANCHES TENANT 'X'", Some(role))
+                        .is_ok(),
+                    "SHOW BRANCHES TENANT 'X' within bar=X;foo=A scope must succeed for {role}"
+                );
+                assert!(
+                    matches!(
+                        db.query_as_role("SHOW BRANCHES TENANT 'B'", Some(role)),
+                        Err(DbError::PermissionDenied(_))
+                    ),
+                    "SHOW BRANCHES TENANT 'B' outside bar=X;foo=A scope must be refused for {role}"
+                );
+            } else {
+                assert!(
+                    db.query_as_role("SHOW BRANCHES TENANT 'B'", Some(role))
+                        .is_ok(),
+                    "SHOW BRANCHES TENANT 'B' must succeed for {role}"
+                );
+            }
             assert!(
                 db.query_as_role("SCAN MERKLE_PII TENANT 'B' LIMIT 5", Some(role))
                     .is_ok(),

@@ -16725,7 +16725,7 @@ pub(crate) fn legacy_bare_branch_tenant_if_unambiguous(
         if p.table_name == "spans" || p.table_name == "*" {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
-            if !col_low.is_empty() && !val.is_empty() {
+            if !val.is_empty() {
                 by_role
                     .entry(p.role_name.to_ascii_lowercase())
                     .or_default()
@@ -16822,7 +16822,7 @@ pub(crate) fn resolve_branch_tenant_scope_full(
         {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
-            if !col_low.is_empty() && !val.is_empty() {
+            if !val.is_empty() {
                 pairs.push((col_low, val));
             }
         }
