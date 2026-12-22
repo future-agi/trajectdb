@@ -3,7 +3,8 @@
 //!    consistent HTTP POST JSON-RPC 2.0 transport documentation.
 //! 2. ClickHouse HTTP `FORMAT CSV` / `CSVWithNames` NULL (`\N` / `format_csv_null_representation`)
 //!    vs empty-string (`""`) encoding and round-trip parsing.
-//! 3. ClickHouse HTTP `param_*` TabSeparated unescaping (`\'`, `\\`, `\t`, `\n`, `\r`, `\0`).
+//! 3. ClickHouse HTTP `param_*` TabSeparated unescaping (`\'`, `\\`, `\t`, `\n`, `\r`, `\0`,
+//!    backslash-escaped raw control bytes, and scientific-notation Decimal values).
 //! 4. ClickHouse HTTP `Array(T)` parameter rendering as `[...]` in function/expression positions
 //!    while preserving tuple/list syntax after `IN` / `NOT IN` / `GLOBAL IN`.
 //! 5. ClickHouse HTTP JSON formats `output_format_json_quote_64bit_integers` (default on, toggleable
@@ -14,7 +15,54 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
+
+fn require_real_clients() -> bool {
+    std::env::var("TRAJECTDB_REQUIRE_REAL_CLIENTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn find_python_with_module(module: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(p) = std::env::var("TRAJECTDB_PY_VENV") {
+        candidates.push(p);
+    }
+    candidates.push("/work/py_test_venv/bin/python3".to_string());
+    candidates.push("python3".to_string());
+    for py in candidates {
+        let ok = Command::new(&py)
+            .args(["-c", &format!("import {module}")])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(py);
+        }
+    }
+    None
+}
+
+fn find_node_ch_client_env() -> Option<String> {
+    let mut paths = Vec::new();
+    if let Ok(p) = std::env::var("NODE_PATH") {
+        paths.push(p);
+    }
+    paths.push("/work/ch_js_test/node_modules".to_string());
+    for np in paths {
+        let ok = Command::new("node")
+            .env("NODE_PATH", &np)
+            .args(["-e", "require('@clickhouse/client')"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(np);
+        }
+    }
+    None
+}
 
 use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
 use trajectdb::cluster::sharding::ConsistentHashRing;
@@ -531,6 +579,49 @@ fn clickhouse_http_csv_distinguishes_null_and_empty_string() {
     assert_eq!(st, 200, "coordinator CSVWithNames failed: {coord_csv}");
     assert_eq!(coord_csv, "id,s,n\n1,\\N,\\N\n2,\"\",0\n3,\"x\",5\n");
 
+    // 6. Real external DuckDB CSV oracle verification (both FORMAT CSV and CSVWithNames).
+    if let Some(py) = find_python_with_module("duckdb") {
+        let (st, csv_all_names) = http_call(
+            &srv.addr,
+            "POST",
+            "/",
+            &[],
+            b"SELECT id, s, n FROM t_csv ORDER BY id ASC FORMAT CSVWithNames",
+        );
+        assert_eq!(st, 200, "CSVWithNames all failed: {csv_all_names}");
+        let p_csv = tmp.0.join("out_no_hdr.csv");
+        let p_csv_hdr = tmp.0.join("out_with_hdr.csv");
+        std::fs::write(&p_csv, &csv_all).unwrap();
+        std::fs::write(&p_csv_hdr, &csv_all_names).unwrap();
+        let script = r#"
+import sys, duckdb
+p_csv, p_hdr = sys.argv[1], sys.argv[2]
+expected = [(1, None, None), (2, "", 0), (3, "x", 5), (4, 'a,"b"\nc', 9)]
+r1 = duckdb.sql(f"SELECT * FROM read_csv('{p_csv}', header=false, nullstr='\\N', columns={{'id':'BIGINT','s':'VARCHAR','n':'BIGINT'}})").fetchall()
+assert r1 == expected, f"CSV mismatch: {r1!r} != {expected!r}"
+r2 = duckdb.sql(f"SELECT id, s, n FROM read_csv('{p_hdr}', header=true, nullstr='\\N', columns={{'id':'BIGINT','s':'VARCHAR','n':'BIGINT'}})").fetchall()
+assert r2 == expected, f"CSVWithNames mismatch: {r2!r} != {expected!r}"
+print("duckdb_csv_ok")
+"#;
+        let out = Command::new(&py)
+            .args([
+                "-c",
+                script,
+                p_csv.to_str().unwrap(),
+                p_csv_hdr.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run duckdb python verification");
+        assert!(
+            out.status.success(),
+            "DuckDB CSV oracle failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else if require_real_clients() {
+        panic!("TRAJECTDB_REQUIRE_REAL_CLIENTS=1 but duckdb python module was not found");
+    }
+
     coord.stop();
     srv.stop();
 }
@@ -541,34 +632,33 @@ fn clickhouse_http_param_tsv_unescaping_and_array_literals() {
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
     db.query("CREATE TABLE pt (id UInt32, s String) ENGINE = MergeTree ORDER BY id")
         .unwrap();
-    // Insert rows via standard SQL containing plain, apostrophe, backslash, tab, newline, CR.
+    // Insert rows via standard SQL containing plain, apostrophe, backslash, tab, newline, CR, backtick.
     db.query("INSERT INTO pt VALUES (1, 'plain')").unwrap();
     db.query("INSERT INTO pt VALUES (2, 'it''s')").unwrap();
     db.query("INSERT INTO pt VALUES (3, 'back\\slash')").unwrap();
     db.query("INSERT INTO pt VALUES (4, 'a\tb')").unwrap();
     db.query("INSERT INTO pt VALUES (5, 'a\nb')").unwrap();
     db.query("INSERT INTO pt VALUES (6, 'a\rb')").unwrap();
+    db.query("INSERT INTO pt VALUES (7, 'a`b')").unwrap();
 
     let srv = spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).unwrap();
     let mut ring = ConsistentHashRing::new(32);
     ring.add_shard(0, vec![format!("http://{}", srv.addr)]);
     let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
 
-    // Part A: ClickHouse HTTP `param_*` TSV unescaping on both standalone and coordinator.
-    // Wire-encoded values (URL-encoded ClickHouse TSV escaped strings):
-    //   plain      -> plain
-    //   it\'s      -> it%5C%27s
-    //   back\\slash-> back%5C%5Cslash
-    //   a\tb       -> a%5Ctb
-    //   a\nb       -> a%5Cnb
-    //   a\rb       -> a%5Crb
+    // Part A: ClickHouse HTTP `param_*` TSV unescaping on both standalone and coordinator,
+    // covering both standard TSV (`\t`, `\n`, `\r`) and clickhouse-connect (`\` + raw 0x09/0x0A/0x0D/`).
     let cases = [
         ("plain", "1"),
         ("it%5C%27s", "2"),
         ("back%5C%5Cslash", "3"),
         ("a%5Ctb", "4"),
+        ("a%5C%09b", "4"),
         ("a%5Cnb", "5"),
+        ("a%5C%0Ab", "5"),
         ("a%5Crb", "6"),
+        ("a%5C%0Db", "6"),
+        ("a%5C%60b", "7"),
     ];
     for target_addr in [&srv.addr, &coord.addr] {
         for (encoded_wire, want_id) in cases {
@@ -598,8 +688,8 @@ fn clickhouse_http_param_tsv_unescaping_and_array_literals() {
         assert_eq!(st, 200);
         assert!(empty.trim().is_empty(), "non-matching control returned: {empty:?}");
 
-        // SQL-injection attempt stays safely quoted as data.
-        let (st, sqli_body) = http_call(
+        // Parameter value containing SQL keywords stays quoted as literal string data.
+        let (st, literal_kw_body) = http_call(
             target_addr,
             "POST",
             "/?param_v=it%5C%27s%20OR%201%3D1--",
@@ -607,7 +697,10 @@ fn clickhouse_http_param_tsv_unescaping_and_array_literals() {
             b"SELECT id FROM pt WHERE s = {v:String} FORMAT TabSeparated",
         );
         assert_eq!(st, 200);
-        assert!(sqli_body.trim().is_empty(), "SQLi payload must match 0 rows: {sqli_body:?}");
+        assert!(
+            literal_kw_body.trim().is_empty(),
+            "quoted literal parameter must match 0 rows: {literal_kw_body:?}"
+        );
 
         // Nullable(String) preserves `\N` as SQL NULL.
         let (st, null_body) = http_call(
@@ -622,6 +715,50 @@ fn clickhouse_http_param_tsv_unescaping_and_array_literals() {
             matches!(null_body.trim(), "1" | "true"),
             "Nullable \\N must bind as NULL, got {null_body:?}"
         );
+
+        // Scientific-notation Decimal parameter compatibility (e.g. `1e3`, `-2.5e-2`)
+        // alongside strict rejection of non-numeric/non-finite inputs.
+        let (st, dec_pos) = http_call(
+            target_addr,
+            "POST",
+            "/?param_d=1e3",
+            &[],
+            b"SELECT {d:Decimal(10, 2)} FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "Decimal 1e3 on {target_addr} failed: {dec_pos}");
+        let parsed_pos: f64 = dec_pos.trim().parse().expect("parse decimal 1e3 output");
+        assert!(
+            (parsed_pos - 1000.0).abs() < 1e-9,
+            "Decimal 1e3 on {target_addr} expected 1000, got {dec_pos:?}"
+        );
+
+        let (st, dec_neg) = http_call(
+            target_addr,
+            "POST",
+            "/?param_d=-2.5e-2",
+            &[],
+            b"SELECT {d:Decimal(10, 4)} FORMAT TabSeparated",
+        );
+        assert_eq!(st, 200, "Decimal -2.5e-2 on {target_addr} failed: {dec_neg}");
+        let parsed_neg: f64 = dec_neg.trim().parse().expect("parse decimal -2.5e-2 output");
+        assert!(
+            (parsed_neg - (-0.025)).abs() < 1e-9,
+            "Decimal -2.5e-2 on {target_addr} expected -0.025, got {dec_neg:?}"
+        );
+
+        for bad_dec in ["1.0%20OR%201%3D1", "NaN", "inf"] {
+            let (st, err_body) = http_call(
+                target_addr,
+                "POST",
+                &format!("/?param_d={bad_dec}"),
+                &[],
+                b"SELECT {d:Decimal(10, 2)} FORMAT TabSeparated",
+            );
+            assert_eq!(
+                st, 400,
+                "invalid Decimal param_d={bad_dec} on {target_addr} must return 400, got {st}: {err_body}"
+            );
+        }
     }
 
     // Part B: `Array(T)` parameters render as array literal `[...]` in functions/expressions
@@ -695,7 +832,7 @@ fn clickhouse_http_param_tsv_unescaping_and_array_literals() {
             b"SELECT id FROM pt WHERE id NOT IN {p:Array(UInt32)} ORDER BY id ASC FORMAT TabSeparated",
         );
         assert_eq!(st, 200, "id NOT IN Array failed on {target_addr}: {body}");
-        assert_eq!(body, "5\n6\n", "id NOT IN [1,2,3,4] on {target_addr}");
+        assert_eq!(body, "5\n6\n7\n", "id NOT IN [1,2,3,4] on {target_addr}");
 
         let (st, body) = http_call(
             target_addr,
@@ -706,6 +843,113 @@ fn clickhouse_http_param_tsv_unescaping_and_array_literals() {
         );
         assert_eq!(st, 200, "empty array length failed on {target_addr}: {body}");
         assert_eq!(body.trim(), "0");
+    }
+
+    // Part C: Real Python `clickhouse-connect` client end-to-end verification against
+    // both standalone and coordinator for escaped strings, arrays, and Decimal exponents.
+    if let Some(py) = find_python_with_module("clickhouse_connect") {
+        let script = r#"
+import sys, clickhouse_connect
+for addr in sys.argv[1:]:
+    host, port = addr.rsplit(":", 1)
+    client = clickhouse_connect.get_client(host=host, port=int(port), username="default", password="")
+    cases = [
+        ("plain", 1),
+        ("it's", 2),
+        ("back\\slash", 3),
+        ("a\tb", 4),
+        ("a\nb", 5),
+        ("a\rb", 6),
+        ("a`b", 7),
+    ]
+    for val, want in cases:
+        rows = client.query("SELECT id FROM pt WHERE s = {v:String}", parameters={"v": val}).result_rows
+        assert rows == [(want,)], f"{addr} param {val!r}: got {rows!r}, want [({want},)]"
+    empty = client.query("SELECT id FROM pt WHERE s = {v:String}", parameters={"v": "no'match"}).result_rows
+    assert empty == [], f"{addr} non-matching control returned {empty!r}"
+    r_has = client.query("SELECT count() FROM pt WHERE has({p:Array(UInt32)}, id)", parameters={"p": [1, 2]}).result_rows
+    assert r_has == [(2,)], f"{addr} has(Array) got {r_has!r}"
+    r_sum = client.query("SELECT arraySum({p:Array(Int64)})", parameters={"p": [1, 2, 3]}).result_rows
+    assert r_sum == [(6,)], f"{addr} arraySum got {r_sum!r}"
+    r_len = client.query("SELECT length({p:Array(Int64)})", parameters={"p": [10, 20]}).result_rows
+    assert r_len == [(2,)], f"{addr} length got {r_len!r}"
+    aj = [r[0] for r in client.query("SELECT arrayJoin({p:Array(Int64)}) AS x ORDER BY x ASC", parameters={"p": [7, 8, 9]}).result_rows]
+    assert aj == [7, 8, 9], f"{addr} arrayJoin got {aj!r}"
+    in_rows = [r[0] for r in client.query("SELECT id FROM pt WHERE id IN {p:Array(UInt32)} ORDER BY id ASC", parameters={"p": [1, 3]}).result_rows]
+    assert in_rows == [1, 3], f"{addr} IN got {in_rows!r}"
+    dec_val = float(client.query("SELECT {d:Decimal(10, 2)}", parameters={"d": "1e3"}).result_rows[0][0])
+    assert abs(dec_val - 1000.0) < 1e-9, f"{addr} Decimal 1e3 got {dec_val!r}"
+    client.close()
+print("clickhouse_connect_ok")
+"#;
+        let out = Command::new(&py)
+            .args(["-c", script, &srv.addr, &coord.addr])
+            .output()
+            .expect("run clickhouse-connect verification");
+        assert!(
+            out.status.success(),
+            "clickhouse-connect verification failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else if require_real_clients() {
+        panic!("TRAJECTDB_REQUIRE_REAL_CLIENTS=1 but clickhouse_connect module was not found");
+    }
+
+    // Part D: Real Node.js `@clickhouse/client` verification for string parameter escaping.
+    if let Some(node_path) = find_node_ch_client_env() {
+        let script = r#"
+const { createClient } = require('@clickhouse/client');
+(async () => {
+  for (const addr of process.argv.slice(1)) {
+    const client = createClient({ url: `http://${addr}` });
+    const cases = [
+      ['plain', '1'],
+      ["it's", '2'],
+      ['back\\slash', '3'],
+      ['a\tb', '4'],
+      ['a\nb', '5'],
+      ['a\rb', '6'],
+      ['a`b', '7'],
+    ];
+    for (const [val, want] of cases) {
+      const rs = await client.query({
+        query: 'SELECT id FROM pt WHERE s = {v:String}',
+        query_params: { v: val },
+        format: 'JSONEachRow',
+      });
+      const rows = await rs.json();
+      if (rows.length !== 1 || String(rows[0].id) !== want) {
+        throw new Error(`${addr} @clickhouse/client param ${JSON.stringify(val)}: got ${JSON.stringify(rows)}`);
+      }
+    }
+    const rsArr = await client.query({
+      query: 'SELECT count() AS c FROM pt WHERE has({p:Array(UInt32)}, id)',
+      query_params: { p: [1, 2] },
+      format: 'JSONEachRow',
+    });
+    const arrRows = await rsArr.json();
+    if (String(arrRows[0].c) !== '2') {
+      throw new Error(`${addr} @clickhouse/client has(Array): got ${JSON.stringify(arrRows)}`);
+    }
+    await client.close();
+  }
+  console.log('clickhouse_js_params_ok');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+        let out = Command::new("node")
+            .env("NODE_PATH", &node_path)
+            .args(["-e", script, &srv.addr, &coord.addr])
+            .output()
+            .expect("run @clickhouse/client params verification");
+        assert!(
+            out.status.success(),
+            "@clickhouse/client param verification failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else if require_real_clients() {
+        panic!("TRAJECTDB_REQUIRE_REAL_CLIENTS=1 but @clickhouse/client was not found");
     }
 
     coord.stop();
@@ -877,6 +1121,58 @@ fn clickhouse_http_json_quotes_64bit_integers_by_default_and_honours_setting() {
         "/api/v1/query must keep numeric Int64 values untouched: {rest_body}"
     );
 
+    // Real Node.js `@clickhouse/client` verification that 64-bit integers survive JS JSON.parse
+    // verbatim as exact strings by default (no IEEE-754 rounding).
+    if let Some(node_path) = find_node_ch_client_env() {
+        let script = r#"
+const { createClient } = require('@clickhouse/client');
+(async () => {
+  const want = ['9007199254740993', '-9007199254740995', '1234567890123456789'];
+  for (const addr of process.argv.slice(1)) {
+    const client = createClient({ url: `http://${addr}` });
+    const rs = await client.query({
+      query: 'SELECT id, v, u FROM i64_tbl ORDER BY id ASC',
+      format: 'JSONEachRow',
+    });
+    const rows = await rs.json();
+    if (rows.length !== 3) throw new Error(`${addr}: expected 3 rows, got ${rows.length}`);
+    for (let i = 0; i < 3; i++) {
+      if (typeof rows[i].v !== 'string' || rows[i].v !== want[i]) {
+        throw new Error(`${addr} row ${i}: expected string ${want[i]}, got ${typeof rows[i].v} ${rows[i].v}`);
+      }
+      if (typeof rows[i].id !== 'number') {
+        throw new Error(`${addr} row ${i}: expected number id, got ${typeof rows[i].id}`);
+      }
+    }
+    const rsUnquoted = await client.query({
+      query: 'SELECT id, v FROM i64_tbl WHERE id = 1',
+      format: 'JSONEachRow',
+      clickhouse_settings: { output_format_json_quote_64bit_integers: 0 },
+    });
+    const unq = await rsUnquoted.json();
+    if (typeof unq[0].v !== 'number') {
+      throw new Error(`${addr} setting=0: expected number, got ${typeof unq[0].v}`);
+    }
+    await client.close();
+  }
+  console.log('clickhouse_js_quote64_ok');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+        let out = Command::new("node")
+            .env("NODE_PATH", &node_path)
+            .args(["-e", script, &srv.addr, &coord.addr])
+            .output()
+            .expect("run @clickhouse/client quote64 verification");
+        assert!(
+            out.status.success(),
+            "@clickhouse/client quote64 verification failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else if require_real_clients() {
+        panic!("TRAJECTDB_REQUIRE_REAL_CLIENTS=1 but @clickhouse/client was not found");
+    }
+
     coord.stop();
     srv.stop();
 }
@@ -886,10 +1182,10 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
     let tmp = TempDirGuard::new("corr_spans_decorr");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
 
-    // Seed an 8,000-span tree (1,000 traces x 8 spans: 1 root + 3 mid + 4 leaf spans)
-    // and check N = 1000, 2000, 4000, 8000 via trace_id prefix filtering + full table.
-    let mut batch = Vec::with_capacity(8_000);
-    for t in 0u64..1_000 {
+    // Seed a 16,000-span tree (2,000 traces x 8 spans: 1 root + 3 mid + 4 leaf spans)
+    // across 16 user buckets u0..u15 (1,000 spans per bucket) and verify N = 1000, 2000, 4000, 16000.
+    let mut batch = Vec::with_capacity(16_000);
+    for t in 0u64..2_000 {
         let tid = TraceId::from_hex(&format!("{:032x}", t + 1)).unwrap();
         let sid = |local: u64| {
             SpanId::from_hex(&format!("{:016x}", (t + 1) * 16 + local)).unwrap()
@@ -908,7 +1204,7 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
             start_ns: 1_700_000_000_000_000_000 + dur_ms * 1_000_000,
             end_ns: 1_700_000_000_000_000_000 + (dur_ms + 10) * 1_000_000,
             model: format!("m{}", bucket % 4),
-            user_id: format!("u{}", t / 125), // 8 buckets of 1000 spans each
+            user_id: format!("u{}", t / 125), // 16 buckets of 1,000 spans each
             ..Span::default()
         };
 
@@ -924,28 +1220,35 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
     }
     db.ingest_spans(batch).unwrap();
 
-    // Check N = 1000, 2000, 4000, 8000: exact parity vs LEFT JOIN / GROUP BY AND fast linear time.
-    for (label, user_filter, expected_total, expected_leaves) in [
-        ("N=1000", "u0", 1_000i64, 625i64),
-        ("N=2000", "u0','u1", 2_000, 1_250),
-        ("N=4000", "u0','u1','u2','u3", 4_000, 2_500),
-        (
-            "N=8000",
-            "u0','u1','u2','u3','u4','u5','u6','u7",
-            8_000,
-            5_000,
-        ),
+    let buckets_in = |n_buckets: usize| -> String {
+        (0..n_buckets)
+            .map(|i| format!("'u{i}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    // Check N = 1000, 2000, 4000, 16000: exact parity vs LEFT JOIN / GROUP BY AND linear scaling.
+    let mut ne_times_ms = Vec::new();
+    let mut sc_times_ms = Vec::new();
+    for (n_buckets, expected_total, expected_leaves) in [
+        (1usize, 1_000i64, 625i64),
+        (2, 2_000, 1_250),
+        (4, 4_000, 2_500),
+        (16, 16_000, 10_000),
     ] {
+        let label = format!("N={expected_total}");
+        let filter = buckets_in(n_buckets);
+
         // 1. Correlated NOT EXISTS vs LEFT JOIN ... IS NULL control.
         let not_exists_sql = format!(
             "SELECT COUNT(*) FROM spans s \
-             WHERE s.user_id IN ('{user_filter}') \
+             WHERE s.user_id IN ({filter}) \
                AND NOT EXISTS (SELECT 1 FROM spans c WHERE c.parent_span_id = s.span_id)"
         );
         let left_join_sql = format!(
             "SELECT COUNT(*) FROM spans s \
              LEFT JOIN spans c ON c.parent_span_id = s.span_id \
-             WHERE s.user_id IN ('{user_filter}') AND c.span_id IS NULL"
+             WHERE s.user_id IN ({filter}) AND c.span_id IS NULL"
         );
         let t0 = Instant::now();
         let ne_res = db.query(&not_exists_sql).unwrap();
@@ -961,44 +1264,56 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
             "{label} NOT EXISTS must equal LEFT JOIN control"
         );
         assert!(
-            ne_elapsed < Duration::from_secs(3),
-            "{label} NOT EXISTS took {ne_elapsed:?} (expected linear sub-second decorrelation)"
+            ne_elapsed < Duration::from_secs(5),
+            "{label} NOT EXISTS took {ne_elapsed:?} (expected linear decorrelation)"
         );
+        ne_times_ms.push(ne_elapsed.as_secs_f64() * 1000.0);
 
-        // 2. Correlated scalar COUNT(*) subquery in SELECT vs GROUP BY control.
+        // 2. Correlated scalar COUNT(*) subquery in SELECT vs LEFT JOIN ... GROUP BY control.
         let scalar_sql = format!(
             "SELECT s.span_id, (SELECT COUNT(*) FROM spans c WHERE c.parent_span_id = s.span_id) AS child_cnt \
              FROM spans s \
-             WHERE s.user_id IN ('{user_filter}') \
+             WHERE s.user_id IN ({filter}) \
+             ORDER BY s.span_id ASC"
+        );
+        let group_ctrl_sql = format!(
+            "SELECT s.span_id, COUNT(c.span_id) AS child_cnt \
+             FROM spans s \
+             LEFT JOIN spans c ON c.parent_span_id = s.span_id \
+             WHERE s.user_id IN ({filter}) \
+             GROUP BY s.span_id \
              ORDER BY s.span_id ASC"
         );
         let t1 = Instant::now();
         let sc_res = db.query(&scalar_sql).unwrap();
         let sc_elapsed = t1.elapsed();
+        let ctrl_res = db.query(&group_ctrl_sql).unwrap();
         assert_eq!(sc_res.rows.len() as i64, expected_total);
-        let zero_cnt = sc_res
-            .rows
-            .iter()
-            .filter(|r| r[1].as_i64() == Some(0))
-            .count() as i64;
-        let two_cnt = sc_res
-            .rows
-            .iter()
-            .filter(|r| r[1].as_i64() == Some(2))
-            .count() as i64;
-        let three_cnt = sc_res
-            .rows
-            .iter()
-            .filter(|r| r[1].as_i64() == Some(3))
-            .count() as i64;
-        assert_eq!(zero_cnt, expected_leaves, "{label} leaves with 0 children");
-        assert_eq!(two_cnt, expected_total / 4, "{label} mids with 2 children");
-        assert_eq!(three_cnt, expected_total / 8, "{label} roots with 3 children");
+        assert_eq!(
+            sc_res.rows, ctrl_res.rows,
+            "{label} correlated scalar COUNT(*) must match LEFT JOIN GROUP BY row-for-row"
+        );
         assert!(
-            sc_elapsed < Duration::from_secs(3),
+            sc_elapsed < Duration::from_secs(5),
             "{label} correlated scalar COUNT(*) took {sc_elapsed:?} (expected linear decorrelation)"
         );
+        sc_times_ms.push(sc_elapsed.as_secs_f64() * 1000.0);
     }
+
+    // Verify sub-quadratic scaling between N=1,000 and N=16,000 (quadratic would be ~256x).
+    let ne_ratio = ne_times_ms[3] / ne_times_ms[0].max(10.0);
+    let sc_ratio = sc_times_ms[3] / sc_times_ms[0].max(10.0);
+    eprintln!(
+        "correlated_subquery_timings_ms: NOT_EXISTS={ne_times_ms:?} (16k/1k={ne_ratio:.2}x), SCALAR={sc_times_ms:?} (16k/1k={sc_ratio:.2}x)"
+    );
+    assert!(
+        ne_ratio < 40.0,
+        "NOT EXISTS scaling looks super-linear: times_ms={ne_times_ms:?}, ratio={ne_ratio:.2}x"
+    );
+    assert!(
+        sc_ratio < 40.0,
+        "scalar subquery scaling looks super-linear: times_ms={sc_times_ms:?}, ratio={sc_ratio:.2}x"
+    );
 
     // 3. Exact row-by-row parity between correlated NOT EXISTS and LEFT JOIN IS NULL on a subset.
     let ne_rows = db
@@ -1019,7 +1334,7 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
         .unwrap();
     assert_eq!(ne_rows.rows, lj_rows.rows);
 
-    // 4. Correlated scalar subquery inside WHERE (`(SELECT COUNT(*) ...) = 0`) + EXISTS.
+    // 4. Correlated scalar subquery inside WHERE (`(SELECT COUNT(*) ...) = 0`), EXISTS, IN, NOT IN, HAVING.
     let where_scalar = db
         .query(
             "SELECT COUNT(*) FROM spans s \
@@ -1038,7 +1353,113 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
         .unwrap();
     assert_eq!(exists_res.rows[0][0].as_i64(), Some(375));
 
-    // 5. Non-aggregate correlated scalar subquery returns error ONLY when a matched key has >1 row.
+    let in_res = db
+        .query(
+            "SELECT COUNT(*) FROM spans s \
+             WHERE s.user_id = 'u0' \
+               AND s.span_id IN (SELECT c.parent_span_id FROM spans c WHERE c.trace_id = s.trace_id)",
+        )
+        .unwrap();
+    assert_eq!(in_res.rows[0][0].as_i64(), Some(375));
+
+    let not_in_res = db
+        .query(
+            "SELECT COUNT(*) FROM spans s \
+             WHERE s.user_id = 'u0' \
+               AND s.span_id NOT IN (SELECT c.parent_span_id FROM spans c WHERE c.trace_id = s.trace_id AND c.parent_span_id IS NOT NULL)",
+        )
+        .unwrap();
+    assert_eq!(not_in_res.rows[0][0].as_i64(), Some(625));
+
+    let having_res = db
+        .query(
+            "SELECT s.trace_id, COUNT(*) AS cnt FROM spans s \
+             WHERE s.user_id = 'u0' \
+             GROUP BY s.trace_id \
+             HAVING (SELECT COUNT(*) FROM spans c WHERE c.trace_id = s.trace_id AND c.parent_span_id IS NULL) = 1",
+        )
+        .unwrap();
+    assert_eq!(having_res.rows.len(), 125);
+
+    // 5. Dashed & uppercase trace_id correlation matches canonical 32-hex spans.trace_id
+    //    identically to LEFT JOIN / SQL `=` semantics.
+    db.query("CREATE TABLE fb_trace (id Int64, trace_id String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO fb_trace VALUES \
+         (1, '00000000-0000-0000-0000-000000000001'), \
+         (2, '00000000000000000000000000000002'), \
+         (3, '00000000-0000-0000-0000-00000000000A'), \
+         (4, 'ffffffff-ffff-ffff-ffff-ffffffffffff')",
+    )
+    .unwrap();
+    let fb_ne = db
+        .query(
+            "SELECT f.id FROM fb_trace f \
+             WHERE NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = f.trace_id) \
+             ORDER BY f.id ASC",
+        )
+        .unwrap();
+    let fb_lj = db
+        .query(
+            "SELECT f.id FROM fb_trace f \
+             LEFT JOIN spans s ON s.trace_id = f.trace_id \
+             WHERE s.span_id IS NULL \
+             ORDER BY f.id ASC",
+        )
+        .unwrap();
+    assert_eq!(fb_ne.rows, vec![vec![JsonValue::Int(4)]]);
+    assert_eq!(fb_ne.rows, fb_lj.rows);
+
+    let fb_sc = db
+        .query(
+            "SELECT f.id, (SELECT COUNT(*) FROM spans s WHERE s.trace_id = f.trace_id) AS n \
+             FROM fb_trace f ORDER BY f.id ASC",
+        )
+        .unwrap();
+    assert_eq!(
+        fb_sc.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(8)],
+            vec![JsonValue::Int(2), JsonValue::Int(8)],
+            vec![JsonValue::Int(3), JsonValue::Int(8)],
+            vec![JsonValue::Int(4), JsonValue::Int(0)],
+        ]
+    );
+
+    // 6. Mixed-type correlation (String vs Int64) falls back cleanly to SQL `=` coercion.
+    db.query("CREATE TABLE mix_s (id Int64, k String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE mix_i (id Int64, k Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO mix_s VALUES (1, '500'), (2, '600')")
+        .unwrap();
+    db.query("INSERT INTO mix_i VALUES (10, 500)").unwrap();
+    let mix_ex = db
+        .query(
+            "SELECT s.id FROM mix_s s \
+             WHERE EXISTS (SELECT 1 FROM mix_i i WHERE i.k = s.k) \
+             ORDER BY s.id ASC",
+        )
+        .unwrap();
+    assert_eq!(mix_ex.rows, vec![vec![JsonValue::Int(1)]]);
+
+    // 7. Empty outer query must not trigger an eager error from inner table evaluation.
+    db.query("CREATE TABLE empty_outer (id Int64, k String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE bad_inner (id Int64, k String, v String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO bad_inner VALUES (1, 'a', 'not_an_int')")
+        .unwrap();
+    let empty_out_res = db
+        .query(
+            "SELECT o.id FROM empty_outer o \
+             WHERE EXISTS (SELECT 1 FROM bad_inner i WHERE i.k = o.k AND CAST(i.v AS Int64) = 1)",
+        )
+        .unwrap();
+    assert!(empty_out_res.rows.is_empty());
+
+    // 8. Non-aggregate correlated scalar subquery returns error ONLY when a matched key has >1 row.
     let err_res = db.query(
         "SELECT s.span_id, (SELECT c.span_id FROM spans c WHERE c.parent_span_id = s.span_id) AS only_child \
          FROM spans s WHERE s.user_id = 'u0'",
@@ -1048,11 +1469,11 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
         "non-aggregate correlated scalar subquery with multiple children must error"
     );
 
-    // Non-aggregate correlated scalar subquery with unique match (child -> parent lookup) succeeds!
+    // Selective LIMIT 5 non-aggregate correlated scalar subquery (child -> parent lookup) succeeds.
     let parent_name_res = db
         .query(
             "SELECT s.span_id, (SELECT p.name FROM spans p WHERE p.span_id = s.parent_span_id) AS pname \
-             FROM spans s WHERE s.user_id = 'u0' AND s.parent_span_id IS NULL LIMIT 5",
+             FROM spans s WHERE s.user_id = 'u0' AND s.parent_span_id IS NULL ORDER BY s.span_id ASC LIMIT 5",
         )
         .unwrap();
     assert_eq!(parent_name_res.rows.len(), 5);

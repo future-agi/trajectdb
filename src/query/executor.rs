@@ -1014,6 +1014,11 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
                 "compression_ratio" => return Some("Nullable(Float64)".into()),
                 _ => {}
             },
+            "system.settings" => match low.as_str() {
+                "name" | "value" | "description" | "type" => return Some("String".into()),
+                "changed" | "readonly" => return Some("UInt8".into()),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -14579,6 +14584,12 @@ impl TupleSubquerySet {
 }
 
 #[derive(Clone)]
+struct CorrKeySet {
+    set: HashSet<Vec<TypedGroupKey>, FastBuildHasher>,
+    norm_trace_id: Vec<bool>,
+}
+
+#[derive(Clone)]
 enum CorrScalarEntry {
     Value(JsonValue),
     TooManyRows,
@@ -14588,20 +14599,61 @@ enum CorrScalarEntry {
 struct CorrGenScalarTable {
     map: FastHashMap<Vec<TypedGroupKey>, CorrScalarEntry>,
     default_val: JsonValue,
+    norm_trace_id: Vec<bool>,
 }
 
 #[derive(Clone)]
 struct CorrInTable {
     /// `outer_corr_key_tuple -> (non_null_inner_values, inner_has_null)`
     map: FastHashMap<Vec<TypedGroupKey>, (HashSet<TypedGroupKey, FastBuildHasher>, bool)>,
+    norm_trace_id: Vec<bool>,
+    norm_val_trace_id: bool,
 }
 
 type CorrFallbackCacheKey = (usize, Option<usize>, String);
-type CorrFallbackCache =
-    Arc<std::sync::Mutex<HashMap<CorrFallbackCacheKey, Vec<Vec<JsonValue>>>>>;
 
-const MAX_CORR_FALLBACK_CACHE_ENTRIES: usize = 16_384;
+#[derive(Default)]
+struct CorrFallbackCacheState {
+    entries: HashMap<CorrFallbackCacheKey, Vec<Vec<JsonValue>>>,
+    approx_bytes: usize,
+}
+
+type CorrFallbackCache = Arc<std::sync::Mutex<CorrFallbackCacheState>>;
+
+const MAX_CORR_FALLBACK_CACHE_ENTRIES: usize = 4_096;
 const MAX_CORR_FALLBACK_CACHE_ROWS: usize = 64;
+const MAX_CORR_FALLBACK_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[inline]
+fn to_corr_group_key(v: &JsonValue, norm_trace_id: bool) -> TypedGroupKey {
+    if norm_trace_id
+        && let JsonValue::String(s) = v
+        && let Ok(tid) = TraceId::from_hex(s)
+    {
+        return TypedGroupKey::Str(tid.to_hex());
+    }
+    to_group_key(v)
+}
+
+fn estimate_corr_json_bytes(v: &JsonValue) -> usize {
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 24,
+        JsonValue::String(s) => 24 + s.len(),
+        JsonValue::Array(arr) => 24 + arr.iter().map(estimate_corr_json_bytes).sum::<usize>(),
+        JsonValue::Object(map) => {
+            24 + map
+                .iter()
+                .map(|(k, val)| 24 + k.len() + estimate_corr_json_bytes(val))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn estimate_corr_rows_bytes(rows: &[Vec<JsonValue>]) -> usize {
+    rows.iter()
+        .map(|r| 24 + r.iter().map(estimate_corr_json_bytes).sum::<usize>())
+        .sum()
+}
 
 #[derive(Default, Clone)]
 struct EvalContextExtras {
@@ -14655,8 +14707,8 @@ struct EvalContextExtras {
     /// exact algebraic `(min_v, max_v)` lookup tables (`k -> (min_v, max_v)`).
     corr_ne_tables: Vec<Arc<FastHashMap<i64, (i64, i64)>>>,
     /// Decorrelated general equality-correlated `[NOT] EXISTS` key-tuple sets (`spans`, built-ins,
-    /// custom tables, CTEs, any key type, RBAC/RLS-preserving).
-    corr_key_sets: Vec<Arc<HashSet<Vec<TypedGroupKey>, FastBuildHasher>>>,
+    /// custom tables, CTEs, any type-compatible key, RBAC/RLS-preserving).
+    corr_key_sets: Vec<Arc<CorrKeySet>>,
     /// Decorrelated general equality-correlated scalar subquery lookup tables (both aggregates
     /// with exact empty-group defaults like `COUNT -> 0`, and non-aggregate single-row lookups).
     corr_gen_scalar_tables: Vec<Arc<CorrGenScalarTable>>,
@@ -22419,7 +22471,7 @@ fn eval_correlated_subquery_rows(
     });
     if let (Some(cache), Some(key)) = (cache_handle, cache_key.as_ref())
         && let Ok(guard) = cache.lock()
-        && let Some(cached_rows) = guard.get(key)
+        && let Some(cached_rows) = guard.entries.get(key)
     {
         return Ok(cached_rows.clone());
     }
@@ -22435,10 +22487,18 @@ fn eval_correlated_subquery_rows(
     )?;
     if let (Some(cache), Some(key)) = (cache_handle, cache_key)
         && res.rows.len() <= MAX_CORR_FALLBACK_CACHE_ROWS
-        && let Ok(mut guard) = cache.lock()
-        && guard.len() < MAX_CORR_FALLBACK_CACHE_ENTRIES
     {
-        guard.insert(key, res.rows.clone());
+        let entry_bytes = 64usize
+            .saturating_add(key.2.len())
+            .saturating_add(estimate_corr_rows_bytes(&res.rows));
+        if let Ok(mut guard) = cache.lock()
+            && guard.entries.len() < MAX_CORR_FALLBACK_CACHE_ENTRIES
+            && guard.approx_bytes.saturating_add(entry_bytes) <= MAX_CORR_FALLBACK_CACHE_BYTES
+            && qctx.reserve_memory(entry_bytes).is_ok()
+        {
+            guard.approx_bytes = guard.approx_bytes.saturating_add(entry_bytes);
+            guard.entries.insert(key, res.rows.clone());
+        }
     }
     Ok(res.rows)
 }
@@ -31652,19 +31712,220 @@ fn scalar_agg_empty_default(expr: &Expr) -> Option<JsonValue> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorrColClass {
+    String,
+    Numeric,
+    Bool,
+}
+
+fn custom_col_type_to_corr_class(ct: &CustomColType) -> Option<CorrColClass> {
+    match unwrap_custom_col_type(ct) {
+        CustomColType::String | CustomColType::FixedString(_) | CustomColType::Uuid => {
+            Some(CorrColClass::String)
+        }
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64
+        | CustomColType::UInt8
+        | CustomColType::UInt16
+        | CustomColType::UInt32
+        | CustomColType::UInt64
+        | CustomColType::Float32
+        | CustomColType::Float64
+        | CustomColType::Decimal { .. } => Some(CorrColClass::Numeric),
+        CustomColType::Bool => Some(CorrColClass::Bool),
+        _ => None,
+    }
+}
+
+fn resolve_table_ref_col_corr_class(
+    db: &TrajectDb,
+    tr: &TableRef,
+    raw_name: Option<&str>,
+    bare_col: &str,
+    ctes: &CteMap,
+) -> Option<CorrColClass> {
+    if is_timestamp_col_name(bare_col) {
+        return None;
+    }
+    let col_low = bare_col.to_ascii_lowercase();
+    if col_low.starts_with("attributes.") || col_low == "attributes" {
+        return None;
+    }
+    match tr {
+        TableRef::Spans => match col_low.as_str() {
+            "trace_id" | "span_id" | "parent_span_id" | "id" | "name" | "kind" | "status"
+            | "status_message" | "model" | "provider" | "user_id" | "session_id"
+            | "conversation_id" | "agent_name" | "tool_name" | "mcp_server" | "mcp_method"
+            | "input_text" | "output_text" | "project_id" => Some(CorrColClass::String),
+            "duration_ms" | "duration_ns" | "cost_usd" | "total_tokens" | "prompt_tokens"
+            | "completion_tokens" | "input_tokens" | "output_tokens" | "cached_tokens"
+            | "reasoning_tokens" | "step_index" | "ttft_ms" => Some(CorrColClass::Numeric),
+            "is_deleted" => Some(CorrColClass::Bool),
+            _ => db
+                .builtin_table_extensions("spans")
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&col_low))
+                .and_then(|e| custom_col_type_to_corr_class(&e.col_type)),
+        },
+        TableRef::Scores => match col_low.as_str() {
+            "id" | "score_id" | "trace_id" | "span_id" | "name" | "eval_name" | "label"
+            | "comment" | "reason" | "source" | "user_id" | "session_id" | "project_id"
+            | "data_type" => Some(CorrColClass::String),
+            "score" | "value" => Some(CorrColClass::Numeric),
+            _ => db
+                .builtin_table_extensions("scores")
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&col_low))
+                .and_then(|e| custom_col_type_to_corr_class(&e.col_type)),
+        },
+        TableRef::Traces => match col_low.as_str() {
+            "trace_id" | "root_span_id" | "name" | "model" | "status" | "user_id"
+            | "session_id" | "conversation_id" | "project_id" => Some(CorrColClass::String),
+            "span_count" | "duration_ms" | "total_tokens" | "cost_usd" | "error_count" => {
+                Some(CorrColClass::Numeric)
+            }
+            _ => db
+                .builtin_table_extensions("traces")
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&col_low))
+                .and_then(|e| custom_col_type_to_corr_class(&e.col_type)),
+        },
+        TableRef::Users => match col_low.as_str() {
+            "user_id" => Some(CorrColClass::String),
+            "trace_count" | "span_count" | "total_tokens" | "total_cost_usd" => {
+                Some(CorrColClass::Numeric)
+            }
+            _ => None,
+        },
+        TableRef::Conversations => match col_low.as_str() {
+            "conversation_id" | "session_id" | "user_id" => Some(CorrColClass::String),
+            "trace_count" | "span_count" | "total_tokens" | "total_cost_usd" => {
+                Some(CorrColClass::Numeric)
+            }
+            _ => None,
+        },
+        TableRef::Memories => match col_low.as_str() {
+            "memory_id" | "user_id" | "agent_name" | "tier" | "content" | "trace_id"
+            | "span_id" | "supersedes" => Some(CorrColClass::String),
+            "confidence" | "salience" => Some(CorrColClass::Numeric),
+            _ => None,
+        },
+        _ => {
+            let cand = match tr {
+                TableRef::MaterializedView(n) => raw_name.unwrap_or(n.as_str()),
+                _ => raw_name?,
+            };
+            let low = cand.to_ascii_lowercase();
+            if low == "__dual__"
+                || low.starts_with("system.")
+                || ctes.contains_key(&low)
+                || db.mv_catalog().get_mv(cand).ok().flatten().is_some()
+                || db.mv_catalog().get_mv(&low).ok().flatten().is_some()
+            {
+                return None;
+            }
+            let actual = resolve_custom_table_name(db, cand)?;
+            let schema = db.custom_tables().describe_table(&actual).ok()?;
+            let col_def = schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(bare_col))?;
+            custom_col_type_to_corr_class(&col_def.col_type)
+        }
+    }
+}
+
+fn resolve_stmt_col_corr_class(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    col: &str,
+    ctes: &CteMap,
+) -> Option<CorrColClass> {
+    if is_timestamp_col_name(col) {
+        return None;
+    }
+    let default_alias = |tr: &TableRef, raw: Option<&str>| -> Option<String> {
+        raw.filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("__dual__"))
+            .map(|name| implicit_alias(name).to_string())
+            .or_else(|| {
+                let tn = table_ref_name_lower(tr);
+                (!tn.is_empty() && tn != "__dual__" && !tn.starts_with("__subq_")).then_some(tn)
+            })
+    };
+    let mut rels: Vec<(String, &TableRef, Option<&str>)> = Vec::with_capacity(1 + stmt.joins.len());
+    if let Some(al) = stmt
+        .from_alias
+        .clone()
+        .or_else(|| default_alias(&stmt.from, stmt.from_raw_name.as_deref()))
+    {
+        rels.push((
+            al.to_ascii_lowercase(),
+            &stmt.from,
+            stmt.from_raw_name.as_deref(),
+        ));
+    }
+    for jc in &stmt.joins {
+        if let Some(al) = jc
+            .alias
+            .clone()
+            .or_else(|| default_alias(&jc.table, jc.table_raw_name.as_deref()))
+        {
+            rels.push((
+                al.to_ascii_lowercase(),
+                &jc.table,
+                jc.table_raw_name.as_deref(),
+            ));
+        }
+    }
+    if let Some((pfx, bare)) = col.split_once('.') {
+        let pfx_low = pfx.to_ascii_lowercase();
+        let (_, tr, raw) = rels.iter().find(|(al, _, _)| *al == pfx_low)?;
+        return resolve_table_ref_col_corr_class(db, tr, *raw, bare, ctes);
+    }
+    let mut found: Option<CorrColClass> = None;
+    for (_, tr, raw) in &rels {
+        if let Some(cls) = resolve_table_ref_col_corr_class(db, tr, *raw, col, ctes) {
+            if let Some(prev) = found {
+                if prev != cls {
+                    return None;
+                }
+            } else {
+                found = Some(cls);
+            }
+        }
+    }
+    found
+}
+
+#[inline]
+fn should_propagate_decorr_inner_err(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::Timeout(_) | DbError::QueryCancelled(_) | DbError::ResourceExhausted(_)
+    )
+}
+
 struct GeneralCorrEqs {
     corr_eqs: Vec<(String, String)>,
+    norm_trace_id: Vec<bool>,
     inner_preds: Vec<Expr>,
     inner_aliases: HashSet<String>,
     inner_cols: Option<HashSet<String>>,
+    sub_normalizes_trace_id: bool,
 }
 
-/// Split `sub.where_clause` into equality correlations `(inner_col, outer_col)` and inner-only
-/// predicates. Returns `None` if any conjunct references outer columns outside simple equalities,
-/// if there are 0 or >4 equality correlations, or if any `JOIN ... ON` references outer columns.
+/// Split `sub.where_clause` into type-compatible equality correlations `(inner_col, outer_col)`
+/// and inner-only predicates. Returns `None` if any conjunct references outer columns outside
+/// simple equalities, if any correlated column pair lacks proven matching SQL value classes
+/// (preventing divergence on numeric-text coercion, `22P02`, or timestamp comparisons), if there
+/// are 0 or >4 equality correlations, or if any `JOIN ... ON` references outer columns.
 fn extract_general_corr_eqs(
     db: &TrajectDb,
     sub: &SelectStmt,
+    outer_stmt: &SelectStmt,
     outer: &OuterScopeInfo,
     ctes: &CteMap,
 ) -> Option<GeneralCorrEqs> {
@@ -31679,7 +31940,10 @@ fn extract_general_corr_eqs(
     if join_on_has_outer {
         return None;
     }
+    let sub_normalizes_trace_id = table_ref_is_builtin_otel(&sub.from)
+        || sub.joins.iter().any(|j| table_ref_is_builtin_otel(&j.table));
     let mut corr_eqs: Vec<(String, String)> = Vec::new();
+    let mut norm_trace_id: Vec<bool> = Vec::new();
     let mut inner_preds: Vec<Expr> = Vec::new();
     for sc in split_and_conjuncts_vec(sub_where) {
         if let Some((ic, oc)) = match_corr_col_cmp(
@@ -31689,7 +31953,17 @@ fn extract_general_corr_eqs(
             inner_cols.as_ref(),
             outer,
         ) {
+            let ic_cls = resolve_stmt_col_corr_class(db, sub, &ic, ctes)?;
+            let oc_cls = resolve_stmt_col_corr_class(db, outer_stmt, &oc, ctes)?;
+            if ic_cls != oc_cls {
+                return None;
+            }
+            let norm_tid = sub_normalizes_trace_id
+                && ic_cls == CorrColClass::String
+                && (expr_is_trace_id_col(&Expr::Column(ic.clone()))
+                    || expr_is_trace_id_col(&Expr::Column(oc.clone())));
             corr_eqs.push((ic, oc));
+            norm_trace_id.push(norm_tid);
         } else if expr_refs_any_outer_col(&sc, &inner_aliases, inner_cols.as_ref(), outer) {
             return None;
         } else {
@@ -31701,9 +31975,11 @@ fn extract_general_corr_eqs(
     }
     Some(GeneralCorrEqs {
         corr_eqs,
+        norm_trace_id,
         inner_preds,
         inner_aliases,
         inner_cols,
+        sub_normalizes_trace_id,
     })
 }
 
@@ -31712,6 +31988,7 @@ fn try_decorrelate_general_exists(
     db: &TrajectDb,
     sub: &SelectStmt,
     negated: bool,
+    outer_stmt: &SelectStmt,
     outer: &OuterScopeInfo,
     ctes: &CteMap,
     ctx: &mut EvalContext,
@@ -31741,9 +32018,10 @@ fn try_decorrelate_general_exists(
     }
     let Some(GeneralCorrEqs {
         corr_eqs,
+        norm_trace_id,
         inner_preds,
         ..
-    }) = extract_general_corr_eqs(db, sub, outer, ctes)
+    }) = extract_general_corr_eqs(db, sub, outer_stmt, outer, ctes)
     else {
         return Ok(None);
     };
@@ -31761,7 +32039,7 @@ fn try_decorrelate_general_exists(
     inner_q.limit = None;
     inner_q.where_clause = combine_predicates(BinOp::And, inner_preds);
 
-    let res = execute_select_with_ctes_depth(
+    let res = match execute_select_with_ctes_depth(
         db,
         Box::new(inner_q),
         ctes,
@@ -31770,7 +32048,11 @@ fn try_decorrelate_general_exists(
         session_id,
         qctx,
         depth + 1,
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(e) if should_propagate_decorr_inner_err(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let n_keys = corr_eqs.len();
     let mut set: HashSet<Vec<TypedGroupKey>, FastBuildHasher> =
         HashSet::with_capacity_and_hasher(res.rows.len(), FastBuildHasher::new());
@@ -31779,7 +32061,14 @@ fn try_decorrelate_general_exists(
         if row.len() != n_keys || row.iter().any(|v| matches!(v, JsonValue::Null)) {
             continue;
         }
-        set.insert(row.iter().map(to_group_key).collect());
+        let key: Vec<TypedGroupKey> = row
+            .iter()
+            .zip(norm_trace_id.iter())
+            .map(|(v, &nt)| to_corr_group_key(v, nt))
+            .collect();
+        if set.insert(key) {
+            qctx.reserve_memory(32usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row))))?;
+        }
     }
     if set.is_empty() {
         return Ok(Some(Expr::Literal(Literal::Bool(negated))));
@@ -31788,7 +32077,10 @@ fn try_decorrelate_general_exists(
         .extras
         .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
     let slot_id = ex.corr_key_sets.len();
-    ex.corr_key_sets.push(Arc::new(set));
+    ex.corr_key_sets.push(Arc::new(CorrKeySet {
+        set,
+        norm_trace_id,
+    }));
     let mut args = Vec::with_capacity(2 + n_keys);
     args.push(Expr::Literal(Literal::Int(slot_id as i64)));
     args.push(Expr::Literal(Literal::Bool(negated)));
@@ -31805,6 +32097,7 @@ fn try_decorrelate_general_exists(
 fn try_decorrelate_general_scalar(
     db: &TrajectDb,
     sub: &SelectStmt,
+    outer_stmt: &SelectStmt,
     outer: &OuterScopeInfo,
     ctes: &CteMap,
     ctx: &mut EvalContext,
@@ -31838,10 +32131,12 @@ fn try_decorrelate_general_scalar(
     }
     let Some(GeneralCorrEqs {
         corr_eqs,
+        norm_trace_id,
         inner_preds,
         inner_aliases,
         inner_cols,
-    }) = extract_general_corr_eqs(db, sub, outer, ctes)
+        ..
+    }) = extract_general_corr_eqs(db, sub, outer_stmt, outer, ctes)
     else {
         return Ok(None);
     };
@@ -31884,7 +32179,7 @@ fn try_decorrelate_general_scalar(
         grouped.limit = None;
         grouped.where_clause = combine_predicates(BinOp::And, inner_preds);
 
-        let res = execute_select_with_ctes_depth(
+        let res = match execute_select_with_ctes_depth(
             db,
             Box::new(grouped),
             ctes,
@@ -31893,7 +32188,11 @@ fn try_decorrelate_general_scalar(
             session_id,
             qctx,
             depth + 1,
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) if should_propagate_decorr_inner_err(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
         map.reserve(res.rows.len());
         for row in res.rows {
             qctx.check()?;
@@ -31902,7 +32201,14 @@ fn try_decorrelate_general_scalar(
             {
                 continue;
             }
-            let key: Vec<TypedGroupKey> = row[..n_keys].iter().map(to_group_key).collect();
+            qctx.reserve_memory(
+                48usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row))),
+            )?;
+            let key: Vec<TypedGroupKey> = row[..n_keys]
+                .iter()
+                .zip(norm_trace_id.iter())
+                .map(|(v, &nt)| to_corr_group_key(v, nt))
+                .collect();
             map.insert(key, CorrScalarEntry::Value(row[n_keys].clone()));
         }
         def
@@ -31928,7 +32234,7 @@ fn try_decorrelate_general_scalar(
         inner_q.limit = None;
         inner_q.where_clause = combine_predicates(BinOp::And, inner_preds);
 
-        let res = execute_select_with_ctes_depth(
+        let res = match execute_select_with_ctes_depth(
             db,
             Box::new(inner_q),
             ctes,
@@ -31937,7 +32243,11 @@ fn try_decorrelate_general_scalar(
             session_id,
             qctx,
             depth + 1,
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) if should_propagate_decorr_inner_err(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
         map.reserve(res.rows.len());
         for row in res.rows {
             qctx.check()?;
@@ -31946,9 +32256,17 @@ fn try_decorrelate_general_scalar(
             {
                 continue;
             }
-            let key: Vec<TypedGroupKey> = row[..n_keys].iter().map(to_group_key).collect();
+            let key: Vec<TypedGroupKey> = row[..n_keys]
+                .iter()
+                .zip(norm_trace_id.iter())
+                .map(|(v, &nt)| to_corr_group_key(v, nt))
+                .collect();
             match map.entry(key) {
                 std::collections::hash_map::Entry::Vacant(v) => {
+                    qctx.reserve_memory(
+                        48usize
+                            .saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row))),
+                    )?;
                     v.insert(CorrScalarEntry::Value(row[n_keys].clone()));
                 }
                 std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -31965,8 +32283,11 @@ fn try_decorrelate_general_scalar(
         .extras
         .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
     let slot_id = ex.corr_gen_scalar_tables.len();
-    ex.corr_gen_scalar_tables
-        .push(Arc::new(CorrGenScalarTable { map, default_val }));
+    ex.corr_gen_scalar_tables.push(Arc::new(CorrGenScalarTable {
+        map,
+        default_val,
+        norm_trace_id,
+    }));
     let mut args = Vec::with_capacity(1 + n_keys);
     args.push(Expr::Literal(Literal::Int(slot_id as i64)));
     for (_, oc) in corr_eqs {
@@ -31984,6 +32305,7 @@ fn try_decorrelate_general_in(
     lhs: &Expr,
     sub: &SelectStmt,
     negated: bool,
+    outer_stmt: &SelectStmt,
     outer: &OuterScopeInfo,
     ctes: &CteMap,
     ctx: &mut EvalContext,
@@ -32020,18 +32342,37 @@ fn try_decorrelate_general_in(
     {
         return Ok(None);
     }
+    // Require proven matching column classes on `lhs` and `proj_expr` so `IN` membership never
+    // diverges from SQL `=` coercion or `22P02` error semantics.
+    let (Expr::Column(lhs_col), Expr::Column(proj_col)) = (lhs, proj_expr) else {
+        return Ok(None);
+    };
+    let Some(lhs_cls) = resolve_stmt_col_corr_class(db, outer_stmt, lhs_col, ctes) else {
+        return Ok(None);
+    };
+    let Some(proj_cls) = resolve_stmt_col_corr_class(db, sub, proj_col, ctes) else {
+        return Ok(None);
+    };
+    if lhs_cls != proj_cls {
+        return Ok(None);
+    }
     let Some(GeneralCorrEqs {
         corr_eqs,
+        norm_trace_id,
         inner_preds,
         inner_aliases,
         inner_cols,
-    }) = extract_general_corr_eqs(db, sub, outer, ctes)
+        sub_normalizes_trace_id,
+    }) = extract_general_corr_eqs(db, sub, outer_stmt, outer, ctes)
     else {
         return Ok(None);
     };
     if expr_refs_any_outer_col(proj_expr, &inner_aliases, inner_cols.as_ref(), outer) {
         return Ok(None);
     }
+    let norm_val_trace_id = (ctx.normalize_otel_trace_id || sub_normalizes_trace_id)
+        && lhs_cls == CorrColClass::String
+        && (expr_is_trace_id_col(lhs) || expr_is_trace_id_col(proj_expr));
     let n_keys = corr_eqs.len();
     let mut inner_q = sub.clone();
     let mut projs = Vec::with_capacity(n_keys + 1);
@@ -32051,7 +32392,7 @@ fn try_decorrelate_general_in(
     inner_q.limit = None;
     inner_q.where_clause = combine_predicates(BinOp::And, inner_preds);
 
-    let res = execute_select_with_ctes_depth(
+    let res = match execute_select_with_ctes_depth(
         db,
         Box::new(inner_q),
         ctes,
@@ -32060,7 +32401,11 @@ fn try_decorrelate_general_in(
         session_id,
         qctx,
         depth + 1,
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(e) if should_propagate_decorr_inner_err(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let mut map: FastHashMap<Vec<TypedGroupKey>, (HashSet<TypedGroupKey, FastBuildHasher>, bool)> =
         FastHashMap::with_hasher(FastBuildHasher::new());
     for row in res.rows {
@@ -32068,14 +32413,23 @@ fn try_decorrelate_general_in(
         if row.len() != n_keys + 1 || row[..n_keys].iter().any(|v| matches!(v, JsonValue::Null)) {
             continue;
         }
-        let key: Vec<TypedGroupKey> = row[..n_keys].iter().map(to_group_key).collect();
+        qctx.reserve_memory(
+            48usize.saturating_add(estimate_corr_rows_bytes(std::slice::from_ref(&row))),
+        )?;
+        let key: Vec<TypedGroupKey> = row[..n_keys]
+            .iter()
+            .zip(norm_trace_id.iter())
+            .map(|(v, &nt)| to_corr_group_key(v, nt))
+            .collect();
         let entry = map
             .entry(key)
             .or_insert_with(|| (HashSet::with_hasher(FastBuildHasher::new()), false));
         if matches!(row[n_keys], JsonValue::Null) {
             entry.1 = true;
         } else {
-            entry.0.insert(to_group_key(&row[n_keys]));
+            entry
+                .0
+                .insert(to_corr_group_key(&row[n_keys], norm_val_trace_id));
         }
     }
     if map.is_empty() {
@@ -32085,7 +32439,11 @@ fn try_decorrelate_general_in(
         .extras
         .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
     let slot_id = ex.corr_in_tables.len();
-    ex.corr_in_tables.push(Arc::new(CorrInTable { map }));
+    ex.corr_in_tables.push(Arc::new(CorrInTable {
+        map,
+        norm_trace_id,
+        norm_val_trace_id,
+    }));
     let mut args = Vec::with_capacity(3 + n_keys);
     args.push(Expr::Literal(Literal::Int(slot_id as i64)));
     args.push(Expr::Literal(Literal::Bool(negated)));
@@ -32103,6 +32461,7 @@ fn try_decorrelate_general_in(
 fn rewrite_general_corr_expr(
     db: &TrajectDb,
     expr: &mut Expr,
+    outer_stmt: &SelectStmt,
     outer: &OuterScopeInfo,
     ctes: &CteMap,
     ctx: &mut EvalContext,
@@ -32120,6 +32479,7 @@ fn rewrite_general_corr_expr(
                     db,
                     sub,
                     true,
+                    outer_stmt,
                     outer,
                     ctes,
                     ctx,
@@ -32136,6 +32496,7 @@ fn rewrite_general_corr_expr(
             rewrite_general_corr_expr(
                 db,
                 inner,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32151,6 +32512,7 @@ fn rewrite_general_corr_expr(
                 db,
                 sub,
                 false,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32169,6 +32531,7 @@ fn rewrite_general_corr_expr(
             if let Some(repl) = try_decorrelate_general_scalar(
                 db,
                 sub,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32187,6 +32550,7 @@ fn rewrite_general_corr_expr(
             let mut ch = rewrite_general_corr_expr(
                 db,
                 lhs,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32201,6 +32565,7 @@ fn rewrite_general_corr_expr(
                 lhs,
                 subquery,
                 false,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32219,6 +32584,7 @@ fn rewrite_general_corr_expr(
             let mut ch = rewrite_general_corr_expr(
                 db,
                 lhs,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32233,6 +32599,7 @@ fn rewrite_general_corr_expr(
                 lhs,
                 subquery,
                 true,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32251,6 +32618,7 @@ fn rewrite_general_corr_expr(
             let a = rewrite_general_corr_expr(
                 db,
                 left,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32263,6 +32631,7 @@ fn rewrite_general_corr_expr(
             let b = rewrite_general_corr_expr(
                 db,
                 right,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32282,6 +32651,7 @@ fn rewrite_general_corr_expr(
         | Expr::CountDistinct(e) => rewrite_general_corr_expr(
             db,
             e,
+            outer_stmt,
             outer,
             ctes,
             ctx,
@@ -32297,6 +32667,7 @@ fn rewrite_general_corr_expr(
             let a = rewrite_general_corr_expr(
                 db,
                 e,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32309,6 +32680,7 @@ fn rewrite_general_corr_expr(
             let b = rewrite_general_corr_expr(
                 db,
                 low,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32321,6 +32693,7 @@ fn rewrite_general_corr_expr(
             let c = rewrite_general_corr_expr(
                 db,
                 high,
+                outer_stmt,
                 outer,
                 ctes,
                 ctx,
@@ -32338,6 +32711,7 @@ fn rewrite_general_corr_expr(
                 ch |= rewrite_general_corr_expr(
                     db,
                     a,
+                    outer_stmt,
                     outer,
                     ctes,
                     ctx,
@@ -32360,6 +32734,7 @@ fn rewrite_general_corr_expr(
                 ch |= rewrite_general_corr_expr(
                     db,
                     op,
+                    outer_stmt,
                     outer,
                     ctes,
                     ctx,
@@ -32374,6 +32749,7 @@ fn rewrite_general_corr_expr(
                 ch |= rewrite_general_corr_expr(
                     db,
                     c,
+                    outer_stmt,
                     outer,
                     ctes,
                     ctx,
@@ -32386,6 +32762,7 @@ fn rewrite_general_corr_expr(
                 ch |= rewrite_general_corr_expr(
                     db,
                     t,
+                    outer_stmt,
                     outer,
                     ctes,
                     ctx,
@@ -32400,6 +32777,7 @@ fn rewrite_general_corr_expr(
                 ch |= rewrite_general_corr_expr(
                     db,
                     el,
+                    outer_stmt,
                     outer,
                     ctes,
                     ctx,
@@ -32417,9 +32795,8 @@ fn rewrite_general_corr_expr(
 }
 
 /// General equality-correlated subquery decorrelator over `WHERE`, `SELECT` projections, and
-/// `HAVING` for all tables (including `spans`, built-in tables, custom tables, CTEs, and
-/// tenant-scoped roles). Turns `O(N^2)` per-row nested execution into `O(N)` single-pass hash
-/// semi-join / anti-join / grouped lookup tables.
+/// `HAVING` for all tables (including `spans`, built-in tables, custom tables, and tenant-scoped
+/// roles). Skips replicated apply so mixed-version Raft replay semantics stay unchanged.
 #[allow(clippy::too_many_arguments)]
 fn decorrelate_general_subqueries(
     db: &TrajectDb,
@@ -32432,13 +32809,18 @@ fn decorrelate_general_subqueries(
     qctx: &QueryExecutionContext,
     depth: usize,
 ) -> Result<()> {
+    if is_in_replicated_apply() {
+        return Ok(());
+    }
     let outer = build_outer_scope_info(db, stmt, ctes);
+    let outer_snapshot = stmt.clone();
     let mut changed = false;
 
     if let Some(ref mut w) = stmt.where_clause
         && rewrite_general_corr_expr(
             db,
             w,
+            &outer_snapshot,
             &outer,
             ctes,
             ctx,
@@ -32452,29 +32834,39 @@ fn decorrelate_general_subqueries(
         changed = true;
     }
 
-    for item in &mut stmt.projections {
-        if let SelectItem::Expr { expr, alias } = item {
-            let orig_name = if alias.is_none() {
-                Some(default_expr_name(expr))
-            } else {
-                None
-            };
-            if rewrite_general_corr_expr(
-                db,
-                expr,
-                &outer,
-                ctes,
-                ctx,
-                start,
-                active_role,
-                session_id,
-                qctx,
-                depth,
-            )? {
-                if alias.is_none() {
-                    *alias = orig_name;
+    // Avoid eager full-table projection materialization on tiny unordered `LIMIT` queries.
+    let tiny_unordered_limit = stmt.limit.is_some_and(|l| l <= 32)
+        && stmt.order_by.is_empty()
+        && stmt.group_by.is_empty()
+        && stmt.group_by_exprs.is_empty()
+        && !stmt.distinct;
+
+    if !tiny_unordered_limit {
+        for item in &mut stmt.projections {
+            if let SelectItem::Expr { expr, alias } = item {
+                let orig_name = if alias.is_none() {
+                    Some(default_expr_name(expr))
+                } else {
+                    None
+                };
+                if rewrite_general_corr_expr(
+                    db,
+                    expr,
+                    &outer_snapshot,
+                    &outer,
+                    ctes,
+                    ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    qctx,
+                    depth,
+                )? {
+                    if alias.is_none() {
+                        *alias = orig_name;
+                    }
+                    changed = true;
                 }
-                changed = true;
             }
         }
     }
@@ -32483,6 +32875,7 @@ fn decorrelate_general_subqueries(
         && rewrite_general_corr_expr(
             db,
             h,
+            &outer_snapshot,
             &outer,
             ctes,
             ctx,
@@ -33208,7 +33601,7 @@ fn execute_select_leaf_inner(
                 ex.ctes = Some(Arc::new(ctes.clone()));
             }
             ex.corr_fallback_cache
-                .get_or_insert_with(|| Arc::new(std::sync::Mutex::new(HashMap::new())));
+                .get_or_insert_with(|| Arc::new(std::sync::Mutex::new(CorrFallbackCacheState::default())));
         }
         ex.session_id = session_id.to_string();
         ex.depth = depth;
@@ -45907,7 +46300,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 else {
                     return JsonValue::Bool(negated);
                 };
-                let Some(set) = ctx
+                let Some(entry) = ctx
                     .extras
                     .as_deref()
                     .and_then(|ex| ex.corr_key_sets.get(slot_id))
@@ -45915,14 +46308,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Bool(negated);
                 };
                 let mut key: Vec<TypedGroupKey> = Vec::with_capacity(args.len() - 2);
-                for a in &args[2..] {
+                for (idx, a) in args[2..].iter().enumerate() {
                     let v = eval_expr(a, row, ctx);
                     if matches!(v, JsonValue::Null) {
                         return JsonValue::Bool(negated);
                     }
-                    key.push(to_group_key(&v));
+                    let nt = entry.norm_trace_id.get(idx).copied().unwrap_or(false);
+                    key.push(to_corr_group_key(&v, nt));
                 }
-                let exists = set.contains(&key);
+                let exists = entry.set.contains(&key);
                 JsonValue::Bool(if negated { !exists } else { exists })
             }
             "__CORR_GEN_SCALAR_LOOKUP" => {
@@ -45943,12 +46337,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let mut key: Vec<TypedGroupKey> = Vec::with_capacity(args.len() - 1);
-                for a in &args[1..] {
+                for (idx, a) in args[1..].iter().enumerate() {
                     let v = eval_expr(a, row, ctx);
                     if matches!(v, JsonValue::Null) {
                         return table.default_val.clone();
                     }
-                    key.push(to_group_key(&v));
+                    let nt = table.norm_trace_id.get(idx).copied().unwrap_or(false);
+                    key.push(to_corr_group_key(&v, nt));
                 }
                 match table.map.get(&key) {
                     None => table.default_val.clone(),
@@ -45982,12 +46377,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Bool(negated);
                 };
                 let mut key: Vec<TypedGroupKey> = Vec::with_capacity(args.len() - 3);
-                for a in &args[3..] {
+                for (idx, a) in args[3..].iter().enumerate() {
                     let v = eval_expr(a, row, ctx);
                     if matches!(v, JsonValue::Null) {
                         return JsonValue::Bool(negated);
                     }
-                    key.push(to_group_key(&v));
+                    let nt = table.norm_trace_id.get(idx).copied().unwrap_or(false);
+                    key.push(to_corr_group_key(&v, nt));
                 }
                 let Some((inner_set, has_null)) = table.map.get(&key) else {
                     return JsonValue::Bool(negated);
@@ -45996,7 +46392,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(lhs_val, JsonValue::Null) {
                     return JsonValue::Null;
                 }
-                if inner_set.contains(&to_group_key(&lhs_val)) {
+                if inner_set.contains(&to_corr_group_key(&lhs_val, table.norm_val_trace_id)) {
                     JsonValue::Bool(!negated)
                 } else if *has_null {
                     JsonValue::Null
@@ -105952,6 +106348,7 @@ fn materialize_system_table(
                 "changed".into(),
                 "description".into(),
                 "type".into(),
+                "readonly".into(),
             ];
             let entries: Vec<(&str, String, bool, &str, &str)> = vec![
                 ("version", env!("CARGO_PKG_VERSION").to_string(), false, "TrajectDB server version", "String"),
@@ -105972,6 +106369,7 @@ fn materialize_system_table(
                     r.insert("changed".into(), JsonValue::Bool(ch));
                     r.insert("description".into(), JsonValue::String(d.into()));
                     r.insert("type".into(), JsonValue::String(t.into()));
+                    r.insert("readonly".into(), JsonValue::Int(0));
                     r
                 })
                 .collect();

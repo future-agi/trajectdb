@@ -1366,7 +1366,7 @@ fn tra21_clickhouse_string_and_like_escapes_tcp_http_vs_pgwire_standard() {
         );
     }
 
-    // 5. Parameter substitution TSV unescaping + backslash SQL-injection defense under ClickHouse dialect!
+    // 5. Parameter substitution TSV unescaping + backslash quoting under ClickHouse dialect.
     let (st_p, body_p) = send_http(
         &http.addr,
         "GET",

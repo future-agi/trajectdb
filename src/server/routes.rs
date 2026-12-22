@@ -6893,8 +6893,9 @@ fn escape_clickhouse_tsv(s: &str) -> String {
 }
 
 /// Unescape ClickHouse HTTP `param_*` TabSeparated-escaped text (`\'`, `\\`, `\t`, `\n`, `\r`,
-/// `\0`, `\b`, `\f`, `\a`, `\v`, `\e`, `\"`, `\/`, `` \` ``) before typed binding.
-/// Unknown `\c` sequences keep their backslash verbatim.
+/// `\0`, `\b`, `\f`, `\a`, `\v`, `\e`, `\"`, `\/`, `\=`, `` \` ``, and a backslash before any
+/// raw ASCII control character `0x00..=0x1F` as emitted by `clickhouse-connect`) before typed
+/// binding. Unknown `\c` sequences keep their backslash verbatim.
 fn unescape_clickhouse_tsv(raw: &str) -> String {
     if !raw.contains('\\') {
         return raw.to_string();
@@ -6912,6 +6913,7 @@ fn unescape_clickhouse_tsv(raw: &str) -> String {
             Some('`') => out.push('`'),
             Some('\\') => out.push('\\'),
             Some('/') => out.push('/'),
+            Some('=') => out.push('='),
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
@@ -6921,6 +6923,7 @@ fn unescape_clickhouse_tsv(raw: &str) -> String {
             Some('a') => out.push('\u{07}'),
             Some('v') => out.push('\u{0B}'),
             Some('e') => out.push('\u{1B}'),
+            Some(ctrl) if (ctrl as u32) <= 0x1F => out.push(ctrl),
             Some(other) => {
                 out.push('\\');
                 out.push(other);
@@ -7056,6 +7059,7 @@ fn split_ch_http_array_elements(inner: &str) -> std::result::Result<Vec<(String,
                             '`' => val.push('`'),
                             '\\' => val.push('\\'),
                             '/' => val.push('/'),
+                            '=' => val.push('='),
                             'n' => val.push('\n'),
                             'r' => val.push('\r'),
                             't' => val.push('\t'),
@@ -7065,6 +7069,7 @@ fn split_ch_http_array_elements(inner: &str) -> std::result::Result<Vec<(String,
                             'a' => val.push('\u{07}'),
                             'v' => val.push('\u{0B}'),
                             'e' => val.push('\u{1B}'),
+                            ctrl if (ctrl as u32) <= 0x1F => val.push(ctrl),
                             other => {
                                 val.push('\\');
                                 val.push(other);
@@ -7313,10 +7318,14 @@ fn format_clickhouse_param_value_depth(
         || t_low.starts_with("decimal256(")
     {
         let num = raw.trim();
-        if !is_valid_ch_decimal_literal(num) {
-            return Err(format!("invalid decimal parameter value '{raw}' for {ch_type}"));
+        if is_valid_ch_decimal_literal(num) {
+            return Ok(num.to_string());
         }
-        return Ok(num.to_string());
+        // Also accept finite scientific-notation decimal parameters (e.g., `1e3`, `-2.5e-2`).
+        if let Some(v) = num.parse::<f64>().ok().filter(|f| f.is_finite()) {
+            return Ok(format!("{v}"));
+        }
+        return Err(format!("invalid decimal parameter value '{raw}' for {ch_type}"));
     }
     match t_low.as_str() {
         "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {

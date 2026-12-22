@@ -18049,33 +18049,23 @@ fn scatter_gather_clickhouse(
 
     let row_count = merged.rows.len() as i64;
     let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
-    let (table_hint, ch_expr_types) =
+    let (table_hint, _ch_expr_types) =
         crate::query::executor::extract_sql_column_type_hints_pub(Some(&sql));
+    let sample = crate::query::executor::QueryResult {
+        columns: merged.columns.clone(),
+        rows: rows_pos.iter().take(64).cloned().collect(),
+        elapsed_ms: merged.elapsed_ms,
+        segments_scanned: 0,
+        segments_pruned: 0,
+        text_output: None,
+        extra_json: None,
+    };
     let ch_col_types: Vec<String> = if let Some(ref tbl) = table_hint
         && let Some(schema_cols) = describe_custom_table_schema(state, tbl, fwd_hdrs)
     {
-        let sample = crate::query::executor::QueryResult {
-            columns: merged.columns.clone(),
-            rows: rows_pos.iter().take(64).cloned().collect(),
-            elapsed_ms: merged.elapsed_ms,
-            segments_scanned: 0,
-            segments_pruned: 0,
-            text_output: None,
-            extra_json: None,
-        };
         sample.clickhouse_column_types_with_table_schema(Some(&sql), tbl, &schema_cols)
     } else {
-        merged
-            .columns
-            .iter()
-            .map(|c| {
-                ch_expr_types
-                    .get(c)
-                    .or_else(|| ch_expr_types.get(&c.to_ascii_lowercase()))
-                    .cloned()
-                    .unwrap_or_else(|| "String".into())
-            })
-            .collect()
+        sample.clickhouse_column_types(Some(&sql))
     };
     let quote_64bit_ints =
         crate::server::ch_http_format::resolve_output_format_json_quote_64bit_integers(
