@@ -2184,6 +2184,8 @@ pub(crate) struct RawImageOwner {
     /// Stamped by the coordinator for replicated writes. Without it, a replicated apply uses the
     /// leader's timestamp (or zero), never the local clock.
     pub timestamp_ns: Option<u64>,
+    /// Tenant and policy attributes stamped onto the resulting `MediaAsset` row.
+    pub attributes: BTreeMap<String, JsonValue>,
 }
 
 impl RawImageOwner {
@@ -2200,6 +2202,15 @@ impl RawImageOwner {
                 h.update(&t.0);
             }
             h.update(&info.media_hash.0);
+            if !self.attributes.is_empty() {
+                h.update(&[0]);
+                for (k, v) in &self.attributes {
+                    h.update(k.as_bytes());
+                    h.update(b"=");
+                    h.update(v.to_canonical_string().as_bytes());
+                    h.update(&[0]);
+                }
+            }
             h.finalize()
         };
         let trace_id = self.trace_id.unwrap_or_else(|| {
@@ -2239,7 +2250,7 @@ impl RawImageOwner {
             transcript: String::new(),
             caption: String::new(),
             storage_tier: "HOT".into(),
-            attributes: BTreeMap::new(),
+            attributes: self.attributes.clone(),
         }
     }
 }
@@ -15087,6 +15098,15 @@ impl TrajectDb {
         self.enforce_geo_residency_for_record_with_cache(attributes, user_id, trace_id, true)
     }
 
+    /// Retrieve a stored `MediaAsset` row by its LSM key (`{trace_id}:{step_index:08}:{asset_id}`).
+    pub(crate) fn get_media_asset(&self, lsm_key: &str) -> Result<Option<MediaAsset>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.get_media_asset(lsm_key)
+    }
+
     pub(crate) fn put_media_blob_scoped(
         &self,
         raw_bytes: &[u8],
@@ -15220,7 +15240,7 @@ impl TrajectDb {
         let (width, height, fmt) = image;
         self.ensure_writable()?;
         self.enforce_media_asset_geo_residency(
-            &BTreeMap::new(),
+            &owner.attributes,
             &owner.user_id,
             owner.trace_id.as_ref(),
         )?;
@@ -17651,14 +17671,22 @@ impl TrajectDb {
         let Some(rname) = role else {
             return Ok((true, None));
         };
-        let db = self
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let r = db.eval_lsm.get_role(rname)?.ok_or_else(|| {
-            DbError::InvalidArgument(format!("permission denied: unknown role '{rname}'"))
-        })?;
-        Ok((r.is_superuser || r.can_admin, Some(r.role_name.to_ascii_lowercase())))
+        let (r, rls_bound) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let r = db.eval_lsm.get_role(rname)?.ok_or_else(|| {
+                DbError::InvalidArgument(format!("permission denied: unknown role '{rname}'"))
+            })?;
+            let bound = db
+                .all_policies_effective()?
+                .iter()
+                .any(|p| p.role_name.eq_ignore_ascii_case(&r.role_name));
+            (r, bound)
+        };
+        let unscoped_admin = r.is_superuser || (r.can_admin && !rls_bound);
+        Ok((unscoped_admin, Some(r.role_name.to_ascii_lowercase())))
     }
 
     pub fn list_materialized_views(&self) -> Result<Vec<MaterializedView>> {
@@ -19684,6 +19712,31 @@ impl TrajectDb {
             .is_none_or(|role| !role.rls_policies.is_empty()))
     }
 
+    /// Returns `true` only for a superuser or an admin role that is not bound by any row-level
+    /// security policy. Whole-store routes, caches, and unfiltered scans require this predicate.
+    pub(crate) fn principal_is_unscoped_admin(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> Result<bool> {
+        if !principal.is_admin {
+            return Ok(false);
+        }
+        if principal.is_superuser {
+            return Ok(true);
+        }
+        if principal
+            .tenant_scopes
+            .iter()
+            .any(|s| s.starts_with("rls:"))
+        {
+            return Ok(false);
+        }
+        match principal.resolved_role.as_deref() {
+            Some(role) => Ok(!self.role_is_rls_bound(role)?),
+            None => Ok(false),
+        }
+    }
+
     /// Returns true if authentication is active (OIDC, static `config.api_keys`, OR any DB RBAC role with an API key!).
     /// Runs completely lock-free against `self.auth_cache` (zero `self.inner` contention!).
     pub fn requires_auth(&self) -> bool {
@@ -20000,18 +20053,47 @@ impl TrajectDb {
         Ok(report)
     }
 
+    /// Resolve media/blob ACL scopes for `principal`: superusers and unscoped admin roles keep
+    /// their admin scope, while policy-bound admin roles use their derived `rls:...` tenant scope
+    /// so media ownership and reads stay isolated to their policy scope.
+    pub(crate) fn effective_media_scopes(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> Vec<String> {
+        if self.principal_is_unscoped_admin(principal).unwrap_or(false) {
+            return principal.tenant_scopes.clone();
+        }
+        if principal.is_admin
+            && let Some(role_name) = principal.resolved_role.as_deref()
+            && let Ok(Some(role)) = self.lookup_cached_role_by_name(role_name)
+            && !role.rls_policies.is_empty()
+        {
+            let (scopes, _) =
+                derive_role_tenant_scopes(&role.role_name, false, &role.rls_policies, true);
+            return scopes;
+        }
+        principal.tenant_scopes.clone()
+    }
+
     /// Fail-closed check whether `principal` is allowed to read content-addressed `media_hash`.
     pub fn can_read_media_for_principal(
         &self,
         media_hash: &str,
         principal: &AuthenticatedPrincipal,
     ) -> bool {
-        if principal.is_admin {
+        if self.principal_is_unscoped_admin(principal).unwrap_or(false) {
             return true;
         }
-        if self
-            .media_acl
-            .can_read_any(media_hash, &principal.tenant_scopes, false)
+        let scopes = self.effective_media_scopes(principal);
+        if self.media_acl.can_read_any(media_hash, &scopes, false) {
+            return true;
+        }
+        // Preserve read compatibility for pre-upgrade blobs owned by `scope:admin` when accessed
+        // by a policy-bound admin role; new uploads by such roles record their `rls:...` scope.
+        if principal.is_admin
+            && self
+                .media_acl
+                .can_read(media_hash, "scope:admin", false)
         {
             return true;
         }
@@ -20024,8 +20106,8 @@ impl TrajectDb {
         media_hash: &str,
         principal: &AuthenticatedPrincipal,
     ) -> Result<()> {
-        self.media_acl
-            .grant_owners(media_hash, &principal.tenant_scopes)
+        let scopes = self.effective_media_scopes(principal);
+        self.media_acl.grant_owners(media_hash, &scopes)
     }
 
     /// Unified fail-closed HTTP Bearer / API-Key / OIDC JWT authenticator resolving caller identity,
@@ -20486,7 +20568,7 @@ impl TrajectDb {
                     && let Some(expected) = role.api_key_hash
                     && ct_bytes_eq(&expected, &kh)
                 {
-                    return role.is_superuser || role.can_admin;
+                    return role.is_superuser || (role.can_admin && role.rls_policies.is_empty());
                 }
                 if let Some(expected) = cache.static_admin_keys.get(&kh)
                     && ct_bytes_eq(expected, &kh)

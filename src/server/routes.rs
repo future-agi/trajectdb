@@ -691,9 +691,20 @@ pub(crate) fn handle_request_with_policy(
 ///   unauthenticated peers without a valid cluster peer token or mTLS).
 /// - When `--raft-peer-token` is configured, requires a matching constant-time
 ///   `X-TrajectDB-Cluster-Token` header.
-/// - When no `--raft-peer-token` is configured, requires an admin principal (`principal.is_admin`),
-///   refusing any non-admin role even over loopback or same-CA mTLS.
+/// - When no `--raft-peer-token` is configured, requires an unscoped admin principal (a superuser
+///   or an admin role not bound by row-level security policies), refusing any non-admin or
+///   policy-bound role even over loopback or same-CA mTLS.
+#[cfg(test)]
 pub(crate) fn enforce_internal_dremel_auth(
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    policy: &crate::server::http::HttpSecurityPolicy,
+) -> Option<HttpResponse> {
+    enforce_internal_dremel_auth_with_db(None, req, principal, policy)
+}
+
+pub(crate) fn enforce_internal_dremel_auth_with_db(
+    db: Option<&TrajectDb>,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
     policy: &crate::server::http::HttpSecurityPolicy,
@@ -718,11 +729,23 @@ pub(crate) fn enforce_internal_dremel_auth(
             "forbidden: valid cluster peer token required for /api/v1/internal/dremel/query",
         ));
     }
-    if !peer_authed && !principal.is_admin {
-        return Some(HttpResponse::error_json(
-            403,
-            "forbidden: admin role or cluster peer authentication required for /api/v1/internal/dremel/query",
-        ));
+    if !peer_authed {
+        let unscoped = match db {
+            Some(db) => match principal_is_unscoped_admin(db, principal) {
+                Ok(ok) => ok,
+                Err(e) => return Some(HttpResponse::error_json(e.http_status(), &e.to_string())),
+            },
+            None => {
+                principal.is_superuser
+                    || (principal.is_admin && extract_principal_rls_predicates(principal).is_empty())
+            }
+        };
+        if !unscoped {
+            return Some(HttpResponse::error_json(
+                403,
+                "forbidden: unscoped admin role or cluster peer authentication required for /api/v1/internal/dremel/query",
+            ));
+        }
     }
     None
 }
@@ -736,7 +759,8 @@ fn handle_authenticated_request_with_policy(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(err_resp) = enforce_internal_dremel_auth(req, &principal, policy) {
+    if let Some(err_resp) = enforce_internal_dremel_auth_with_db(Some(db), req, &principal, policy)
+    {
         return err_resp;
     }
     handle_authenticated_request_with_replica_guard(db, req, principal)
@@ -754,8 +778,15 @@ pub(crate) fn handle_authenticated_request_with_replica_guard(
     if req.method == "POST"
         && req.path.trim_end_matches('/') == crate::server::route_fence::ROUTE_FENCE_PATH
     {
-        if !principal.is_admin {
-            return HttpResponse::error_json(403, "forbidden: admin role required");
+        match principal_is_unscoped_admin(db, &principal) {
+            Ok(true) => {}
+            Ok(false) => {
+                return HttpResponse::error_json(
+                    403,
+                    "forbidden: unscoped admin role required",
+                );
+            }
+            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
         }
         if request_is_read_only(req) {
             return HttpResponse::error_json(
@@ -842,6 +873,27 @@ fn is_route_fence_read_post(path: &str) -> bool {
     )
 }
 
+/// Returns `true` only for a superuser or an admin role that is not bound by any row-level
+/// security policy. Whole-store routes that are not filtered by RLS must require this predicate.
+pub(crate) fn principal_is_unscoped_admin(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<bool> {
+    if !principal.is_admin {
+        return Ok(false);
+    }
+    if principal.is_superuser {
+        return Ok(true);
+    }
+    if !extract_principal_rls_predicates(principal).is_empty() {
+        return Ok(false);
+    }
+    match principal.resolved_role.as_deref() {
+        Some(role) => Ok(!db.role_is_rls_bound(role)?),
+        None => Ok(false),
+    }
+}
+
 /// Dispatch an HTTP request using an already-verified [`AuthenticatedPrincipal`].
 /// Called both by [`handle_request`] (after external listener guards) and directly by
 /// Multi-Raft deterministic state-machine apply (`MultiRaftCmd::ApplyLocalHttpWrite`, `TRA-15`).
@@ -882,21 +934,32 @@ pub fn handle_request_with_principal(
         return HttpResponse::error_json(403, "forbidden: superuser privilege required");
     }
 
-    // Privileged admin, audit & raw WAL replication endpoints strictly require superuser/admin privilege!
-    if (req.path.starts_with("/api/v1/admin/")
+    // Privileged whole-store admin, audit & raw WAL replication endpoints strictly require a
+    // superuser or an unscoped admin role (not bound by row-level security policies).
+    if req.path.starts_with("/api/v1/admin/")
         || req.path == "/api/v1/replication/wal"
-        || req.path.starts_with("/api/v1/audit/"))
-        && !principal.is_admin
+        || req.path.starts_with("/api/v1/audit/")
     {
-        let _ = db.audit_logger().log_event(
-            &principal.actor,
-            principal.resolved_role.as_deref().unwrap_or("none"),
-            principal.tenant_label(),
-            "auth.denied",
-            format!("{} {}", req.method, req.path),
-            "deny",
-        );
-        return HttpResponse::error_json(403, "forbidden: admin/superuser privilege required");
+        let allowed = match principal_is_unscoped_admin(db, &principal) {
+            Ok(ok) => ok,
+            Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+        };
+        if !allowed {
+            let _ = db.audit_logger().log_event(
+                &principal.actor,
+                principal.resolved_role.as_deref().unwrap_or("none"),
+                principal.tenant_label(),
+                "auth.denied",
+                format!("{} {}", req.method, req.path),
+                "deny",
+            );
+            let msg = if !principal.is_admin {
+                "forbidden: admin/superuser privilege required"
+            } else {
+                "forbidden: whole-store admin, audit, and replication endpoints require a superuser or an admin role without row-level security policies"
+            };
+            return HttpResponse::error_json(403, msg);
+        }
     }
     let resolved_role = principal.resolved_role.clone();
 
@@ -1466,6 +1529,16 @@ fn dispatch_http_route(
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
             }
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: the span export is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
             let offset = parse_query_param(&req.query, "offset")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
@@ -1503,20 +1576,15 @@ fn dispatch_http_route(
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
             }
-            if !principal.is_superuser {
-                let rls_bound = match principal.resolved_role.as_deref() {
-                    Some(role) => match db.role_is_rls_bound(role) {
-                        Ok(bound) => bound,
-                        Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
-                    },
-                    None => true,
-                };
-                if rls_bound {
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
                     return HttpResponse::error_json(
                         403,
                         "forbidden: the score export is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
                     );
                 }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
             match db.export_scores_replication_json() {
                 Ok(arr) => {
@@ -1531,6 +1599,16 @@ fn dispatch_http_route(
         ("POST", "/api/v1/internal/shard/prune_traces") => {
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
+            }
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: shard trace pruning is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
             let Ok(s) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::error_json(400, "invalid utf8");
@@ -1626,6 +1704,16 @@ fn dispatch_http_route(
         ("POST", "/api/v1/internal/shard/import") => {
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
+            }
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: shard import is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
             handle_ingest_spans_impl(db, req, principal, true, true, None)
         }
@@ -1776,7 +1864,14 @@ fn dispatch_http_route(
         },
 
         // Live Real-Time CDC / SSE Stream (`GET /api/v1/stream?channel=...&since_seq=0`)
-        ("GET", "/api/v1/stream") => handle_cdc_stream(db, req),
+        ("GET", "/api/v1/stream") => match principal_is_unscoped_admin(db, principal) {
+            Ok(true) => handle_cdc_stream(db, req),
+            Ok(false) => HttpResponse::error_json(
+                403,
+                "forbidden: the real-time event stream is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+            ),
+            Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+        },
         // Live Primary -> Follower Async WAL Shipping (`GET /api/v1/replication/wal?from_lsn=0`)
         ("GET", "/api/v1/replication/wal") => handle_wal_replication(db, req),
 
@@ -1914,7 +2009,7 @@ fn dispatch_http_route(
         // Hybrid BM25 + HNSW Search, Disk/S3-Paged IVF-RaBitQ Vector API (RLS-enforced),
         // General Clustering (RLS-safe), Attribute Values & Annotations
         ("POST", "/api/v1/search/hybrid") => handle_hybrid_search(db, req),
-        ("POST", "/api/v1/vectors/build") => handle_vectors_build(db, req, is_admin),
+        ("POST", "/api/v1/vectors/build") => handle_vectors_build(db, req, principal),
         ("POST", "/api/v1/vectors/search") => handle_vectors_search(db, req, principal),
         ("GET", "/api/v1/vectors/summary") => handle_vectors_summary(db, req),
         ("POST", "/api/v1/failures/cluster") => handle_cluster_failures(db, req, resolved_role),
@@ -2158,7 +2253,11 @@ fn handle_dynamic_routes(
         if tid.is_zero() {
             return refuse(400, "invalid trace_id");
         }
-        if !principal.is_admin {
+        let unscoped_admin = match principal_is_unscoped_admin(db, principal) {
+            Ok(ok) => ok,
+            Err(e) => return refuse(e.http_status(), &e.to_string()),
+        };
+        if !unscoped_admin {
             let preds = match resolve_ingest_rls_predicates(db, principal, "spans") {
                 Ok(p) => p,
                 Err((st, msg)) => return refuse(st, &msg),
@@ -2620,9 +2719,9 @@ fn handle_put_blob_fastcdc(
     match db.put_blob_fastcdc(&raw_bytes) {
         Ok(info) => {
             let hash_hex = info.blob_hash.to_hex();
-            // Check prior ownership BEFORE recording caller ACL to close cross-tenant dedup oracle (P1-2).
-            let already_owned =
-                principal.is_admin || db.can_read_media_for_principal(&hash_hex, principal);
+            // Check prior ownership before recording caller ACL so each tenant's first upload
+            // reports storage metrics independently of other tenants' uploads.
+            let already_owned = db.can_read_media_for_principal(&hash_hex, principal);
             if let Err(e) = db.record_media_owner_for_principal(&hash_hex, principal) {
                 return HttpResponse::error_json(500, &format!("failed persisting blob ACL: {e}"));
             }
@@ -2736,11 +2835,12 @@ fn image_body_names_owner(val: &JsonValue) -> bool {
 }
 
 /// Leader side of a replicated `POST /api/v1/media/image`. Resolves the owner as a single node
-/// does (the body's fields, else the caller's `user_id` scope), with the same `400` and `403`
-/// checks, and writes the resolved `user_id` into the body. A [`REPLICATED_IMAGE_OWNER_MARKER`]
-/// sent by the client is removed. Returns the new body when it changed, and whether the image has
-/// an owner; the caller marks an owned entry in the Raft log envelope, which the body cannot do.
-/// A body that is not a JSON object is left unchanged; apply rejects it on every replica.
+/// does (the body's fields, else the caller's policy scopes), with the same `400` and `403`
+/// checks, and writes the resolved `user_id` and `attributes` into the body. A
+/// [`REPLICATED_IMAGE_OWNER_MARKER`] sent by the client is removed. Returns the new body when it
+/// changed, and whether the image has an owner; the caller marks an owned entry in the Raft log
+/// envelope, which the body cannot do. A body that is not a JSON object is left unchanged; apply
+/// rejects it on every replica.
 #[allow(clippy::type_complexity)]
 pub(crate) fn stamp_replicated_image_owner(
     db: &TrajectDb,
@@ -2754,47 +2854,54 @@ pub(crate) fn stamp_replicated_image_owner(
     };
     let client_marker = fields.remove(REPLICATED_IMAGE_OWNER_MARKER).is_some();
     let mut val = JsonValue::Object(fields);
-    let owner = raw_image_owner(&val, principal)?;
+    let preds = resolve_rls_predicates_for_table(db, principal, "media_assets")?;
+    let owner = resolve_raw_image_owner(db, &val, principal, &preds)?;
     if image_body_names_owner(&val) && !principal_can_upload(db, principal, "media_assets") {
         return Err((403, "forbidden: role lacks write access to media_assets".into()));
     }
     let owned = owner.is_some();
-    match (owner, &mut val) {
-        (Some(owner), JsonValue::Object(fields)) if !owner.user_id.is_empty() => {
+    let mut body_changed = client_marker;
+    if let (Some(owner), JsonValue::Object(fields)) = (owner, &mut val) {
+        if !owner.user_id.is_empty() {
             fields.insert("user_id".into(), JsonValue::String(owner.user_id));
+            body_changed = true;
         }
-        _ if !client_marker => return Ok((None, owned)),
-        _ => {}
+        if !owner.attributes.is_empty() {
+            fields.insert("attributes".into(), JsonValue::Object(owner.attributes));
+            body_changed = true;
+        }
+    }
+    if !body_changed {
+        return Ok((None, owned));
     }
     Ok((Some(val.to_canonical_string().into_bytes()), owned))
 }
 
-/// Owner of a raw image upload from its optional `user_id`, `trace_id`, `span_id` and
-/// `timestamp_ns` fields. A caller scoped to one `user_id` gets that user as the owner and cannot
-/// name another. `None` when neither a user nor a trace is known: the image is then pinned
-/// standalone and no erasure removes it.
+/// Owner of a raw image upload from its optional `user_id`, `trace_id`, `span_id`, `timestamp_ns`,
+/// and `attributes` fields plus the caller's active `media_assets` row-level security predicates.
+/// `None` when neither a user, a trace, nor stamped policy attributes are present: the image is
+/// then pinned standalone and no erasure removes it.
 ///
 /// In replicated apply the owner is resolved only for an entry that the shard leader marked in the
 /// Raft log envelope ([`crate::cluster::multi_raft::current_raft_apply_owner_resolved`]), never
 /// from a field in the body. The leader ran the same checks before it logged the entry, against
-/// the same body and the logged caller. A check that fails here, such as a `user_id` outside the
-/// logged caller's `user_id` scope, therefore means an entry the leader did not produce: the image
-/// is stored as a standalone upload instead of failing, as on every other replica.
+/// the same body and the logged caller.
 fn raw_image_owner(
+    db: &TrajectDb,
     val: &JsonValue,
     principal: &AuthenticatedPrincipal,
+    preds: &[(String, String)],
 ) -> std::result::Result<Option<crate::engine::RawImageOwner>, (u16, String)> {
     if !applying_replicated_write() {
-        return resolve_raw_image_owner(val, principal);
+        return resolve_raw_image_owner(db, val, principal, preds);
     }
     if !crate::cluster::multi_raft::current_raft_apply_owner_resolved() {
         return Ok(None);
     }
-    Ok(resolve_raw_image_owner(val, principal).ok().flatten())
+    Ok(parse_replicated_raw_image_owner(val, principal).ok().flatten())
 }
 
-/// The checks and owner resolution of [`raw_image_owner`], from the body and the caller alone.
-fn resolve_raw_image_owner(
+fn parse_replicated_raw_image_owner(
     val: &JsonValue,
     principal: &AuthenticatedPrincipal,
 ) -> std::result::Result<Option<crate::engine::RawImageOwner>, (u16, String)> {
@@ -2807,23 +2914,25 @@ fn resolve_raw_image_owner(
             Some(_) => Err((400, format!("'{key}' must be a string"))),
         }
     };
-    let scoped_user = if principal.is_superuser {
-        None
+    let scoped_preds = if principal.is_superuser {
+        Vec::new()
     } else {
         extract_principal_rls_predicates(principal)
-            .into_iter()
-            .find(|(col, _)| col == "user_id")
-            .map(|(_, v)| v)
     };
-    let user_id = match (text("user_id")?, scoped_user) {
+    let scoped_user = scoped_preds
+        .iter()
+        .find(|(col, _)| col == "user_id")
+        .map(|(_, v)| v.clone());
+    let mut user_id = match (text("user_id")?, scoped_user) {
         (Some(user), Some(scoped)) if user != scoped => {
             return Err((
                 403,
                 "forbidden: image user_id is outside the caller's user_id scope".into(),
             ));
         }
-        (Some(user), _) => Some(user),
-        (None, scoped) => scoped,
+        (Some(user), _) => user,
+        (None, Some(scoped)) => scoped,
+        (None, None) => String::new(),
     };
     let trace_id = match text("trace_id")? {
         Some(s) => Some(
@@ -2831,7 +2940,21 @@ fn resolve_raw_image_owner(
         ),
         None => None,
     };
-    if user_id.is_none() && trace_id.is_none() {
+    let mut attributes = match val.get("attributes") {
+        None | Some(JsonValue::Null) => BTreeMap::new(),
+        Some(JsonValue::Object(map)) => map.clone(),
+        Some(_) => return Err((400, "'attributes' must be a JSON object".into())),
+    };
+    if !scoped_preds.is_empty() {
+        validate_and_stamp_attrs_rls(
+            &mut attributes,
+            Some(&mut user_id),
+            None,
+            &scoped_preds,
+            "media_assets",
+        )?;
+    }
+    if user_id.is_empty() && trace_id.is_none() && attributes.is_empty() {
         return Ok(None);
     }
     let span_id = match text("span_id")? {
@@ -2847,10 +2970,75 @@ fn resolve_raw_image_owner(
         })?),
     };
     Ok(Some(crate::engine::RawImageOwner {
-        user_id: user_id.unwrap_or_default(),
+        user_id,
         trace_id,
         span_id,
         timestamp_ns,
+        attributes,
+    }))
+}
+
+/// The checks and owner resolution of [`raw_image_owner`], enforcing full `media_assets` RLS
+/// predicates across all policy columns and trace ownership before stamping tenant attributes.
+fn resolve_raw_image_owner(
+    db: &TrajectDb,
+    val: &JsonValue,
+    _principal: &AuthenticatedPrincipal,
+    preds: &[(String, String)],
+) -> std::result::Result<Option<crate::engine::RawImageOwner>, (u16, String)> {
+    let text = |key: &str| -> std::result::Result<Option<String>, (u16, String)> {
+        match val.get(key) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(JsonValue::String(s)) => {
+                Ok(Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string))
+            }
+            Some(_) => Err((400, format!("'{key}' must be a string"))),
+        }
+    };
+    validate_raw_json_rls_fields(val, preds, "media_assets")?;
+    let mut user_id = text("user_id")?.unwrap_or_default();
+    let trace_id = match text("trace_id")? {
+        Some(s) => Some(
+            TraceId::parse_flexible(&s).map_err(|e| (400, format!("invalid 'trace_id': {e}")))?,
+        ),
+        None => None,
+    };
+    if let Some(tid) = trace_id {
+        validate_trace_write_ownership(db, tid, preds, "media_assets")?;
+    }
+    let mut attributes = match val.get("attributes") {
+        None | Some(JsonValue::Null) => BTreeMap::new(),
+        Some(JsonValue::Object(map)) => map.clone(),
+        Some(_) => return Err((400, "'attributes' must be a JSON object".into())),
+    };
+    validate_and_stamp_attrs_rls(
+        &mut attributes,
+        Some(&mut user_id),
+        None,
+        preds,
+        "media_assets",
+    )?;
+    if user_id.is_empty() && trace_id.is_none() && attributes.is_empty() {
+        return Ok(None);
+    }
+    let span_id = match text("span_id")? {
+        Some(s) => Some(
+            SpanId::parse_flexible(&s).map_err(|e| (400, format!("invalid 'span_id': {e}")))?,
+        ),
+        None => None,
+    };
+    let timestamp_ns = match val.get("timestamp_ns") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            (400, "'timestamp_ns' must be a non-negative integer".to_string())
+        })?),
+    };
+    Ok(Some(crate::engine::RawImageOwner {
+        user_id,
+        trace_id,
+        span_id,
+        timestamp_ns,
+        attributes,
     }))
 }
 
@@ -2948,16 +3136,24 @@ fn handle_put_raw_image_lossless(
             );
         }
     }
-    let owner = match raw_image_owner(&val, principal) {
+    let preds = if applying_replicated_write() {
+        Vec::new()
+    } else {
+        match resolve_rls_predicates_for_table(db, principal, "media_assets") {
+            Ok(p) => p,
+            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        }
+    };
+    let owner = match raw_image_owner(db, &val, principal, &preds) {
         Ok(owner) => owner,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
     // An owned image is recorded as a media asset row. Naming its user or trace in the body needs
-    // the media_assets upload privilege; a caller scoped to one user always owns its own upload.
+    // the media_assets upload privilege; a policy-scoped caller always owns its own upload.
     // In replicated apply the shard leader checked this before proposing
     // (`stamp_replicated_image_owner`), and an entry it did not mark is a standalone upload. The
     // check is not repeated here: it reads this node's role cache and read-only state, and the
-    // logged body names the user the leader resolved from the caller's scope.
+    // logged body carries the owner fields the leader resolved from the caller's scope.
     if image_body_names_owner(&val)
         && !applying_replicated_write()
         && !principal_can_upload(db, principal, "media_assets")
@@ -2965,13 +3161,14 @@ fn handle_put_raw_image_lossless(
         return HttpResponse::error_json(403, "forbidden: role lacks write access to media_assets");
     }
 
+    let media_scopes = db.effective_media_scopes(principal);
     let stored = match &owner {
         Some(owner) => db.put_raw_image_lossless_owned(
             (width, height, fmt),
             &pixels,
             prev_frame_hash.as_ref(),
             owner,
-            &principal.tenant_scopes,
+            &media_scopes,
         ),
         None => db.put_raw_image_lossless(width, height, fmt, &pixels, prev_frame_hash.as_ref()),
     };
@@ -2993,17 +3190,25 @@ fn handle_put_raw_image_lossless(
                 &hash_hex,
                 "allow",
             );
-            let compression_ratio = if info.stored_bytes > 0 {
-                (info.raw_bytes as f64) / (info.stored_bytes as f64)
-            } else {
-                1.0
-            };
+            let show_physical_stats = media_reply_shows_physical_stats(db, principal, &preds)
+                || (principal.unscoped_single_tenant && preds.is_empty());
+            let (reported_stored_bytes, reported_is_delta, reported_codec, compression_ratio) =
+                if show_physical_stats {
+                    let ratio = if info.stored_bytes > 0 {
+                        (info.raw_bytes as f64) / (info.stored_bytes as f64)
+                    } else {
+                        1.0
+                    };
+                    (info.stored_bytes as i64, info.is_delta, info.codec, ratio)
+                } else {
+                    (info.raw_bytes as i64, false, "ti01", 1.0)
+                };
             let mut m = BTreeMap::new();
             m.insert("media_hash".into(), JsonValue::String(hash_hex));
             m.insert("raw_bytes".into(), JsonValue::Int(info.raw_bytes as i64));
-            m.insert("stored_bytes".into(), JsonValue::Int(info.stored_bytes as i64));
-            m.insert("codec".into(), JsonValue::String(info.codec.into()));
-            m.insert("is_delta".into(), JsonValue::Bool(info.is_delta));
+            m.insert("stored_bytes".into(), JsonValue::Int(reported_stored_bytes));
+            m.insert("codec".into(), JsonValue::String(reported_codec.into()));
+            m.insert("is_delta".into(), JsonValue::Bool(reported_is_delta));
             m.insert("compression_ratio".into(), JsonValue::Float(compression_ratio));
             HttpResponse::json(201, JsonValue::Object(m).to_canonical_string())
         }
@@ -3069,6 +3274,16 @@ fn handle_put_media(
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
+    if !principal_can_upload(db, principal, "media_assets") {
+        return HttpResponse::error_json(
+            403,
+            "forbidden: role lacks write access to media_assets",
+        );
+    }
+    let preds = match resolve_rls_predicates_for_table(db, principal, "media_assets") {
+        Ok(p) => p,
+        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
+    };
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
     };
@@ -3095,12 +3310,35 @@ fn handle_put_media(
     } else {
         return HttpResponse::error_json(400, "missing data_base64 or data_text");
     };
-    let asset = match MediaAsset::from_json(&val) {
+    if let Err((st, msg)) = validate_raw_json_rls_fields(&val, &preds, "media_assets") {
+        return HttpResponse::error_json(st, &msg);
+    }
+    let mut asset = match MediaAsset::from_json(&val) {
         Ok(a) => a,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
-    match db.put_media_blob_scoped(&raw_bytes, asset, &principal.tenant_scopes) {
+    if let Err((st, msg)) =
+        validate_trace_write_ownership(db, asset.trace_id, &preds, "media_assets")
+    {
+        return HttpResponse::error_json(st, &msg);
+    }
+    if let Err((st, msg)) = validate_and_stamp_attrs_rls(
+        &mut asset.attributes,
+        Some(&mut asset.user_id),
+        None,
+        &preds,
+        "media_assets",
+    ) {
+        return HttpResponse::error_json(st, &msg);
+    }
+    if let Err((st, msg)) = authorize_existing_media_asset(db, principal, &preds, &asset) {
+        return HttpResponse::error_json(st, &msg);
+    }
+    let acl_key = format!("media_asset:{}", asset.lsm_key());
+    let media_scopes = db.effective_media_scopes(principal);
+    match db.put_media_blob_scoped(&raw_bytes, asset, &media_scopes) {
         Ok(saved) => {
+            let _ = db.record_media_owner_for_principal(&acl_key, principal);
             let hash_hex = saved.blob_hash.to_hex();
             let _ = db.audit_logger().log_event(
                 &principal.actor,
@@ -3112,7 +3350,8 @@ fn handle_put_media(
             );
             HttpResponse::json(201, saved.to_json().to_canonical_string())
         }
-        Err(e) => HttpResponse::error_json(500, &e.to_string()),
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
+        Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
     }
 }
 
@@ -3323,8 +3562,23 @@ fn resolve_ingest_rls_predicates(
         return Ok(Vec::new());
     }
     check_ingest_table_write_grant(db, principal, table_name)?;
+    resolve_rls_predicates_for_table(db, principal, table_name)
+}
+
+/// Resolve row-level security write predicates for `table_name` after the caller's route-level
+/// write or upload grant has already been verified.
+fn resolve_rls_predicates_for_table(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    table_name: &str,
+) -> std::result::Result<Vec<(String, String)>, (u16, String)> {
+    if principal.is_superuser {
+        return Ok(Vec::new());
+    }
     let Some(role_name) = principal.resolved_role.as_deref() else {
-        if principal.is_admin || principal.unscoped_single_tenant {
+        let unscoped_admin =
+            principal_is_unscoped_admin(db, principal).map_err(|e| (e.http_status(), e.to_string()))?;
+        if unscoped_admin || principal.unscoped_single_tenant {
             return Ok(Vec::new());
         }
         return Err((
@@ -3339,8 +3593,7 @@ fn resolve_ingest_rls_predicates(
             return Err((500, "database lock poisoned".into()));
         };
         let all_pols = guard
-            .eval_lsm
-            .all_policies()
+            .all_policies_effective()
             .map_err(|e| (e.http_status(), e.to_string()))?;
         for p in &all_pols {
             if p.role_name.eq_ignore_ascii_case(role_name)
@@ -3365,7 +3618,9 @@ fn resolve_ingest_rls_predicates(
         }
     }
     if preds.is_empty() {
-        if principal.is_admin || principal.unscoped_single_tenant || all_policies_empty {
+        let unscoped_admin =
+            principal_is_unscoped_admin(db, principal).map_err(|e| (e.http_status(), e.to_string()))?;
+        if unscoped_admin || principal.unscoped_single_tenant || all_policies_empty {
             return Ok(Vec::new());
         }
         return Err((
@@ -3635,6 +3890,41 @@ fn check_acl_owner_for_overwrite(
             403,
             format!("cross-tenant overwrite rejected: {resource_label} belongs to another tenant"),
         ));
+    }
+    Ok(())
+}
+
+fn authorize_existing_media_asset(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    preds: &[(String, String)],
+    asset: &MediaAsset,
+) -> std::result::Result<(), (u16, String)> {
+    if principal.is_superuser {
+        return Ok(());
+    }
+    let lsm_key = asset.lsm_key();
+    let acl_key = format!("media_asset:{lsm_key}");
+    check_acl_owner_for_overwrite(
+        db,
+        principal,
+        &acl_key,
+        &format!("media asset '{}'", asset.asset_id),
+    )?;
+    if let Some(existing) = db
+        .get_media_asset(&lsm_key)
+        .map_err(|e| (e.http_status(), e.to_string()))?
+    {
+        if !preds.is_empty() && !attrs_match_rls(&existing.attributes, &existing.user_id, preds) {
+            return Err((
+                403,
+                format!(
+                    "cross-tenant write to 'media_assets' rejected: media asset '{}' belongs to another tenant",
+                    asset.asset_id
+                ),
+            ));
+        }
+        validate_trace_write_ownership(db, existing.trace_id, preds, "media_assets")?;
     }
     Ok(())
 }
@@ -10134,8 +10424,10 @@ fn validate_custom_row_write_scope(
     if schema.owner_role.is_some() || schema.tenant_scope.is_some() {
         let caller_tenant =
             resolve_principal_tenant_for_owner_check(principal, schema.tenant_scope.as_deref());
+        let unscoped_admin =
+            principal_is_unscoped_admin(db, principal).map_err(|e| e.to_string())?;
         schema
-            .check_owner_access(Some(role_name), principal.is_admin, caller_tenant)
+            .check_owner_access(Some(role_name), unscoped_admin, caller_tenant)
             .map_err(|e| e.to_string())?;
     }
     db.validate_custom_row_write_scope(table_name, rows, Some(role_name))
@@ -10166,8 +10458,10 @@ fn validate_dictionary_write_scope(
     if dict_def.owner_role.is_some() || dict_def.tenant_scope.is_some() {
         let caller_tenant =
             resolve_principal_tenant_for_owner_check(principal, dict_def.tenant_scope.as_deref());
+        let unscoped_admin =
+            principal_is_unscoped_admin(db, principal).map_err(|e| e.to_string())?;
         dict_def
-            .check_owner_access(Some(role_name), principal.is_admin, caller_tenant)
+            .check_owner_access(Some(role_name), unscoped_admin, caller_tenant)
             .map_err(|e| e.to_string())?;
     } else if !principal.unscoped_single_tenant {
         // Shared/unowned admin dictionary: a tenant-scoped non-admin role may only write if the
@@ -12734,9 +13028,20 @@ fn handle_hybrid_search(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
     }
 }
 
-fn handle_vectors_build(db: &TrajectDb, req: &HttpRequest, is_admin: bool) -> HttpResponse {
-    if !is_admin {
-        return HttpResponse::error_json(403, "forbidden: admin role required to build .tivf index");
+fn handle_vectors_build(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    match principal_is_unscoped_admin(db, principal) {
+        Ok(true) => {}
+        Ok(false) => {
+            return HttpResponse::error_json(
+                403,
+                "forbidden: unscoped admin role required to build .tivf index",
+            );
+        }
+        Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
     }
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
@@ -12914,8 +13219,12 @@ fn handle_vectors_search(
             None => p_tenants,
         };
         if allowed_tenants.is_empty() {
+            let unscoped_admin = match principal_is_unscoped_admin(db, principal) {
+                Ok(ok) => ok,
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
             if role_candidates.is_none()
-                && (principal.unscoped_single_tenant || principal.is_admin)
+                && (principal.unscoped_single_tenant || unscoped_admin)
             {
                 req_tenant.map(str::to_string)
             } else {
@@ -17896,9 +18205,8 @@ fn handle_edge_sync_manifest(
             Ok(b) => b,
             Err(e) => return HttpResponse::error_json(500, &e.to_string()),
         };
-        // Enforce tenant isolation: non-admin callers only observe chunks owned by their scope
-        let visible = on_disk
-            && (principal.is_admin || db.can_read_media_for_principal(&canonical_hex, principal));
+        // Enforce tenant isolation: callers only observe chunks authorized for their scope.
+        let visible = on_disk && db.can_read_media_for_principal(&canonical_hex, principal);
         if visible {
             present_hashes.push(JsonValue::String(canonical_hex));
         } else {
@@ -18375,11 +18683,9 @@ fn handle_edge_sync_push(
                 Err(e) => return HttpResponse::error_json(500, &e.to_string()),
             };
             let first_in_batch = seen_in_batch.insert(h);
-            // Close cross-tenant chunk existence oracle: only count as deduped if caller already
-            // owns/can read the chunk (or duplicated within this same request), while still
-            // deduplicating physical storage internally and granting caller ACL ownership.
-            let already_owned = (on_disk
-                && (principal.is_admin || db.can_read_media_for_principal(&hex, principal)))
+            // Only count a chunk as deduplicated when the caller already owns/can read it (or
+            // duplicated it within this same request), while still deduplicating storage internally.
+            let already_owned = (on_disk && db.can_read_media_for_principal(&hex, principal))
                 || !first_in_batch;
             if already_owned {
                 deduped_chunks += 1;

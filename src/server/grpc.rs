@@ -8648,18 +8648,31 @@ fn execute_rl_rollout_forest_flight(
             let Some(rdef) = inner.eval_lsm.get_role(rn)? else {
                 return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
             };
-            if !is_admin && !rdef.is_superuser && !rdef.can_admin {
-                if !rdef.allows_table("spans") {
-                    return Err(DbError::PermissionDenied(format!(
-                        "role '{}' lacks SELECT privilege on table 'spans'",
-                        rdef.role_name
-                    )));
-                }
-                for p in inner.eval_lsm.all_policies()? {
-                    if p.role_name.eq_ignore_ascii_case(rn)
-                        && (p.table_name == "spans" || p.table_name == "*")
-                    {
-                        span_pols.push(p);
+            if !rdef.is_superuser {
+                let all_pols = inner.all_policies_effective()?;
+                let role_has_any_policy = all_pols
+                    .iter()
+                    .any(|p| p.role_name.eq_ignore_ascii_case(rn));
+                let unscoped_admin = is_admin && rdef.can_admin && !role_has_any_policy;
+                if !unscoped_admin {
+                    if !rdef.allows_table("spans") {
+                        return Err(DbError::PermissionDenied(format!(
+                            "role '{}' lacks SELECT privilege on table 'spans'",
+                            rdef.role_name
+                        )));
+                    }
+                    for p in all_pols {
+                        if p.role_name.eq_ignore_ascii_case(rn)
+                            && (p.table_name == "spans" || p.table_name == "*")
+                        {
+                            span_pols.push(p);
+                        }
+                    }
+                    if role_has_any_policy && span_pols.is_empty() {
+                        return Err(DbError::PermissionDenied(format!(
+                            "role '{}' is policy-bound without a span row-level security scope",
+                            rdef.role_name
+                        )));
                     }
                 }
             }
@@ -8741,12 +8754,12 @@ fn grpo_rlvr_arrow_schema(meta: HashMap<String, String>) -> Arc<Schema> {
     ))
 }
 
-fn extract_grpc_principal_tenant_scopes(
-    principal: &crate::engine::AuthenticatedPrincipal,
+fn extract_grpc_tenant_scopes_from_list(
+    scopes: &[String],
     oidc_col: Option<&str>,
 ) -> Vec<String> {
     let mut allowed_tenants: Vec<String> = Vec::new();
-    for raw in &principal.tenant_scopes {
+    for raw in scopes {
         if raw == "*" || raw.starts_with("scope:") || raw.starts_with("role:") {
             continue;
         }
@@ -8823,7 +8836,8 @@ fn resolve_grpc_tenant_required(
         .filter(|s| !s.is_empty());
 
     if !principal.tenant_scopes.iter().any(|s| s == "*") {
-        let allowed_tenants = extract_grpc_principal_tenant_scopes(principal, oidc_col.as_deref());
+        let eff_scopes = db.effective_media_scopes(principal);
+        let allowed_tenants = extract_grpc_tenant_scopes_from_list(&eff_scopes, oidc_col.as_deref());
         if !allowed_tenants.is_empty() {
             if let Some(ref rt) = resolved {
                 if !allowed_tenants.iter().any(|allowed| allowed == rt) {
@@ -8835,7 +8849,8 @@ fn resolve_grpc_tenant_required(
             }
             return Ok(allowed_tenants[0].clone());
         }
-        if !principal.is_admin && !principal.unscoped_single_tenant {
+        let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+        if !unscoped_admin && !principal.unscoped_single_tenant {
             return Err(DbError::PermissionDenied(
                 "forbidden: caller lacks an authorized tenant RLS scope in a multi-tenant deployment"
                     .into(),
@@ -8848,7 +8863,7 @@ fn resolve_grpc_tenant_required(
 
 fn check_grpc_rlvr_read_rbac(ctx: &FlightExecCtx<'_>) -> Result<()> {
     if let Some(rn) = ctx.resolved_role
-        && !ctx.is_admin
+        && !ctx.db.principal_is_unscoped_admin(ctx.principal)?
     {
         let inner = ctx
             .db
@@ -10155,8 +10170,9 @@ fn dispatch_grpc_stream(
         .config_snapshot()
         .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let eff_scopes = db.effective_media_scopes(&principal);
     let caller_tenant: Option<String> =
-        extract_grpc_principal_tenant_scopes(&principal, oidc_col.as_deref())
+        extract_grpc_tenant_scopes_from_list(&eff_scopes, oidc_col.as_deref())
             .into_iter()
             .next();
     let (owner_role, owner_tenant) = canonical_owner_binding(&principal);
@@ -13914,6 +13930,195 @@ mod tests {
             Some("14"),
             "prefetched stream during drain must receive UNAVAILABLE (14), goaway={goaway_codes:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn policy_bound_admin_role_enforces_flight_rollout_and_rlvr_scope() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+        use crate::security::{RlsPolicy, RoleDef};
+        use std::collections::{BTreeMap, HashSet};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_grpc_scoped_admin_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["su-grpc-key-0123456789".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let mk_role = |name: &str, can_admin: bool, tables: HashSet<String>| RoleDef {
+            role_name: name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: tables,
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        };
+        db.create_role(mk_role(
+            "tadmin_a",
+            true,
+            HashSet::from(["*".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("tadmin_a", Some("tadmin-a-grpc-key-012345"))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_tadmin_a".into(),
+            table_name: "spans".into(),
+            role_name: "tadmin_a".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Policy-bound admin role lacking `spans`/`rl_signals` SELECT grant and only scoped on `scores`.
+        db.create_role(mk_role(
+            "tadmin_scores_only",
+            true,
+            HashSet::from(["scores".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("tadmin_scores_only", Some("tadmin-sc-grpc-key-012345"))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_tadmin_sc".into(),
+            table_name: "scores".into(),
+            role_name: "tadmin_scores_only".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Unscoped admin role with zero RLS policies.
+        db.create_role(mk_role(
+            "uadmin",
+            true,
+            HashSet::from(["*".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("uadmin", Some("uadmin-grpc-key-012345"))
+            .unwrap();
+
+        let mk_span = |tid: TraceId, project: &str, name: &str| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("project_id".into(), JsonValue::String(project.into()));
+            Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                parent_span_id: None,
+                name: name.into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now_unix_nanos(),
+                end_ns: now_unix_nanos() + 1_000_000,
+                input_messages: vec![crate::model::span::ChatMessage::new(
+                    "user",
+                    format!("prompt for {project}"),
+                )],
+                output_text: format!("answer for {project}"),
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+        let tid_a = TraceId::new_random();
+        let tid_b = TraceId::new_random();
+        db.ingest_spans(vec![
+            mk_span(tid_a, "proj_a", "span-a"),
+            mk_span(tid_b, "proj_b", "span-b"),
+        ])
+        .unwrap();
+        let score_a = crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{}","name":"reward","value":1.0}}"#,
+            tid_a.to_hex()
+        ))
+        .unwrap();
+        let score_b = crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{}","name":"reward","value":0.5}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.ingest_score_json_as_role(&[score_a, score_b], None)
+            .unwrap();
+
+        // 1. Flight rollout forest scopes policy-bound admin `tadmin_a` to `proj_a` only,
+        //    refuses `tadmin_scores_only` (lacks spans grant), and allows unscoped `uadmin` both.
+        let q = crate::rl::forest_io::RolloutForestQuery::default();
+        let (_, _, count_tadmin) =
+            execute_rl_rollout_forest_flight(&db, &q, Some("tadmin_a"), true).unwrap();
+        assert_eq!(
+            count_tadmin, 1,
+            "policy-bound admin must only observe its own tenant's rollout forest rows"
+        );
+        let (_, _, count_uadmin) =
+            execute_rl_rollout_forest_flight(&db, &q, Some("uadmin"), true).unwrap();
+        assert_eq!(
+            count_uadmin, 2,
+            "unscoped admin retains visibility across all rollout forest rows"
+        );
+        assert!(
+            execute_rl_rollout_forest_flight(&db, &q, Some("tadmin_scores_only"), true).is_err(),
+            "policy-bound admin without spans grant must be refused on rollout forest"
+        );
+
+        // 2. `resolve_grpc_tenant_required` confines `tadmin_a` to `proj_a` and rejects `proj_b`.
+        let p_tadmin_a = db
+            .authenticate_http_bearer(Some("tadmin-a-grpc-key-012345"))
+            .unwrap();
+        assert_eq!(
+            resolve_grpc_tenant_required(&db, &p_tadmin_a, None).unwrap(),
+            "proj_a"
+        );
+        assert!(
+            resolve_grpc_tenant_required(&db, &p_tadmin_a, Some("proj_b")).is_err(),
+            "policy-bound admin must not select another tenant via gRPC tenant scope"
+        );
+
+        // 3. `check_grpc_rlvr_read_rbac` enforces RLVR table grants for policy-bound admins.
+        let p_scores_only = db
+            .authenticate_http_bearer(Some("tadmin-sc-grpc-key-012345"))
+            .unwrap();
+        let flight_state = FlightSqlSessionState::new([0u8; 32]);
+        let ctx_denied = FlightExecCtx {
+            db: &db,
+            state: &flight_state,
+            principal: &p_scores_only,
+            resolved_role: p_scores_only.resolved_role.as_deref(),
+            is_admin: p_scores_only.is_admin,
+            caller_tenant: Some("proj_a"),
+            owner_role: "tadmin_scores_only",
+            owner_tenant: "proj_a",
+            ticket_nonce: None,
+        };
+        assert!(
+            check_grpc_rlvr_read_rbac(&ctx_denied).is_err(),
+            "policy-bound admin lacking spans/rl_signals SELECT must be refused on RLVR read"
+        );
+        let p_uadmin = db
+            .authenticate_http_bearer(Some("uadmin-grpc-key-012345"))
+            .unwrap();
+        let ctx_uadmin = FlightExecCtx {
+            db: &db,
+            state: &flight_state,
+            principal: &p_uadmin,
+            resolved_role: p_uadmin.resolved_role.as_deref(),
+            is_admin: p_uadmin.is_admin,
+            caller_tenant: None,
+            owner_role: "uadmin",
+            owner_tenant: "",
+            ticket_nonce: None,
+        };
+        assert!(
+            check_grpc_rlvr_read_rbac(&ctx_uadmin).is_ok(),
+            "unscoped admin retains RLVR read access"
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

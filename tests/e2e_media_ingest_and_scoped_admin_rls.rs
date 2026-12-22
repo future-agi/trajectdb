@@ -1,0 +1,812 @@
+//! Integration tests verifying tenant policy scoping on media ingest endpoints
+//! (`POST /api/v1/media`, `POST /api/v1/media/image`) and policy-bound delegated admin roles
+//! across HTTP, engine helpers, materialized views, and ClickHouse Native TCP dictionary writes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+
+use trajectdb::codec::base64::base64_encode;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
+use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::security::{RlsPolicy, RoleDef};
+use trajectdb::server::clickhouse_tcp::{ClickHouseTcpHandler, LocalDbClickHouseHandler};
+use trajectdb::server::http::{HttpRequest, HttpResponse};
+use trajectdb::server::routes::handle_request;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "trajectdb_media_admin_rls_{tag}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_span(tid: TraceId, project_id: &str, name: &str) -> Span {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("project_id".into(), JsonValue::String(project_id.into()));
+    Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        parent_span_id: None,
+        name: name.into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: now_unix_nanos(),
+        end_ns: now_unix_nanos() + 1_000_000,
+        attributes: attrs,
+        ..Span::default()
+    }
+}
+
+fn http_call(
+    db: &TrajectDb,
+    method: &str,
+    path: &str,
+    query: &str,
+    api_key: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> HttpResponse {
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), format!("Bearer {api_key}"));
+    for (k, v) in extra_headers {
+        headers.insert(k.to_ascii_lowercase(), (*v).into());
+    }
+    let req = HttpRequest {
+        method: method.into(),
+        path: path.into(),
+        query: query.into(),
+        headers,
+        body: body.as_bytes().to_vec(),
+    };
+    handle_request(db, &req)
+}
+
+fn create_role_with_project_policy(
+    db: &TrajectDb,
+    role_name: &str,
+    api_key: &str,
+    can_admin: bool,
+    table_name: &str,
+    project_id: &str,
+) {
+    db.create_role(RoleDef {
+        role_name: role_name.into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.set_role_api_key(role_name, Some(api_key)).unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: format!("pol_{role_name}"),
+        table_name: table_name.into(),
+        role_name: role_name.into(),
+        filter_column: "project_id".into(),
+        filter_value: project_id.into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+}
+
+#[test]
+fn media_ingest_enforces_table_acl_rls_trace_ownership_and_asset_overwrite() {
+    let dir = TempDirGuard::new("media_ingest");
+    let su_key = "su-media-key-0123456789";
+    let ta_key = "ta-media-key-0123456789";
+    let tb_key = "tb-media-key-0123456789";
+    let spans_only_key = "spans-only-key-0123456789";
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.api_keys = vec![su_key.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    create_role_with_project_policy(&db, "tenant_a", ta_key, false, "*", "proj_a");
+    create_role_with_project_policy(&db, "tenant_b", tb_key, false, "*", "proj_b");
+
+    // Role with write grant only on `spans` (no write grant on `media_assets`).
+    db.query("CREATE ROLE spans_only API_KEY 'spans-only-key-0123456789'")
+        .unwrap();
+    db.query("GRANT WRITE ON spans TO spans_only").unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_spans_only".into(),
+        table_name: "spans".into(),
+        role_name: "spans_only".into(),
+        filter_column: "project_id".into(),
+        filter_value: "proj_a".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let trace_a = TraceId::new_random();
+    let trace_b = TraceId::new_random();
+    let trace_media_only = TraceId::new_random();
+    db.ingest_spans(vec![
+        make_span(trace_a, "proj_a", "a-span"),
+        make_span(trace_b, "proj_b", "b-span"),
+    ])
+    .unwrap();
+
+    // 1. Role without `media_assets` write grant is denied (403).
+    let no_grant_body = format!(
+        r#"{{"asset_id":"a0","trace_id":"{}","data_text":"hello"}}"#,
+        trace_a.to_hex()
+    );
+    let resp = http_call(
+        &db,
+        "POST",
+        "/api/v1/media",
+        "",
+        spans_only_key,
+        &[],
+        &no_grant_body,
+    );
+    assert_eq!(resp.status, 403, "expected 403 without media_assets grant");
+
+    // 2. Foreign attributes.project_id, top-level project_id, and foreign trace_id are rejected.
+    let foreign_attr = format!(
+        r#"{{"asset_id":"b1","trace_id":"{}","data_text":"x","attributes":{{"project_id":"proj_a"}}}}"#,
+        trace_b.to_hex()
+    );
+    assert_eq!(
+        http_call(&db, "POST", "/api/v1/media", "", tb_key, &[], &foreign_attr).status,
+        403
+    );
+
+    let foreign_top = format!(
+        r#"{{"asset_id":"b2","trace_id":"{}","project_id":"proj_a","data_text":"x"}}"#,
+        trace_b.to_hex()
+    );
+    assert_eq!(
+        http_call(&db, "POST", "/api/v1/media", "", tb_key, &[], &foreign_top).status,
+        403
+    );
+
+    let foreign_trace = format!(
+        r#"{{"asset_id":"b3","trace_id":"{}","data_text":"x"}}"#,
+        trace_a.to_hex()
+    );
+    assert_eq!(
+        http_call(&db, "POST", "/api/v1/media", "", tb_key, &[], &foreign_trace).status,
+        403
+    );
+
+    // 3. Tenant A uploads an asset on a media-only trace with omitted project_id -> stamped to proj_a.
+    let asset_a = format!(
+        r#"{{"asset_id":"shared_id","trace_id":"{}","data_text":"tenant-a-content","caption":"cap-a"}}"#,
+        trace_media_only.to_hex()
+    );
+    let resp_a = http_call(&db, "POST", "/api/v1/media", "", ta_key, &[], &asset_a);
+    assert_eq!(
+        resp_a.status,
+        201,
+        "tenant A upload failed: {}",
+        String::from_utf8_lossy(&resp_a.body)
+    );
+    let saved_a = json::parse(std::str::from_utf8(&resp_a.body).unwrap()).unwrap();
+    assert_eq!(
+        saved_a
+            .get("attributes")
+            .and_then(|v| v.get("project_id"))
+            .and_then(|v| v.as_str()),
+        Some("proj_a"),
+        "media asset must be stamped with caller tenant policy attribute"
+    );
+
+    // Tenant A's stamped attribute is persisted on the MediaAsset row; an asset attached to
+    // trace_a is visible to Tenant A via SQL and invisible to Tenant B.
+    let asset_a_traced = format!(
+        r#"{{"asset_id":"traced_a","trace_id":"{}","data_text":"traced-content"}}"#,
+        trace_a.to_hex()
+    );
+    assert_eq!(
+        http_call(&db, "POST", "/api/v1/media", "", ta_key, &[], &asset_a_traced).status,
+        201
+    );
+    let res_a = db
+        .query_as_role("SELECT asset_id FROM media_assets", Some("tenant_a"))
+        .unwrap();
+    assert_eq!(res_a.rows.len(), 1);
+    assert_eq!(res_a.rows[0][0].as_str(), Some("traced_a"));
+    let res_b = db
+        .query_as_role("SELECT asset_id FROM media_assets", Some("tenant_b"))
+        .unwrap();
+    assert_eq!(res_b.rows.len(), 0);
+
+    // 4. Tenant B cannot overwrite Tenant A's existing asset with the same asset_id/trace_id.
+    let overwrite_b = format!(
+        r#"{{"asset_id":"shared_id","trace_id":"{}","data_text":"tenant-b-overwrite","caption":"cap-b"}}"#,
+        trace_media_only.to_hex()
+    );
+    let resp_ow = http_call(&db, "POST", "/api/v1/media", "", tb_key, &[], &overwrite_b);
+    assert_eq!(
+        resp_ow.status,
+        403,
+        "cross-tenant media asset overwrite must be refused: {}",
+        String::from_utf8_lossy(&resp_ow.body)
+    );
+
+    // Tenant A's original caption and stamped tenant attribute remain intact, and Tenant A can
+    // update its own asset.
+    let check_a = db
+        .query("SELECT caption, attributes FROM media_assets WHERE asset_id = 'shared_id'")
+        .unwrap();
+    assert_eq!(
+        check_a.rows[0][0].as_str(),
+        Some("cap-a"),
+        "existing media asset must remain unmodified after denied overwrite"
+    );
+    assert_eq!(
+        check_a.rows[0][1]
+            .get("project_id")
+            .and_then(|v| v.as_str()),
+        Some("proj_a"),
+        "stamped project_id attribute must be persisted on media_assets row"
+    );
+
+    let update_a = format!(
+        r#"{{"asset_id":"shared_id","trace_id":"{}","data_text":"tenant-a-v2","caption":"cap-a-v2"}}"#,
+        trace_media_only.to_hex()
+    );
+    let resp_upd = http_call(&db, "POST", "/api/v1/media", "", ta_key, &[], &update_a);
+    assert_eq!(resp_upd.status, 201);
+}
+
+#[test]
+fn raw_image_ingest_enforces_full_rls_stamps_attrs_and_gates_physical_stats() {
+    let dir = TempDirGuard::new("raw_image_rls");
+    let su_key = "su-img-key-0123456789";
+    let ta_key = "ta-img-key-0123456789";
+    let tb_key = "tb-img-key-0123456789";
+    let tadmin_a_key = "tadmin-a-img-key-012345";
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.api_keys = vec![su_key.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    create_role_with_project_policy(&db, "tenant_a", ta_key, false, "*", "proj_a");
+    create_role_with_project_policy(&db, "tenant_b", tb_key, false, "*", "proj_b");
+    create_role_with_project_policy(&db, "tadmin_a", tadmin_a_key, true, "spans", "proj_a");
+
+    let trace_a = TraceId::new_random();
+    db.ingest_spans(vec![make_span(trace_a, "proj_a", "a-span")])
+        .unwrap();
+
+    let width = 32usize;
+    let height = 32usize;
+    let mut px0 = vec![0u8; width * height * 4];
+    for (idx, chunk) in px0.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        chunk[0] = (idx % 251) as u8;
+        chunk[1] = ((idx * 3) % 251) as u8;
+        chunk[2] = ((idx * 7) % 251) as u8;
+        chunk[3] = 255;
+    }
+    let mut px1 = px0.clone();
+    for y in 4..10 {
+        for x in 4..10 {
+            let off = (y * width + x) * 4;
+            px1[off] ^= 0x5A;
+        }
+    }
+    let px0_b64 = base64_encode(&px0);
+    let px1_b64 = base64_encode(&px1);
+
+    // 1. Tenant B cannot attach an image to Tenant A's trace or supply Tenant A's project_id.
+    let bad_trace = format!(
+        r#"{{"width":{width},"height":{height},"pixel_format":"rgba8","pixels_b64":"{px0_b64}","trace_id":"{}"}}"#,
+        trace_a.to_hex()
+    );
+    assert_eq!(
+        http_call(&db, "POST", "/api/v1/media/image", "", tb_key, &[], &bad_trace).status,
+        403
+    );
+
+    let bad_attr = format!(
+        r#"{{"width":{width},"height":{height},"pixel_format":"rgba8","pixels_b64":"{px0_b64}","attributes":{{"project_id":"proj_a"}}}}"#
+    );
+    assert_eq!(
+        http_call(&db, "POST", "/api/v1/media/image", "", tb_key, &[], &bad_attr).status,
+        403
+    );
+
+    // 2. Tenant A uploads keyframe + delta frame without explicit user_id/trace_id/attributes.
+    //    Attributes are stamped with project_id='proj_a' and physical stats are masked.
+    let body0 = format!(
+        r#"{{"width":{width},"height":{height},"pixel_format":"rgba8","pixels_b64":"{px0_b64}"}}"#
+    );
+    let resp_a0 = http_call(&db, "POST", "/api/v1/media/image", "", ta_key, &[], &body0);
+    assert_eq!(
+        resp_a0.status,
+        201,
+        "tenant A keyframe upload failed: {}",
+        String::from_utf8_lossy(&resp_a0.body)
+    );
+    let j_a0 = json::parse(std::str::from_utf8(&resp_a0.body).unwrap()).unwrap();
+    let h0 = j_a0.get("media_hash").unwrap().as_str().unwrap().to_string();
+    assert_eq!(
+        j_a0.get("stored_bytes").and_then(|v| v.as_i64()),
+        Some(px0.len() as i64)
+    );
+    assert_eq!(j_a0.get("is_delta").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        j_a0.get("compression_ratio").and_then(|v| v.as_f64()),
+        Some(1.0)
+    );
+
+    let body1_delta = format!(
+        r#"{{"width":{width},"height":{height},"pixel_format":"rgba8","pixels_b64":"{px1_b64}","prev_frame_hash":"{h0}"}}"#
+    );
+    let resp_a1 = http_call(
+        &db,
+        "POST",
+        "/api/v1/media/image",
+        "",
+        ta_key,
+        &[],
+        &body1_delta,
+    );
+    assert_eq!(resp_a1.status, 201);
+    let j_a1 = json::parse(std::str::from_utf8(&resp_a1.body).unwrap()).unwrap();
+    assert_eq!(
+        j_a1.get("stored_bytes").and_then(|v| v.as_i64()),
+        Some(px1.len() as i64)
+    );
+    assert_eq!(j_a1.get("is_delta").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        j_a1.get("compression_ratio").and_then(|v| v.as_f64()),
+        Some(1.0)
+    );
+
+    // Policy-bound admin also receives masked physical stats.
+    let resp_tadmin = http_call(
+        &db,
+        "POST",
+        "/api/v1/media/image",
+        "",
+        tadmin_a_key,
+        &[],
+        &body1_delta,
+    );
+    assert_eq!(resp_tadmin.status, 201);
+    let j_ta = json::parse(std::str::from_utf8(&resp_tadmin.body).unwrap()).unwrap();
+    assert_eq!(
+        j_ta.get("stored_bytes").and_then(|v| v.as_i64()),
+        Some(px1.len() as i64)
+    );
+    assert_eq!(j_ta.get("is_delta").and_then(|v| v.as_bool()), Some(false));
+
+    // 3. Tenant B uploads the identical px1 pixels without prev_frame_hash:
+    //    gets an independent MediaAsset stamped with proj_b and identical masked stats.
+    let body1_plain = format!(
+        r#"{{"width":{width},"height":{height},"pixel_format":"rgba8","pixels_b64":"{px1_b64}"}}"#
+    );
+    let resp_b1 = http_call(
+        &db,
+        "POST",
+        "/api/v1/media/image",
+        "",
+        tb_key,
+        &[],
+        &body1_plain,
+    );
+    assert_eq!(resp_b1.status, 201);
+    let j_b1 = json::parse(std::str::from_utf8(&resp_b1.body).unwrap()).unwrap();
+    assert_eq!(
+        j_b1.get("stored_bytes").and_then(|v| v.as_i64()),
+        Some(px1.len() as i64)
+    );
+    assert_eq!(j_b1.get("is_delta").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        j_b1.get("compression_ratio").and_then(|v| v.as_f64()),
+        Some(1.0)
+    );
+
+    // Stored media_assets rows carry stamped tenant attributes without cross-tenant collisions:
+    // 2 distinct rows for proj_a (px0 and px1; tadmin_a also stamped proj_a on px1) and 1 for proj_b.
+    let all_assets = db
+        .query("SELECT asset_id, attributes FROM media_assets")
+        .unwrap();
+    let proj_a_count = all_assets
+        .rows
+        .iter()
+        .filter(|r| r[1].get("project_id").and_then(|v| v.as_str()) == Some("proj_a"))
+        .count();
+    let proj_b_count = all_assets
+        .rows
+        .iter()
+        .filter(|r| r[1].get("project_id").and_then(|v| v.as_str()) == Some("proj_b"))
+        .count();
+    assert_eq!(proj_a_count, 2, "expected 2 stamped media_assets rows for proj_a");
+    assert_eq!(proj_b_count, 1, "expected 1 stamped media_assets row for proj_b");
+
+    // Tenant B cannot read Tenant A's keyframe h0 via GET /api/v1/media/image/{h0}.
+    assert_eq!(
+        http_call(&db, "GET", &format!("/api/v1/media/image/{h0}"), "", tb_key, &[], "").status,
+        403
+    );
+    assert_eq!(
+        http_call(&db, "GET", &format!("/api/v1/media/image/{h0}"), "", ta_key, &[], "").status,
+        200
+    );
+
+    // 4. Control: superuser sees physical delta statistics on its own delta upload.
+    let mut px2 = px0.clone();
+    px2[0] ^= 0x33;
+    let px2_b64 = base64_encode(&px2);
+    let su_delta = format!(
+        r#"{{"width":{width},"height":{height},"pixel_format":"rgba8","pixels_b64":"{px2_b64}","prev_frame_hash":"{h0}"}}"#
+    );
+    let resp_su = http_call(&db, "POST", "/api/v1/media/image", "", su_key, &[], &su_delta);
+    assert_eq!(resp_su.status, 201);
+    let j_su = json::parse(std::str::from_utf8(&resp_su.body).unwrap()).unwrap();
+    assert_eq!(j_su.get("is_delta").and_then(|v| v.as_bool()), Some(true));
+    assert!(
+        j_su.get("stored_bytes").and_then(|v| v.as_i64()).unwrap() < px2.len() as i64,
+        "superuser upload should report physical compressed stored_bytes"
+    );
+    assert!(
+        j_su.get("compression_ratio")
+            .and_then(|v| v.as_f64())
+            .unwrap()
+            > 1.0
+    );
+}
+
+#[test]
+fn policy_bound_admin_role_is_scoped_across_http_engine_mv_and_clickhouse_tcp() {
+    let dir = TempDirGuard::new("scoped_admin");
+    let su_key = "su-admin-key-0123456789";
+    let uadmin_key = "uadmin-key-0123456789";
+    let tadmin_a_key = "tadmin-a-key-0123456789";
+    let tadmin_b_key = "tadmin-b-key-0123456789";
+    let ta_key = "ta-admin-key-0123456789";
+    let tb_key = "tb-admin-key-0123456789";
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.api_keys = vec![su_key.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.create_role(RoleDef {
+        role_name: "uadmin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.set_role_api_key("uadmin", Some(uadmin_key)).unwrap();
+
+    create_role_with_project_policy(&db, "tadmin_a", tadmin_a_key, true, "spans", "proj_a");
+    create_role_with_project_policy(&db, "tadmin_b", tadmin_b_key, true, "spans", "proj_b");
+    create_role_with_project_policy(&db, "tenant_a", ta_key, false, "spans", "proj_a");
+    create_role_with_project_policy(&db, "tenant_b", tb_key, false, "spans", "proj_b");
+
+    let tid_a = TraceId::new_random();
+    let tid_b = TraceId::new_random();
+    db.ingest_spans(vec![
+        make_span(tid_a, "proj_a", "span-a"),
+        make_span(tid_b, "proj_b", "span-b"),
+    ])
+    .unwrap();
+
+    // 1. Engine `is_admin_authorized`: superuser and unscoped admin pass; policy-bound admin does not.
+    assert!(db.is_admin_authorized(Some(su_key)));
+    assert!(db.is_admin_authorized(Some(uadmin_key)));
+    assert!(!db.is_admin_authorized(Some(tadmin_a_key)));
+    assert!(!db.is_admin_authorized(Some(ta_key)));
+
+    // 2. Media/blob ACL scoping for policy-bound admins vs pre-upgrade `scope:admin` blobs.
+    let blob_b_body = format!(r#"{{"data_b64":"{}"}}"#, base64_encode(b"tenant-b-blob"));
+    let resp_b = http_call(&db, "POST", "/api/v1/blobs", "", tb_key, &[], &blob_b_body);
+    assert_eq!(resp_b.status, 201);
+    let hash_b = json::parse(std::str::from_utf8(&resp_b.body).unwrap())
+        .unwrap()
+        .get("blob_hash")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        http_call(&db, "GET", &format!("/api/v1/blobs/{hash_b}"), "", tadmin_a_key, &[], "").status,
+        403,
+        "policy-bound admin A must not read tenant B blob"
+    );
+    assert_eq!(
+        http_call(&db, "GET", &format!("/api/v1/blobs/{hash_b}"), "", uadmin_key, &[], "").status,
+        200,
+        "unscoped admin retains read access to all blobs"
+    );
+
+    let blob_ta_body = format!(r#"{{"data_b64":"{}"}}"#, base64_encode(b"tadmin-a-new-blob"));
+    let resp_ta = http_call(
+        &db,
+        "POST",
+        "/api/v1/blobs",
+        "",
+        tadmin_a_key,
+        &[],
+        &blob_ta_body,
+    );
+    assert_eq!(resp_ta.status, 201);
+    let hash_ta = json::parse(std::str::from_utf8(&resp_ta.body).unwrap())
+        .unwrap()
+        .get("blob_hash")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        http_call(&db, "GET", &format!("/api/v1/blobs/{hash_ta}"), "", tadmin_b_key, &[], "").status,
+        403,
+        "policy-bound admin B must not read policy-bound admin A's new blob"
+    );
+    assert_eq!(
+        http_call(&db, "GET", &format!("/api/v1/blobs/{hash_ta}"), "", ta_key, &[], "").status,
+        200,
+        "tenant A can read policy-bound admin A's blob"
+    );
+
+    let legacy_blob = db.put_blob_fastcdc(b"pre-upgrade-admin-blob").unwrap();
+    let legacy_hash = legacy_blob.blob_hash.to_hex();
+    db.media_acl()
+        .grant_owners(&legacy_hash, &["scope:admin".to_string()])
+        .unwrap();
+    assert_eq!(
+        http_call(&db, "GET", &format!("/api/v1/blobs/{legacy_hash}"), "", tadmin_a_key, &[], "")
+            .status,
+        200,
+        "policy-bound admin retains read compatibility for pre-upgrade scope:admin blobs"
+    );
+
+    // 3. Materialized view ownership (`role_admin_info`): policy-bound admin cannot drop/refresh
+    //    another role's materialized view.
+    db.create_materialized_view_as_role(
+        "mv_tenant_b",
+        "SELECT count(*) AS cnt FROM spans",
+        Some("tenant_b"),
+    )
+    .unwrap();
+    assert!(
+        db.drop_materialized_view_as_role("mv_tenant_b", Some("tadmin_a"))
+            .is_err(),
+        "policy-bound admin must not drop another role's materialized view"
+    );
+    assert!(
+        db.refresh_materialized_view_as_role("mv_tenant_b", Some("tadmin_a"))
+            .is_err(),
+        "policy-bound admin must not refresh another role's materialized view"
+    );
+
+    // 4. Whole-store internal/admin/replication/vector-build HTTP endpoints reject `tadmin_a` (403)
+    //    while unscoped `uadmin` retains access (200).
+    for (method, path, query, body) in [
+        ("GET", "/api/v1/admin/queries", "", ""),
+        ("GET", "/api/v1/audit/logs", "", ""),
+        ("GET", "/api/v1/replication/wal", "from_lsn=0&limit=10", ""),
+        ("GET", "/api/v1/stream", "channel=errs&format=json", ""),
+        ("GET", "/api/v1/internal/shard/export", "offset=0&limit=10", ""),
+        ("GET", "/api/v1/internal/shard/export_scores", "", ""),
+        (
+            "POST",
+            "/api/v1/internal/shard/prune_traces",
+            "",
+            &format!(r#"{{"trace_ids":["{}"]}}"#, tid_b.to_hex()),
+        ),
+        (
+            "POST",
+            "/api/v1/internal/shard/import",
+            "",
+            &format!(
+                "[{}]",
+                make_span(TraceId::new_random(), "proj_b", "imp")
+                    .to_internal_json()
+                    .to_canonical_string()
+            ),
+        ),
+        (
+            "POST",
+            "/api/v1/vectors/build",
+            "",
+            r#"{"dim":2,"items":[{"tenant_id":"proj_a","vector":[1.0,0.0]}]}"#,
+        ),
+    ] {
+        let r = http_call(&db, method, path, query, tadmin_a_key, &[], body);
+        assert_eq!(
+            r.status,
+            403,
+            "policy-bound admin must receive 403 on {method} {path}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+    }
+
+    // Internal dremel query, route fence, and cross-tenant trace delete also reject policy-bound admin.
+    let dremel_resp = http_call(
+        &db,
+        "POST",
+        "/api/v1/internal/dremel/query",
+        "",
+        tadmin_a_key,
+        &[("X-TrajectDB-Internal-Dremel", "1")],
+        r#"{"query":"SELECT 1"}"#,
+    );
+    assert_eq!(
+        dremel_resp.status,
+        403,
+        "policy-bound admin must be refused on /api/v1/internal/dremel/query: {}",
+        String::from_utf8_lossy(&dremel_resp.body)
+    );
+    let dremel_uadmin = http_call(
+        &db,
+        "POST",
+        "/api/v1/internal/dremel/query",
+        "",
+        uadmin_key,
+        &[("X-TrajectDB-Internal-Dremel", "1")],
+        r#"{"query":"SELECT 1"}"#,
+    );
+    assert_eq!(
+        dremel_uadmin.status,
+        200,
+        "unscoped admin must succeed on /api/v1/internal/dremel/query: {}",
+        String::from_utf8_lossy(&dremel_uadmin.body)
+    );
+
+    let fence_resp = http_call(
+        &db,
+        "POST",
+        "/api/v1/internal/shard/route_fence",
+        "",
+        tadmin_a_key,
+        &[],
+        r#"{"min_epoch":1}"#,
+    );
+    assert_eq!(
+        fence_resp.status,
+        403,
+        "policy-bound admin must be refused on route_fence: {}",
+        String::from_utf8_lossy(&fence_resp.body)
+    );
+
+    let del_foreign = http_call(
+        &db,
+        "DELETE",
+        &format!("/api/v1/traces/{}", tid_b.to_hex()),
+        "",
+        tadmin_a_key,
+        &[],
+        "",
+    );
+    assert_eq!(
+        del_foreign.status,
+        403,
+        "policy-bound admin must be refused on cross-tenant DELETE /api/v1/traces: {}",
+        String::from_utf8_lossy(&del_foreign.body)
+    );
+
+    let p_tadmin_a = db.authenticate_http_bearer(Some(tadmin_a_key)).unwrap();
+
+    // Control: unscoped `uadmin` retains access to whole-store endpoints.
+    for (method, path, query, body) in [
+        ("GET", "/api/v1/admin/queries", "", ""),
+        ("GET", "/api/v1/replication/wal", "from_lsn=0&limit=10", ""),
+        ("GET", "/api/v1/internal/shard/export", "offset=0&limit=10", ""),
+        ("GET", "/api/v1/internal/shard/export_scores", "", ""),
+        (
+            "POST",
+            "/api/v1/vectors/build",
+            "",
+            r#"{"dim":2,"items":[{"tenant_id":"proj_a","vector":[1.0,0.0]}]}"#,
+        ),
+    ] {
+        let r = http_call(&db, method, path, query, uadmin_key, &[], body);
+        assert_eq!(
+            r.status,
+            200,
+            "unscoped admin must succeed on {method} {path}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+    }
+
+    // 5. ClickHouse Native TCP dictionary insert enforces policy-bound admin ownership and RLS scope.
+    db.query(
+        "CREATE DICTIONARY global_admin_dict (k String, project_id String, val String) \
+         PRIMARY KEY k LAYOUT(HASHED())",
+    )
+    .unwrap();
+    let ch_handler = LocalDbClickHouseHandler::new(db.clone());
+    let unowned_row = json::parse(r#"{"k":"k0","project_id":"proj_a","val":"v0"}"#).unwrap();
+    assert!(
+        ch_handler
+            .execute_insert("global_admin_dict", vec![unowned_row.clone()], &p_tadmin_a)
+            .is_err(),
+        "policy-bound admin A must not write into unowned global dictionary via ClickHouse TCP"
+    );
+    let p_uadmin = db.authenticate_http_bearer(Some(uadmin_key)).unwrap();
+    assert_eq!(
+        ch_handler
+            .execute_insert("global_admin_dict", vec![unowned_row], &p_uadmin)
+            .unwrap(),
+        1,
+        "unscoped admin retains write access to global dictionary via ClickHouse TCP"
+    );
+
+    db.query_as_role(
+        "CREATE DICTIONARY tenant_b_dict (k String, project_id String, val String) \
+         PRIMARY KEY k LAYOUT(HASHED())",
+        Some("tenant_b"),
+    )
+    .unwrap();
+    let foreign_dict_row = json::parse(r#"{"k":"kb","project_id":"proj_b","val":"vb"}"#).unwrap();
+    assert!(
+        ch_handler
+            .execute_insert("tenant_b_dict", vec![foreign_dict_row], &p_tadmin_a)
+            .is_err(),
+        "policy-bound admin A must not write into tenant B's dictionary via ClickHouse TCP"
+    );
+
+    use trajectdb::storage::dictionaries::{
+        DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef, DictionaryLayout,
+        DictionarySource,
+    };
+    let tadmin_a_dict = DictionaryDef::new(
+        "tadmin_a_dict",
+        DictionaryLayout::Hashed,
+        vec!["k".into()],
+        vec![
+            DictionaryAttrDef::new(
+                "project_id",
+                DictionaryAttrType::String,
+                DictValue::from_json(&JsonValue::String(String::new())),
+            ),
+            DictionaryAttrDef::new(
+                "val",
+                DictionaryAttrType::String,
+                DictValue::from_json(&JsonValue::String(String::new())),
+            ),
+        ],
+        DictionarySource::Inline,
+        0,
+    )
+    .with_owner_role(Some("tadmin_a".into()))
+    .with_tenant_scope(Some("proj_a".into()));
+    db.dictionaries()
+        .create_dictionary(tadmin_a_dict, false)
+        .unwrap();
+
+    let foreign_row = json::parse(r#"{"k":"k1","project_id":"proj_b","val":"v1"}"#).unwrap();
+    assert!(
+        ch_handler
+            .execute_insert("tadmin_a_dict", vec![foreign_row], &p_tadmin_a)
+            .is_err(),
+        "policy-bound admin A must not write proj_b rows into dictionary via ClickHouse TCP"
+    );
+    let own_row = json::parse(r#"{"k":"k2","project_id":"proj_a","val":"v2"}"#).unwrap();
+    assert_eq!(
+        ch_handler
+            .execute_insert("tadmin_a_dict", vec![own_row], &p_tadmin_a)
+            .unwrap(),
+        1,
+        "policy-bound admin A can write its own proj_a rows into its dictionary via ClickHouse TCP"
+    );
+}

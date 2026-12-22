@@ -19,6 +19,8 @@ mod clickhouse_http_readonly_enforcement;
 mod e2e_dictionary_access_control;
 #[path = "e2e_gdpr_vacuum_purge_visibility.rs"]
 mod e2e_gdpr_vacuum_purge_visibility;
+#[path = "e2e_media_ingest_and_scoped_admin_rls.rs"]
+mod e2e_media_ingest_and_scoped_admin_rls;
 #[cfg(feature = "full")]
 #[path = "e2e_perf_compliance_sdk_regressions.rs"]
 mod e2e_perf_compliance_sdk_regressions;
