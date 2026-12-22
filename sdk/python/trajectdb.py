@@ -21,11 +21,14 @@ import base64
 import contextlib
 import contextvars
 import ctypes
+import datetime
+import email.utils
 import functools
 import http.client
 import io
 import json
 import logging
+import math
 import os
 import platform
 import queue
@@ -69,6 +72,168 @@ _current_step: contextvars.ContextVar[int] = contextvars.ContextVar(
 
 _RETRYABLE_STATUSES = {429, 502, 503, 504}
 
+_READ_ONLY_POST_PATHS = frozenset(
+    {
+        "/api/v1/export/parquet",
+        "/api/v1/flight/query",
+        "/api/v1/arrow/query",
+        "/api/v1/flight/rl",
+        "/api/v1/arrow/rl",
+        "/api/v1/rl/rollout-forest",
+        "/api/v1/vectors/search",
+        "/api/v1/experiments/diff",
+        "/api/v1/search/hybrid",
+        "/api/v1/failures/cluster",
+        "/api/v1/memories/recall",
+        "/api/v1/contamination/check",
+        "/api/v1/merkle/scan-pii",
+        "/api/v1/merkle/scan-patterns",
+        "/api/v1/merkle/bm25",
+        "/api/v1/merkle/causal-forks",
+        "/api/v1/merkle/simulate-kv",
+        "/api/v1/analytics/cohort-retention",
+        "/api/v1/analytics/drift",
+        "/api/v1/analytics/changepoints",
+        "/api/v1/analytics/correlation",
+        "/api/v1/compaction/rehydrate",
+        "/api/v1/compaction/analyze",
+        "/api/v1/security/prove/trace",
+        "/api/v1/security/prove/erasure",
+        "/api/v1/security/verify-proof",
+        "/api/v1/branches/diff",
+        "/api/v1/robotics/scenarios/mine",
+        "/api/v1/robotics/video/slice",
+        "/api/v1/robotics/spatial/query",
+        "/api/v1/training/per/sample",
+        "/api/v1/training/grpo/stream",
+        "/api/v1/lake/query",
+    }
+)
+
+_IDEMPOTENT_MUTATING_POST_PATHS = frozenset(
+    {
+        "/v1/traces",
+        "/api/v1/spans",
+        "/api/v1/spans/batch",
+        "/api/v1/scores",
+        "/api/v1/annotations",
+        "/api/v1/memories",
+        "/api/v1/blobs",
+        "/api/v1/media",
+        "/api/v1/media/image",
+        "/api/v1/computer-use",
+        "/api/v1/voice/sessions",
+        "/api/v1/voice/turns",
+        "/api/v1/robotics/frames",
+        "/api/v1/robotics/plans",
+        "/api/v1/robotics/mcap",
+        "/api/v1/robotics/video/ingest",
+        "/api/v1/robotics/spatial/ingest",
+        "/api/v1/robotics/flight-recorder/policy",
+        "/api/v1/training/per/priorities",
+        "/api/v1/training/dlpack/export",
+        "/api/v1/rl/generations",
+        "/api/v1/rl/signals",
+        "/api/v1/datasets",
+        "/api/v1/datasets/promote",
+        "/api/v1/experiments",
+        "/api/v1/edge/sync",
+        "/api/v1/compaction/record",
+        "/api/v1/branches",
+        "/api/v1/branches/merge",
+        "/api/v1/branches/drop",
+        "/api/v1/alerts",
+        "/api/v1/alerts/drop",
+        "/api/v1/streaming/rollups",
+        "/api/v1/streaming/sources",
+        "/api/v1/streaming/cdc-sinks",
+        "/api/v1/cluster/geo/policies",
+        "/api/v1/lake/external-tables",
+        "/api/v1/vectors/build",
+        "/api/v1/admin/flush",
+        "/api/v1/admin/compact",
+        "/api/v1/admin/vacuum",
+        "/api/v1/admin/scrub",
+        "/mcp",
+    }
+)
+
+
+def _is_read_only_sql(payload: Any) -> bool:
+    if isinstance(payload, dict):
+        sql = payload.get("query") or payload.get("sql")
+    elif isinstance(payload, str):
+        sql = payload
+    else:
+        return False
+    if not isinstance(sql, str):
+        return False
+    s = sql.lstrip()
+    while s.startswith("--") or s.startswith("/*"):
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = "" if nl < 0 else s[nl + 1 :].lstrip()
+        else:
+            end = s.find("*/")
+            s = "" if end < 0 else s[end + 2 :].lstrip()
+    first = s.split(None, 1)[0].upper() if s else ""
+    return first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
+
+
+def _classify_post_route(path: str, payload: Any) -> Tuple[bool, bool, bool]:
+    """Return `(mutating, server_deduped, auto_retryable)` for a POST path."""
+    norm = path.split("?", 1)[0].rstrip("/") or "/"
+    if norm in _READ_ONLY_POST_PATHS:
+        return (False, False, True)
+    if norm == "/api/v1/query" or norm == "/":
+        return (not _is_read_only_sql(payload), True, True)
+    if (
+        norm in _IDEMPOTENT_MUTATING_POST_PATHS
+        or norm.startswith("/api/v1/media/tracks")
+        or norm.startswith("/api/v1/replay/")
+        or (norm.startswith("/api/v1/dictionaries/") and norm.endswith("/rows"))
+        or (norm.startswith("/api/v1/iceberg/v1/namespaces/") and norm.endswith("/refs"))
+    ):
+        return (True, True, True)
+    return (True, False, False)
+
+
+def parse_retry_after(
+    value: Optional[str],
+    max_secs: float = 10.0,
+    *,
+    now: Optional[float] = None,
+) -> Optional[float]:
+    """Parse an HTTP `Retry-After` header (delta-seconds or RFC 7231 HTTP-date).
+
+    Returns a non-negative delay in seconds capped at `max_secs`, or `None` if
+    the value is missing or unparseable.
+    """
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    cap = max(0.0, float(max_secs))
+    try:
+        secs = float(raw)
+        if math.isfinite(secs) and secs >= 0.0:
+            return min(secs, cap)
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    now_ts = time.time() if now is None else now
+    delta = dt.timestamp() - now_ts
+    return max(0.0, min(delta, cap))
+
 
 class TrajectHttpError(RuntimeError):
     """HTTP error raised by TrajectDB server with status code and parsed body."""
@@ -78,6 +243,32 @@ class TrajectHttpError(RuntimeError):
         self.body = body
         self.path = path
         super().__init__(f"TrajectDB HTTP {status} on {path}: {body}")
+
+
+class AmbiguousWriteError(RuntimeError):
+    """Raised when a keyed mutating request may have committed on the server
+    but retries were exhausted (e.g., repeated `409` in-flight conflicts or a
+    transport error/timeout after sending the request).
+
+    Inspect `idempotency_key` to reconcile state or retry safely with the same key.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        idempotency_key: str,
+        path: str = "",
+        status: Optional[int] = None,
+        body: str = "",
+        cause: Optional[BaseException] = None,
+    ):
+        self.idempotency_key = idempotency_key
+        self.path = path
+        self.status = status
+        self.body = body
+        self.cause = cause
+        super().__init__(message)
 
 
 def new_trace_id() -> str:
@@ -126,28 +317,35 @@ class _KeepAlivePool:
         self._lock = threading.Lock()
         self._idle: List[Tuple[http.client.HTTPConnection, float]] = []
 
-    def acquire(self) -> http.client.HTTPConnection:
+    def acquire(self, timeout_override: Optional[float] = None) -> http.client.HTTPConnection:
         now = time.monotonic()
         with self._lock:
             while self._idle:
                 conn, ts = self._idle.pop()
                 if now - ts < 25.0 and conn.sock is not None:
+                    eff_timeout = self.timeout if timeout_override is None else timeout_override
+                    conn.timeout = eff_timeout
+                    try:
+                        conn.sock.settimeout(eff_timeout)
+                    except Exception:
+                        pass
                     return conn
                 try:
                     conn.close()
                 except Exception:
                     pass
-        return self._new_conn()
+        return self._new_conn(timeout_override=timeout_override)
 
-    def _new_conn(self) -> http.client.HTTPConnection:
+    def _new_conn(self, timeout_override: Optional[float] = None) -> http.client.HTTPConnection:
+        eff_timeout = self.timeout if timeout_override is None else timeout_override
         if self.scheme == "https":
             return http.client.HTTPSConnection(
                 self.host,
                 self.port,
-                timeout=self.timeout,
+                timeout=eff_timeout,
                 context=self.ssl_context,
             )
-        return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        return http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
 
     def release(self, conn: http.client.HTTPConnection, reusable: bool) -> None:
         if not reusable:
@@ -181,6 +379,9 @@ class BatchSpanProcessor:
 
     Enqueues spans non-blockingly and flushes batches in the background so
     application latency is completely decoupled from telemetry network I/O.
+    Tracks `exported_spans`, `dropped_spans` (queue full / closed), and
+    `failed_spans` (failed export batches) separately, and invokes optional
+    `on_drop` / `on_export_error` callbacks.
     """
 
     def __init__(
@@ -190,36 +391,122 @@ class BatchSpanProcessor:
         max_batch_size: int = 256,
         flush_interval_secs: float = 2.0,
         max_queue_size: int = 10_000,
+        on_drop: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_export_error: Optional[Callable[[List[Dict[str, Any]], Exception], None]] = None,
     ):
         self._client = client
         self._max_batch = max(1, max_batch_size)
         self._interval = max(0.05, flush_interval_secs)
-        self._queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(maxsize=max_queue_size)
+        self._max_queue_size = max(1, max_queue_size)
+        self._queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(
+            maxsize=self._max_queue_size
+        )
+        self._on_drop = on_drop
+        self._on_export_error = on_export_error
         self._stop = threading.Event()
+        self._abort_now = threading.Event()
         self._flush_req = threading.Event()
         self._flush_done = threading.Event()
+        self._shutdown_deadline: Optional[float] = None
+        self._conn_lock = threading.Lock()
+        self._active_conn: Optional[http.client.HTTPConnection] = None
         self.dropped_spans = 0
+        self.failed_spans = 0
         self.exported_spans = 0
-        self._thread = threading.Thread(target=self._run, name="trajectdb-batch-exporter", daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, name="trajectdb-batch-exporter", daemon=True
+        )
         self._thread.start()
 
+    def _notify_drop(self, span: Dict[str, Any]) -> None:
+        if self._on_drop is not None:
+            try:
+                self._on_drop(span)
+            except Exception as cb_exc:
+                logger.warning("TrajectDB BatchSpanProcessor on_drop callback error: %s", cb_exc)
+
+    def _notify_export_error(self, batch: List[Dict[str, Any]], exc: Exception) -> None:
+        if self._on_export_error is not None:
+            try:
+                self._on_export_error(list(batch), exc)
+            except Exception as cb_exc:
+                logger.warning(
+                    "TrajectDB BatchSpanProcessor on_export_error callback error: %s", cb_exc
+                )
+
+    def _set_active_conn(self, conn: Optional[http.client.HTTPConnection]) -> None:
+        with self._conn_lock:
+            self._active_conn = conn
+            should_abort = self._abort_now.is_set()
+        if should_abort and conn is not None:
+            self._force_close_conn(conn)
+
+    @staticmethod
+    def _force_close_conn(conn: http.client.HTTPConnection) -> None:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _abort_active_conn(self) -> None:
+        with self._conn_lock:
+            conn = self._active_conn
+        if conn is not None:
+            self._force_close_conn(conn)
+
     def enqueue(self, span: Dict[str, Any]) -> bool:
+        if self._stop.is_set():
+            self.dropped_spans += 1
+            self._notify_drop(span)
+            return False
         try:
             self._queue.put_nowait(span)
             return True
         except queue.Full:
             self.dropped_spans += 1
+            self._notify_drop(span)
             return False
 
     def flush(self, timeout: float = 10.0) -> None:
+        if self._stop.is_set():
+            return
         self._flush_done.clear()
         self._flush_req.set()
         self._flush_done.wait(timeout=timeout)
 
+    def close(self, timeout: float = 10.0) -> None:
+        """Stop the background exporter, flush within `timeout`, and guarantee thread exit."""
+        self.shutdown(timeout=timeout)
+
     def shutdown(self, timeout: float = 10.0) -> None:
+        total_timeout = max(0.0, float(timeout))
+        deadline = time.monotonic() + total_timeout
+        self._shutdown_deadline = deadline
         self._stop.set()
         self._flush_req.set()
-        self._thread.join(timeout=timeout)
+
+        if total_timeout > 0.0:
+            grace = max(0.0, total_timeout * 0.7)
+            self._thread.join(timeout=grace)
+
+        if self._thread.is_alive():
+            self._abort_now.set()
+            self._abort_active_conn()
+            # Keep re-aborting briefly in case the thread was transitioning between retries.
+            abort_end = max(deadline, time.monotonic() + 0.5)
+            while self._thread.is_alive() and time.monotonic() < abort_end:
+                self._abort_active_conn()
+                self._thread.join(timeout=0.05)
 
     def _drain_batch(self) -> List[Dict[str, Any]]:
         batch: List[Dict[str, Any]] = []
@@ -232,32 +519,75 @@ class BatchSpanProcessor:
                 break
         return batch
 
+    def _drain_all_remaining(self) -> List[Dict[str, Any]]:
+        rem: List[Dict[str, Any]] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+                if item is not None:
+                    rem.append(item)
+            except queue.Empty:
+                break
+        return rem
+
     def _export(self, batch: List[Dict[str, Any]]) -> None:
         if not batch:
             return
+        timeout_override: Optional[float] = None
+        if self._stop.is_set() and self._shutdown_deadline is not None:
+            remaining = self._shutdown_deadline - time.monotonic()
+            if remaining <= 0.0 or self._abort_now.is_set():
+                exc = TimeoutError("TrajectDB BatchSpanProcessor shutdown timeout exceeded")
+                self.failed_spans += len(batch)
+                logger.warning("TrajectDB BatchSpanProcessor export aborted (%d spans): %s", len(batch), exc)
+                self._notify_export_error(batch, exc)
+                return
+            timeout_override = min(self._client.timeout, max(0.05, remaining))
         try:
-            self._client.ingest_spans(batch)
+            self._client._request_raw(
+                "POST",
+                "/api/v1/spans/batch",
+                {"spans": batch},
+                stop_event=self._abort_now,
+                timeout_override=timeout_override,
+                deadline=self._shutdown_deadline if self._stop.is_set() else None,
+                active_conn_cb=self._set_active_conn,
+            )
             self.exported_spans += len(batch)
         except Exception as exc:
+            self.failed_spans += len(batch)
             logger.warning("TrajectDB BatchSpanProcessor export error (%d spans): %s", len(batch), exc)
+            self._notify_export_error(batch, exc)
 
     def _run(self) -> None:
         while not self._stop.is_set():
             triggered = self._flush_req.wait(timeout=self._interval)
-            while True:
+            while not self._abort_now.is_set():
                 batch = self._drain_batch()
                 if not batch:
                     break
                 self._export(batch)
+                if self._stop.is_set():
+                    break
             if triggered:
                 self._flush_req.clear()
                 self._flush_done.set()
-        # Final drain on shutdown
-        while True:
+        # Final bounded drain on shutdown
+        while not self._abort_now.is_set():
+            if self._shutdown_deadline is not None and time.monotonic() >= self._shutdown_deadline:
+                break
             batch = self._drain_batch()
             if not batch:
                 break
             self._export(batch)
+        # Account for any unsent spans left in the queue after abort/deadline
+        leftover = self._drain_all_remaining()
+        if leftover:
+            exc = TimeoutError("TrajectDB BatchSpanProcessor closed with unsent spans")
+            self.failed_spans += len(leftover)
+            logger.warning("TrajectDB BatchSpanProcessor dropped %d unsent spans on close", len(leftover))
+            self._notify_export_error(leftover, exc)
+        self._flush_done.set()
 
 
 class TrajectClient:
@@ -279,6 +609,9 @@ class TrajectClient:
         batch_export: bool = False,
         batch_size: int = 256,
         batch_flush_secs: float = 2.0,
+        max_queue_size: int = 10_000,
+        on_drop: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_export_error: Optional[Callable[[List[Dict[str, Any]], Exception], None]] = None,
     ):
         self.base_url = base_url.rstrip("/")
         parsed = urllib.parse.urlparse(self.base_url)
@@ -293,6 +626,10 @@ class TrajectClient:
         self.max_retries = max(0, max_retries)
         self.backoff_base_secs = max(0.01, backoff_base_secs)
         self.backoff_max_secs = max(self.backoff_base_secs, backoff_max_secs)
+        self._on_drop = on_drop
+        self._on_export_error = on_export_error
+        self._sync_failed_spans = 0
+        self._closed_batch_processor: Optional[BatchSpanProcessor] = None
         self._ssl_ctx = (
             _build_ssl_context(ca_cert, client_cert, client_key, verify)
             if self._scheme == "https"
@@ -306,14 +643,32 @@ class TrajectClient:
             self._ssl_ctx,
         )
         self.batch_processor: Optional[BatchSpanProcessor] = (
-            BatchSpanProcessor(self, max_batch_size=batch_size, flush_interval_secs=batch_flush_secs)
+            BatchSpanProcessor(
+                self,
+                max_batch_size=batch_size,
+                flush_interval_secs=batch_flush_secs,
+                max_queue_size=max_queue_size,
+                on_drop=on_drop,
+                on_export_error=on_export_error,
+            )
             if batch_export
             else None
         )
 
-    def close(self) -> None:
+    @property
+    def failed_spans(self) -> int:
+        proc = self.batch_processor or self._closed_batch_processor
+        return self._sync_failed_spans + (proc.failed_spans if proc is not None else 0)
+
+    @property
+    def dropped_spans(self) -> int:
+        proc = self.batch_processor or self._closed_batch_processor
+        return proc.dropped_spans if proc is not None else 0
+
+    def close(self, timeout: float = 10.0) -> None:
         if self.batch_processor is not None:
-            self.batch_processor.shutdown()
+            self._closed_batch_processor = self.batch_processor
+            self.batch_processor.close(timeout=timeout)
             self.batch_processor = None
         self._pool.close_all()
 
@@ -340,16 +695,31 @@ class TrajectClient:
             hdrs.update(extra_headers)
         return hdrs
 
-    def _retry_sleep(self, attempt: int, retry_after: Optional[str]) -> None:
-        if retry_after:
-            try:
-                delay = max(0.05, min(float(retry_after), self.backoff_max_secs))
-                time.sleep(delay)
-                return
-            except ValueError:
-                pass
-        cap = min(self.backoff_max_secs, self.backoff_base_secs * (2 ** attempt))
-        time.sleep(random.uniform(cap * 0.25, cap))
+    def _retry_sleep(
+        self,
+        attempt: int,
+        retry_after: Optional[str],
+        *,
+        stop_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> bool:
+        """Sleep before a retry attempt. Returns `False` if interrupted by stop/deadline."""
+        parsed = parse_retry_after(retry_after, self.backoff_max_secs)
+        if parsed is not None:
+            delay = parsed
+        else:
+            cap = min(self.backoff_max_secs, self.backoff_base_secs * (2 ** attempt))
+            delay = random.uniform(cap * 0.25, cap)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            delay = min(delay, remaining)
+        if stop_event is not None:
+            return not stop_event.wait(timeout=delay)
+        if delay > 0.0:
+            time.sleep(delay)
+        return True
 
     def _request_raw(
         self,
@@ -361,6 +731,10 @@ class TrajectClient:
         extra_headers: Optional[Dict[str, str]] = None,
         idempotency_key: Optional[str] = None,
         stream_to_file: Optional[Any] = None,
+        stop_event: Optional[threading.Event] = None,
+        timeout_override: Optional[float] = None,
+        deadline: Optional[float] = None,
+        active_conn_cb: Optional[Callable[[Optional[http.client.HTTPConnection]], None]] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
         full_path = f"{self._base_path}{path}"
         data: Optional[bytes] = None
@@ -370,8 +744,18 @@ class TrajectClient:
                 if isinstance(payload, (bytes, bytearray))
                 else json.dumps(payload).encode("utf-8")
             )
-        if idempotency_key is None and method.upper() == "POST":
-            idempotency_key = uuid.uuid4().hex
+        method_upper = method.upper()
+        if method_upper == "POST":
+            mutating, server_deduped, auto_retryable = _classify_post_route(path, payload)
+            if idempotency_key is None and server_deduped:
+                idempotency_key = uuid.uuid4().hex
+            # Non-allowlisted POST routes are never auto-retried after send unless
+            # the caller explicitly supplies an Idempotency-Key.
+            can_retry_after_send = auto_retryable or (idempotency_key is not None)
+        else:
+            mutating = method_upper in ("PUT", "PATCH", "DELETE")
+            can_retry_after_send = True
+
         headers = self._build_headers(
             content_type if data is not None else None,
             extra_headers=extra_headers,
@@ -379,22 +763,80 @@ class TrajectClient:
         )
 
         last_exc: Optional[Exception] = None
+        outcome_ambiguous = False
         for attempt in range(self.max_retries + 1):
-            conn = self._pool.acquire()
+            if stop_event is not None and stop_event.is_set():
+                break
+            eff_timeout = timeout_override
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    last_exc = TimeoutError("request deadline exceeded")
+                    break
+                eff_timeout = min(self.timeout if eff_timeout is None else eff_timeout, max(0.05, rem))
+
+            conn = self._pool.acquire(timeout_override=eff_timeout)
+            if active_conn_cb is not None:
+                active_conn_cb(conn)
             reusable = False
+            request_sent = False
             try:
-                conn.request(method, full_path, body=data, headers=headers)
+                if getattr(conn, "sock", False) is None:
+                    conn.connect()
+                request_sent = True
+                conn.request(method_upper, full_path, body=data, headers=headers)
                 resp = conn.getresponse()
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                 status = resp.status
                 wants_close = "close" in resp_headers.get("connection", "").lower()
+                retry_after_hdr = resp_headers.get("retry-after")
 
-                if status in _RETRYABLE_STATUSES and attempt < self.max_retries:
+                is_inflight_409 = (
+                    status == 409
+                    and idempotency_key is not None
+                    and bool(retry_after_hdr and retry_after_hdr.strip())
+                )
+                if is_inflight_409:
+                    outcome_ambiguous = True
+                    body_bytes = resp.read()
+                    reusable = not wants_close
+                    self._pool.release(conn, reusable)
+                    if active_conn_cb is not None:
+                        active_conn_cb(None)
+                    if attempt < self.max_retries and self._retry_sleep(
+                        attempt, retry_after_hdr, stop_event=stop_event, deadline=deadline
+                    ):
+                        continue
+                    body_text = body_bytes.decode("utf-8", errors="replace")
+                    raise AmbiguousWriteError(
+                        f"TrajectDB write outcome unknown after {attempt + 1} attempts on {path} "
+                        f"(HTTP 409 in-flight conflict, Idempotency-Key={idempotency_key}): {body_text}",
+                        idempotency_key=idempotency_key,
+                        path=path,
+                        status=409,
+                        body=body_text,
+                    )
+
+                if status in _RETRYABLE_STATUSES and can_retry_after_send and attempt < self.max_retries:
                     resp.read()
                     reusable = not wants_close
                     self._pool.release(conn, reusable)
-                    self._retry_sleep(attempt, resp_headers.get("retry-after"))
-                    continue
+                    if active_conn_cb is not None:
+                        active_conn_cb(None)
+                    if self._retry_sleep(
+                        attempt, retry_after_hdr, stop_event=stop_event, deadline=deadline
+                    ):
+                        continue
+                    # Stopped or deadline reached while waiting to retry
+                    if outcome_ambiguous and idempotency_key is not None:
+                        raise AmbiguousWriteError(
+                            f"TrajectDB write outcome unknown on {path} "
+                            f"(HTTP {status}, Idempotency-Key={idempotency_key})",
+                            idempotency_key=idempotency_key,
+                            path=path,
+                            status=status,
+                        )
+                    raise TrajectHttpError(status, "", path)
 
                 if stream_to_file is not None and 200 <= status < 300:
                     # A retry starts a fresh response, not a range continuation.
@@ -422,11 +864,25 @@ class TrajectClient:
                     body = resp.read()
                 reusable = not wants_close
                 self._pool.release(conn, reusable)
+                if active_conn_cb is not None:
+                    active_conn_cb(None)
 
                 if status >= 400 or (stream_to_file is not None and not 200 <= status < 300):
-                    raise TrajectHttpError(status, body.decode("utf-8", errors="replace"), path)
+                    body_text = body.decode("utf-8", errors="replace")
+                    if status in _RETRYABLE_STATUSES and outcome_ambiguous and idempotency_key is not None:
+                        raise AmbiguousWriteError(
+                            f"TrajectDB write outcome unknown after {attempt + 1} attempts on {path} "
+                            f"(HTTP {status}, Idempotency-Key={idempotency_key}): {body_text}",
+                            idempotency_key=idempotency_key,
+                            path=path,
+                            status=status,
+                            body=body_text,
+                        )
+                    raise TrajectHttpError(status, body_text, path)
                 return status, resp_headers, body
-            except TrajectHttpError:
+            except (TrajectHttpError, AmbiguousWriteError):
+                if active_conn_cb is not None:
+                    active_conn_cb(None)
                 raise
             except (
                 http.client.HTTPException,
@@ -436,13 +892,36 @@ class TrajectClient:
                 ConnectionError,
             ) as exc:
                 self._pool.release(conn, False)
+                if active_conn_cb is not None:
+                    active_conn_cb(None)
                 last_exc = exc
-                if attempt < self.max_retries:
-                    self._retry_sleep(attempt, None)
+                if request_sent and mutating and idempotency_key is not None:
+                    outcome_ambiguous = True
+                may_retry = (not request_sent) or can_retry_after_send
+                if may_retry and attempt < self.max_retries and self._retry_sleep(
+                    attempt, None, stop_event=stop_event, deadline=deadline
+                ):
                     continue
+                if outcome_ambiguous and idempotency_key is not None:
+                    raise AmbiguousWriteError(
+                        f"TrajectDB write outcome unknown after {attempt + 1} attempts on {path} "
+                        f"(transport error: {exc}, Idempotency-Key={idempotency_key})",
+                        idempotency_key=idempotency_key,
+                        path=path,
+                        cause=exc,
+                    ) from exc
                 raise
-        assert last_exc is not None
-        raise last_exc
+        if outcome_ambiguous and idempotency_key is not None:
+            raise AmbiguousWriteError(
+                f"TrajectDB write outcome unknown on {path} "
+                f"(Idempotency-Key={idempotency_key}): {last_exc}",
+                idempotency_key=idempotency_key,
+                path=path,
+                cause=last_exc,
+            ) from last_exc
+        if last_exc is not None:
+            raise last_exc
+        raise TimeoutError(f"TrajectDB request aborted on {path}")
 
     def _open_stream(
         self,
@@ -2178,12 +2657,23 @@ class TrajectClient:
             rec["end_ns"] = time.time_ns()
             try:
                 if self.batch_processor is not None:
-                    self.batch_processor.enqueue(rec)
+                    enqueued = self.batch_processor.enqueue(rec)
+                    if not enqueued:
+                        logger.warning(
+                            "TrajectDB span '%s' dropped (batch queue full or processor closed)",
+                            name,
+                        )
                 else:
                     self.ingest_span(rec)
             except Exception as export_exc:
                 # Telemetry export MUST NEVER mask or replace application exceptions!
+                self._sync_failed_spans += 1
                 logger.warning("TrajectDB span export failed for '%s': %s", name, export_exc)
+                if self._on_export_error is not None:
+                    try:
+                        self._on_export_error([rec], export_exc)
+                    except Exception as cb_exc:
+                        logger.warning("TrajectDB on_export_error callback error: %s", cb_exc)
             _current_trace_id.reset(t_tok)
             _current_span_id.reset(s_tok)
 
@@ -2236,9 +2726,25 @@ class ReplayCassettePlayer:
         raise KeyError(f"No recorded cassette remaining for tool '{tool_name}'")
 
 
+def _skip_sql_comment(sql: str, i: int) -> int:
+    """Return the index just past a `-- ...` line comment or `/* ... */` block comment that
+    starts at `i`, or `i` itself when no comment starts there."""
+    n = len(sql)
+    if sql.startswith("--", i):
+        end = sql.find("\n", i)
+        return n if end < 0 else end + 1
+    if sql.startswith("/*", i):
+        end = sql.find("*/", i + 2)
+        return n if end < 0 else end + 2
+    return i
+
+
 def _has_top_level_keyword(sql: str, keyword: str) -> bool:
-    """Detect top-level SQL clause keyword while ignoring single-quoted string literals & parens."""
+    """Detect top-level SQL clause keyword while ignoring string literals, quoted identifiers,
+    SQL comments (`-- ...` and `/* ... */`), and nested parens."""
     in_single = False
+    in_double = False
+    in_backtick = False
     depth = 0
     upper = sql.upper()
     kw = keyword.upper()
@@ -2255,8 +2761,32 @@ def _has_top_level_keyword(sql: str, keyword: str) -> bool:
                 in_single = False
             i += 1
             continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and upper[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                if i + 1 < n and upper[i + 1] == "`":
+                    i += 2
+                    continue
+                in_backtick = False
+            i += 1
+            continue
+        skipped = _skip_sql_comment(upper, i)
+        if skipped != i:
+            i = skipped
+            continue
         if ch == "'":
             in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
         elif ch == "(":
             depth += 1
         elif ch == ")":
@@ -2274,8 +2804,11 @@ def _has_top_level_keyword(sql: str, keyword: str) -> bool:
 
 def _find_top_level_clause(sql: str, clause: str) -> Optional[int]:
     """Find the byte/char offset of a top-level SQL keyword or multi-word clause (e.g., `ORDER BY`,
-    `GROUP BY`, `WHERE`) ignoring single-quoted string literals and nested parentheses."""
+    `GROUP BY`, `WHERE`) ignoring string literals, quoted identifiers, SQL comments, and nested
+    parentheses."""
     in_single = False
+    in_double = False
+    in_backtick = False
     depth = 0
     upper = sql.upper()
     parts = clause.upper().split()
@@ -2291,8 +2824,32 @@ def _find_top_level_clause(sql: str, clause: str) -> Optional[int]:
                 in_single = False
             i += 1
             continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and upper[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                if i + 1 < n and upper[i + 1] == "`":
+                    i += 2
+                    continue
+                in_backtick = False
+            i += 1
+            continue
+        skipped = _skip_sql_comment(upper, i)
+        if skipped != i:
+            i = skipped
+            continue
         if ch == "'":
             in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
         elif ch == "(":
             depth += 1
         elif ch == ")":
@@ -2308,12 +2865,19 @@ def _find_top_level_clause(sql: str, clause: str) -> Optional[int]:
                 if before_ok and after_ok:
                     if len(parts) == 1:
                         return i
-                    # Match remaining words separated by whitespace
+                    # Match remaining words separated by whitespace and/or SQL comments
                     cur = after_pos
                     matched = True
                     for word in parts[1:]:
-                        while cur < n and upper[cur].isspace():
-                            cur += 1
+                        while cur < n:
+                            if upper[cur].isspace():
+                                cur += 1
+                                continue
+                            skipped_w = _skip_sql_comment(upper, cur)
+                            if skipped_w != cur:
+                                cur = skipped_w
+                                continue
+                            break
                         if upper[cur : cur + len(word)] != word:
                             matched = False
                             break
@@ -2411,11 +2975,11 @@ class TorchTrajectoryDataset:
             if where_pos is not None:
                 before = sql[:where_pos].rstrip()
                 existing = sql[where_pos + 5 :].strip()
-                sql = f"{before} WHERE ({existing}) AND {pred}"
+                sql = f"{before}\nWHERE ({existing}\n) AND {pred}"
             else:
-                sql = f"{sql} WHERE {pred}"
+                sql = f"{sql}\nWHERE {pred}"
         order = ", ".join(f"{col} ASC" for col in self.keyset_columns)
-        return f"{sql} ORDER BY {order} LIMIT {self.page_size + 1}"
+        return f"{sql}\nORDER BY {order} LIMIT {self.page_size + 1}"
 
     def __iter__(self):
         if self.use_arrow:

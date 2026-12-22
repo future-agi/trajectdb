@@ -79,7 +79,7 @@ Every function MUST have **both** (a) a fast scalar fallback in [`src/query/exec
 
 | Function / Construct | Exact Semantics (100% Parity with Oracle) | Queries Enabled | Pushdown Target (`CtTextQuery`) |
 |---|---|---|---|
-| `hasToken(col, 't')` | Case-folded ASCII `[a-z0-9]+` token `'t'` exists in `col` | Q01–Q02, Q14–Q15, Q28–Q31, Q33–Q35, Q51–Q53, Q55, Q61, Q65–Q66, Q70, Q72, Q78, Q80, Q84, Q91 | `CtTextQuery::Term(t)` (`df`-only fast count for Q01/Q02/Q30!) |
+| `hasToken(col, 't')` | Case-sensitive exact-byte token `'t'` exists in `col` (ASCII alphanumeric and non-ASCII UTF-8 bytes are token bytes; ASCII non-alphanumeric bytes are separators; previously case-folded before exact-case parity) | Q01–Q02, Q14–Q15, Q28–Q31, Q33–Q35, Q51–Q53, Q55, Q61, Q65–Q66, Q70, Q72, Q78, Q80, Q84, Q91 | Case-folded `CtTextQuery::Term(t)` candidate pre-filter + residual exact-case recheck (reads candidate `col` tiles; use `hasAllTokens(col, ['t'])` for the Unicode-folded `df`-only fast count) |
 | `hasAllTokens(col, [t1,..])` | All tokens exist in `col` (empty array -> `true`) | Q03–Q05, Q09, Q36–Q38, Q42, Q56, Q62, Q68, Q76, Q88, Q90 | `CtTextQuery::AllTerms(vec)` (rarest-first galloping skip intersection) |
 | `hasAnyTokens(col, [t1,..])` | At least 1 token exists in `col` (empty -> `false`) | Q06–Q08, Q29, Q32, Q39–Q41, Q54, Q57, Q60, Q64, Q67, Q69, Q75, Q77, Q83, Q85, Q89 | `CtTextQuery::AnyTerms(vec)` (SIMD 64-bit block bitset union) |
 | `matchPhrase(col, 'w1 w2..')` | Contiguous token sequence in `tokens(lower(col), 'splitByNonAlpha')` | Q10–Q12, Q14–Q15, Q43–Q45, Q51, Q63, Q71, Q79, Q86 | `CtTextQuery::Phrase(vec)` (2-stage block-pruned position fetch!) |

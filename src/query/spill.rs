@@ -175,6 +175,166 @@ pub fn cmp_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
     }
 }
 
+/// Exact mathematical comparison between `u128` and `f64` with ZERO 53-bit precision loss.
+/// Consistent with [`cmp_f64_numeric`]: `-Inf < u128 < +Inf < NaN` and `0 == -0.0 == +0.0`.
+#[inline]
+fn cmp_u128_f64_exact(u: u128, f: f64) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Less;
+    }
+    if f < 0.0 {
+        return Ordering::Greater;
+    }
+    if f == 0.0 {
+        return u.cmp(&0);
+    }
+    // `2^128` is exact in IEEE-754 f64 (`0x47f0_0000_0000_0000`) and strictly > `u128::MAX`.
+    // Also covers `+Inf`.
+    if f >= 340_282_366_920_938_463_463_374_607_431_768_211_456.0 {
+        return Ordering::Less;
+    }
+    // `0.0 < f < 2^128`, so `f.trunc()` is an exact integer representable in `u128`.
+    let trunc_f = f.trunc();
+    let trunc_u = trunc_f as u128;
+    match u.cmp(&trunc_u) {
+        Ordering::Equal => {
+            if f > trunc_f {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
+}
+
+/// Exact mathematical comparison between `i128` and `f64` with ZERO 53-bit precision loss.
+/// Consistent with [`cmp_f64_numeric`]: `-Inf < i128 < +Inf < NaN` and `0 == -0.0 == +0.0`.
+#[inline]
+fn cmp_i128_f64_exact(i: i128, f: f64) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Less;
+    }
+    if i >= 0 {
+        cmp_u128_f64_exact(i as u128, f)
+    } else if f >= 0.0 {
+        Ordering::Less
+    } else {
+        cmp_u128_f64_exact(i.unsigned_abs(), -f).reverse()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WideNum {
+    U(u128),
+    I(i128),
+    F(f64),
+}
+
+#[inline]
+fn parse_wide_num(v: &JsonValue, unsigned: bool) -> Option<WideNum> {
+    match v {
+        JsonValue::Int(i) => {
+            if unsigned && *i >= 0 {
+                Some(WideNum::U(*i as u128))
+            } else {
+                Some(WideNum::I(i128::from(*i)))
+            }
+        }
+        JsonValue::Float(f) => Some(WideNum::F(*f)),
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            if unsigned {
+                trimmed.parse::<u128>().ok().map(WideNum::U)
+            } else {
+                trimmed
+                    .parse::<i128>()
+                    .ok()
+                    .map(WideNum::I)
+                    .or_else(|| trimmed.parse::<u128>().ok().map(WideNum::U))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn cmp_wide_num(a: WideNum, b: WideNum) -> Ordering {
+    match (a, b) {
+        (WideNum::U(x), WideNum::U(y)) => x.cmp(&y),
+        (WideNum::I(x), WideNum::I(y)) => x.cmp(&y),
+        (WideNum::F(x), WideNum::F(y)) => cmp_f64_numeric(x, y),
+        (WideNum::U(u), WideNum::I(i)) => {
+            if i < 0 {
+                Ordering::Greater
+            } else {
+                u.cmp(&(i as u128))
+            }
+        }
+        (WideNum::I(i), WideNum::U(u)) => {
+            if i < 0 {
+                Ordering::Less
+            } else {
+                (i as u128).cmp(&u)
+            }
+        }
+        (WideNum::U(u), WideNum::F(f)) => cmp_u128_f64_exact(u, f),
+        (WideNum::F(f), WideNum::U(u)) => cmp_u128_f64_exact(u, f).reverse(),
+        (WideNum::I(i), WideNum::F(f)) => cmp_i128_f64_exact(i, f),
+        (WideNum::F(f), WideNum::I(i)) => cmp_i128_f64_exact(i, f).reverse(),
+    }
+}
+
+/// Exact strict weak ordering for columns whose resolved SQL type is a wide integer
+/// (`UInt64`, `Int128`, or `UInt128`), comparing decimal-string integers, `Int`, and `Float`
+/// numerically without losing precision or misordering `Float` against decimal strings.
+#[inline]
+pub(crate) fn compare_wide_int_json(a: &JsonValue, b: &JsonValue, unsigned: bool) -> Ordering {
+    let pa = parse_wide_num(a, unsigned);
+    let pb = parse_wide_num(b, unsigned);
+    match (pa, pb) {
+        (Some(na), Some(nb)) => cmp_wide_num(na, nb),
+        (Some(_), None) => 2u8.cmp(&json_type_rank(b)),
+        (None, Some(_)) => json_type_rank(a).cmp(&2u8),
+        (None, None) => cmp_json_total(a, b),
+    }
+}
+
+/// Single shared `ORDER BY` comparator for `JsonValue` across row sort, window sort,
+/// set-op sort, and vectorized JOIN sort. When `wide_unsigned` is `Some(unsigned)`,
+/// non-null values are ordered numerically via [`compare_wide_int_json`].
+#[inline]
+pub(crate) fn compare_json_ordered_wide(
+    a: &JsonValue,
+    b: &JsonValue,
+    desc: bool,
+    nulls_first: Option<bool>,
+    wide_unsigned: Option<bool>,
+) -> Ordering {
+    match (matches!(a, JsonValue::Null), matches!(b, JsonValue::Null)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => match nulls_first {
+            Some(true) => Ordering::Less,
+            Some(false) => Ordering::Greater,
+            None if desc => Ordering::Greater,
+            None => Ordering::Less,
+        },
+        (false, true) => match nulls_first {
+            Some(true) => Ordering::Greater,
+            Some(false) => Ordering::Less,
+            None if desc => Ordering::Less,
+            None => Ordering::Greater,
+        },
+        (false, false) => {
+            let ord = match wide_unsigned {
+                Some(unsigned) => compare_wide_int_json(a, b, unsigned),
+                None => cmp_json_non_null(a, b),
+            };
+            if desc { ord.reverse() } else { ord }
+        }
+    }
+}
+
 /// Canonical SQL comparison for `JsonValue` respecting `ASC`/`DESC` and `NULLS FIRST`/`LAST`,
 /// backed by the exact strict weak order in [`cmp_json_non_null`].
 #[inline]
@@ -986,6 +1146,115 @@ impl SpillGroupKey {
     }
 }
 
+/// Serializable exact `i128`/`u128` partial sum/avg accumulator for [`ExternalHashAggregator`],
+/// promoting to `f64` only on float inputs or 128-bit overflow.
+#[derive(Clone, Debug, Default)]
+pub struct SpillExactSum {
+    pub int_sum: i128,
+    pub uint_sum: u128,
+    pub use_uint: bool,
+    pub float_sum: f64,
+    pub has_float: bool,
+    pub has_wide_int: bool,
+    pub any: bool,
+    pub count: u64,
+}
+
+/// Add an exact unsigned `u128` and signed `i128`, returning `Ok((use_uint, u, i))` when the
+/// sum fits in either `u128` or `i128` without precision loss, or `Err(f64)` only on overflow.
+#[inline]
+fn add_u128_and_i128(u: u128, i: i128) -> std::result::Result<(bool, u128, i128), f64> {
+    if i >= 0 {
+        match u.checked_add(i as u128) {
+            Some(v) => Ok((true, v, 0)),
+            None => Err(u as f64 + i as f64),
+        }
+    } else {
+        let mag = i.unsigned_abs();
+        if u >= mag {
+            Ok((true, u - mag, 0))
+        } else {
+            let diff = mag - u;
+            let neg = if diff == (i128::MAX as u128) + 1 {
+                i128::MIN
+            } else {
+                -(diff as i128)
+            };
+            Ok((false, 0, neg))
+        }
+    }
+}
+
+impl SpillExactSum {
+    #[inline]
+    pub fn to_f64(&self) -> f64 {
+        if self.has_float {
+            self.float_sum
+        } else if self.use_uint {
+            self.uint_sum as f64
+        } else {
+            self.int_sum as f64
+        }
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if !other.any && other.count == 0 {
+            return;
+        }
+        self.any |= other.any;
+        self.count = self.count.saturating_add(other.count);
+        self.has_wide_int |= other.has_wide_int;
+        if self.has_float || other.has_float {
+            self.float_sum = self.to_f64() + other.to_f64();
+            self.has_float = true;
+            return;
+        }
+        match (self.use_uint, other.use_uint) {
+            (true, true) => match self.uint_sum.checked_add(other.uint_sum) {
+                Some(v) => self.uint_sum = v,
+                None => {
+                    self.float_sum = self.uint_sum as f64 + other.uint_sum as f64;
+                    self.has_float = true;
+                }
+            },
+            (false, false) => match self.int_sum.checked_add(other.int_sum) {
+                Some(v) => self.int_sum = v,
+                None if self.int_sum >= 0 && other.int_sum >= 0 => {
+                    // Both operands are in [0, i128::MAX], so their sum fits in u128.
+                    self.uint_sum = (self.int_sum as u128) + (other.int_sum as u128);
+                    self.use_uint = true;
+                }
+                None => {
+                    self.float_sum = self.int_sum as f64 + other.int_sum as f64;
+                    self.has_float = true;
+                }
+            },
+            (true, false) => match add_u128_and_i128(self.uint_sum, other.int_sum) {
+                Ok((use_uint, u, i)) => {
+                    self.use_uint = use_uint;
+                    self.uint_sum = u;
+                    self.int_sum = i;
+                }
+                Err(f) => {
+                    self.float_sum = f;
+                    self.has_float = true;
+                }
+            },
+            (false, true) => match add_u128_and_i128(other.uint_sum, self.int_sum) {
+                Ok((use_uint, u, i)) => {
+                    self.use_uint = use_uint;
+                    self.uint_sum = u;
+                    self.int_sum = i;
+                }
+                Err(f) => {
+                    self.float_sum = f;
+                    self.has_float = true;
+                }
+            },
+        }
+    }
+}
+
 /// Serializable partial aggregate state for [`ExternalHashAggregator`].
 #[derive(Clone, Debug)]
 pub enum SpillAcc {
@@ -1004,6 +1273,18 @@ pub enum SpillAcc {
     ExactSamples(Vec<f64>),
     /// Exact unbounded i64 multiset for integer-column `PERCENTILE_DISC` (`start_ns`, `end_ns`, etc.) so >2^53 ints stay exact across spill (`TRA-57`).
     ExactIntSamples(Vec<i64>),
+    /// Exact `i128`/`u128` partial sum/avg accumulator so spilled GROUP BY preserves full integer precision.
+    ExactSum(SpillExactSum),
+    /// Numeric `MIN` accumulator for wide integer columns (`UInt64`, `Int128`, `UInt128`).
+    MinWideInt {
+        val: Option<JsonValue>,
+        unsigned: bool,
+    },
+    /// Numeric `MAX` accumulator for wide integer columns (`UInt64`, `Int128`, `UInt128`).
+    MaxWideInt {
+        val: Option<JsonValue>,
+        unsigned: bool,
+    },
 }
 
 impl SpillAcc {
@@ -1103,6 +1384,53 @@ impl SpillAcc {
             (Self::ExactIntSamples(a), Self::ExactIntSamples(mut b)) => {
                 a.append(&mut b);
             }
+            (Self::ExactSum(a), Self::ExactSum(b)) => {
+                a.merge_from(&b);
+            }
+            (
+                Self::MinWideInt {
+                    val: a,
+                    unsigned: ua,
+                },
+                Self::MinWideInt { val: b, .. },
+            ) => {
+                if let Some(bv) = b
+                    && !matches!(bv, JsonValue::Null)
+                {
+                    match a {
+                        None => *a = Some(bv),
+                        Some(av) => {
+                            if matches!(av, JsonValue::Null)
+                                || compare_wide_int_json(&bv, av, *ua) == Ordering::Less
+                            {
+                                *av = bv;
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                Self::MaxWideInt {
+                    val: a,
+                    unsigned: ua,
+                },
+                Self::MaxWideInt { val: b, .. },
+            ) => {
+                if let Some(bv) = b
+                    && !matches!(bv, JsonValue::Null)
+                {
+                    match a {
+                        None => *a = Some(bv),
+                        Some(av) => {
+                            if matches!(av, JsonValue::Null)
+                                || compare_wide_int_json(&bv, av, *ua) == Ordering::Greater
+                            {
+                                *av = bv;
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1192,6 +1520,34 @@ impl SpillAcc {
                 varint::encode_u64(vals.len() as u64, out);
                 for &v in vals {
                     out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Self::ExactSum(s) => {
+                out.push(13);
+                let flags = u8::from(s.use_uint)
+                    | (u8::from(s.has_float) << 1)
+                    | (u8::from(s.has_wide_int) << 2)
+                    | (u8::from(s.any) << 3);
+                out.push(flags);
+                out.extend_from_slice(&s.int_sum.to_le_bytes());
+                out.extend_from_slice(&s.uint_sum.to_le_bytes());
+                out.extend_from_slice(&s.float_sum.to_bits().to_le_bytes());
+                varint::encode_u64(s.count, out);
+            }
+            Self::MinWideInt { val, unsigned } => {
+                out.push(14);
+                let flags = u8::from(val.is_some()) | (u8::from(*unsigned) << 1);
+                out.push(flags);
+                if let Some(jv) = val {
+                    encode_json_val(jv, out);
+                }
+            }
+            Self::MaxWideInt { val, unsigned } => {
+                out.push(15);
+                let flags = u8::from(val.is_some()) | (u8::from(*unsigned) << 1);
+                out.push(flags);
+                if let Some(jv) = val {
+                    encode_json_val(jv, out);
                 }
             }
         }
@@ -1350,6 +1706,48 @@ impl SpillAcc {
                 *pos = end;
                 Ok(Self::ExactIntSamples(vals))
             }
+            13 => {
+                if *pos + 41 > buf.len() {
+                    return Err(DbError::Corruption("truncated SpillAcc::ExactSum".into()));
+                }
+                let flags = buf[*pos];
+                let int_sum = i128::from_le_bytes(buf[*pos + 1..*pos + 17].try_into().unwrap());
+                let uint_sum = u128::from_le_bytes(buf[*pos + 17..*pos + 33].try_into().unwrap());
+                let float_sum =
+                    f64::from_bits(u64::from_le_bytes(buf[*pos + 33..*pos + 41].try_into().unwrap()));
+                *pos += 41;
+                let count = varint::decode_u64(buf, pos)?;
+                Ok(Self::ExactSum(SpillExactSum {
+                    int_sum,
+                    uint_sum,
+                    use_uint: (flags & 1) != 0,
+                    float_sum,
+                    has_float: (flags & 2) != 0,
+                    has_wide_int: (flags & 4) != 0,
+                    any: (flags & 8) != 0,
+                    count,
+                }))
+            }
+            14 | 15 => {
+                if *pos >= buf.len() {
+                    return Err(DbError::Corruption(
+                        "truncated SpillAcc::MinWideInt/MaxWideInt".into(),
+                    ));
+                }
+                let flags = buf[*pos];
+                *pos += 1;
+                let val = if (flags & 1) != 0 {
+                    Some(decode_json_val(buf, pos)?)
+                } else {
+                    None
+                };
+                let unsigned = (flags & 2) != 0;
+                if tag == 14 {
+                    Ok(Self::MinWideInt { val, unsigned })
+                } else {
+                    Ok(Self::MaxWideInt { val, unsigned })
+                }
+            }
             _ => Err(DbError::Corruption(format!("invalid SpillAcc tag {tag}"))),
         }
     }
@@ -1358,11 +1756,14 @@ impl SpillAcc {
         match self {
             Self::Hll(_) => 16_384,
             Self::DdSketch(_) => 4_096,
-            Self::AnyVal(Some(v), _) | Self::MinJson(Some(v)) | Self::MaxJson(Some(v)) => {
-                32 + estimate_json_bytes(v)
-            }
+            Self::AnyVal(Some(v), _)
+            | Self::MinJson(Some(v))
+            | Self::MaxJson(Some(v))
+            | Self::MinWideInt { val: Some(v), .. }
+            | Self::MaxWideInt { val: Some(v), .. } => 32 + estimate_json_bytes(v),
             Self::ExactSamples(vals) => 32 + vals.len().saturating_mul(8),
             Self::ExactIntSamples(vals) => 32 + vals.len().saturating_mul(8),
+            Self::ExactSum(_) => 64,
             _ => 32,
         }
     }
@@ -6797,5 +7198,210 @@ mod tests {
         .unwrap();
         assert_eq!(groups, 1);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spill_exact_sum_i128_overflow_preserves_u128_and_i128_min() {
+        let mut a = SpillExactSum {
+            int_sum: i128::MAX,
+            any: true,
+            count: 1,
+            ..Default::default()
+        };
+        let b = SpillExactSum {
+            int_sum: 10,
+            any: true,
+            count: 1,
+            ..Default::default()
+        };
+        a.merge_from(&b);
+        assert!(!a.has_float, "positive i128 overflow must keep exact u128");
+        assert!(a.use_uint);
+        assert_eq!(a.uint_sum, (i128::MAX as u128) + 10);
+        assert_eq!(a.count, 2);
+
+        // Merging unsigned 0 with i128::MIN must remain exact i128::MIN (not f64).
+        let mut u = SpillExactSum {
+            uint_sum: 0,
+            use_uint: true,
+            any: true,
+            count: 1,
+            ..Default::default()
+        };
+        let neg_min = SpillExactSum {
+            int_sum: i128::MIN,
+            any: true,
+            count: 1,
+            ..Default::default()
+        };
+        u.merge_from(&neg_min);
+        assert!(!u.has_float);
+        assert!(!u.use_uint);
+        assert_eq!(u.int_sum, i128::MIN);
+        assert_eq!(u.count, 2);
+
+        // Symmetric (false, true) arm with i128::MIN + 5.
+        let mut neg_first = SpillExactSum {
+            int_sum: i128::MIN,
+            any: true,
+            count: 1,
+            ..Default::default()
+        };
+        let u5 = SpillExactSum {
+            uint_sum: 5,
+            use_uint: true,
+            any: true,
+            count: 1,
+            ..Default::default()
+        };
+        neg_first.merge_from(&u5);
+        assert!(!neg_first.has_float);
+        assert!(!neg_first.use_uint);
+        assert_eq!(neg_first.int_sum, i128::MIN + 5);
+    }
+
+    #[test]
+    fn spill_min_max_wide_int_codec_and_numeric_merge() {
+        // Two wide UInt64 strings (> i64::MAX) with different digit counts:
+        // lexicographic order puts "10000000000000000006" < "9500000000000000000",
+        // numeric order puts 9500000000000000000 < 10000000000000000006.
+        let u_small = JsonValue::String("9500000000000000000".into());
+        let u_big = JsonValue::String("10000000000000000006".into());
+        // Signed Int128 positive pair with different digit counts ("1..." < "9..." lex, opposite math)
+        // and negative pair with opposite lex vs numeric order ("-2..." < "-9..." lex, -9e21 < -2e21 math).
+        let i_pos_small = JsonValue::String("90000000000000000000007".into());
+        let i_pos_big = JsonValue::String("100000000000000000000003".into());
+        let i_neg_small = JsonValue::String("-9000000000000000000000".into());
+        let i_neg_big = JsonValue::String("-2000000000000000000000".into());
+
+        let mut min_u = SpillAcc::MinWideInt {
+            val: Some(u_big.clone()),
+            unsigned: true,
+        };
+        min_u.merge(SpillAcc::MinWideInt {
+            val: Some(u_small.clone()),
+            unsigned: true,
+        });
+        let mut buf = Vec::new();
+        min_u.encode(&mut buf);
+        let mut pos = 0;
+        let dec_min = SpillAcc::decode(&buf, &mut pos).unwrap();
+        assert_eq!(pos, buf.len());
+        assert!(matches!(
+            dec_min,
+            SpillAcc::MinWideInt {
+                val: Some(ref v),
+                unsigned: true
+            } if v == &u_small
+        ));
+
+        let mut max_u = SpillAcc::MaxWideInt {
+            val: Some(u_small),
+            unsigned: true,
+        };
+        max_u.merge(SpillAcc::MaxWideInt {
+            val: Some(u_big.clone()),
+            unsigned: true,
+        });
+        buf.clear();
+        max_u.encode(&mut buf);
+        pos = 0;
+        let dec_max = SpillAcc::decode(&buf, &mut pos).unwrap();
+        assert_eq!(pos, buf.len());
+        assert!(matches!(
+            dec_max,
+            SpillAcc::MaxWideInt {
+                val: Some(ref v),
+                unsigned: true
+            } if v == &u_big
+        ));
+
+        let mut min_ip = SpillAcc::MinWideInt {
+            val: Some(i_pos_big.clone()),
+            unsigned: false,
+        };
+        min_ip.merge(SpillAcc::MinWideInt {
+            val: Some(i_pos_small.clone()),
+            unsigned: false,
+        });
+        assert!(matches!(
+            min_ip,
+            SpillAcc::MinWideInt {
+                val: Some(ref v),
+                unsigned: false
+            } if v == &i_pos_small
+        ));
+
+        let mut max_ip = SpillAcc::MaxWideInt {
+            val: Some(i_pos_small),
+            unsigned: false,
+        };
+        max_ip.merge(SpillAcc::MaxWideInt {
+            val: Some(i_pos_big.clone()),
+            unsigned: false,
+        });
+        assert!(matches!(
+            max_ip,
+            SpillAcc::MaxWideInt {
+                val: Some(ref v),
+                unsigned: false
+            } if v == &i_pos_big
+        ));
+
+        let mut min_in = SpillAcc::MinWideInt {
+            val: Some(i_neg_big.clone()),
+            unsigned: false,
+        };
+        min_in.merge(SpillAcc::MinWideInt {
+            val: Some(i_neg_small.clone()),
+            unsigned: false,
+        });
+        assert!(matches!(
+            min_in,
+            SpillAcc::MinWideInt {
+                val: Some(ref v),
+                unsigned: false
+            } if v == &i_neg_small
+        ));
+
+        let mut max_in = SpillAcc::MaxWideInt {
+            val: Some(i_neg_small),
+            unsigned: false,
+        };
+        max_in.merge(SpillAcc::MaxWideInt {
+            val: Some(i_neg_big.clone()),
+            unsigned: false,
+        });
+        assert!(matches!(
+            max_in,
+            SpillAcc::MaxWideInt {
+                val: Some(ref v),
+                unsigned: false
+            } if v == &i_neg_big
+        ));
+    }
+
+    #[test]
+    fn compare_wide_int_json_orders_float_and_decimal_strings_numerically() {
+        let s = JsonValue::String("9500000000000000000".into());
+        let f = JsonValue::Float(2.7e19);
+        assert_eq!(compare_wide_int_json(&f, &s, true), Ordering::Greater);
+        assert_eq!(compare_wide_int_json(&s, &f, true), Ordering::Less);
+        assert_eq!(
+            compare_wide_int_json(&JsonValue::Float(-0.0), &JsonValue::Int(0), false),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_wide_int_json(&s, &JsonValue::Float(f64::NAN), true),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_wide_int_json(&s, &JsonValue::Float(f64::INFINITY), true),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_wide_int_json(&s, &JsonValue::Float(f64::NEG_INFINITY), true),
+            Ordering::Greater
+        );
     }
 }
