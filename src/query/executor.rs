@@ -39101,9 +39101,14 @@ fn execute_select_leaf_inner(
                     )?
                 } else if rls_applies_to_custom {
                     *redact_budget_errs = true;
+                    let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
+                        &rls_policies
+                    } else {
+                        &[]
+                    };
                     push_rls_ct_preds(
                         &schema,
-                        &rls_policies,
+                        ct_push_rls,
                         &span_rls_policies,
                         caller_is_admin,
                         caller_id.is_admin,
@@ -39122,10 +39127,30 @@ fn execute_select_leaf_inner(
                     } else {
                         Vec::new()
                     };
-                    let apply_table_rls = !caller_is_admin && !rls_policies.is_empty();
+                    let apply_table_rls = !caller_is_admin
+                        && !rls_policies.is_empty()
+                        && (stmt.from_column_aliases.is_empty()
+                            || (!schema.allow_extra_columns
+                                && stmt.from_column_aliases.len() == cols.len()));
+                    let ct_cols_have_dups = apply_table_rls
+                        && !stmt.from_column_aliases.is_empty()
+                        && has_ci_duplicate_cols(&cols);
                     let rls_filter = |row: &CustomRow| -> bool {
-                        if apply_table_rls && !row_satisfies_rls(row, &rls_policies) {
-                            return false;
+                        if apply_table_rls {
+                            let visible = if stmt.from_column_aliases.is_empty() {
+                                row_satisfies_rls(row, &rls_policies)
+                            } else {
+                                row_satisfies_rls_aliased(
+                                    row,
+                                    &cols,
+                                    &stmt.from_column_aliases,
+                                    &rls_policies,
+                                    ct_cols_have_dups,
+                                )
+                            };
+                            if !visible {
+                                return false;
+                            }
                         }
                         declared_span_rls.iter().all(|pol| {
                             row.iter()
@@ -117797,7 +117822,7 @@ mod tests {
 
         let fastpath_sql = "SELECT id FROM exp_ct WHERE val > (SELECT avg(v) FROM exp_thr WHERE exp_thr.grp = exp_ct.grp)";
 
-        // Inside Multi-Raft replicated apply, ALL newly-added PR #35 check paths must succeed
+        // Inside Multi-Raft replicated apply, all incremental check paths must succeed
         // despite an already-expired local deadline or cancel flag (including parallel
         // `run_scoped_map` segment workers, `UNION` dedup, and `QueryScratch::check` used by the
         // single-column fast-path loop, MV/user-table RLS loops, and `DISTINCT` loop).
@@ -118009,6 +118034,112 @@ mod tests {
             db.query("SELECT v FROM dst_fp_l2").unwrap().rows,
             vec![vec![JsonValue::Int(20)]],
             "level-2 replicated DELETE IN (subquery) must use strict slow-path result"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_table_rls_with_from_column_aliases_matches_post_rename_semantics() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let dir = test_temp_dir("custom_table_rls_from_col_aliases");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE ct_rls_alias (tenant String, v String) ENGINE = MergeTree ORDER BY tenant",
+        )
+        .unwrap();
+        db.query("INSERT INTO ct_rls_alias VALUES ('acme', 'x'), ('beta', 'acme')")
+            .unwrap();
+        db.custom_tables().flush_table("ct_rls_alias").unwrap();
+
+        let allowed: std::collections::HashSet<String> = [
+            "ct_rls_alias".to_string(),
+            "dst_rls_alias".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        db.create_role(crate::security::RoleDef {
+            role_name: "r_ct_alias".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: allowed,
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_ct_alias_tenant".into(),
+            table_name: "ct_rls_alias".into(),
+            role_name: "r_ct_alias".into(),
+            filter_column: "tenant".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        db.query_as_role(
+            "CREATE TABLE dst_rls_alias (k String) ENGINE = MergeTree ORDER BY k",
+            Some("r_ct_alias"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO dst_rls_alias VALUES ('acme'), ('x')",
+            Some("r_ct_alias"),
+        )
+        .unwrap();
+
+        // Direct query: FROM column aliases rename (tenant, v) -> (z, tenant) before RLS
+        // evaluates `tenant = 'acme'`, so row 2 ('beta', 'acme') is kept and row 1 is filtered.
+        let direct = db
+            .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+            .unwrap();
+        assert_eq!(direct.columns, vec!["z", "tenant"]);
+        assert_eq!(
+            direct.rows,
+            vec![vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+            ]]
+        );
+
+        // Alias-count mismatch still returns the standard InvalidArgument error.
+        let mismatch = db.query_as_role(
+            "SELECT * FROM ct_rls_alias AS x(only_one)",
+            Some("r_ct_alias"),
+        );
+        assert!(
+            matches!(mismatch, Err(DbError::InvalidArgument(_))),
+            "expected InvalidArgument for alias-count mismatch, got {mismatch:?}"
+        );
+
+        // Level-1 replicated apply preserves exact post-rename RLS semantics for both SELECT
+        // and DML subqueries.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            let l1_sel = db
+                .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+                .unwrap();
+            assert_eq!(l1_sel.columns, vec!["z", "tenant"]);
+            assert_eq!(l1_sel.rows, direct.rows);
+
+            db.query_as_role(
+                "DELETE FROM dst_rls_alias WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)",
+                Some("r_ct_alias"),
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT k FROM dst_rls_alias ORDER BY k")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("x".into())]],
+            "level-1 replicated DELETE using aliased custom-table RLS must match dev and delete 'acme'"
         );
 
         drop(db);
