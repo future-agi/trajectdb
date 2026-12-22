@@ -180,6 +180,8 @@ mod e2e_tra52_origin_host_cors;
 mod e2e_tra54_oidc_no_local_role_escalation;
 #[path = "e2e_tra55_otlp_retry_status.rs"]
 mod e2e_tra55_otlp_retry_status;
+#[path = "e2e_otlp_drain_idempotency_and_enospc_metrics.rs"]
+mod e2e_otlp_drain_idempotency_and_enospc_metrics;
 #[path = "e2e_tra56_pcm16_lossless.rs"]
 mod e2e_tra56_pcm16_lossless;
 #[path = "e2e_tra57_percentile_disc.rs"]

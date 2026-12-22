@@ -56,6 +56,77 @@ class CursorUnitTest(unittest.TestCase):
         self.assertIn("id > 'a\\b''c'", client.query.call_args_list[1].args[0])
 
 
+class SqlCommentHandlingTest(unittest.TestCase):
+    def test_find_clause_ignores_line_and_block_comments(self):
+        from trajectdb import _find_top_level_clause, _has_top_level_keyword
+
+        sql = "SELECT a FROM t -- where hidden order by\n/* limit 5 where */ WHERE a > 1"
+        self.assertEqual(_find_top_level_clause(sql, "WHERE"), sql.rindex("WHERE"))
+        self.assertIsNone(_find_top_level_clause(sql, "ORDER BY"))
+        self.assertIsNone(_find_top_level_clause(sql, "LIMIT"))
+        self.assertFalse(_has_top_level_keyword("SELECT a FROM t -- where x", "WHERE"))
+        self.assertFalse(_has_top_level_keyword("SELECT a FROM t /* where x */", "WHERE"))
+        self.assertTrue(_has_top_level_keyword("SELECT a FROM t /* c */ WHERE a = 1", "WHERE"))
+
+    def test_trailing_line_comment_does_not_swallow_paging_clauses(self):
+        client = Mock()
+        client.query.side_effect = [
+            {"columns": ["t", "id"], "rows": [[1, "a"], [2, "b"]]},
+            {"columns": ["t", "id"], "rows": [[2, "b"]]},
+        ]
+        sql = "SELECT t, id FROM events -- trailing note"
+        rows = list(TorchTrajectoryDataset(client, sql, keyset_columns=("t", "id"), page_size=1))
+        self.assertEqual(rows, [{"t": 1, "id": "a"}, {"t": 2, "id": "b"}])
+        for call in client.query.call_args_list:
+            sent = call.args[0]
+            for clause in ("ORDER BY", "LIMIT"):
+                line = next(l for l in sent.split("\n") if clause in l)
+                self.assertNotIn("--", line.split(clause)[0])
+        second = client.query.call_args_list[1].args[0]
+        self.assertTrue(any(l.startswith("WHERE") for l in second.split("\n")))
+
+    def test_where_inside_comment_is_not_treated_as_existing_where(self):
+        client = Mock()
+        client.query.side_effect = [
+            {"columns": ["t", "id"], "rows": [[1, "a"], [2, "b"]]},
+            {"columns": ["t", "id"], "rows": [[2, "b"]]},
+        ]
+        sql = "SELECT t, id FROM events -- where is not a clause"
+        list(TorchTrajectoryDataset(client, sql, keyset_columns=("t", "id"), page_size=1))
+        second = client.query.call_args_list[1].args[0]
+        self.assertEqual(second.upper().count("WHERE"), 2)  # one in the comment, one real
+        self.assertNotIn(") AND (", second)
+
+    def test_limit_and_order_by_inside_comments_do_not_disable_paging(self):
+        client = Mock()
+        client.query.return_value = {"columns": ["t", "id"], "rows": [[1, "a"]]}
+        sql = "SELECT t, id FROM events /* limit 10 order by x */ -- group by y"
+        list(TorchTrajectoryDataset(client, sql, keyset_columns=("t", "id"), page_size=5))
+        sent = client.query.call_args.args[0]
+        self.assertIn("ORDER BY t ASC, id ASC LIMIT 6", sent)
+
+    def test_existing_where_with_trailing_comment_keeps_cursor_predicate(self):
+        client = Mock()
+        client.query.side_effect = [
+            {"columns": ["t", "id"], "rows": [[1, "a"], [2, "b"]]},
+            {"columns": ["t", "id"], "rows": [[2, "b"]]},
+        ]
+        sql = "SELECT t, id FROM events WHERE t > 0 -- keep positive"
+        list(TorchTrajectoryDataset(client, sql, keyset_columns=("t", "id"), page_size=1))
+        second = client.query.call_args_list[1].args[0]
+        lines = second.split("\n")
+        self.assertTrue(any("AND (t > 1" in l and "--" not in l for l in lines))
+        self.assertTrue(any(l.startswith("ORDER BY") for l in lines))
+
+    def test_comment_between_multi_word_clause_and_quoted_identifier(self):
+        from trajectdb import _find_top_level_clause, _has_top_level_keyword
+
+        self.assertIsNotNone(_find_top_level_clause("SELECT t FROM events ORDER /* c */ BY t", "ORDER BY"))
+        self.assertIsNotNone(_find_top_level_clause("SELECT t FROM events GROUP -- note\n BY t", "GROUP BY"))
+        self.assertIsNone(_find_top_level_clause('SELECT "where" FROM events', "WHERE"))
+        self.assertFalse(_has_top_level_keyword('SELECT "where", "--limit" FROM events', "WHERE"))
+
+
 class TrajectoryPagingTest(unittest.TestCase):
     def setUp(self):
         repo = Path(__file__).resolve().parents[2]

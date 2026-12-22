@@ -1198,3 +1198,216 @@ fn sql_insert_builtin_spans_and_scores_transaction_commit_rollback_and_savepoint
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+fn tx_savepoint_rollback_mixed_user_table_and_builtin_writes() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use trajectdb::server::pgwire::spawn_pgwire_server;
+
+    fn pg_connect(addr: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let params = b"user\0postgres\0database\0default\0\0";
+        let mut startup = Vec::new();
+        startup.extend_from_slice(&((8 + params.len()) as i32).to_be_bytes());
+        startup.extend_from_slice(&196608i32.to_be_bytes());
+        startup.extend_from_slice(params);
+        s.write_all(&startup).unwrap();
+        loop {
+            let mut hdr = [0u8; 5];
+            s.read_exact(&mut hdr).unwrap();
+            let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).unwrap();
+            if hdr[0] == b'Z' {
+                break;
+            }
+        }
+        s
+    }
+
+    fn pg_exec(s: &mut TcpStream, sql: &str) -> (Option<String>, String) {
+        let mut msg = Vec::new();
+        msg.push(b'Q');
+        msg.extend_from_slice(&((4 + sql.len() + 1) as i32).to_be_bytes());
+        msg.extend_from_slice(sql.as_bytes());
+        msg.push(0);
+        s.write_all(&msg).unwrap();
+        let mut err_code = None;
+        let mut err_msg = String::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            s.read_exact(&mut hdr).unwrap();
+            let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).unwrap();
+            if hdr[0] == b'E' {
+                let mut i = 0;
+                while i < body.len() && body[i] != 0 {
+                    let field = body[i];
+                    i += 1;
+                    let end = body[i..].iter().position(|&b| b == 0).unwrap() + i;
+                    let val = String::from_utf8_lossy(&body[i..end]).to_string();
+                    if field == b'C' {
+                        err_code = Some(val);
+                    } else if field == b'M' {
+                        err_msg = val;
+                    }
+                    i = end + 1;
+                }
+            } else if hdr[0] == b'Z' {
+                break;
+            }
+        }
+        (err_code, err_msg)
+    }
+
+    let dir = make_temp_dir("tx_mixed_sp");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let pg = spawn_pgwire_server(db.clone(), "127.0.0.1:0").unwrap();
+    let mut conn = pg_connect(&pg.addr);
+
+    // Seed a relational user table with one committed row before BEGIN.
+    assert_eq!(
+        pg_exec(&mut conn, "CREATE TABLE mix_items (id INT PRIMARY KEY, label TEXT NOT NULL)").0,
+        None
+    );
+    assert_eq!(
+        pg_exec(&mut conn, "INSERT INTO mix_items (id, label) VALUES (1, 'committed')").0,
+        None
+    );
+
+    let tid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tid_c = "cccccccccccccccccccccccccccccccc";
+
+    // 1. Mixed user-table + built-in spans/scores writes across SAVEPOINT / ROLLBACK TO SAVEPOINT / COMMIT.
+    assert_eq!(pg_exec(&mut conn, "BEGIN").0, None);
+    for sql in [
+        "INSERT INTO mix_items (id, label) VALUES (2, 'kept_user')".to_string(),
+        "UPDATE mix_items SET label = 'updated_before_sp1' WHERE id = 1".to_string(),
+        format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid_a}', '00000000000000a1', 'kept_span')"),
+        format!("INSERT INTO scores (trace_id, name, value) VALUES ('{tid_a}', 'kept_score', 0.9)"),
+    ] {
+        let (code, msg) = pg_exec(&mut conn, &sql);
+        assert_eq!(code, None, "pre-savepoint `{sql}` failed: {msg}");
+    }
+
+    // SET TRANSACTION READ ONLY must fail once writes exist.
+    let (ro_after_mix, _) = pg_exec(&mut conn, "SET TRANSACTION READ ONLY");
+    assert!(ro_after_mix.is_some(), "SET TRANSACTION READ ONLY must reject after mixed writes");
+    // PGwire puts the tx into aborted state on error; start a fresh tx for the main savepoint test.
+    assert_eq!(pg_exec(&mut conn, "ROLLBACK").0, None);
+    assert_eq!(
+        db.query("SELECT id, label FROM mix_items ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("committed".into())]],
+        "ROLLBACK must discard user-table overlay writes"
+    );
+    assert_eq!(db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(0));
+    assert_eq!(db.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(), Some(0));
+
+    // Fresh transaction: pre-savepoint mixed writes -> SAVEPOINT sp1 -> post-savepoint mixed writes
+    // -> ROLLBACK TO SAVEPOINT sp1 -> post-rollback mixed writes -> COMMIT.
+    assert_eq!(pg_exec(&mut conn, "BEGIN").0, None);
+    for sql in [
+        "INSERT INTO mix_items (id, label) VALUES (2, 'kept_user')".to_string(),
+        "UPDATE mix_items SET label = 'updated_before_sp1' WHERE id = 1".to_string(),
+        format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid_a}', '00000000000000a1', 'kept_span')"),
+        format!("INSERT INTO scores (trace_id, name, value) VALUES ('{tid_a}', 'kept_score', 0.9)"),
+    ] {
+        let (code, msg) = pg_exec(&mut conn, &sql);
+        assert_eq!(code, None, "pre-sp1 `{sql}` failed: {msg}");
+    }
+    assert_eq!(pg_exec(&mut conn, "SAVEPOINT sp1").0, None);
+    for sql in [
+        "INSERT INTO mix_items (id, label) VALUES (3, 'rolled_back_user')".to_string(),
+        "UPDATE mix_items SET label = 'rolled_back_update' WHERE id = 1".to_string(),
+        "DELETE FROM mix_items WHERE id = 2".to_string(),
+        format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid_b}', '00000000000000b1', 'rolled_back_span')"),
+        format!("INSERT INTO scores (trace_id, name, value) VALUES ('{tid_b}', 'rolled_back_score', 0.1)"),
+    ] {
+        let (code, msg) = pg_exec(&mut conn, &sql);
+        assert_eq!(code, None, "post-sp1 `{sql}` failed: {msg}");
+    }
+    assert_eq!(pg_exec(&mut conn, "ROLLBACK TO SAVEPOINT sp1").0, None);
+    for sql in [
+        "INSERT INTO mix_items (id, label) VALUES (4, 'after_rollback_user')".to_string(),
+        format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid_c}', '00000000000000c1', 'after_rollback_span')"),
+    ] {
+        let (code, msg) = pg_exec(&mut conn, &sql);
+        assert_eq!(code, None, "post-rollback `{sql}` failed: {msg}");
+    }
+    assert_eq!(pg_exec(&mut conn, "COMMIT").0, None);
+
+    assert_eq!(
+        db.query("SELECT id, label FROM mix_items ORDER BY id").unwrap().rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::String("updated_before_sp1".into())],
+            vec![JsonValue::Int(2), JsonValue::String("kept_user".into())],
+            vec![JsonValue::Int(4), JsonValue::String("after_rollback_user".into())],
+        ],
+        "user-table overlay must preserve pre-sp1 + post-rollback writes and undo post-sp1 writes"
+    );
+    assert_eq!(
+        db.query("SELECT name FROM spans ORDER BY name").unwrap().rows,
+        vec![
+            vec![JsonValue::String("after_rollback_span".into())],
+            vec![JsonValue::String("kept_span".into())],
+        ],
+        "spans must preserve pre-sp1 + post-rollback writes and undo post-sp1 writes"
+    );
+    assert_eq!(
+        db.query("SELECT name FROM scores ORDER BY name").unwrap().rows,
+        vec![vec![JsonValue::String("kept_score".into())]],
+        "scores must preserve pre-sp1 write and undo post-sp1 write"
+    );
+
+    // 2. SET TRANSACTION READ ONLY must also reject after a built-in-only write (has_writes() covers staged_builtin_writes).
+    assert_eq!(pg_exec(&mut conn, "BEGIN").0, None);
+    assert_eq!(
+        pg_exec(
+            &mut conn,
+            &format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid_b}', '00000000000000b2', 'only_builtin')"),
+        )
+        .0,
+        None
+    );
+    let (ro_builtin_code, _) = pg_exec(&mut conn, "SET TRANSACTION READ ONLY");
+    assert!(
+        ro_builtin_code.is_some(),
+        "SET TRANSACTION READ ONLY must reject after a built-in span write"
+    );
+    assert_eq!(pg_exec(&mut conn, "ROLLBACK").0, None);
+    assert_eq!(db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+
+    // 3. Rolling back to a savepoint taken before any writes clears has_writes() for both overlays and built-ins,
+    //    allowing SET TRANSACTION READ ONLY to succeed and COMMIT cleanly with zero writes.
+    assert_eq!(pg_exec(&mut conn, "BEGIN").0, None);
+    assert_eq!(pg_exec(&mut conn, "SAVEPOINT s0").0, None);
+    assert_eq!(
+        pg_exec(&mut conn, "INSERT INTO mix_items (id, label) VALUES (99, 'ephemeral')").0,
+        None
+    );
+    assert_eq!(
+        pg_exec(
+            &mut conn,
+            &format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid_b}', '00000000000000b3', 'ephemeral_span')"),
+        )
+        .0,
+        None
+    );
+    assert_eq!(pg_exec(&mut conn, "ROLLBACK TO SAVEPOINT s0").0, None);
+    let (ro_after_rb, ro_msg) = pg_exec(&mut conn, "SET TRANSACTION READ ONLY");
+    assert_eq!(
+        ro_after_rb, None,
+        "SET TRANSACTION READ ONLY must succeed after rolling back all user-table and built-in writes: {ro_msg}"
+    );
+    assert_eq!(pg_exec(&mut conn, "COMMIT").0, None);
+    assert_eq!(db.query("SELECT COUNT(*) FROM mix_items").unwrap().rows[0][0].as_i64(), Some(3));
+    assert_eq!(db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+
+    drop(conn);
+    drop(pg);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
