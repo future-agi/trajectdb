@@ -8532,14 +8532,18 @@ fn extract_clickhouse_query_params(query: &str) -> BTreeMap<String, String> {
 
 const MAX_EXPANDED_SQL_BYTES: usize = 16 * 1024 * 1024;
 
-fn push_ch_http_sql_bounded(out: &mut String, piece: &str) -> std::result::Result<(), String> {
+fn push_ch_http_sql_bounded(
+    out: &mut String,
+    piece: &str,
+    max_out_bytes: usize,
+) -> std::result::Result<(), String> {
     if out
         .len()
         .checked_add(piece.len())
-        .is_none_or(|n| n > MAX_EXPANDED_SQL_BYTES)
+        .is_none_or(|n| n > max_out_bytes)
     {
         return Err(format!(
-            "expanded SQL query exceeds {MAX_EXPANDED_SQL_BYTES} byte limit"
+            "expanded SQL query exceeds {max_out_bytes} byte limit"
         ));
     }
     out.push_str(piece);
@@ -8554,17 +8558,22 @@ pub(crate) fn substitute_clickhouse_params(
     sql: &str,
     params: &BTreeMap<String, String>,
 ) -> std::result::Result<String, String> {
-    if sql.len() > MAX_EXPANDED_SQL_BYTES {
+    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
+    );
+    if legacy_param_binding && sql.len() > MAX_EXPANDED_SQL_BYTES {
         return Err(format!(
             "SQL query exceeds {MAX_EXPANDED_SQL_BYTES} byte limit"
         ));
     }
-    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
-    );
+    let max_out_bytes = if legacy_param_binding {
+        MAX_EXPANDED_SQL_BYTES
+    } else {
+        sql.len().saturating_add(MAX_EXPANDED_SQL_BYTES)
+    };
     let bytes = sql.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len.saturating_add(64).min(MAX_EXPANDED_SQL_BYTES));
+    let mut out = String::with_capacity(len.saturating_add(64).min(max_out_bytes));
     let mut i = 0usize;
 
     while i < len {
@@ -8576,7 +8585,7 @@ pub(crate) fn substitute_clickhouse_params(
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            push_ch_http_sql_bounded(&mut out, &sql[start..i])?;
+            push_ch_http_sql_bounded(&mut out, &sql[start..i], max_out_bytes)?;
             continue;
         }
         // Block comment `/* ... */`
@@ -8587,7 +8596,7 @@ pub(crate) fn substitute_clickhouse_params(
                 i += 1;
             }
             i = (i + 2).min(len);
-            push_ch_http_sql_bounded(&mut out, &sql[start..i])?;
+            push_ch_http_sql_bounded(&mut out, &sql[start..i], max_out_bytes)?;
             continue;
         }
         // PostgreSQL explicit escape string `E'...'` / `e'...'` (backslash escapes inside)
@@ -8598,7 +8607,7 @@ pub(crate) fn substitute_clickhouse_params(
             let start = i;
             let (next_i, _) = crate::query::lexer::scan_clickhouse_quoted_literal(sql, i + 1, b'\'');
             i = next_i;
-            push_ch_http_sql_bounded(&mut out, &sql[start..i])?;
+            push_ch_http_sql_bounded(&mut out, &sql[start..i], max_out_bytes)?;
             continue;
         }
         // ClickHouse single/double-quoted literals & backtick identifiers — exact shared scanner!
@@ -8606,7 +8615,7 @@ pub(crate) fn substitute_clickhouse_params(
             let start = i;
             let (next_i, _) = crate::query::lexer::scan_clickhouse_quoted_literal(sql, start, b);
             i = next_i;
-            push_ch_http_sql_bounded(&mut out, &sql[start..i])?;
+            push_ch_http_sql_bounded(&mut out, &sql[start..i], max_out_bytes)?;
             continue;
         }
         // ClickHouse `{name:Type}` placeholder (also allows whitespace: `{ name : Type }`)
@@ -8660,7 +8669,7 @@ pub(crate) fn substitute_clickhouse_params(
                             array_ctx,
                             legacy_param_binding,
                         )?;
-                        push_ch_http_sql_bounded(&mut out, &formatted)?;
+                        push_ch_http_sql_bounded(&mut out, &formatted, max_out_bytes)?;
                         i = k + 1;
                         continue;
                     }
@@ -8690,14 +8699,14 @@ pub(crate) fn substitute_clickhouse_params(
                     let unescaped = unescape_clickhouse_tsv(raw);
                     sql_quote_string_literal(&unescaped)
                 };
-                push_ch_http_sql_bounded(&mut out, &quoted)?;
+                push_ch_http_sql_bounded(&mut out, &quoted, max_out_bytes)?;
                 i = j + 2;
                 continue;
             }
         }
         let ch = sql[i..].chars().next().unwrap();
         let ch_len = ch.len_utf8();
-        push_ch_http_sql_bounded(&mut out, &sql[i..i + ch_len])?;
+        push_ch_http_sql_bounded(&mut out, &sql[i..i + ch_len], max_out_bytes)?;
         i += ch_len;
     }
     Ok(out)
@@ -28862,5 +28871,57 @@ mod route_fence_http_tests {
         assert!(!is_legacy_level1_mutating_rest_post(
             "/api/v1/streaming/cdc-sinks/sink-1/replay-dlq/"
         ));
+    }
+
+    #[test]
+    fn substitute_clickhouse_params_allows_large_statements_and_caps_expansion() {
+        let pad = "x".repeat(MAX_EXPANDED_SQL_BYTES + 1024);
+
+        // 1. > 16 MiB statement containing `{` and `%(` inside string literals with no params.
+        let large_literal_sql = format!(
+            "INSERT INTO t VALUES ('{{not_a_param}} %(also_literal)s {pad}')"
+        );
+        let empty = BTreeMap::new();
+        let out_lit = substitute_clickhouse_params(&large_literal_sql, &empty)
+            .expect("large statement with literal braces must not be rejected");
+        assert_eq!(out_lit, large_literal_sql);
+
+        // 2. > 16 MiB statement with a real parameter placeholder succeeds.
+        let large_param_sql = format!(
+            "INSERT INTO t VALUES ('{pad}', {{v:String}})"
+        );
+        let mut params = BTreeMap::new();
+        params.insert("v".into(), r"it\'s".into());
+        let out_param = substitute_clickhouse_params(&large_param_sql, &params)
+            .expect("large statement with param must succeed");
+        assert!(out_param.ends_with(", 'it''s')"));
+
+        // 3. Level-1 replicated apply preserves the legacy 16 MiB cap; level 2 lifts it.
+        {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            let err = substitute_clickhouse_params(&large_literal_sql, &empty).unwrap_err();
+            assert!(err.contains("byte limit"), "unexpected lvl1 err: {err}");
+        }
+        {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            assert!(substitute_clickhouse_params(&large_literal_sql, &empty).is_ok());
+        }
+
+        // 4. Parameter expansion amplification > +16 MiB is still rejected.
+        let mut bomb_sql = String::from("SELECT concat(");
+        for i in 0..300 {
+            if i > 0 {
+                bomb_sql.push(',');
+            }
+            bomb_sql.push_str("{p:String}");
+        }
+        bomb_sql.push(')');
+        let mut bomb_params = BTreeMap::new();
+        bomb_params.insert("p".into(), "a".repeat(64 * 1024)); // 300 * 64 KiB > 18 MiB > +16 MiB
+        let bomb_err = substitute_clickhouse_params(&bomb_sql, &bomb_params).unwrap_err();
+        assert!(
+            bomb_err.contains("expanded SQL query exceeds"),
+            "expansion bomb must be rejected, got: {bomb_err}"
+        );
     }
 }
