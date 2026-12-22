@@ -1203,3 +1203,548 @@ fn coordinator_without_state_dir_refuses_post_before_any_shard_changes() {
     let (status, text) = call(&shard_addr, "GET", &k1.mint("ops"), "");
     assert_eq!(status, 200, "{text}");
 }
+
+/// Send an HTTP POST with gzip-compressed body to test auth-before-decode on a peer coordinator.
+fn http_post_gzip(addr: &str, path: &str, token: Option<&str>, raw_body: &[u8]) -> (u16, String) {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(raw_body).unwrap();
+    let gz = enc.finish().unwrap();
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        gz.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&gz).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+/// OIDC key rotation and reset posted to one coordinator replicate automatically across peer
+/// coordinators attached to the Raft control plane (embedded `NetworkedRaftNode`), updating
+/// their live verifiers, local state directories, and newly restarted stateless coordinators
+/// without requiring per-replica POSTs. Symmetric HS256 secrets require an active `KeyRing`
+/// before any shard is modified.
+#[test]
+fn coordinator_oidc_rotation_and_reset_replicate_across_raft_peer_replicas() {
+    use std::collections::HashMap;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::raft::RaftRole;
+    use trajectdb::cluster::raft_net::{NetworkedRaftNode, RaftNetConfig};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::crypto::aead::KeyRing;
+    use trajectdb::security::OidcVerifier;
+    use trajectdb::server::http::spawn_server;
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let startup = rsa_settings(&[&k1], &["platform_admin", "ops"]);
+
+    let mut shard_cfg = DbConfig::new(root.0.join("shard"));
+    shard_cfg.api_keys = vec![ADMIN_KEY.into()];
+    shard_cfg.oidc_config = Some(startup.clone());
+    let shard = spawn_server(TrajectDb::open(shard_cfg).unwrap(), "127.0.0.1:0", 4).unwrap();
+    let shard_url = format!("http://{}", shard.addr);
+
+    // Spawn a 3-node Raft control-plane cluster on free loopback ports.
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs: HashMap<u64, String> = listeners
+        .iter()
+        .enumerate()
+        .map(|(i, l)| ((i + 1) as u64, l.local_addr().unwrap().to_string()))
+        .collect();
+    drop(listeners);
+
+    let mut raft_nodes = HashMap::new();
+    for id in 1..=3u64 {
+        let peers: HashMap<u64, String> = addrs
+            .iter()
+            .filter(|&(&k, _)| k != id)
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        let mut rcfg = RaftNetConfig::new(id, addrs[&id].clone(), peers);
+        rcfg.persist_dir = Some(root.0.join(format!("raft_{id}")));
+        rcfg.heartbeat_ms = 50;
+        rcfg.election_timeout_ms = 250;
+        raft_nodes.insert(id, NetworkedRaftNode::spawn(rcfg).unwrap());
+    }
+    let elect_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < elect_deadline {
+        let has_leader = raft_nodes.values().any(|n| {
+            n.status().is_ok_and(|s| s.role == RaftRole::Leader) && n.has_fresh_quorum()
+        });
+        if has_leader && raft_nodes.values().all(|n| n.has_fresh_quorum()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        raft_nodes.values().all(|n| n.has_fresh_quorum()),
+        "3-node Raft cluster must reach fresh quorum"
+    );
+
+    let spawn_peer = |raft_id: u64, state_dir: Option<std::path::PathBuf>, ring_key: Option<KeyRing>| {
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![shard_url.clone()]);
+        let verifier = Arc::new(OidcVerifier::new(Some(startup.clone())));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.workers = 4;
+        cfg.control_plane = Some(Arc::clone(&raft_nodes[&raft_id]));
+        cfg.oidc_enabled = true;
+        cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        cfg.oidc_startup_config = Some(startup.clone());
+        cfg.oidc_settings_key_ring = ring_key.clone();
+        cfg.oidc_settings_sync_dir = state_dir.clone();
+        let hook_verifier = Arc::clone(&verifier);
+        let hook_startup = startup.clone();
+        cfg.oidc_settings_apply = Some(Arc::new(move |next: Option<OidcConfig>| {
+            TrajectDb::apply_coordinator_oidc_settings(
+                state_dir.as_deref(),
+                &hook_verifier,
+                Some(&hook_startup),
+                next,
+                ring_key.as_ref(),
+            )
+        }));
+        (spawn_coordinator_with_config(ring, cfg).unwrap(), verifier)
+    };
+
+    let dir_a = root.0.join("coord_a_state");
+    let dir_b = root.0.join("coord_b_state");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (coord_a, verifier_a) = spawn_peer(1, Some(dir_a.clone()), None);
+    let (coord_b, verifier_b) = spawn_peer(2, Some(dir_b.clone()), None);
+
+    // Without a KeyRing, symmetric HS256 OIDC settings are refused with 400 before any shard changes.
+    let hs256_body = r#"{"issuer":"https://idp.example","audience":"trajectdb","hs256_secret":"super-secret-hs256-key-for-raft-check","admin_roles":["platform_admin"]}"#;
+    let (st_unauth, _) = http_call(&coord_a.addr, "POST", "/api/v1/security/oidc", "bad-token", hs256_body);
+    assert_eq!(st_unauth, 401, "unauthenticated caller must get 401, not storage refusal");
+    let (st_hs_refuse, body_hs_refuse) = http_call(
+        &coord_a.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        &k1.mint("platform_admin"),
+        hs256_body,
+    );
+    assert_eq!(st_hs_refuse, 400, "unencrypted symmetric secret over Raft must be refused: {body_hs_refuse}");
+    assert!(
+        verifier_a.verify_jwt(&k1.mint("ops")).is_ok(),
+        "refused HS256 POST must leave verifier A unchanged"
+    );
+
+    // Rotate k1 -> k2 via Coordinator A ONLY.
+    let rotation = rsa_settings(&[&k2], &["platform_admin"]);
+    let rotation_body = rotation.to_public_json().to_canonical_string();
+    let (st_rot, body_rot) = http_call(
+        &coord_a.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        &k1.mint("platform_admin"),
+        &rotation_body,
+    );
+    assert_eq!(st_rot, 200, "rotation POST to coord A failed: {body_rot}");
+    assert!(verifier_a.verify_jwt(&k1.mint("platform_admin")).is_err());
+    assert!(verifier_a.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+
+    // Peer Coordinator B automatically picks up the Raft-replicated rotation without a restart.
+    let sync_deadline = Instant::now() + Duration::from_secs(10);
+    while verifier_b.verify_jwt(&k1.mint("platform_admin")).is_ok() {
+        assert!(
+            Instant::now() < sync_deadline,
+            "peer coordinator B did not apply Raft-replicated OIDC rotation in time"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+    assert!(!verifier_b.verify_jwt(&k2.mint("ops")).unwrap().is_admin);
+
+    // Peer Coordinator B enforces the rotated key on HTTP before decoding request bodies.
+    let before_b_decodes = coord_b.body_decompression_count();
+    let (st_old_b, text_old_b) = http_post_gzip(
+        &coord_b.addr,
+        "/api/v1/query",
+        Some(&k1.mint("platform_admin")),
+        br#"{"query":"SELECT 1"}"#,
+    );
+    assert_eq!(st_old_b, 401, "peer B must reject rotated-out k1 JWT: {text_old_b}");
+    assert_eq!(
+        coord_b.body_decompression_count(),
+        before_b_decodes,
+        "peer B must not decompress body for rotated-out k1 JWT"
+    );
+    let (st_new_b, text_new_b) = http_post_gzip(
+        &coord_b.addr,
+        "/api/v1/query",
+        Some(&k2.mint("platform_admin")),
+        br#"{"query":"SELECT 42 AS answer"}"#,
+    );
+    assert_eq!(st_new_b, 200, "peer B must accept new k2 JWT: {text_new_b}");
+    assert!(text_new_b.contains("42"), "{text_new_b}");
+
+    // Peer B also persisted the replicated settings to its own local state_dir.
+    assert_eq!(
+        TrajectDb::coordinator_oidc_settings(&dir_b, Some(startup.clone()), None)
+            .unwrap()
+            .map(|c| c.to_public_json()),
+        Some(rotation.to_public_json())
+    );
+
+    // A newly started stateless Coordinator C (no state_dir, startup flags still holding k1)
+    // loads k2 from Raft immediately on startup before serving any traffic.
+    let (coord_c, verifier_c) = spawn_peer(3, None, None);
+    assert!(verifier_c.verify_jwt(&k1.mint("platform_admin")).is_err());
+    assert!(verifier_c.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+
+    // Reset via Coordinator B ONLY: replicates back to Coordinator A and Coordinator C.
+    let (st_rst, body_rst) = http_call(
+        &coord_b.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        &k2.mint("platform_admin"),
+        r#"{"reset_to_startup":true}"#,
+    );
+    assert_eq!(st_rst, 200, "reset POST to coord B failed: {body_rst}");
+    let reset_deadline = Instant::now() + Duration::from_secs(10);
+    while verifier_a.verify_jwt(&k1.mint("ops")).is_err()
+        || verifier_c.verify_jwt(&k1.mint("ops")).is_err()
+    {
+        assert!(
+            Instant::now() < reset_deadline,
+            "peer coordinators A and C did not apply Raft-replicated OIDC reset in time"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(verifier_a.verify_jwt(&k2.mint("platform_admin")).is_err());
+    assert!(verifier_c.verify_jwt(&k2.mint("platform_admin")).is_err());
+
+    coord_c.stop();
+    coord_b.stop();
+    coord_a.stop();
+
+    // With a shared KeyRing, symmetric HS256 settings seal cleanly and replicate across peers.
+    let key_ring = KeyRing::new(1, [0x42u8; 32]);
+    let (enc_a, enc_va) = spawn_peer(1, None, Some(key_ring.clone()));
+    let (enc_b, enc_vb) = spawn_peer(2, None, Some(key_ring));
+    let (st_hs_ok, body_hs_ok) = http_call(
+        &enc_a.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        &k1.mint("platform_admin"),
+        hs256_body,
+    );
+    assert_eq!(st_hs_ok, 200, "encrypted HS256 POST over Raft failed: {body_hs_ok}");
+    let hs_deadline = Instant::now() + Duration::from_secs(10);
+    while enc_vb.config_summary().and_then(|v| v.get("has_hs256_secret").and_then(JsonValue::as_bool))
+        != Some(true)
+    {
+        assert!(
+            Instant::now() < hs_deadline,
+            "peer B did not unseal and apply encrypted HS256 OIDC settings from Raft"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        enc_va
+            .config_summary()
+            .and_then(|v| v.get("has_hs256_secret").and_then(JsonValue::as_bool)),
+        Some(true)
+    );
+    enc_b.stop();
+    enc_a.stop();
+    for node in raft_nodes.values() {
+        node.stop();
+    }
+    shard.stop();
+}
+
+/// Stateless coordinators watching an external Raft HTTP `/topology` + `/propose` endpoint
+/// replicate OIDC rotations across replicas and recover them on restart without a local state dir.
+#[test]
+fn coordinator_oidc_rotation_replicates_via_external_raft_http_endpoints() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::raft_net::{ClusterCatalogCommand, ClusterCatalogStateMachine};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::OidcVerifier;
+    use trajectdb::server::http::spawn_server;
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let startup = rsa_settings(&[&k1], &["platform_admin", "ops"]);
+
+    let mut shard_cfg = DbConfig::new(root.0.join("shard"));
+    shard_cfg.api_keys = vec![ADMIN_KEY.into()];
+    shard_cfg.oidc_config = Some(startup.clone());
+    let shard = spawn_server(TrajectDb::open(shard_cfg).unwrap(), "127.0.0.1:0", 4).unwrap();
+    let shard_url = format!("http://{}", shard.addr);
+
+    // Minimal external Raft HTTP control-plane mock serving /topology and /propose.
+    let catalog = Arc::new(Mutex::new(ClusterCatalogStateMachine::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let raft_http_url = format!("http://{}", listener.local_addr().unwrap());
+    let stop_raft = Arc::new(AtomicBool::new(false));
+    let stop_raft_bg = Arc::clone(&stop_raft);
+    let catalog_bg = Arc::clone(&catalog);
+    let raft_thread = std::thread::spawn(move || {
+        while !stop_raft_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut filled = 0usize;
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut buf[filled..]) else {
+                            break None;
+                        };
+                        if n == 0 {
+                            break None;
+                        }
+                        filled += n;
+                        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hend) = header_end else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..hend]).into_owned();
+                    let first = head.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let cl: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[hend..filled].to_vec();
+                    while body.len() < cl {
+                        let mut chunk = vec![0u8; cl - body.len()];
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let (code, resp_body) = if method == "POST" && path == "/propose" {
+                        match ClusterCatalogCommand::from_bytes(&body) {
+                            Ok(cmd) => {
+                                let mut sm = catalog_bg.lock().unwrap();
+                                sm.apply(&cmd);
+                                let reply = ClusterCatalogStateMachine::proposal_json(sm.epoch);
+                                (200, reply.to_canonical_string())
+                            }
+                            Err(e) => (400, format!(r#"{{"error":"{e}"}}"#)),
+                        }
+                    } else if path == "/topology" {
+                        let sm = catalog_bg.lock().unwrap();
+                        (200, String::from_utf8(sm.to_snapshot_bytes()).unwrap())
+                    } else {
+                        (404, r#"{"error":"not found"}"#.into())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let spawn_stateless = || {
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![shard_url.clone()]);
+        let verifier = Arc::new(OidcVerifier::new(Some(startup.clone())));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.workers = 4;
+        cfg.raft_http_endpoints = vec![raft_http_url.clone()];
+        cfg.oidc_enabled = true;
+        cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        cfg.oidc_startup_config = Some(startup.clone());
+        (spawn_coordinator_with_config(ring, cfg).unwrap(), verifier)
+    };
+
+    let (coord_a, verifier_a) = spawn_stateless();
+    let (coord_b, verifier_b) = spawn_stateless();
+
+    let rotation_body = rsa_settings(&[&k2], &["platform_admin"])
+        .to_public_json()
+        .to_canonical_string();
+    let (st, body) = http_call(
+        &coord_a.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        &k1.mint("platform_admin"),
+        &rotation_body,
+    );
+    assert_eq!(st, 200, "stateless Raft-HTTP rotation failed: {body}");
+    assert!(verifier_a.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while verifier_b.verify_jwt(&k1.mint("platform_admin")).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "peer coordinator B did not sync OIDC settings from external Raft /topology"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+
+    // A freshly started stateless replica immediately loads k2 from /topology on startup.
+    let (coord_c, verifier_c) = spawn_stateless();
+    assert!(verifier_c.verify_jwt(&k1.mint("platform_admin")).is_err());
+    assert!(verifier_c.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+
+    coord_c.stop();
+    coord_b.stop();
+    coord_a.stop();
+    stop_raft.store(true, Ordering::Release);
+    raft_thread.join().unwrap();
+    shard.stop();
+}
+
+/// Two non-Raft coordinator replicas sharing a persistent `--state-dir` synchronize live OIDC
+/// updates without restart. Starting both without OIDC, posting OIDC settings to Coordinator A
+/// causes Coordinator B to reload `oidc_settings.bin`, immediately activate auth-before-decode
+/// on its live HTTP listener, and fail closed if the saved file is later corrupted or deleted.
+#[test]
+fn coordinator_oidc_syncs_across_peers_sharing_state_dir_and_activates_preauth_decode() {
+    use std::time::{Duration, Instant};
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::OidcVerifier;
+    use trajectdb::server::http::spawn_server;
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let shared_state_dir = root.0.join("shared_coord_state");
+    std::fs::create_dir_all(&shared_state_dir).unwrap();
+
+    let mut shard_cfg = DbConfig::new(root.0.join("shard"));
+    shard_cfg.api_keys = vec![ADMIN_KEY.into()];
+    let shard = spawn_server(TrajectDb::open(shard_cfg).unwrap(), "127.0.0.1:0", 4).unwrap();
+    let shard_url = format!("http://{}", shard.addr);
+
+    let spawn_shared_peer = || {
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![shard_url.clone()]);
+        let verifier = Arc::new(OidcVerifier::new(None));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.workers = 4;
+        cfg.oidc_enabled = false;
+        cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        cfg.oidc_settings_sync_dir = Some(shared_state_dir.clone());
+        cfg.oidc_settings_poll_interval_ms = 50;
+        (spawn_coordinator_with_config(ring, cfg).unwrap(), verifier)
+    };
+
+    let (coord_a, verifier_a) = spawn_shared_peer();
+    let (coord_b, verifier_b) = spawn_shared_peer();
+    assert!(!coord_a.state().oidc_active());
+    assert!(!coord_b.state().oidc_active());
+
+    // Enable OIDC with k2 via Coordinator A ONLY (using shard admin key before OIDC is enabled).
+    let k2_body = rsa_settings(&[&k2], &["platform_admin"])
+        .to_public_json()
+        .to_canonical_string();
+    let (st, body) = http_call(&coord_a.addr, "POST", "/api/v1/security/oidc", ADMIN_KEY, &k2_body);
+    assert_eq!(st, 200, "initial OIDC POST to coord A failed: {body}");
+    assert!(verifier_a.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+
+    // Coordinator B automatically reloads `oidc_settings.bin` from the shared state dir.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !verifier_b.is_configured() {
+        assert!(
+            Instant::now() < deadline,
+            "peer coordinator B did not reload OIDC settings from shared state_dir"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(coord_b.state().oidc_active());
+    assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+
+    // Coordinator B immediately enforces auth-before-decode on its live HTTP listener without restart.
+    let before_b = coord_b.body_decompression_count();
+    for bad_token in [None, Some("invalid.jwt.token"), Some(&k1.mint("platform_admin"))] {
+        let (st_bad, text_bad) = http_post_gzip(
+            &coord_b.addr,
+            "/api/v1/query",
+            bad_token,
+            br#"{"query":"SELECT 1"}"#,
+        );
+        assert_eq!(
+            st_bad, 401,
+            "peer B must reject {bad_token:?} before decode after shared state_dir sync: {text_bad}"
+        );
+    }
+    assert_eq!(
+        coord_b.body_decompression_count(),
+        before_b,
+        "peer B must decode 0 bodies for rejected requests"
+    );
+    let (st_ok, text_ok) = http_post_gzip(
+        &coord_b.addr,
+        "/api/v1/query",
+        Some(&k2.mint("platform_admin")),
+        br#"{"query":"SELECT 7 AS v"}"#,
+    );
+    assert_eq!(st_ok, 200, "peer B must accept synced k2 JWT: {text_ok}");
+    assert!(text_ok.contains('7'), "{text_ok}");
+    assert_eq!(coord_b.body_decompression_count(), before_b + 1);
+
+    // Corrupting or deleting the shared file fails closed: peer B keeps k2 and counts sync failures.
+    let file = shared_state_dir.join("oidc_settings.bin");
+    std::fs::write(&file, b"corrupt-oidc-record").unwrap();
+    assert!(coord_b.sync_oidc_settings_now().is_err());
+    assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+    assert!(coord_b.state().oidc_sync_failures() >= 1);
+
+    std::fs::remove_file(&file).unwrap();
+    assert!(coord_b.sync_oidc_settings_now().is_err());
+    assert!(verifier_b.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+    assert!(coord_b.state().oidc_active());
+
+    coord_b.stop();
+    coord_a.stop();
+    shard.stop();
+}

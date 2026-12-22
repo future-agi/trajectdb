@@ -9,7 +9,7 @@ mod insert_publish;
 mod key_retirement;
 pub use key_retirement::ErasureAwareRestoreReport;
 mod merkle_purge;
-mod oidc_settings;
+pub(crate) mod oidc_settings;
 mod pitr_backup_base;
 mod span_delete;
 mod tde_upgrade;

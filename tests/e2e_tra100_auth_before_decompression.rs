@@ -649,11 +649,12 @@ fn test_tra100_oidc_coordinator_verifies_jwt_before_decompression() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A coordinator that took OIDC settings from a `POST /api/v1/security/oidc` after startup
-/// (OIDC active through its verifier, but not started with OIDC) refuses a request without any
-/// credential with 401 before it decodes the body. A configured verifier with `oidc_enabled`
-/// left false is that post-POST state. An empty ring is enough: every refusal here happens
-/// before any shard is contacted.
+/// A coordinator that took OIDC settings after startup (OIDC active through its verifier,
+/// with `oidc_enabled` left false and no API keys) verifies every credential before it decodes
+/// the request body, matching a coordinator started with OIDC: missing credentials, bare
+/// ClickHouse usernames, non-JWT strings, and invalid JWTs all get 401 (unscoped non-admin
+/// JWTs get 403) with zero decompressions, public UI GETs drop bodies undecoded, and only
+/// verified JWTs trigger body decompression.
 #[test]
 fn test_tra100_post_startup_oidc_coordinator_refuses_anonymous_before_decompression() {
     let bomb = gzip_zero_bomb_over_limit();
@@ -669,7 +670,7 @@ fn test_tra100_post_startup_oidc_coordinator_refuses_anonymous_before_decompress
     );
 
     let before = coord.body_decompression_count();
-    for path in ["/api/v1/query", "/"] {
+    for path in ["/api/v1/query", "/health", "/"] {
         for (label, body) in [("bomb", &bomb[..]), ("notgzip", notgzip)] {
             let (st, text) = send_post_gzip(&coord.addr, path, None, body);
             assert_eq!(
@@ -677,31 +678,391 @@ fn test_tra100_post_startup_oidc_coordinator_refuses_anonymous_before_decompress
                 "post-startup OIDC coordinator, no credential, {label} body on POST {path} must be 401: {text}"
             );
         }
+        // Bare ClickHouse username, non-JWT string, and invalid JWTs must all be rejected before decode.
+        let bare_user = vec![("X-ClickHouse-User".to_string(), "x".to_string())];
+        let (st_bare, text_bare) = send_with_headers(
+            &coord.addr,
+            "POST",
+            path,
+            &bare_user,
+            Some("gzip"),
+            &bomb,
+        );
+        assert_eq!(
+            st_bare, 401,
+            "post-startup OIDC coordinator must reject bare X-ClickHouse-User on POST {path} before decoding: {text_bare}"
+        );
+        for (what, token) in [
+            ("non-JWT", "sk-shard-only-key".to_string()),
+            ("garbage JWT", "header.payload.signature".to_string()),
+            (
+                "foreign signing key",
+                mint_jwt(
+                    FOREIGN_OIDC_SECRET,
+                    COORD_OIDC_AUDIENCE,
+                    "platform_admin",
+                    FAR_FUTURE_EXP,
+                ),
+            ),
+            (
+                "expired JWT",
+                mint_jwt(
+                    COORD_OIDC_SECRET,
+                    COORD_OIDC_AUDIENCE,
+                    "platform_admin",
+                    1_000_000_000,
+                ),
+            ),
+            (
+                "wrong audience",
+                mint_jwt(
+                    COORD_OIDC_SECRET,
+                    "other-service",
+                    "platform_admin",
+                    FAR_FUTURE_EXP,
+                ),
+            ),
+        ] {
+            let hdrs = credential_headers("bearer", &token);
+            for (label, body) in [("bomb", &bomb[..]), ("notgzip", notgzip)] {
+                let (st, text) =
+                    send_with_headers(&coord.addr, "POST", path, &hdrs, Some("gzip"), body);
+                assert_eq!(
+                    st, 401,
+                    "post-startup OIDC coordinator, {what}, {label} body on POST {path} must be 401: {text}"
+                );
+            }
+        }
+        let viewer = mint_jwt(
+            COORD_OIDC_SECRET,
+            COORD_OIDC_AUDIENCE,
+            "viewer",
+            FAR_FUTURE_EXP,
+        );
+        let (st_403, text_403) = send_with_headers(
+            &coord.addr,
+            "POST",
+            path,
+            &credential_headers("bearer", &viewer),
+            Some("gzip"),
+            &bomb,
+        );
+        assert_eq!(
+            st_403, 403,
+            "post-startup OIDC coordinator must reject unscoped non-admin JWT on POST {path} with 403 before decode: {text_403}"
+        );
+    }
+    // Public UI GETs drop compressed bodies undecoded even when carrying a credential.
+    for path in ["/ui", "/index.html"] {
+        let bare_user = vec![("X-ClickHouse-User".to_string(), "x".to_string())];
+        let (st, text) = send_with_headers(&coord.addr, "GET", path, &bare_user, Some("gzip"), &bomb);
+        assert!(
+            ![0, 400, 401, 413].contains(&st),
+            "public GET {path} with credential and gzip bomb must drop body undecoded: {st} {text}"
+        );
     }
     assert_eq!(
         coord.body_decompression_count(),
         before,
-        "the post-startup OIDC coordinator must decode 0 bodies for requests without a credential"
+        "post-startup OIDC coordinator must decode 0 bodies for refused requests and public GETs"
     );
 
-    // Pins the documented decode for credential-bearing requests on a coordinator that took OIDC from a POST.
-    let bare_user = vec![("X-ClickHouse-User".to_string(), "x".to_string())];
+    // Positive control: a verified admin JWT passes auth and triggers body decompression.
+    let admin = mint_jwt(
+        COORD_OIDC_SECRET,
+        COORD_OIDC_AUDIENCE,
+        "platform_admin",
+        FAR_FUTURE_EXP,
+    );
+    let admin_hdrs = credential_headers("bearer", &admin);
     let (st_413, text_413) = send_with_headers(
         &coord.addr,
         "POST",
         "/api/v1/query",
-        &bare_user,
+        &admin_hdrs,
         Some("gzip"),
         &bomb,
     );
     assert_eq!(
         st_413, 413,
-        "a credential-bearing bomb on a post-startup OIDC coordinator is decoded and refused: {text_413}"
+        "a verified admin JWT bomb on a post-startup OIDC coordinator is decoded and refused: {text_413}"
+    );
+    let (st_400, text_400) = send_with_headers(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &admin_hdrs,
+        Some("gzip"),
+        notgzip,
+    );
+    assert_eq!(
+        st_400, 400,
+        "a verified admin JWT corrupt gzip on a post-startup OIDC coordinator is decoded and refused: {text_400}"
     );
     assert_eq!(
         coord.body_decompression_count(),
-        before + 1,
-        "the post-startup OIDC coordinator decodes the body of a credential-bearing request"
+        before + 2,
+        "only verified JWT requests should increment the coordinator decompression counter"
     );
     coord.stop();
+}
+
+/// Enabling OIDC live after startup via `POST /api/v1/security/oidc` on both a standalone HTTP
+/// listener and a coordinator listener immediately activates auth-before-decompression on those
+/// running listeners without requiring a restart, and resetting back to startup settings when
+/// startup had no OIDC restores the pre-OIDC state.
+#[test]
+fn test_post_startup_live_oidc_enablement_activates_auth_before_decode_without_restart() {
+    let bomb = gzip_zero_bomb_over_limit();
+    let notgzip: &[u8] = b"notgzip";
+    let valid_gz = gzip_bytes(br#"{"query":"SELECT 42 AS answer"}"#);
+
+    let oidc_cfg = coord_oidc_config();
+    let mut cfg_obj = match oidc_cfg.to_public_json() {
+        JsonValue::Object(m) => m,
+        other => panic!("expected JSON object: {other:?}"),
+    };
+    cfg_obj.remove("jwks_count");
+    cfg_obj.remove("has_hs256_secret");
+    cfg_obj.insert(
+        "hs256_secret".into(),
+        JsonValue::String(COORD_OIDC_SECRET.into()),
+    );
+    let post_oidc_body = JsonValue::Object(cfg_obj).to_canonical_string();
+
+    // 1. Live standalone server started without OIDC or API keys.
+    let standalone_dir = temp_dir("post_oidc_standalone");
+    let standalone_db = TrajectDb::open(DbConfig::new(&standalone_dir)).expect("open standalone");
+    let mut standalone_http = HttpServerConfig::new("127.0.0.1:0");
+    standalone_http.workers = 4;
+    let standalone =
+        spawn_server_with_config(standalone_db.clone(), standalone_http).expect("spawn standalone");
+
+    // Configure OIDC live without restarting the standalone listener.
+    let (st_cfg, body_cfg) = send_req(
+        &standalone.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        None,
+        None,
+        post_oidc_body.as_bytes(),
+    );
+    assert_eq!(
+        st_cfg, 200,
+        "live POST /api/v1/security/oidc on standalone server failed: {body_cfg}"
+    );
+
+    let before_standalone = standalone.body_decompression_count();
+    for (hdrs, expected) in [
+        (vec![], 401),
+        (vec![("X-ClickHouse-User".into(), "x".into())], 401),
+        (credential_headers("bearer", "invalid.jwt.value"), 401),
+        (
+            credential_headers(
+                "bearer",
+                &mint_jwt(
+                    FOREIGN_OIDC_SECRET,
+                    COORD_OIDC_AUDIENCE,
+                    "platform_admin",
+                    FAR_FUTURE_EXP,
+                ),
+            ),
+            401,
+        ),
+        (
+            credential_headers(
+                "bearer",
+                &mint_jwt(
+                    COORD_OIDC_SECRET,
+                    COORD_OIDC_AUDIENCE,
+                    "viewer",
+                    FAR_FUTURE_EXP,
+                ),
+            ),
+            403,
+        ),
+    ] {
+        for (label, body) in [("bomb", &bomb[..]), ("notgzip", notgzip)] {
+            let (st, text) = send_with_headers(
+                &standalone.addr,
+                "POST",
+                "/api/v1/query",
+                &hdrs,
+                Some("gzip"),
+                body,
+            );
+            assert_eq!(
+                st, expected,
+                "standalone post-startup OIDC must refuse {label} before decode: {text}"
+            );
+        }
+    }
+    assert_eq!(
+        standalone.body_decompression_count(),
+        before_standalone,
+        "standalone listener must decode 0 bodies for rejected requests after live OIDC enablement"
+    );
+
+    let admin_jwt = mint_jwt(
+        COORD_OIDC_SECRET,
+        COORD_OIDC_AUDIENCE,
+        "platform_admin",
+        FAR_FUTURE_EXP,
+    );
+    let admin_hdrs = credential_headers("bearer", &admin_jwt);
+    let (st_ok, body_ok) = send_with_headers(
+        &standalone.addr,
+        "POST",
+        "/api/v1/query",
+        &admin_hdrs,
+        Some("gzip"),
+        &valid_gz,
+    );
+    assert_eq!(st_ok, 200, "valid admin JWT gzip query on standalone failed: {body_ok}");
+    assert!(body_ok.contains("42"), "missing query result: {body_ok}");
+    let (st_413, body_413) = send_with_headers(
+        &standalone.addr,
+        "POST",
+        "/api/v1/query",
+        &admin_hdrs,
+        Some("gzip"),
+        &bomb,
+    );
+    assert_eq!(st_413, 413, "verified bomb must still return 413: {body_413}");
+    assert_eq!(standalone.body_decompression_count(), before_standalone + 2);
+    standalone.stop();
+    drop(standalone_db);
+    let _ = std::fs::remove_dir_all(&standalone_dir);
+
+    // 2. Live coordinator started without OIDC (backed by a shard with an admin API key).
+    let shard_dir = temp_dir("post_oidc_coord_shard");
+    let mut shard_db_cfg = DbConfig::new(&shard_dir);
+    shard_db_cfg.api_keys = vec!["sk-post-oidc-shard-admin".into()];
+    let shard_db = TrajectDb::open(shard_db_cfg).expect("open shard");
+    let mut shard_http = HttpServerConfig::new("127.0.0.1:0");
+    shard_http.workers = 4;
+    let shard = spawn_server_with_config(shard_db.clone(), shard_http).expect("spawn shard");
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", shard.addr)]);
+
+    let coord_verifier = Arc::new(OidcVerifier::new(None));
+    let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0");
+    coord_cfg.workers = 4;
+    coord_cfg.oidc_enabled = false;
+    coord_cfg.oidc_verifier = Some(Arc::clone(&coord_verifier));
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+    assert!(
+        !coord.state().oidc_active(),
+        "coordinator starts without OIDC active"
+    );
+
+    // Enable OIDC live via POST /api/v1/security/oidc using the shard admin key (no restart).
+    let (st_post, body_post) = send_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        Some("sk-post-oidc-shard-admin"),
+        None,
+        post_oidc_body.as_bytes(),
+    );
+    assert_eq!(
+        st_post, 200,
+        "live POST /api/v1/security/oidc through coordinator failed: {body_post}"
+    );
+    assert!(coord.state().oidc_active());
+    assert!(coord_verifier.is_configured());
+
+    // Immediately after the POST (no restart), every missing/invalid/non-JWT credential is refused
+    // before decompression, with zero decode calls on the coordinator listener.
+    let before_coord = coord.body_decompression_count();
+    for (hdrs, expected) in [
+        (vec![], 401),
+        (vec![("X-ClickHouse-User".into(), "x".into())], 401),
+        (credential_headers("bearer", "sk-post-oidc-shard-admin"), 401),
+        (credential_headers("bearer", "not.a.jwt"), 401),
+        (
+            credential_headers(
+                "bearer",
+                &mint_jwt(
+                    FOREIGN_OIDC_SECRET,
+                    COORD_OIDC_AUDIENCE,
+                    "platform_admin",
+                    FAR_FUTURE_EXP,
+                ),
+            ),
+            401,
+        ),
+        (
+            credential_headers(
+                "bearer",
+                &mint_jwt(
+                    COORD_OIDC_SECRET,
+                    COORD_OIDC_AUDIENCE,
+                    "viewer",
+                    FAR_FUTURE_EXP,
+                ),
+            ),
+            403,
+        ),
+    ] {
+        for (label, body) in [("bomb", &bomb[..]), ("notgzip", notgzip)] {
+            let (st, text) = send_with_headers(
+                &coord.addr,
+                "POST",
+                "/api/v1/query",
+                &hdrs,
+                Some("gzip"),
+                body,
+            );
+            assert_eq!(
+                st, expected,
+                "coordinator post-startup OIDC must refuse {label} before decode: {text}"
+            );
+        }
+    }
+    assert_eq!(
+        coord.body_decompression_count(),
+        before_coord,
+        "coordinator must decode 0 bodies for rejected requests after live OIDC enablement"
+    );
+
+    // Positive controls: valid admin JWT is decoded and served by the shard.
+    let (st_q, body_q) = send_with_headers(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &admin_hdrs,
+        Some("gzip"),
+        &valid_gz,
+    );
+    assert_eq!(st_q, 200, "valid admin JWT gzip query through coordinator failed: {body_q}");
+    assert!(body_q.contains("42"), "missing query result: {body_q}");
+    let (st_bomb, body_bomb) = send_with_headers(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &admin_hdrs,
+        Some("gzip"),
+        &bomb,
+    );
+    assert_eq!(st_bomb, 413, "verified admin JWT bomb must return 413: {body_bomb}");
+    assert_eq!(coord.body_decompression_count(), before_coord + 2);
+
+    // Resetting back to startup turns OIDC off again on a coordinator started without OIDC.
+    let (st_reset, body_reset) = send_with_headers(
+        &coord.addr,
+        "POST",
+        "/api/v1/security/oidc",
+        &admin_hdrs,
+        None,
+        br#"{"reset_to_startup":true}"#,
+    );
+    assert_eq!(st_reset, 200, "reset_to_startup through coordinator failed: {body_reset}");
+    assert!(!coord.state().oidc_active());
+    assert!(!coord_verifier.is_configured());
+
+    coord.stop();
+    shard.stop();
+    drop(shard_db);
+    let _ = std::fs::remove_dir_all(&shard_dir);
 }
