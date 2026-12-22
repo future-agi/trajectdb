@@ -9007,6 +9007,16 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
     ) -> Result<HotCompactionReport> {
+        Ok(self
+            .compact_tenant_partitioned_with_reclaim_and_barriers(target_rows, watermark_barriers)?
+            .0)
+    }
+
+    pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers(
+        &mut self,
+        target_rows: usize,
+        watermark_barriers: &[u64],
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         if !watermark_barriers.is_empty() {
             return self
                 .compact_tenant_partitioned_by_watermark_buckets(target_rows, watermark_barriers);
@@ -9025,7 +9035,7 @@ impl ColumnarStore {
         &mut self,
         target_rows: usize,
         watermark_barriers: &[u64],
-    ) -> Result<HotCompactionReport> {
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         for s in &self.segments {
             if s.is_cold_remote() {
@@ -9042,6 +9052,7 @@ impl ColumnarStore {
         }
         let multi_bucket = by_bucket.len() > 1;
         let mut total_compacted = 0usize;
+        let mut all_superseded = Vec::new();
         for (_, seg_ids) in by_bucket {
             let id_set: std::collections::HashSet<u64> = seg_ids.into_iter().collect();
             let subset: Vec<usize> = self
@@ -9054,17 +9065,21 @@ impl ColumnarStore {
             if subset.is_empty() {
                 continue;
             }
-            let r = self.compact_tenant_partitioned_hot_indices(
+            let (r, sup) = self.compact_tenant_partitioned_hot_indices(
                 target_rows,
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
+            all_superseded.extend(sup);
         }
-        Ok(HotCompactionReport {
-            compacted: total_compacted,
-            fully_reconciled: false,
-        })
+        Ok((
+            HotCompactionReport {
+                compacted: total_compacted,
+                fully_reconciled: false,
+            },
+            all_superseded,
+        ))
     }
 
     fn compact_tenant_partitioned_hot_indices(
@@ -9072,11 +9087,11 @@ impl ColumnarStore {
         target_rows: usize,
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
-    ) -> Result<HotCompactionReport> {
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let target_rows = target_rows.clamp(16_384, 524_288);
         let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
-            return Ok(HotCompactionReport::default());
+            return Ok((HotCompactionReport::default(), Vec::new()));
         }
         hot_indices.sort_by_key(|&idx| self.segments[idx].zonemap.segment_id);
         // Keep winning tombstones when a cold remote segment is left out of this pass, or a
@@ -9273,6 +9288,7 @@ impl ColumnarStore {
         let mut scope_group: HashMap<String, usize> = HashMap::new();
         let mut scope_split_across_groups = false;
 
+        let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
             for (group_idx, group_pids) in groups.iter().enumerate() {
                 // Coalesce `(seg_idx -> sorted row_ids)` across all projects in this group!
@@ -9316,10 +9332,17 @@ impl ColumnarStore {
                             match merged.get_mut(&k) {
                                 Some((ev, edel, erank, esp)) => {
                                     if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
+                                        let replaced = std::mem::replace(esp, sp);
+                                        superseded_refs.extend(
+                                            crate::storage::merkle_dag::span_merkle_refs(&replaced),
+                                        );
                                         *ev = v;
                                         *edel = del;
                                         *erank = rank;
-                                        *esp = sp;
+                                    } else {
+                                        superseded_refs.extend(
+                                            crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                        );
                                     }
                                 }
                                 None => {
@@ -9347,6 +9370,9 @@ impl ColumnarStore {
                     .into_values()
                     .filter_map(|(_, del, _, sp)| {
                         if del {
+                            superseded_refs.extend(
+                                crate::storage::merkle_dag::span_merkle_refs(&sp),
+                            );
                             if retain_tombstones {
                                 Some(sp.compact_tombstone_copy())
                             } else {
@@ -9531,10 +9557,13 @@ impl ColumnarStore {
         self.next_segment_id = next_id;
         let fully_reconciled =
             !retain_tombstones && self.pending_cold.is_empty() && !scope_split_across_groups;
-        Ok(HotCompactionReport {
-            compacted: compacted_count,
-            fully_reconciled,
-        })
+        Ok((
+            HotCompactionReport {
+                compacted: compacted_count,
+                fully_reconciled,
+            },
+            superseded_refs,
+        ))
     }
 
     pub fn total_disk_bytes(&self) -> u64 {

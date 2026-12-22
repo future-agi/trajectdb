@@ -10793,6 +10793,7 @@ impl AuditLogger {
 pub struct MediaAclStore {
     path: PathBuf,
     acls: RwLock<MediaAclState>,
+    generation: AtomicU64,
 }
 
 #[derive(Default)]
@@ -10920,7 +10921,15 @@ impl MediaAclStore {
         }
         let mut state = MediaAclState { owners: map, journal, ..MediaAclState::default() };
         state.replay()?;
-        Ok(Self { path, acls: RwLock::new(state) })
+        Ok(Self {
+            path,
+            acls: RwLock::new(state),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
     }
 
     pub(crate) fn with_snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -10947,7 +10956,11 @@ impl MediaAclStore {
         // scope. Keep its grant separate from the aggregate used for reads.
         let direct = (hash_norm.len() == 64 && hash_norm.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| format!("direct:{hash_norm}"));
-        g.grant(hash_norm, direct.unwrap_or_default(), scope_keys)
+        let res = g.grant(hash_norm, direct.unwrap_or_default(), scope_keys);
+        if res.is_ok() {
+            self.generation.fetch_add(1, AtomicOrdering::Release);
+        }
+        res
     }
 
     pub(crate) fn asset_key(asset: &crate::multimodal::MediaAsset) -> String {
@@ -10972,7 +10985,11 @@ impl MediaAclStore {
         // revocation, and serialization and fsync run without the DB lock.
         let mut g = self.acls.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         release_db();
-        g.grant(asset.blob_hash.to_hex(), Self::asset_key(asset), scopes)
+        let res = g.grant(asset.blob_hash.to_hex(), Self::asset_key(asset), scopes);
+        if res.is_ok() {
+            self.generation.fetch_add(1, AtomicOrdering::Release);
+        }
+        res
     }
 
     pub(crate) fn revoke_assets(
@@ -11039,6 +11056,30 @@ impl MediaAclStore {
             .read()
             .map(|g| g.owners.contains_key(&hash_norm))
             .unwrap_or(false)
+    }
+
+    /// Return all 32-byte BLAKE3 hashes currently protected by an active ACL entry.
+    pub(crate) fn all_registered_hashes(&self) -> Result<HashSet<crate::model::ids::Hash256>> {
+        let g = self
+            .acls
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out = HashSet::with_capacity(g.owners.len());
+        for key in g.owners.keys() {
+            let candidate = if let Some(rest) = key.strip_prefix("direct:") {
+                rest
+            } else if let Some(rest) = key.strip_prefix("asset:") {
+                rest.split(':').next().unwrap_or("")
+            } else {
+                key.as_str()
+            };
+            if candidate.len() == 64
+                && let Ok(h) = crate::model::ids::Hash256::from_hex(candidate)
+            {
+                out.insert(h);
+            }
+        }
+        Ok(out)
     }
 
     /// Fail-closed authorization check for a single `tenant_scope`.

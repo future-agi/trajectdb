@@ -877,23 +877,45 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
     key_ring: Option<&crate::crypto::aead::KeyRing>,
     check_segment: impl Fn(&str, &[u8]) -> Result<()>,
 ) -> (Result<TapeArchiveReport>, bool, usize) {
+    let (res, any_chunk, written, _) = restore_tape_archive_checked_with_keyring_and_merge(
+        tape_path,
+        dst_dir,
+        segments_only,
+        false,
+        key_ring,
+        check_segment,
+    );
+    (res, any_chunk, written)
+}
+
+pub(crate) type TapeRestoreMergeOutcome = (Result<TapeArchiveReport>, bool, usize, Vec<(String, Vec<u8>)>);
+
+pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
+    tape_path: impl AsRef<Path>,
+    dst_dir: impl AsRef<Path>,
+    segments_only: bool,
+    allow_chunk_merge: bool,
+    key_ring: Option<&crate::crypto::aead::KeyRing>,
+    check_segment: impl Fn(&str, &[u8]) -> Result<()>,
+) -> TapeRestoreMergeOutcome {
     let (mut report, entries) = match read_and_verify_tape_archive(tape_path) {
         Ok(v) => v,
-        Err(e) => return (Err(e), false, 0),
+        Err(e) => return (Err(e), false, 0, Vec::new()),
     };
     let base = dst_dir.as_ref();
     if let Err(e) = fs::create_dir_all(base) {
-        return (Err(e.into()), false, 0);
+        return (Err(e.into()), false, 0, Vec::new());
     }
 
     // Pass 1 (pre-flight): validate & normalize every entry path AND verify append-only prefix
     // compatibility for every live `chunks/` file (case-insensitively so `CHUNKS/...` cannot
     // bypass the guard on APFS/HFS+ or case-insensitive volumes) BEFORE writing any file to disk.
     let mut to_write: Vec<(PathBuf, Vec<u8>, bool)> = Vec::with_capacity(entries.len());
+    let mut merge_chunks: Vec<(String, Vec<u8>)> = Vec::new();
     for (rel, raw) in entries {
         let mut norm_rel = match normalize_tape_rel_path(&rel) {
             Ok(n) => n,
-            Err(e) => return (Err(e), false, 0),
+            Err(e) => return (Err(e), false, 0, Vec::new()),
         };
         let norm_lower = norm_rel.to_ascii_lowercase();
         // Only immutable segment payloads belong here. The destination owns its
@@ -906,6 +928,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
                 ))),
                 false,
                 0,
+                Vec::new(),
             );
         }
         let is_chunk_file = norm_lower == "chunks" || norm_lower.starts_with("chunks/");
@@ -917,17 +940,26 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
                 continue;
             }
             if !norm_rel.starts_with("segments/") || !norm_rel.ends_with(".tseg") {
-                return (Err(DbError::Corruption(format!("unexpected tape entry '{norm_rel}'"))), false, 0);
+                return (
+                    Err(DbError::Corruption(format!("unexpected tape entry '{norm_rel}'"))),
+                    false,
+                    0,
+                    Vec::new(),
+                );
             }
             if let Err(e) = check_segment(&norm_rel, &raw) {
-                return (Err(e), false, 0);
+                return (Err(e), false, 0, Vec::new());
             }
+        }
+        if allow_chunk_merge && is_chunk_file {
+            merge_chunks.push((norm_rel, raw));
+            continue;
         }
         let full = base.join(&norm_rel);
         if is_chunk_file && full.exists() {
             let live = match fs::read(&full) {
                 Ok(b) => b,
-                Err(e) => return (Err(e.into()), false, 0),
+                Err(e) => return (Err(e.into()), false, 0, Vec::new()),
             };
             if live.len() >= raw.len() {
                 if live[..raw.len()] == raw[..] {
@@ -953,6 +985,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
                     ))),
                     false,
                     0,
+                    Vec::new(),
                 );
             } else if raw[..live.len()] == live[..] {
                 // Live file is a strict prefix of the tape copy (e.g. freshly initialized 0-byte
@@ -976,12 +1009,13 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
                     ))),
                     false,
                     0,
+                    Vec::new(),
                 );
             }
         } else if !is_chunk_file && full.exists() {
             let live = match fs::read(&full) {
                 Ok(b) => b,
-                Err(e) => return (Err(e.into()), false, 0),
+                Err(e) => return (Err(e.into()), false, 0, Vec::new()),
             };
             if live == raw {
                 continue;
@@ -995,6 +1029,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
                     ))),
                     false,
                     0,
+                    Vec::new(),
                 );
             }
             to_write.push((full, raw, false));
@@ -1010,7 +1045,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
         if let Some(p) = full.parent()
             && let Err(e) = fs::create_dir_all(p)
         {
-            return (Err(e.into()), any_chunk_written, files_written);
+            return (Err(e.into()), any_chunk_written, files_written, Vec::new());
         }
         let mut tmp_os = full.as_os_str().to_os_string();
         tmp_os.push(format!(".restore.{}.{idx}.tmp", std::process::id()));
@@ -1026,7 +1061,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
         })();
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp);
-            return (Err(e), any_chunk_written, files_written);
+            return (Err(e), any_chunk_written, files_written, Vec::new());
         }
         // Count the renamed file BEFORE directory fsync so a post-rename fsync failure still
         // triggers `merkle_idx/` rebuild (`TRA-19`).
@@ -1037,12 +1072,12 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
         if let Some(p) = full.parent()
             && let Err(e) = crate::storage::kernel_io::sync_dir(p)
         {
-            return (Err(e.into()), any_chunk_written, files_written);
+            return (Err(e.into()), any_chunk_written, files_written, Vec::new());
         }
     }
     // Report actual files written (excluding skipped live/identical entries) as `entries_count` (`TRA-19`).
     report.entries_count = files_written;
-    (Ok(report), any_chunk_written, files_written)
+    (Ok(report), any_chunk_written, files_written, merge_chunks)
 }
 
 #[cfg(test)]

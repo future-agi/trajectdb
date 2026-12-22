@@ -14,7 +14,7 @@ pub(super) fn pause(id: u64, phase: &'static str) {
     }
 }
 
-fn hook(db: &TrajectDb, phase: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+pub(in crate::engine) fn hook(db: &TrajectDb, phase: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (entered, wait) = mpsc::channel();
     let (release, hold) = mpsc::channel();
     HOOKS

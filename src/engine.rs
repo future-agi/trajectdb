@@ -118,7 +118,7 @@ use crate::storage::iceberg::{
 };
 use crate::storage::compactor::{
     build_tenant_repack_offlock_with_profile,
-    compact_local_tenant_partitioned_unpinned_with_barriers,
+    compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers,
     select_mixed_segments_for_cycle_with_pin_check_and_barriers, AutoCompactionPassResult,
     AutoTenantCompactorConfig, AutoTenantCompactorHandle, AutoTenantCompactorStatsSnapshot,
     RaftCheckpoint,
@@ -171,7 +171,7 @@ use crate::storage::relations::{
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
 use crate::storage::tiering::{
-    restore_tape_archive_checked_with_keyring, write_tape_archive_with_hashes, RetentionPolicy,
+    restore_tape_archive_checked_with_keyring_and_merge, write_tape_archive_with_hashes, RetentionPolicy,
     SegmentTierRecord, StorageTier, TapeArchiveReport, TierManager,
 };
 use crate::storage::trajectory::{TraceTree, TrajectoryPattern};
@@ -1871,6 +1871,7 @@ impl IdempotencyStore {
 /// `StripedSpanMemTable` in parallel without holding `DbInner::write()`.
 struct GroupCommitAck {
     check_references: Option<Arc<HashSet<Hash256>>>,
+    reclaim_watch: Option<Arc<HashSet<Hash256>>>,
     min_lsn: u64,
     max_lsn: u64,
     approx_bytes: usize,
@@ -3431,6 +3432,10 @@ pub struct TrajectDb {
     s3_publish_lock: Arc<Mutex<()>>,
     /// Serializes use of the private local repack directory, not ordinary flushes.
     repack_lock: Arc<Mutex<()>>,
+    /// Fingerprint of `(has_pending_cold, has_pending_remote_ssts, pitr_base/backups metadata)`
+    /// for the most recent failed legacy-upload migration attempt, avoiding repeated full scans
+    /// on every `VACUUM` while a persistently unreadable backup remains unchanged.
+    legacy_migration_failed_fp: Arc<AtomicU64>,
     /// Local scrubs reopen pack files by path. Their shared guard keeps one
     /// Merkle generation in place until every verification read finishes,
     /// including the encrypted index checks. Tape restore takes it exclusively;
@@ -7102,8 +7107,7 @@ impl TrajectDb {
                         weak_branches.upgrade(),
                         weak_publish.upgrade(),
                         weak_tde.upgrade(),
-                    )
-                    else {
+                    ) else {
                         return Ok(AutoCompactionPassResult::default());
                     };
                     if paused_strong.load(Ordering::Acquire) {
@@ -7150,7 +7154,7 @@ impl TrajectDb {
                     let mut rows_repacked = 0usize;
 
                     if !selected.is_empty()
-                        && let Some(plan) = build_tenant_repack_offlock_with_profile(
+                        && let Some(mut plan) = build_tenant_repack_offlock_with_profile(
                             &selected,
                             total_segs,
                             &seg_dir,
@@ -7170,6 +7174,7 @@ impl TrajectDb {
                         let out_cnt = plan.new_segments.len();
                         let pure_cnt = plan.tenant_pure_segments_created;
                         let repacked = plan.rows_repacked;
+                        let superseded_refs = std::mem::take(&mut plan.superseded_refs);
                         let replaced_ids: Vec<u64> =
                             plan.replaced_segments.iter().map(|(id, _)| *id).collect();
                         let new_tier_metas: Vec<(u64, String, u64, u64, u64, u32)> = plan
@@ -7221,6 +7226,11 @@ impl TrajectDb {
                                 branches_strong.is_segment_pinned(sid)
                             })?
                         {
+                            if !superseded_refs.is_empty()
+                                && let Err(e) = guard.merkle.queue_reclaim_hashes(superseded_refs)
+                            {
+                                eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
+                            }
                             // Commit may drop outputs whose rows were all LWW-superseded by
                             // concurrent writes; publish tier records only for live outputs.
                             let live_ids: HashSet<u64> = guard
@@ -7348,6 +7358,7 @@ impl TrajectDb {
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
             s3_publish_lock,
             repack_lock: Arc::new(Mutex::new(())),
+            legacy_migration_failed_fp: Arc::new(AtomicU64::new(0)),
             merkle_generation: Arc::new(RwLock::new(())),
             indexer,
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
@@ -7471,6 +7482,21 @@ impl TrajectDb {
             _data_dir_lock: data_dir_lock,
             _ephemeral_dirs: Arc::new(EphemeralDirsGuard(ephemeral_dirs_to_clean)),
         };
+        if !opened.read_only {
+            let sync_res = opened
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))
+                .and_then(|mut db| db.merkle.sync_lww_epoch_on_open());
+            if let Err(e) = sync_res {
+                eprintln!("[trajectdb] non-fatal LWW epoch seal sync error: {e}");
+            }
+            if !opened.storage_root.join("legacy_uploads.migrated").exists()
+                && let Err(e) = opened.run_legacy_upload_migration_if_needed()
+            {
+                eprintln!("[trajectdb] non-fatal legacy upload migration error: {e}");
+            }
+        }
         if rebuild_views && read_only {
             // Only a writer may replace the shared checkpoints or acknowledge
             // recovery. This reader's snapshot may predate the manifest commit.
@@ -13055,6 +13081,25 @@ impl TrajectDb {
             }
         }
 
+        if let Some(watch) = &ack.reclaim_watch {
+            let watched: Vec<_> = local_prepared_batch
+                .iter()
+                .flat_map(|batch| batch.iter_spans().map(Arc::as_ref))
+                .chain(ack.fallback_spans.iter().flatten())
+                .flat_map(merkle_purge::span_references)
+                .filter(|hash| watch.contains(hash))
+                .collect();
+            if !watched.is_empty() {
+                let mut db = self
+                    .inner
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                for hash in watched {
+                    db.merkle.reference_payload(&hash);
+                }
+            }
+        }
+
         // Phase 3 (PARALLEL LOCK-STRIPED MEMTABLE APPEND — ZERO `DbInner::write()` HELD!):
         // All coalesced writers insert their spans into `StripedSpanMemTable` concurrently across
         // disjoint `trace_id` stripes while queries execute in parallel!
@@ -13620,6 +13665,7 @@ impl TrajectDb {
             apply_index_work_items(&mut idx, all_work_items);
         }
         let check_references = db.merkle.pending_references();
+        let reclaim_watch = db.merkle.reclaim_watch();
         // Release `self.inner.write()` IMMEDIATELY — memtable insertion runs in parallel across
         // all 16 stripes on each writer's own thread!
         drop(db);
@@ -13637,6 +13683,7 @@ impl TrajectDb {
             };
             acks.push(GroupCommitAck {
                 check_references: check_references.clone(),
+                reclaim_watch: reclaim_watch.clone(),
                 min_lsn: r_min,
                 max_lsn: r_max,
                 approx_bytes: req_bytes,
@@ -15775,7 +15822,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.wal.append(WalRecordType::SensorFrame, &frame.encode_bin())?;
         db.eval_lsm.put_sensor_frame(&frame)?;
-        if db.merkle.has_erased_payloads() {
+        if db.merkle.needs_reference_tracking() {
             for hash in frame.modal_blob_refs.values() {
                 db.merkle.reference_payload(hash);
             }
@@ -16374,7 +16421,7 @@ impl TrajectDb {
             .append(WalRecordType::MediaTrack, &track.encode_bin())?;
         db.eval_lsm
             .put_media_track_at_version(&track, replicated_media_version())?;
-        if db.merkle.has_erased_payloads() {
+        if db.merkle.needs_reference_tracking() {
             db.reference_track(&track);
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -17380,11 +17427,13 @@ impl TrajectDb {
         db.merkle.flush_batch(true)?;
 
         let segments_only = db.merkle.requires_segment_only_restore()?;
-        let (restore_res, any_chunk_written, _written_files) =
-            restore_tape_archive_checked_with_keyring(
+        let allow_chunk_merge = !segments_only && db.merkle.lww_repacked()?;
+        let (restore_res, any_chunk_written, _written_files, merge_chunks) =
+            restore_tape_archive_checked_with_keyring_and_merge(
                 &validated_tape,
                 &data_dir,
                 segments_only,
+                allow_chunk_merge,
                 kr.as_ref(),
                 |name, bytes| {
                     // The archive has already passed CRC and BLAKE3 verification.
@@ -17485,6 +17534,31 @@ impl TrajectDb {
         }
 
         let report = restore_res?;
+
+        if !merge_chunks.is_empty() {
+            let merge_dir = data_dir.join(format!(
+                ".tape-chunks-merge-{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&merge_dir)?;
+            let merge_res = (|| -> Result<usize> {
+                for (rel, bytes) in merge_chunks {
+                    if let Some(name) = rel.strip_prefix("chunks/")
+                        && !name.is_empty()
+                        && !name.contains('/')
+                    {
+                        fs::write(merge_dir.join(name), &bytes)?;
+                    }
+                }
+                db.merkle.merge_missing_from(&merge_dir)
+            })();
+            let _ = fs::remove_dir_all(&merge_dir);
+            let merged = merge_res?;
+            if merged > 0 {
+                let refreshed_mh = db.merkle.read_handle();
+                db.columnar.set_merkle_handle(refreshed_mh);
+            }
+        }
 
         // TRA-17: Before registering any restored `.tseg` segment (which may raise
         // `db.columnar.flushed_lsn`), reserve `next_segment_id` past every restored segment ID
@@ -20393,7 +20467,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            db.merkle.purge_pending()
+            db.merkle.needs_reclaim()
         };
         let reclaim = if !pending {
             "not_needed"
@@ -24294,7 +24368,7 @@ impl TrajectDb {
                             }
                             *dirty = true;
                         }
-                        if db.merkle.has_erased_payloads() {
+                        if db.merkle.needs_reference_tracking() {
                             db.reference_span(&sp);
                         }
                         db.span_memtable.insert_one(sp, lsn, wal_bin.len());
@@ -24421,7 +24495,7 @@ impl TrajectDb {
                         // stores the entry's leader timestamp, as the HTTP media writes do.
                         db.eval_lsm
                             .put_media_track_at_version(&mt, replicated_media_version())?;
-                        if db.merkle.has_erased_payloads() {
+                        if db.merkle.needs_reference_tracking() {
                             db.reference_track(&mt);
                         }
                         applied += 1;
@@ -24757,7 +24831,7 @@ impl TrajectDb {
                     if let Ok(f) = SensorFrame::decode_bin(&entry.payload) {
                         db.wal.append(WalRecordType::SensorFrame, &entry.payload)?;
                         db.eval_lsm.put_sensor_frame(&f)?;
-                        if db.merkle.has_erased_payloads() {
+                        if db.merkle.needs_reference_tracking() {
                             for hash in f.modal_blob_refs.values() {
                                 db.merkle.reference_payload(hash);
                             }
@@ -25111,6 +25185,7 @@ impl TrajectDb {
                 }
             }
             stage_pitr_edge_chunk_owners(&src, &stage)?;
+            MerkleDagStore::stage_lww_reclaim_journals(&src, &stage)?;
             if pitr_base_lsn.is_some() {
                 let base_root = src.join("pitr_base");
                 for subdir in ["segments", "eval_lsm", LWW_TOMBSTONE_DIR] {
@@ -30083,22 +30158,28 @@ impl TrajectDb {
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
         let no_pinned_before = self.branches.pinned_segment_refcounts().is_empty();
-        let (segs_compacted, fully_reconciled) = if no_pinned_before {
-            let report = db
+        let (segs_compacted, fully_reconciled, superseded_refs) = if no_pinned_before {
+            let (report, superseded_refs) = db
                 .columnar
-                .compact_tenant_partitioned_with_report_and_barriers(target_rows, &barriers)?;
-            (report.compacted, report.fully_reconciled)
+                .compact_tenant_partitioned_with_reclaim_and_barriers(target_rows, &barriers)?;
+            (report.compacted, report.fully_reconciled, superseded_refs)
         } else {
             let merkle_handle = db.merkle.read_handle();
-            let compacted = compact_local_tenant_partitioned_unpinned_with_barriers(
-                &mut db.columnar,
-                Some(&merkle_handle),
-                target_rows,
-                |seg_id| self.branches.is_segment_pinned(seg_id),
-                &barriers,
-            )?;
-            (compacted, false)
+            let (compacted, superseded_refs) =
+                compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers(
+                    &mut db.columnar,
+                    Some(&merkle_handle),
+                    target_rows,
+                    |seg_id| self.branches.is_segment_pinned(seg_id),
+                    &barriers,
+                )?;
+            (compacted, false, superseded_refs)
         };
+        if !superseded_refs.is_empty()
+            && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
+        {
+            eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
+        }
         if segs_compacted > 0 {
             let post_tp_seg_ids: HashSet<u64> = db
                 .columnar
@@ -30183,12 +30264,17 @@ impl TrajectDb {
             .map(|s| s.zonemap.segment_id)
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
-        let report = db
+        let (report, superseded_refs) = db
             .columnar
-            .compact_tenant_partitioned_with_report_and_barriers(
+            .compact_tenant_partitioned_with_reclaim_and_barriers(
                 LWW_FULL_RECONCILE_TARGET_ROWS,
                 &barriers,
             )?;
+        if !superseded_refs.is_empty()
+            && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
+        {
+            eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
+        }
         if report.compacted > 0 {
             // Carry `.tivf` coverage over to the rewritten segments (`TRA-79`), under the same
             // flush gate + `inner.write()` -> `indexes.write()` order as `compact_tenant_partitioned`.
@@ -32305,6 +32391,7 @@ impl TrajectDb {
             in_memtable: bool,
             local_seg_rows: Vec<(u64, u32)>,
             cold_seg_ids: HashSet<u64>,
+            existing_refs: Vec<(u64, Vec<Hash256>)>,
             stored_stamp: Option<crate::cluster::geo_replication::LwwStamp>,
         }
 
@@ -32360,6 +32447,7 @@ impl TrajectDb {
                             in_memtable: false,
                             local_seg_rows: Vec::new(),
                             cold_seg_ids: HashSet::new(),
+                            existing_refs: Vec::new(),
                             stored_stamp: None,
                         },
                     );
@@ -32375,6 +32463,7 @@ impl TrajectDb {
                                 in_memtable: false,
                                 local_seg_rows: Vec::new(),
                                 cold_seg_ids: HashSet::new(),
+                                existing_refs: Vec::new(),
                                 stored_stamp: None,
                             },
                         );
@@ -32404,9 +32493,14 @@ impl TrajectDb {
                         in_memtable: false,
                         local_seg_rows: Vec::new(),
                         cold_seg_ids: HashSet::new(),
+                        existing_refs: Vec::new(),
                         stored_stamp: None,
                     });
                     entry.in_memtable = true;
+                    let refs = crate::storage::merkle_dag::span_merkle_refs(sp);
+                    if !refs.is_empty() {
+                        entry.existing_refs.push((e_ver, refs));
+                    }
                     if e_ver > entry.max_ver {
                         entry.max_ver = e_ver;
                         entry.is_tombstoned_only = e_del;
@@ -32504,8 +32598,15 @@ impl TrajectDb {
                     in_memtable: false,
                     local_seg_rows: Vec::new(),
                     cold_seg_ids: HashSet::new(),
+                    existing_refs: Vec::new(),
                     stored_stamp: None,
                 });
+                if !is_cold {
+                    let refs = crate::storage::merkle_dag::span_merkle_refs(&sp);
+                    if !refs.is_empty() {
+                        entry.existing_refs.push((e_ver, refs));
+                    }
+                }
                 if e_ver > entry.max_ver {
                     entry.max_ver = e_ver;
                     entry.is_tombstoned_only = e_del;
@@ -32537,6 +32638,7 @@ impl TrajectDb {
         let mut cold_delete_keys: HashMap<u64, HashSet<SpanLwwKey>> = HashMap::new();
         let mut memtable_live_update_keys: HashMap<SpanLwwKey, u64> = HashMap::new();
         let mut memtable_tombstone_keys: HashMap<SpanLwwKey, u64> = HashMap::new();
+        let mut superseded_merkle_refs: Vec<Hash256> = Vec::new();
         let mut applied_tombstone_count = 0usize;
         let mut applied_versions: Vec<(SpanLwwKey, u64)> = Vec::new();
 
@@ -32621,6 +32723,11 @@ impl TrajectDb {
                         for &seg_id in &ex.cold_seg_ids {
                             cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
                         }
+                        for (old_ver, refs) in &ex.existing_refs {
+                            if *old_ver <= in_ver {
+                                superseded_merkle_refs.extend_from_slice(refs);
+                            }
+                        }
                     } else if in_ver > ex.max_ver || force_override {
                         // Strictly newer live update (or resurrection over an older tombstone).
                         applied_versions.push((key.clone(), in_ver));
@@ -32634,6 +32741,11 @@ impl TrajectDb {
                         }
                         for &seg_id in &ex.cold_seg_ids {
                             cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
+                        }
+                        for (old_ver, refs) in &ex.existing_refs {
+                            if *old_ver < in_ver || force_override {
+                                superseded_merkle_refs.extend_from_slice(refs);
+                            }
                         }
                     }
                     // Otherwise (`in_ver <= ex.max_ver` and `!in_del`): idempotent duplicate or stale update -> skip!
@@ -32817,6 +32929,9 @@ impl TrajectDb {
                                             .or_default()
                                             .insert(lww_k);
                                     } else {
+                                        superseded_merkle_refs.extend(
+                                            crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                        );
                                         local_tdv_deletes
                                             .entry(seg_id)
                                             .or_default()
@@ -32844,6 +32959,9 @@ impl TrajectDb {
                                                 .or_default()
                                                 .insert(lww_k);
                                         } else {
+                                            superseded_merkle_refs.extend(
+                                                crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                            );
                                             local_tdv_deletes
                                                 .entry(seg_id)
                                                 .or_default()
@@ -33213,6 +33331,11 @@ impl TrajectDb {
                     db.lww_tombstones
                         .advance_floor_lsn(tomb_lsn, tomb_kr.as_ref())?;
                 }
+            }
+            if !superseded_merkle_refs.is_empty()
+                && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_merkle_refs)
+            {
+                eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
             }
 
             let mut need_indexer_sync = false;

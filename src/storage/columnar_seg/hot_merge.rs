@@ -22,6 +22,7 @@ pub(crate) struct HotMergeOutput {
     pub inputs: Vec<Arc<ColumnarSegment>>,
     pub segments: Vec<ColumnarSegment>,
     pub reclaimed_from: HashMap<u64, u64>,
+    pub superseded_refs: Vec<crate::model::ids::Hash256>,
     row_sources: Vec<Vec<(u64, u32)>>,
     pub dropped_tombstones: usize,
 }
@@ -188,6 +189,7 @@ impl HotMergePlan {
                 .collect(),
             segments: Vec::new(),
             reclaimed_from: HashMap::new(),
+            superseded_refs: Vec::new(),
             row_sources: Vec::new(),
             dropped_tombstones: 0,
         };
@@ -254,7 +256,14 @@ impl HotMergePlan {
                         std::collections::hash_map::Entry::Occupied(mut o) => {
                             let cur = o.get();
                             if lww_winner_replaces(cur.ver, cur.deleted, cur.rank, ver, del, rank) {
-                                o.insert(candidate);
+                                let replaced = o.insert(candidate);
+                                output.superseded_refs.extend(
+                                    crate::storage::merkle_dag::span_merkle_refs(&replaced.span),
+                                );
+                            } else {
+                                output.superseded_refs.extend(
+                                    crate::storage::merkle_dag::span_merkle_refs(&candidate.span),
+                                );
                             }
                         }
                     }
@@ -267,6 +276,9 @@ impl HotMergePlan {
             let mut entries: Vec<(Span, (u64, u32))> = Vec::with_capacity(merged.len());
             for row in merged.into_values() {
                 if row.deleted {
+                    output.superseded_refs.extend(
+                        crate::storage::merkle_dag::span_merkle_refs(&row.span),
+                    );
                     if retain_tombstones {
                         entries.push((row.span.compact_tombstone_copy(), row.source));
                     } else {

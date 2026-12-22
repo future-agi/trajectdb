@@ -1544,6 +1544,91 @@ pub(crate) fn visit_wal_segments_above(
     Ok(())
 }
 
+/// Snapshot `(segment_id, is_archive, path, synced_byte_len)` across `wal/` and `wal_archive/`,
+/// deduplicated by segment ID with active `wal/` taking priority. Intended to be captured under
+/// the engine write lock after `wal.sync()` so off-lock readers decode a consistent prefix.
+pub(crate) fn snapshot_wal_segments(data_dir: &Path) -> Result<Vec<(u64, bool, PathBuf, u64)>> {
+    let mut paths: Vec<(u64, bool, PathBuf)> = Vec::new();
+    for (sub, is_archive) in [("wal", false), ("wal_archive", true)] {
+        let dir = data_dir.join(sub);
+        if dir.exists() {
+            paths.extend(
+                list_wal_segments(&dir)?
+                    .into_iter()
+                    .map(|(id, path)| (id, is_archive, path)),
+            );
+        }
+    }
+    paths.sort_by_key(|(id, is_archive, _)| (*id, *is_archive));
+    paths.dedup_by_key(|(id, _, _)| *id);
+    let mut out = Vec::with_capacity(paths.len());
+    for (id, is_archive, path) in paths {
+        let len = match fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        out.push((id, is_archive, path, len));
+    }
+    Ok(out)
+}
+
+/// Visit the entries of a previously snapshotted `wal/` + `wal_archive/` segment set without
+/// mutating any file. Reads at most each segment's snapshotted byte length so concurrent appends
+/// to active WAL segments never surface partial tail frames.
+pub(crate) fn visit_wal_segment_snapshot(
+    data_dir: &Path,
+    snapshot: &[(u64, bool, PathBuf, u64)],
+    key_ring: Option<&KeyRing>,
+    mut visit: impl FnMut(Vec<WalEntry>) -> Result<()>,
+) -> Result<()> {
+    let first_active = snapshot
+        .iter()
+        .find(|(_, is_archive, _, _)| !is_archive)
+        .map(|(id, _, _, _)| *id);
+    let mut saw_encrypted = false;
+    for &(id, is_archive, ref path, snap_len) in snapshot {
+        if snap_len < FILE_HEADER_LEN as u64 {
+            continue;
+        }
+        let resolved = if path.try_exists()? {
+            path.clone()
+        } else if !is_archive
+            && let Some(fname) = path.file_name()
+            && data_dir.join("wal_archive").join(fname).try_exists()?
+        {
+            data_dir.join("wal_archive").join(fname)
+        } else {
+            // Segment was concurrently pruned from `wal_archive/`.
+            continue;
+        };
+        let (_, encrypted) = scan_segment_max_lsn_and_encryption(&resolved);
+        let after_encrypted = saw_encrypted;
+        saw_encrypted |= encrypted;
+        let policy = if key_ring.is_some()
+            && !after_encrypted
+            && first_active.is_none_or(|active| id < active)
+        {
+            PlaintextPolicy::AllowWholePlaintextSegment
+        } else {
+            PlaintextPolicy::RejectWithKeyRing
+        };
+        match read_segment_prefix_with_keyring_and_policy(
+            &resolved,
+            Some(snap_len),
+            false,
+            key_ring,
+            None,
+            policy,
+        ) {
+            Ok((entries, _, _)) => visit(entries)?,
+            Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// A torn body can contain many overlapping candidate frame lengths. Once direct
 /// checksum work exceeds a linear budget, index prefix CRCs every 256 bytes so
 /// even repetitive payloads do not trigger quadratic hashing during recovery.
@@ -1680,10 +1765,35 @@ fn read_segment_with_keyring_and_policy(
     stop_at: Option<u64>,
     plaintext_policy: PlaintextPolicy,
 ) -> Result<(Vec<WalEntry>, u64, bool)> {
+    read_segment_prefix_with_keyring_and_policy(
+        path,
+        None,
+        repair_tail,
+        key_ring,
+        stop_at,
+        plaintext_policy,
+    )
+}
+
+fn read_segment_prefix_with_keyring_and_policy(
+    path: &Path,
+    max_bytes: Option<u64>,
+    repair_tail: bool,
+    key_ring: Option<&KeyRing>,
+    stop_at: Option<u64>,
+    plaintext_policy: PlaintextPolicy,
+) -> Result<(Vec<WalEntry>, u64, bool)> {
     let mut raw = Vec::new();
     {
         let mut f = File::open(path)?;
-        f.read_to_end(&mut raw)?;
+        match max_bytes {
+            Some(cap) => {
+                f.take(cap).read_to_end(&mut raw)?;
+            }
+            None => {
+                f.read_to_end(&mut raw)?;
+            }
+        }
     }
     if raw.len() < FILE_HEADER_LEN {
         if repair_tail {

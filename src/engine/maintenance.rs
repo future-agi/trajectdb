@@ -111,7 +111,13 @@ impl TrajectDb {
                 .iter()
                 .map(|s| s.zonemap.segment_id)
                 .collect();
+            let superseded_refs = std::mem::take(&mut output.superseded_refs);
             output.commit(&mut db.columnar)?;
+            if !superseded_refs.is_empty()
+                && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
+            {
+                eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
+            }
             propagate_ivf_coverage_across_compaction(&db, &retired_ids, &new_ids);
             for seg in &output.inputs {
                 db.tier_manager.records.remove(&seg.zonemap.segment_id);
@@ -481,6 +487,13 @@ impl TrajectDb {
     // the local integrity scrub in `verify_integrity_cancellable`.
     pub(super) fn pause_maintenance(&self, phase: &'static str) {
         tests::pause(self.instance_id, phase);
+    }
+
+    pub(super) fn maintenance_hook(
+        &self,
+        phase: &'static str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        tests::hook(self, phase)
     }
 }
 
