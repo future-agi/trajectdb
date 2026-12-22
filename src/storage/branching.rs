@@ -2522,7 +2522,7 @@ impl BranchCatalog {
             )));
         }
 
-        // Resolve parent strictly within `parent_tenant_id` (zero cross-tenant leakage!).
+        // Resolve parent strictly within `parent_tenant_id` for strict tenant isolation.
         let parent_name = parent.unwrap_or(MAIN_BRANCH);
         let parent_snapshot: Option<BranchMeta> = if parent_name == MAIN_BRANCH {
             g.main_overlays.get(parent_tenant_id).cloned()

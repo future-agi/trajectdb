@@ -846,7 +846,7 @@ fn wan_geo_custom_oidc_tenant_column_enforces_strict_residency() {
         .spawn_background_replicator(Duration::from_millis(20))
         .unwrap();
 
-    // 1. Smuggling attempt: unregistered `project_id` + STRICT tenant in custom OIDC column.
+    // 1. Mismatched provenance: unregistered `project_id` + STRICT tenant in custom OIDC column.
     let mut smuggled = make_span(Some("unregistered-decoy"), "smuggled_oidc_strict", 1);
     smuggled
         .attributes

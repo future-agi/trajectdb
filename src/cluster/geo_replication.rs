@@ -6556,7 +6556,7 @@ impl WanReplicationStream {
     /// Side-effect-free replication residency decision for one outbound record.
     /// Standard tenant attributes (`project_id | tenant_id | org_id | workspace_id`) are always
     /// authoritative for `rec.tenant_id` (matching v1.12.0). A configured custom OIDC column is
-    /// additionally checked for explicit policy denials so neither direction can bypass a
+    /// additionally checked for explicit policy denials so both directions always enforce a
     /// sovereign pin, while an unregistered custom column never strips an already-authorized
     /// registered standard tenant after an OIDC configuration change.
     fn check_record_replication_decision(
@@ -8494,7 +8494,7 @@ impl WanReplicationStream {
 
                 // Verify SpanUpsert carries a single unambiguous standard tenant matching
                 // `rec.tenant_id` (matching v1.12.0). Custom OIDC tenant columns are additionally
-                // checked for explicit policy denials so neither direction can bypass a sovereign
+                // checked for explicit policy denials so both directions always enforce a sovereign
                 // pin, while an unregistered or non-tenant value in the receiver's node-local
                 // OIDC column never silently drops an allowed record from a v1.12.0 or
                 // differently configured sender.

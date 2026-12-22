@@ -10339,7 +10339,7 @@ pub(crate) struct ExtractedHttpLwwSpans {
 ///
 /// Fails closed with `Err(...)` if a targeted ClickHouse/REST/edge-sync span insert has an invalid
 /// `Content-Encoding`, non-UTF-8 text, malformed Native/JSONEachRow/JSON payload, or invalid
-/// span/scope, so malformed writes can never bypass the Multi-Raft level-1 equal-version gate.
+/// span/scope, so malformed writes always enforce the Multi-Raft level-1 equal-version gate.
 pub(crate) fn extract_http_lww_spans_for_raft_propose(
     db: &TrajectDb,
     req: &HttpRequest,

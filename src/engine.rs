@@ -14253,7 +14253,7 @@ impl TrajectDb {
         };
         if !already_lww_reconciled {
             // Clear transient internal hint on non-LWW incoming spans so external callers can
-            // never spoof equal-version cost-filter retraction; only `ambiguous_eqver_view_indices`
+            // never override equal-version cost-filter retraction; only `ambiguous_eqver_view_indices`
             // (below) may set it for non-LWW paths.
             for sp in &mut prepared_spans {
                 sp.replaced_eqver_ambiguous_cost = false;

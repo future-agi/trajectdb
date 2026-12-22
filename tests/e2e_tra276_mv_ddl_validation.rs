@@ -777,7 +777,7 @@ fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_nam
     );
     assert!(err_day.to_string().contains("ev_day_mv"), "{err_day}");
 
-    // 3. Migration runner must enforce the same RENAME COLUMN guard (never bypass via
+    // 3. Migration runner must enforce the same RENAME COLUMN guard (always validate under
     //    `in_replicated_apply()`).
     let mig_dir = dir.0.join("migs_rename_guard");
     fs::create_dir_all(&mig_dir).unwrap();

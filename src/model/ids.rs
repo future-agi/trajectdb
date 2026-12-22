@@ -25,7 +25,7 @@ pub const ATTR_RAW_PARENT_SPAN_ID: &str = "__trajectdb_raw_parent_span_id";
 pub const ATTR_RLS_TENANT_SCOPE: &str = "__trajectdb_rls_scope";
 /// Internal attribute key stamped on WAN-received extended-tenant spans so receiver-initiated
 /// erasures preserve the original WAN tenant and column even when the receiving region has a
-/// different or unset OIDC `tenant_rls_column`. Clients can NEVER set or spoof this key; it is
+/// different or unset OIDC `tenant_rls_column`. Clients can NEVER set or override this key; it is
 /// stripped/rejected on client JSON/OTLP/ClickHouse ingest and coordinator span writes,
 /// preserved across trusted internal replication/rebalance/shard export-import hops, and hidden
 /// from public JSON.

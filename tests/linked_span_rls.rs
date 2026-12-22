@@ -941,7 +941,7 @@ fn tenant_owner_can_read_own_aggregated_snapshot_mv_while_other_tenants_fail_clo
         vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]]
     );
 
-    // Another tenant granted access still cannot bypass RLS on an aggregated snapshot MV.
+    // Another tenant granted access still always enforces RLS on an aggregated snapshot MV.
     db.query("GRANT SELECT ON my_models TO tenant_b")?;
     let err_b = db
         .query_as_role("SELECT model, cnt FROM my_models", Some("tenant_b"))
