@@ -5599,27 +5599,101 @@ fn built_in_catalog_tables() -> Vec<BuiltInCatalogTable> {
     ]
 }
 
+const MAX_TYPE_NESTING: usize = 16;
+
 /// Canonical PostgreSQL `(data_type, udt_name, oid)` mapping for TrajectDB SQL & ClickHouse types.
 fn ch_or_sql_type_to_pg(raw_dtype: &str) -> (&'static str, &'static str, u32) {
     let mut s = raw_dtype.trim();
-    // Unwrap ClickHouse `Nullable(...)` / `LowCardinality(...)` wrappers
-    loop {
-        if let Some(inner) = strip_ci_wrapper(s, "Nullable") {
+    let mut array_depth = 0usize;
+    let mut steps = 0usize;
+    // Iteratively peel `Nullable(...)`, `LowCardinality(...)`, `Array(...)`, and trailing `[]`
+    // within a fixed nesting bound without lowercasing on every peel step.
+    while steps < MAX_TYPE_NESTING {
+        if let Some(inner) = strip_ci_wrapper(s, "Nullable")
+            .or_else(|| strip_ci_wrapper(s, "LowCardinality"))
+        {
             s = inner.trim();
-        } else if let Some(inner) = strip_ci_wrapper(s, "LowCardinality") {
+            steps += 1;
+        } else if let Some(inner) = strip_ci_wrapper(s, "Array")
+            .or_else(|| s.strip_suffix("[]"))
+        {
             s = inner.trim();
+            array_depth += 1;
+            steps += 1;
         } else {
             break;
         }
     }
-    // Preserve distinction between ClickHouse `Int8` (8-bit signed) and PostgreSQL `int8` (64-bit bigint)
-    if s == "Int8" {
-        return ("smallint", "int2", OID_INT2);
+    if array_depth > 1 {
+        return ("ARRAY", "_text", OID_TEXT_ARRAY);
     }
-    let low = s.to_ascii_lowercase();
-    if let Some(inner) = strip_ci_wrapper(s, "Array").or_else(|| low.strip_suffix("[]").map(|x| x.trim())) {
-        let (_, _, elem_oid) = ch_or_sql_type_to_pg(inner);
-        return match elem_oid {
+    if steps == MAX_TYPE_NESTING
+        && (strip_ci_wrapper(s, "Nullable").is_some()
+            || strip_ci_wrapper(s, "LowCardinality").is_some()
+            || strip_ci_wrapper(s, "Array").is_some()
+            || s.ends_with("[]"))
+    {
+        return if array_depth > 0 {
+            ("ARRAY", "_text", OID_TEXT_ARRAY)
+        } else {
+            ("text", "text", OID_TEXT)
+        };
+    }
+    // Preserve distinction between ClickHouse `Int8` (8-bit signed) and PostgreSQL `int8` (64-bit bigint)
+    let scalar = if s == "Int8" {
+        ("smallint", "int2", OID_INT2)
+    } else {
+        let low = s.to_ascii_lowercase();
+        if low.starts_with("decimal") || low.starts_with("numeric") {
+            ("numeric", "numeric", OID_NUMERIC)
+        } else if low.starts_with("datetime64")
+            || low.starts_with("datetime(")
+            || low == "datetime"
+            || low == "timestamptz"
+            || low == "timestamp with time zone"
+        {
+            ("timestamp with time zone", "timestamptz", OID_TIMESTAMPTZ)
+        } else if low == "timestamp" || low == "timestamp without time zone" {
+            ("timestamp without time zone", "timestamp", OID_TIMESTAMP)
+        } else if low.starts_with("fixedstring(")
+            || low == "bpchar"
+            || low == "char"
+            || low == "character"
+        {
+            ("character", "bpchar", OID_BPCHAR)
+        } else if low.starts_with("varchar(") || low == "varchar" || low == "character varying" {
+            ("character varying", "varchar", OID_VARCHAR)
+        } else if low.starts_with("map(")
+            || low.starts_with("json")
+            || low == "dynamic"
+            || low.starts_with("object(")
+        {
+            ("jsonb", "jsonb", OID_JSONB)
+        } else {
+            match low.as_str() {
+                "int16" | "smallint" | "int2" => ("smallint", "int2", OID_INT2),
+                "int32" | "integer" | "int4" | "uint8" | "uint16" => ("integer", "int4", OID_INT4),
+                "int64" | "bigint" | "int8" | "int" | "uint32" | "uint64" | "int128"
+                | "uint128" => ("bigint", "int8", OID_INT8),
+                "float32" | "real" | "float4" => ("real", "float4", OID_FLOAT4),
+                "float64" | "double precision" | "double" | "float8" | "float" => {
+                    ("double precision", "float8", OID_FLOAT8)
+                }
+                "boolean" | "bool" => ("boolean", "bool", OID_BOOL),
+                "uuid" => ("uuid", "uuid", OID_UUID),
+                "date" | "date32" => ("date", "date", OID_DATE),
+                "time" | "time without time zone" => ("time without time zone", "time", OID_TIME),
+                "interval" => ("interval", "interval", OID_INTERVAL),
+                "bytea" => ("bytea", "bytea", OID_BYTEA),
+                "oid" => ("oid", "oid", OID_OID),
+                "name" => ("name", "name", OID_NAME),
+                "regclass" => ("regclass", "regclass", OID_REGCLASS),
+                _ => ("text", "text", OID_TEXT),
+            }
+        }
+    };
+    if array_depth == 1 {
+        match scalar.2 {
             OID_BOOL => ("ARRAY", "_bool", OID_BOOL_ARRAY),
             OID_INT2 => ("ARRAY", "_int2", OID_INT2_ARRAY),
             OID_INT4 => ("ARRAY", "_int4", OID_INT4_ARRAY),
@@ -5631,51 +5705,9 @@ fn ch_or_sql_type_to_pg(raw_dtype: &str) -> (&'static str, &'static str, u32) {
             OID_UUID => ("ARRAY", "_uuid", OID_UUID_ARRAY),
             OID_JSONB => ("ARRAY", "_jsonb", OID_JSONB_ARRAY),
             _ => ("ARRAY", "_text", OID_TEXT_ARRAY),
-        };
-    }
-    if low.starts_with("decimal") || low.starts_with("numeric") {
-        return ("numeric", "numeric", OID_NUMERIC);
-    }
-    if low.starts_with("datetime64")
-        || low.starts_with("datetime(")
-        || low == "datetime"
-        || low == "timestamptz"
-        || low == "timestamp with time zone"
-    {
-        return ("timestamp with time zone", "timestamptz", OID_TIMESTAMPTZ);
-    }
-    if low == "timestamp" || low == "timestamp without time zone" {
-        return ("timestamp without time zone", "timestamp", OID_TIMESTAMP);
-    }
-    if low.starts_with("fixedstring(") || low == "bpchar" || low == "char" || low == "character" {
-        return ("character", "bpchar", OID_BPCHAR);
-    }
-    if low.starts_with("varchar(") || low == "varchar" || low == "character varying" {
-        return ("character varying", "varchar", OID_VARCHAR);
-    }
-    if low.starts_with("map(") || low.starts_with("json") || low == "dynamic" || low.starts_with("object(") {
-        return ("jsonb", "jsonb", OID_JSONB);
-    }
-    match low.as_str() {
-        "int16" | "smallint" | "int2" => ("smallint", "int2", OID_INT2),
-        "int32" | "integer" | "int4" | "uint8" | "uint16" => ("integer", "int4", OID_INT4),
-        "int64" | "bigint" | "int8" | "int" | "uint32" | "uint64" | "int128" | "uint128" => {
-            ("bigint", "int8", OID_INT8)
         }
-        "float32" | "real" | "float4" => ("real", "float4", OID_FLOAT4),
-        "float64" | "double precision" | "double" | "float8" | "float" => {
-            ("double precision", "float8", OID_FLOAT8)
-        }
-        "boolean" | "bool" => ("boolean", "bool", OID_BOOL),
-        "uuid" => ("uuid", "uuid", OID_UUID),
-        "date" | "date32" => ("date", "date", OID_DATE),
-        "time" | "time without time zone" => ("time without time zone", "time", OID_TIME),
-        "interval" => ("interval", "interval", OID_INTERVAL),
-        "bytea" => ("bytea", "bytea", OID_BYTEA),
-        "oid" => ("oid", "oid", OID_OID),
-        "name" => ("name", "name", OID_NAME),
-        "regclass" => ("regclass", "regclass", OID_REGCLASS),
-        _ => ("text", "text", OID_TEXT),
+    } else {
+        scalar
     }
 }
 
@@ -6559,8 +6591,12 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     out
 }
 
+const MAX_OUTER_PAREN_LAYERS: usize = 64;
+const MAX_PG_TYPE_CAST_CHAIN: usize = 16;
+const MAX_CATALOG_EXPR_DEPTH: usize = 32;
+
 fn strip_outer_parens(mut s: &str) -> &str {
-    loop {
+    for _ in 0..MAX_OUTER_PAREN_LAYERS {
         let t = s.trim();
         if t.starts_with('(') && t.ends_with(')') {
             let mut depth = 0i32;
@@ -6576,13 +6612,14 @@ fn strip_outer_parens(mut s: &str) -> &str {
                     }
                 }
             }
-            if wraps_all {
+            if wraps_all && depth == 0 {
                 s = &t[1..t.len() - 1];
                 continue;
             }
         }
         return t;
     }
+    s.trim()
 }
 
 fn normalize_catalog_ident(raw: &str) -> String {
@@ -6598,7 +6635,7 @@ fn strip_pg_type_cast(raw: &str) -> (&str, Option<&str>) {
     // Strip trailing PostgreSQL `::type` casts outside quotes/parens (e.g. `c.oid::int4`, `'r'::"char"`)
     let mut s = raw.trim();
     let mut last_cast: Option<&str> = None;
-    loop {
+    for _ in 0..MAX_PG_TYPE_CAST_CHAIN {
         let bytes = s.as_bytes();
         let mut depth = 0usize;
         let mut in_sq = false;
@@ -6928,7 +6965,11 @@ fn eval_catalog_where_tri(
     columns: &[String],
     row: &[JsonValue],
     clause_raw: &str,
+    depth: usize,
 ) -> Option<bool> {
+    if depth >= MAX_CATALOG_EXPR_DEPTH {
+        return None;
+    }
     let clause = strip_outer_parens(clause_raw);
     if clause.is_empty() {
         return Some(true);
@@ -6939,7 +6980,7 @@ fn eval_catalog_where_tri(
     if or_parts.len() > 1 {
         let mut saw_none = false;
         for part in &or_parts {
-            match eval_catalog_where_tri(columns, row, part) {
+            match eval_catalog_where_tri(columns, row, part, depth + 1) {
                 Some(true) => return Some(true),
                 Some(false) => {}
                 None => saw_none = true,
@@ -6953,7 +6994,7 @@ fn eval_catalog_where_tri(
     if and_parts.len() > 1 {
         let mut saw_true = false;
         for part in &and_parts {
-            match eval_catalog_where_tri(columns, row, part) {
+            match eval_catalog_where_tri(columns, row, part, depth + 1) {
                 Some(false) => return Some(false),
                 Some(true) => saw_true = true,
                 None => {}
@@ -6971,7 +7012,7 @@ fn eval_catalog_where_tri(
             .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
     {
         let inner = clause[3..].trim();
-        return eval_catalog_where_tri(columns, row, inner).map(|b| !b);
+        return eval_catalog_where_tri(columns, row, inner, depth + 1).map(|b| !b);
     }
 
     // 4. Visibility / privilege helper predicates (`pg_table_is_visible(...)`, etc.)
@@ -7163,7 +7204,7 @@ fn catalog_row_matches_predicate(
     row: &[JsonValue],
     where_clause: &str,
 ) -> bool {
-    eval_catalog_where_tri(columns, row, where_clause).unwrap_or(true)
+    eval_catalog_where_tri(columns, row, where_clause, 0).unwrap_or(true)
 }
 
 #[test]
@@ -7433,7 +7474,11 @@ fn compile_catalog_proj_expr(
     raw_expr: &str,
     columns: &[String],
     col_oids: &[u32],
+    depth: usize,
 ) -> (CatalogProjExpr, String, u32) {
+    if depth >= MAX_CATALOG_EXPR_DEPTH {
+        return (CatalogProjExpr::NullFallback, "?column?".into(), OID_TEXT);
+    }
     let (expr_part, alias_opt) = split_select_item_alias(raw_expr);
     let (expr_nc, cast_opt) = strip_pg_type_cast(expr_part);
     let cast_oid = cast_opt.map(pg_cast_type_to_oid);
@@ -7497,7 +7542,7 @@ fn compile_catalog_proj_expr(
         let mut compiled = Vec::with_capacity(sub_items.len());
         let mut first_oid = OID_TEXT;
         for (i, sub) in sub_items.iter().enumerate() {
-            let (ce, _, oid) = compile_catalog_proj_expr(sub, columns, col_oids);
+            let (ce, _, oid) = compile_catalog_proj_expr(sub, columns, col_oids, depth + 1);
             if i == 0 {
                 first_oid = oid;
             }
@@ -7592,7 +7637,11 @@ fn eval_catalog_proj_expr(
     columns: &[String],
     row: &[JsonValue],
     session_user: &str,
+    depth: usize,
 ) -> JsonValue {
+    if depth >= MAX_CATALOG_EXPR_DEPTH {
+        return JsonValue::Null;
+    }
     match proj {
         CatalogProjExpr::Column(idx, cast_oid) => {
             let v = row[*idx].clone();
@@ -7624,7 +7673,7 @@ fn eval_catalog_proj_expr(
         CatalogProjExpr::Literal(v) => v.clone(),
         CatalogProjExpr::Coalesce(subs) => {
             for sub in subs {
-                let val = eval_catalog_proj_expr(sub, columns, row, session_user);
+                let val = eval_catalog_proj_expr(sub, columns, row, session_user, depth + 1);
                 if !matches!(val, JsonValue::Null) {
                     return val;
                 }
@@ -7685,7 +7734,7 @@ fn filter_and_project_catalog(
                 // Handle single `SELECT COUNT(*)` cleanly even when `rows` is empty!
                 if items.len() == 1 {
                     let (ce, cname, coid) =
-                        compile_catalog_proj_expr(&items[0], &columns, &col_oids);
+                        compile_catalog_proj_expr(&items[0], &columns, &col_oids, 0);
                     if matches!(ce, CatalogProjExpr::CountStar) {
                         return PgExecOutcome::Rows {
                             columns: vec![cname],
@@ -7708,7 +7757,7 @@ fn filter_and_project_catalog(
                         }
                     } else {
                         let (ce, cname, coid) =
-                            compile_catalog_proj_expr(it, &columns, &col_oids);
+                            compile_catalog_proj_expr(it, &columns, &col_oids, 0);
                         proj_exprs.push(ce);
                         out_cols.push(cname);
                         out_oids.push(coid);
@@ -7719,7 +7768,7 @@ fn filter_and_project_catalog(
                     .map(|r| {
                         proj_exprs
                             .iter()
-                            .map(|pe| eval_catalog_proj_expr(pe, &columns, r, session_user))
+                            .map(|pe| eval_catalog_proj_expr(pe, &columns, r, session_user, 0))
                             .collect()
                     })
                     .collect();
@@ -13113,4 +13162,92 @@ fn infer_result_types_checks_all_rows_for_int8_float_compatibility() {
         "all-integral float rows within Int64 range should keep INT8"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pgwire_catalog_type_and_expr_depth_and_iteration_bounds() {
+    let start = std::time::Instant::now();
+
+    // 1. Deeply nested array type notation (`text[][][]...` and `Array(Array(...))`)
+    let deep_brackets = format!("text{}", "[]".repeat(10_000));
+    assert_eq!(
+        ch_or_sql_type_to_pg(&deep_brackets),
+        ("ARRAY", "_text", OID_TEXT_ARRAY)
+    );
+    let deep_arrays = format!("{}int4{}", "Array(".repeat(1_000), ")".repeat(1_000));
+    assert_eq!(
+        ch_or_sql_type_to_pg(&deep_arrays),
+        ("ARRAY", "_text", OID_TEXT_ARRAY)
+    );
+    assert_eq!(
+        ch_or_sql_type_to_pg("Array(Nullable(Int32))"),
+        ("ARRAY", "_int4", OID_INT4_ARRAY)
+    );
+    assert_eq!(
+        ch_or_sql_type_to_pg("Nullable(LowCardinality(Int8))"),
+        ("smallint", "int2", OID_INT2)
+    );
+
+    // 2. Chained `::int4` type casts stay bounded in linear time.
+    let deep_casts = format!("1{}", "::int4".repeat(5_000));
+    let (stripped_expr, last_cast) = strip_pg_type_cast(&deep_casts);
+    assert_eq!(last_cast, Some("int4"));
+    assert!(stripped_expr.len() < deep_casts.len());
+    assert_eq!(strip_pg_type_cast("1::text::int4"), ("1", Some("int4")));
+
+    // 3. Deeply nested `NOT ` predicates hit MAX_CATALOG_EXPR_DEPTH cleanly.
+    let cols = vec!["relname".to_string()];
+    let oids = vec![OID_TEXT];
+    let row = vec![JsonValue::String("spans".to_string())];
+    let deep_not = format!("{}relname = 'spans'", "NOT ".repeat(1_000));
+    assert_eq!(eval_catalog_where_tri(&cols, &row, &deep_not, 0), None);
+    assert!(catalog_row_matches_predicate(&cols, &row, &deep_not));
+    assert_eq!(
+        eval_catalog_where_tri(&cols, &row, "NOT NOT relname = 'spans'", 0),
+        Some(true)
+    );
+    assert_eq!(
+        eval_catalog_where_tri(&cols, &row, "NOT relname = 'spans'", 0),
+        Some(false)
+    );
+
+    // 4. Deeply nested `COALESCE(...)` compiles and evaluates within depth bounds.
+    let deep_coalesce = format!(
+        "{}'ok'{}",
+        "COALESCE(NULL, ".repeat(200),
+        ")".repeat(200)
+    );
+    let (compiled_deep, _, _) = compile_catalog_proj_expr(&deep_coalesce, &cols, &oids, 0);
+    assert_eq!(
+        eval_catalog_proj_expr(&compiled_deep, &cols, &row, "postgres", 0),
+        JsonValue::Null
+    );
+    let mut manual_deep = CatalogProjExpr::Literal(JsonValue::String("leaf".into()));
+    for _ in 0..=MAX_CATALOG_EXPR_DEPTH {
+        manual_deep = CatalogProjExpr::Coalesce(vec![manual_deep]);
+    }
+    assert_eq!(
+        eval_catalog_proj_expr(&manual_deep, &cols, &row, "postgres", 0),
+        JsonValue::Null
+    );
+    let (compiled_shallow, _, _) =
+        compile_catalog_proj_expr("COALESCE(NULL, 'ok')", &cols, &oids, 0);
+    assert_eq!(
+        eval_catalog_proj_expr(&compiled_shallow, &cols, &row, "postgres", 0),
+        JsonValue::String("ok".into())
+    );
+
+    // 5. Deeply nested outer parentheses peel at most MAX_OUTER_PAREN_LAYERS.
+    assert_eq!(strip_outer_parens("((((1))))"), "1");
+    let deep_parens = format!("{}1{}", "(".repeat(10_000), ")".repeat(10_000));
+    let peeled = strip_outer_parens(&deep_parens);
+    assert_eq!(
+        peeled.len(),
+        deep_parens.len() - 2 * MAX_OUTER_PAREN_LAYERS
+    );
+
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "bounded PGwire type/expression checks should complete in milliseconds"
+    );
 }
