@@ -1288,9 +1288,7 @@ fn dispatch_http_route(
                     let arr: Vec<JsonValue> = spans.iter().map(|s| s.to_internal_json()).collect();
                     let mut out = BTreeMap::new();
                     out.insert("count".into(), JsonValue::Int(arr.len() as i64));
-                    if let Ok(modes) = db.spans_clear_modes()
-                        && !modes.is_empty()
-                    {
+                    if let Ok(modes) = db.spans_clear_modes() {
                         let mut mm = BTreeMap::new();
                         for (col, mode) in modes {
                             mm.insert(col, JsonValue::String(mode.as_str().into()));
@@ -4909,13 +4907,30 @@ fn handle_ingest_spans_impl(
                 if parse_query_param(&req.query, "new_span_batch").as_deref() == Some("1") {
                     db.ingest_spans_dedup(spans)
                 } else {
-                    let mode_check = match parse_query_param(&req.query, "spans_clear_modes") {
-                        Some(raw) if !raw.trim().is_empty() => {
-                            crate::engine::parse_spans_clear_modes_param(&raw)
-                                .and_then(|src_modes| db.check_rebalance_import_clear_modes(&src_modes))
-                        }
-                        _ => Ok(()),
-                    };
+                    // Gate the replicated-apply mode check on `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`
+                    // so a level-1 target group with a legacy leader cannot diverge from followers
+                    // (the coordinator also pre-checks modes before proposing the import).
+                    let mode_check =
+                        if crate::cluster::apply_level::legacy_spans_clear_epoch_active() {
+                            Ok(())
+                        } else {
+                            match parse_query_param(&req.query, "spans_clear_modes") {
+                                Some(raw)
+                                    if raw.trim()
+                                        == crate::engine::SPANS_CLEAR_MODES_LEGACY_UNKNOWN =>
+                                {
+                                    db.check_rebalance_import_clear_modes(None)
+                                }
+                                Some(raw) if !raw.trim().is_empty() => {
+                                    crate::engine::parse_spans_clear_modes_param(&raw).and_then(
+                                        |src_modes| {
+                                            db.check_rebalance_import_clear_modes(Some(&src_modes))
+                                        },
+                                    )
+                                }
+                                _ => Ok(()),
+                            }
+                        };
                     match mode_check {
                         Ok(()) => db.import_rebalanced_spans(spans),
                         Err(e) => Err(e),

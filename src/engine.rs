@@ -4037,6 +4037,59 @@ pub fn check_rebalance_spans_clear_modes_compatible(
     Ok(())
 }
 
+/// Fail-closed compatibility check that also handles mixed-binary groups where a legacy replica
+/// omits `spans_clear_modes` (`None`): if one side did not advertise `spans_clear_modes` while the
+/// other side holds any `Level2Epoch` clear history, refuse the rebalance with `Conflict` rather
+/// than silently treating missing modes as compatible.
+pub fn check_rebalance_spans_clear_modes_compatible_opt(
+    src_shard_id: Option<u32>,
+    src_modes: Option<&BTreeMap<String, SpansClearMode>>,
+    dst_shard_id: Option<u32>,
+    dst_modes: Option<&BTreeMap<String, SpansClearMode>>,
+) -> Result<()> {
+    let scope = || match (src_shard_id, dst_shard_id) {
+        (Some(s), Some(d)) => format!("from shard {s} to shard {d}"),
+        _ => "between source and target shards".to_string(),
+    };
+    match (src_modes, dst_modes) {
+        (Some(src), Some(dst)) => {
+            check_rebalance_spans_clear_modes_compatible(src_shard_id, src, dst_shard_id, dst)
+        }
+        (None, Some(dst)) => {
+            if let Some((col, _)) = dst
+                .iter()
+                .find(|(_, m)| **m == SpansClearMode::Level2Epoch)
+            {
+                return Err(DbError::Conflict(format!(
+                    "cannot rebalance spans {}: source replica did not advertise spans_clear_modes \
+                     while target has level-2 CLEAR COLUMN history on '{col}'; upgrade all replicas before rebalancing",
+                    scope()
+                )));
+            }
+            Ok(())
+        }
+        (Some(src), None) => {
+            if let Some((col, _)) = src
+                .iter()
+                .find(|(_, m)| **m == SpansClearMode::Level2Epoch)
+            {
+                return Err(DbError::Conflict(format!(
+                    "cannot rebalance spans {}: target replica did not advertise spans_clear_modes \
+                     while source has level-2 CLEAR COLUMN history on '{col}'; upgrade all replicas before rebalancing",
+                    scope()
+                )));
+            }
+            Ok(())
+        }
+        (None, None) => Ok(()),
+    }
+}
+
+/// Wire sentinel passed in `?spans_clear_modes=` when the source replica omitted the
+/// `spans_clear_modes` JSON field (legacy binary), allowing target shards with level-2 clear
+/// history to fail closed with HTTP 409.
+pub const SPANS_CLEAR_MODES_LEGACY_UNKNOWN: &str = "__legacy_unknown__";
+
 /// Encode `spans_clear_modes` into an ASCII-safe query parameter (`<hex_col>=<mode>,...`).
 pub fn format_spans_clear_modes_param(modes: &BTreeMap<String, SpansClearMode>) -> String {
     modes
@@ -4093,16 +4146,17 @@ pub fn parse_spans_clear_modes_param(raw: &str) -> Result<BTreeMap<String, Spans
 }
 
 /// Parse `spans_clear_modes` JSON object returned by `GET /api/v1/internal/shard/export`.
-pub fn parse_spans_clear_modes_json(val: &JsonValue) -> BTreeMap<String, SpansClearMode> {
+/// Returns `None` when the key is absent (a legacy replica that does not advertise clear modes)
+/// and `Some(map)` (possibly empty) when advertised by this build.
+pub fn parse_spans_clear_modes_json(val: &JsonValue) -> Option<BTreeMap<String, SpansClearMode>> {
+    let obj = val.get("spans_clear_modes").and_then(|v| v.as_object())?;
     let mut out = BTreeMap::new();
-    if let Some(obj) = val.get("spans_clear_modes").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            if let Some(mode) = v.as_str().and_then(SpansClearMode::from_wire) {
-                out.insert(k.to_ascii_lowercase(), mode);
-            }
+    for (k, v) in obj {
+        if let Some(mode) = v.as_str().and_then(SpansClearMode::from_wire) {
+            out.insert(k.to_ascii_lowercase(), mode);
         }
     }
-    out
+    Some(out)
 }
 
 impl TrajectDb {
@@ -8606,17 +8660,15 @@ impl TrajectDb {
         Ok(out)
     }
 
-    /// Verify that importing rebalanced spans from a source shard with `src_modes` will not mix
-    /// level-1 timestamp and level-2 epoch `CLEAR COLUMN` modes on any `spans` extension column.
+    /// Verify that importing rebalanced spans from a source shard with `src_modes` (`None` if a
+    /// legacy replica omitted `spans_clear_modes`) will not mix level-1 timestamp and level-2
+    /// epoch `CLEAR COLUMN` modes on any `spans` extension column.
     pub fn check_rebalance_import_clear_modes(
         &self,
-        src_modes: &BTreeMap<String, SpansClearMode>,
+        src_modes: Option<&BTreeMap<String, SpansClearMode>>,
     ) -> Result<()> {
-        if src_modes.is_empty() {
-            return Ok(());
-        }
         let dst_modes = self.spans_clear_modes()?;
-        check_rebalance_spans_clear_modes_compatible(None, src_modes, None, &dst_modes)
+        check_rebalance_spans_clear_modes_compatible_opt(None, src_modes, None, Some(&dst_modes))
     }
 
     /// Re-index any live span in the in-memory full-text index that carries a legacy integer
@@ -53393,20 +53445,44 @@ mod tests {
 
             // L2 -> L1 refused fail-closed.
             assert!(matches!(
-                db_l1.check_rebalance_import_clear_modes(&l2_modes),
+                db_l1.check_rebalance_import_clear_modes(Some(&l2_modes)),
                 Err(DbError::Conflict(_))
             ));
             // L1 -> L2 refused fail-closed (prevents resurrection of L1-cleared values).
             assert!(matches!(
-                db_l2.check_rebalance_import_clear_modes(&l1_modes),
+                db_l2.check_rebalance_import_clear_modes(Some(&l1_modes)),
                 Err(DbError::Conflict(_))
             ));
+            // Legacy replica omitting `spans_clear_modes` (`None`) refused whenever the other side
+            // holds any `Level2Epoch` clear history, while pure L1/fresh/legacy pairs remain allowed.
+            assert!(matches!(
+                db_l2.check_rebalance_import_clear_modes(None),
+                Err(DbError::Conflict(_))
+            ));
+            assert!(matches!(
+                check_rebalance_spans_clear_modes_compatible_opt(Some(0), Some(&l2_modes), Some(1), None),
+                Err(DbError::Conflict(_))
+            ));
+            db_l1.check_rebalance_import_clear_modes(None).unwrap();
+            db_fresh.check_rebalance_import_clear_modes(None).unwrap();
+            check_rebalance_spans_clear_modes_compatible_opt(Some(0), None, Some(1), None).unwrap();
+            check_rebalance_spans_clear_modes_compatible_opt(
+                Some(0),
+                Some(&fresh_modes),
+                Some(1),
+                Some(&l2_modes),
+            )
+            .unwrap();
             // L2 -> fresh target (no clear history) and uniform L2 -> L2 / L1 -> L1 allowed.
             db_fresh
-                .check_rebalance_import_clear_modes(&l2_modes)
+                .check_rebalance_import_clear_modes(Some(&l2_modes))
                 .unwrap();
-            db_l2.check_rebalance_import_clear_modes(&l2_modes).unwrap();
-            db_l1.check_rebalance_import_clear_modes(&l1_modes).unwrap();
+            db_l2
+                .check_rebalance_import_clear_modes(Some(&l2_modes))
+                .unwrap();
+            db_l1
+                .check_rebalance_import_clear_modes(Some(&l1_modes))
+                .unwrap();
 
             // Wire param round-trip check.
             let encoded = format_spans_clear_modes_param(&l1_modes);

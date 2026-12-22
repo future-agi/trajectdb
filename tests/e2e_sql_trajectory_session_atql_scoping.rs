@@ -2549,12 +2549,14 @@ fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epo
 
         // Mixed-level HTTP rebalance guard:
         // (1) Export from db_src advertises `spans_clear_modes` (`c: l2_epoch, d: l2_epoch`).
-        let src_modes = trajectdb::engine::parse_spans_clear_modes_json(&export_json);
+        let src_modes = trajectdb::engine::parse_spans_clear_modes_json(&export_json)
+            .expect("new-binary export must advertise spans_clear_modes object");
         assert_eq!(
             src_modes.get("c"),
             Some(&trajectdb::engine::SpansClearMode::Level2Epoch)
         );
-        // Target cleared at level 1 (`c: l1_ts`) refuses L2 source import with 409 Conflict.
+        // Target cleared at level 1 (`c: l1_ts`) refuses L2 source import with 409 Conflict directly
+        // and at level 2, while level-1 replicated apply skips the check so legacy leaders stay in sync.
         let mixed_l1_dir = base.join("mixed_l1_target");
         let db_mixed_l1 = TrajectDb::open(DbConfig::new(&mixed_l1_dir)).unwrap();
         db_mixed_l1
@@ -2581,6 +2583,14 @@ fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epo
             409,
             "L2->L1 mismatched CLEAR COLUMN modes must be refused with 409 Conflict"
         );
+        {
+            let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                handle_request(&db_mixed_l1, &l2_to_l1_req).status,
+                201,
+                "level-1 replicated apply must skip spans_clear_modes 409 to avoid diverging from legacy leaders"
+            );
+        }
         // (2) L1 source (`c: l1_ts`) -> L2 target (`db_high`, `c: l2_epoch`) refused with 409 Conflict.
         let l1_modes = db_mixed_l1.spans_clear_modes().unwrap();
         let l1_to_l2_req = HttpRequest {
@@ -2591,12 +2601,28 @@ fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epo
                 trajectdb::engine::format_spans_clear_modes_param(&l1_modes)
             ),
             headers: std::collections::HashMap::new(),
-            body: import_payload,
+            body: import_payload.clone(),
         };
         assert_eq!(
             handle_request(&db_high, &l1_to_l2_req).status,
             409,
             "L1->L2 mismatched CLEAR COLUMN modes must be refused with 409 Conflict"
+        );
+        // (3) Legacy source omitting `spans_clear_modes` (`__legacy_unknown__`) -> L2 target refused 409.
+        let legacy_to_l2_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/internal/shard/import".into(),
+            query: format!(
+                "spans_clear_modes={}",
+                trajectdb::engine::SPANS_CLEAR_MODES_LEGACY_UNKNOWN
+            ),
+            headers: std::collections::HashMap::new(),
+            body: import_payload,
+        };
+        assert_eq!(
+            handle_request(&db_high, &legacy_to_l2_req).status,
+            409,
+            "legacy source omitting spans_clear_modes into L2 target must fail closed with 409"
         );
     }
 
