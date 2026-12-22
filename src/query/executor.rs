@@ -102093,10 +102093,13 @@ fn collect_and_validate_analysis_where(
 
 /// Extract a sound top-level conjunctive `project_id = '<lit>'` pushdown hint for
 /// `ANALYZE KV_CACHE` / `DETECT AGENT_LOOPS` so unrelated project segments are pruned before
-/// memory-budgeted span decoding. Skips pushdown when the predicate contains `TRAJECTORY`
+/// memory-budgeted span decoding. Matches only exact bare `project_id` or `attributes.project_id`
+/// (never dot-qualified paths like `tool_args.project_id`, `spans.project_id`, or
+/// `attributes.gcp.project_id`, which resolve to nested JSON or flat dotted attribute keys in
+/// `filter_analysis_spans_where`). Skips pushdown when the predicate contains `TRAJECTORY`
 /// (sibling spans of a trace may carry a different `project_id`), when `project_id` is declared
-/// as a built-in extension column, or when the literal parses as a number (preserving numeric
-/// SQL comparison coercions).
+/// as a built-in extension column, or when the literal parses as a number or boolean (preserving
+/// SQL numeric/boolean comparison coercions).
 fn extract_analysis_project_id_pushdown(db: &TrajectDb, where_expr: &Expr) -> Option<String> {
     let mut trajectory_patterns = Vec::new();
     if collect_and_validate_analysis_where(where_expr, &mut trajectory_patterns).is_err()
@@ -102123,10 +102126,10 @@ fn extract_analysis_project_id_pushdown(db: &TrajectDb, where_expr: &Expr) -> Op
                 | (Expr::Literal(Literal::Str(s)), Expr::Column(c))
                     if !s.is_empty()
                         && parse_comparison_number(s).is_none()
+                        && !s.eq_ignore_ascii_case("true")
+                        && !s.eq_ignore_ascii_case("false")
                         && (c.eq_ignore_ascii_case("project_id")
-                            || c.rsplit('.')
-                                .next()
-                                .is_some_and(|b| b.eq_ignore_ascii_case("project_id"))) =>
+                            || c.eq_ignore_ascii_case("attributes.project_id")) =>
                 {
                     return Some(s.clone());
                 }

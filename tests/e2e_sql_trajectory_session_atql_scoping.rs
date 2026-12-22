@@ -1509,6 +1509,168 @@ fn test_analyze_kv_cache_and_detect_agent_loops_enforce_where_predicates() {
 }
 
 #[test]
+fn test_atql_project_id_pushdown_soundness_and_flush_pruning() {
+    let dir = TempDirGuard::new("atql_proj_pushdown");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.max_query_memory_bytes = 2 * 1024 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let base_ns: u64 = 1_750_000_450_000_000_000;
+    let t_dot = TraceId::new_random();
+    let t_num = TraceId::new_random();
+    let t_bool = TraceId::new_random();
+    let t_traj = TraceId::new_random();
+
+    // Trace `t_dot`: top-level project_id='p', nested tool_args.project_id='q' and flat
+    // attributes["gcp.project_id"]='q'.
+    let dot_root_id = SpanId::new_random();
+    let mut dot_spans = Vec::new();
+    let mut dot_root = mk_span(t_dot, 0, base_ns, SpanKind::Agent);
+    dot_root.span_id = dot_root_id;
+    dot_root
+        .attributes
+        .insert("project_id".into(), JsonValue::String("p".into()));
+    dot_root
+        .attributes
+        .insert("gcp.project_id".into(), JsonValue::String("q".into()));
+    dot_spans.push(dot_root);
+    for i in 0..6u32 {
+        let mut tool = mk_span(
+            t_dot,
+            1 + i,
+            base_ns + 1_000 + u64::from(i) * 1_000,
+            SpanKind::Tool,
+        );
+        tool.parent_span_id = Some(dot_root_id);
+        tool.tool_name = "bash".into();
+        tool.tool_args = r#"{"cmd":"pytest -x","project_id":"q"}"#.into();
+        tool.status = SpanStatus::Error;
+        tool.attributes
+            .insert("project_id".into(), JsonValue::String("p".into()));
+        tool.attributes
+            .insert("gcp.project_id".into(), JsonValue::String("q".into()));
+        dot_spans.push(tool);
+    }
+
+    // Numeric and boolean project_id attribute spans (must not be dropped by string-only pushdown).
+    let mut num_sp = mk_span(t_num, 0, base_ns + 10_000, SpanKind::Llm);
+    num_sp
+        .attributes
+        .insert("project_id".into(), JsonValue::Int(42));
+    let mut bool_sp = mk_span(t_bool, 0, base_ns + 20_000, SpanKind::Llm);
+    bool_sp
+        .attributes
+        .insert("project_id".into(), JsonValue::Bool(true));
+
+    // Cross-project trace for TRAJECTORY pushdown skip: root has project_id='traj_p', child has 'traj_other'.
+    let mut tr0 = mk_span(t_traj, 0, base_ns + 30_000, SpanKind::Agent);
+    tr0.attributes
+        .insert("project_id".into(), JsonValue::String("traj_p".into()));
+    let mut tr1 = mk_span(t_traj, 1, base_ns + 31_000, SpanKind::Tool);
+    tr1.tool_name = "bash".into();
+    tr1.attributes
+        .insert("project_id".into(), JsonValue::String("traj_other".into()));
+
+    db.ingest_spans(dot_spans).unwrap();
+    db.ingest_spans(vec![num_sp, bool_sp, tr0, tr1]).unwrap();
+
+    let kv_spans = |sql: &str| -> i64 {
+        let res = db.query(sql).unwrap_or_else(|e| panic!("{sql} failed: {e}"));
+        res.extra_json
+            .as_ref()
+            .unwrap()
+            .get("spans_analyzed")
+            .and_then(JsonValue::as_i64)
+            .unwrap()
+    };
+    let loop_traces_scanned = |sql: &str| -> i64 {
+        let res = db.query(sql).unwrap_or_else(|e| panic!("{sql} failed: {e}"));
+        res.extra_json
+            .as_ref()
+            .unwrap()
+            .get("traces_scanned")
+            .and_then(JsonValue::as_i64)
+            .unwrap()
+    };
+
+    let assert_soundness = |stage: &str| {
+        assert_eq!(
+            loop_traces_scanned("DETECT AGENT_LOOPS WHERE tool_args.project_id = 'q'"),
+            1,
+            "{stage}: dot-qualified tool_args.project_id must not push down as top-level project_id"
+        );
+        assert_eq!(
+            kv_spans("ANALYZE KV_CACHE WHERE attributes.gcp.project_id = 'q'"),
+            7,
+            "{stage}: dot-qualified attributes.gcp.project_id must not push down as top-level project_id"
+        );
+        assert_eq!(
+            kv_spans("ANALYZE KV_CACHE WHERE project_id = '42'"),
+            1,
+            "{stage}: numeric literal project_id = '42' must not drop integer project_id"
+        );
+        assert_eq!(
+            kv_spans("ANALYZE KV_CACHE WHERE project_id = 'true'"),
+            1,
+            "{stage}: boolean literal project_id = 'true' must not drop boolean project_id"
+        );
+        assert_eq!(
+            kv_spans("ANALYZE KV_CACHE WHERE project_id = 'traj_p' AND TRAJECTORY 'AGENT >> TOOL(bash)'"),
+            1,
+            "{stage}: TRAJECTORY predicate must skip project_id scan pushdown so sibling spans match"
+        );
+        for q in [
+            "ANALYZE KV_CACHE WHERE project_id = 'p'",
+            "ANALYZE KV_CACHE WHERE attributes.project_id = 'p'",
+        ] {
+            assert_eq!(kv_spans(q), 7, "{stage}: {q}");
+        }
+    };
+
+    assert_soundness("memtable");
+    db.flush().unwrap();
+    assert_soundness("flushed");
+
+    // Ingest 6,000 unrelated filler spans in project_id='filler' and flush into separate segments:
+    // exceeds the 2 MiB budget if scanned, proving `may_match_project` segment pruning works!
+    let mut filler_attrs = BTreeMap::new();
+    filler_attrs.insert("project_id".into(), JsonValue::String("filler".into()));
+    for chunk in 0..6u64 {
+        let mut batch = Vec::with_capacity(1000);
+        for i in 0..1000u64 {
+            let g = chunk * 1000 + i + 1;
+            let mut sp = mk_span(
+                TraceId(((g + 50_000) as u128).to_be_bytes()),
+                0,
+                base_ns + 100_000 + g * 1_000,
+                SpanKind::Llm,
+            );
+            sp.span_id = SpanId(g.to_be_bytes());
+            sp.attributes = filler_attrs.clone();
+            batch.push(sp);
+        }
+        db.ingest_spans(batch).unwrap();
+    }
+    db.flush().unwrap();
+
+    for q in [
+        "ANALYZE KV_CACHE WHERE project_id = 'p'",
+        "ANALYZE KV_CACHE WHERE attributes.project_id = 'p'",
+    ] {
+        assert_eq!(
+            kv_spans(q),
+            7,
+            "post-filler flushed segment pruning must stay within 2 MiB budget for `{q}`"
+        );
+    }
+    assert_eq!(
+        loop_traces_scanned("DETECT AGENT_LOOPS WHERE project_id = 'p'"),
+        1,
+        "DETECT AGENT_LOOPS WHERE project_id = 'p' must prune filler segments within 2 MiB budget"
+    );
+}
+
+#[test]
 fn test_trajectory_with_numeric_and_custom_attr_rls_policies() {
     let dir = TempDirGuard::new("traj_rls_numeric_custom");
     let db = TrajectDb::open_path(&dir.0).unwrap();
