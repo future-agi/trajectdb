@@ -167,6 +167,16 @@ pub const PROPOSE_OUTCOME_UNKNOWN_PREFIX: &str = "SQLSTATE 40003: ";
 /// encoding and decoding agree losslessly with zero sign-wrap (`TRA-65`).
 const MAX_RAFT_WIRE_U64: u64 = i64::MAX as u64;
 
+fn parse_optional_caller_role(v: &JsonValue, op: &str) -> Result<Option<String>> {
+    match v.get("caller_role") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(DbError::InvalidArgument(format!(
+            "{op} invalid caller_role: must be a string or null"
+        ))),
+    }
+}
+
 fn parse_strict_raft_u64(v: &JsonValue, field: &str, ctx: &str) -> Result<u64> {
     match v {
         JsonValue::Int(i) if *i >= 0 => Ok(*i as u64),
@@ -2902,10 +2912,7 @@ impl MultiRaftCmd {
                         DbError::InvalidArgument("ingest_score_batch missing scores_json".into())
                     })?
                     .to_string();
-                let caller_role = v
-                    .get("caller_role")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string());
+                let caller_role = parse_optional_caller_role(v, "ingest_score_batch")?;
                 let tenant_scope = v
                     .get("tenant_scope")
                     .and_then(|x| x.as_str())
@@ -2926,10 +2933,7 @@ impl MultiRaftCmd {
                     .and_then(|x| x.as_str())
                     .ok_or_else(|| DbError::InvalidArgument("execute_ddl missing sql".into()))?
                     .to_string();
-                let caller_role = v
-                    .get("caller_role")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string());
+                let caller_role = parse_optional_caller_role(v, "execute_ddl")?;
                 Ok(Self::ExecuteDdl {
                     fencing_term,
                     sql,
@@ -2952,10 +2956,7 @@ impl MultiRaftCmd {
                         DbError::InvalidArgument("insert_custom_rows missing rows_json".into())
                     })?
                     .to_string();
-                let caller_role = v
-                    .get("caller_role")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string());
+                let caller_role = parse_optional_caller_role(v, "insert_custom_rows")?;
                 let op_id = v
                     .get("op_id")
                     .and_then(|x| x.as_str())
@@ -29128,6 +29129,185 @@ mod tests {
         assert!(!MultiRaftCmd::execute_ddl(0, "SELECT 1".into(), Some("r".into()))
             .requires_cluster_admin());
         assert!(!MultiRaftCmd::Noop.requires_cluster_admin());
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Non-string `caller_role` values are rejected during command decoding (HTTP 400 before the
+    /// log), empty/whitespace/unknown string roles fail closed with HTTP 403 at propose and apply,
+    /// and omitted or explicit `null` `caller_role` runs on the role-less cluster-admin path with
+    /// an `issued_by` stamp and missing-assertion accounting.
+    #[test]
+    fn caller_role_rejects_non_string_and_unknown_and_audits_omitted_role() {
+        let dir = temp_dir("caller_role_handling");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let mgr = MultiRaftManager::new(1, dir.join("mgr"), "127.0.0.1:1");
+        let group = mgr
+            .open_and_add_shard(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:1",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+        group.trigger_election().unwrap();
+        assert_eq!(group.status().unwrap().role, RaftRole::Leader);
+
+        let propose = |body: String| {
+            let mut headers = HashMap::new();
+            headers.insert(
+                RAFT_ORIGIN_INTERNAL_HEADER.to_string(),
+                "peer_token".to_string(),
+            );
+            MultiRaftTransport::dispatch_http_request(
+                &mgr,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/raft/group/0/propose".into(),
+                    query: String::new(),
+                    headers,
+                    body: body.into_bytes(),
+                },
+            )
+        };
+
+        // 1. Non-string, non-null `caller_role` must be rejected with HTTP 400 before the log
+        //    across execute_ddl, insert_custom_rows, and ingest_score_batch (never coerced to None).
+        let log_before = group.runtime.lock().unwrap().node.last_log_index();
+        for bad_role in ["123", "true", "false", "[]", "{}"] {
+            for payload in [
+                format!(
+                    r#"{{"cmd":{{"op":"execute_ddl","sql":"CREATE TABLE bad_role_tbl (id Int64) ENGINE=MergeTree ORDER BY id","caller_role":{bad_role}}}}}"#
+                ),
+                format!(
+                    r#"{{"cmd":{{"op":"insert_custom_rows","table":"bad_role_tbl","rows_json":"[]","caller_role":{bad_role}}}}}"#
+                ),
+                format!(
+                    r#"{{"cmd":{{"op":"ingest_score_batch","scores_json":"[]","caller_role":{bad_role}}}}}"#
+                ),
+            ] {
+                let resp = propose(payload.clone());
+                assert_eq!(
+                    resp.status, 400,
+                    "non-string caller_role {bad_role} must return 400: {payload}"
+                );
+            }
+        }
+        assert_eq!(
+            group.runtime.lock().unwrap().node.last_log_index(),
+            log_before,
+            "rejected non-string caller_role proposals must not append to the Raft log"
+        );
+        assert!(db.custom_tables().describe_table("bad_role_tbl").is_err());
+
+        // 2. Empty, whitespace-only, and unknown string `caller_role` values fail closed with 403.
+        for bad_str in ["", "   ", "nonexistent_role"] {
+            let resp_ddl = propose(format!(
+                r#"{{"cmd":{{"op":"execute_ddl","sql":"CREATE TABLE bad_str_tbl (id Int64) ENGINE=MergeTree ORDER BY id","caller_role":"{bad_str}"}}}}"#
+            ));
+            assert_eq!(
+                resp_ddl.status, 403,
+                "execute_ddl with caller_role={bad_str:?} must return 403"
+            );
+            let resp_rows = propose(format!(
+                r#"{{"cmd":{{"op":"insert_custom_rows","table":"bad_str_tbl","rows_json":"[]","caller_role":"{bad_str}"}}}}"#
+            ));
+            assert_eq!(
+                resp_rows.status, 403,
+                "insert_custom_rows with caller_role={bad_str:?} must return 403"
+            );
+            let resp_scores = propose(format!(
+                r#"{{"cmd":{{"op":"ingest_score_batch","scores_json":"[]","caller_role":"{bad_str}"}}}}"#
+            ));
+            assert_eq!(
+                resp_scores.status, 403,
+                "ingest_score_batch with caller_role={bad_str:?} must return 403"
+            );
+        }
+        assert_eq!(
+            group.runtime.lock().unwrap().node.last_log_index(),
+            log_before,
+            "rejected unknown/empty caller_role proposals must not append to the Raft log"
+        );
+        assert!(db.custom_tables().describe_table("bad_str_tbl").is_err());
+
+        // 3. Omitted `caller_role` with `admin_assertion` commits, stamps `issued_by`, and does
+        //    not increment the missing-assertion counter.
+        let before_asserted = multi_raft_roleless_without_assertion_total();
+        let resp_ok = propose(
+            r#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE roleless_ok (id Int64) ENGINE=MergeTree ORDER BY id"},"admin_assertion":{"actor":"api_key_role:admin","reason":"schema setup"}}"#
+                .to_string(),
+        );
+        assert_eq!(resp_ok.status, 200, "{}", String::from_utf8_lossy(&resp_ok.body));
+        assert_eq!(
+            multi_raft_roleless_without_assertion_total(),
+            before_asserted,
+            "asserted role-less DDL must not increment the missing-assertion counter"
+        );
+        let idx_ok = parse_json_bytes(&resp_ok.body)
+            .unwrap()
+            .get("index")
+            .and_then(|x| x.as_u64())
+            .unwrap();
+        let entry_ok = {
+            let rt = group.runtime.lock().unwrap();
+            rt.node.log[(idx_ok - rt.node.snapshot_index - 1) as usize]
+                .command
+                .clone()
+        };
+        assert_eq!(
+            ProposalIssuer::from_log_entry(&entry_ok),
+            Some(ProposalIssuer {
+                transport: "peer_token".into(),
+                actor: Some("api_key_role:admin".into()),
+                reason: Some("schema setup".into()),
+            })
+        );
+        assert!(db.custom_tables().describe_table("roleless_ok").is_ok());
+
+        // 4. Explicit `"caller_role": null` without `admin_assertion` commits as role-less,
+        //    records transport-only `issued_by`, and increments the missing-assertion counter.
+        let before_unasserted = multi_raft_roleless_without_assertion_total();
+        let resp_null = propose(
+            r#"{"cmd":{"op":"insert_custom_rows","table":"roleless_ok","rows_json":"[{\"id\":7}]","caller_role":null}}"#
+                .to_string(),
+        );
+        assert_eq!(
+            resp_null.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&resp_null.body)
+        );
+        assert!(multi_raft_roleless_without_assertion_total() > before_unasserted);
+        let idx_null = parse_json_bytes(&resp_null.body)
+            .unwrap()
+            .get("index")
+            .and_then(|x| x.as_u64())
+            .unwrap();
+        let entry_null = {
+            let rt = group.runtime.lock().unwrap();
+            rt.node.log[(idx_null - rt.node.snapshot_index - 1) as usize]
+                .command
+                .clone()
+        };
+        assert_eq!(
+            ProposalIssuer::from_log_entry(&entry_null),
+            Some(ProposalIssuer {
+                transport: "peer_token".into(),
+                actor: None,
+                reason: None,
+            })
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM roleless_ok")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1)
+        );
+
         drop(group);
         let _ = fs::remove_dir_all(&dir);
     }

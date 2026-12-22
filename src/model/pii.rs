@@ -15,18 +15,34 @@ impl RedactionReport {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardRedactionMode {
+    /// Match both ungrouped 13-19 digit Luhn runs and separator-grouped card numbers.
+    All,
+    /// Match only separator-grouped Luhn-valid card numbers with at least three digit groups
+    /// (`separator_count >= 2`) and every non-final digit group of 3..=6 digits (such as
+    /// `4111-1111-1111-1111`, `3782-822463-10005`, or `6011-0009-9013-9424`), preserving
+    /// single-token ungrouped numeric IDs, two-part `<timestamp>-<seq>` / `<YYYYMMDD>-<seq>` IDs,
+    /// and date-prefixed IDs (`2026-12-22-...`).
+    GroupedOnly,
+}
+
 pub fn redact_pii(input: &str) -> (String, RedactionReport) {
-    redact(input, false, true)
+    redact(input, false, CardRedactionMode::All)
 }
 
 /// Share complete-address boundaries with span redaction. In SQL previews,
 /// also mask a mailbox when the domain is a partial LIKE pattern or uses
 /// escaped separators.
 pub(crate) fn redact_sql_preview(input: &str) -> String {
-    redact(input, true, true).0
+    redact(input, true, CardRedactionMode::All).0
 }
 
-fn redact(input: &str, sql_preview: bool, redact_cards: bool) -> (String, RedactionReport) {
+fn redact(
+    input: &str,
+    sql_preview: bool,
+    card_mode: CardRedactionMode,
+) -> (String, RedactionReport) {
     let mut report = RedactionReport::default();
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -54,9 +70,7 @@ fn redact(input: &str, sql_preview: bool, redact_cards: bool) -> (String, Redact
         }
 
         // 3. Luhn-validated credit card number (13..19 digits with optional - or space)
-        if redact_cards
-            && let Some(end) = match_credit_card(bytes, i)
-        {
+        if let Some(end) = match_credit_card(bytes, i, card_mode) {
             out.push_str("[REDACTED_CARD]");
             report.credit_cards += 1;
             i = end;
@@ -102,16 +116,21 @@ fn redact_string(text: &mut String) -> u64 {
 }
 
 /// Redact emails, API keys, and SSNs from structural identifier columns without
-/// collapsing single-token 13-19 digit Luhn-valid numeric IDs (snowflakes,
-/// nanosecond IDs, prefixed call/session IDs) to `[REDACTED_CARD]`. A value
-/// that contains ASCII whitespace is treated as free text and also gets card
-/// detection.
+/// collapsing single-token ungrouped 13-19 digit Luhn-valid numeric IDs (snowflakes,
+/// nanosecond IDs, prefixed call/session IDs) or date-prefixed IDs to `[REDACTED_CARD]`.
+/// A value containing whitespace is treated as free text and receives full card detection;
+/// a single-token value still redacts separator-grouped card numbers such as
+/// `4111-1111-1111-1111` or `3782-822463-10005`.
 fn redact_identifier_string(text: &mut String) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    let redact_cards = text.bytes().any(|b| b.is_ascii_whitespace());
-    let (clean, report) = redact(text, false, redact_cards);
+    let card_mode = if text.chars().any(char::is_whitespace) {
+        CardRedactionMode::All
+    } else {
+        CardRedactionMode::GroupedOnly
+    };
+    let (clean, report) = redact(text, false, card_mode);
     let count = report.total() as u64;
     if count > 0 {
         *text = clean;
@@ -275,11 +294,10 @@ fn redact_parts(message: &mut crate::model::span::ChatMessage) -> u64 {
 /// identifiers, server routing metadata, and numeric structural IDs intact.
 pub fn redact_span_pii(sp: &mut crate::model::span::Span) -> u64 {
     let mut total = 0;
-    // Structural ID/metadata columns: still redact emails, API keys, and SSNs,
-    // but do NOT apply Luhn card redaction to single-token values, so numeric
-    // snowflake/nanosecond IDs never collapse to `[REDACTED_CARD]`. A value
-    // that contains ASCII whitespace is treated as free text and also gets
-    // card detection.
+    // Structural ID/metadata columns: still redact emails, API keys, SSNs, and
+    // separator-grouped card numbers, while keeping single-token ungrouped numeric
+    // snowflake/nanosecond IDs and date-prefixed IDs intact. A value containing
+    // whitespace is treated as free text and receives full card detection.
     for id_field in [
         &mut sp.user_id,
         &mut sp.session_id,
@@ -424,7 +442,7 @@ fn is_ssn_at(bytes: &[u8], i: usize) -> bool {
         && s[10].is_ascii_digit()
 }
 
-fn match_credit_card(bytes: &[u8], i: usize) -> Option<usize> {
+fn match_credit_card(bytes: &[u8], i: usize, card_mode: CardRedactionMode) -> Option<usize> {
     if !bytes[i].is_ascii_digit() {
         return None;
     }
@@ -434,13 +452,22 @@ fn match_credit_card(bytes: &[u8], i: usize) -> Option<usize> {
     let mut digits = [0u8; 20];
     let mut dcount = 0usize;
     let mut j = i;
+    let mut separator_count = 0usize;
+    let mut group_len = 0usize;
+    let mut non_final_groups_valid = true;
     while j < bytes.len() && dcount < 20 {
         let b = bytes[j];
         if b.is_ascii_digit() {
             digits[dcount] = b - b'0';
             dcount += 1;
+            group_len += 1;
             j += 1;
         } else if (b == b'-' || b == b' ') && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+            separator_count += 1;
+            if !(3..=6).contains(&group_len) {
+                non_final_groups_valid = false;
+            }
+            group_len = 0;
             j += 1;
         } else {
             break;
@@ -450,6 +477,11 @@ fn match_credit_card(bytes: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     if j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+        return None;
+    }
+    if card_mode == CardRedactionMode::GroupedOnly
+        && (separator_count < 2 || !non_final_groups_valid)
+    {
         return None;
     }
     // Luhn check
@@ -904,17 +936,37 @@ mod tests {
     }
 
     #[test]
-    fn identifier_fields_card_redact_only_whitespace_values() {
+    fn identifier_fields_card_redact_free_text_and_grouped_cards() {
         use crate::codec::json::JsonValue;
-        use crate::model::span::Span;
+        use crate::model::span::{ChatMessage, Span, ToolCall};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
 
-        // Identifier values that contain whitespace are free text and get card detection.
+        // Identifier values that contain whitespace (including Unicode NBSP) or separator-grouped
+        // Luhn-valid cards get card detection across columns, tool-call IDs, and attributes.
         let mut span = Span {
             conversation_id: "dispute 4111 1111 1111 1111".into(),
             session_id: "4111 1111 1111 1111".into(),
+            user_id: "4111-1111-1111-1111".into(),
+            agent_name: "3782-822463-10005".into(),
+            experiment_id: "card:4111-1111-1111-1111".into(),
+            dataset_item_id: "dispute\u{00a0}4111111111111111".into(),
             output_text: "card 4111111111111111".into(),
             ..Span::default()
         };
+        let mut msg = ChatMessage::new("assistant", "ok");
+        msg.tool_call_id = Some("4111-1111-1111-1111".into());
+        msg.tool_calls.push(ToolCall {
+            id: "call_3782-822463-10005".into(),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        });
+        let mut part_obj = BTreeMap::new();
+        part_obj.insert("type".into(), JsonValue::String("tool_call".into()));
+        part_obj.insert("id".into(), JsonValue::String("4111-1111-1111-1111".into()));
+        msg.parts = Some(Arc::from(vec![JsonValue::Object(part_obj)]));
+        span.input_messages.push(msg);
+
         span.attributes.insert(
             "session.id".into(),
             JsonValue::String("4111 1111 1111 1111".into()),
@@ -923,9 +975,32 @@ mod tests {
             "livekit.room.name".into(),
             JsonValue::String("dispute 4111 1111 1111 1111".into()),
         );
-        assert_eq!(redact_span_pii(&mut span), 5);
+        span.attributes.insert(
+            "service.name".into(),
+            JsonValue::String("4111-1111-1111-1111".into()),
+        );
+        span.attributes.insert(
+            "device.serial".into(),
+            JsonValue::String("3782-822463-10005".into()),
+        );
+        assert_eq!(redact_span_pii(&mut span), 14);
         assert_eq!(span.conversation_id, "dispute [REDACTED_CARD]");
         assert_eq!(span.session_id, "[REDACTED_CARD]");
+        assert_eq!(span.user_id, "[REDACTED_CARD]");
+        assert_eq!(span.agent_name, "[REDACTED_CARD]");
+        assert_eq!(span.experiment_id, "card:[REDACTED_CARD]");
+        assert_eq!(span.dataset_item_id, "dispute\u{00a0}[REDACTED_CARD]");
+        assert_eq!(
+            span.input_messages[0].tool_call_id.as_deref(),
+            Some("[REDACTED_CARD]")
+        );
+        assert_eq!(span.input_messages[0].tool_calls[0].id, "call_[REDACTED_CARD]");
+        assert_eq!(
+            span.input_messages[0].parts.as_ref().unwrap()[0]
+                .get("id")
+                .and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]")
+        );
         assert_eq!(
             span.attributes["session.id"].as_str(),
             Some("[REDACTED_CARD]")
@@ -934,18 +1009,76 @@ mod tests {
             span.attributes["livekit.room.name"].as_str(),
             Some("dispute [REDACTED_CARD]")
         );
+        assert_eq!(
+            span.attributes["service.name"].as_str(),
+            Some("[REDACTED_CARD]")
+        );
+        assert_eq!(
+            span.attributes["device.serial"].as_str(),
+            Some("[REDACTED_CARD]")
+        );
         // Positive control: free-text columns always get card detection.
         assert_eq!(span.output_text, "card [REDACTED_CARD]");
 
-        // Single-token Luhn-valid numeric IDs stay as received.
+        // Negative controls: single-token ungrouped numeric IDs, two-part timestamp/date-sequence
+        // IDs (Redis stream / Unix-ms / Unix-sec / YYYYMMDD-seq), date-prefixed IDs (even when
+        // Luhn-valid in free text), 20-digit dash sequences, and Luhn-invalid grouped digits stay
+        // as received in identifier fields.
+        for luhn_id in [
+            "2026-12-22-1234568",
+            "1765555200000-4",
+            "1765555200-0004",
+            "20261222-123451",
+        ] {
+            assert_eq!(
+                redact_pii(luhn_id).0,
+                "[REDACTED_CARD]",
+                "positive control: {luhn_id} is Luhn-valid in free text"
+            );
+        }
         let mut other = Span {
             session_id: "1765555200000000002".into(),
-            user_id: "4111111111111111".into(),
+            user_id: "1765555200000-4".into(),
+            conversation_id: "2026-12-22-1234568".into(),
+            generation_id: "1765555200-0004".into(),
+            embodiment_id: "20261222-123451".into(),
+            agent_version: "4111111111111111".into(),
+            experiment_id: "4111-1111-1111-1111-9999".into(),
+            dataset_item_id: "4111-1111-1111-1112".into(),
+            rollout_group_id: "550e8400-e29b-41d4-a716-446655440000".into(),
             ..Span::default()
         };
+        let mut other_msg = ChatMessage::new("assistant", "ok");
+        other_msg.tool_call_id = Some("1765555200000-4".into());
+        other_msg.tool_calls.push(ToolCall {
+            id: "1765555200-0004".into(),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        });
+        other.input_messages.push(other_msg);
+        other.attributes.insert(
+            "session.id".into(),
+            JsonValue::String("20261222-123451".into()),
+        );
         assert_eq!(redact_span_pii(&mut other), 0);
         assert_eq!(other.session_id, "1765555200000000002");
-        assert_eq!(other.user_id, "4111111111111111");
+        assert_eq!(other.user_id, "1765555200000-4");
+        assert_eq!(other.conversation_id, "2026-12-22-1234568");
+        assert_eq!(other.generation_id, "1765555200-0004");
+        assert_eq!(other.embodiment_id, "20261222-123451");
+        assert_eq!(other.agent_version, "4111111111111111");
+        assert_eq!(other.experiment_id, "4111-1111-1111-1111-9999");
+        assert_eq!(other.dataset_item_id, "4111-1111-1111-1112");
+        assert_eq!(other.rollout_group_id, "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(
+            other.input_messages[0].tool_call_id.as_deref(),
+            Some("1765555200000-4")
+        );
+        assert_eq!(other.input_messages[0].tool_calls[0].id, "1765555200-0004");
+        assert_eq!(
+            other.attributes["session.id"].as_str(),
+            Some("20261222-123451")
+        );
     }
 
     #[test]

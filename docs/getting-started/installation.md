@@ -309,7 +309,7 @@ See [Production Deployment & Operations](../operations/production-deployment.md)
 | **`5432`** | `--pg-bind` | PostgreSQL Wire v3.0 (TLS 1.3) | `psql`, `psycopg`, `pgx`, Grafana, Apache Superset, DBeaver, DataGrip |
 | **`8081`** | `--health-bind` | HTTP (internal) | Unauthenticated liveness/readiness probes (`/healthz`, `/readyz`) & Prometheus `/metrics` |
 | **`7000` / `7001`** | `raft --bind` / `raft --topology-bind` (embedded: `coordinator --raft-bind`) | mTLS Binary / HTTP | Cluster control-plane Raft consensus & `/topology` discovery |
-| **`7200`** | `--multi-raft-bind` | HTTP over mTLS, or over TLS with the shared peer token (no per-node binding) | Per-shard Multi-Raft replication & Streaming Snapshots v2. See [Multi-Raft peer authentication](../operations/enterprise-security.md#multi-raft-peer-authentication). |
+| **`7200`** | `--multi-raft-bind` | HTTP over mTLS (`mtls`), over TLS with the shared peer token (`tls_token`), or over plaintext with the shared peer token on loopback / `--allow-insecure-bind` (`token`; no per-node binding in token modes) | Per-shard Multi-Raft replication & Streaming Snapshots v2. See [Multi-Raft peer authentication](../operations/enterprise-security.md#multi-raft-peer-authentication). |
 
 ---
 
