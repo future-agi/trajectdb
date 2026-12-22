@@ -708,6 +708,57 @@ fn encrypted_rename_is_finished_after_a_crash_at_every_point() -> Result {
     Ok(())
 }
 
+/// An encrypted `RENAME TABLE` that crashes before its catalog record commits leaves an
+/// uncommitted `.rename-<target>` staging directory on disk. Even when earlier pending rename
+/// records in the catalog log touched `<target>`, reopen must clean up the uncommitted staging
+/// directory rather than promoting it over live data.
+#[test]
+fn encrypted_rename_crash_before_commit_cleans_up_uncommitted_staging_dir() -> Result {
+    let path = temp_path();
+    let ct_dir = path.0.join("custom_tables");
+    {
+        let db = open_rename_store(&path.0, true)?;
+        db.query("CREATE TABLE a (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+        db.query("INSERT INTO a VALUES (1, 'orig')")?;
+        db.query("FLUSH")?;
+        db.query("RENAME TABLE a TO dst")?;
+        db.query("RENAME TABLE dst TO live_c")?;
+        db.query("CREATE TABLE src (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+        db.query("INSERT INTO src VALUES (1, 'a'), (2, 'b')")?;
+        db.query("FLUSH")?;
+        db.query("INSERT INTO src VALUES (3, 'w')")?;
+    }
+    // Crash `RENAME TABLE src TO dst` after staging `.rename-dst` and before catalog commit.
+    run_rename_until_crash(&path.0, "rename_before_commit", true)?;
+    assert!(
+        ct_dir.join(".rename-dst").is_dir(),
+        "pre-commit crash must have left .rename-dst on disk"
+    );
+    for reopen in 0..2 {
+        let db = open_rename_store(&path.0, true)?;
+        assert!(
+            !ct_dir.join(".rename-dst").exists(),
+            "reopen {reopen}: uncommitted .rename-dst must be removed"
+        );
+        assert!(
+            !ct_dir.join("dst").exists(),
+            "reopen {reopen}: uncommitted .rename-dst must not be promoted to dst"
+        );
+        assert_eq!(
+            db.query("SELECT v FROM live_c ORDER BY id")?.rows,
+            vec![vec![JsonValue::String("orig".into())]],
+            "reopen {reopen}: live_c must remain intact"
+        );
+        assert_eq!(
+            db.query("SELECT v FROM src ORDER BY id")?.rows,
+            renamed_rows(),
+            "reopen {reopen}: src must keep all rows"
+        );
+        assert!(db.query("SELECT count() FROM dst").is_err());
+    }
+    Ok(())
+}
+
 /// Files at the new name's paths with no catalog entry can be the moved files of an
 /// interrupted rename: RENAME fails closed, names the path and leaves the files untouched.
 #[test]

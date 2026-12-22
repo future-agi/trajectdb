@@ -21,14 +21,27 @@ use std::{
     },
 };
 
+/// A rename record replayed from the catalog log above the last checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReplayedRename {
+    pub from: String,
+    pub to: String,
+    /// Staging token recorded by a staged (encrypted) rename when it commits. `None` for
+    /// in-place (plaintext) renames, which never stage a `.rename-<table>` directory.
+    pub staging_id: Option<String>,
+    /// `false` once a later `DROP` record removes the table this rename produced, so a
+    /// subsequent `CREATE` with the same name never inherits this rename record.
+    pub live: bool,
+}
+
 pub(super) struct CatalogLog {
     dir: PathBuf,
     kind: &'static str,
     sequence: AtomicU64,
     checkpoint_seq: AtomicU64,
-    /// `(from, to)` of every rename record the last [`Self::replay`] applied above the
-    /// checkpoint, in log order.
-    replayed_renames: Mutex<Vec<(String, String)>>,
+    /// Every rename record the last [`Self::replay`] applied above the checkpoint, in log
+    /// order.
+    replayed_renames: Mutex<Vec<ReplayedRename>>,
     /// Serialises [`Self::append`], [`Self::checkpoint`] and [`Self::fold`] (`TRA-283`). An
     /// append takes its sequence and writes its record under this lock, so a checkpoint or fold
     /// that reads `sequence` under it finds every record at or below that sequence on disk, and
@@ -37,9 +50,9 @@ pub(super) struct CatalogLog {
     append_lock: Mutex<()>,
 }
 
-/// Rows by name after [`CatalogLog::apply_records`], the `(from, to)` of every rename record
-/// applied, in log order, and the sequence of the last record applied.
-type AppliedRecords = (BTreeMap<String, JsonValue>, Vec<(String, String)>, u64);
+/// Rows by name after [`CatalogLog::apply_records`], the rename records applied in log order,
+/// and the sequence of the last record applied.
+type AppliedRecords = (BTreeMap<String, JsonValue>, Vec<ReplayedRename>, u64);
 
 impl CatalogLog {
     pub fn new(dir: &Path, kind: &'static str) -> Self {
@@ -60,11 +73,11 @@ impl CatalogLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The `(from, to)` pairs of the rename records that the last [`Self::replay`] applied on
-    /// top of the checkpoint, in log order. A rename commits its record before it moves the
-    /// table's files, so these are the only renames whose file moves a crash can have
-    /// interrupted. A checkpoint folds a record only after its moves finished.
-    pub fn replayed_renames(&self) -> Vec<(String, String)> {
+    /// The rename records that the last [`Self::replay`] applied on top of the checkpoint, in
+    /// log order. A rename commits its record before it moves the table's files, so these are
+    /// the only renames whose file moves a crash can have interrupted. A checkpoint folds a
+    /// record only after its moves finished.
+    pub fn replayed_renames(&self) -> Vec<ReplayedRename> {
         self.replayed_renames
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -93,11 +106,36 @@ impl CatalogLog {
         entry: Option<JsonValue>,
         kr: Option<&KeyRing>,
     ) -> Result<()> {
+        self.append_with_staging(name, prior, None, entry, kr)
+    }
+
+    pub fn append_rename(
+        &self,
+        name: &str,
+        prior: &str,
+        staging_id: Option<&str>,
+        entry: JsonValue,
+        kr: Option<&KeyRing>,
+    ) -> Result<()> {
+        self.append_with_staging(name, Some(prior), staging_id, Some(entry), kr)
+    }
+
+    fn append_with_staging(
+        &self,
+        name: &str,
+        prior: Option<&str>,
+        staging_id: Option<&str>,
+        entry: Option<JsonValue>,
+        kr: Option<&KeyRing>,
+    ) -> Result<()> {
         validate_identifier(name)?;
         let mut row = BTreeMap::new();
         row.insert("name".into(), JsonValue::String(name.into()));
         if let Some(from) = prior {
             row.insert("from".into(), JsonValue::String(from.into()));
+        }
+        if let Some(token) = staging_id {
+            row.insert("staging_id".into(), JsonValue::String(token.into()));
         }
         row.insert("entry".into(), entry.unwrap_or(JsonValue::Null));
         let payload = JsonValue::Object(row).to_canonical_string().into_bytes();
@@ -177,7 +215,8 @@ impl CatalogLog {
         upto: Option<u64>,
         kr: Option<&KeyRing>,
     ) -> Result<AppliedRecords> {
-        let mut renames: Vec<(String, String)> = Vec::new();
+        let mut renames: Vec<ReplayedRename> = Vec::new();
+        let mut chain_ends: Vec<Option<String>> = Vec::new();
         let mut last_seq = through_checkpoint;
         for (seq, path) in self.records()? {
             if seq <= through_checkpoint {
@@ -214,13 +253,35 @@ impl CatalogLog {
                     "catalog delta identity mismatch".into(),
                 ));
             }
+            let staging_id = match row.get("staging_id") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(s)) if !s.is_empty() => Some(s.clone()),
+                _ => return Err(DbError::Corruption("invalid catalog delta staging_id".into())),
+            };
             if let Some(old) = row.get("from").and_then(JsonValue::as_str) {
                 rows.remove(old);
-                renames.push((old.to_owned(), name.to_owned()));
+                for end in &mut chain_ends {
+                    if end.as_deref() == Some(old) {
+                        *end = Some(name.to_owned());
+                    }
+                }
+                renames.push(ReplayedRename {
+                    from: old.to_owned(),
+                    to: name.to_owned(),
+                    staging_id,
+                    live: true,
+                });
+                chain_ends.push(Some(name.to_owned()));
             }
             match row.get("entry") {
                 Some(JsonValue::Null) => {
                     rows.remove(name);
+                    for (rename, end) in renames.iter_mut().zip(&mut chain_ends) {
+                        if end.as_deref() == Some(name) {
+                            rename.live = false;
+                            *end = None;
+                        }
+                    }
                 }
                 Some(value) if value.get("name").and_then(JsonValue::as_str) == Some(name) => {
                     rows.insert(name.to_owned(), value.clone());

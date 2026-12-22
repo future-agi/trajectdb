@@ -3455,6 +3455,12 @@ pub struct TrajectDb {
     /// checkpoint, and when this process last took or restored one (`None`: never). See
     /// [`TrajectDb::checkpoint_stateless_rollups`].
     stateless_rollup_cadence: Arc<Mutex<(usize, Option<Instant>)>>,
+    /// Stateless S3 mode: `true` while waiting out [`STATELESS_ROLLUP_CHECKPOINT_RETRY`] after
+    /// a failed checkpoint so an early record-spill hint respects retry backoff.
+    stateless_rollup_retry_pending: Arc<AtomicBool>,
+    /// Test-only count of `incremental_mvs.timv` snapshot writes performed by this engine.
+    #[cfg(test)]
+    rollup_snapshot_saves: Arc<AtomicU64>,
     /// Stateless S3 mode: the published catalog bundle lists the segments its rollup
     /// snapshot holds, because this process published such a checkpoint or restored one at
     /// open. Until then each batch that updates a rollup view publishes the snapshot.
@@ -6913,6 +6919,9 @@ impl TrajectDb {
             ))),
             rollup_save_lock: Arc::new(Mutex::new(())),
             stateless_rollup_cadence: Arc::new(Mutex::new((0, None))),
+            stateless_rollup_retry_pending: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            rollup_snapshot_saves: Arc::new(AtomicU64::new(0)),
             stateless_rollup_covered: Arc::new(AtomicBool::new(false)),
             stateless_rollup_baseline: Arc::new(Mutex::new(None)),
             stateless_rollup_other_writer: Arc::new(AtomicBool::new(false)),
@@ -45596,6 +45605,8 @@ impl TrajectDb {
         // for later batches: withdraw a bound release before the snapshot is taken. A failed
         // save restores it, because the view index still marks every view for rebuild.
         let was_released = self.rollup_engine.set_wal_prune_released(false);
+        #[cfg(test)]
+        self.rollup_snapshot_saves.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = self
             .rollup_engine
             .save_snapshot(&self.rollup_snapshot_path(), kr.as_ref())
@@ -45682,11 +45693,16 @@ impl TrajectDb {
             return false;
         };
         let (batches, last) = *cadence;
+        let spill_due = !self.stateless_rollup_retry_pending.load(Ordering::Acquire)
+            && self.rollup_engine.record_spill_wanted();
         let due = batches > 0
             && (batches >= STATELESS_ROLLUP_CHECKPOINT_EVERY
-                || last.is_none_or(|t| t.elapsed() >= STATELESS_ROLLUP_CHECKPOINT_INTERVAL));
+                || last.is_none_or(|t| t.elapsed() >= STATELESS_ROLLUP_CHECKPOINT_INTERVAL)
+                || spill_due);
         if due {
             *cadence = (0, Some(Instant::now()));
+            self.stateless_rollup_retry_pending
+                .store(false, Ordering::Release);
         }
         due
     }
@@ -45758,6 +45774,8 @@ impl TrajectDb {
         if let Ok(mut cadence) = self.stateless_rollup_cadence.lock() {
             *cadence = (0, Some(Instant::now()));
         }
+        self.stateless_rollup_retry_pending
+            .store(false, Ordering::Release);
         Ok(())
     }
 
@@ -45908,6 +45926,8 @@ impl TrajectDb {
     /// updates a rollup view once [`STATELESS_ROLLUP_CHECKPOINT_RETRY`] has passed, instead
     /// of after the full cadence.
     fn retry_stateless_rollup_checkpoint_soon(&self) {
+        self.stateless_rollup_retry_pending
+            .store(true, Ordering::Release);
         if let Ok(mut cadence) = self.stateless_rollup_cadence.lock() {
             cadence.0 = cadence.0.max(1);
             cadence.1 = Instant::now().checked_sub(
@@ -46215,14 +46235,20 @@ impl TrajectDb {
             .rollup_batches_since_checkpoint
             .fetch_add(1, Ordering::AcqRel)
             + 1;
-        // A view holding many in-memory per-span records saves early, which moves them to an
-        // on-disk run. That depends on node-local memory, so replicated apply keeps only the
-        // fixed cadence.
-        let spill_early = self.rollup_engine.record_spill_wanted()
-            && !in_replicated_apply()
-            && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
-        if batches >= ROLLUP_CHECKPOINT_EVERY || spill_early {
-            self.persist_rollup_snapshot_best_effort_locked(guard);
+        // Stateless S3 mode saves on its own checkpoint cadence (`take_stateless_rollup_checkpoint_due`
+        // + `checkpoint_stateless_rollups`), or per batch before a published bundle covers it.
+        // Running the local 64-batch save here would rewrite `incremental_mvs.timv` a second
+        // time on every checkpoint and race ahead of the coverage list.
+        if self.stateless_s3.is_none() {
+            // A view holding many in-memory per-span records saves early, which moves them to an
+            // on-disk run. That depends on node-local memory, so replicated apply keeps only the
+            // fixed cadence.
+            let spill_early = self.rollup_engine.record_spill_wanted()
+                && !in_replicated_apply()
+                && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
+            if batches >= ROLLUP_CHECKPOINT_EVERY || spill_early {
+                self.persist_rollup_snapshot_best_effort_locked(guard);
+            }
         }
         Ok(matched)
     }
