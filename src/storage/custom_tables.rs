@@ -13558,6 +13558,24 @@ impl CustomTableStore {
         self.resolve_sql_source(table, Some(database)).map(|_| ())
     }
 
+    /// Verify that a custom table exists in `database` (case-insensitive lookup matching the
+    /// insert apply path) and return its canonical registered table name.
+    pub(crate) fn ensure_table_exists_in_database(
+        &self,
+        table: &str,
+        database: &str,
+    ) -> Result<String> {
+        let Some(st) = self.tables.lookup(table, true)? else {
+            return Err(DbError::NotFound(format!("custom table '{table}' not found")));
+        };
+        if !st.schema.matches_database(Some(database)) {
+            return Err(DbError::NotFound(format!(
+                "table '{database}.{table}' not found"
+            )));
+        }
+        Ok(st.schema.name.clone())
+    }
+
     /// Return whether the source is a non-default physical table. Only the
     /// read-only `public` wire catalog lists tables across databases (`None`).
     pub(crate) fn resolve_sql_source(&self, table: &str, database: Option<&str>) -> Result<bool> {

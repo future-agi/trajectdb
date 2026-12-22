@@ -1225,13 +1225,56 @@ fn test_bug11_multi_raft_poison_pill_advances_applied_index() {
         .wait_for_commit(idx2, term2, 1, Duration::from_secs(5))
         .unwrap();
 
-    // Propose poison-pill `InsertCustomRows` targeting the dropped table!
+    // Typed `InsertCustomRows` targeting a missing/dropped table is now rejected cleanly at
+    // leader pre-check BEFORE entering the Raft log, preventing cluster-wide follower halts.
+    let before_st = group.status().unwrap();
+    let log_before = before_st.snapshot_index + before_st.log_len as u64;
+    let precheck_res = group.propose_cmd_local(
+        MultiRaftCmd::insert_custom_rows(
+            0,
+            "dropped_tbl".to_string(),
+            r#"[{"id":"x","v":1}]"#.to_string(),
+            None,
+        ),
+        None,
+    );
+    assert!(
+        matches!(precheck_res, Err(DbError::NotFound(_))),
+        "proposer must reject missing-table InsertCustomRows with NotFound before Raft append, got: {precheck_res:?}"
+    );
+    let after_st = group.status().unwrap();
+    assert_eq!(
+        after_st.snapshot_index + after_st.log_len as u64,
+        log_before,
+        "missing-table InsertCustomRows must not append a Raft log entry"
+    );
+
+    // Also prove that a committed poison-pill entry that reaches apply still returns a
+    // deterministic error and advances `applied_index` so the shard never bricks: create a
+    // second table with a Vector(3) column and propose an insert whose row fails vector
+    // dimension validation at apply time.
+    let (idx3, term3, _) = group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE typed_tbl (id String, vec Vector(3)) ENGINE = MergeTree ORDER BY id"
+                    .to_string(),
+                None,
+            ),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    group
+        .wait_for_commit(idx3, term3, 1, Duration::from_secs(5))
+        .unwrap();
+
     let (poison_idx, poison_term, _) = group
         .propose_cmd_local(
             MultiRaftCmd::insert_custom_rows(
                 0,
-                "dropped_tbl".to_string(),
-                r#"[{"id":"x","v":1}]"#.to_string(),
+                "typed_tbl".to_string(),
+                r#"[{"id":"x","vec":[1.0,2.0]}]"#.to_string(),
                 None,
             ),
             None,
@@ -1240,8 +1283,8 @@ fn test_bug11_multi_raft_poison_pill_advances_applied_index() {
         .unwrap();
     let poison_res = group.wait_for_commit(poison_idx, poison_term, 1, Duration::from_secs(5));
     assert!(
-        matches!(poison_res, Err(DbError::NotFound(_))),
-        "proposer must receive deterministic NotFound error, got: {poison_res:?}"
+        matches!(poison_res, Err(DbError::InvalidArgument(_))),
+        "proposer must receive deterministic validation error, got: {poison_res:?}"
     );
     assert!(
         group.last_applied_index() >= poison_idx,

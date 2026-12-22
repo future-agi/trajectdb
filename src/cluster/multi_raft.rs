@@ -2044,6 +2044,8 @@ struct PeerCaps {
     ops: Option<Vec<String>>,
     apply_level_min: u32,
     apply_level_max: u32,
+    /// When the peer's local state-machine applier is halted, the Raft log index it halted at.
+    apply_halted_index: Option<u64>,
 }
 
 fn parse_peer_caps_from_json(v: &JsonValue) -> PeerCaps {
@@ -2051,6 +2053,10 @@ fn parse_peer_caps_from_json(v: &JsonValue) -> PeerCaps {
         ops: parse_peer_gate_ops_from_json(v),
         apply_level_min: crate::cluster::apply_level::peer_apply_level_min(v),
         apply_level_max: crate::cluster::apply_level::peer_apply_level_max(v),
+        apply_halted_index: v
+            .get("apply_halted_index")
+            .and_then(|x| x.as_u64())
+            .filter(|&idx| idx > 0),
     }
 }
 
@@ -4846,6 +4852,9 @@ pub struct ShardRaftConfig {
     /// shard. It is a test hook, not part of the library API.
     #[doc(hidden)]
     pub apply_level_max_override: Option<u32>,
+    /// Default grace period before a leader automatically compacts and streams a repair snapshot
+    /// to a follower reporting a halted local applier.
+    pub auto_snapshot_repair_delay_ms: u64,
     /// While leading, never activate a replicated-entry feature ([`MULTI_RAFT_KNOWN_FEATURES`]),
     /// so the group keeps writing entries that the previous release applies the same way. A
     /// feature the group has already activated stays active. Defaults to the
@@ -4875,6 +4884,7 @@ impl ShardRaftConfig {
             external_fencing_guard: None,
             key_ring: None,
             apply_level_max_override: None,
+            auto_snapshot_repair_delay_ms: 3_000,
             preserve_downgrade: std::env::var(RAFT_PRESERVE_DOWNGRADE_ENV).is_ok_and(|v| {
                 let v = v.trim();
                 v == "1" || v.eq_ignore_ascii_case("true")
@@ -5091,6 +5101,16 @@ struct ShardRaftRuntime {
     apply_halted_since: Option<Instant>,
     /// When this replica last claimed a hand-off of leadership because its own apply is halted.
     halted_handoff_at: Option<Instant>,
+    /// When a halted follower first experienced an election timeout without leader contact.
+    /// After a fallback delay (4x election timeout), a halted replica may campaign so losing
+    /// the leader while remaining followers are halted still leaves the shard with a leader.
+    halted_leaderless_since: Option<Instant>,
+    /// Set while a halted replica is running a leaderless fallback election round.
+    halted_fallback_election: bool,
+    /// Followers currently reporting a halted local applier: `peer_id -> (halted_index, first_seen)`.
+    peer_apply_halted: HashMap<u64, (u64, Instant)>,
+    /// Last time this leader initiated an automatic snapshot repair for `peer_id`.
+    peer_snapshot_repair_at: HashMap<u64, Instant>,
     /// Durable applied index at which a fence or applied-watermark write last failed, with the
     /// time of its last log message (deduplicates retry-loop counter/log spam, `TRA-65`).
     metadata_error_at: Option<(u64, Instant)>,
@@ -5332,6 +5352,8 @@ impl ShardRaftRuntime {
 
     fn record_leader_rpc(&mut self, base_ms: u64, shard_id: u32) {
         self.cancel_pre_vote();
+        self.halted_leaderless_since = None;
+        self.halted_fallback_election = false;
         self.has_received_leader_rpc = true;
         self.last_leader_contact = Instant::now();
         self.reset_election_deadline(base_ms, shard_id);
@@ -5339,9 +5361,13 @@ impl ShardRaftRuntime {
 
     fn on_became_leader(&mut self) -> Result<()> {
         self.cancel_pre_vote();
+        self.halted_leaderless_since = None;
+        self.halted_fallback_election = false;
         self.became_leader_at = Instant::now();
         self.compaction_grace_until = None;
         self.peer_last_ack.clear();
+        self.peer_apply_halted.clear();
+        self.peer_snapshot_repair_at.clear();
         self.apply_results.clear_all_peers();
         // Entries of earlier terms may change the catalog; pre-checks wait until they apply.
         self.last_catalog_change_index = self.node.last_log_index();
@@ -6504,6 +6530,9 @@ pub struct ShardRaftGroup {
     /// `crate::cluster::apply_level::SupportedApplyLevelScope` wherever this group checks or
     /// advertises apply levels.
     apply_level_max_override: Option<u32>,
+    /// Grace delay before the leader automatically compacts and streams a repair snapshot to a
+    /// peer reporting a halted local applier.
+    auto_snapshot_repair_delay_ms: u64,
     /// [`ShardRaftConfig::preserve_downgrade`].
     preserve_downgrade: bool,
 }
@@ -6690,6 +6719,10 @@ impl ShardRaftGroup {
             halted_last_log: None,
             apply_halted_since: None,
             halted_handoff_at: None,
+            halted_leaderless_since: None,
+            halted_fallback_election: false,
+            peer_apply_halted: HashMap::new(),
+            peer_snapshot_repair_at: HashMap::new(),
             metadata_error_at: None,
             peer_supported_ops: HashMap::new(),
             apply_results: ApplyResultsState::new(apply_results_floor),
@@ -6763,6 +6796,7 @@ impl ShardRaftGroup {
             key_ring: cfg.key_ring,
             catalog_order: RwLock::new(()),
             apply_level_max_override: cfg.apply_level_max_override,
+            auto_snapshot_repair_delay_ms: cfg.auto_snapshot_repair_delay_ms,
             preserve_downgrade: cfg.preserve_downgrade,
         }))
     }
@@ -7054,6 +7088,87 @@ impl ShardRaftGroup {
             .lock()
             .map(|mut rt| rt.node.reset_peer_for_snapshot_repair(peer_id))
             .unwrap_or(false)
+    }
+
+    /// Return the Raft log index at which this replica's local applier is currently halted, if any.
+    pub fn apply_halted_index(&self) -> Option<u64> {
+        let rt = self.runtime.lock().ok()?;
+        if rt.apply_halted {
+            rt.halted_at_index
+                .or_else(|| Some(rt.persisted_applied_index.saturating_add(1)))
+        } else {
+            None
+        }
+    }
+
+    /// Track a follower's reported halted apply index and, after the grace window, automatically
+    /// compact and stream a repair snapshot from this healthy leader to repair the follower.
+    /// Returns `true` when `peer_id` was reset for immediate snapshot streaming.
+    fn observe_peer_apply_halted(&self, peer_id: u64, halted_idx: Option<u64>) -> bool {
+        const AUTO_SNAPSHOT_REPAIR_COOLDOWN: Duration = Duration::from_secs(10);
+        let Some(h_idx) = halted_idx else {
+            if let Ok(mut rt) = self.runtime.lock() {
+                rt.peer_apply_halted.remove(&peer_id);
+                rt.peer_snapshot_repair_at.remove(&peer_id);
+            }
+            return false;
+        };
+
+        let mut need_compact = false;
+        let mut initiated_snap_idx: Option<u64> = None;
+        {
+            let Ok(mut rt) = self.runtime.lock() else {
+                return false;
+            };
+            if rt.node.role != RaftRole::Leader
+                || rt.apply_halted
+                || !rt.node.peers.contains(&peer_id)
+            {
+                return false;
+            }
+            let now = Instant::now();
+            let first_seen = match rt.peer_apply_halted.get(&peer_id).copied() {
+                Some((prev_idx, since)) if prev_idx == h_idx => since,
+                _ => {
+                    rt.peer_apply_halted.insert(peer_id, (h_idx, now));
+                    now
+                }
+            };
+            let grace = Duration::from_millis(self.auto_snapshot_repair_delay_ms);
+            if now.duration_since(first_seen) < grace {
+                return false;
+            }
+            if rt.persisted_applied_index < h_idx {
+                return false;
+            }
+            if rt
+                .peer_snapshot_repair_at
+                .get(&peer_id)
+                .is_some_and(|at| now.duration_since(*at) < AUTO_SNAPSHOT_REPAIR_COOLDOWN)
+            {
+                return false;
+            }
+            if rt.node.snapshot_index >= h_idx {
+                if rt.node.reset_peer_for_snapshot_repair(peer_id) {
+                    rt.peer_snapshot_repair_at.insert(peer_id, now);
+                    initiated_snap_idx = Some(rt.node.snapshot_index);
+                }
+            } else {
+                need_compact = true;
+            }
+        }
+
+        if let Some(snap_idx) = initiated_snap_idx {
+            eprintln!(
+                "[trajectdb][multi-raft][shard={}][node={}] initiating automatic snapshot repair for halted peer {} (halted_at_index={}, snapshot_index={})",
+                self.shard_id, self.node_id, peer_id, h_idx, snap_idx
+            );
+            return true;
+        }
+        if need_compact && !self.shutdown.load(Ordering::Acquire) {
+            self.spawn_background_compaction();
+        }
+        false
     }
 
     /// This replica's apply results report for its `AppendEntries` replies: the sum of its
@@ -7642,8 +7757,24 @@ impl ShardRaftGroup {
             Err(e) => {
                 self.log_peer_snapshot_send_error(peer_id, snapshot_index, &e);
                 // The peer may have restarted on an earlier build: no snapshot until a reply
-                // confirms its capabilities again.
+                // confirms its capabilities again. If this was a repair attempt for a halted
+                // peer (for example, one with a locked KMS key ring), also apply a brief retry
+                // backoff so the leader sends lightweight heartbeats rather than tight-looping
+                // failing snapshot transfers.
                 self.unconfirm_peer_snapshot_caps(peer_id);
+                if let Ok(mut rt) = self.runtime.lock()
+                    && rt.peer_apply_halted.contains_key(&peer_id)
+                {
+                    rt.peer_snapshot_holds.insert(
+                        peer_id,
+                        SnapshotHold {
+                            snapshot_index,
+                            retry_at: Instant::now() + Duration::from_secs(10),
+                            reason: format!("repair snapshot send error: {e}"),
+                            until_upgraded: false,
+                        },
+                    );
+                }
                 SnapshotOfferStep {
                     transport_error: true,
                     ..SnapshotOfferStep::default()
@@ -8300,6 +8431,8 @@ impl ShardRaftGroup {
                     rt.apply_halted = false;
                     rt.halted_at_index = None;
                     rt.halted_last_log = None;
+                    rt.halted_leaderless_since = None;
+                    rt.halted_fallback_election = false;
                     Some(next_owned)
                 } else {
                     None
@@ -8711,6 +8844,8 @@ impl ShardRaftGroup {
                 rt.apply_halted = false;
                 rt.halted_at_index = None;
                 rt.halted_last_log = None;
+                rt.halted_leaderless_since = None;
+                rt.halted_fallback_election = false;
                 // Features stay active once activated: add the snapshot's, never remove any.
                 let mut added = false;
                 for (feature, index) in carried_features {
@@ -9359,6 +9494,8 @@ impl ShardRaftGroup {
                     rt.apply_halted = false;
                     rt.halted_at_index = None;
                     rt.halted_last_log = None;
+                    rt.halted_leaderless_since = None;
+                    rt.halted_fallback_election = false;
                 }
                 // Bound the per-index applied history, oldest first, but never evict an
                 // `ApplyLocalHttpWrite` index whose local proposer has not read its outcome yet
@@ -9402,9 +9539,11 @@ impl ShardRaftGroup {
                 if !same_halted_idx || rt.apply_halted_since.is_none() {
                     rt.apply_halted_since = Some(now);
                 }
-                // A replica whose apply is halted does not campaign, including from a pre-vote
-                // round it opened before the halt.
-                rt.cancel_pre_vote();
+                // A halted replica defers campaigning unless it has entered a leaderless
+                // fallback election round.
+                if !rt.halted_fallback_election {
+                    rt.cancel_pre_vote();
+                }
                 rt.apply_halted = true;
                 rt.halted_at_index = Some(err_idx);
                 if should_log {
@@ -9427,6 +9566,8 @@ impl ShardRaftGroup {
             rt.apply_halted = false;
             rt.halted_at_index = None;
             rt.halted_last_log = None;
+            rt.halted_leaderless_since = None;
+            rt.halted_fallback_election = false;
             rt.last_apply_error = None;
         }
         set_db_shard_apply_halted(&self.db, self.shard_id, false);
@@ -11944,15 +12085,19 @@ impl ShardRaftGroup {
                 self.db.custom_tables().check_table_database(table, database)?;
                 self.db
                     .validate_custom_row_write_scope(table, &mut rows, caller_role.as_deref())?;
-                // TRA-308: refuse undecodable Array/Tuple/Map strings before the entry is
-                // proposed (after the write-scope check, as on the direct insert path); the
-                // apply path keeps the legacy coercion for every replica.
+                let actual_table = self
+                    .db
+                    .custom_tables()
+                    .ensure_table_exists_in_database(table, database)?;
+                // Refuse undecodable Array/Tuple/Map strings before the entry is proposed (after
+                // the write-scope check, as on the direct insert path); the apply path keeps the
+                // legacy coercion for every replica.
                 self.db
                     .custom_tables()
-                    .reject_undecodable_container_rows(table, &rows)?;
+                    .reject_undecodable_container_rows(&actual_table, &rows)?;
                 self.db
                     .custom_tables()
-                    .materialize_row_defaults(table, &mut rows)?;
+                    .materialize_row_defaults(&actual_table, &mut rows)?;
                 *rows_json = JsonValue::Array(rows.into_iter().map(JsonValue::Object).collect())
                     .to_canonical_string();
             }
@@ -12998,10 +13143,32 @@ impl ShardRaftGroup {
                 RaftRole::Follower | RaftRole::Candidate => {
                     if now >= rt.election_deadline {
                         if rt.apply_halted {
-                            // Never start an election or pre-vote while local state-machine apply
-                            // is halted; keep extending the deadline until repaired or restarted.
-                            rt.cancel_pre_vote();
-                            rt.reset_election_deadline(self.election_timeout_ms, self.shard_id);
+                            // Prefer healthy voters: defer campaigning until leaderless for 4x
+                            // election timeout so any healthy voter wins first, while still
+                            // allowing a halted majority to elect a leader if the leader is lost.
+                            let since = *rt.halted_leaderless_since.get_or_insert(now);
+                            let fallback_wait = Duration::from_millis(
+                                self.election_timeout_ms.saturating_mul(4).max(1),
+                            );
+                            if now.duration_since(since) < fallback_wait {
+                                rt.halted_fallback_election = false;
+                                rt.cancel_pre_vote();
+                                rt.reset_election_deadline(self.election_timeout_ms, self.shard_id);
+                            } else if rt.node.peers.is_empty() {
+                                rt.halted_fallback_election = true;
+                                rt.reset_election_deadline(self.election_timeout_ms, self.shard_id);
+                                if rt.node.start_election().is_ok()
+                                    && rt.node.role == RaftRole::Leader
+                                    && rt.on_became_leader().is_ok()
+                                {
+                                    became_single_leader_term = Some(rt.node.current_term);
+                                    notify_commit = true;
+                                }
+                            } else {
+                                rt.halted_fallback_election = true;
+                                rt.start_pre_vote(self.election_timeout_ms, self.shard_id);
+                                wake_peers = rt.pre_vote_active;
+                            }
                         } else if rt.node.peers.is_empty() {
                             rt.reset_election_deadline(self.election_timeout_ms, self.shard_id);
                             if rt.node.start_election().is_ok()
@@ -13230,9 +13397,8 @@ impl ShardRaftGroup {
                     return false;
                 }
                 (false, rt.node.current_term, false)
-            } else if rt.apply_halted {
-                // A replica whose apply is halted does not campaign: a pre-vote round it opened
-                // before the halt never turns into an election.
+            } else if rt.apply_halted && !rt.halted_fallback_election {
+                // A replica whose apply is halted does not promote an ordinary pre-vote round.
                 rt.cancel_pre_vote();
                 (false, 0, false)
             } else if rt.pre_vote_active
@@ -13283,9 +13449,9 @@ impl ShardRaftGroup {
                 .node
                 .handle_vote_response(peer_id, resp)
                 .unwrap_or(false);
-            if won && prev_role != RaftRole::Leader && rt.apply_halted {
-                // Apply halted while this replica was a candidate: it does not take the
-                // leadership it won, so a replica that can apply is elected instead.
+            if won && prev_role != RaftRole::Leader && rt.apply_halted && !rt.halted_fallback_election {
+                // Apply halted while this replica was an ordinary candidate: step down so a
+                // healthy replica leads instead.
                 rt.node.step_down_quorum_lost();
                 rt.cancel_pre_vote();
                 (false, rt.node.current_term, resp_term_in_window)
@@ -13326,10 +13492,14 @@ impl ShardRaftGroup {
         reply: (AppendEntriesResp, PeerCaps, Option<ApplyResultsWindow>),
     ) -> (bool, bool) {
         let (resp, caps, apply_results) = reply;
+        let peer_halted_idx = caps.apply_halted_index;
         self.record_peer_supported_ops(peer_id, caps);
-        let outcome = self.on_append_response(peer_id, req_term, sent_at, &resp);
+        let (mut burst, commit_adv) = self.on_append_response(peer_id, req_term, sent_at, &resp);
         self.observe_peer_apply_results(peer_id, apply_results.as_ref());
-        outcome
+        if self.observe_peer_apply_halted(peer_id, peer_halted_idx) {
+            burst = true;
+        }
+        (burst, commit_adv)
     }
 
     /// Process `AppendEntriesResp` from `peer_id`. Returns `(should_continue_burst, commit_advanced)`.
@@ -13438,6 +13608,8 @@ impl ShardRaftGroup {
             {
                 rt.apply_results
                     .clear_peer_after_snapshot(peer_id, sent_last_included);
+                rt.peer_apply_halted.remove(&peer_id);
+                rt.peer_snapshot_repair_at.remove(&peer_id);
             }
             let commit_adv = rt.node.commit_index > prev_commit;
             let role_chg = rt.node.role != prev_role;
@@ -13736,6 +13908,20 @@ impl MultiRaftManager {
         let snap_idx = group.force_compact_snapshot()?;
         self.wake_peers();
         Ok(snap_idx)
+    }
+
+    /// Compact a snapshot (if needed) on the leader for `shard_id` and schedule immediate
+    /// snapshot repair to `peer_id`.
+    pub fn trigger_peer_snapshot_repair(&self, shard_id: u32, peer_id: u64) -> Result<bool> {
+        let group = self
+            .get_group(shard_id)
+            .ok_or_else(|| DbError::NotFound(format!("shard {shard_id} not hosted")))?;
+        let _ = group.force_compact_snapshot()?;
+        let scheduled = group.force_peer_snapshot_repair(peer_id);
+        if scheduled {
+            self.wake_peers();
+        }
+        Ok(scheduled)
     }
 
     pub fn validate_fencing_token(&self, shard_id: u32, token: &FencingToken) -> Result<()> {
@@ -15017,10 +15203,17 @@ impl MultiRaftTransport {
                         }
                         match encode_append_entries_resp_json(&resp) {
                             Ok(mut json) => {
-                                // Optional key: a leader on a release without the apply
-                                // results check reads the reply by key and ignores it.
+                                // Optional keys: leaders on earlier releases read by key and ignore them.
                                 if let Some(report) = group.apply_results_report() {
                                     report.insert_into_reply(&mut json);
+                                }
+                                if let Some(halted_idx) = group.apply_halted_index()
+                                    && let JsonValue::Object(ref mut map) = json
+                                {
+                                    map.insert(
+                                        "apply_halted_index".into(),
+                                        JsonValue::Int(halted_idx as i64),
+                                    );
                                 }
                                 HttpResponse::json(200, json.to_canonical_string())
                             }
@@ -16751,6 +16944,11 @@ impl MultiRaftClusterNode {
 
     pub fn force_compact_snapshot(&self, shard_id: u32) -> Result<u64> {
         self.manager.force_compact_snapshot(shard_id)
+    }
+
+    /// Compact a snapshot (if needed) on the leader for `shard_id` and stream it to `peer_id`.
+    pub fn trigger_peer_snapshot_repair(&self, shard_id: u32, peer_id: u64) -> Result<bool> {
+        self.manager.trigger_peer_snapshot_repair(shard_id, peer_id)
     }
 
     pub fn max_append_entries_body_bytes(&self) -> usize {
@@ -29971,6 +30169,7 @@ mod tests {
                 ops: Some(advertised_capabilities()),
                 apply_level_min: crate::cluster::apply_level::APPLY_LEVEL_MIN,
                 apply_level_max: crate::cluster::apply_level::APPLY_LEVEL_MAX,
+                apply_halted_index: None,
             },
         );
         let resp = AppendEntriesResp {
@@ -30008,6 +30207,7 @@ mod tests {
                 ops: Some(advertised_capabilities()),
                 apply_level_min: crate::cluster::apply_level::APPLY_LEVEL_MIN,
                 apply_level_max: crate::cluster::apply_level::APPLY_LEVEL_MAX,
+                apply_halted_index: None,
             },
         );
         match leader.next_peer_rpc(3) {
@@ -40737,6 +40937,7 @@ mod tests {
             ops: Some(MULTI_RAFT_SUPPORTED_OPS.iter().map(|s| (*s).to_string()).collect()),
             apply_level_min: min,
             apply_level_max: max,
+            apply_halted_index: None,
         };
         {
             let mut rt = leader.runtime.lock().unwrap();
@@ -41279,6 +41480,7 @@ mod tests {
             ops: Some(advertised_capabilities()),
             apply_level_min: min,
             apply_level_max: max,
+            apply_halted_index: None,
         };
 
         // 1. Before current-term no-op is applied, adoption is blocked even if all voters report 2.
@@ -41778,6 +41980,7 @@ mod tests {
             ops: Some(advertised_capabilities()),
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
+            apply_halted_index: None,
         };
         leader.record_peer_supported_ops(2, caps_l2.clone());
         leader.record_peer_supported_ops(3, caps_l2);
@@ -41840,6 +42043,7 @@ mod tests {
             ops: Some(advertised_capabilities()),
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
+            apply_halted_index: None,
         };
         leader.record_peer_supported_ops(2, caps_l2.clone());
         leader.record_peer_supported_ops(3, caps_l2);
