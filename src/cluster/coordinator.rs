@@ -10891,9 +10891,6 @@ fn broadcast_oidc_settings(
             g.epoch = g.epoch.max(committed_epoch);
             g.digest = Some(digest);
         }
-        state
-            .synced_catalog_epoch
-            .fetch_max(committed_epoch, Ordering::AcqRel);
     }
     state.oidc_apply_failed.store(false, Ordering::Release);
     resp
