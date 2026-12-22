@@ -1887,3 +1887,221 @@ fn test_multishard_coordinator_relocated_cdc_tombstone_broadcast_and_live_flag_i
     drop(s1_db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Verifies that multi-shard `JSONEachRow` custom-table inserts succeed when the table's
+/// `SHOW CREATE TABLE` response exceeds 64 KiB (wide table with 1,400 columns and no `trace_id`),
+/// and that `custom_table_replacing_delete_col` fails closed on HTTP 429 rate-limit or unparsable
+/// `SHOW CREATE TABLE` responses instead of silently falling back to the legacy tombstone heuristic.
+#[test]
+fn test_multishard_coordinator_wide_table_show_create_and_fail_closed_schema_errors() {
+    // Part A: Wide table (> 64 KiB SHOW CREATE TABLE DDL, 1,400 columns, keyless / no trace_id)
+    // on a real 2-shard coordinator must succeed without 502 PayloadTooLarge.
+    {
+        let dir = temp_dir("coord_wide_table");
+        let s0_db = TrajectDb::open(DbConfig::new(dir.join("shard0"))).unwrap();
+        let s1_db = TrajectDb::open(DbConfig::new(dir.join("shard1"))).unwrap();
+        let s0_srv = spawn_server(s0_db.clone(), "127.0.0.1:0", 4).unwrap();
+        let s1_srv = spawn_server(s1_db.clone(), "127.0.0.1:0", 4).unwrap();
+        let ring =
+            parse_shard_spec(&format!("0=http://{},1=http://{}", s0_srv.addr, s1_srv.addr))
+                .unwrap();
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let coord_url = format!("http://{}", coord.addr);
+        let sink = RemoteHttpTrajectDbSink::from_url(
+            &coord_url,
+            None,
+            None,
+            None,
+            NetworkEndpointPolicy {
+                allow_private_endpoints_for_test: true,
+            },
+        )
+        .unwrap();
+
+        let mut col_defs = vec!["`id` Int64".to_string()];
+        for i in 0..1400usize {
+            col_defs.push(format!("`wide_metric_payload_column_{i:04}` Nullable(String)"));
+        }
+        col_defs.push("`__trajectdb_cdc_version` Int64 DEFAULT 0".to_string());
+        col_defs.push("`__trajectdb_cdc_is_deleted` Int64 DEFAULT 0".to_string());
+        col_defs.push("`__trajectdb_cdc_synced_at` String DEFAULT ''".to_string());
+        let create_sql = format!(
+            "CREATE TABLE IF NOT EXISTS `wide_relocated` ({}) ENGINE = ReplacingMergeTree(`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`) ORDER BY (`id`)",
+            col_defs.join(", ")
+        );
+        sink.execute_ddl(&create_sql).unwrap();
+
+        // Confirm SHOW CREATE TABLE actually exceeds the old 64 KiB limit.
+        let show_ddl = s0_db
+            .query("SHOW CREATE TABLE `wide_relocated`")
+            .unwrap()
+            .rows[0][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            show_ddl.len() > 64 * 1024,
+            "expected SHOW CREATE TABLE > 64 KiB, got {} bytes",
+            show_ddl.len()
+        );
+
+        let mut row: CustomRow = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(42));
+        row.insert(
+            "wide_metric_payload_column_0000".into(),
+            JsonValue::String("ok".into()),
+        );
+        row.insert("__trajectdb_cdc_version".into(), JsonValue::Int(10));
+        row.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(0));
+        row.insert(
+            "__trajectdb_cdc_synced_at".into(),
+            JsonValue::String("2026-01-01 00:00:00.000".into()),
+        );
+        sink.insert_rows("wide_relocated", vec![row], "wide-ins-1")
+            .unwrap();
+        assert_eq!(
+            sink.count_live_rows("wide_relocated", "__trajectdb_cdc_is_deleted")
+                .unwrap(),
+            1
+        );
+
+        drop(coord);
+        drop(s0_srv);
+        drop(s1_srv);
+        drop(s0_db);
+        drop(s1_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Part B: Stub shard 0 returning HTTP 429 (rate-limit) or unparsable 200 JSON on
+    // `POST /api/v1/query` (`SHOW CREATE TABLE`): the 2-shard coordinator must fail closed
+    // (returning an error, NEVER forwarding the delete row to shards under the legacy heuristic!).
+    for (case_label, status_line, resp_body) in [
+        (
+            "429_rate_limit",
+            "HTTP/1.1 429 Too Many Requests",
+            r#"{"error":"rate limit exceeded"}"#,
+        ),
+        (
+            "200_corrupt_json",
+            "HTTP/1.1 200 OK",
+            "not-valid-json{{{",
+        ),
+        (
+            "200_unparsable_ddl",
+            "HTTP/1.1 200 OK",
+            r#"{"columns":["statement"],"rows":[["NOT VALID SQL AT ALL"]]}"#,
+        ),
+    ] {
+        let s0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_addr = s0_listener.local_addr().unwrap();
+        s0_listener.set_nonblocking(true).unwrap();
+
+        let s1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s1_addr = s1_listener.local_addr().unwrap();
+        s1_listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let s0_insert_hits = Arc::new(AtomicU64::new(0));
+        let s1_insert_hits = Arc::new(AtomicU64::new(0));
+
+        let stop0 = Arc::clone(&stop);
+        let hits0 = Arc::clone(&s0_insert_hits);
+        let status_owned = status_line.to_string();
+        let body_owned = resp_body.to_string();
+        let h0 = thread::spawn(move || {
+            while !stop0.load(Ordering::Acquire) {
+                if let Ok((mut stream, _)) = s0_listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/api/v1/query") {
+                        let resp = format!(
+                            "{status_owned}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_owned}",
+                            body_owned.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if req.starts_with("POST ") {
+                        hits0.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOK 1";
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    let _ = stream.flush();
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let stop1 = Arc::clone(&stop);
+        let hits1 = Arc::clone(&s1_insert_hits);
+        let h1 = thread::spawn(move || {
+            while !stop1.load(Ordering::Acquire) {
+                if let Ok((mut stream, _)) = s1_listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST ") {
+                        hits1.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOK 1";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let coord_url = format!("http://{}", coord.addr);
+        let sink = RemoteHttpTrajectDbSink::from_url(
+            &coord_url,
+            None,
+            None,
+            None,
+            NetworkEndpointPolicy {
+                allow_private_endpoints_for_test: true,
+            },
+        )
+        .unwrap();
+
+        let mut tomb: CustomRow = BTreeMap::new();
+        tomb.insert("id".into(), JsonValue::Int(1));
+        tomb.insert("trace_id".into(), JsonValue::Null);
+        tomb.insert("__trajectdb_cdc_version".into(), JsonValue::Int(99));
+        tomb.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(1));
+        let err = sink
+            .insert_rows("relocated_events", vec![tomb], &format!("fail-closed-{case_label}"))
+            .expect_err("schema read error must fail closed instead of falling back");
+        assert!(
+            err.to_string().contains("tombstone routing")
+                || err.to_string().contains("429")
+                || err.to_string().contains("502"),
+            "{case_label}: unexpected error: {err}"
+        );
+        assert_eq!(
+            s0_insert_hits.load(Ordering::Relaxed),
+            0,
+            "{case_label}: coordinator must not forward insert to shard 0 after failed schema read"
+        );
+        assert_eq!(
+            s1_insert_hits.load(Ordering::Relaxed),
+            0,
+            "{case_label}: coordinator must not forward insert to shard 1 after failed schema read"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(coord);
+        h0.join().unwrap();
+        h1.join().unwrap();
+    }
+}

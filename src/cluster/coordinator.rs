@@ -16676,21 +16676,13 @@ fn scatter_gather_parquet_export(
 }
 
 fn is_cdc_delete_tombstone(row: &JsonValue, explicit_delete_col: Option<&str>) -> bool {
-    let is_truthy = |v: &JsonValue| match v {
-        JsonValue::Int(i) => *i != 0,
-        JsonValue::Bool(b) => *b,
-        JsonValue::String(s) => {
-            let t = s.trim();
-            t == "1" || t.eq_ignore_ascii_case("true")
-        }
-        _ => false,
-    };
+    let is_tombstone_val = |v: &JsonValue| v.as_i64() == Some(1) || v.as_bool() == Some(true);
     if let Some(col) = explicit_delete_col {
-        return row.get(col).is_some_and(is_truthy);
+        return row.get(col).is_some_and(is_tombstone_val);
     }
     for col in ["_peerdb_is_deleted", "is_deleted"] {
         if let Some(v) = row.get(col)
-            && is_truthy(v)
+            && is_tombstone_val(v)
         {
             return true;
         }
@@ -16698,22 +16690,45 @@ fn is_cdc_delete_tombstone(row: &JsonValue, explicit_delete_col: Option<&str>) -
     false
 }
 
-/// Inspect shard 0's writer catalog via `SHOW CREATE TABLE` to discover the target table's
-/// explicit `ReplacingMergeTree(..., is_deleted_col)` column name (for example
+/// Returns `true` when a `POST /api/v1/query` error response indicates a genuine missing table
+/// (`404`, ClickHouse `Code: 60.`, or `400` carrying `DbError::NotFound`'s `"not found"` error),
+/// so `custom_table_replacing_delete_col` can let the downstream shard `INSERT` emit its normal
+/// table-not-found error instead of masking it.
+fn is_show_create_table_not_found(status: u16, resp_bytes: &[u8]) -> bool {
+    if status == 404 {
+        return true;
+    }
+    let text = String::from_utf8_lossy(resp_bytes);
+    if text.contains("Code: 60.") {
+        return true;
+    }
+    if status == 400
+        && let Ok(v) = json::parse(&text)
+        && let Some(err_msg) = v.get("error").and_then(|e| e.as_str())
+    {
+        return err_msg.to_ascii_lowercase().contains("not found");
+    }
+    false
+}
+
+/// Inspect a shard 0 endpoint via `SHOW CREATE TABLE` (`send_with_safe_failover`) to discover the
+/// target table's explicit `ReplacingMergeTree(..., is_deleted_col)` column name (for example
 /// `__trajectdb_cdc_is_deleted` on collision-relocated CDC tables, or `_peerdb_is_deleted` /
 /// `is_deleted` on default CDC tables).
 ///
-/// Querying shard 0's writer directly avoids stateless-reader schema lag right after `CREATE TABLE`
-/// or mid-stream `ALTER TABLE RENAME COLUMN`. Returns `Ok(None)` for 4xx (such as table not found),
-/// non-`ReplacingMergeTree` engines, or single-argument `ReplacingMergeTree(ver)` tables (which
-/// fall back to the legacy `_peerdb_is_deleted`/`is_deleted` heuristic). Fails closed on 5xx or
-/// transport errors so a multi-shard tombstone is never silently misrouted.
+/// Uses a 16 MiB response cap so wide tables (up to PostgreSQL's 1,600-column limit) succeed.
+/// Returns `Ok(None)` only for a genuine missing table (`404` / `Code: 60.` / `400` not-found),
+/// a non-`ReplacingMergeTree` table/dictionary/view, or a single-argument `ReplacingMergeTree(ver)`
+/// table (which falls back to the legacy `_peerdb_is_deleted`/`is_deleted` heuristic). Fails
+/// closed on `429`, `5xx`, other non-200 statuses, transport errors, or unparsable 200 responses
+/// so transient or corrupt schema reads never fall back silently to the legacy heuristic.
 fn custom_table_replacing_delete_col(
     state: &CoordinatorState,
     shard0_eps: &[String],
     raw_target_parts: &[&str],
     fwd_hdrs: &[(String, String)],
 ) -> std::result::Result<Option<String>, (u16, String)> {
+    const MAX_SHOW_CREATE_RESP_BYTES: usize = 16 * 1024 * 1024;
     if raw_target_parts.is_empty() {
         return Ok(None);
     }
@@ -16738,7 +16753,7 @@ fn custom_table_replacing_delete_col(
         body.as_bytes(),
         &hdrs,
         true,
-        64 * 1024,
+        MAX_SHOW_CREATE_RESP_BYTES,
     ) {
         Ok(res) => res,
         Err(e) => {
@@ -16750,25 +16765,35 @@ fn custom_table_replacing_delete_col(
             ));
         }
     };
-    if status >= 500 {
+    if status != 200 {
+        if is_show_create_table_not_found(status, &resp_bytes) {
+            return Ok(None);
+        }
         let msg = String::from_utf8_lossy(&resp_bytes);
         return Err((
             status,
             format!(
-                "cannot read ReplacingMergeTree schema of '{quoted_target}' for tombstone routing: {msg}"
+                "cannot read ReplacingMergeTree schema of '{quoted_target}' for tombstone routing (HTTP {status}): {msg}"
             ),
         ));
     }
-    if status != 200 {
-        return Ok(None);
-    }
-    let Ok(resp_str) = std::str::from_utf8(&resp_bytes) else {
-        return Ok(None);
-    };
-    let Ok(v) = json::parse(resp_str) else {
-        return Ok(None);
-    };
-    let ddl_opt = v
+    let resp_str = std::str::from_utf8(&resp_bytes).map_err(|e| {
+        (
+            502,
+            format!(
+                "invalid UTF-8 in SHOW CREATE TABLE response for '{quoted_target}' during tombstone routing: {e}"
+            ),
+        )
+    })?;
+    let v = json::parse(resp_str).map_err(|e| {
+        (
+            502,
+            format!(
+                "invalid JSON in SHOW CREATE TABLE response for '{quoted_target}' during tombstone routing: {e}"
+            ),
+        )
+    })?;
+    let ddl = v
         .get("rows")
         .and_then(|r| r.as_array())
         .and_then(|rows| rows.first())
@@ -16783,10 +16808,15 @@ fn custom_table_replacing_delete_col(
                         .and_then(|obj| obj.values().next())
                         .and_then(|c| c.as_str())
                 })
-        });
-    let Some(ddl) = ddl_opt else {
-        return Ok(None);
-    };
+        })
+        .ok_or_else(|| {
+            (
+                502,
+                format!(
+                    "SHOW CREATE TABLE '{quoted_target}' returned no DDL row during tombstone routing"
+                ),
+            )
+        })?;
     match crate::query::parser::parse_query_with_dialect(
         ddl,
         crate::query::lexer::SqlDialect::ClickHouse,
@@ -16799,7 +16829,24 @@ fn custom_table_replacing_delete_col(
                 },
             ..
         }) => Ok(is_deleted_col),
-        _ => Ok(None),
+        Ok(
+            crate::query::ast::Statement::CreateCustomTable { .. }
+            | crate::query::ast::Statement::CreateDictionary { .. }
+            | crate::query::ast::Statement::CreateMaterializedView { .. }
+            | crate::query::ast::Statement::CreateView { .. },
+        ) => Ok(None),
+        Ok(_) => Err((
+            502,
+            format!(
+                "SHOW CREATE TABLE '{quoted_target}' returned unexpected DDL during tombstone routing"
+            ),
+        )),
+        Err(e) => Err((
+            502,
+            format!(
+                "cannot parse SHOW CREATE TABLE DDL for '{quoted_target}' during tombstone routing: {e}"
+            ),
+        )),
     }
 }
 
