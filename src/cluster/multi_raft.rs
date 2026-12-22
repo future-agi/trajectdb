@@ -971,6 +971,17 @@ pub(crate) fn with_raft_apply_entry_for_test<R>(
     f()
 }
 
+/// Test helper exposing `AppliedEntryError::from_apply_error(...).is_some()` for unit tests
+/// outside `multi_raft` to verify whether a replicated apply error is recorded deterministically
+/// (`true`) or halts apply (`false`).
+#[cfg(test)]
+pub(crate) fn is_recordable_apply_error_for_test(
+    err: &DbError,
+    is_locally_proposed: bool,
+) -> bool {
+    AppliedEntryError::from_apply_error(err, is_locally_proposed).is_some()
+}
+
 /// Run `f` on this thread as if Raft log entry `(shard_id, raft_index)` were being applied with
 /// the leader's log timestamp `floor_ns`. `stamped` selects an `execute_ddl_at` entry (cutoff and
 /// delete-row rule from the entry) instead of a legacy `execute_ddl` entry.
@@ -8052,6 +8063,8 @@ impl ShardRaftGroup {
             .eval_lsm
             .retain_raft_tombstones = true;
         set_db_shard_active_apply_level(&cfg.db, cfg.shard_id, Some(active_apply_level));
+        // Never auto-refresh dictionaries outside Raft on a Multi-Raft replica.
+        cfg.db.dictionaries().set_multi_raft_member(true);
 
         Ok(Arc::new(Self {
             shard_id: cfg.shard_id,
@@ -8291,6 +8304,13 @@ impl ShardRaftGroup {
         self.runtime
             .lock()
             .map(|rt| rt.active_apply_level)
+            .unwrap_or(0)
+    }
+
+    fn effective_apply_level(&self) -> u32 {
+        self.runtime
+            .lock()
+            .map(|rt| rt.effective_apply_level())
             .unwrap_or(0)
     }
 
@@ -12966,6 +12986,37 @@ impl ShardRaftGroup {
                     return Err(DbError::NotFound(format!("database '{clean}' not found")));
                 }
             }
+            Statement::CreateDictionary {
+                source: crate::query::ast::ClickHouseDictSourceSpec::JsonFile(_),
+                ..
+            } => {
+                if self.effective_apply_level()
+                    >= crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+                {
+                    return Err(DbError::InvalidArgument(
+                        "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                    ));
+                }
+            }
+            Statement::ReloadDictionary { name } => {
+                if self.effective_apply_level()
+                    >= crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+                    && self.leader_ready_for_catalog_check()?
+                    && let Some(def) = self.db.dictionaries().get_dictionary(name)?
+                    && let crate::storage::dictionaries::DictionarySource::Table(ref tbl) =
+                        def.source
+                    && self.db.custom_tables().sql_table_name(tbl).is_none()
+                    && self
+                        .db
+                        .custom_tables()
+                        .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")
+                        .is_ok()
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "source table '{tbl}' for dictionary '{name}' not found"
+                    )));
+                }
+            }
             Statement::DropDictionary { name, if_exists } => {
                 let dicts = self.db.dictionaries();
                 let lookup = || -> Result<Option<crate::storage::dictionaries::DictionaryDef>> {
@@ -13516,6 +13567,7 @@ impl ShardRaftGroup {
         let mut legacy_lww_spans: Option<Vec<Span>> = None;
         let check_eqver_below_level =
             self.apply_level() < crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE;
+        let mut file_dict_create = false;
         // Apply level under which leader geo-residency pre-checks ran; verified against
         // `stamp_level` under the runtime lock before appending so a concurrent apply-level
         // adoption cannot stamp level 2 onto an entry pre-checked at level 1.
@@ -13531,6 +13583,13 @@ impl ShardRaftGroup {
                 sql, caller_role, ..
             } => {
                 let stmt = crate::query::parser::parse_query(sql)?;
+                file_dict_create = matches!(
+                    stmt,
+                    crate::query::ast::Statement::CreateDictionary {
+                        source: crate::query::ast::ClickHouseDictSourceSpec::JsonFile(_),
+                        ..
+                    }
+                );
                 let kms_level = self.effective_apply_level_snapshot();
                 if pre_check_replicated_kms_stmt(&stmt, kms_level)? {
                     pre_check_apply_level = Some(kms_level);
@@ -14730,6 +14789,13 @@ impl ShardRaftGroup {
                     "shard {} advanced to apply level {stamp_level} while resolving geo trace tenants; retry proposal",
                     self.shard_id
                 )));
+            }
+            if file_dict_create
+                && stamp_level >= crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+            {
+                return Err(DbError::InvalidArgument(
+                    "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                ));
             }
             if let Some(checked_level) = geo_pre_checked_level
                 && checked_level < stamp_level
@@ -49541,6 +49607,129 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn test_leader_refuses_level2_file_dict_create_and_missing_table_reload_before_propose() {
+        let admin_token = "dict-l2-admin";
+        let (dir, db, group) = elected_leader_with_admin_key("dict_l2_leader", admin_token);
+        let file_path = dir.join("d.json");
+        fs::write(&file_path, r#"[{"id":"k1","v":"v1"}]"#).unwrap();
+        let file_esc = file_path.to_string_lossy().replace('\'', "''");
+        let file_create_sql = format!(
+            "CREATE DICTIONARY d_file (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(FILE(PATH '{file_esc}')) LAYOUT(HASHED()) LIFETIME(0)"
+        );
+
+        // At level 1 (default before adoption), FILE dictionary CREATE is NOT refused by the
+        // level-2 gate so mixed-version groups preserve dev behavior.
+        assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_MIN);
+        let l1_res = group.propose_cmd_local(
+            MultiRaftCmd::ExecuteDdl {
+                sql: file_create_sql.clone(),
+                caller_role: None,
+                fencing_term: 0,
+            },
+            None,
+        );
+        assert!(
+            l1_res.is_ok_and(|r| r.is_ok()),
+            "level-1 ExecuteDdl CREATE DICTIONARY SOURCE(FILE) must not be refused before log"
+        );
+
+        // Advance shard to apply level 2 and mark the level-1 entry applied so catalog precheck runs.
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let last = rt.node.last_log_index();
+            rt.node.commit_index = last;
+            rt.node.last_applied = last;
+            rt.persisted_applied_index = last;
+            rt.last_catalog_change_index = last;
+        }
+        group
+            .record_active_apply_level(crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS)
+            .unwrap();
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+        );
+
+        // At level 2, FILE dictionary CREATE is refused before entering the log with deterministic
+        // InvalidArgument.
+        let before_file = group.runtime.lock().unwrap().node.last_log_index();
+        let l2_file_err = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    sql: file_create_sql,
+                    caller_role: None,
+                    fencing_term: 0,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(l2_file_err, DbError::InvalidArgument(ref m) if m.contains("FILE dictionary source is not supported")),
+            "expected deterministic InvalidArgument pre-log refusal, got {l2_file_err:?}"
+        );
+        assert_eq!(
+            group.runtime.lock().unwrap().node.last_log_index(),
+            before_file,
+            "refused level-2 FILE CREATE DICTIONARY must not enter the log"
+        );
+        assert!(
+            AppliedEntryError::from_apply_error(&l2_file_err, false).is_some(),
+            "InvalidArgument refusal must be recorded on followers, never halting apply"
+        );
+
+        // Create a table-backed dictionary, drop its source table, wait for leader apply, and
+        // confirm level-2 ExecuteDdl RELOAD DICTIONARY is refused before entering the log.
+        db.query_as_role(
+            "CREATE TABLE t_src_precheck (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY d_tbl_precheck (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 't_src_precheck')) LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("DROP TABLE t_src_precheck", None).unwrap();
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let last = rt.node.last_log_index();
+            rt.node.commit_index = last;
+            rt.node.last_applied = last;
+            rt.persisted_applied_index = last;
+            rt.last_catalog_change_index = last;
+        }
+        let before_reload = group.runtime.lock().unwrap().node.last_log_index();
+        let l2_reload_err = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    sql: "RELOAD DICTIONARY d_tbl_precheck".to_string(),
+                    caller_role: None,
+                    fencing_term: 0,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(l2_reload_err, DbError::InvalidArgument(ref m) if m.contains("t_src_precheck") && m.contains("not found")),
+            "expected deterministic InvalidArgument pre-log refusal for missing source table, got {l2_reload_err:?}"
+        );
+        assert_eq!(
+            group.runtime.lock().unwrap().node.last_log_index(),
+            before_reload,
+            "refused level-2 RELOAD DICTIONARY must not enter the log"
+        );
+        assert!(
+            AppliedEntryError::from_apply_error(&l2_reload_err, false).is_some(),
+            "InvalidArgument refusal must be recorded on followers, never halting apply"
+        );
+
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A shard leader refuses a span write that carries a superuser `lww_scope` before it enters
     /// the log, since replicas ignore the scope in the entries this release writes.
     #[test]
@@ -62922,8 +63111,9 @@ mod routed_replication_tests {
             fs::write(&dict_json_path, val.to_canonical_string()).unwrap();
         }
 
-        // Update the source file so we can verify passive auto-refresh genuinely reloaded it on
-        // the leader without upgrading `has_raw_rls_values`.
+        // Update the source file so we can verify Multi-Raft suppresses passive local
+        // auto-refresh outside Raft apply, and that explicit replicated `RELOAD DICTIONARY`
+        // atomically loads `"a_v2"` and upgrades `has_raw_rls_values` across every replica.
         fs::write(
             &file_path,
             "{\"id\":1,\"project_id\":\"proj_a\",\"secret\":\"a_v2\"}\n\
@@ -62973,25 +63163,27 @@ mod routed_replication_tests {
         };
         let follower = (leader + 1) % 3;
 
-        // Trigger passive LIFETIME auto-refresh ONLY on the leader via a local superuser read.
+        // A local superuser read on a Multi-Raft leader must NOT passively auto-refresh an
+        // expired FILE dictionary outside Raft apply (so leader and followers never diverge on
+        // either cached values or `has_raw_rls_values`).
         let su_val = dbs[leader]
             .query("SELECT dictGet('file_dict','secret',toUInt64(1))")
             .unwrap();
         assert_eq!(
             su_val.rows[0][0],
-            JsonValue::String("a_v2".into()),
-            "passive LIFETIME auto-refresh must still serve fresh file data to superuser"
+            JsonValue::String("a_v1".into()),
+            "Multi-Raft leader must skip passive LIFETIME auto-refresh outside replicated apply"
         );
         assert!(
-            !dbs[leader].dictionaries().is_expired("file_dict").unwrap(),
-            "leader must have refreshed file_dict locally"
+            dbs[leader].dictionaries().is_expired("file_dict").unwrap(),
+            "leader must remain unrefreshed until explicit replicated RELOAD DICTIONARY"
         );
         assert!(
             dbs[follower].dictionaries().is_expired("file_dict").unwrap(),
             "follower must remain unrefreshed"
         );
 
-        // Even after the leader's local passive refresh, a level-2 replicated write by `writer`
+        // Even after a local superuser read on the leader, a level-2 replicated write by `writer`
         // (with an applicable row policy) MUST still be refused deterministically on the leader
         // instead of entering Raft and halting the unrefreshed follower.
         let dml_sql =
@@ -63004,7 +63196,8 @@ mod routed_replication_tests {
                     "{label}: timed out waiting for level-2 leader refusal"
                 );
                 let l = wait_level2_leader();
-                // Ensure the current leader has passively refreshed (if leadership moved).
+                // Issue a local superuser read on the current leader (if leadership moved) to
+                // confirm passive refresh stays suppressed and never flips legacy RLS refusal.
                 let _ = dbs[l].query("SELECT dictGet('file_dict','secret',toUInt64(1))");
                 match groups[l].propose_cmd_local(cmd.clone(), None) {
                     Err(DbError::PermissionDenied(_)) => return,

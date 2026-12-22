@@ -11850,6 +11850,17 @@ fn execute_statement_inner_body(
                     }
                 })
                 .map(|d| {
+                    if !crate::cluster::apply_level::dict_in_replicated_apply() {
+                        match &d.source {
+                            DictionarySource::JsonFile(_) => {
+                                db.dictionaries().maybe_auto_refresh_file(&d.name);
+                            }
+                            DictionarySource::Table(_) => {
+                                maybe_auto_refresh_table_dict_in_db(db, &d.name);
+                            }
+                            DictionarySource::Inline => {}
+                        }
+                    }
                     let cnt = db.dictionaries().entry_count(&d.name).unwrap_or(0);
                     vec![
                         JsonValue::String(d.name),
@@ -12145,7 +12156,19 @@ fn execute_statement_inner_body(
             } else {
                 None
             };
-            let canonical = if custom_schema.is_some() || inc_mv.is_some() {
+            let is_builtin_or_alias = crate::engine::is_builtin_table_name(&low)
+                || matches!(
+                    low.as_str(),
+                    "tracer_observation_span_v2" | "tracer_eval_logger_v2" | "rollout_forest"
+                );
+            let dict_def = if custom_schema.is_none() && inc_mv.is_none() && !is_builtin_or_alias {
+                db.dictionaries()
+                    .get_dictionary(&table)?
+                    .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
+            } else {
+                None
+            };
+            let canonical = if custom_schema.is_some() || inc_mv.is_some() || dict_def.is_some() {
                 low.as_str()
             } else {
                 match low.as_str() {
@@ -12213,6 +12236,45 @@ fn execute_statement_inner_body(
                     caller.is_admin,
                     caller.tenant_scope.as_deref(),
                 )?;
+            }
+            if let Some(ref dd) = dict_def
+                && !caller.is_admin
+                && (dd.owner_role.is_some() || dd.tenant_scope.is_some())
+            {
+                dd.check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )?;
+            }
+            if let Some(dd) = dict_def {
+                let mut seen = HashSet::new();
+                let mut rows = Vec::with_capacity(dd.primary_keys.len() + dd.attributes.len());
+                for pk in &dd.primary_keys {
+                    if seen.insert(pk.to_ascii_lowercase()) {
+                        rows.push(vec![
+                            JsonValue::String(pk.clone()),
+                            JsonValue::String(dd.primary_key_ch_type(pk)),
+                        ]);
+                    }
+                }
+                for attr in &dd.attributes {
+                    if seen.insert(attr.name.to_ascii_lowercase()) {
+                        rows.push(vec![
+                            JsonValue::String(attr.name.clone()),
+                            JsonValue::String(attr.ch_type_str()),
+                        ]);
+                    }
+                }
+                return Ok(QueryResult {
+                    columns: vec!["name".into(), "type".into()],
+                    rows,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: None,
+                    extra_json: None,
+                });
             }
             if let Some(cs) = custom_schema {
                 let any_encrypted = cs.columns.iter().any(|c| c.encryption.is_some());
@@ -13412,6 +13474,15 @@ fn execute_statement_inner_body(
                 ClickHouseDictSourceSpec::Inline => DictionarySource::Inline,
                 ClickHouseDictSourceSpec::Table(t) => DictionarySource::Table(t),
                 ClickHouseDictSourceSpec::JsonFile(p) => {
+                    if crate::cluster::apply_level::dict_in_replicated_apply()
+                        && !crate::cluster::apply_level::dict_replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                        )
+                    {
+                        return Err(DbError::InvalidArgument(
+                            "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                        ));
+                    }
                     if !caller.is_admin {
                         return Err(DbError::PermissionDenied(
                             "FILE dictionary source requires admin privileges".into(),
@@ -13434,28 +13505,55 @@ fn execute_statement_inner_body(
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
+            let legacy_l1_apply = crate::cluster::apply_level::dict_replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+            );
             let mut attrs = Vec::new();
+            let mut primary_key_types = BTreeMap::new();
             for col in columns {
                 if pk_set.contains(&col.name.to_ascii_lowercase()) {
+                    if !legacy_l1_apply {
+                        let ch_ty = CustomColType::parse_ch_type(&col.ch_type)
+                            .map(|t| t.to_ch_type_str())
+                            .unwrap_or_else(|_| col.ch_type.clone());
+                        primary_key_types.insert(col.name, ch_ty);
+                    }
                     continue;
                 }
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
-                    if crate::cluster::apply_level::apply_semantics_at_least(
-                        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
-                    ) && let Some(msg) = empty_ctx.permission_error.get()
-                    {
-                        return Err(DbError::PermissionDenied(msg.clone()));
+                    if legacy_l1_apply {
+                        let _ = empty_ctx.take_eval_error();
+                        if crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                        ) && let Some(msg) = empty_ctx.permission_error.get()
+                        {
+                            return Err(DbError::PermissionDenied(msg.clone()));
+                        }
+                        if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                            return Err(regex_abort_error(qctx));
+                        }
+                        DictValue::from_json(&jv)
+                    } else {
+                        if let Some(err) = empty_ctx.take_eval_error() {
+                            return Err(err);
+                        }
+                        if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                            return Err(regex_abort_error(qctx));
+                        }
+                        attr_type.coerce(&jv)
                     }
-                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
-                        return Err(regex_abort_error(qctx));
-                    }
-                    DictValue::from_json(&jv)
                 } else {
                     default_dict_value_for_type(&attr_type)
                 };
-                attrs.push(DictionaryAttrDef::new(col.name, attr_type, default_value));
+                let attr_def = DictionaryAttrDef::new(col.name, attr_type, default_value);
+                let attr_def = if legacy_l1_apply {
+                    attr_def.with_legacy_datetime_precision()
+                } else {
+                    attr_def.with_ch_type_str(&col.ch_type)
+                };
+                attrs.push(attr_def);
             }
             let table_src = match &dict_source {
                 DictionarySource::Table(t) => Some(t.clone()),
@@ -13478,28 +13576,54 @@ fn execute_statement_inner_body(
                 dict_source,
                 lifetime_secs,
             );
+            if !legacy_l1_apply {
+                def = def
+                    .with_primary_key_types(primary_key_types)
+                    .with_refresh_scope(
+                        caller.role_name.clone(),
+                        caller.tenant_scope.clone(),
+                        table_rls_pairs.clone(),
+                        caller.is_admin && table_rls_pairs.is_empty() && caller.tenant_scope.is_none(),
+                    );
+            }
             if !caller.is_admin {
                 def = def
                     .with_owner_role(caller.role_name.clone())
                     .with_tenant_scope(caller.tenant_scope.clone());
             }
-            let installed = db.dictionaries().create_dictionary_with_status(
-                def,
-                or_replace,
-                if_not_exists,
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
-            if installed
-                && let Some(tbl) = table_src
-                && resolve_custom_table_name(db, &tbl).is_some()
-            {
-                db.dictionaries().reload_dictionary_from_table_with_rls(
-                    &name,
-                    db.custom_tables(),
+            if legacy_l1_apply {
+                // Level-1 apply keeps the earlier two-step behavior: install the definition
+                // first, then load the backing table (leaving the empty definition on load error).
+                let installed = db.dictionaries().create_dictionary_with_status(
+                    def,
+                    or_replace,
+                    if_not_exists,
                     caller.role_name.as_deref(),
+                    caller.is_admin,
                     caller.tenant_scope.as_deref(),
+                )?;
+                if installed
+                    && let Some(tbl) = table_src
+                    && resolve_custom_table_name(db, &tbl).is_some()
+                {
+                    db.dictionaries().reload_dictionary_from_table_with_rls(
+                        &name,
+                        db.custom_tables(),
+                        caller.role_name.as_deref(),
+                        caller.tenant_scope.as_deref(),
+                        &table_rls_pairs,
+                        caller.is_admin && table_rls_pairs.is_empty(),
+                    )?;
+                }
+            } else {
+                db.dictionaries().create_dictionary_from_table_with_status(
+                    def,
+                    or_replace,
+                    if_not_exists,
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                    Some(db.custom_tables()),
                     &table_rls_pairs,
                     caller.is_admin && table_rls_pairs.is_empty(),
                 )?;
@@ -13556,24 +13680,52 @@ fn execute_statement_inner_body(
                     }
                     db.dictionaries().reload_dictionary(&name)?
                 }
-                DictionarySource::Table(tbl) if resolve_custom_table_name(db, tbl).is_some() => {
-                    let target_tbl =
-                        resolve_custom_table_name(db, tbl).unwrap_or_else(|| tbl.clone());
+                DictionarySource::Table(tbl) => {
+                    let Some(target_tbl) = resolve_custom_table_name(db, tbl) else {
+                        if crate::cluster::apply_level::dict_replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                        ) {
+                            return Ok(ok_status_res(
+                                &format!("RELOAD DICTIONARY {name}"),
+                                db.dictionaries().reload_dictionary(&name)? as i64,
+                                start,
+                            ));
+                        }
+                        // Check local corrupt-unavailable hold before returning deterministic
+                        // `InvalidArgument` in level-2 replicated apply (or `NotFound` directly)
+                        // so a replica with a locally held-unavailable source table halts apply
+                        // with `Corruption` instead of diverging from healthy replicas.
+                        db.custom_tables()
+                            .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
+                        if crate::cluster::apply_level::dict_in_replicated_apply() {
+                            return Err(DbError::InvalidArgument(format!(
+                                "source table '{tbl}' for dictionary '{name}' not found"
+                            )));
+                        }
+                        return Err(DbError::NotFound(format!(
+                            "source table '{tbl}' for dictionary '{name}' not found"
+                        )));
+                    };
                     let rls = check_table_and_rls(db, active_role, &target_tbl, false)?;
                     let rls_pairs: Vec<(String, String)> = rls
                         .iter()
                         .map(|p| (p.filter_column.to_ascii_lowercase(), p.filter_value.clone()))
                         .collect();
-                    db.dictionaries().reload_dictionary_from_table_with_rls(
-                        &name,
-                        db.custom_tables(),
-                        caller.role_name.as_deref(),
-                        caller.tenant_scope.as_deref(),
-                        &rls_pairs,
-                        caller.is_admin && rls_pairs.is_empty(),
-                    )?
+                    let stamp_legacy = !crate::cluster::apply_level::dict_replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                    );
+                    db.dictionaries()
+                        .reload_dictionary_from_table_with_rls_stamping(
+                            &name,
+                            db.custom_tables(),
+                            caller.role_name.as_deref(),
+                            caller.tenant_scope.as_deref(),
+                            &rls_pairs,
+                            caller.is_admin && rls_pairs.is_empty(),
+                            stamp_legacy,
+                        )?
                 }
-                _ => db.dictionaries().reload_dictionary(&name)?,
+                DictionarySource::Inline => db.dictionaries().reload_dictionary(&name)?,
             };
             Ok(ok_status_res(
                 &format!("RELOAD DICTIONARY {name}"),
@@ -14294,24 +14446,103 @@ fn execute_statement_inner_body(
                 }
                 SystemCommand::ReloadDictionaries => {
                     let dicts = db.dictionaries().list_dictionaries()?;
+                    let legacy_apply = crate::cluster::apply_level::dict_replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                    );
+                    let in_replicated = crate::cluster::apply_level::dict_in_replicated_apply();
                     let mut reloaded = 0i64;
                     for d in dicts {
                         match &d.source {
-                            DictionarySource::Table(tbl)
-                                if resolve_custom_table_name(db, tbl).is_some() =>
-                            {
-                                db.dictionaries().reload_dictionary_from_table_scoped(
-                                    &d.name,
-                                    db.custom_tables(),
-                                    caller.tenant_scope.as_deref(),
-                                    caller.is_admin,
-                                )?;
+                            DictionarySource::Table(tbl) => {
+                                let Some(target_tbl) = resolve_custom_table_name(db, tbl) else {
+                                    if legacy_apply {
+                                        let _ = db.dictionaries().reload_dictionary(&d.name);
+                                        reloaded += 1;
+                                    } else if in_replicated {
+                                        db.custom_tables().ensure_not_unavailable(
+                                            tbl,
+                                            "SYSTEM RELOAD DICTIONARIES",
+                                        )?;
+                                    }
+                                    continue;
+                                };
+                                if legacy_apply {
+                                    db.dictionaries().reload_dictionary_from_table_scoped(
+                                        &d.name,
+                                        db.custom_tables(),
+                                        caller.tenant_scope.as_deref(),
+                                        caller.is_admin,
+                                    )?;
+                                    reloaded += 1;
+                                } else {
+                                    let res = if !d.can_auto_refresh_table() {
+                                        match check_table_and_rls(
+                                            db,
+                                            active_role,
+                                            &target_tbl,
+                                            false,
+                                        ) {
+                                            Ok(rls)
+                                                if rls.is_empty()
+                                                    && caller.tenant_scope.is_none() =>
+                                            {
+                                                match legacy_admin_dict_has_ambiguous_rls(
+                                                    db,
+                                                    &target_tbl,
+                                                ) {
+                                                    Ok(false) => db
+                                                        .dictionaries()
+                                                        .reload_dictionary_from_table_with_rls(
+                                                            &d.name,
+                                                            db.custom_tables(),
+                                                            None,
+                                                            None,
+                                                            &[],
+                                                            true,
+                                                        ),
+                                                    // Ambiguous legacy admin dictionary (an admin
+                                                    // RLS policy exists on the source table): skip
+                                                    // deterministically without widening.
+                                                    Ok(true) => continue,
+                                                    Err(e) => Err(e),
+                                                }
+                                            }
+                                            // Caller itself has RLS or tenant scope on a legacy
+                                            // ownerless dictionary: skip deterministically.
+                                            Ok(_) => continue,
+                                            Err(e) => Err(e),
+                                        }
+                                    } else {
+                                        reload_table_dict_with_def_scope(db, &d, &target_tbl, true)
+                                    };
+                                    match res {
+                                        Ok(_) => reloaded += 1,
+                                        Err(
+                                            DbError::InvalidArgument(_)
+                                            | DbError::PayloadTooLarge(_)
+                                            | DbError::Json(_),
+                                        ) => continue,
+                                        Err(DbError::PermissionDenied(ref msg))
+                                            if is_deterministic_dict_reload_permission_denied(
+                                                msg,
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(e) if in_replicated => return Err(e),
+                                        Err(_) => continue,
+                                    }
+                                }
                             }
                             _ => {
-                                let _ = db.dictionaries().reload_dictionary(&d.name);
+                                if legacy_apply {
+                                    let _ = db.dictionaries().reload_dictionary(&d.name);
+                                    reloaded += 1;
+                                } else if db.dictionaries().reload_dictionary(&d.name).is_ok() {
+                                    reloaded += 1;
+                                }
                             }
                         }
-                        reloaded += 1;
                     }
                     Ok(ok_status_res("SYSTEM RELOAD DICTIONARIES", reloaded, start))
                 }
@@ -18592,7 +18823,10 @@ fn eval_dict_has_lookup(
             }
             false
         }
-        Err(_) => false,
+        Err(err) => {
+            record_dict_lookup_error(ctx, err);
+            false
+        }
     }
 }
 
@@ -50968,6 +51202,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Int(0);
                 };
                 let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
+                maybe_auto_refresh_table_dict(ctx, &dict_name);
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
                 let has = eval_dict_has_lookup(store, &dict_name, &dict_key, ctx);
@@ -50990,6 +51225,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
+                maybe_auto_refresh_table_dict(ctx, &dict_name);
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
@@ -51004,12 +51240,33 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                             def.attributes
                                 .into_iter()
                                 .find(|a| a.name == attr_name)
-                                .map(|a| a.default_value.to_json())
+                                .map(|a| {
+                                    crate::storage::dictionaries::normalize_attr_value_for_read(
+                                        &a.attr_type,
+                                        a.default_value,
+                                    )
+                                    .to_json()
+                                })
                         })
                         .unwrap_or(JsonValue::Null),
-                    Err(_) => JsonValue::Null,
+                    Err(DbError::PermissionDenied(_)) => JsonValue::Null,
+                    Err(err) => {
+                        record_dict_lookup_error(ctx, err);
+                        JsonValue::Null
+                    }
                 };
-                coerce_dict_get_result(name.as_str(), raw)
+                let dt_prec = if name == "DICTGETDATETIME" {
+                    store
+                        .attr_datetime_precision_spec(&dict_name, &attr_name)
+                        .map(|spec| {
+                            crate::storage::dictionaries::resolve_datetime_precision_for_value(
+                                spec, &raw,
+                            )
+                        })
+                } else {
+                    None
+                };
+                coerce_dict_get_result(name.as_str(), raw, dt_prec)
             }
             "DICTGETORDEFAULT"
             | "DICTGETSTRINGORDEFAULT"
@@ -51026,6 +51283,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
+                maybe_auto_refresh_table_dict(ctx, &dict_name);
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
@@ -51034,9 +51292,18 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => eval_expr(def_arg, row, ctx),
                     Err(DbError::PermissionDenied(_)) => JsonValue::Null,
-                    Err(_) => eval_expr(def_arg, row, ctx),
+                    Err(err) => {
+                        if !crate::cluster::apply_level::dict_replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                        ) {
+                            ctx.record_eval_error(normalize_dict_lookup_error_for_apply(err));
+                            JsonValue::Null
+                        } else {
+                            eval_expr(def_arg, row, ctx)
+                        }
+                    }
                 };
-                coerce_dict_get_result(name.as_str(), raw)
+                coerce_dict_get_result(name.as_str(), raw, None)
             }
             "DICTGETORNULL" => {
                 let (Some(store), Some(d_arg), Some(a_arg), Some(k_arg)) =
@@ -51045,12 +51312,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
+                maybe_auto_refresh_table_dict(ctx, &dict_name);
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
                 match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx) {
                     Ok(Some(dv)) => dv.to_json(),
-                    Ok(None) | Err(_) => JsonValue::Null,
+                    Ok(None) | Err(DbError::PermissionDenied(_)) => JsonValue::Null,
+                    Err(err) => {
+                        record_dict_lookup_error(ctx, err);
+                        JsonValue::Null
+                    }
                 }
             }
             "__IN_EXPR_LIST__" | "__NOT_IN_EXPR_LIST__" => {
@@ -54113,6 +54385,203 @@ fn format_dict_key_part(v: &JsonValue) -> String {
     }
 }
 
+#[inline]
+fn normalize_dict_lookup_error_for_apply(err: DbError) -> DbError {
+    match err {
+        DbError::NotFound(msg)
+            if crate::cluster::apply_level::dict_in_replicated_apply()
+                && !crate::cluster::apply_level::dict_replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                ) =>
+        {
+            DbError::InvalidArgument(msg)
+        }
+        other => other,
+    }
+}
+
+#[inline]
+fn record_dict_lookup_error(ctx: &EvalContext, err: DbError) {
+    match err {
+        DbError::PermissionDenied(_) => ctx.record_eval_error(err),
+        other => {
+            if !crate::cluster::apply_level::dict_replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+            ) {
+                ctx.record_eval_error(normalize_dict_lookup_error_for_apply(other));
+            }
+        }
+    }
+}
+
+/// Return `true` only for deterministic replicated-catalog ownership or cross-tenant
+/// `PermissionDenied` errors emitted by `populate_loaded_dict_from_table` /
+/// `CustomTableSchema::check_owner_access`. Node-local denials (missing/locked TDE master
+/// `KeyRing`, missing named encryption keys, read-only replicas, etc.) MUST return `false` so
+/// level-2 replicated apply propagates them instead of silently keeping stale dictionary rows.
+fn is_deterministic_dict_reload_permission_denied(msg: &str) -> bool {
+    msg == "object access denied"
+        || msg == "only an admin may modify or drop an unowned object"
+        || msg.starts_with("cross-tenant dictionary load denied ")
+        || msg.contains("belongs to another tenant")
+}
+
+/// Return `true` when a legacy table-backed dictionary with no recorded `refresh_*` / `owner_role`
+/// / `tenant_scope` metadata could have been created on `v1.12.0` by an RLS- or tenant-scoped
+/// admin role. Policies attached to existing non-admin roles cannot belong to an ownerless legacy
+/// dictionary because non-admin creates always recorded `owner_role`.
+fn legacy_admin_dict_has_ambiguous_rls(db: &TrajectDb, target_tbl: &str) -> Result<bool> {
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    for p in guard.all_policies_effective()? {
+        let applies_to_table = p.table_name.eq_ignore_ascii_case(target_tbl)
+            || p.table_name == "*"
+            || p.table_name.eq_ignore_ascii_case("spans");
+        if !applies_to_table {
+            continue;
+        }
+        match guard.get_role_effective(&p.role_name)? {
+            Some(role) if role.is_superuser => continue,
+            Some(role) if !role.can_admin => continue,
+            Some(_) | None => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// Reload a table-backed dictionary using strictly its own stored creator/owner scope (never the
+/// invoking reader's or invoking admin's role, tenant, or RLS filters). Legacy definitions that
+/// predate refresh-scope tracking (no `refresh_*`, `owner_role`, or `tenant_scope`) are refused so
+/// automatic or bulk reloads never widen an admin creator's RLS-filtered rows.
+fn reload_table_dict_with_def_scope(
+    db: &TrajectDb,
+    def: &DictionaryDef,
+    target_tbl: &str,
+    explicit_reload: bool,
+) -> Result<usize> {
+    let reload_tenant = def.tenant_scope.as_deref().or(def.refresh_tenant.as_deref());
+    if def.refresh_is_admin == Some(true)
+        && reload_tenant.is_none()
+        && def.refresh_rls_filters.is_empty()
+    {
+        return if explicit_reload {
+            db.dictionaries().reload_dictionary_from_table_with_rls(
+                &def.name,
+                db.custom_tables(),
+                None,
+                None,
+                &[],
+                true,
+            )
+        } else {
+            db.dictionaries().reload_dictionary_from_table_with_rls_auto(
+                &def.name,
+                db.custom_tables(),
+                None,
+                None,
+                &[],
+                true,
+            )
+        };
+    }
+    if !def.can_auto_refresh_table() {
+        return Err(DbError::PermissionDenied(format!(
+            "dictionary '{}' has no recorded creator refresh scope; run explicit RELOAD DICTIONARY or CREATE OR REPLACE DICTIONARY",
+            def.name
+        )));
+    }
+    let reload_role = def.owner_role.as_deref().or(def.refresh_role.as_deref());
+    let rls_pairs = if let Some(role) = reload_role {
+        let mut pairs: Vec<(String, String)> =
+            check_table_and_rls(db, Some(role), target_tbl, false)?
+                .into_iter()
+                .map(|p| (p.filter_column.to_ascii_lowercase(), p.filter_value))
+                .collect();
+        for saved in &def.refresh_rls_filters {
+            if !pairs.iter().any(|p| p == saved) {
+                pairs.push(saved.clone());
+            }
+        }
+        pairs
+    } else {
+        def.refresh_rls_filters.clone()
+    };
+    if explicit_reload {
+        db.dictionaries().reload_dictionary_from_table_with_rls(
+            &def.name,
+            db.custom_tables(),
+            reload_role,
+            reload_tenant,
+            &rls_pairs,
+            false,
+        )
+    } else {
+        db.dictionaries().reload_dictionary_from_table_with_rls_auto(
+            &def.name,
+            db.custom_tables(),
+            reload_role,
+            reload_tenant,
+            &rls_pairs,
+            false,
+        )
+    }
+}
+
+/// Automatically refresh an expired `CLICKHOUSE(TABLE ...)` dictionary on lookup when its
+/// `LIFETIME` (> 0) has elapsed, honoring strictly the dictionary creator's stored RLS/owner
+/// scope. Never runs inside replicated Raft apply or on Multi-Raft replicas so replicas remain
+/// strictly deterministic.
+fn maybe_auto_refresh_table_dict(ctx: &EvalContext, dict_name: &str) {
+    if let Some(ref db) = ctx.db {
+        if !db.dictionaries().has_any_expired_refreshable_dict() {
+            return;
+        }
+        let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        );
+        if enforce_lvl2 && !ctx.is_superuser {
+            let Some(ref scope) = ctx.dict_access else {
+                return;
+            };
+            if db
+                .dictionaries()
+                .authorize_dictionary_read(dict_name, scope)
+                .is_err()
+            {
+                return;
+            }
+        }
+        maybe_auto_refresh_table_dict_in_db(db, dict_name);
+    }
+}
+
+fn maybe_auto_refresh_table_dict_in_db(db: &TrajectDb, dict_name: &str) {
+    if db.is_read_only()
+        || db.dictionaries().is_multi_raft_member()
+        || crate::cluster::apply_level::dict_in_replicated_apply()
+    {
+        return;
+    }
+    let Some(def) = db.dictionaries().expired_table_dict_def(dict_name) else {
+        return;
+    };
+    let Some(_in_flight) = db.dictionaries().try_begin_auto_refresh(dict_name) else {
+        return;
+    };
+    let DictionarySource::Table(ref tbl) = def.source else {
+        return;
+    };
+    let Some(target_tbl) = resolve_custom_table_name(db, tbl) else {
+        db.dictionaries().mark_auto_refresh_failed(dict_name);
+        return;
+    };
+    if reload_table_dict_with_def_scope(db, &def, &target_tbl, false).is_err() {
+        db.dictionaries().mark_auto_refresh_failed(dict_name);
+    }
+}
+
 fn json_to_dict_key(v: &JsonValue) -> DictKey {
     match v {
         JsonValue::Array(items) => {
@@ -54122,15 +54591,43 @@ fn json_to_dict_key(v: &JsonValue) -> DictKey {
     }
 }
 
-fn coerce_dict_get_result(func_name: &str, raw: JsonValue) -> JsonValue {
+fn coerce_dict_get_result(
+    func_name: &str,
+    raw: JsonValue,
+    datetime_precision: Option<u8>,
+) -> JsonValue {
     match func_name {
         "DICTGETSTRING" | "DICTGETSTRINGORDEFAULT" | "DICTGETUUID" => match raw {
             JsonValue::String(s) => JsonValue::String(s),
             JsonValue::Null => JsonValue::String(String::new()),
             other => JsonValue::String(format_cell(&other)),
         },
-        "DICTGETINT64" | "DICTGETINT32" | "DICTGETINT64ORDEFAULT" | "DICTGETDATETIME" => {
+        "DICTGETINT64" | "DICTGETINT32" | "DICTGETINT64ORDEFAULT" => {
             JsonValue::Int(raw.as_i64().unwrap_or(0))
+        }
+        "DICTGETDATETIME" => {
+            if crate::cluster::apply_level::dict_replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+            ) {
+                return JsonValue::Int(raw.as_i64().unwrap_or(0));
+            }
+            match raw {
+                JsonValue::Int(i) => JsonValue::Int(i),
+                JsonValue::Float(f) if f.is_finite() => JsonValue::Int(f as i64),
+                JsonValue::String(_) => {
+                    if let Some(prec) = datetime_precision {
+                        if let Some(ns) = value_to_unix_ns(&raw) {
+                            let divisor = 10_i64.pow((9 - prec.min(9)) as u32);
+                            JsonValue::Int(ns.div_euclid(divisor))
+                        } else {
+                            JsonValue::Int(0)
+                        }
+                    } else {
+                        JsonValue::Int(raw.as_i64().unwrap_or(0))
+                    }
+                }
+                _ => JsonValue::Int(0),
+            }
         }
         "DICTGETUINT64" | "DICTGETUINT32" | "DICTGETUINT8" | "DICTGETUINT64ORDEFAULT" => {
             JsonValue::Int(raw.as_u64().unwrap_or(0).min(i64::MAX as u64) as i64)
@@ -57220,6 +57717,23 @@ fn eval_expr_to_unix_ns_typed(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> O
     if let Some(ct) = expr_temporal_type(expr, ctx) {
         return temporal_value_to_unix_ns_for_col(&v, ct);
     }
+    if !crate::cluster::apply_level::dict_replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+    ) && let Expr::Function { name, args } = expr
+        && name.eq_ignore_ascii_case("DICTGETDATETIME")
+        && let JsonValue::Int(i) = v
+        && let (Some(store), Some(d_arg), Some(a_arg)) =
+            (&ctx.dictionaries, args.first(), args.get(1))
+    {
+        let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
+        let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
+        if let Some(spec) = store.attr_datetime_precision_spec(&dict_name, &attr_name) {
+            let prec =
+                crate::storage::dictionaries::resolve_datetime_precision_for_value(spec, &v);
+            let mult = 10_i64.pow((9 - prec.min(9)) as u32);
+            return Some(i.saturating_mul(mult));
+        }
+    }
     value_to_unix_ns(&v)
 }
 
@@ -57279,6 +57793,23 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
     }
     if let Some(ct) = expr_temporal_type(expr, ctx) {
         return temporal_value_to_unix_ns_for_col(&v, ct);
+    }
+    if !crate::cluster::apply_level::dict_replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+    ) && let Expr::Function { name, args } = expr
+        && name.eq_ignore_ascii_case("DICTGETDATETIME")
+        && let JsonValue::Int(i) = v
+        && let (Some(store), Some(d_arg), Some(a_arg)) =
+            (&ctx.dictionaries, args.first(), args.get(1))
+    {
+        let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
+        let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
+        if let Some(spec) = store.attr_datetime_precision_spec(&dict_name, &attr_name) {
+            let prec =
+                crate::storage::dictionaries::resolve_datetime_precision_for_value(spec, &v);
+            let mult = 10_i64.pow((9 - prec.min(9)) as u32);
+            return Some(i.saturating_mul(mult));
+        }
     }
     let is_raw_ns_col = match expr {
         Expr::Column(c) => {
@@ -114467,10 +114998,10 @@ fn build_show_create_ddl(
             }
             let mut cols_sql: Vec<String> = Vec::new();
             for pk in &def.primary_keys {
-                cols_sql.push(format!("    {pk} String"));
+                cols_sql.push(format!("    {pk} {}", def.primary_key_ch_type(pk)));
             }
             for attr in &def.attributes {
-                cols_sql.push(format!("    {} {}", attr.name, attr.attr_type.as_ch_str()));
+                cols_sql.push(format!("    {} {}", attr.name, attr.ch_type_str()));
             }
             let src_sql = match &def.source {
                 DictionarySource::Inline => "INLINE()".to_string(),
@@ -115168,6 +115699,17 @@ fn materialize_system_table(
                     ).is_err()
                 {
                     continue;
+                }
+                if !crate::cluster::apply_level::dict_in_replicated_apply() {
+                    match &d.source {
+                        DictionarySource::JsonFile(_) => {
+                            db.dictionaries().maybe_auto_refresh_file(&d.name);
+                        }
+                        DictionarySource::Table(_) => {
+                            maybe_auto_refresh_table_dict_in_db(db, &d.name);
+                        }
+                        DictionarySource::Inline => {}
+                    }
                 }
                 let cnt = db.dictionaries().entry_count(&d.name).unwrap_or(0);
                 let src = match &d.source {

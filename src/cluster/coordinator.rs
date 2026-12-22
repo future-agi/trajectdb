@@ -6104,6 +6104,58 @@ fn insert_values_count_mismatch(columns: usize, values: usize) -> HttpResponse {
     )
 }
 
+fn lookup_coordinator_dictionary_name(
+    state: &CoordinatorState,
+    bare_target: &str,
+    fwd_hdrs: &[(String, String)],
+) -> Option<String> {
+    let low = bare_target.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "spans"
+            | "observations"
+            | "tracer_observation_span"
+            | "tracer_observation_span_v2"
+            | "scores"
+            | "annotations"
+            | "eval_results"
+            | "tracer_eval_logger"
+            | "tracer_eval_logger_v2"
+            | "model_hub_score"
+    ) {
+        return None;
+    }
+    // Match shard resolution order (`routes.rs`): custom tables take precedence over dictionaries
+    // (case-insensitively), so check `SHOW TABLES` first and fail safe to table routing on error.
+    let tables_merged = execute_scatter_gather_sql(state, "SHOW TABLES", None, fwd_hdrs).ok()?;
+    let table_rows =
+        MergedQueryResult::take_positional_rows(&tables_merged.columns, tables_merged.rows);
+    for row in table_rows {
+        let Some(name) = row.first().and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let engine = row.get(1).and_then(|v| v.as_str()).unwrap_or("");
+        if engine.ends_with("MergeTree") && name.eq_ignore_ascii_case(bare_target) {
+            return None;
+        }
+    }
+    // Match shard dictionary lookup order: exact name first, then lowercase name only.
+    let merged = execute_scatter_gather_sql(state, "SHOW DICTIONARIES", None, fwd_hdrs).ok()?;
+    let rows = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
+    let mut lower_match: Option<String> = None;
+    for row in rows {
+        if let Some(name) = row.first().and_then(|v| v.as_str()) {
+            if name == bare_target {
+                return Some(name.to_string());
+            }
+            if lower_match.is_none() && name == low {
+                lower_match = Some(name.to_string());
+            }
+        }
+    }
+    lower_match
+}
+
 fn try_route_sql_insert(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -6132,6 +6184,11 @@ fn try_route_sql_insert(
     if let Err(err) = crate::storage::custom_tables::validate_identifier(&table) {
         return Some(HttpResponse::error_json(400, &err.to_string()));
     }
+    let in_default_db = match &database {
+        Some(db) => db.eq_ignore_ascii_case("default"),
+        None => default_database_context(fwd_hdrs),
+    };
+    let bare_table = table.clone();
     let table = match database {
         Some(db) => {
             if let Err(err) = crate::storage::custom_tables::validate_identifier(&db) {
@@ -6148,6 +6205,11 @@ fn try_route_sql_insert(
                 .into(),
         ));
     }
+    let dict_target = if in_default_db {
+        lookup_coordinator_dictionary_name(state, &bare_table, fwd_hdrs)
+    } else {
+        None
+    };
     let col_names: Vec<String> = if !columns.is_empty() {
         columns
     } else {
@@ -6164,6 +6226,7 @@ fn try_route_sql_insert(
         }
     };
     let mut rows_ndjson = String::new();
+    let mut dict_row_objs = Vec::new();
     for val_row in &values {
         if val_row.len() != col_names.len() {
             return Some(insert_values_count_mismatch(col_names.len(), val_row.len()));
@@ -6203,7 +6266,9 @@ fn try_route_sql_insert(
                 let mut q_obj = BTreeMap::new();
                 q_obj.insert("query".into(), JsonValue::String(rewritten_sql));
                 let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
-                if state.broadcast_dimension_tables.contains(&target_low) && shards.len() > 1 {
+                if (state.broadcast_dimension_tables.contains(&target_low) || dict_target.is_some())
+                    && shards.len() > 1
+                {
                     return Some(fanout_broadcast_dim_sql_dml(
                         state,
                         &shards,
@@ -6304,11 +6369,36 @@ fn try_route_sql_insert(
             };
             obj.insert(col.clone(), jv);
         }
-        rows_ndjson.push_str(&JsonValue::Object(obj).to_canonical_string());
-        rows_ndjson.push('\n');
+        let row_val = JsonValue::Object(obj);
+        if dict_target.is_some() {
+            dict_row_objs.push(row_val);
+        } else {
+            rows_ndjson.push_str(&row_val.to_canonical_string());
+            rows_ndjson.push('\n');
+        }
     }
-    let header_part = format!("INSERT INTO {table} FORMAT JSONEachRow");
-    let resp = route_clickhouse_jsoneachrow_insert(state, req, &header_part, &rows_ndjson, fwd_hdrs);
+    let resp = if let Some(dict_name) = dict_target {
+        let dict_req = HttpRequest {
+            method: "POST".into(),
+            path: format!("/api/v1/dictionaries/{dict_name}/rows"),
+            query: String::new(),
+            headers: req.headers.clone(),
+            body: JsonValue::Array(dict_row_objs)
+                .to_canonical_string()
+                .into_bytes(),
+        };
+        broadcast_write_all_shards(state, &dict_req, fwd_hdrs)
+    } else {
+        let header_part = format!("INSERT INTO {table} FORMAT JSONEachRow");
+        route_clickhouse_jsoneachrow_insert_inner(
+            state,
+            req,
+            &header_part,
+            &rows_ndjson,
+            fwd_hdrs,
+            true,
+        )
+    };
     if resp.status == 200 {
         let mut out = BTreeMap::new();
         out.insert(
@@ -18228,6 +18318,17 @@ fn route_clickhouse_jsoneachrow_insert(
     ndjson_part: &str,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
+    route_clickhouse_jsoneachrow_insert_inner(state, req, header_part, ndjson_part, fwd_hdrs, false)
+}
+
+fn route_clickhouse_jsoneachrow_insert_inner(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    header_part: &str,
+    ndjson_part: &str,
+    fwd_hdrs: &[(String, String)],
+    skip_dict_lookup: bool,
+) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return coord_clickhouse_error(
             403,
@@ -18417,8 +18518,21 @@ fn route_clickhouse_jsoneachrow_insert(
         // `broadcast_dimension_tables` (e.g., `end_users`, `trace_sessions`, `end_user_id_remap`,
         // `trace_session_id_remap`), replicate ALL rows to EVERY shard so local `dictGet(...)`
         // lookups stay 100% consistent on every shard!
+        // Only probe for dictionary targets when multi-shard fan-out or direct Multi-Raft
+        // bypass could differ from single-shard HTTP forwarding: on a single non-Multi-Raft shard,
+        // forwarding `INSERT INTO <target> FORMAT JSONEachRow` directly already hits the sole
+        // shard without extra `SHOW TABLES` / `SHOW DICTIONARIES` round-trips.
+        let needs_dict_check = !skip_dict_lookup
+            && database.eq_ignore_ascii_case("default")
+            && (all_shards.len() > 1 || state.multi_raft_router.is_some());
+        let is_dict_target = needs_dict_check
+            && lookup_coordinator_dictionary_name(state, target_preserved, fwd_hdrs).is_some();
         let mut by_shard: BTreeMap<u32, (Vec<String>, Vec<JsonValue>)> = BTreeMap::new();
-        if state.broadcast_dimension_tables.contains(&target) {
+        if is_dict_target {
+            for sg in &all_shards {
+                by_shard.insert(sg.shard_id, (sg.endpoints.clone(), rows_json.clone()));
+            }
+        } else if state.broadcast_dimension_tables.contains(&target) {
             if all_shards.len() > 1 && !rows_json.is_empty() {
                 // Discover DEFAULT column expressions via `SHOW CREATE TABLE` (since `DESCRIBE
                 // TABLE` returns only `name,type` on custom tables) and evaluate them ONCE on the
@@ -18550,7 +18664,8 @@ fn route_clickhouse_jsoneachrow_insert(
         // callers that require it and for non-default database sessions.
         let target_name = raw_target;
         let role_ref = caller_role.as_deref();
-        let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, role_ref)
+        let allow_direct_multiraft = !is_dict_target
+            && state.can_use_direct_multiraft_write(req, role_ref)
             && default_database_context(fwd_hdrs);
         let idemp_key = fwd_hdrs
             .iter()

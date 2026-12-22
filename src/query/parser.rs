@@ -6274,14 +6274,30 @@ impl Parser<'_> {
         if !matches!(self.advance(), Token::LParen) {
             return Err(DbError::QueryParse("expected '(' after LIFETIME".into()));
         }
-        let mut secs: u64 = 60;
+        let mut min_val: Option<u64> = None;
+        let mut max_val: Option<u64> = None;
+        let mut bare_val: Option<u64> = None;
+        let mut last_int: Option<u64> = None;
+        let mut pending_kind: Option<u8> = None; // 1 = MIN, 2 = MAX
         let mut depth = 1usize;
         while depth > 0 {
             match self.advance() {
                 Token::LParen => depth += 1,
                 Token::RParen => depth -= 1,
+                Token::Ident(ref kw) if kw.eq_ignore_ascii_case("MIN") => {
+                    pending_kind = Some(1);
+                }
+                Token::Ident(ref kw) if kw.eq_ignore_ascii_case("MAX") => {
+                    pending_kind = Some(2);
+                }
                 Token::IntLit(i) if i >= 0 => {
-                    secs = i as u64;
+                    let v = i as u64;
+                    last_int = Some(v);
+                    match pending_kind.take() {
+                        Some(1) => min_val = Some(v),
+                        Some(2) => max_val = Some(v),
+                        _ => bare_val = Some(v),
+                    }
                 }
                 Token::Eof => {
                     return Err(DbError::QueryParse("unterminated LIFETIME(...)".into()));
@@ -6289,6 +6305,21 @@ impl Parser<'_> {
                 _ => {}
             }
         }
+        let secs = if crate::cluster::apply_level::dict_replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+        ) {
+            // Level-1 apply keeps the earlier behavior of taking the last integer literal.
+            last_int.unwrap_or(60)
+        } else {
+            match (min_val, max_val, bare_val) {
+                (_, Some(0), _) => 0,
+                (Some(a), Some(b), _) => if a > 0 { a.min(b) } else { b },
+                (Some(a), None, _) => a,
+                (None, Some(b), _) => b,
+                (None, None, Some(n)) => n,
+                (None, None, None) => 60,
+            }
+        };
         Ok(secs)
     }
 
