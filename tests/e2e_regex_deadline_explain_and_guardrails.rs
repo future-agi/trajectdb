@@ -1108,9 +1108,10 @@ fn replicated_apply_preserves_dev_deadline_and_precompute_behavior() {
 }
 
 /// Regression guard: constant column defaults in `CREATE TABLE` (custom and built-in extension)
-/// and `CREATE DICTIONARY` must preserve `dev` behavior for non-abort eval errors (both directly
-/// and in replicated apply), while still aborting before creation when a regex deadline trips
-/// outside replicated apply.
+/// preserve `dev` behavior for non-abort eval errors (both directly and in replicated apply),
+/// `CREATE DICTIONARY` propagates non-abort `DEFAULT` eval errors directly and at apply level 2
+/// while preserving legacy acceptance in level-1 / level-less replicated apply, and both still
+/// abort before creation when a regex deadline trips outside replicated apply.
 #[test]
 fn create_table_and_dictionary_constant_defaults_preserve_dev_eval_errors_and_abort_on_deadline() {
     let dir = Dir::new("create_defaults");
@@ -1121,12 +1122,12 @@ fn create_table_and_dictionary_constant_defaults_preserve_dev_eval_errors_and_ab
         let db = TrajectDb::open(cfg.clone()).unwrap();
 
         // Non-abort eval errors accepted on `dev` / v1.12.0 (invalid regex pattern and
-        // unsupported `dateAdd` unit) must remain accepted both directly and in replicated apply.
+        // unsupported `dateAdd` unit) must remain accepted for `CREATE TABLE` both directly
+        // and in replicated apply.
         for sql in [
             "CREATE TABLE ct_bad_re (id Int64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) ENGINE = MergeTree ORDER BY id",
             "CREATE TABLE ct_bad_date (id Int64, s String DEFAULT toString(dateAdd('bogus_unit', 1, '2026-01-01'))) ENGINE = MergeTree ORDER BY id",
             "CREATE TABLE IF NOT EXISTS spans (ext_bad_re String DEFAULT replaceRegexpAll('x', '(', 'y'))",
-            "CREATE DICTIONARY dict_bad_re (id UInt64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) PRIMARY KEY id LAYOUT(HASHED())",
         ] {
             db.query(sql)
                 .unwrap_or_else(|e| panic!("direct DDL must preserve dev acceptance on `{sql}`: {e}"));
@@ -1138,6 +1139,55 @@ fn create_table_and_dictionary_constant_defaults_preserve_dev_eval_errors_and_ab
         ] {
             db.query_as_role_replicated_apply(sql, None)
                 .unwrap_or_else(|e| panic!("replicated apply DDL must preserve dev acceptance on `{sql}`: {e}"));
+        }
+        {
+            let _l1 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                trajectdb::cluster::apply_level::APPLY_LEVEL_MIN,
+            );
+            let sql = "CREATE DICTIONARY dict_bad_re_l1 (id UInt64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) PRIMARY KEY id LAYOUT(HASHED())";
+            db.query_as_role_replicated_apply(sql, None)
+                .unwrap_or_else(|e| panic!("level-1 replicated apply DDL must preserve dev acceptance on `{sql}`: {e}"));
+        }
+
+        // Under `LEVEL_DICTIONARY_LOOKUP_ERRORS` (direct DDL and level-2 replicated apply),
+        // invalid `CREATE DICTIONARY` `DEFAULT` expressions surface eval errors without creating
+        // the dictionary.
+        {
+            let sql = "CREATE DICTIONARY dict_bad_re (id UInt64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) PRIMARY KEY id LAYOUT(HASHED())";
+            let err = db
+                .query(sql)
+                .expect_err("direct CREATE DICTIONARY invalid regex default must fail");
+            assert!(
+                matches!(err, trajectdb::DbError::InvalidArgument(_)),
+                "expected InvalidArgument for direct CREATE DICTIONARY invalid regex default, got: {err}"
+            );
+            assert!(
+                db.dictionaries()
+                    .get_dictionary("dict_bad_re")
+                    .unwrap()
+                    .is_none(),
+                "failed direct CREATE DICTIONARY must not create the dictionary"
+            );
+        }
+        {
+            let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                trajectdb::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+            );
+            let sql = "CREATE DICTIONARY dict_bad_re_l2 (id UInt64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) PRIMARY KEY id LAYOUT(HASHED())";
+            let err = db
+                .query_as_role_replicated_apply(sql, None)
+                .expect_err("level-2 replicated CREATE DICTIONARY invalid regex default must fail");
+            assert!(
+                matches!(err, trajectdb::DbError::InvalidArgument(_)),
+                "expected InvalidArgument for level-2 CREATE DICTIONARY invalid regex default, got: {err}"
+            );
+            assert!(
+                db.dictionaries()
+                    .get_dictionary("dict_bad_re_l2")
+                    .unwrap()
+                    .is_none(),
+                "failed level-2 CREATE DICTIONARY must not create the dictionary"
+            );
         }
     }
 
