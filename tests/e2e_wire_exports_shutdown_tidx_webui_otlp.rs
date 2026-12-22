@@ -718,6 +718,26 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
             db.reconcile_lww_full(),
             Err(DbError::Unavailable { reason: "server_shutdown", .. })
         ));
+        // Long SELECT scan over SQL/HTTP also cancels cooperatively on shutdown.
+        let (st_sel, body_sel) = http_request(
+            &http_addr,
+            "POST",
+            "/api/v1/query",
+            "application/json",
+            br#"{"query":"SELECT count() FROM opt_ct"}"#,
+        );
+        assert_eq!(
+            st_sel, 503,
+            "SELECT scan during shutdown must return 503 server_shutdown: {body_sel}"
+        );
+        assert!(
+            body_sel.contains("server_shutdown") || body_sel.contains("shutting down"),
+            "{body_sel}"
+        );
+        assert!(matches!(
+            db.query("SELECT count() FROM opt_ct"),
+            Err(DbError::Unavailable { reason: "server_shutdown", .. })
+        ));
 
         http_handle.stop();
         db.flush().unwrap();
@@ -821,6 +841,42 @@ fn clickhouse_native_insert_missing_table_returns_code_60() {
             ("dp".to_string(), "Float64".to_string()),
         ],
         "legacy relational NUMERIC/FLOAT8/DOUBLE PRECISION columns must keep Float64 in header"
+    );
+
+    // Control 3: DESCRIBE succeeds on EVERY built-in table listed by SHOW TABLES, fails cleanly
+    // with NotFound on missing tables, and enforces owner/tenant access on dictionaries.
+    let show_tbls = db.query("SHOW TABLES").unwrap();
+    for row in &show_tbls.rows {
+        let tname = row[0].as_str().unwrap();
+        let desc = db
+            .query(&format!("DESCRIBE {tname}"))
+            .unwrap_or_else(|e| panic!("DESCRIBE {tname} failed for listed table: {e}"));
+        assert!(
+            !desc.rows.is_empty(),
+            "DESCRIBE {tname} must return non-empty schema"
+        );
+    }
+    assert!(matches!(
+        db.query("DESCRIBE definitely_missing_table_xyz"),
+        Err(DbError::NotFound(_))
+    ));
+    db.query("CREATE ROLE dict_owner_a WRITE").unwrap();
+    db.query("GRANT SELECT ON * TO dict_owner_a").unwrap();
+    db.query("CREATE ROLE dict_other_b").unwrap();
+    db.query("GRANT SELECT ON * TO dict_other_b").unwrap();
+    db.query_as_role(
+        "CREATE DICTIONARY owner_a_dict (id UInt64, val String DEFAULT '') \
+         PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't2')) LIFETIME(0) LAYOUT(HASHED())",
+        Some("dict_owner_a"),
+    )
+    .unwrap();
+    assert!(
+        db.query_as_role("DESCRIBE owner_a_dict", Some("dict_owner_a")).is_ok(),
+        "dictionary owner must be able to DESCRIBE own dictionary"
+    );
+    assert!(
+        db.query_as_role("DESCRIBE owner_a_dict", Some("dict_other_b")).is_err(),
+        "non-owner role with wildcard table grant must be refused on DESCRIBE of another role's dictionary"
     );
 
     ch_handle.stop();
@@ -1006,8 +1062,74 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     assert!(parsed_jer.get("mp").and_then(JsonValue::as_object).is_some());
     assert!(parsed_jer.get("meta").and_then(JsonValue::as_object).is_some());
 
+    // 5b. Real `spans.attributes` (`Map(String, Nullable(String))`) and `spans.events`
+    //     (`Array(String)`) quote integer/bool/object elements inside String-typed containers so
+    //     ClickHouse loads them cleanly, while a non-composite `String` column holding a mixed
+    //     object cell keeps JSON syntax.
+    let mut sp_a = Span::default();
+    sp_a.trace_id = TraceId(0x9001u128.to_be_bytes());
+    sp_a.span_id = SpanId(0x9001u64.to_be_bytes());
+    sp_a.name = "sp_a".into();
+    sp_a.start_ns = 1_700_000_000_000_000_000;
+    sp_a.end_ns = sp_a.start_ns + 10;
+    sp_a.attributes
+        .insert("status".into(), JsonValue::Int(200));
+    sp_a.attributes
+        .insert("tag".into(), JsonValue::String("a'b".into()));
+    let mut nested_attr = BTreeMap::new();
+    nested_attr.insert("x".into(), JsonValue::Int(1));
+    sp_a.attributes
+        .insert("mixed".into(), JsonValue::Object(nested_attr));
+    sp_a.events.push(trajectdb::model::span::SpanEvent {
+        name: "ev'1".into(),
+        timestamp_ns: sp_a.start_ns,
+        attributes: BTreeMap::from([("code".into(), JsonValue::Int(42))]),
+    });
+    let mut sp_b = Span::default();
+    sp_b.trace_id = TraceId(0x9002u128.to_be_bytes());
+    sp_b.span_id = SpanId(0x9002u64.to_be_bytes());
+    sp_b.name = "sp_b".into();
+    sp_b.start_ns = 1_700_000_000_000_000_100;
+    sp_b.end_ns = sp_b.start_ns + 10;
+    sp_b.attributes
+        .insert("mixed".into(), JsonValue::String("plain".into()));
+    db.ingest_spans(vec![sp_a, sp_b]).unwrap();
+
+    let (st_sp, tsv_sp) = http_request(
+        &addr,
+        "POST",
+        "/",
+        "text/plain",
+        b"SELECT attributes, events FROM spans WHERE name = 'sp_a' FORMAT TabSeparated",
+    );
+    assert_eq!(st_sp, 200, "spans TSV failed: {tsv_sp}");
+    assert!(
+        tsv_sp.contains("'status':'200'")
+            && tsv_sp.contains("'tag':'a\\'b'")
+            && tsv_sp.contains("'mixed':'{\"x\":1}'")
+            && tsv_sp.contains("['{"),
+        "spans.attributes and spans.events must quote non-string elements in String containers: {tsv_sp}"
+    );
+    let (st_mix, tsv_mix) = http_request(
+        &addr,
+        "POST",
+        "/",
+        "text/plain",
+        b"SELECT name, attributes['mixed'] AS m FROM spans WHERE name IN ('sp_a', 'sp_b') ORDER BY name FORMAT TabSeparatedWithNamesAndTypes",
+    );
+    assert_eq!(st_mix, 200, "mixed String col TSV failed: {tsv_mix}");
+    let mix_lines: Vec<&str> = tsv_mix.lines().collect();
+    assert_eq!(mix_lines[1], "String\tString");
+    assert_eq!(
+        mix_lines[2], "sp_a\t{\"x\":1}",
+        "object cell under declared String column must stay JSON text, got {:?}",
+        mix_lines
+    );
+    assert_eq!(mix_lines[3], "sp_b\tplain");
+
     // 6. If `clickhouse-local` (or `clickhouse local`) is installed, load each exported text
-    //    format directly into ClickHouse and assert exact round-trip equality!
+    //    format (including real `spans.attributes` and `spans.events`) directly into ClickHouse
+    //    and compare loaded rows directly against the inserted source values!
     let ch_bin = if Command::new("clickhouse-local")
         .arg("--version")
         .output()
@@ -1026,7 +1148,10 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     if let Some((bin, prefix_args)) = ch_bin {
         let q_nested = "SELECT arr, mp, nums, arr2, mp_arr, arr_mp FROM comp ORDER BY id";
         let structure = "arr Array(String), mp Map(String, String), nums Array(Int64), arr2 Array(Array(String)), mp_arr Map(String, Array(String)), arr_mp Array(Map(String, String))";
-        let mut ref_json: Option<String> = None;
+        let expected_comp = json::parse(
+            r#"{"arr":["a","b'c","d\\e"],"mp":{"k'2":"v,2","k1":"v1"},"nums":["10","20"],"arr2":[["x","y'z"],["w"]],"mp_arr":{"g1":["p","q"]},"arr_mp":[{"mk":"mv"}]}"#,
+        )
+        .unwrap();
         for fmt in [
             "TabSeparated",
             "TabSeparatedWithNamesAndTypes",
@@ -1071,13 +1196,62 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
                 "clickhouse-local failed to load {fmt}: stderr={}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let loaded = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if let Some(ref want) = ref_json {
-                assert_eq!(&loaded, want, "clickhouse-local {fmt} roundtrip mismatch");
-            } else {
-                assert!(loaded.contains("b'c") && loaded.contains("y'z"), "{loaded}");
-                ref_json = Some(loaded);
+            let loaded = json::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+            assert_eq!(
+                loaded, expected_comp,
+                "clickhouse-local {fmt} loaded row did not equal inserted source row"
+            );
+
+            // Also verify real `spans.attributes` + `spans.events` load equal in ClickHouse.
+            let (st_s, sp_payload) = http_request(
+                &addr,
+                "POST",
+                "/",
+                "text/plain",
+                format!("SELECT attributes, events FROM spans WHERE name = 'sp_a' FORMAT {fmt}")
+                    .as_bytes(),
+            );
+            assert_eq!(st_s, 200, "spans export {fmt} failed: {sp_payload}");
+            let mut scmd = Command::new(bin);
+            for a in &prefix_args {
+                scmd.arg(a);
             }
+            if fmt != "TabSeparatedWithNamesAndTypes" {
+                scmd.args([
+                    "--structure",
+                    "attributes Map(String, Nullable(String)), events Array(String)",
+                ]);
+            }
+            scmd.args([
+                "--input-format",
+                fmt,
+                "--query",
+                "SELECT attributes, events FROM table FORMAT JSONEachRow",
+            ]);
+            scmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut schild = scmd.spawn().unwrap();
+            schild
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(sp_payload.as_bytes())
+                .unwrap();
+            let sout = schild.wait_with_output().unwrap();
+            assert!(
+                sout.status.success(),
+                "clickhouse-local failed to load spans {fmt}: stderr={}",
+                String::from_utf8_lossy(&sout.stderr)
+            );
+            let sp_loaded = json::parse(String::from_utf8_lossy(&sout.stdout).trim()).unwrap();
+            let attrs = sp_loaded.get("attributes").and_then(JsonValue::as_object).unwrap();
+            assert_eq!(attrs.get("status").and_then(JsonValue::as_str), Some("200"));
+            assert_eq!(attrs.get("tag").and_then(JsonValue::as_str), Some("a'b"));
+            assert_eq!(attrs.get("mixed").and_then(JsonValue::as_str), Some("{\"x\":1}"));
+            let evs = sp_loaded.get("events").and_then(JsonValue::as_array).unwrap();
+            assert_eq!(evs.len(), 1);
+            assert!(evs[0].as_str().unwrap().contains("ev'1"));
         }
     }
 
@@ -1381,6 +1555,39 @@ fn otlp_genai_output_messages_projects_array_and_parts_envelope() {
                 {"key": "gen_ai.completion.0.content", "value": {"stringValue": "indexed completion"}},
                 {"key": "output.value", "value": {"stringValue": "control output"}}
               ]
+            },
+            {
+              "traceId": "66666666666666666666666666666666",
+              "spanId": "6666666666666666",
+              "name": "s6_json_obj_literal",
+              "startTimeUnixNano": "1700000005000000000",
+              "endTimeUnixNano": "1700000005500000000",
+              "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "gen_ai.output.messages", "value": {"stringValue": "{\"answer\":42}"}}
+              ]
+            },
+            {
+              "traceId": "77777777777777777777777777777777",
+              "spanId": "7777777777777777",
+              "name": "s7_json_num_arr_literal",
+              "startTimeUnixNano": "1700000006000000000",
+              "endTimeUnixNano": "1700000006500000000",
+              "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "gen_ai.output.messages", "value": {"stringValue": "[1,2,3]"}}
+              ]
+            },
+            {
+              "traceId": "88888888888888888888888888888888",
+              "spanId": "8888888888888888",
+              "name": "s8_json_str_arr_literal",
+              "startTimeUnixNano": "1700000007000000000",
+              "endTimeUnixNano": "1700000007500000000",
+              "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "gen_ai.output.messages", "value": {"stringValue": "[\"a\",\"b\"]"}}
+              ]
             }
           ]
         }]
@@ -1399,7 +1606,7 @@ fn otlp_genai_output_messages_projects_array_and_parts_envelope() {
     let res = db
         .query("SELECT name, input_text, output_text, finish_reason, input_tokens, output_tokens FROM spans ORDER BY name")
         .unwrap();
-    assert_eq!(res.rows.len(), 5);
+    assert_eq!(res.rows.len(), 8);
     assert_eq!(res.rows[0][0].as_str(), Some("s1_array"));
     assert_eq!(res.rows[0][1].as_str(), Some("array prompt"));
     assert_eq!(res.rows[0][2].as_str(), Some("array completion"));
@@ -1418,6 +1625,27 @@ fn otlp_genai_output_messages_projects_array_and_parts_envelope() {
 
     assert_eq!(res.rows[4][0].as_str(), Some("s5_control"));
     assert_eq!(res.rows[4][2].as_str(), Some("control output"));
+
+    // Plain JSON-mode strings without GenAI message objects are preserved verbatim (never blanked).
+    assert_eq!(res.rows[5][0].as_str(), Some("s6_json_obj_literal"));
+    assert_eq!(res.rows[5][2].as_str(), Some("{\"answer\":42}"));
+    assert_eq!(res.rows[6][0].as_str(), Some("s7_json_num_arr_literal"));
+    assert_eq!(res.rows[6][2].as_str(), Some("[1,2,3]"));
+    assert_eq!(res.rows[7][0].as_str(), Some("s8_json_str_arr_literal"));
+    assert_eq!(res.rows[7][2].as_str(), Some("[\"a\",\"b\"]"));
+
+    // Apply-level-1 parity: inside level-1 replicated apply, `arrayValue` gen_ai.output.messages
+    // preserves pre-change get_attr_str behavior (does not project arrayValue).
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        let l1_json = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"99999999999999999999999999999999","spanId":"9999999999999999","name":"s9_lvl1","startTimeUnixNano":"1700000008000000000","endTimeUnixNano":"1700000008500000000","attributes":[{"key":"gen_ai.output.messages","value":{"arrayValue":{"values":[{"kvlistValue":{"values":[{"key":"role","value":{"stringValue":"assistant"}},{"key":"content","value":{"stringValue":"should not project at l1"}}]}}]}}}]}]}]}]}"#;
+        let spans_l1 = trajectdb::ingest::otlp::parse_otlp_json(l1_json).unwrap();
+        assert_eq!(spans_l1.len(), 1);
+        assert_eq!(
+            spans_l1[0].output_text, "",
+            "level-1 apply must preserve pre-change OTLP output_text projection"
+        );
+    }
 
     srv.stop();
     drop(db);
@@ -1477,10 +1705,36 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
             .unwrap();
         assert_eq!(eq.rows.len(), 1);
         assert_eq!(eq.rows[0][0], JsonValue::UInt(18_446_744_073_709_551_615));
+
+        // Top-K ORDER BY ... LIMIT k must order UInt64 numerically (NEVER lexicographically).
+        let top_asc = db_ref
+            .query("SELECT id FROM u64_boundary ORDER BY id ASC LIMIT 2")
+            .unwrap();
+        assert_eq!(
+            top_asc.rows,
+            vec![
+                vec![JsonValue::Int(42)],
+                vec![JsonValue::Int(9_223_372_036_854_775_807)],
+            ],
+            "ORDER BY id ASC LIMIT 2 must sort numerically"
+        );
+        let top_desc = db_ref
+            .query("SELECT id FROM u64_boundary ORDER BY id DESC LIMIT 2")
+            .unwrap();
+        assert_eq!(
+            top_desc.rows,
+            vec![
+                vec![JsonValue::UInt(18_446_744_073_709_551_615)],
+                vec![JsonValue::UInt(9_223_372_036_854_775_808)],
+            ],
+            "ORDER BY id DESC LIMIT 2 must put u64::MAX before i64::MAX+1"
+        );
     };
 
     check(&db);
     db.flush().unwrap();
+    db.query("OPTIMIZE TABLE u64_boundary FINAL").unwrap();
+    check(&db);
 
     // Verify spilled GROUP BY preserves numeric `JsonValue::UInt` (never degrades to String).
     {
@@ -1791,11 +2045,12 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
         assert_eq!(rel_rows[0][2].as_deref(), Some(tbl));
         let oid = rel_rows[0][0].as_deref().unwrap().to_string();
 
-        // Shared + per-version (psql 15, 16, 17) exact `\d` and `\d+` queries from psql `describe.c`.
-        let mut describe_queries: Vec<(&str, String)> = vec![
-            // Table metadata (psql 15/16/17 \d & \d+)
+        // Verbatim per-version `psql` 15, 16, and 17 `\d` and `\d+` queries from PostgreSQL
+        // `src/bin/psql/describe.c` (`describeOneTableDetails`).
+        let describe_queries: Vec<(&str, String)> = vec![
+            // Table metadata (`\d`, non-verbose, psql 15/16/17)
             (
-                "psql15-17 table meta",
+                "psql15-17 \\d table meta",
                 format!(
                     "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, \
                      c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, \
@@ -1808,7 +2063,23 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      WHERE c.oid = '{oid}'"
                 ),
             ),
-            // Exact psql 15/16/17 `\d` columns query (with pg_attrdef & pg_collation subqueries)
+            // Table metadata (`\d+`, verbose with `array_to_string(c.reloptions || array(...))`, psql 15/16/17)
+            (
+                "psql15-17 \\d+ table meta verbose",
+                format!(
+                    "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, \
+                     c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, \
+                     pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', '), \
+                     c.reltablespace, \
+                     CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, \
+                     c.relpersistence, c.relreplident, am.amname \
+                     FROM pg_catalog.pg_class c \
+                     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) \
+                     LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) \
+                     WHERE c.oid = '{oid}'"
+                ),
+            ),
+            // `\d` columns query (psql 15/16/17)
             (
                 "psql15-17 \\d columns",
                 format!(
@@ -1827,9 +2098,9 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      ORDER BY a.attnum"
                 ),
             ),
-            // Exact psql 15/16/17 `\d+` columns query (adds storage, compression, stats target, description)
+            // `\d+` columns query (psql 15 & 16: includes attstorage, pglz/lz4 attcompression, CASE attstattarget=-1, col_description)
             (
-                "psql15-17 \\d+ columns",
+                "psql15-16 \\d+ columns",
                 format!(
                     "SELECT a.attname, \
                      pg_catalog.format_type(a.atttypid, a.atttypmod), \
@@ -1842,27 +2113,52 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      a.attidentity, \
                      a.attgenerated, \
                      a.attstorage, \
-                     CASE WHEN a.attcompression = '' THEN '' ELSE a.attcompression END AS attcompression, \
+                     CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END AS attcompression, \
+                     CASE WHEN a.attstattarget=-1 THEN NULL ELSE a.attstattarget END AS attstattarget, \
                      pg_catalog.col_description(a.attrelid, a.attnum) \
                      FROM pg_catalog.pg_attribute a \
                      WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped \
                      ORDER BY a.attnum"
                 ),
             ),
-            // Exact psql 15/16/17 Indexes query with LEFT JOIN pg_constraint
+            // `\d+` columns query (psql 17: nullable `a.attstattarget` directly without `-1` CASE)
+            (
+                "psql17 \\d+ columns",
+                format!(
+                    "SELECT a.attname, \
+                     pg_catalog.format_type(a.atttypid, a.atttypmod), \
+                     (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
+                      FROM pg_catalog.pg_attrdef d \
+                      WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), \
+                     a.attnotnull, \
+                     (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
+                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, \
+                     a.attidentity, \
+                     a.attgenerated, \
+                     a.attstorage, \
+                     CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END AS attcompression, \
+                     a.attstattarget, \
+                     pg_catalog.col_description(a.attrelid, a.attnum) \
+                     FROM pg_catalog.pg_attribute a \
+                     WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped \
+                     ORDER BY a.attnum"
+                ),
+            ),
+            // Indexes query (psql 15/16/17: includes indisprimary, indisunique, indisclustered, indisvalid, indisreplident)
             (
                 "psql15-17 indexes",
                 format!(
-                    "SELECT c2.relname, i.indisprimary, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true), \
+                    "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, \
+                     pg_catalog.pg_get_indexdef(i.indexrelid, 0, true), \
                      pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, \
-                     i.indisvalid, c2.reltablespace \
+                     i.indisreplident, c2.reltablespace \
                      FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i \
                      LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x')) \
                      WHERE c.oid = '{oid}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid \
                      ORDER BY i.indisprimary DESC, c2.relname"
                 ),
             ),
-            // Exact psql 15/16/17 Check constraints
+            // Check constraints (psql 15/16/17)
             (
                 "psql15-17 constraints",
                 format!(
@@ -1872,7 +2168,7 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      ORDER BY 1"
                 ),
             ),
-            // Exact psql 15/16/17 Policies
+            // Policies (psql 15/16/17)
             (
                 "psql15-17 policies",
                 format!(
@@ -1885,7 +2181,7 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      WHERE pol.polrelid = '{oid}' ORDER BY 1"
                 ),
             ),
-            // Exact psql 15 Extended statistics
+            // Extended statistics (psql 15: no stxexprs expression check)
             (
                 "psql15 pg_statistic_ext",
                 format!(
@@ -1900,9 +2196,9 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
                 ),
             ),
-            // Exact psql 16/17 Extended statistics (adds stxexprs check)
+            // Extended statistics (psql 16: includes `stxexprs IS NOT NULL` check + `-1` target handling)
             (
-                "psql16-17 pg_statistic_ext",
+                "psql16 pg_statistic_ext",
                 format!(
                     "SELECT oid, stxrelid::pg_catalog.regclass, \
                      stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, \
@@ -1910,17 +2206,39 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      'd' = any(stxkind) AS ndist_enabled, \
                      'f' = any(stxkind) AS deps_enabled, \
                      'm' = any(stxkind) AS mcv_enabled, \
+                     CASE WHEN stxexprs IS NOT NULL THEN true ELSE false END AS exprs_enabled, \
+                     CASE WHEN stxstattarget = -1 THEN NULL ELSE stxstattarget END AS stxstattarget \
+                     FROM pg_catalog.pg_statistic_ext \
+                     WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
+                ),
+            ),
+            // Extended statistics (psql 17: nullable `stxstattarget` + `stxexprs IS NOT NULL` check)
+            (
+                "psql17 pg_statistic_ext",
+                format!(
+                    "SELECT oid, stxrelid::pg_catalog.regclass, \
+                     stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, \
+                     pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns, \
+                     'd' = any(stxkind) AS ndist_enabled, \
+                     'f' = any(stxkind) AS deps_enabled, \
+                     'm' = any(stxkind) AS mcv_enabled, \
+                     stxexprs IS NOT NULL AS exprs_enabled, \
                      stxstattarget \
                      FROM pg_catalog.pg_statistic_ext \
                      WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
                 ),
             ),
-            // Exact psql 15/16/17 Publications query (UNION ALL with puballtables + prqual + prattrs)
+            // Publications query (psql 15/16/17: includes PG15+ `pg_publication_namespace` branch)
             (
                 "psql15-17 publications",
                 format!(
                     "SELECT pubname, NULL, NULL FROM pg_catalog.pg_publication p \
                      WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid}') \
+                     UNION ALL \
+                     SELECT pubname, NULL, NULL FROM pg_catalog.pg_publication p \
+                     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid \
+                     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid \
+                     WHERE pc.oid = '{oid}' AND pg_catalog.pg_relation_is_publishable('{oid}') \
                      UNION ALL \
                      SELECT pubname, pg_catalog.pg_get_expr(pr.prqual, c.oid), \
                      (CASE WHEN pr.prattrs IS NOT NULL THEN (SELECT string_agg(attname, ', ') FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s, pg_catalog.pg_attribute WHERE attrelid = pr.prrelid AND attnum = pr.prattrs[s]) ELSE NULL END) \
@@ -1931,7 +2249,7 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      ORDER BY 1"
                 ),
             ),
-            // Exact psql 15/16/17 Triggers
+            // Triggers (psql 15/16/17)
             (
                 "psql15-17 triggers",
                 format!(
@@ -1941,7 +2259,7 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      ORDER BY 1"
                 ),
             ),
-            // Exact psql 15/16/17 Inherits (\d+)
+            // Inherits (`\d+`, psql 15/16/17)
             (
                 "psql15-17 inherits",
                 format!(
@@ -1950,17 +2268,16 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      ORDER BY c.oid::pg_catalog.regclass::pg_catalog.text"
                 ),
             ),
-        ];
-
-        // psql 17 `\d+` adds `attstattarget` / `pg_table_size` metadata lookup
-        describe_queries.push((
-            "psql17 \\d+ reloptions/size",
-            format!(
-                "SELECT c.reloptions, pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)), \
-                 pg_catalog.obj_description(c.oid, 'pg_class') \
-                 FROM pg_catalog.pg_class c WHERE c.oid = '{oid}'"
+            // Table size & description (`\d+`, psql 15/16/17)
+            (
+                "psql15-17 \\d+ reloptions/size",
+                format!(
+                    "SELECT c.reloptions, pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)), \
+                     pg_catalog.obj_description(c.oid, 'pg_class') \
+                     FROM pg_catalog.pg_class c WHERE c.oid = '{oid}'"
+                ),
             ),
-        ));
+        ];
 
         for (label, q) in &describe_queries {
             pg_query(&mut s, q).unwrap_or_else(|e| {

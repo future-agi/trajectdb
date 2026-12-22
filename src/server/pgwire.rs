@@ -9519,12 +9519,14 @@ fn try_handle_pg_catalog_query(
         ));
     }
 
-    // 14d. `pg_catalog.pg_publication` / `pg_publication_rel` / `pg_publication_tables`
+    // 14d. `pg_catalog.pg_publication` / `pg_publication_rel` / `pg_publication_namespace` / `pg_publication_tables`
     if primary_is_pg("pg_publication")
         || primary_is_pg("pg_publication_rel")
+        || primary_is_pg("pg_publication_namespace")
         || primary_is_pg("pg_publication_tables")
         || ((has_pg("pg_publication")
             || has_pg("pg_publication_rel")
+            || has_pg("pg_publication_namespace")
             || has_pg("pg_publication_tables"))
             && !primary_is_pg("pg_class")
             && !primary_is_pg("pg_attribute"))
@@ -9541,9 +9543,12 @@ fn try_handle_pg_catalog_query(
                 "prrelid".into(),
                 "prqual".into(),
                 "prattrs".into(),
+                "pnpubid".into(),
+                "pnnspid".into(),
             ],
             vec![
                 OID_OID, OID_NAME, OID_OID, OID_BOOL, OID_OID, OID_OID, OID_TEXT, OID_INT2_ARRAY,
+                OID_OID, OID_OID,
             ],
             Vec::new(),
             session_user,
@@ -9746,6 +9751,9 @@ fn try_handle_pg_catalog_query(
                     JsonValue::String(String::new()),
                     JsonValue::String(String::new()),
                     JsonValue::Int(0),
+                    JsonValue::String("x".into()),
+                    JsonValue::String(String::new()),
+                    JsonValue::Int(-1),
                     JsonValue::String(rel.name.clone()),
                     JsonValue::String(rel.relkind.into()),
                     JsonValue::Int(2200),
@@ -9775,6 +9783,9 @@ fn try_handle_pg_catalog_query(
                 "attidentity".into(),
                 "attgenerated".into(),
                 "attcollation".into(),
+                "attstorage".into(),
+                "attcompression".into(),
+                "attstattarget".into(),
                 "relname".into(),
                 "relkind".into(),
                 "relnamespace".into(),
@@ -9786,8 +9797,9 @@ fn try_handle_pg_catalog_query(
             ],
             vec![
                 OID_OID, OID_NAME, OID_OID, OID_INT2, OID_INT2, OID_INT4, OID_INT4, OID_BOOL,
-                OID_BOOL, OID_BOOL, OID_BOOL, OID_CHAR, OID_CHAR, OID_OID, OID_NAME, OID_CHAR,
-                OID_OID, OID_NAME, OID_NAME, OID_CHAR, OID_TEXT, OID_TEXT,
+                OID_BOOL, OID_BOOL, OID_BOOL, OID_CHAR, OID_CHAR, OID_OID, OID_CHAR, OID_CHAR,
+                OID_INT4, OID_NAME, OID_CHAR, OID_OID, OID_NAME, OID_NAME, OID_CHAR, OID_TEXT,
+                OID_TEXT,
             ],
             rows,
             session_user,
@@ -9832,6 +9844,7 @@ fn try_handle_pg_catalog_query(
                     JsonValue::Null,
                     JsonValue::String("pg_default".into()),
                     JsonValue::String("heap".into()),
+                    JsonValue::Null,
                 ]
             })
             .collect();
@@ -9870,12 +9883,13 @@ fn try_handle_pg_catalog_query(
                 "description".into(),
                 "spcname".into(),
                 "amname".into(),
+                "reloptions".into(),
             ],
             vec![
                 OID_OID, OID_NAME, OID_OID, OID_OID, OID_OID, OID_OID, OID_OID, OID_OID, OID_OID,
                 OID_INT4, OID_FLOAT4, OID_INT4, OID_OID, OID_BOOL, OID_BOOL, OID_CHAR, OID_CHAR,
                 OID_INT2, OID_INT2, OID_BOOL, OID_BOOL, OID_BOOL, OID_BOOL, OID_BOOL, OID_BOOL,
-                OID_CHAR, OID_BOOL, OID_NAME, OID_TEXT, OID_NAME, OID_NAME,
+                OID_CHAR, OID_BOOL, OID_NAME, OID_TEXT, OID_NAME, OID_NAME, OID_TEXT_ARRAY,
             ],
             rows,
             session_user,

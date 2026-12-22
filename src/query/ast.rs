@@ -983,9 +983,7 @@ impl Literal {
             return Some(Self::Int(i));
         }
         #[cfg(feature = "full")]
-        let allow_uint = !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
-        );
+        let allow_uint = !crate::cluster::apply_level::legacy_uint64_literals_and_json_active();
         #[cfg(not(feature = "full"))]
         let allow_uint = true;
         if allow_uint && let Ok(u) = text.parse::<u64>() {

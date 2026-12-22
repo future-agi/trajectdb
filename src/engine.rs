@@ -26209,12 +26209,19 @@ impl TrajectDb {
                 }
 
                 let cancel_flag = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                let stmt_max_query_ms =
+                    if matches!(stmt, crate::query::ast::Statement::CopyFrom { .. }) {
+                        None
+                    } else {
+                        max_query_ms
+                    };
                 let mut qctx = QueryExecutionContext::new(
-                    max_query_ms,
+                    stmt_max_query_ms,
                     max_query_memory_bytes,
                     Some(cancel_flag.clone()),
                 )
-                .with_start_deadline(q_start, max_query_ms);
+                .with_start_deadline(q_start, stmt_max_query_ms);
+                qctx.shutdown = Some(self.shutdown_cancel_flag());
                 if let Some(db_name) = active_database {
                     qctx = qctx.with_active_database(db_name);
                 }
@@ -27322,13 +27329,27 @@ impl TrajectDb {
     /// rows (each project group is merged in memory), and free disk of about the hot segment size
     /// is needed, since the new segments are written before the old ones are unlinked.
     pub fn reconcile_lww_full(&self) -> Result<Option<(usize, usize, bool)>> {
+        let check_shutdown = || -> Result<()> {
+            if self.is_shutting_down() {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         self.flush()?;
+        check_shutdown()?;
         if self.merges_paused() || self.stateless_s3.is_some() {
             return Ok(None);
         }
         // Gate before inner; the gate guard must live until the dedup flag decision below (see
         // `lock_for_lww_clear_decision`).
         let (_flush_write_guard, mut db) = self.lock_for_lww_clear_decision()?;
+        check_shutdown()?;
         if self.merges_paused()
             || !db.lww_read_dedup_needed.load(Ordering::Acquire)
             || db.config.object_store_primary
@@ -27367,7 +27388,10 @@ impl TrajectDb {
         }
         clear_lww_dedup_if_fully_reconciled(&db, report.fully_reconciled);
         let dedup_cleared = !db.lww_read_dedup_needed.load(Ordering::Acquire);
-        let ssts_compacted = db.eval_lsm.compact_all()?;
+        check_shutdown()?;
+        let ssts_compacted = db
+            .eval_lsm
+            .compact_all_cancellable(Some(&self.shutdown_cancel))?;
         if report.compacted > 0 || ssts_compacted > 0 {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }

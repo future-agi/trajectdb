@@ -1392,16 +1392,38 @@ pub(crate) struct EvalMerge {
 
 impl EvalMerge {
     pub fn build(&mut self) -> Result<()> {
+        self.build_cancellable(None)
+    }
+
+    pub fn build_cancellable(
+        &mut self,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let check_shutdown = || -> Result<()> {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         fs::create_dir(&self.staging)?;
         for run in &self.runs {
-            self.outputs.extend(EvalLsmStore::build_local_ssts(
+            check_shutdown()?;
+            self.outputs.extend(EvalLsmStore::build_local_ssts_cancellable(
                 run,
                 self.keep_tombstones,
                 self.first_id + self.outputs.len() as u64,
                 &self.staging,
                 self.key_ring.as_ref(),
+                shutdown_cancel,
             )?);
         }
+        check_shutdown()?;
         Ok(())
     }
 
@@ -2678,8 +2700,29 @@ impl EvalLsmStore {
     /// Flush active memtable and compact local `.tsst` files (upgrading outdated L1 runs
     /// and purging removable non-score tombstones when safe).
     pub fn compact_all(&mut self) -> Result<usize> {
+        self.compact_all_cancellable(None)
+    }
+
+    /// Like [`Self::compact_all`], aborting cleanly with `server_shutdown` if `shutdown_cancel`
+    /// is raised between runs or during SST merge streaming.
+    pub fn compact_all_cancellable(
+        &mut self,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<usize> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
         let _ = self.flush()?;
-        self.compact_planned(true)
+        let Some(mut plan) = self.plan_compaction(true) else {
+            return Ok(0);
+        };
+        plan.build_cancellable(shutdown_cancel)?;
+        plan.commit(self)
     }
 
     fn compact_planned(&mut self, repair: bool) -> Result<usize> {
@@ -2757,12 +2800,13 @@ impl EvalLsmStore {
         })
     }
 
-    fn build_local_ssts(
+    fn build_local_ssts_cancellable(
         local_ssts: &[SstMeta],
         keep_tombstones: bool,
         first_id: u64,
         out_dir: &Path,
         kr_ref: Option<&KeyRing>,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<SstMeta>> {
         use std::cmp::Reverse;
         use std::collections::{BinaryHeap, VecDeque};
@@ -2861,7 +2905,20 @@ impl EvalLsmStore {
         let score_prefix = EvalLsmStore::composite_key(LsmNamespace::Score, "");
         let checkpoint_prefix = EvalLsmStore::composite_key(LsmNamespace::Checkpoint, "");
         let stream_res: Result<()> = (|| {
+            let mut processed = 0usize;
             while let Some(top) = heap.pop() {
+                if (processed & 1023) == 0
+                    && shutdown_cancel
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Err(DbError::unavailable(
+                        "server_shutdown",
+                        1_000,
+                        false,
+                        "statement cancelled: server is shutting down",
+                    ));
+                }
+                processed = processed.wrapping_add(1);
                 let idx = top.cursor_idx;
                 let (k, entry) = active_entries[idx].take().unwrap();
                 // Advance cursor for this SST

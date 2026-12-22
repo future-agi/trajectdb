@@ -1739,31 +1739,66 @@ fn map_otlp_to_agent_span(
         input_messages = indexed.into_values().map(|(r, c)| ChatMessage::new(r, c)).collect();
     }
 
-    let output_text = attrs
-        .get("gen_ai.output.messages")
-        .and_then(extract_output_messages_text)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            get_attr_str(
-                &attrs,
-                &[
-                    "langfuse.observation.output",
-                    "output.value",
-                    "llm.output_messages.0.message.content",
-                    "voice.transcript.agent",
-                    "voice.transcript",
-                    "asr.transcript",
-                ],
+    let legacy_otlp_output_projection = {
+        #[cfg(feature = "full")]
+        {
+            crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_OTLP_OUTPUT_TEXT_PROJECTION,
             )
-            .map(str::to_owned)
-        })
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            false
+        }
+    };
+    let output_text = if legacy_otlp_output_projection {
+        get_attr_str(
+            &attrs,
+            &[
+                "gen_ai.output.messages",
+                "langfuse.observation.output",
+                "output.value",
+                "llm.output_messages.0.message.content",
+                "voice.transcript.agent",
+                "voice.transcript",
+                "asr.transcript",
+            ],
+        )
+        .map(str::to_owned)
         .unwrap_or_else(|| {
             indexed_messages(&attrs, "gen_ai.completion.", ".")
                 .into_values()
                 .filter_map(|(_, content)| (!content.is_empty()).then_some(content))
                 .collect::<Vec<_>>()
                 .join("\n")
-        });
+        })
+    } else {
+        attrs
+            .get("gen_ai.output.messages")
+            .and_then(extract_output_messages_text)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                get_attr_str(
+                    &attrs,
+                    &[
+                        "langfuse.observation.output",
+                        "output.value",
+                        "llm.output_messages.0.message.content",
+                        "voice.transcript.agent",
+                        "voice.transcript",
+                        "asr.transcript",
+                    ],
+                )
+                .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                indexed_messages(&attrs, "gen_ai.completion.", ".")
+                    .into_values()
+                    .filter_map(|(_, content)| (!content.is_empty()).then_some(content))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+    };
     // Avoid cloning potentially multi-KB `input.value`/`output.value` for non-tool/non-MCP spans!
     let (tool_args, tool_result) = if matches!(kind, SpanKind::Tool | SpanKind::Mcp) {
         (
@@ -2060,7 +2095,21 @@ fn extract_output_messages_text(raw: &JsonValue) -> Option<String> {
                     .ok()
                     .or_else(|| parse_py_envelope_fallback(trimmed));
                 if let Some(val @ (JsonValue::Array(_) | JsonValue::Object(_))) = parsed {
-                    return extract_output_messages_text(&val);
+                    // Only treat parsed JSON/Python containers as GenAI message envelopes when
+                    // they contain message objects with extractable text; preserve plain JSON-mode
+                    // completions (`{"answer":42}`, `[1,2,3]`, `["a","b"]`) verbatim.
+                    let has_msg_object = match &val {
+                        JsonValue::Object(_) => true,
+                        JsonValue::Array(items) => {
+                            items.iter().any(|item| matches!(item, JsonValue::Object(_)))
+                        }
+                        _ => false,
+                    };
+                    if has_msg_object
+                        && let Some(extracted) = extract_output_messages_text(&val)
+                    {
+                        return Some(extracted);
+                    }
                 }
             }
             Some(s.clone())

@@ -5745,9 +5745,7 @@ impl CustomColType {
                 JsonValue::UInt(u) => JsonValue::from_u64(*u),
                 JsonValue::Bool(b) => JsonValue::Int(if *b { 1 } else { 0 }),
                 JsonValue::Float(f) if f.is_finite() => {
-                    if crate::cluster::apply_level::replicated_apply_below(
-                        crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
-                    ) {
+                    if crate::cluster::apply_level::legacy_uint64_literals_and_json_active() {
                         JsonValue::Int((*f as i64).max(0))
                     } else if *f <= 0.0 {
                         JsonValue::Int(0)
@@ -28032,12 +28030,13 @@ impl CustomTableStore {
         validate_table_read_access(state, required_compact_cols.as_ref(), kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
         check_shutdown()?;
-        let all_rows = read_all_rows_evolved_projected_locked(
+        let all_rows = read_all_rows_evolved_projected_locked_cancellable(
             state,
             required_compact_cols.as_ref(),
             true,
             true,
             kr.as_ref(),
+            shutdown_cancel,
         )?;
         check_shutdown()?;
         let rows_read = all_rows.len();
@@ -28049,12 +28048,13 @@ impl CustomTableStore {
         };
         let (mut compacted, engine_dropped, mut delete_rows_kept) =
             if state.schema.engine.has_final_merge_semantics() {
-                resolve_engine_final_for_compaction(
+                resolve_engine_final_for_compaction_cancellable(
                     &all_rows,
                     &state.schema,
                     &state.col_types,
                     opts.keep_delete_rows,
-                )
+                    shutdown_cancel,
+                )?
             } else {
                 (all_rows, 0, 0)
             };
@@ -28091,19 +28091,20 @@ impl CustomTableStore {
         // so compacted segments get tight zone maps, `PgmIndex`, and mathematically guaranteed
         // `order_by` sortedness for Top-K tail fast paths!
         if !state.schema.order_by.is_empty() && compacted.len() >= 2 {
-            sort_stored_rows_by_order_by(&mut compacted, &state.schema);
+            sort_stored_rows_by_order_by_cancellable(&mut compacted, &state.schema, shutdown_cancel)?;
         }
         check_shutdown()?;
         let rows_after = compacted.len();
 
         // Kept delete rows must still be resolved by `FINAL` reads, so the output is marked
         // deduplicated only when it holds none (`clean_deduped` lets readers skip resolution).
-        self.replace_all_data_locked_with_raft_step(
+        self.replace_all_data_locked_with_raft_step_cancellable(
             table,
             state,
             &compacted,
             delete_rows_kept == 0,
             raft_step,
+            shutdown_cancel,
         )?;
         if compacted.is_empty() {
             self.persist_entry(state, None)?;
@@ -31079,8 +31080,27 @@ impl CustomTableStore {
         mark_clean_deduped: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
+        self.replace_all_data_locked_with_raft_step_cancellable(
+            table,
+            state,
+            rows,
+            mark_clean_deduped,
+            raft_step,
+            None,
+        )
+    }
+
+    fn replace_all_data_locked_with_raft_step_cancellable(
+        &self,
+        table: &str,
+        state: &mut TableState,
+        rows: &[StoredRow],
+        mark_clean_deduped: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         let table_dir = self.table_dir(table);
-        self.replace_all_data_in_dir_locked(
+        self.replace_all_data_in_dir_locked_cancellable(
             table,
             &table_dir,
             true,
@@ -31088,6 +31108,7 @@ impl CustomTableStore {
             rows,
             mark_clean_deduped,
             raft_step,
+            shutdown_cancel,
         )
     }
 
@@ -31106,6 +31127,45 @@ impl CustomTableStore {
         mark_clean_deduped: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
+        self.replace_all_data_in_dir_locked_cancellable(
+            table,
+            table_dir,
+            reset_wal_and_snap,
+            state,
+            rows,
+            mark_clean_deduped,
+            raft_step,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_all_data_in_dir_locked_cancellable(
+        &self,
+        table: &str,
+        table_dir: &Path,
+        reset_wal_and_snap: bool,
+        state: &mut TableState,
+        rows: &[StoredRow],
+        mark_clean_deduped: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let check_shutdown = |written: &[PathBuf]| -> Result<()> {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                for p in written {
+                    remove_ctseg_and_sidecars(p);
+                }
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown(&[])?;
         let kr = self.key_ring_clone();
         let retired_keys = if crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
@@ -31133,19 +31193,32 @@ impl CustomTableStore {
             if let Some(spec) = parse_time_partition_spec(&state.schema) {
                 let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
                 let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
-                for row in rows {
+                for (ridx, row) in rows.iter().enumerate() {
+                    if (ridx & 1023) == 0 {
+                        check_shutdown(&written_paths)?;
+                    }
                     let b =
                         spec.bucket_for_json(row.data.get(pcol_name).unwrap_or(&JsonValue::Null));
                     buckets.entry(b).or_default().push(row.clone());
                 }
                 for (_, mut b_rows) in buckets {
+                    check_shutdown(&written_paths)?;
                     if !state.schema.order_by.is_empty()
                         && !state.schema.engine.has_final_merge_semantics()
+                        && let Err(err) = sort_stored_rows_by_order_by_cancellable(
+                            &mut b_rows,
+                            &state.schema,
+                            shutdown_cancel,
+                        )
                     {
-                        sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
+                        for p in &written_paths {
+                            remove_ctseg_and_sidecars(p);
+                        }
+                        return Err(err);
                     }
                     let mut offset = 0usize;
                     while offset < b_rows.len() {
+                        check_shutdown(&written_paths)?;
                         let end = next_ctseg_chunk_end(
                             &b_rows,
                             offset,
@@ -31182,6 +31255,7 @@ impl CustomTableStore {
             } else {
                 let mut offset = 0usize;
                 while offset < rows.len() {
+                    check_shutdown(&written_paths)?;
                     let end = next_ctseg_chunk_end(rows, offset, rows.len(), chunk_raw_budget);
                     let slice = &rows[offset..end];
                     let seg_id = next_seg_id;
@@ -31211,6 +31285,7 @@ impl CustomTableStore {
                 }
             }
         }
+        check_shutdown(&written_paths)?;
 
         let effective_clean =
             (!state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty())
@@ -72921,8 +72996,27 @@ fn parse_time_partition_spec(schema: &CustomTableSchema) -> Option<CtTimePartiti
 }
 
 fn sort_stored_rows_by_order_by(rows: &mut [StoredRow], schema: &CustomTableSchema) {
+    let _ = sort_stored_rows_by_order_by_cancellable(rows, schema, None);
+}
+
+fn sort_stored_rows_by_order_by_cancellable(
+    rows: &mut [StoredRow],
+    schema: &CustomTableSchema,
+    shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let check_shutdown = || -> Result<()> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
+        Ok(())
+    };
     if rows.len() < 2 || schema.order_by.is_empty() {
-        return;
+        return Ok(());
     }
     let key_defs: Vec<(String, bool)> = schema
         .order_by
@@ -72934,28 +73028,71 @@ fn sort_stored_rows_by_order_by(rows: &mut [StoredRow], schema: &CustomTableSche
         })
         .collect();
     if key_defs.is_empty() {
-        return;
+        return Ok(());
     }
-    let keys: Vec<(Vec<TopKKey>, usize)> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let ks = key_defs
-                .iter()
-                .map(|(cn, is_t)| {
-                    TopKKey::from_json(r.data.get(cn).unwrap_or(&JsonValue::Null), *is_t)
-                })
-                .collect();
-            (ks, i)
-        })
-        .collect();
+    let mut keys: Vec<(Vec<TopKKey>, usize)> = Vec::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        if (i & 1023) == 0 {
+            check_shutdown()?;
+        }
+        let ks = key_defs
+            .iter()
+            .map(|(cn, is_t)| {
+                TopKKey::from_json(r.data.get(cn).unwrap_or(&JsonValue::Null), *is_t)
+            })
+            .collect();
+        keys.push((ks, i));
+    }
+    check_shutdown()?;
+    // Sort in chunks and merge with periodic shutdown checks so large sorts abort promptly.
+    const SORT_CHUNK: usize = 16_384;
     let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_by(|&a, &b| keys[a].0.cmp(&keys[b].0).then_with(|| a.cmp(&b)));
+    if order.len() <= SORT_CHUNK {
+        order.sort_by(|&a, &b| keys[a].0.cmp(&keys[b].0).then_with(|| a.cmp(&b)));
+    } else {
+        for chunk in order.chunks_mut(SORT_CHUNK) {
+            check_shutdown()?;
+            chunk.sort_by(|&a, &b| keys[a].0.cmp(&keys[b].0).then_with(|| a.cmp(&b)));
+        }
+        let mut width = SORT_CHUNK;
+        let mut scratch: Vec<usize> = Vec::with_capacity(order.len());
+        while width < order.len() {
+            scratch.clear();
+            let mut pos = 0usize;
+            while pos < order.len() {
+                check_shutdown()?;
+                let mid = (pos + width).min(order.len());
+                let end = (pos + width * 2).min(order.len());
+                let (mut l, mut r) = (pos, mid);
+                while l < mid && r < end {
+                    let a = order[l];
+                    let b = order[r];
+                    if keys[a].0.cmp(&keys[b].0).then_with(|| a.cmp(&b)) != Ordering::Greater {
+                        scratch.push(a);
+                        l += 1;
+                    } else {
+                        scratch.push(b);
+                        r += 1;
+                    }
+                }
+                scratch.extend_from_slice(&order[l..mid]);
+                scratch.extend_from_slice(&order[r..end]);
+                pos = end;
+            }
+            std::mem::swap(&mut order, &mut scratch);
+            width = width.saturating_mul(2);
+        }
+    }
+    check_shutdown()?;
     // Apply permutation cleanly.
     let orig: Vec<StoredRow> = rows.to_vec();
     for (dst_idx, &src_idx) in order.iter().enumerate() {
+        if (dst_idx & 1023) == 0 {
+            check_shutdown()?;
+        }
         rows[dst_idx] = orig[src_idx].clone();
     }
+    Ok(())
 }
 
 #[inline]
@@ -98407,6 +98544,7 @@ enum TopKKey {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     Num(f64),
     TsNs(u64),
     Str(String),
@@ -98417,7 +98555,7 @@ impl TopKKey {
         match self {
             TopKKey::Null => 0,
             TopKKey::Bool(_) => 1,
-            TopKKey::Int(_) | TopKKey::Num(_) => 2,
+            TopKKey::Int(_) | TopKKey::UInt(_) | TopKKey::Num(_) => 2,
             TopKKey::TsNs(_) => 3,
             TopKKey::Str(_) => 4,
         }
@@ -98466,6 +98604,18 @@ impl TopKKey {
                 }
                 TopKKey::Int(*v)
             }
+            JsonValue::UInt(v) => {
+                if is_temporal
+                    && let Some((lo, _)) = temporal_uint_ns_bounds(*v, *v)
+                {
+                    return TopKKey::TsNs(lo);
+                }
+                if *v <= i64::MAX as u64 {
+                    TopKKey::Int(*v as i64)
+                } else {
+                    TopKKey::UInt(*v)
+                }
+            }
             JsonValue::Float(f) => {
                 if is_temporal
                     && let Some(ns) = epoch_f64_to_ns(*f)
@@ -98505,7 +98655,7 @@ impl TopKKey {
                 } else if v <= i64::MAX as u64 {
                     Some(TopKKey::Int(v as i64))
                 } else {
-                    Some(TopKKey::Num(v as f64))
+                    Some(TopKKey::UInt(v))
                 }
             }
             ZoneMapRange::Float { min, max } => {
@@ -98544,9 +98694,14 @@ impl Ord for TopKKey {
             (TopKKey::Null, TopKKey::Null) => Ordering::Equal,
             (TopKKey::Bool(a), TopKKey::Bool(b)) => a.cmp(b),
             (TopKKey::Int(a), TopKKey::Int(b)) => a.cmp(b),
+            (TopKKey::UInt(a), TopKKey::UInt(b)) => a.cmp(b),
+            (TopKKey::Int(a), TopKKey::UInt(b)) => i128::from(*a).cmp(&i128::from(*b)),
+            (TopKKey::UInt(a), TopKKey::Int(b)) => i128::from(*a).cmp(&i128::from(*b)),
             (TopKKey::Num(a), TopKKey::Num(b)) => a.total_cmp(b),
             (TopKKey::Int(a), TopKKey::Num(b)) => (*a as f64).total_cmp(b),
             (TopKKey::Num(a), TopKKey::Int(b)) => a.total_cmp(&(*b as f64)),
+            (TopKKey::UInt(a), TopKKey::Num(b)) => (*a as f64).total_cmp(b),
+            (TopKKey::Num(a), TopKKey::UInt(b)) => a.total_cmp(&(*b as f64)),
             (TopKKey::TsNs(a), TopKKey::TsNs(b)) => a.cmp(b),
             (TopKKey::Str(a), TopKKey::Str(b)) => a.cmp(b),
             _ => self.tag_rank().cmp(&other.tag_rank()),
@@ -100819,8 +100974,38 @@ fn read_all_rows_evolved_projected_locked(
     need_write_seq: bool,
     key_ring: Option<&KeyRing>,
 ) -> Result<Vec<StoredRow>> {
+    read_all_rows_evolved_projected_locked_cancellable(
+        state,
+        required_names,
+        preserve_extra_columns,
+        need_write_seq,
+        key_ring,
+        None,
+    )
+}
+
+fn read_all_rows_evolved_projected_locked_cancellable(
+    state: &TableState,
+    required_names: Option<&HashSet<String>>,
+    preserve_extra_columns: bool,
+    need_write_seq: bool,
+    key_ring: Option<&KeyRing>,
+    shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<StoredRow>> {
+    let check_shutdown = || -> Result<()> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
+        Ok(())
+    };
     let mut combined = Vec::with_capacity(state.total_row_count());
     for seg in &state.segments {
+        check_shutdown()?;
         combined.extend(read_segment_rows_evolved_with_extra(
             seg,
             &state.schema,
@@ -100830,7 +101015,10 @@ fn read_all_rows_evolved_projected_locked(
             key_ring,
         )?);
     }
-    for mr in &state.memtable {
+    for (idx, mr) in state.memtable.iter().enumerate() {
+        if (idx & 1023) == 0 {
+            check_shutdown()?;
+        }
         combined.push(materialize_memtable_row_with_extra(
             mr,
             &state.schema,
@@ -101129,8 +101317,43 @@ fn resolve_replacing_lww_with(
     is_deleted_col: Option<&str>,
     keep_delete_rows: bool,
 ) -> (Vec<StoredRow>, usize, usize) {
+    resolve_replacing_lww_with_cancellable(
+        rows,
+        order_by,
+        col_types,
+        version_col,
+        is_deleted_col,
+        keep_delete_rows,
+        None,
+    )
+    .expect("infallible without shutdown_cancel")
+}
+
+fn resolve_replacing_lww_with_cancellable(
+    rows: &[StoredRow],
+    order_by: &[String],
+    col_types: &HashMap<String, CustomColType>,
+    version_col: Option<&str>,
+    is_deleted_col: Option<&str>,
+    keep_delete_rows: bool,
+    shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<StoredRow>, usize, usize)> {
+    let check_shutdown = || -> Result<()> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
+        Ok(())
+    };
     let mut winners: BTreeMap<String, (VersionKey, bool, u64, &StoredRow)> = BTreeMap::new();
-    for r in rows {
+    for (idx, r) in rows.iter().enumerate() {
+        if (idx & 1023) == 0 {
+            check_shutdown()?;
+        }
         let key = if order_by.is_empty() {
             format!("{:020}", r.write_seq)
         } else {
@@ -101158,7 +101381,10 @@ fn resolve_replacing_lww_with(
     let mut live = Vec::with_capacity(winners.len());
     let mut tombstones = 0usize;
     let mut kept = 0usize;
-    for (_, (_, del, _, r)) in winners {
+    for (idx, (_, (_, del, _, r))) in winners.into_iter().enumerate() {
+        if (idx & 1023) == 0 {
+            check_shutdown()?;
+        }
         if !del {
             live.push(r.clone());
         } else if keep_delete_rows {
@@ -101168,7 +101394,7 @@ fn resolve_replacing_lww_with(
             tombstones += 1;
         }
     }
-    (live, tombstones, kept)
+    Ok((live, tombstones, kept))
 }
 
 /// Merge semantics used when compaction rewrites a table. Identical to
@@ -101178,27 +101404,45 @@ fn resolve_replacing_lww_with(
 ///
 /// Returns `(rows, dropped, delete_rows_kept)`; `dropped` has the meaning of the second value of
 /// [`resolve_engine_final`].
-fn resolve_engine_final_for_compaction(
+fn resolve_engine_final_for_compaction_cancellable(
     rows: &[StoredRow],
     schema: &CustomTableSchema,
     col_types: &HashMap<String, CustomColType>,
     keep_delete_rows: bool,
-) -> (Vec<StoredRow>, usize, usize) {
+    shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<StoredRow>, usize, usize)> {
+    if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(DbError::unavailable(
+            "server_shutdown",
+            1_000,
+            false,
+            "statement cancelled: server is shutting down",
+        ));
+    }
     match &schema.engine {
         CustomTableEngine::ReplacingMergeTree {
             version_col,
             is_deleted_col,
-        } => resolve_replacing_lww_with(
+        } => resolve_replacing_lww_with_cancellable(
             rows,
             &schema.order_by,
             col_types,
             version_col.as_deref(),
             is_deleted_col.as_deref(),
             keep_delete_rows,
+            shutdown_cancel,
         ),
         _ => {
             let (out, dropped) = resolve_engine_final(rows, schema, col_types);
-            (out, dropped, 0)
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok((out, dropped, 0))
         }
     }
 }

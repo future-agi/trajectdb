@@ -8871,6 +8871,39 @@ pub(crate) fn clickhouse_http_insert_readonly_info(
     Some((fmt, parsed.readonly_setting))
 }
 
+/// If `(q_param, body_bytes)` is a ClickHouse `INSERT ... FORMAT Native|JSONEachRow` request,
+/// return `Some((targets_scores, is_native, ndjson_payload))` so Multi-Raft classification inspects
+/// the exact target table and payload that `handle_clickhouse_http` parses.
+pub(crate) fn clickhouse_http_insert_scores_info(
+    q_param: &str,
+    body_bytes: &[u8],
+) -> Option<(bool, bool, Option<String>)> {
+    let parsed = parse_clickhouse_http_insert(q_param, body_bytes)?;
+    let targets_scores = matches!(
+        parsed.target.as_str(),
+        "scores"
+            | "eval_results"
+            | "annotations"
+            | "tracer_eval_logger"
+            | "tracer_eval_logger_v2"
+            | "model_hub_score"
+    );
+    match parsed.format {
+        ClickHouseHttpInsertFormat::Native => Some((targets_scores, true, None)),
+        ClickHouseHttpInsertFormat::JsonEachRow => {
+            let mut text = String::new();
+            if let Some(inline) = parsed.inline_ndjson {
+                text.push_str(&inline);
+                text.push('\n');
+            }
+            if let Ok(body_str) = std::str::from_utf8(parsed.payload_bytes) {
+                text.push_str(body_str);
+            }
+            Some((targets_scores, false, Some(text)))
+        }
+    }
+}
+
 /// The SQL text of a ClickHouse `POST /` request: the `query` parameter, then a space and the
 /// trimmed body when the body is not blank (the body alone when there is no parameter).
 fn join_clickhouse_http_sql(q_param: String, body_str: &str) -> String {
@@ -9375,13 +9408,13 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                 JsonValue::Array(_) | JsonValue::Object(_) => {
                     let sanitized = sanitize_public_json(v);
                     let col_ty = col_types.get(idx).map(String::as_str);
-                    if crate::server::ch_http_format::is_json_col_type(col_ty) {
-                        escape_clickhouse_tsv(&sanitized.to_canonical_string())
-                    } else {
+                    if crate::server::ch_http_format::is_composite_col_type(col_ty) {
                         crate::server::ch_http_format::format_clickhouse_composite_text(
                             sanitized.as_ref(),
                             col_ty,
                         )
+                    } else {
+                        escape_clickhouse_tsv(&sanitized.to_canonical_string())
                     }
                 }
             })

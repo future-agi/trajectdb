@@ -6749,7 +6749,11 @@ pub(crate) fn execute_statement_inner(
         .then(crate::cluster::multi_raft::ScopedRaftApplyStatement::enter);
     let _active_qctx_guard = ActiveQueryExecCtxGuard::enter(qctx);
     let start = Instant::now();
-    qctx.check()?;
+    if matches!(stmt, Statement::CopyFrom { .. }) {
+        qctx.check_shutdown_or_cancel()?;
+    } else {
+        qctx.check()?;
+    }
     ensure_sql_writable_if_mutating(db, &stmt, qctx)?;
     // Statements on the read-only list (`SHOW ATTESTATION PUBLIC KEY`, `PROVE TRACE`, `VERIFY
     // PROOF`, ...) may only use attestation keys that already exist when they run as a read-only
@@ -10219,6 +10223,103 @@ pub(crate) fn execute_statement_inner(
                 .into_iter()
                 .map(|(a, b)| (a.into(), b.into()))
                 .collect(),
+                "query_log" => vec![
+                    ("timestamp_ns", "Int64"),
+                    ("elapsed_ms", "Float64"),
+                    ("row_count", "Int64"),
+                    ("segments_scanned", "Int64"),
+                    ("segments_pruned", "Int64"),
+                    ("fast_path", "Bool"),
+                    ("cache_hit", "Bool"),
+                    ("sql", "String"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+                "datasets" => vec![
+                    ("name", "String"),
+                    ("version", "UInt64"),
+                    ("parent_version", "Nullable(UInt64)"),
+                    ("item_count", "UInt64"),
+                    ("description", "String"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+                "checkpoints" => vec![
+                    ("checkpoint_id", "String"),
+                    ("trace_id", "String"),
+                    ("step_index", "UInt32"),
+                    ("cassettes", "UInt64"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+                "prompt_cache_stats" => vec![
+                    ("trace_id", "String"),
+                    ("turns", "Int64"),
+                    ("total_tokens", "Int64"),
+                    ("reusable_tokens", "Int64"),
+                    ("reuse_pct", "Float64"),
+                    ("cache_busts", "Int64"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+                "generations" => vec![
+                    ("generation_id", "String"),
+                    ("parent_generation_id", "String"),
+                    ("model_name", "String"),
+                    ("training_method", "String"),
+                    ("training_dataset_ref", "String"),
+                    ("policy_weights_sha", "String"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+                "rl_signals" => vec![
+                    ("signal_id", "String"),
+                    ("trace_id", "String"),
+                    ("rollout_group_id", "String"),
+                    ("generation_id", "String"),
+                    ("step_index", "UInt32"),
+                    ("prm_reward", "Float64"),
+                    ("outcome_reward", "Float64"),
+                    ("kl_divergence", "Float64"),
+                    ("verifier", "String"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+                "sensor_frames" => vec![
+                    ("frame_id", "String"),
+                    ("embodiment_id", "String"),
+                    ("episode_id", "String"),
+                    ("trace_id", "String"),
+                    ("step_index", "UInt32"),
+                    ("control_hz", "Float64"),
+                    ("vla_latency_ms", "Float64"),
+                    ("safety_interlock", "Bool"),
+                    ("battery_pct", "Float64"),
+                    ("thermal_c", "Float64"),
+                    ("reward", "Float64"),
+                    ("attributes", "Map(String, Nullable(String))"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+                "plans" => vec![
+                    ("plan_id", "String"),
+                    ("trace_id", "String"),
+                    ("agent_name", "String"),
+                    ("version", "UInt32"),
+                    ("step_count", "UInt64"),
+                    ("mean_prediction_error", "Float64"),
+                    ("goal", "String"),
+                ]
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
                 _ => {
                     let g = db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     if let Some(mv) = g.eval_lsm.get_materialized_view(&low)? {
@@ -10250,6 +10351,15 @@ pub(crate) fn execute_statement_inner(
                             })
                             .collect()
                     } else if let Ok(Some(dict_def)) = db.dictionaries().get_dictionary(&low) {
+                        if !caller.is_admin
+                            && (dict_def.owner_role.is_some() || dict_def.tenant_scope.is_some())
+                        {
+                            dict_def.check_owner_access(
+                                caller.role_name.as_deref(),
+                                caller.is_admin,
+                                caller.tenant_scope.as_deref(),
+                            )?;
+                        }
                         let pk_ty = match dict_def.layout {
                             crate::storage::dictionaries::DictionaryLayout::Flat => "UInt64",
                             _ => "String",

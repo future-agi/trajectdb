@@ -125,10 +125,31 @@ fn is_ch_int_key_type(key_type: Option<&str>) -> bool {
     )
 }
 
+/// Returns `true` when `col_type` declares a ClickHouse composite column (`Array(...)`,
+/// `Map(...)`, or `Tuple(...)`, after unwrapping `Nullable`/`LowCardinality`) whose text-format
+/// representation uses ClickHouse single-quoted composite syntax (`['a','b']`, `{'k':'v'}`).
+/// Non-composite types (`String`, `Nullable(String)`, `JSON`, `Object('json')`, `Dynamic`, or
+/// unknown) retain JSON text syntax.
+pub(crate) fn is_composite_col_type(col_type: Option<&str>) -> bool {
+    let Some(t) = col_type.map(unwrap_ch_type_wrapper) else {
+        return false;
+    };
+    t.starts_with("Array(") || t.starts_with("Map(") || t.starts_with("Tuple(")
+}
+
+/// Returns `true` when `col_type` declares a ClickHouse string element/value type (`String` or
+/// `FixedString(...)`, after unwrapping `Nullable`/`LowCardinality`).
+fn is_ch_string_type(col_type: Option<&str>) -> bool {
+    let Some(t) = col_type.map(unwrap_ch_type_wrapper) else {
+        return false;
+    };
+    t == "String" || t.starts_with("FixedString(")
+}
+
 /// Returns `true` when `col_type` declares a ClickHouse `JSON` / `Object('json')` / `Dynamic`
 /// column whose text-format representation must remain JSON (`{"a":1}`) rather than ClickHouse
 /// single-quoted `Map` / `Array` syntax (`{'a':1}`).
-pub(crate) fn is_json_col_type(col_type: Option<&str>) -> bool {
+fn is_json_col_type(col_type: Option<&str>) -> bool {
     let Some(t) = col_type.map(unwrap_ch_type_wrapper) else {
         return false;
     };
@@ -144,6 +165,14 @@ pub(crate) fn is_json_col_type(col_type: Option<&str>) -> bool {
 fn write_ch_text_element(v: &JsonValue, col_type: Option<&str>, out: &mut String) {
     if is_json_col_type(col_type) && matches!(v, JsonValue::Array(_) | JsonValue::Object(_)) {
         write_ch_quoted_str(&v.to_canonical_string(), out);
+        return;
+    }
+    if is_ch_string_type(col_type) {
+        match v {
+            JsonValue::Null => out.push_str("NULL"),
+            JsonValue::String(s) => write_ch_quoted_str(s, out),
+            other => write_ch_quoted_str(&other.to_canonical_string(), out),
+        }
         return;
     }
     match v {
@@ -198,10 +227,11 @@ fn write_ch_text_element(v: &JsonValue, col_type: Option<&str>, out: &mut String
     }
 }
 
-/// Format an `Array` or `Map` cell in ClickHouse text syntax (`['a','b']`, `{'k':'v'}`),
-/// keeping JSON syntax (`{"a":1}`) for columns declared `JSON` / `Object('json')` / `Dynamic`.
+/// Format an `Array` or `Map` cell in ClickHouse text syntax (`['a','b']`, `{'k':'v'}`) when
+/// `col_type` is a composite ClickHouse type (`Array(...)`, `Map(...)`, `Tuple(...)`). Columns
+/// declared `String`, `Nullable(String)`, `JSON`, `Object('json')`, or `Dynamic` keep JSON text.
 pub(crate) fn format_clickhouse_composite_text(v: &JsonValue, col_type: Option<&str>) -> String {
-    if is_json_col_type(col_type) {
+    if !is_composite_col_type(col_type) {
         return v.to_canonical_string();
     }
     let mut out = String::new();
@@ -326,10 +356,10 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
             }
             JsonValue::Array(_) | JsonValue::Object(_) => {
                 let col_ty = types.get(idx).map(String::as_str);
-                if is_json_col_type(col_ty) {
-                    escape_tsv(&v.to_canonical_string())
-                } else {
+                if is_composite_col_type(col_ty) {
                     format_clickhouse_composite_text(v, col_ty)
+                } else {
+                    escape_tsv(&v.to_canonical_string())
                 }
             }
         })

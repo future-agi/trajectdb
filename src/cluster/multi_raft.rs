@@ -1948,71 +1948,219 @@ fn contains_extended_score_source_token(s: &str) -> bool {
     has_word(b"PROGRAMMATIC") || has_word(b"RLVR") || has_word(b"API")
 }
 
-fn sql_targets_scores_table(sql: &str) -> bool {
-    let lower = sql.to_ascii_lowercase();
-    (lower.contains("insert") || lower.contains("scores"))
-        && [
-            "scores",
-            "eval_results",
-            "annotations",
-            "tracer_eval_logger",
-            "tracer_eval_logger_v2",
-            "model_hub_score",
-        ]
-        .iter()
-        .any(|tbl| lower.contains(tbl))
+fn is_extended_score_source_label(s: &str) -> bool {
+    crate::model::eval::ScoreSource::from_str_strict(s)
+        .ok()
+        .is_some_and(|src| src.uses_extended_source_code())
+}
+
+fn is_scores_table_name(raw: &str) -> bool {
+    let bare = raw
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`' || c == '\'');
+    matches!(
+        bare.to_ascii_lowercase().as_str(),
+        "scores"
+            | "eval_results"
+            | "annotations"
+            | "tracer_eval_logger"
+            | "tracer_eval_logger_v2"
+            | "model_hub_score"
+    )
+}
+
+fn is_score_source_col_name(col: &str) -> bool {
+    let bare = col
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`' || c == '\'');
+    bare.eq_ignore_ascii_case("source")
+        || bare.eq_ignore_ascii_case("score_source")
+        || bare.eq_ignore_ascii_case("eval_source")
+}
+
+fn source_expr_uses_extended_score_source(expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    match expr {
+        Expr::Literal(Literal::Str(s)) => is_extended_score_source_label(s),
+        Expr::Literal(_) => false,
+        // Any non-literal expression on the `source` column (e.g. `concat('RL', 'VR')`,
+        // column reference, or subquery) can evaluate to an extended score source at apply time.
+        _ => true,
+    }
+}
+
+/// Skip leading whitespace and SQL comments (`-- ...` and `/* ... */`), returning the remaining
+/// slice.
+fn skip_sql_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = match rest.find('\n') {
+                Some(nl) => &rest[nl + 1..],
+                None => "",
+            };
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = match rest.find("*/") {
+                Some(end) => &rest[end + 2..],
+                None => "",
+            };
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Read one SQL identifier (quoted with `"..."` / `` `...` `` or bare ASCII ident), returning
+/// `(ident_without_quotes, rest)`.
+fn take_sql_ident(s: &str) -> Option<(String, &str)> {
+    let s = skip_sql_ws_and_comments(s);
+    let first = s.as_bytes().first().copied()?;
+    if first == b'"' || first == b'`' {
+        let q = first as char;
+        let rest = &s[1..];
+        let end = rest.find(q)?;
+        return Some((rest[..end].to_string(), &rest[end + 1..]));
+    }
+    let len = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if len == 0 {
+        return None;
+    }
+    Some((s[..len].to_string(), &s[len..]))
+}
+
+/// Fallback target-table + optional column-list scanner used ONLY when `parse_query` fails on an
+/// `INSERT INTO` statement (e.g. `INSERT INTO scores ... SELECT ...` or unexpanded ClickHouse
+/// `{param:Type}` placeholders). Never uses substring matching: strictly inspects the exact
+/// `INSERT INTO [db.]table [(col1, col2, ...)]` header.
+fn fallback_insert_targets_scores_with_source(sql: &str) -> bool {
+    let Some((kw1, rest)) = take_sql_ident(sql) else {
+        return false;
+    };
+    if !kw1.eq_ignore_ascii_case("INSERT") {
+        return false;
+    }
+    let Some((kw2, rest)) = take_sql_ident(rest) else {
+        return false;
+    };
+    if !kw2.eq_ignore_ascii_case("INTO") {
+        return false;
+    }
+    let Some((mut target, mut rest)) = take_sql_ident(rest) else {
+        return false;
+    };
+    let after_first = skip_sql_ws_and_comments(rest);
+    if let Some(after_dot) = after_first.strip_prefix('.') {
+        let Some((tbl, next_rest)) = take_sql_ident(after_dot) else {
+            return false;
+        };
+        target = tbl;
+        rest = next_rest;
+    }
+    if !is_scores_table_name(&target) {
+        return false;
+    }
+    let mut rest = skip_sql_ws_and_comments(rest);
+    if let Some((kw, after_kw)) = take_sql_ident(rest)
+        && kw.eq_ignore_ascii_case("BRANCH")
+    {
+        let after_kw = skip_sql_ws_and_comments(after_kw);
+        if let Some(q) = after_kw.strip_prefix('\'') {
+            if let Some(end) = q.find('\'') {
+                rest = skip_sql_ws_and_comments(&q[end + 1..]);
+            }
+        } else if let Some((_, after_b)) = take_sql_ident(after_kw) {
+            rest = skip_sql_ws_and_comments(after_b);
+        }
+    }
+    if let Some(mut cols_rest) = rest.strip_prefix('(') {
+        let mut saw_source = false;
+        loop {
+            cols_rest = skip_sql_ws_and_comments(cols_rest);
+            if cols_rest.starts_with(')') {
+                break;
+            }
+            let Some((col, next)) = take_sql_ident(cols_rest) else {
+                // Unexpected syntax inside column list on a real `scores` INSERT: be conservative.
+                return true;
+            };
+            if is_score_source_col_name(&col) {
+                saw_source = true;
+            }
+            cols_rest = skip_sql_ws_and_comments(next);
+            if let Some(after_comma) = cols_rest.strip_prefix(',') {
+                cols_rest = after_comma;
+            } else if cols_rest.starts_with(')') {
+                break;
+            } else {
+                return true;
+            }
+        }
+        return saw_source;
+    }
+    // Positional `INSERT INTO scores ...` with unparsed body (e.g. SELECT or `{param:Type}`).
+    true
 }
 
 fn sql_writes_extended_score_source(sql: &str) -> bool {
-    if !sql_targets_scores_table(sql) {
-        return false;
-    }
-    if contains_extended_score_source_token(sql) {
-        return true;
-    }
-    let lower = sql.to_ascii_lowercase();
-    if !lower.contains("insert") {
-        return false;
-    }
-    // Any dynamic score insert (`INSERT ... SELECT`, ClickHouse query parameters `{p:String}`,
-    // escape sequences, or function calls inside `VALUES(...)` like `concat('RL','VR')`) can
-    // produce an extended score source without the literal token appearing in the SQL text.
-    if sql.contains('{') || sql.contains("\\u") || sql.contains("\\U") {
-        return true;
-    }
-    if let Some(after_insert) = lower.find("insert").map(|i| &lower[i + 6..]) {
-        let has_select = after_insert
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|tok| tok == "select");
-        if has_select {
-            return true;
-        }
-        if let Some(val_pos) = after_insert.find("values") {
-            let tail = &after_insert[val_pos + 6..];
-            // Check for function calls such as `concat(...)`, `upper(...)`, `char(...)` inside VALUES.
-            let bytes = tail.as_bytes();
-            for i in 1..bytes.len() {
-                if bytes[i] == b'('
-                    && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
-                {
-                    return true;
-                }
+    use crate::query::ast::{Expr, Literal, Statement};
+    use crate::query::lexer::SqlDialect;
+    let parsed = crate::query::parser::parse_query(sql)
+        .or_else(|_| crate::query::parser::parse_query_with_dialect(sql, SqlDialect::ClickHouse));
+    match parsed {
+        Ok(Statement::InsertInto {
+            table,
+            columns,
+            values,
+            ..
+        }) => {
+            if !is_scores_table_name(&table) {
+                return false;
             }
+            if !columns.is_empty() {
+                let source_indices: Vec<usize> = columns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, c)| is_score_source_col_name(c).then_some(idx))
+                    .collect();
+                if source_indices.is_empty() {
+                    return false;
+                }
+                return values.iter().any(|row| {
+                    source_indices
+                        .iter()
+                        .filter_map(|&idx| row.get(idx))
+                        .any(source_expr_uses_extended_score_source)
+                });
+            }
+            // Positional `INSERT INTO scores VALUES (...)`: check for extended source string
+            // literals or non-literal dynamic expressions.
+            values.iter().any(|row| {
+                row.iter().any(|expr| match expr {
+                    Expr::Literal(Literal::Str(s)) => is_extended_score_source_label(s),
+                    Expr::Literal(_) => false,
+                    _ => true,
+                })
+            })
         }
-    }
-    false
-}
-
-fn query_params_use_extended_score_source(query: &str) -> bool {
-    for pair in query.split('&') {
-        if let Some((k, _)) = pair.split_once('=')
-            && let Some(val) = crate::server::routes::parse_query_param(query, k)
-            && (contains_extended_score_source_token(&val) || score_json_uses_extended_source(&val))
-        {
-            return true;
+        Ok(Statement::UpdateTable {
+            table, assignments, ..
+        }) => {
+            if !is_scores_table_name(&table) {
+                return false;
+            }
+            assignments
+                .iter()
+                .any(|(col, expr)| is_score_source_col_name(col) && source_expr_uses_extended_score_source(expr))
         }
+        Ok(_) => false,
+        Err(_) => fallback_insert_targets_scores_with_source(sql),
     }
-    false
 }
 
 fn local_http_write_uses_extended_score_source(
@@ -2052,23 +2200,46 @@ fn local_http_write_uses_extended_score_source(
         if let Ok(JsonValue::Object(m)) = json::parse(body_str)
             && let Some(q) = m.get("query").or_else(|| m.get("sql")).and_then(JsonValue::as_str)
         {
-            return sql_writes_extended_score_source(q)
-                || query_params_use_extended_score_source(query);
+            return sql_writes_extended_score_source(q);
         }
-        return sql_writes_extended_score_source(body_str)
-            || sql_writes_extended_score_source(query)
-            || query_params_use_extended_score_source(query);
+        if !body_str.trim().is_empty() {
+            return sql_writes_extended_score_source(body_str);
+        }
+        if let Some(q) = crate::server::routes::parse_query_param(query, "query") {
+            return sql_writes_extended_score_source(&q);
+        }
+        return false;
     }
     if clean_path.is_empty() || clean_path == "/clickhouse" {
-        let q_decoded = crate::server::routes::parse_query_param(query, "query")
-            .unwrap_or_else(|| query.to_string());
-        if sql_targets_scores_table(&q_decoded) || sql_targets_scores_table(body_str) {
-            return sql_writes_extended_score_source(&q_decoded)
-                || sql_writes_extended_score_source(body_str)
-                || contains_extended_score_source_token(&q_decoded)
-                || contains_extended_score_source_token(body_str)
-                || score_json_uses_extended_source(body_str)
-                || query_params_use_extended_score_source(query);
+        let q_param = crate::server::routes::parse_query_param(query, "query").unwrap_or_default();
+        if let Some((targets_scores, is_native, ndjson)) =
+            crate::server::routes::clickhouse_http_insert_scores_info(&q_param, &decoded_bytes)
+        {
+            if !targets_scores {
+                return false;
+            }
+            if is_native {
+                return contains_extended_score_source_token(&String::from_utf8_lossy(&decoded_bytes));
+            }
+            return ndjson
+                .as_deref()
+                .is_some_and(score_json_uses_extended_source);
+        }
+        let req = crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            headers: headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            body: decoded_bytes,
+        };
+        if let Some((raw_sql, prepared_sql)) =
+            crate::server::routes::clickhouse_http_request_sql(&req)
+        {
+            return sql_writes_extended_score_source(prepared_sql.as_deref().unwrap_or(&raw_sql));
         }
     }
     false
@@ -47975,12 +48146,12 @@ mod routed_replication_tests {
                         let req_str = String::from_utf8_lossy(&buf[..n]);
                         let body = if req_str.contains("/status") {
                             format!(
-                                r#"{{"shard_id":0,"node_id":3,"role":"FOLLOWER","current_term":1,"commit_index":0,"last_applied":0,"snapshot_index":0,"log_len":0,"fencing_term":1,"highest_observed_term":1,"total_spans":0,"apply_error_count":0,"supported_ops":{legacy_ops}}}"#
+                                r#"{{"shard_id":0,"node_id":3,"role":"FOLLOWER","current_term":1,"commit_index":0,"last_applied":0,"snapshot_index":0,"log_len":0,"fencing_term":1,"highest_observed_term":1,"total_spans":0,"apply_error_count":0,"protocol_version":3,"supported_ops":{legacy_ops}}}"#
                             )
                         } else if req_str.contains("/request_vote") {
-                            format!(r#"{{"term":1,"vote_granted":true,"supported_ops":{legacy_ops}}}"#)
+                            format!(r#"{{"term":1,"vote_granted":true,"protocol_version":3,"supported_ops":{legacy_ops}}}"#)
                         } else {
-                            format!(r#"{{"term":1,"success":true,"match_index":0,"supported_ops":{legacy_ops}}}"#)
+                            format!(r#"{{"term":1,"success":true,"match_index":0,"protocol_version":3,"supported_ops":{legacy_ops}}}"#)
                         };
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -48072,12 +48243,46 @@ mod routed_replication_tests {
             version_ns: 1_700_000_000_000_000_000,
         };
 
-        // 1. Legacy score source continues to replicate cleanly during rolling upgrade.
+        // 1. Legacy score source AND unrelated non-scores writes continue to replicate cleanly
+        //    during rolling upgrade (zero false-positive 503s).
         let legacy_cmd = MultiRaftCmd::from_scores(0, &[make_score("human", ScoreSource::Human)]);
         assert_eq!(legacy_cmd.op_name(), "ingest_score_batch");
         router
             .propose_cmd_with_failover(0, &legacy_cmd, None, Duration::from_secs(5))
             .expect("legacy score write must succeed in mixed-version group");
+
+        let create_daily = MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE scores_daily (d String, cnt Int64) ENGINE = MergeTree ORDER BY d".into(),
+            None,
+        );
+        assert_eq!(create_daily.op_name(), "execute_ddl");
+        router
+            .propose_cmd_with_failover(0, &create_daily, None, Duration::from_secs(5))
+            .expect("CREATE TABLE scores_daily must succeed in mixed-version group");
+
+        let insert_daily = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores_daily VALUES ('2026-01-01', 1)".into(),
+            None,
+        );
+        assert_eq!(insert_daily.op_name(), "execute_ddl");
+        router
+            .propose_cmd_with_failover(0, &insert_daily, None, Duration::from_secs(5))
+            .expect("INSERT INTO scores_daily must succeed in mixed-version group");
+
+        router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                "client=api".into(),
+                br#"{"query":"INSERT INTO scores_daily VALUES ('2026-01-02', 2)"}"#,
+                BTreeMap::new(),
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("POST /api/v1/query?client=api must succeed in mixed-version group");
 
         // 2. Extended score sources via IngestScoreBatch AND ApplyLocalHttpWrite (REST + SQL)
         //    must be refused with mixed_version_gate until every replica upgrades.
@@ -48279,13 +48484,82 @@ mod routed_replication_tests {
         );
         assert_eq!(ins_sel_ddl.op_name(), EXECUTE_DDL_EXT_SCORES_OP);
 
-        // 4. Positive control: plain literal legacy score SQL stays on legacy `execute_ddl`.
+        // 4. Positive controls & zero-false-positive negative tests: ordinary writes must keep
+        //    legacy op names (`execute_ddl` / `apply_local_http_write`) so rolling upgrades and
+        //    level-1 shards NEVER refuse them with 503 `mixed_version_gate`.
         let legacy_ddl = MultiRaftCmd::execute_ddl(
             0,
             "INSERT INTO scores (trace_id, name, value_num, source) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'h', 1.0, 'HUMAN')".into(),
             None,
         );
         assert_eq!(legacy_ddl.op_name(), "execute_ddl");
+
+        let archive_from_eval = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO archive SELECT * FROM eval_results".into(),
+            None,
+        );
+        assert_eq!(
+            archive_from_eval.op_name(),
+            "execute_ddl",
+            "INSERT INTO archive SELECT * FROM eval_results must stay on execute_ddl"
+        );
+
+        let scores_daily = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores_daily VALUES (toDate(now()), 1)".into(),
+            None,
+        );
+        assert_eq!(
+            scores_daily.op_name(),
+            "execute_ddl",
+            "INSERT INTO scores_daily must stay on execute_ddl"
+        );
+
+        let score_name_api = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, name, value_num) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'API latency', 1.0)".into(),
+            None,
+        );
+        assert_eq!(
+            score_name_api.op_name(),
+            "execute_ddl",
+            "scores INSERT omitting source column must stay on execute_ddl even if name mentions API"
+        );
+
+        let http_query_client_api = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: "client=api".into(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"INSERT INTO scores_daily VALUES (toDate(now()), 1)"}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        assert_eq!(
+            http_query_client_api.op_name(),
+            "apply_local_http_write",
+            "POST /api/v1/query?client=api must stay on apply_local_http_write"
+        );
+
+        let ch_param_human = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20scores%20(trace_id,name,source)%20VALUES%20('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','p',{s:String})&param_s=HUMAN".into(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        assert_eq!(
+            ch_param_human.op_name(),
+            "apply_local_http_write",
+            "ClickHouse param_s=HUMAN must stay on apply_local_http_write"
+        );
     }
 
     #[test]
