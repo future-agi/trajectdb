@@ -1719,6 +1719,62 @@ fn apply_level_2_gates_nan_rollup_scores_and_exact_counts() {
         Some(&("STRING".to_string(), 2)),
         "level-2 retains flushed mixed-type tail key widened to STRING: {cat_l2:?}"
     );
+
+    // Level-1 soft-deleted segment scan must still skip NULL attribute values (matching dev).
+    let sd_dir = TempDir::new("apply_level_soft_del_null");
+    let sd_db = TrajectDb::open(DbConfig::new(&sd_dir.0)).unwrap();
+    let tid_sd1 = TraceId::new_random();
+    let tid_sd2 = TraceId::new_random();
+    sd_db
+        .ingest_spans(vec![
+            Span {
+                trace_id: tid_sd1,
+                span_id: SpanId::new_random(),
+                name: "keep".into(),
+                start_ns: now,
+                end_ns: now + 100,
+                attributes: BTreeMap::from([
+                    ("k.sd_live".into(), JsonValue::Int(1)),
+                    ("k.sd_null".into(), JsonValue::Null),
+                ]),
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid_sd2,
+                span_id: SpanId::new_random(),
+                name: "drop".into(),
+                start_ns: now + 100,
+                end_ns: now + 200,
+                attributes: BTreeMap::from([("k.sd_drop".into(), JsonValue::Int(2))]),
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+    sd_db.flush().unwrap();
+    sd_db
+        .query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            tid_sd2.to_hex()
+        ))
+        .unwrap();
+    let sd_l1: BTreeMap<String, i64> = {
+        let _lvl = ApplyLevelScope::enter(1);
+        sd_db
+            .query_as_role_replicated_apply(
+                "SELECT attr_key, non_null_rows FROM attribute_catalog",
+                None,
+            )
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_i64().unwrap()))
+            .collect()
+    };
+    assert_eq!(sd_l1.get("k.sd_live"), Some(&1));
+    assert!(
+        !sd_l1.contains_key("k.sd_null"),
+        "level-1 soft-deleted segment scan must skip NULL attribute values: {sd_l1:?}"
+    );
 }
 
 #[test]
@@ -2103,16 +2159,24 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
     );
 
     // Stop server and reopen data_dir WITHOUT --dictionary-allowed-file-dirs:
-    // unsetting the flag disables FILE dictionary reloads too (fails closed).
+    // new FILE dictionary creation fails closed when the allowlist is unset, while
+    // reloading a pre-existing FILE dictionary preserves v1.12.0 reload compatibility.
     drop(srv_guard);
     let reopened = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
-    let reload_err = reopened
-        .query("RELOAD DICTIONARY df")
-        .expect_err("RELOAD DICTIONARY on FILE source must fail closed when allowlist is unset");
-    assert!(
-        matches!(reload_err, DbError::PermissionDenied(_)),
-        "expected PermissionDenied on unset allowlist reload, got {reload_err:?}"
+    let create_without_flag = format!(
+        "CREATE DICTIONARY df_new_unset (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
+        sql_escape_path(&good_file)
     );
+    let create_err = reopened
+        .query(&create_without_flag)
+        .expect_err("new CREATE DICTIONARY with FILE source must fail closed when allowlist is unset");
+    assert!(
+        matches!(create_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied on unset allowlist CREATE, got {create_err:?}"
+    );
+    reopened
+        .query("RELOAD DICTIONARY df")
+        .expect("reloading pre-existing FILE dictionary preserves v1.12.0 reload compatibility");
 }
 
 #[test]
