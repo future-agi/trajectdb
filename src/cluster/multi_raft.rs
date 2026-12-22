@@ -21320,6 +21320,259 @@ mod tests {
         ))
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct StableLeaderObservation {
+        index: usize,
+        node_id: u64,
+        term: u64,
+    }
+
+    fn format_group_diagnostics(groups: &[Arc<ShardRaftGroup>]) -> String {
+        groups
+            .iter()
+            .enumerate()
+            .map(|(idx, g)| match g.runtime.lock() {
+                Ok(rt) => {
+                    let role = rt.node.role;
+                    let term = rt.node.current_term;
+                    let leader_id = rt.node.leader_id;
+                    let commit = rt.node.commit_index;
+                    let applied = rt.node.last_applied;
+                    let persisted = rt.persisted_applied_index;
+                    let noop = rt.leader_noop_index;
+                    drop(rt);
+                    let apply_lvl = g.status().map(|s| s.apply_level).unwrap_or(0);
+                    format!(
+                        "[#{idx} node={} role={role:?} term={term} leader={leader_id:?} commit={commit} applied={applied}/{persisted} noop={noop} apply_lvl={apply_lvl}]",
+                        g.node_id
+                    )
+                }
+                Err(_) => format!("[#{idx} node={} lock_poisoned]", g.node_id),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn observe_cluster_leader(
+        groups: &[Arc<ShardRaftGroup>],
+        min_term: u64,
+        min_apply_level: Option<u32>,
+        require_followers_synced: bool,
+    ) -> Option<StableLeaderObservation> {
+        if groups.is_empty() {
+            return None;
+        }
+        let mut max_term = 0u64;
+        let mut leaders: Vec<(usize, u64, u64)> = Vec::new();
+        let mut snapshots: Vec<(u64, RaftRole, u64, Option<u64>, u64, u64)> =
+            Vec::with_capacity(groups.len());
+
+        for (idx, g) in groups.iter().enumerate() {
+            let rt = g.runtime.lock().ok()?;
+            let role = rt.node.role;
+            let term = rt.node.current_term;
+            let leader_id = rt.node.leader_id;
+            let commit_index = rt.node.commit_index;
+            let noop_index = rt.leader_noop_index;
+            drop(rt);
+
+            max_term = max_term.max(term);
+            if role == RaftRole::Leader {
+                leaders.push((idx, g.node_id, term));
+            }
+            snapshots.push((g.node_id, role, term, leader_id, commit_index, noop_index));
+        }
+
+        if leaders.len() != 1 {
+            return None;
+        }
+        let (l_idx, l_node_id, l_term) = leaders[0];
+        if l_term == 0 || l_term < min_term || l_term != max_term {
+            return None;
+        }
+        let (_, _, _, _, l_commit, l_noop) = snapshots[l_idx];
+        if l_noop == 0 || l_noop == u64::MAX || l_commit < l_noop {
+            return None;
+        }
+        if let Some(min_lvl) = min_apply_level
+            && groups[l_idx].status().ok()?.apply_level < min_lvl
+        {
+            return None;
+        }
+        if require_followers_synced {
+            for (idx, &(_, role, term, leader_id, _, _)) in snapshots.iter().enumerate() {
+                if idx == l_idx {
+                    continue;
+                }
+                if role != RaftRole::Follower || term != l_term || leader_id != Some(l_node_id) {
+                    return None;
+                }
+            }
+        }
+        Some(StableLeaderObservation {
+            index: l_idx,
+            node_id: l_node_id,
+            term: l_term,
+        })
+    }
+
+    /// Wait until `groups` settles on a single stable leader:
+    /// - exactly one `Leader` at the maximum term across all live groups;
+    /// - every other live group is a `Follower` at the same term with `leader_id == Some(L)`;
+    /// - `L`'s `commit_index >= L.leader_noop_index` (its own term's no-op is committed);
+    /// - optional `min_apply_level` is reached on `L`;
+    /// - all of the above holds unchanged across reads at least `2 * election_timeout_ms` apart.
+    pub(super) fn wait_stable_leader(
+        groups: &[Arc<ShardRaftGroup>],
+        min_apply_level: Option<u32>,
+        timeout: Duration,
+    ) -> usize {
+        let max_et_ms = groups
+            .iter()
+            .map(|g| g.election_timeout_ms)
+            .max()
+            .unwrap_or(300);
+        let stable_window = Duration::from_millis(max_et_ms.saturating_mul(2));
+        let deadline = Instant::now() + timeout;
+        let mut stable_since: Option<(Instant, StableLeaderObservation)> = None;
+
+        loop {
+            match observe_cluster_leader(groups, 1, min_apply_level, true) {
+                Some(obs) => match stable_since {
+                    Some((since, prev)) if prev == obs => {
+                        if since.elapsed() >= stable_window {
+                            return obs.index;
+                        }
+                    }
+                    _ => {
+                        stable_since = Some((Instant::now(), obs));
+                    }
+                },
+                None => {
+                    stable_since = None;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for stable leader (2*ET={stable_window:?}, min_apply_level={min_apply_level:?}); state: {}",
+                format_group_diagnostics(groups)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Return the current unique max-term leader (with committed no-op and `min_apply_level`) if
+    /// all live nodes already agree on it; otherwise wait for a full `2 * ET`-stable leader.
+    pub(super) fn current_ready_leader(
+        groups: &[Arc<ShardRaftGroup>],
+        min_apply_level: Option<u32>,
+        timeout: Duration,
+    ) -> usize {
+        if let Some(obs) = observe_cluster_leader(groups, 1, min_apply_level, true) {
+            return obs.index;
+        }
+        wait_stable_leader(groups, min_apply_level, timeout)
+    }
+
+    /// Propose `cmd` to `groups` and resolve any ambiguous step-down against the new max-term
+    /// leader's log before ever re-proposing, preventing duplicate application of non-idempotent
+    /// DDL/DML commands after a leadership change.
+    pub(super) fn commit_resolving(
+        groups: &[Arc<ShardRaftGroup>],
+        cmd: MultiRaftCmd,
+        min_apply_level: Option<u32>,
+        timeout: Duration,
+    ) -> u64 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "commit_resolving timed out; state: {}",
+                format_group_diagnostics(groups)
+            );
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let l = current_ready_leader(groups, min_apply_level, remaining);
+            match groups[l].propose_cmd_local(cmd.clone(), None) {
+                Ok(Ok((idx, proposed_term, _))) => {
+                    let wait_dur = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(10));
+                    if groups[l]
+                        .wait_for_commit(idx, proposed_term, 0, wait_dur)
+                        .is_ok()
+                    {
+                        return idx;
+                    }
+                    // Ambiguous outcome (e.g. leader stepped down while waiting for commit):
+                    // resolve from the max-term leader whose own term's no-op is committed.
+                    let resolved_committed = loop {
+                        assert!(
+                            Instant::now() < deadline,
+                            "commit_resolving timed out resolving index {idx} (term {proposed_term}); state: {}",
+                            format_group_diagnostics(groups)
+                        );
+                        let Some(obs) =
+                            observe_cluster_leader(groups, proposed_term, None, false)
+                        else {
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        };
+                        let leader_group = &groups[obs.index];
+                        let rt = leader_group.runtime.lock().unwrap();
+                        if rt.node.role != RaftRole::Leader
+                            || rt.node.current_term != obs.term
+                            || rt.leader_noop_index == 0
+                            || rt.leader_noop_index == u64::MAX
+                            || rt.node.commit_index < rt.leader_noop_index
+                        {
+                            drop(rt);
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        let term_matches = rt.applied_terms.get(&idx).copied()
+                            == Some(proposed_term)
+                            || rt.node.term_at(idx) == proposed_term;
+                        if term_matches {
+                            if rt.persisted_applied_index >= idx && rt.node.last_applied >= idx {
+                                if let Some(app_err) = rt.applied_errors.get(&idx) {
+                                    panic!(
+                                        "commit_resolving: entry at index {idx} (term {proposed_term}) committed but failed to apply: {app_err:?}"
+                                    );
+                                }
+                                break true;
+                            }
+                            // Entry is present in the max-term leader's log at `proposed_term`;
+                            // wait for it to finish committing/applying (or for leadership to move).
+                            drop(rt);
+                            std::thread::sleep(Duration::from_millis(15));
+                            continue;
+                        }
+                        assert!(
+                            idx >= rt.node.snapshot_index,
+                            "commit_resolving: index {idx} compacted below snapshot_index {} on leader {}",
+                            rt.node.snapshot_index,
+                            leader_group.node_id
+                        );
+                        // Leader at term >= proposed_term has committed its own no-op and does
+                        // not hold `(idx, proposed_term)` -> guaranteed uncommitted; safe to retry.
+                        break false;
+                    };
+                    if resolved_committed {
+                        return idx;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Ok(Err(_))
+                | Err(DbError::Unavailable { .. })
+                | Err(DbError::Timeout(_))
+                | Err(DbError::ResourceExhausted(_)) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => panic!("unexpected propose error: {e:?}"),
+            }
+        }
+    }
+
     fn purge_test_group(dir: &std::path::Path) -> Result<Arc<ShardRaftGroup>> {
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         ShardRaftGroup::open(ShardRaftConfig::new(
@@ -31487,31 +31740,21 @@ mod tests {
         peers2.remove(&2);
         let g2 = n2.add_shard(0, peers2, db2.clone(), None).unwrap();
 
-        let wait_leader = |ga: &Arc<ShardRaftGroup>, gb: &Arc<ShardRaftGroup>| {
-            let deadline = Instant::now() + Duration::from_secs(6);
-            while Instant::now() < deadline {
-                if ga.status().unwrap().role == RaftRole::Leader {
-                    return ga.clone();
-                }
-                if gb.status().unwrap().role == RaftRole::Leader {
-                    return gb.clone();
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            panic!("quorum of 2/3 live nodes failed to elect leader");
-        };
-
-        let _ = wait_leader(&g1, &g2);
+        let live_before = vec![g1.clone(), g2.clone()];
+        let _ = wait_stable_leader(&live_before, None, Duration::from_secs(10));
 
         // Simulate leader/node restart while replica 3 remains completely down (peer_supported_ops
         // starts empty on the restarted node and router cache starts empty).
+        drop(live_before);
         n1.stop();
         drop(g1);
         drop(n1);
         std::thread::sleep(Duration::from_millis(100));
         let n1 = MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(1, &addr1, dir.join("n1"))).unwrap();
         let g1 = n1.add_shard(0, peers1, db1.clone(), None).unwrap();
-        let leader = wait_leader(&g1, &g2);
+        let live_after = vec![g1.clone(), g2.clone()];
+        let leader_idx = wait_stable_leader(&live_after, None, Duration::from_secs(10));
+        let leader = live_after[leader_idx].clone();
 
         let mut replicas = HashMap::new();
         replicas.insert(
@@ -37243,34 +37486,51 @@ mod tests {
         let caller_tid = std::thread::current().id();
         let ran_on_helper = AtomicBool::new(false);
         let helper_did_delete = AtomicBool::new(false);
+        let helper_done = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let helper_deadline = Instant::now() + Duration::from_secs(10);
         with_raft_apply_entry_for_test(7, 9, || {
             let _lvl = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT - 1);
-            let _ = crate::query::morsel::run_scoped_map(4, 32, |_| {
-                if std::thread::current().id() != caller_tid {
-                    ran_on_helper.store(true, AtomicOrdering::Release);
-                    // Whole apply context is NOT forwarded to pool workers.
-                    assert!(
-                        !crate::cluster::apply_level::replicated_apply_below(
-                            LEVEL_BACKTICK_QUOTED_IDENT
-                        ),
-                        "pool worker must not inherit full apply context"
-                    );
-                    assert!(
-                        !crate::query::lexer::backtick_quoted_ident_enabled(),
-                        "pool worker must inherit dedicated legacy-backtick flag"
-                    );
-                    assert!(
-                        db1.query("SELECT `order` FROM t_src").is_err(),
-                        "pool worker at level 1 must refuse SELECT `order`"
-                    );
-                    if !helper_did_delete.swap(true, AtomicOrdering::AcqRel) {
-                        db1.query("ALTER TABLE t_pw DELETE WHERE flag = `true`")
-                            .expect("pool worker level-1 DELETE WHERE flag = `true`");
+            while !helper_did_delete.load(AtomicOrdering::Acquire)
+                && Instant::now() < helper_deadline
+            {
+                let _ = crate::query::morsel::run_scoped_map(4, 32, |_| {
+                    if std::thread::current().id() != caller_tid {
+                        ran_on_helper.store(true, AtomicOrdering::Release);
+                        // Whole apply context is NOT forwarded to pool workers.
+                        assert!(
+                            !crate::cluster::apply_level::replicated_apply_below(
+                                LEVEL_BACKTICK_QUOTED_IDENT
+                            ),
+                            "pool worker must not inherit full apply context"
+                        );
+                        assert!(
+                            !crate::query::lexer::backtick_quoted_ident_enabled(),
+                            "pool worker must inherit dedicated legacy-backtick flag"
+                        );
+                        assert!(
+                            db1.query("SELECT `order` FROM t_src").is_err(),
+                            "pool worker at level 1 must refuse SELECT `order`"
+                        );
+                        if !helper_did_delete.swap(true, AtomicOrdering::AcqRel) {
+                            db1.query("ALTER TABLE t_pw DELETE WHERE flag = `true`")
+                                .expect("pool worker level-1 DELETE WHERE flag = `true`");
+                            let mut done = helper_done.0.lock().unwrap();
+                            *done = true;
+                            helper_done.1.notify_all();
+                        }
+                    } else if !helper_did_delete.load(AtomicOrdering::Acquire) {
+                        // Hold the caller briefly so remaining queued tasks are picked up by a
+                        // ScopedWorkerPool helper thread instead of being stolen by the caller.
+                        let rem = helper_deadline.saturating_duration_since(Instant::now());
+                        let guard = helper_done.0.lock().unwrap();
+                        if !*guard && !rem.is_zero() {
+                            let _ = helper_done
+                                .1
+                                .wait_timeout(guard, rem.min(Duration::from_millis(100)));
+                        }
                     }
-                } else {
-                    std::thread::yield_now();
-                }
-            });
+                });
+            }
         });
         assert!(
             ran_on_helper.load(AtomicOrdering::Acquire)
@@ -37448,23 +37708,38 @@ mod tests {
         // Pool-worker leg at level 2: backtick-as-column holds on helper threads.
         let ran_on_helper2 = AtomicBool::new(false);
         let helper_did_delete2 = AtomicBool::new(false);
+        let helper_done2 = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let helper_deadline2 = Instant::now() + Duration::from_secs(10);
         with_raft_apply_entry_for_test(7, 9, || {
             let _lvl = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT);
-            let _ = crate::query::morsel::run_scoped_map(4, 32, |_| {
-                if std::thread::current().id() != caller_tid {
-                    ran_on_helper2.store(true, AtomicOrdering::Release);
-                    assert!(
-                        crate::query::lexer::backtick_quoted_ident_enabled(),
-                        "level-2 pool worker must enable QuotedIdent"
-                    );
-                    if !helper_did_delete2.swap(true, AtomicOrdering::AcqRel) {
-                        db2.query("ALTER TABLE t_pw DELETE WHERE flag = `true`")
-                            .expect("level-2 pool worker DELETE WHERE flag = `true`");
+            while !helper_did_delete2.load(AtomicOrdering::Acquire)
+                && Instant::now() < helper_deadline2
+            {
+                let _ = crate::query::morsel::run_scoped_map(4, 32, |_| {
+                    if std::thread::current().id() != caller_tid {
+                        ran_on_helper2.store(true, AtomicOrdering::Release);
+                        assert!(
+                            crate::query::lexer::backtick_quoted_ident_enabled(),
+                            "level-2 pool worker must enable QuotedIdent"
+                        );
+                        if !helper_did_delete2.swap(true, AtomicOrdering::AcqRel) {
+                            db2.query("ALTER TABLE t_pw DELETE WHERE flag = `true`")
+                                .expect("level-2 pool worker DELETE WHERE flag = `true`");
+                            let mut done = helper_done2.0.lock().unwrap();
+                            *done = true;
+                            helper_done2.1.notify_all();
+                        }
+                    } else if !helper_did_delete2.load(AtomicOrdering::Acquire) {
+                        let rem = helper_deadline2.saturating_duration_since(Instant::now());
+                        let guard = helper_done2.0.lock().unwrap();
+                        if !*guard && !rem.is_zero() {
+                            let _ = helper_done2
+                                .1
+                                .wait_timeout(guard, rem.min(Duration::from_millis(100)));
+                        }
                     }
-                } else {
-                    std::thread::yield_now();
-                }
-            });
+                });
+            }
         });
         assert!(
             ran_on_helper2.load(AtomicOrdering::Acquire)
@@ -44137,8 +44412,8 @@ mod routed_replication_tests {
         for nid in 1..=3u64 {
             let mut ncfg =
                 MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
-            ncfg.heartbeat_ms = 30;
-            ncfg.election_timeout_ms = 180;
+            ncfg.heartbeat_ms = 100;
+            ncfg.election_timeout_ms = 1000;
             nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
         }
         let mut groups = Vec::new();
@@ -44151,41 +44426,12 @@ mod routed_replication_tests {
             groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
         }
 
+        let _ = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
         let wait_leader = || -> usize {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                assert!(Instant::now() < deadline, "3-node cluster elected no leader");
-                if let Some(i) = groups
-                    .iter()
-                    .position(|g| g.status().is_ok_and(|s| s.role == RaftRole::Leader))
-                {
-                    return i;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+            super::tests::current_ready_leader(&groups, None, Duration::from_secs(15))
         };
-
         let commit_cmd = |cmd: MultiRaftCmd| -> u64 {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                assert!(Instant::now() < deadline, "timed out committing command");
-                let l = wait_leader();
-                match groups[l].propose_cmd_local(cmd.clone(), None) {
-                    Ok(Ok((idx, term, _))) => {
-                        if groups[l]
-                            .wait_for_commit(idx, term, 0, Duration::from_secs(10))
-                            .is_ok()
-                        {
-                            return idx;
-                        }
-                    }
-                    Ok(Err(_)) => thread::sleep(Duration::from_millis(25)),
-                    Err(DbError::Unavailable { .. }) | Err(DbError::Timeout(_)) => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(e) => panic!("unexpected propose error: {e:?}"),
-                }
-            }
+            super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15))
         };
 
         // Replicate RBAC, source table, public target table, owner's own INLINE dict, and admin
@@ -45039,8 +45285,8 @@ mod routed_replication_tests {
         for nid in 1..=3u64 {
             let mut ncfg =
                 MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
-            ncfg.heartbeat_ms = 25;
-            ncfg.election_timeout_ms = 120;
+            ncfg.heartbeat_ms = 100;
+            ncfg.election_timeout_ms = 1000;
             nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
         }
         let mut groups = Vec::new();
@@ -45053,27 +45299,12 @@ mod routed_replication_tests {
             groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
         }
 
-        // Wait until a leader is elected and the shard has adopted live apply level 2.
+        // Wait until a stable leader is elected and the shard has adopted live apply level 2.
+        let min_lvl2 = Some(crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL);
+        let leader = super::tests::wait_stable_leader(&groups, min_lvl2, Duration::from_secs(15));
         let wait_level2_leader = || -> usize {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for shard to elect leader and adopt apply level 2"
-                );
-                if let Some(idx) = groups.iter().position(|g| {
-                    g.status().is_ok_and(|s| {
-                        s.role == RaftRole::Leader
-                            && s.apply_level
-                                >= crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL
-                    })
-                }) {
-                    return idx;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
+            super::tests::current_ready_leader(&groups, min_lvl2, Duration::from_secs(15))
         };
-        let leader = wait_level2_leader();
         let follower = (leader + 1) % 3;
 
         // Trigger passive LIFETIME auto-refresh ONLY on the leader via a local superuser read.
@@ -45153,28 +45384,7 @@ mod routed_replication_tests {
         // the same Raft log index, after which the level-2 row-policy write commits and applies
         // identically on every replica with zero halts.
         let commit_cmd = |cmd: MultiRaftCmd| -> u64 {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                assert!(Instant::now() < deadline, "commit_cmd timed out");
-                let l = wait_level2_leader();
-                match groups[l].propose_cmd_local(cmd.clone(), None) {
-                    Ok(Ok((idx, term, _))) => {
-                        if groups[l]
-                            .wait_for_commit(idx, term, 0, Duration::from_secs(10))
-                            .is_ok()
-                        {
-                            return idx;
-                        }
-                    }
-                    Ok(Err(_))
-                    | Err(DbError::Unavailable { .. })
-                    | Err(DbError::Timeout(_))
-                    | Err(DbError::ResourceExhausted(_)) => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(e) => panic!("unexpected propose error: {e:?}"),
-                }
-            }
+            super::tests::commit_resolving(&groups, cmd, min_lvl2, Duration::from_secs(15))
         };
         let wait_all_applied = |target_idx: u64| {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -45722,8 +45932,8 @@ mod routed_replication_tests {
         for nid in 1..=3u64 {
             let mut ncfg =
                 MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
-            ncfg.heartbeat_ms = 30;
-            ncfg.election_timeout_ms = 180;
+            ncfg.heartbeat_ms = 100;
+            ncfg.election_timeout_ms = 1000;
             nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
         }
         let mut groups = Vec::new();
@@ -45736,43 +45946,12 @@ mod routed_replication_tests {
             groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
         }
 
+        let _ = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
         let wait_leader = || -> usize {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                assert!(Instant::now() < deadline, "3-node cluster elected no leader");
-                if let Some(i) = groups
-                    .iter()
-                    .position(|g| g.status().is_ok_and(|s| s.role == RaftRole::Leader))
-                {
-                    return i;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+            super::tests::current_ready_leader(&groups, None, Duration::from_secs(15))
         };
-
         let commit_cmd = |cmd: MultiRaftCmd| -> u64 {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                assert!(Instant::now() < deadline, "timed out committing command");
-                let l = wait_leader();
-                match groups[l].propose_cmd_local(cmd.clone(), None) {
-                    Ok(Ok((idx, term, _))) => {
-                        if groups[l]
-                            .wait_for_commit(idx, term, 0, Duration::from_secs(10))
-                            .is_ok()
-                        {
-                            return idx;
-                        }
-                    }
-                    Ok(Err(_)) => thread::sleep(Duration::from_millis(25)),
-                    Err(DbError::Unavailable { .. })
-                    | Err(DbError::Timeout(_))
-                    | Err(DbError::ResourceExhausted(_)) => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(e) => panic!("unexpected propose error: {e:?}"),
-                }
-            }
+            super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15))
         };
 
         let wait_all_applied = |target_idx: u64| {

@@ -2,12 +2,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+use crate::ports::{ManagedChild, reserve_port, retry_on_addr_in_use, wait_ready_or_addr_in_use};
 use trajectdb::codec::json;
+use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
 use trajectdb::{DbConfig, Span, SpanId, SpanKind, SpanStatus, TraceId, TrajectDb};
 
 struct DirGuard(PathBuf);
@@ -31,20 +32,8 @@ impl Drop for DirGuard {
     }
 }
 
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    reserve_port()
 }
 
 fn make_span(idx: u64) -> Span {
@@ -113,37 +102,25 @@ fn http_req(
     Ok((status, resp_body))
 }
 
-fn wait_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok((200, _)) = http_req(addr, "GET", "/readyz", None, None) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "server {addr} not ready in time");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn stop_gracefully(child: &mut Child) {
-    #[cfg(unix)]
-    unsafe {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        let _ = kill(child.id() as i32, 15);
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(Some(st)) = child.try_wait() {
-            assert!(st.success(), "child exited with {st}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("child did not exit on SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+fn spawn_ready_reader(
+    label: &str,
+    log_dir: &Path,
+    mut build_cmd: impl FnMut(&str, &str) -> Command,
+) -> (String, ManagedChild) {
+    retry_on_addr_in_use(3, label, |attempt| {
+        let addr = format!("127.0.0.1:{}", free_port());
+        let haddr = format!("127.0.0.1:{}", free_port());
+        let mut cmd = build_cmd(&addr, &haddr);
+        let stderr_path = log_dir.join(format!("{label}_try{attempt}.stderr"));
+        let mut children = vec![ManagedChild::spawn(label, &mut cmd, stderr_path).unwrap()];
+        wait_ready_or_addr_in_use(
+            Duration::from_secs(10),
+            &format!("{label} ready on {haddr}"),
+            &mut children,
+            || http_req(&haddr, "GET", "/readyz", None, None).is_ok_and(|(c, _)| c == 200),
+        )?;
+        Ok((addr, children.pop().unwrap()))
+    })
 }
 
 #[test]
@@ -156,34 +133,25 @@ fn multi_prefix_reader_shared_audit_log_preserves_single_chain() {
 
     let audit_path = tmp.path().join("audit").join("reader.jsonl");
     let reader_data = tmp.path().join("reader-data");
-    let port = free_port();
-    let health_port = free_port();
-    let addr = format!("127.0.0.1:{port}");
-    let haddr = format!("127.0.0.1:{health_port}");
-
-    let _child = ChildGuard(
-        Command::new(bin)
-            .args([
-                "reader",
-                "--object-store-dir",
-                store_dir.to_str().unwrap(),
-                "--object-store-prefixes",
-                "p0,p1",
-                "--data",
-                reader_data.to_str().unwrap(),
-                "--audit-log-path",
-                audit_path.to_str().unwrap(),
-                "--bind",
-                &addr,
-                "--health-bind",
-                &haddr,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    wait_ready(&haddr);
+    let (addr, _child) = spawn_ready_reader("reader_shared_chain", tmp.path(), |addr, haddr| {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "reader",
+            "--object-store-dir",
+            store_dir.to_str().unwrap(),
+            "--object-store-prefixes",
+            "p0,p1",
+            "--data",
+            reader_data.to_str().unwrap(),
+            "--audit-log-path",
+            audit_path.to_str().unwrap(),
+            "--bind",
+            addr,
+            "--health-bind",
+            haddr,
+        ]);
+        cmd
+    });
 
     // 1. Sequential SELECT on shard 0 then shard 1
     let (c0, _) = http_req(&addr, "POST", "/api/v1/query", Some(0), Some(r#"{"query":"SELECT 1"}"#)).unwrap();
@@ -282,32 +250,25 @@ fn multi_prefix_reader_shared_audit_log_chains_100_sequential_alternating_select
 
     let audit_path = tmp.path().join("audit").join("reader.jsonl");
     let reader_data = tmp.path().join("reader-data");
-    let addr = format!("127.0.0.1:{}", free_port());
-    let haddr = format!("127.0.0.1:{}", free_port());
-
-    let _child = ChildGuard(
-        Command::new(bin)
-            .args([
-                "reader",
-                "--object-store-dir",
-                store_dir.to_str().unwrap(),
-                "--object-store-prefixes",
-                "p0,p1",
-                "--data",
-                reader_data.to_str().unwrap(),
-                "--audit-log-path",
-                audit_path.to_str().unwrap(),
-                "--bind",
-                &addr,
-                "--health-bind",
-                &haddr,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    wait_ready(&haddr);
+    let (addr, _child) = spawn_ready_reader("reader_seq_chain", tmp.path(), |addr, haddr| {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "reader",
+            "--object-store-dir",
+            store_dir.to_str().unwrap(),
+            "--object-store-prefixes",
+            "p0,p1",
+            "--data",
+            reader_data.to_str().unwrap(),
+            "--audit-log-path",
+            audit_path.to_str().unwrap(),
+            "--bind",
+            addr,
+            "--health-bind",
+            haddr,
+        ]);
+        cmd
+    });
 
     for i in 0..100usize {
         let shard = i % 2;
@@ -362,31 +323,29 @@ fn reader_default_audit_log_persists_across_restarts() {
     // Two-prefix reader with --data D and no --audit-log-path
     let d_multi = tmp.path().join("reader-multi");
     for round in 0..2 {
-        let port = free_port();
-        let hport = free_port();
-        let addr = format!("127.0.0.1:{port}");
-        let haddr = format!("127.0.0.1:{hport}");
-        let mut child = Command::new(bin)
-            .args([
-                "reader",
-                "--object-store-dir",
-                store_dir.to_str().unwrap(),
-                "--object-store-prefixes",
-                "p0,p1",
-                "--data",
-                d_multi.to_str().unwrap(),
-                "--bind",
-                &addr,
-                "--health-bind",
-                &haddr,
-                "--drain-secs",
-                "0",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        wait_ready(&haddr);
+        let (addr, mut child) = spawn_ready_reader(
+            &format!("reader_multi_r{round}"),
+            tmp.path(),
+            |addr, haddr| {
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "reader",
+                    "--object-store-dir",
+                    store_dir.to_str().unwrap(),
+                    "--object-store-prefixes",
+                    "p0,p1",
+                    "--data",
+                    d_multi.to_str().unwrap(),
+                    "--bind",
+                    addr,
+                    "--health-bind",
+                    haddr,
+                    "--drain-secs",
+                    "0",
+                ]);
+                cmd
+            },
+        );
 
         if round == 0 {
             let (c, _) = http_req(&addr, "POST", "/api/v1/query", Some(0), Some(r#"{"query":"SELECT 1"}"#)).unwrap();
@@ -398,37 +357,35 @@ fn reader_default_audit_log_persists_across_restarts() {
             assert_eq!(j.get("valid").and_then(|v| v.as_bool()), Some(true), "vb: {vb}");
             assert_eq!(j.get("total_entries").and_then(|v| v.as_u64()), Some(1), "vb: {vb}");
         }
-        stop_gracefully(&mut child);
+        child.stop_gracefully(Duration::from_secs(10));
     }
 
     // Single-prefix reader with --data D and no --audit-log-path
     let d_single = tmp.path().join("reader-single");
     for round in 0..2 {
-        let port = free_port();
-        let hport = free_port();
-        let addr = format!("127.0.0.1:{port}");
-        let haddr = format!("127.0.0.1:{hport}");
-        let mut child = Command::new(bin)
-            .args([
-                "reader",
-                "--object-store-dir",
-                store_dir.to_str().unwrap(),
-                "--object-store-prefix",
-                "p0",
-                "--data",
-                d_single.to_str().unwrap(),
-                "--bind",
-                &addr,
-                "--health-bind",
-                &haddr,
-                "--drain-secs",
-                "0",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        wait_ready(&haddr);
+        let (addr, mut child) = spawn_ready_reader(
+            &format!("reader_single_r{round}"),
+            tmp.path(),
+            |addr, haddr| {
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "reader",
+                    "--object-store-dir",
+                    store_dir.to_str().unwrap(),
+                    "--object-store-prefix",
+                    "p0",
+                    "--data",
+                    d_single.to_str().unwrap(),
+                    "--bind",
+                    addr,
+                    "--health-bind",
+                    haddr,
+                    "--drain-secs",
+                    "0",
+                ]);
+                cmd
+            },
+        );
 
         if round == 0 {
             let (c, _) = http_req(&addr, "POST", "/api/v1/query", None, Some(r#"{"query":"SELECT 1"}"#)).unwrap();
@@ -440,7 +397,7 @@ fn reader_default_audit_log_persists_across_restarts() {
             assert_eq!(j.get("valid").and_then(|v| v.as_bool()), Some(true), "vb: {vb}");
             assert_eq!(j.get("total_entries").and_then(|v| v.as_u64()), Some(1), "vb: {vb}");
         }
-        stop_gracefully(&mut child);
+        child.stop_gracefully(Duration::from_secs(10));
     }
 }
 
@@ -533,19 +490,31 @@ fn reader_without_durable_audit_location_refuses_production_shape() {
     }
 }
 
-fn start_and_capture_stderr(mut cmd: Command, log: &Path) -> String {
-    let health = format!("127.0.0.1:{}", free_port());
-    let mut child = cmd
-        .args(["--health-bind", &health])
-        .args(["--bind", &format!("127.0.0.1:{}", free_port())])
-        .args(["--drain-secs", "0"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(fs::File::create(log).unwrap()))
-        .spawn()
-        .unwrap();
-    wait_ready(&health);
-    stop_gracefully(&mut child);
-    fs::read_to_string(log).unwrap()
+fn start_and_capture_stderr(
+    store_dir: &Path,
+    extra_args: &[&str],
+    log: &Path,
+) -> String {
+    retry_on_addr_in_use(3, "reader stderr capture", |_attempt| {
+        let health = format!("127.0.0.1:{}", free_port());
+        let bind = format!("127.0.0.1:{}", free_port());
+        let mut cmd = reader_cmd(store_dir);
+        cmd.args(extra_args)
+            .args(["--health-bind", &health])
+            .args(["--bind", &bind])
+            .args(["--drain-secs", "0"]);
+        let mut children =
+            vec![ManagedChild::spawn("reader_warn", &mut cmd, log.to_path_buf()).unwrap()];
+        wait_ready_or_addr_in_use(
+            Duration::from_secs(10),
+            &format!("reader ready on {health}"),
+            &mut children,
+            || http_req(&health, "GET", "/readyz", None, None).is_ok_and(|(c, _)| c == 200),
+        )?;
+        let mut child = children.pop().unwrap();
+        child.stop_gracefully(Duration::from_secs(10));
+        Ok(child.stderr_contents())
+    })
 }
 
 /// `--audit-ephemeral` accepts the temporary ledger on an authenticated reader, and a loopback
@@ -564,22 +533,26 @@ fn reader_temporary_audit_ledger_starts_with_warning_when_accepted() {
     );
 
     let ephemeral_id = format!("audit-ephemeral-{suffix}");
-    let mut ephemeral = reader_cmd(&store_dir);
-    ephemeral.args([
-        "--api-keys-file",
-        keys.to_str().unwrap(),
-        "--audit-ephemeral",
-        "--node-id",
-        &ephemeral_id,
-    ]);
-    let err = start_and_capture_stderr(ephemeral, &tmp.path().join("ephemeral.log"));
+    let err = start_and_capture_stderr(
+        &store_dir,
+        &[
+            "--api-keys-file",
+            keys.to_str().unwrap(),
+            "--audit-ephemeral",
+            "--node-id",
+            &ephemeral_id,
+        ],
+        &tmp.path().join("ephemeral.log"),
+    );
     assert!(err.contains("WARN: reader audit ledger is under the temporary directory"), "{err}");
     let _ = fs::remove_dir_all(std::env::temp_dir().join(format!("trajectdb_reader_{ephemeral_id}")));
 
     let dev_id = format!("audit-dev-{suffix}");
-    let mut dev = reader_cmd(&store_dir);
-    dev.args(["--node-id", &dev_id]);
-    let err = start_and_capture_stderr(dev, &tmp.path().join("dev.log"));
+    let err = start_and_capture_stderr(
+        &store_dir,
+        &["--node-id", &dev_id],
+        &tmp.path().join("dev.log"),
+    );
     assert!(err.contains("WARN: reader audit ledger is under the temporary directory"), "{err}");
     let _ = fs::remove_dir_all(std::env::temp_dir().join(format!("trajectdb_reader_{dev_id}")));
 }

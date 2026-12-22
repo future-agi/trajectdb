@@ -1,6 +1,8 @@
 //! Consolidated integration test harness: cluster, Raft, coordinator, DST, and CDC suites.
 
 mod cluster_http_common;
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
 #[path = "support/require.rs"]

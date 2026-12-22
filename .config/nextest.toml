@@ -1,5 +1,31 @@
 # cargo-nextest configuration. The `ci` profile is the one the Rust gate workflow runs
 # (.github/workflows/rust-gate.yml); local runs keep the default profile.
+
+# Limit concurrent cluster and multi-process server tests so parallel nextest load does not
+# starve Raft heartbeats or exhaust loopback sockets.
+[test-groups]
+spawned-clusters = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = '''
+  binary(suite_cluster)
+  | test(/^e2e_tra13_span_lww_rls_isolation::/)
+  | test(/^e2e_tra290_dynamic_defaults::/)
+  | test(/^e2e_tra347_reader_audit_log::/)
+  | test(/^e2e_tra18_rebalance_consistency::/)
+  | test(/^e2e_tra66_live_rebalance::/)
+  | test(/^e2e_v08_scale_and_security_hardening::/)
+  | test(/^e2e_v09_stateless_and_tcp_cli::/)
+  | test(/^e2e_v10_deep_audit_hardening::/)
+  | test(/^e2e_v111_http_mcp_sdk_integration::/)
+  | test(/^e2e_v112_ecosystem_ch_pg_wire::/)
+  | test(/^e2e_v112_wave2_cli_reader_drain::/)
+  | test(/^e2e_v113_pg_mirror_cdc::/)
+  | test(/^e2e_v180_redteam_security::/)
+  | test(/^frontier_v3_holistic_e2e::/)
+'''
+test-group = 'spawned-clusters'
+
 [profile.ci]
 fail-fast = false
 

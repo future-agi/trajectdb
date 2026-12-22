@@ -1143,9 +1143,9 @@ fn create_table_and_dictionary_constant_defaults_preserve_dev_eval_errors_and_ab
 
     // Outside replicated apply, a regex deadline trip in a constant default still aborts
     // cleanly before creating the table or dictionary.
-    cfg.max_query_ms = Some(500);
+    cfg.max_query_ms = Some(100);
     let db = TrajectDb::open(cfg.clone()).unwrap();
-    let long_a = "a".repeat(30_000);
+    let long_a = "a".repeat(80_000);
     {
         let sql = format!(
             "CREATE TABLE ct_slow_re (id Int64, s String DEFAULT replaceRegexpAll('{long_a}', 'a(?:.*z)?', 'b')) ENGINE = MergeTree ORDER BY id"
