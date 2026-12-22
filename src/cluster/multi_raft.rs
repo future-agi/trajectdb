@@ -2134,9 +2134,10 @@ fn take_sql_ident(s: &str) -> Option<(String, &str)> {
 
 /// Fallback target-table + explicit column-list scanner used ONLY when `parse_query` fails on an
 /// `INSERT INTO` statement (e.g. `INSERT INTO scores (trace_id, name, source) SELECT ...` or
-/// unexpanded ClickHouse `{param:Type}` placeholders). Strictly inspects the `INSERT INTO
-/// [db.]table (col1, col2, ...)` header and requires an explicit `source` column (never classifies
-/// positional inserts or non-scores tables on parse failure).
+/// unexpanded ClickHouse `{param:Type}` placeholders). Strictly requires an explicit `(col1, ...)`
+/// column list containing a `source` column AND either a `SELECT` source query, an unexpanded
+/// ClickHouse `{...}` placeholder, or an extended source token after the column list, so malformed
+/// or positional legacy SQL never receives a false-positive 503 `mixed_version_gate`.
 fn fallback_insert_targets_scores_with_source(sql: &str, db: Option<&TrajectDb>) -> bool {
     let Some((kw1, rest)) = take_sql_ident(sql) else {
         return false;
@@ -2178,14 +2179,13 @@ fn fallback_insert_targets_scores_with_source(sql: &str, db: Option<&TrajectDb>)
         }
     }
     let Some(mut cols_rest) = rest.strip_prefix('(') else {
-        // Without an explicit column list containing `source`, only classify as extended when an
-        // extended source token actually appears in the unparsed SQL.
-        return contains_extended_score_source_token(rest);
+        return false;
     };
     let mut saw_source = false;
     loop {
         cols_rest = skip_sql_ws_and_comments(cols_rest);
-        if cols_rest.starts_with(')') {
+        if let Some(after_close) = cols_rest.strip_prefix(')') {
+            cols_rest = after_close;
             break;
         }
         let Some((col, next)) = take_sql_ident(cols_rest) else {
@@ -2197,14 +2197,29 @@ fn fallback_insert_targets_scores_with_source(sql: &str, db: Option<&TrajectDb>)
         cols_rest = skip_sql_ws_and_comments(next);
         if let Some(after_comma) = cols_rest.strip_prefix(',') {
             cols_rest = after_comma;
-        } else if cols_rest.starts_with(')') {
+        } else if let Some(after_close) = cols_rest.strip_prefix(')') {
+            cols_rest = after_close;
             break;
         } else {
             return false;
         }
     }
-    saw_source
+    if !saw_source {
+        return false;
+    }
+    let tail = skip_sql_ws_and_comments(cols_rest);
+    if let Some((kw, _)) = take_sql_ident(tail)
+        && kw.eq_ignore_ascii_case("SELECT")
+    {
+        return true;
+    }
+    tail.contains('{') || contains_extended_score_source_token(tail)
 }
+
+/// 0-based position of `source` in ClickHouse/TrajectDB's default positional `scores` insert
+/// column order (`score_id, trace_id, span_id, name, value_num, value_bool, value_cat, source,
+/// evaluator_version, rationale, created_ns`).
+const SCORE_POSITIONAL_SOURCE_COL_INDEX: usize = 7;
 
 fn sql_writes_extended_score_source(sql: &str, db: Option<&TrajectDb>) -> bool {
     use crate::query::ast::Statement;
@@ -2237,16 +2252,12 @@ fn sql_writes_extended_score_source(sql: &str, db: Option<&TrajectDb>) -> bool {
                         .any(source_expr_uses_extended_score_source)
                 });
             }
-            // Positional `INSERT INTO scores VALUES (...)`: only classify as extended when a
-            // value statically folds to an extended source label (`PROGRAMMATIC`, `RLVR`, `API`);
-            // never reject unrelated functions like `now()` in non-source positions.
+            // Positional `INSERT INTO scores VALUES (...)`: inspect ONLY the positional `source`
+            // column (`SCORE_POSITIONAL_SOURCE_COL_INDEX`) so non-source values such as a score
+            // named `'API'` or a comment `'api'` never trigger a false-positive 503 at level 1.
             values.iter().any(|row| {
-                row.iter().any(|expr| {
-                    matches!(
-                        eval_const_string_expr(expr),
-                        Some(Some(ref s)) if is_extended_score_source_label(s)
-                    )
-                })
+                row.get(SCORE_POSITIONAL_SOURCE_COL_INDEX)
+                    .is_some_and(source_expr_uses_extended_score_source)
             })
         }
         Ok(Statement::UpdateTable {
@@ -48681,6 +48692,61 @@ mod routed_replication_tests {
             score_name_api.op_name(),
             "execute_ddl",
             "scores INSERT omitting source column must stay on execute_ddl even if name mentions API"
+        );
+
+        let positional_name_api = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'API', 0.5, 'HUMAN')".into(),
+            None,
+        );
+        assert_eq!(
+            positional_name_api.op_name(),
+            "execute_ddl",
+            "positional scores INSERT with 'API' in non-source position must stay on execute_ddl"
+        );
+
+        let positional_short_api = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'api', 0.5)".into(),
+            None,
+        );
+        assert_eq!(
+            positional_short_api.op_name(),
+            "execute_ddl",
+            "short positional scores INSERT with 'api' name must stay on execute_ddl"
+        );
+
+        let positional_ext_source = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('s1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, 'acc', 0.5, true, '', 'API', 'v1', 'ok', 1)".into(),
+            None,
+        );
+        assert_eq!(
+            positional_ext_source.op_name(),
+            EXECUTE_DDL_EXT_SCORES_OP,
+            "positional scores INSERT with extended source at index 7 must classify as ext op"
+        );
+
+        let malformed_legacy_source = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores (trace_id, source) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'HUMAN'".into(),
+            None,
+        );
+        assert_eq!(
+            malformed_legacy_source.op_name(),
+            "execute_ddl",
+            "malformed SQL with legacy source must stay on execute_ddl so parse error surfaces"
+        );
+
+        let malformed_positional_api = MultiRaftCmd::execute_ddl(
+            0,
+            "INSERT INTO scores VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'API'".into(),
+            None,
+        );
+        assert_eq!(
+            malformed_positional_api.op_name(),
+            "execute_ddl",
+            "malformed positional SQL without column list must stay on execute_ddl"
         );
 
         let http_query_client_api = MultiRaftCmd::ApplyLocalHttpWrite {

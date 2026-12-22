@@ -759,9 +759,124 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
             Err(DbError::Unavailable { reason: "server_shutdown", .. })
         ));
 
+        // 5. Verify shutdown cancellation across plain MergeTree (multi-segment columnar compaction
+        //    `try_compact_mergetree_columnar_locked`), SummingMergeTree, CollapsingMergeTree, and
+        //    AggregatingMergeTree, preserving all pre-compaction rows intact after reopen.
         http_handle.stop();
         db.flush().unwrap();
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    {
+        let dir = temp_dir("shutdown_opt_all_engines");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE mt_plain (id Int64, k String, v Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE mt_sum (id Int64, total Int64) ENGINE = SummingMergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE mt_col (id Int64, s Int8) ENGINE = CollapsingMergeTree(s) ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE mt_agg (id Int64, payload String) ENGINE = AggregatingMergeTree ORDER BY id")
+            .unwrap();
+
+        // Populate multiple flushed segments on each engine so `OPTIMIZE TABLE ... FINAL` enters
+        // the columnar MergeTree path AND Summing/Collapsing/Aggregating collapse paths.
+        for b in 0..3usize {
+            let mut plain_rows = Vec::with_capacity(4_500);
+            let mut sum_rows = Vec::with_capacity(4_500);
+            let mut col_rows = Vec::with_capacity(4_500);
+            let mut agg_rows = Vec::with_capacity(4_500);
+            for i in 0..4_500usize {
+                let id = ((2 - b) * 4_500 + (4_499 - i)) as i64;
+                plain_rows.push(BTreeMap::from([
+                    ("id".into(), JsonValue::Int(id)),
+                    ("k".into(), JsonValue::String(format!("k-{id}"))),
+                    ("v".into(), JsonValue::Int(i as i64)),
+                ]));
+                sum_rows.push(BTreeMap::from([
+                    ("id".into(), JsonValue::Int((i % 2_000) as i64)),
+                    ("total".into(), JsonValue::Int(1)),
+                ]));
+                col_rows.push(BTreeMap::from([
+                    ("id".into(), JsonValue::Int((i % 2_000) as i64)),
+                    ("s".into(), JsonValue::Int(1)),
+                ]));
+                agg_rows.push(BTreeMap::from([
+                    ("id".into(), JsonValue::Int(id)),
+                    ("payload".into(), JsonValue::String("agg".into())),
+                ]));
+            }
+            db.insert_custom_rows("mt_plain", plain_rows).unwrap();
+            db.insert_custom_rows("mt_sum", sum_rows).unwrap();
+            db.insert_custom_rows("mt_col", col_rows).unwrap();
+            db.insert_custom_rows("mt_agg", agg_rows).unwrap();
+            db.flush().unwrap();
+        }
+
+        // Trigger shutdown mid-flight while `OPTIMIZE TABLE mt_plain FINAL` (columnar MergeTree
+        // path `try_compact_mergetree_columnar_locked`) runs, then verify SummingMergeTree,
+        // CollapsingMergeTree, and AggregatingMergeTree also cancel with `server_shutdown`.
+        let db_bg = db.clone();
+        let mt_handle = std::thread::spawn(move || db_bg.query("OPTIMIZE TABLE mt_plain FINAL"));
+        std::thread::sleep(Duration::from_millis(2));
+        db.begin_shutdown();
+        let mt_res = mt_handle.join().unwrap();
+        assert!(
+            mt_res.is_ok()
+                || matches!(
+                    mt_res,
+                    Err(DbError::Unavailable { reason: "server_shutdown", .. })
+                ),
+            "mt_plain OPTIMIZE FINAL must either complete before shutdown or cancel with server_shutdown, got {mt_res:?}"
+        );
+        for tbl in ["mt_plain", "mt_sum", "mt_col", "mt_agg"] {
+            let err = db
+                .query(&format!("OPTIMIZE TABLE {tbl} FINAL"))
+                .expect_err(&format!("{tbl} OPTIMIZE FINAL must cancel when shutdown flag is set"));
+            assert!(
+                matches!(err, DbError::Unavailable { reason: "server_shutdown", .. }),
+                "{tbl} expected server_shutdown cancellation, got {err:?}"
+            );
+        }
+        db.flush().unwrap();
+        drop(db);
+
+        // Reopen fresh and assert pre-compaction data stays 100% intact across all 4 engines.
+        let db_check = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(
+            db_check
+                .query("SELECT count() FROM mt_plain")
+                .unwrap()
+                .rows[0][0]
+                .as_u64(),
+            Some(13_500)
+        );
+        assert_eq!(
+            db_check
+                .query("SELECT count() FROM mt_sum")
+                .unwrap()
+                .rows[0][0]
+                .as_u64(),
+            Some(13_500)
+        );
+        assert_eq!(
+            db_check
+                .query("SELECT count() FROM mt_col")
+                .unwrap()
+                .rows[0][0]
+                .as_u64(),
+            Some(13_500)
+        );
+        assert_eq!(
+            db_check
+                .query("SELECT count() FROM mt_agg")
+                .unwrap()
+                .rows[0][0]
+                .as_u64(),
+            Some(13_500)
+        );
+        drop(db_check);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -863,9 +978,9 @@ fn clickhouse_native_insert_missing_table_returns_code_60() {
         "legacy relational NUMERIC/FLOAT8/DOUBLE PRECISION columns must keep Float64 in header"
     );
 
-    // Control 3: DESCRIBE succeeds on EVERY built-in table listed by SHOW TABLES AND every
-    // parser-accepted table alias, fails cleanly with NotFound on missing tables, and enforces
-    // owner/tenant access on dictionaries.
+    // Control 3: DESCRIBE succeeds on EVERY built-in table listed by SHOW TABLES, every
+    // parser-accepted table alias, and all 15 `system.*` introspection tables, fails cleanly with
+    // NotFound on missing tables, and enforces owner/tenant access on dictionaries.
     let show_tbls = db.query("SHOW TABLES").unwrap();
     for row in &show_tbls.rows {
         let tname = row[0].as_str().unwrap();
@@ -878,6 +993,23 @@ fn clickhouse_native_insert_missing_table_returns_code_60() {
         );
     }
     for alias in [
+        "observations",
+        "tracer_observation_span",
+        "tracer_observation_span_v2",
+        "tracer_trace",
+        "sessions",
+        "trace_sessions",
+        "end_users",
+        "eval_results",
+        "annotations",
+        "tracer_eval_logger",
+        "tracer_eval_logger_v2",
+        "model_hub_score",
+        "dataset",
+        "dataset_runs",
+        "experiment",
+        "observed_attribute_keys",
+        "property_definition_catalog",
         "media",
         "calls",
         "streams",
@@ -894,6 +1026,35 @@ fn clickhouse_native_insert_missing_table_returns_code_60() {
             "DESCRIBE {alias} must return non-empty schema"
         );
     }
+    for sys_tbl in [
+        "system.tables",
+        "system.columns",
+        "system.parts",
+        "system.metrics",
+        "system.settings",
+        "system.processes",
+        "system.query_log",
+        "system.dictionaries",
+        "system.mutations",
+        "system.replicas",
+        "system.migrations",
+        "system.databases",
+        "system.functions",
+        "system.clusters",
+        "system.one",
+    ] {
+        let desc = db
+            .query(&format!("DESCRIBE {sys_tbl}"))
+            .unwrap_or_else(|e| panic!("DESCRIBE {sys_tbl} failed: {e}"));
+        assert!(
+            !desc.rows.is_empty(),
+            "DESCRIBE {sys_tbl} must return non-empty schema"
+        );
+    }
+    assert!(matches!(
+        db.query("DESCRIBE system.no_such_virtual_table"),
+        Err(DbError::NotFound(_))
+    ));
     assert!(matches!(
         db.query("DESCRIBE definitely_missing_table_xyz"),
         Err(DbError::NotFound(_))
@@ -2341,14 +2502,16 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
                      ORDER BY conname"
                 ),
             ),
-            // Referenced-by constraints (`\d` & `\d+`)
+            // Referenced-by constraints (`\d` & `\d+`, PG 12+ / 15-17 verbatim)
             (
                 "psql15-17 referenced by",
                 format!(
                     "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n       \
                      pg_catalog.pg_get_constraintdef(oid, true) AS condef\n  \
-                     FROM pg_catalog.pg_constraint\n \
-                     WHERE confrelid = {oid} AND contype = 'f'\n\
+                     FROM pg_catalog.pg_constraint c\n \
+                     WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('{oid}')\n                     \
+                     UNION ALL VALUES ('{oid}'::pg_catalog.regclass))\n       \
+                     AND contype = 'f' AND conparentid = 0\n\
                      ORDER BY conname;"
                 ),
             ),

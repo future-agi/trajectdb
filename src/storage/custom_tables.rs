@@ -27807,9 +27807,10 @@ impl CustomTableStore {
         } else {
             opts
         };
-        let _node_local_level_guard = is_node_local_replica.then(|| {
-            crate::cluster::apply_level::ApplyLevelScope::enter(self.multi_raft_apply_level())
-        });
+        let _node_local_u64_guard = (is_node_local_replica
+            && self.multi_raft_apply_level()
+                < crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON)
+            .then(|| crate::cluster::apply_level::LegacyUint64OnlyScope::enter(true));
         let lease = self.tables.lease(table, false)?;
         let report = lease.rewrite(
             table,
@@ -28361,6 +28362,7 @@ impl CustomTableStore {
                 Vec::with_capacity(state.schema.order_by.len());
             let mut all_keys_supported = true;
             for ob_name in &state.schema.order_by {
+                check_shutdown()?;
                 let Some(ci) = find_schema_col_index(&state.schema, ob_name) else {
                     all_keys_supported = false;
                     break;
@@ -28368,6 +28370,7 @@ impl CustomTableStore {
                 let col = &state.schema.columns[ci];
                 let mut raw_blocks: Vec<Vec<u8>> = Vec::with_capacity(segs_ref.len());
                 for (s_idx, seg) in segs_ref.iter().enumerate() {
+                    check_shutdown()?;
                     let ent = &seg.cols_by_id[&col.col_id];
                     raw_blocks.push(decompress_ctseg_slice_verified(
                         seg,
@@ -28380,6 +28383,7 @@ impl CustomTableStore {
                 let mut views: Vec<(usize, Option<CtBlockView<'_>>)> =
                     Vec::with_capacity(segs_ref.len());
                 for (s_idx, seg) in segs_ref.iter().enumerate() {
+                    check_shutdown()?;
                     let rc = seg.row_count as usize;
                     views.push((rc, CtBlockView::parse(&raw_blocks[s_idx], rc)?));
                 }
@@ -28632,6 +28636,9 @@ impl CustomTableStore {
                 };
                 let mut already_sorted = true;
                 for r in 1..total_rows {
+                    if (r & 4095) == 0 {
+                        check_shutdown()?;
+                    }
                     if cmp_row_pair(r - 1, r) == Ordering::Greater {
                         already_sorted = false;
                         break;
@@ -28646,23 +28653,35 @@ impl CustomTableStore {
                         return Ok(true);
                     }
                 } else {
+                    check_shutdown()?;
                     let workers = ct_worker_count();
+                    let chunk_runs = total_rows.div_ceil(8_192).max(1);
                     let n_runs = if total_rows >= 32_768 && workers >= 2 {
-                        workers.min(total_rows / 16_384).max(1)
+                        workers.min(total_rows / 16_384).max(2)
+                    } else if chunk_runs >= 2 {
+                        chunk_runs
                     } else {
                         1
                     };
-                    let mut perm: Vec<u32> = (0..total_rows as u32).collect();
-                    if n_runs >= 2 {
+                    let perm: Vec<u32> = if n_runs >= 2 {
                         let run_len = total_rows.div_ceil(n_runs);
-                        let mut runs: Vec<Vec<u32>> = run_scoped_map(n_runs, n_runs, |r_idx| {
-                            let s = r_idx * run_len;
-                            let e = (s + run_len).min(total_rows);
-                            let mut chunk: Vec<u32> = (s as u32..e as u32).collect();
-                            chunk.sort_unstable_by(|&a, &b| cmp_row_pair(a as usize, b as usize));
-                            chunk
-                        });
+                        let run_workers = workers.min(n_runs).max(1);
+                        let raw_runs: Vec<Result<Vec<u32>>> =
+                            run_scoped_map(run_workers, n_runs, |r_idx| {
+                                check_shutdown()?;
+                                let s = r_idx * run_len;
+                                let e = (s + run_len).min(total_rows);
+                                let mut chunk: Vec<u32> = (s as u32..e as u32).collect();
+                                chunk.sort_unstable_by(|&a, &b| cmp_row_pair(a as usize, b as usize));
+                                check_shutdown()?;
+                                Ok(chunk)
+                            });
+                        let mut runs: Vec<Vec<u32>> = Vec::with_capacity(n_runs);
+                        for r in raw_runs {
+                            runs.push(r?);
+                        }
                         while runs.len() > 1 {
+                            check_shutdown()?;
                             let pairs = runs.len() / 2;
                             let odd = if runs.len() % 2 == 1 {
                                 runs.pop()
@@ -28675,12 +28694,18 @@ impl CustomTableStore {
                                 taken.push((a, b));
                             }
                             let taken_ref = &taken;
-                            let mut next_runs: Vec<Vec<u32>> =
-                                run_scoped_map(taken_ref.len().min(workers), taken_ref.len(), |i| {
+                            let merge_res: Vec<Result<Vec<u32>>> =
+                                run_scoped_map(taken_ref.len().min(workers).max(1), taken_ref.len(), |i| {
+                                    check_shutdown()?;
                                     let (ref a, ref b) = taken_ref[i];
                                     let mut merged = Vec::with_capacity(a.len() + b.len());
                                     let (mut ia, mut ib) = (0usize, 0usize);
+                                    let mut steps = 0usize;
                                     while ia < a.len() && ib < b.len() {
+                                        if (steps & 4095) == 0 {
+                                            check_shutdown()?;
+                                        }
+                                        steps += 1;
                                         if cmp_row_pair(a[ia] as usize, b[ib] as usize)
                                             != Ordering::Greater
                                         {
@@ -28691,30 +28716,40 @@ impl CustomTableStore {
                                             ib += 1;
                                         }
                                     }
+                                    check_shutdown()?;
                                     merged.extend_from_slice(&a[ia..]);
                                     merged.extend_from_slice(&b[ib..]);
-                                    merged
+                                    Ok(merged)
                                 });
+                            let mut next_runs: Vec<Vec<u32>> = Vec::with_capacity(pairs + 1);
+                            for m in merge_res {
+                                next_runs.push(m?);
+                            }
                             if let Some(o) = odd {
                                 next_runs.push(o);
                             }
                             runs = next_runs;
                         }
-                        perm = runs.pop().unwrap_or_default();
+                        runs.pop().unwrap_or_default()
                     } else {
-                        perm.sort_unstable_by(|&a, &b| cmp_row_pair(a as usize, b as usize));
-                    }
+                        let mut p: Vec<u32> = (0..total_rows as u32).collect();
+                        p.sort_unstable_by(|&a, &b| cmp_row_pair(a as usize, b as usize));
+                        check_shutdown()?;
+                        p
+                    };
                     sort_perm = Some(perm);
                 }
             } else if single_seg_sort {
                 return Ok(false);
             }
         }
+        check_shutdown()?;
         let sort_perm_ref = sort_perm.as_deref();
 
         // Merge `__write_seq` column (permuted by `sort_perm` when sorting by `ORDER BY`).
         let mut merged_seqs: Vec<u64> = Vec::with_capacity(total_rows);
         for (s_idx, seg) in segs_ref.iter().enumerate() {
+            check_shutdown()?;
             let ent = &seg.cols_by_id[&WRITE_SEQ_COL_ID];
             let raw = decompress_ctseg_slice_verified(
                 seg,
@@ -28734,11 +28769,15 @@ impl CustomTableStore {
         }
         if let Some(perm) = sort_perm_ref {
             let mut permuted = Vec::with_capacity(total_rows);
-            for &src_idx in perm {
+            for (idx, &src_idx) in perm.iter().enumerate() {
+                if (idx & 4095) == 0 {
+                    check_shutdown()?;
+                }
                 permuted.push(merged_seqs[src_idx as usize]);
             }
             merged_seqs = permuted;
         }
+        check_shutdown()?;
         let min_write_seq = merged_seqs.iter().copied().min().unwrap_or(0);
         let max_write_seq = merged_seqs.iter().copied().max().unwrap_or(0);
         let next_write_seq = state
@@ -28786,8 +28825,10 @@ impl CustomTableStore {
         let schema_ref = &state.schema;
         let cols_slice = state.schema.columns.as_slice();
         let merge_one_col = |col: &CustomColDef| -> Result<Option<MergedColOut>> {
+            check_shutdown()?;
             let mut raw_blocks: Vec<Vec<u8>> = Vec::with_capacity(segs_ref.len());
             for (s_idx, seg) in segs_ref.iter().enumerate() {
+                check_shutdown()?;
                 let ent = &seg.cols_by_id[&col.col_id];
                 raw_blocks.push(decompress_ctseg_slice_verified(
                     seg,
@@ -28799,6 +28840,7 @@ impl CustomTableStore {
             }
             let mut views: Vec<(usize, Option<CtBlockView<'_>>)> = Vec::with_capacity(segs_ref.len());
             for (s_idx, seg) in segs_ref.iter().enumerate() {
+                check_shutdown()?;
                 let rc = seg.row_count as usize;
                 let view = CtBlockView::parse(&raw_blocks[s_idx], rc)?;
                 if let Some(ref v) = view
@@ -28892,6 +28934,9 @@ impl CustomTableStore {
                         Vec::new()
                     };
                     for (dst_i, &src_u32) in perm.iter().enumerate() {
+                        if (dst_i & 4095) == 0 {
+                            check_shutdown()?;
+                        }
                         let s = src_u32 as usize;
                         pvals.push(vals[s]);
                         if has_nulls && (null_bm[s >> 3] & (1u8 << (s & 7))) != 0 {
@@ -28903,6 +28948,7 @@ impl CustomTableStore {
                         null_bm = pnulls;
                     }
                 }
+                check_shutdown()?;
                 let zm = if non_null == 0 {
                     None
                 } else {
@@ -28993,6 +29039,9 @@ impl CustomTableStore {
                         Vec::new()
                     };
                     for (dst_i, &src_u32) in perm.iter().enumerate() {
+                        if (dst_i & 4095) == 0 {
+                            check_shutdown()?;
+                        }
                         let s = src_u32 as usize;
                         pvals.push(vals[s]);
                         if has_nulls && (null_bm[s >> 3] & (1u8 << (s & 7))) != 0 {
@@ -29004,6 +29053,7 @@ impl CustomTableStore {
                         null_bm = pnulls;
                     }
                 }
+                check_shutdown()?;
                 let zm = if non_null > 0
                     && all_finite
                     && matches!(col.col_type.zone_map_kind(), Some(ZoneMapKind::Float))
@@ -29087,9 +29137,11 @@ impl CustomTableStore {
                 let mut hex32_decoded: Vec<(Vec<u8>, Vec<Option<usize>>)> = Vec::new();
                 let mut hex32_map: Vec<Option<usize>> = Vec::with_capacity(views.len());
                 for (rc, v) in &views {
+                    check_shutdown()?;
                     if let Some(CtBlockView::TiledZstdStr(p)) = v {
                         let mut tbufs = Vec::with_capacity(p.tiles.len());
                         for t in 0..p.tiles.len() {
+                            check_shutdown()?;
                             let mut b = Vec::new();
                             p.decompress_tile_into(t, &mut b)?;
                             tbufs.push(b);
@@ -29104,6 +29156,7 @@ impl CustomTableStore {
                         let mut dctx: Option<zstd::bulk::Decompressor<'static>> = None;
                         let mut hbuf = [0u8; 32];
                         for t in 0..p.tiles.len() {
+                            check_shutdown()?;
                             p.decode_tile_into(t, &mut tile_dec, &mut dctx)?;
                             let t_start = t * p.tile_rows;
                             let t_end = (t_start + p.tile_rows).min(*rc);
@@ -29132,6 +29185,7 @@ impl CustomTableStore {
                 let mut min_s: Option<&[u8]> = None;
                 let mut max_s: Option<&[u8]> = None;
                 for (v_idx, (rc, v)) in views.iter().enumerate() {
+                    check_shutdown()?;
                     match v.as_ref().unwrap() {
                         CtBlockView::DictStr(d) => {
                             for i in 0..*rc {
@@ -29295,6 +29349,7 @@ impl CustomTableStore {
                 } else {
                     None
                 };
+                check_shutdown()?;
                 let raw = encode_str_column_from_slices_with_profile(
                     total_rows,
                     |i| refs[sort_perm_ref.map_or(i, |p| p[i] as usize)],
@@ -29310,10 +29365,12 @@ impl CustomTableStore {
                     profile,
                 )?
             {
+                check_shutdown()?;
                 (raw, None, non_null, None)
             } else {
                 let mut all_vals: Vec<JsonValue> = Vec::with_capacity(total_rows);
                 for (s_idx, seg) in segs_ref.iter().enumerate() {
+                    check_shutdown()?;
                     match decode_column_block(&raw_blocks[s_idx], seg.row_count as usize, false)? {
                         DecodedColumn::Json(vals) => all_vals.extend(vals),
                         _ => {
@@ -29323,16 +29380,19 @@ impl CustomTableStore {
                         }
                     }
                 }
+                check_shutdown()?;
                 let val_refs: Vec<&JsonValue> = match sort_perm_ref {
                     Some(perm) => perm.iter().map(|&idx| &all_vals[idx as usize]).collect(),
                     None => all_vals.iter().collect(),
                 };
                 let (zm, non_null) = compute_zone_map(&val_refs, &col.col_type);
+                check_shutdown()?;
                 let col_encrypted = has_master_key || col.encryption.is_some();
                 let raw = encode_json_column_with_profile(&val_refs, profile, col_encrypted);
                 (raw, zm, non_null, None)
             };
 
+            check_shutdown()?;
             if raw_out.len() > MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES {
                 return Ok(None);
             }
@@ -29354,6 +29414,7 @@ impl CustomTableStore {
                 &policy,
                 kr_ref,
             )?;
+            check_shutdown()?;
             let Ok(compressed_len) = u32::try_from(comp.len()) else {
                 return Ok(None);
             };
@@ -29397,6 +29458,7 @@ impl CustomTableStore {
                 out
             };
 
+        check_shutdown()?;
         let table_dir = self.table_dir(table);
         fs::create_dir_all(&table_dir)?;
         let old_paths: Vec<PathBuf> = state.segments.iter().map(|s| s.path.clone()).collect();
@@ -29417,8 +29479,9 @@ impl CustomTableStore {
             }
         }
         let chosen_pgm = select_best_pgm_index(&pgm_candidates, built_pgms);
+        check_shutdown()?;
 
-        let new_meta = write_ctseg_from_encoded_blocks(
+        let new_meta = write_ctseg_from_encoded_blocks_cancellable(
             &seg_path,
             &state.schema,
             seg_id,
@@ -29431,7 +29494,13 @@ impl CustomTableStore {
             blocks,
             chosen_pgm,
             kr_ref,
+            shutdown_cancel,
         )?;
+
+        if let Err(err) = check_shutdown() {
+            remove_ctseg_and_sidecars(&seg_path);
+            return Err(err);
+        }
 
         let new_manifest = TableManifest {
             active_seg_ids: vec![seg_id],
@@ -43134,11 +43203,56 @@ fn write_ctseg_from_encoded_blocks(
     min_write_seq: u64,
     max_write_seq: u64,
     next_write_seq: u64,
-    mut entries: Vec<CtsegColEntry>,
+    entries: Vec<CtsegColEntry>,
     blocks: Vec<Vec<u8>>,
     pgm_index: Option<CtsegPgmIndex>,
     key_ring: Option<&KeyRing>,
 ) -> Result<CtsegMeta> {
+    write_ctseg_from_encoded_blocks_cancellable(
+        path,
+        schema,
+        seg_id,
+        row_count,
+        schema_version,
+        min_write_seq,
+        max_write_seq,
+        next_write_seq,
+        entries,
+        blocks,
+        pgm_index,
+        key_ring,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_ctseg_from_encoded_blocks_cancellable(
+    path: &Path,
+    schema: &CustomTableSchema,
+    seg_id: u64,
+    row_count: u64,
+    schema_version: u64,
+    min_write_seq: u64,
+    max_write_seq: u64,
+    next_write_seq: u64,
+    mut entries: Vec<CtsegColEntry>,
+    blocks: Vec<Vec<u8>>,
+    pgm_index: Option<CtsegPgmIndex>,
+    key_ring: Option<&KeyRing>,
+    shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<CtsegMeta> {
+    let check_shutdown = || -> Result<()> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
+        Ok(())
+    };
+    check_shutdown()?;
     let table_name = schema.name.as_str();
     if entries.len() != blocks.len() {
         return Err(DbError::Corruption(
@@ -43257,19 +43371,27 @@ fn write_ctseg_from_encoded_blocks(
     let dir_crc = crc32c(&crc_input);
 
     let total_block_bytes: usize = blocks.iter().map(|b| b.len()).sum();
+    check_shutdown()?;
     let mut file_buf = Vec::with_capacity(CTSEG_HEADER_LEN + dir_len + total_block_bytes + CTSEG_FOOTER_LEN);
     file_buf.extend_from_slice(&header_prefix);
     file_buf.extend_from_slice(&dir_crc.to_le_bytes());
     file_buf.extend_from_slice(&dir_bytes);
     for b in blocks {
+        check_shutdown()?;
         file_buf.extend_from_slice(&b);
     }
+    check_shutdown()?;
     let file_crc = crc32c(&file_buf);
     file_buf.extend_from_slice(&file_crc.to_le_bytes());
     file_buf.extend_from_slice(CTSEG_MAGIC);
 
     let file_len = file_buf.len() as u64;
+    check_shutdown()?;
     atomic_write_bytes(path, &file_buf)?;
+    if let Err(err) = check_shutdown() {
+        remove_ctseg_and_sidecars(path);
+        return Err(err);
+    }
 
     let cols_by_id: HashMap<u32, CtsegColEntry> =
         entries.into_iter().map(|e| (e.col_id, e)).collect();
@@ -101485,14 +101607,18 @@ fn resolve_engine_final_for_compaction_cancellable(
     keep_delete_rows: bool,
     shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(Vec<StoredRow>, usize, usize)> {
-    if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
-        return Err(DbError::unavailable(
-            "server_shutdown",
-            1_000,
-            false,
-            "statement cancelled: server is shutting down",
-        ));
-    }
+    let check_shutdown = || -> Result<()> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
+        Ok(())
+    };
+    check_shutdown()?;
     match &schema.engine {
         CustomTableEngine::ReplacingMergeTree {
             version_col,
@@ -101506,19 +101632,213 @@ fn resolve_engine_final_for_compaction_cancellable(
             keep_delete_rows,
             shutdown_cancel,
         ),
-        _ => {
-            let (out, dropped) = resolve_engine_final(rows, schema, col_types);
-            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
-                return Err(DbError::unavailable(
-                    "server_shutdown",
-                    1_000,
-                    false,
-                    "statement cancelled: server is shutting down",
-                ));
-            }
+        CustomTableEngine::SummingMergeTree { cols } => {
+            let (out, dropped) =
+                resolve_summing_cancellable(rows, schema, col_types, cols, shutdown_cancel)?;
             Ok((out, dropped, 0))
         }
+        CustomTableEngine::CollapsingMergeTree { sign_col } => {
+            let (out, collapsed) = resolve_collapsing_cancellable(
+                rows,
+                &schema.order_by,
+                col_types,
+                sign_col,
+                shutdown_cancel,
+            )?;
+            Ok((out, collapsed, 0))
+        }
+        CustomTableEngine::VersionedCollapsingMergeTree {
+            sign_col,
+            version_col,
+        } => {
+            let (out, collapsed) = resolve_versioned_collapsing_cancellable(
+                rows,
+                &schema.order_by,
+                col_types,
+                sign_col,
+                version_col,
+                shutdown_cancel,
+            )?;
+            Ok((out, collapsed, 0))
+        }
+        CustomTableEngine::MergeTree | CustomTableEngine::AggregatingMergeTree => {
+            let mut out = Vec::with_capacity(rows.len());
+            for (idx, r) in rows.iter().enumerate() {
+                if (idx & 4095) == 0 {
+                    check_shutdown()?;
+                }
+                out.push(r.clone());
+            }
+            check_shutdown()?;
+            Ok((out, 0, 0))
+        }
     }
+}
+
+fn resolve_summing_cancellable(
+    rows: &[StoredRow],
+    schema: &CustomTableSchema,
+    col_types: &HashMap<String, CustomColType>,
+    sum_cols: &[String],
+    shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<StoredRow>, usize)> {
+    let check_shutdown = || -> Result<()> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
+        Ok(())
+    };
+    check_shutdown()?;
+    let order_set: HashSet<&str> = schema.order_by.iter().map(|s| s.as_str()).collect();
+    let declared_set: HashSet<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    let target_cols: Vec<String> = if !sum_cols.is_empty() {
+        sum_cols
+            .iter()
+            .filter(|c| declared_set.contains(c.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        schema
+            .columns
+            .iter()
+            .filter(|c| !order_set.contains(c.name.as_str()) && is_numeric_col_type(&c.col_type))
+            .map(|c| c.name.clone())
+            .collect()
+    };
+
+    let mut groups: BTreeMap<String, (u64, CustomRow)> = BTreeMap::new();
+    for (idx, r) in rows.iter().enumerate() {
+        if (idx & 4095) == 0 {
+            check_shutdown()?;
+        }
+        let key = if schema.order_by.is_empty() {
+            format!("{:020}", r.write_seq)
+        } else {
+            order_by_key_canonical(&r.data, &schema.order_by, col_types)
+        };
+        match groups.get_mut(&key) {
+            Some((seq, acc)) => {
+                *seq = (*seq).max(r.write_seq);
+                for col in &target_cols {
+                    let force_float = col_types.get(col).is_some_and(is_float_col_type);
+                    let summed = add_json_numeric(acc.get(col), r.data.get(col), force_float);
+                    let coerced = match col_types.get(col) {
+                        Some(ct) => ct.coerce_value(&summed),
+                        None => summed,
+                    };
+                    acc.insert(col.clone(), coerced);
+                }
+            }
+            None => {
+                groups.insert(key, (r.write_seq, (*r.data).clone()));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    let mut dropped = 0usize;
+    for (idx, (_, (seq, row))) in groups.into_iter().enumerate() {
+        if (idx & 4095) == 0 {
+            check_shutdown()?;
+        }
+        if !target_cols.is_empty() && target_cols.iter().all(|c| is_json_zero(row.get(c))) {
+            dropped += 1;
+            continue;
+        }
+        out.push(StoredRow {
+            write_seq: seq,
+            data: Arc::new(row),
+        });
+    }
+    check_shutdown()?;
+    Ok((out, dropped))
+}
+
+fn resolve_collapsing_cancellable(
+    rows: &[StoredRow],
+    order_by: &[String],
+    col_types: &HashMap<String, CustomColType>,
+    sign_col: &str,
+    shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<StoredRow>, usize)> {
+    let check_shutdown = || -> Result<()> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
+        Ok(())
+    };
+    check_shutdown()?;
+    let mut groups: BTreeMap<String, Vec<&StoredRow>> = BTreeMap::new();
+    for (idx, r) in rows.iter().enumerate() {
+        if (idx & 4095) == 0 {
+            check_shutdown()?;
+        }
+        let key = if order_by.is_empty() {
+            format!("{:020}", r.write_seq)
+        } else {
+            order_by_key_canonical(&r.data, order_by, col_types)
+        };
+        groups.entry(key).or_default().push(r);
+    }
+
+    let mut out = Vec::new();
+    let mut collapsed = 0usize;
+    for (idx, (_, mut grp)) in groups.into_iter().enumerate() {
+        if (idx & 4095) == 0 {
+            check_shutdown()?;
+        }
+        grp.sort_by_key(|r| r.write_seq);
+        let mut net_sign: i64 = 0;
+        let mut last_pos: Option<&StoredRow> = None;
+        let mut last_neg: Option<&StoredRow> = None;
+        for r in &grp {
+            let s = row_sign(&r.data, sign_col);
+            net_sign += s;
+            if s > 0 {
+                last_pos = Some(r);
+            } else if s < 0 {
+                last_neg = Some(r);
+            }
+        }
+        if net_sign == 0 {
+            collapsed += grp.len();
+        } else if net_sign > 0 {
+            if let Some(winner) = last_pos {
+                out.push(winner.clone());
+                collapsed += grp.len().saturating_sub(1);
+            }
+        } else if let Some(winner) = last_neg {
+            out.push(winner.clone());
+            collapsed += grp.len().saturating_sub(1);
+        }
+    }
+    check_shutdown()?;
+    Ok((out, collapsed))
+}
+
+fn resolve_versioned_collapsing_cancellable(
+    rows: &[StoredRow],
+    order_by: &[String],
+    col_types: &HashMap<String, CustomColType>,
+    sign_col: &str,
+    version_col: &str,
+    shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<StoredRow>, usize)> {
+    let mut key_cols = order_by.to_vec();
+    if !key_cols.iter().any(|c| c == version_col) {
+        key_cols.push(version_col.to_string());
+    }
+    resolve_collapsing_cancellable(rows, &key_cols, col_types, sign_col, shutdown_cancel)
 }
 
 /// Dispatch `FINAL` / `OPTIMIZE` merge semantics for all MergeTree engine variants.
@@ -117732,5 +118052,89 @@ mod scan_perf_tests {
             TopKKey::Int(-6).cmp(&TopKKey::Num(-5.5)),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn optimize_final_cancels_columnar_summing_and_collapsing_phases() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let mk_rows = |n: usize, extra_col: &str| -> Vec<StoredRow> {
+            (0..n)
+                .map(|i| {
+                    let mut m = BTreeMap::new();
+                    m.insert("id".into(), JsonValue::Int((i % 100) as i64));
+                    m.insert(extra_col.into(), JsonValue::Int(1));
+                    StoredRow {
+                        write_seq: i as u64 + 1,
+                        data: Arc::new(m),
+                    }
+                })
+                .collect()
+        };
+        let sum_schema = CustomTableSchema::new(
+            "t_sum",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("total", CustomColType::Int64),
+            ],
+            CustomTableEngine::SummingMergeTree {
+                cols: vec!["total".into()],
+            },
+            vec!["id".into()],
+        );
+        let sum_types: HashMap<String, CustomColType> = sum_schema
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.col_type.clone()))
+            .collect();
+        let sum_rows = mk_rows(5_000, "total");
+        let err = resolve_engine_final_for_compaction_cancellable(
+            &sum_rows,
+            &sum_schema,
+            &sum_types,
+            false,
+            Some(&cancel),
+        )
+        .expect_err("SummingMergeTree compaction collapse must abort on shutdown");
+        assert!(matches!(err, DbError::Unavailable { reason: "server_shutdown", .. }));
+
+        let col_schema = CustomTableSchema::new(
+            "t_col",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("sign", CustomColType::Int8),
+            ],
+            CustomTableEngine::CollapsingMergeTree {
+                sign_col: "sign".into(),
+            },
+            vec!["id".into()],
+        );
+        let col_types: HashMap<String, CustomColType> = col_schema
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.col_type.clone()))
+            .collect();
+        let col_rows = mk_rows(5_000, "sign");
+        let err = resolve_engine_final_for_compaction_cancellable(
+            &col_rows,
+            &col_schema,
+            &col_types,
+            false,
+            Some(&cancel),
+        )
+        .expect_err("CollapsingMergeTree compaction collapse must abort on shutdown");
+        assert!(matches!(err, DbError::Unavailable { reason: "server_shutdown", .. }));
+
+        let mut agg_schema = sum_schema.clone();
+        agg_schema.name = "t_agg".into();
+        agg_schema.engine = CustomTableEngine::AggregatingMergeTree;
+        let err = resolve_engine_final_for_compaction_cancellable(
+            &sum_rows,
+            &agg_schema,
+            &sum_types,
+            false,
+            Some(&cancel),
+        )
+        .expect_err("AggregatingMergeTree compaction collapse must abort on shutdown");
+        assert!(matches!(err, DbError::Unavailable { reason: "server_shutdown", .. }));
     }
 }

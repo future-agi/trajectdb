@@ -92,9 +92,17 @@ impl Binder<'_> {
             Statement::Explain(inner)
             | Statement::ExplainAnalyze(inner)
             | Statement::ExplainEstimate(inner) => self.statement(inner)?,
+            Statement::DescribeTable { database, table: name } => {
+                if !database
+                    .as_deref()
+                    .unwrap_or(self.active)
+                    .eq_ignore_ascii_case("system")
+                {
+                    self.check(name, database.as_deref())?;
+                }
+            }
             Statement::DropTable { database, name, .. }
             | Statement::TruncateTable { database, name, .. }
-            | Statement::DescribeTable { database, table: name }
             | Statement::VacuumTable { database, table: name }
             | Statement::OptimizeTable { database, table: name, .. }
             | Statement::CheckTable { database, table: name }

@@ -9774,8 +9774,198 @@ pub(crate) fn execute_statement_inner(
                 extra_json: None,
             })
         }
-        Statement::DescribeTable { table, .. } => {
+        Statement::DescribeTable { database, table } => {
             let low = table.to_ascii_lowercase();
+            let is_system_db = database
+                .as_deref()
+                .unwrap_or(active_db)
+                .eq_ignore_ascii_case("system")
+                || low.starts_with("system.");
+            if is_system_db {
+                let sys_name = low.strip_prefix("system.").unwrap_or(low.as_str());
+                let full_sys = format!("system.{sys_name}");
+                if let Some(role_name) = active_role {
+                    let role_opt = {
+                        let g = db
+                            .inner
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        g.get_role_effective(role_name)?
+                    };
+                    if let Some(role) = role_opt
+                        && !role.is_superuser
+                        && ((sys_name == "query_log"
+                            && !role.can_admin
+                            && !role.allowed_tables.contains("query_log")
+                            && !role.allowed_tables.contains("system.query_log"))
+                            || (!role.allows_table(&full_sys) && !role.allows_table(sys_name)))
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "permission denied for role '{}' on DESCRIBE '{}'",
+                            role.role_name, full_sys
+                        )));
+                    }
+                }
+                let sys_cols: Vec<(&str, &str)> = match sys_name {
+                    "tables" => vec![
+                        ("database", "String"),
+                        ("name", "String"),
+                        ("engine", "String"),
+                        ("total_rows", "UInt64"),
+                        ("total_bytes", "UInt64"),
+                        ("sorting_key", "String"),
+                        ("partition_key", "String"),
+                        ("primary_key", "String"),
+                        ("create_table_query", "String"),
+                        ("comment", "String"),
+                    ],
+                    "columns" => vec![
+                        ("database", "String"),
+                        ("table", "String"),
+                        ("name", "String"),
+                        ("type", "String"),
+                        ("position", "UInt64"),
+                        ("default_kind", "String"),
+                        ("default_expression", "String"),
+                        ("compression_codec", "String"),
+                        ("comment", "String"),
+                    ],
+                    "parts" => vec![
+                        ("database", "String"),
+                        ("table", "String"),
+                        ("name", "String"),
+                        ("active", "Bool"),
+                        ("rows", "UInt64"),
+                        ("bytes_on_disk", "UInt64"),
+                        ("compression_codec", "String"),
+                        ("schema_version", "UInt64"),
+                    ],
+                    "metrics" => vec![
+                        ("metric", "String"),
+                        ("value", "Int64"),
+                        ("description", "String"),
+                    ],
+                    "settings" => vec![
+                        ("name", "String"),
+                        ("value", "String"),
+                        ("changed", "Bool"),
+                        ("description", "String"),
+                        ("type", "String"),
+                    ],
+                    "processes" => vec![
+                        ("query_id", "String"),
+                        ("user", "String"),
+                        ("query", "String"),
+                        ("elapsed", "Float64"),
+                        ("started_ns", "Int64"),
+                        ("is_cancelled", "Bool"),
+                    ],
+                    "query_log" => vec![
+                        ("type", "String"),
+                        ("event_time", "Int64"),
+                        ("timestamp_ns", "Int64"),
+                        ("query_duration_ms", "Float64"),
+                        ("elapsed_ms", "Float64"),
+                        ("result_rows", "Int64"),
+                        ("row_count", "Int64"),
+                        ("segments_scanned", "Int64"),
+                        ("segments_pruned", "Int64"),
+                        ("fast_path", "Bool"),
+                        ("cache_hit", "Bool"),
+                        ("query", "String"),
+                        ("sql", "String"),
+                    ],
+                    "dictionaries" => vec![
+                        ("database", "String"),
+                        ("name", "String"),
+                        ("status", "String"),
+                        ("type", "String"),
+                        ("key", "String"),
+                        ("attribute_names", "String"),
+                        ("element_count", "Int64"),
+                        ("source", "String"),
+                        ("lifetime_min", "Int64"),
+                        ("lifetime_max", "Int64"),
+                    ],
+                    "mutations" => vec![
+                        ("database", "String"),
+                        ("table", "String"),
+                        ("mutation_id", "String"),
+                        ("command", "String"),
+                        ("create_time", "String"),
+                        ("is_done", "Bool"),
+                        ("parts_to_do", "Int64"),
+                        ("latest_fail_reason", "String"),
+                    ],
+                    "replicas" => vec![
+                        ("database", "String"),
+                        ("table", "String"),
+                        ("engine", "String"),
+                        ("is_leader", "Bool"),
+                        ("is_readonly", "Bool"),
+                        ("total_replicas", "Int64"),
+                        ("active_replicas", "Int64"),
+                        ("queue_size", "Int64"),
+                        ("log_pointer", "Int64"),
+                        ("zookeeper_path", "String"),
+                    ],
+                    "migrations" => vec![
+                        ("version", "String"),
+                        ("name", "String"),
+                        ("checksum", "String"),
+                        ("applied_at_ns", "Int64"),
+                        ("execution_ms", "Int64"),
+                        ("statements_count", "Int64"),
+                        ("status", "String"),
+                    ],
+                    "databases" => vec![
+                        ("name", "String"),
+                        ("engine", "String"),
+                        ("data_path", "String"),
+                        ("metadata_path", "String"),
+                        ("uuid", "String"),
+                        ("comment", "String"),
+                    ],
+                    "functions" => vec![
+                        ("name", "String"),
+                        ("is_aggregate", "Int64"),
+                        ("case_insensitive", "Int64"),
+                        ("alias_to", "String"),
+                        ("origin", "String"),
+                    ],
+                    "clusters" => vec![
+                        ("cluster", "String"),
+                        ("shard_num", "Int64"),
+                        ("shard_weight", "Int64"),
+                        ("replica_num", "Int64"),
+                        ("host_name", "String"),
+                        ("host_address", "String"),
+                        ("port", "Int64"),
+                        ("is_local", "Int64"),
+                        ("user", "String"),
+                        ("default_database", "String"),
+                    ],
+                    "one" => vec![("dummy", "Int64")],
+                    other => {
+                        return Err(DbError::NotFound(format!(
+                            "system table 'system.{other}' not found"
+                        )));
+                    }
+                };
+                let rows = sys_cols
+                    .into_iter()
+                    .map(|(n, t)| vec![JsonValue::String(n.into()), JsonValue::String(t.into())])
+                    .collect();
+                return Ok(QueryResult {
+                    columns: vec!["name".into(), "type".into()],
+                    rows,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: None,
+                    extra_json: None,
+                });
+            }
             // 1. Custom tables & incremental MVs take precedence over FutureAGI alias fallbacks!
             let custom_schema = db
                 .custom_tables()
@@ -9804,7 +9994,8 @@ pub(crate) fn execute_statement_inner(
                     | "tracer_eval_logger"
                     | "tracer_eval_logger_v2"
                     | "model_hub_score" => "scores",
-                    "dataset_runs" => "experiments",
+                    "dataset" => "datasets",
+                    "dataset_runs" | "experiment" => "experiments",
                     "observed_attribute_keys" | "property_definition_catalog" => {
                         "attribute_catalog"
                     }

@@ -367,6 +367,28 @@ pub(crate) fn legacy_uint64_literals_and_json_active() -> bool {
         || WORKER_LEGACY_UINT64_LITERALS_AND_JSON.with(Cell::get)
 }
 
+/// Narrow thread-local guard that toggles ONLY [`legacy_uint64_literals_and_json_active`]
+/// without setting `CURRENT_APPLY_LEVEL` or altering any other apply-level gate (such as
+/// [`LEVEL_RETIRED_KEY_MAINTENANCE`]). Used by node-local custom-table compaction on a
+/// Multi-Raft replica whose shard apply level is below [`LEVEL_UINT64_LITERALS_AND_JSON`].
+pub(crate) struct LegacyUint64OnlyScope {
+    prev: bool,
+}
+
+impl LegacyUint64OnlyScope {
+    #[inline]
+    pub(crate) fn enter(legacy: bool) -> Self {
+        let prev = WORKER_LEGACY_UINT64_LITERALS_AND_JSON.with(|c| c.replace(legacy));
+        Self { prev }
+    }
+}
+
+impl Drop for LegacyUint64OnlyScope {
+    fn drop(&mut self) {
+        WORKER_LEGACY_UINT64_LITERALS_AND_JSON.with(|c| c.set(self.prev));
+    }
+}
+
 /// Returns `true` when `CAST` target-type widening (`pg_catalog.<type>`, `oid`/`name`/`reg*`)
 /// must keep level-1 legacy rules on this thread or on a scoped worker executing on its behalf.
 #[inline]
@@ -1177,5 +1199,28 @@ mod tests {
             helper_checked_l1.load(Ordering::SeqCst),
             "regression test must execute on a ScopedWorkerPool helper thread at level 1"
         );
+    }
+
+    #[test]
+    fn legacy_uint64_only_scope_preserves_other_apply_level_gates() {
+        assert_eq!(scoped_apply_level(), None);
+        assert!(!legacy_uint64_literals_and_json_active());
+        assert!(apply_semantics_at_least(LEVEL_RETIRED_KEY_MAINTENANCE));
+        {
+            let _guard = LegacyUint64OnlyScope::enter(true);
+            assert_eq!(
+                scoped_apply_level(),
+                None,
+                "LegacyUint64OnlyScope must not set CURRENT_APPLY_LEVEL"
+            );
+            assert!(legacy_uint64_literals_and_json_active());
+            assert!(
+                apply_semantics_at_least(LEVEL_RETIRED_KEY_MAINTENANCE),
+                "node-local LegacyUint64OnlyScope must keep LEVEL_RETIRED_KEY_MAINTENANCE active"
+            );
+            assert!(!legacy_cast_target_widening_active());
+        }
+        assert!(!legacy_uint64_literals_and_json_active());
+        assert!(apply_semantics_at_least(LEVEL_RETIRED_KEY_MAINTENANCE));
     }
 }
