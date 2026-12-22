@@ -4569,6 +4569,7 @@ fn execute_local_insert_in_session(
                 spans.push(sp);
             }
             if !principal.is_superuser {
+                db.validate_span_json_write_scope(&rows_json, &mut spans, role)?;
                 db.ingest_spans_lww_as_role(spans, role)?;
             } else {
                 db.ingest_spans_lww(spans)?;

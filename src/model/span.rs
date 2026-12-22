@@ -1886,12 +1886,9 @@ impl Span {
                 }
             }
         }
-        merge_object_or_json_str(&mut s.attributes, v.get("attributes_extra"), Some("attributes_extra"));
-        merge_object_or_json_str(&mut s.attributes, v.get("resource_attrs"), None);
-        merge_object_or_json_str(&mut s.attributes, v.get("metadata"), None);
-
-        // Promote FutureAGI / Langfuse / Multi-Tenant scope, prompt & gateway top-level JSON fields
-        // into canonical shredded attributes (zero breaking .tseg format change, full zonemap/RLS support!)
+        // Promote explicit top-level scope columns BEFORE merging nested `attributes_extra` /
+        // `resource_attrs` / `metadata` payloads so explicit top-level scope columns are not
+        // silently overridden by nested JSON strings or objects.
         for (src_key, dst_key) in [
             ("project_id", "project_id"),
             ("tracer_project_id", "project_id"),
@@ -1900,6 +1897,21 @@ impl Span {
             ("organization_id", "org_id"),
             ("workspace_id", "workspace_id"),
             ("customer_id", "customer_id"),
+        ] {
+            if let Some(val) = v.get(src_key)
+                && !matches!(val, JsonValue::Null)
+                && !s.attributes.contains_key(dst_key)
+            {
+                s.attributes.insert(dst_key.into(), val.clone());
+            }
+        }
+        merge_object_or_json_str(&mut s.attributes, v.get("attributes_extra"), Some("attributes_extra"));
+        merge_object_or_json_str(&mut s.attributes, v.get("resource_attrs"), None);
+        merge_object_or_json_str(&mut s.attributes, v.get("metadata"), None);
+
+        // Promote remaining top-level prompt, service & gateway JSON fields into canonical
+        // shredded attributes (zero breaking .tseg format change, full zonemap/RLS support).
+        for (src_key, dst_key) in [
             ("service_name", "service_name"),
             ("environment", "environment"),
             ("prompt_name", "prompt_name"),

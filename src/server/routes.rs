@@ -1292,7 +1292,7 @@ fn dispatch_http_route(
     let resolved_role = principal.resolved_role.as_deref();
     let is_admin = principal.is_admin;
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") | ("GET", "/ui") | ("GET", "/index.html") => HttpResponse::html(WEB_UI_HTML),
+        ("GET", "/") | ("GET", "/ui") | ("GET", "/index.html") => web_ui_response(),
         ("GET", "/api/v1/autocomplete") => {
             let prefix = parse_query_param(&req.query, "prefix").unwrap_or_default();
             let table = parse_query_param(&req.query, "table");
@@ -4833,6 +4833,43 @@ fn handle_put_plan(
     }
 }
 
+fn web_ui_csp_header() -> &'static str {
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| {
+        let script_src = if let Some(start) = WEB_UI_HTML.find("<script>") {
+            let body_start = start + "<script>".len();
+            if let Some(rel_end) = WEB_UI_HTML[body_start..].find("</script>") {
+                let script_body = &WEB_UI_HTML[body_start..body_start + rel_end];
+                let digest = crate::crypto::blake3::sha256(script_body.as_bytes());
+                let b64 = crate::codec::base64::base64_encode(&digest);
+                format!("'sha256-{b64}'")
+            } else {
+                "'none'".to_string()
+            }
+        } else {
+            "'none'".to_string()
+        };
+        format!(
+            "default-src 'self'; script-src {script_src}; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        )
+    })
+}
+
+fn web_ui_response() -> HttpResponse {
+    let mut resp = HttpResponse::html(WEB_UI_HTML);
+    resp.extra_headers.push((
+        "Content-Security-Policy".into(),
+        web_ui_csp_header().to_string(),
+    ));
+    resp.extra_headers
+        .push(("X-Content-Type-Options".into(), "nosniff".into()));
+    resp.extra_headers
+        .push(("X-Frame-Options".into(), "DENY".into()));
+    resp.extra_headers
+        .push(("Referrer-Policy".into(), "no-referrer".into()));
+    resp
+}
+
 fn check_span_write_rls_scope(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
@@ -4842,6 +4879,17 @@ fn check_span_write_rls_scope(
         return Ok(());
     }
     db.validate_span_write_scope(spans, principal.resolved_role.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+fn resolve_span_raw_json_rls_policies(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<Vec<crate::security::RlsPolicy>, String> {
+    if principal.is_superuser {
+        return Ok(Vec::new());
+    }
+    db.resolve_span_write_rls_policies(principal.resolved_role.as_deref())
         .map_err(|e| e.to_string())
 }
 
@@ -6024,6 +6072,15 @@ fn handle_ingest_spans_impl(
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
     const MAX_INGEST_BATCH_SPANS: usize = 10_000;
+    let raw_rls_policies = if preserve_internal_rls_scope {
+        Vec::new()
+    } else {
+        match resolve_span_raw_json_rls_policies(db, principal) {
+            Ok(p) => p,
+            Err(msg) => return HttpResponse::error_json(403, &msg),
+        }
+    };
+    let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
     // Look the span extensions up once per request rather than once per span.
     let span_exts = db.builtin_table_extensions("spans");
     let mut spans = Vec::new();
@@ -6036,6 +6093,16 @@ fn handle_ingest_spans_impl(
         }
         spans.reserve(arr.len());
         for item in arr.iter_mut() {
+            if !preserve_internal_rls_scope
+                && !raw_rls_policies.is_empty()
+                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                    item,
+                    &raw_rls_policies,
+                    raw_rls_role,
+                )
+            {
+                return HttpResponse::error_json(403, &e.to_string());
+            }
             let parsed = if preserve_internal_rls_scope {
                 Span::from_internal_json(item)
             } else {
@@ -6061,6 +6128,16 @@ fn handle_ingest_spans_impl(
         }
         spans.reserve(arr.len());
         for item in arr.iter_mut() {
+            if !preserve_internal_rls_scope
+                && !raw_rls_policies.is_empty()
+                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                    item,
+                    &raw_rls_policies,
+                    raw_rls_role,
+                )
+            {
+                return HttpResponse::error_json(403, &e.to_string());
+            }
             let parsed = if preserve_internal_rls_scope {
                 Span::from_internal_json(item)
             } else {
@@ -6076,6 +6153,16 @@ fn handle_ingest_spans_impl(
             }
         }
     } else {
+        if !preserve_internal_rls_scope
+            && !raw_rls_policies.is_empty()
+            && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                &val,
+                &raw_rls_policies,
+                raw_rls_role,
+            )
+        {
+            return HttpResponse::error_json(403, &e.to_string());
+        }
         let parsed = if preserve_internal_rls_scope {
             Span::from_internal_json(&val)
         } else {
@@ -10872,6 +10959,23 @@ fn handle_clickhouse_http(
 
                 match insert_target {
                     ClickHouseHttpInsertTarget::Spans => {
+                        let raw_rls_policies = match resolve_span_raw_json_rls_policies(db, principal)
+                        {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                if let Some(ref ck) = idemp_ck {
+                                    db.finish_idempotency(ck, None);
+                                }
+                                return clickhouse_http_error(
+                                    403,
+                                    CH_ERR_ACCESS_DENIED,
+                                    &msg,
+                                    &query_id,
+                                    ins_fmt_name,
+                                );
+                            }
+                        };
+                        let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
                         let span_exts = db.builtin_table_extensions("spans");
                         let can_move_native = span_exts.iter().all(|e| {
                             e.cleared_before_ns.is_none()
@@ -10883,6 +10987,24 @@ fn handle_clickhouse_http(
                         let mut spans = Vec::with_capacity(count);
                         for row_map in decoded_rows {
                             let mut v = JsonValue::Object(row_map);
+                            if !raw_rls_policies.is_empty()
+                                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                                    &v,
+                                    &raw_rls_policies,
+                                    raw_rls_role,
+                                )
+                            {
+                                if let Some(ref ck) = idemp_ck {
+                                    db.finish_idempotency(ck, None);
+                                }
+                                return clickhouse_http_error(
+                                    403,
+                                    CH_ERR_ACCESS_DENIED,
+                                    &e.to_string(),
+                                    &query_id,
+                                    ins_fmt_name,
+                                );
+                            }
                             let mut sp = match if can_move_native {
                                 Span::from_json_owned_fast(&mut v, has_attrs_extra_ext)
                             } else {
@@ -11138,6 +11260,23 @@ fn handle_clickhouse_http(
                 let use_parallel_ndjson = count >= 2 && ndjson_part.len() >= 128 * 1024;
                 match insert_target {
                     ClickHouseHttpInsertTarget::Spans => {
+                        let raw_rls_policies = match resolve_span_raw_json_rls_policies(db, principal)
+                        {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                if let Some(ref ck) = idemp_ck {
+                                    db.finish_idempotency(ck, None);
+                                }
+                                return clickhouse_http_error(
+                                    403,
+                                    CH_ERR_ACCESS_DENIED,
+                                    &msg,
+                                    &query_id,
+                                    ins_fmt_name,
+                                );
+                            }
+                        };
+                        let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
                         let span_exts = db.builtin_table_extensions("spans");
                         let can_move_native = span_exts.iter().all(|e| {
                             e.cleared_before_ns.is_none()
@@ -11155,6 +11294,14 @@ fn handle_clickhouse_http(
                                         format!("JSONEachRow line {}: {e}", lineno + 1),
                                     )
                                 })?;
+                                if !raw_rls_policies.is_empty() {
+                                    TrajectDb::validate_span_raw_json_row_with_policies(
+                                        &v,
+                                        &raw_rls_policies,
+                                        raw_rls_role,
+                                    )
+                                    .map_err(|e| (403u16, CH_ERR_ACCESS_DENIED, e.to_string()))?;
+                                }
                                 strip_spoofed_internal_raw_id_attrs(&mut v);
                                 let mut sp = if can_move_native {
                                     Span::from_json_owned_fast(&mut v, has_attrs_extra_ext)
@@ -28502,6 +28649,24 @@ mod web_ui_tests {
             1,
             "all endpoint fetches must use apiFetch"
         );
+    }
+
+    #[test]
+    fn embedded_ui_response_emits_strict_csp_and_delegated_waterfall() {
+        let resp = super::web_ui_response();
+        assert_eq!(resp.status, 200);
+        let csp = resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+            .map(|(_, v)| v.as_str())
+            .expect("CSP header present");
+        assert!(csp.contains("script-src 'sha256-"), "CSP: {csp}");
+        assert!(!csp.contains("script-src 'unsafe-inline'"), "CSP: {csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "CSP: {csp}");
+        assert!(WEB_UI_HTML.contains("data-wf-select="));
+        assert!(WEB_UI_HTML.contains("data-wf-toggle="));
+        assert!(WEB_UI_HTML.contains("data-span-id="));
     }
 }
 
