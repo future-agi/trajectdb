@@ -7211,6 +7211,65 @@ pub(crate) fn ch_date_text_cell(v: &JsonValue, col_type: &str) -> Option<String>
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
+/// Format an integer epoch value stored in a custom-table `DateTime` / `DateTime64(p)` column
+/// into canonical UTC `YYYY-MM-DD HH:MM:SS[.frac]` text using the column's declared precision.
+/// Leaves direct `DateTime64(9)` columns as integer nanoseconds unless `allow_p9` is set.
+pub(crate) fn ch_datetime_text_cell(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+) -> Option<String> {
+    ch_datetime_text_cell_inner(v, ct, false)
+}
+
+pub(crate) fn ch_datetime_text_cell_allow_p9(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+) -> Option<String> {
+    ch_datetime_text_cell_inner(v, ct, true)
+}
+
+fn ch_datetime_text_cell_inner(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+    allow_p9: bool,
+) -> Option<String> {
+    use crate::storage::custom_tables::{CtTemporalKind, CustomColType};
+    let JsonValue::Int(i) = v else {
+        return None;
+    };
+    let mut base = ct;
+    while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = base {
+        base = inner;
+    }
+    let prec = match base {
+        CustomColType::DateTime(_) => 0u8,
+        CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _)
+            if *p < 9 || allow_p9 =>
+        {
+            (*p).min(9)
+        }
+        _ => return None,
+    };
+    let ns = CtTemporalKind::DateTimePrec(prec).i64_to_ns_signed(*i)?;
+    let unix_secs = ns.div_euclid(1_000_000_000);
+    let rem_ns = ns.rem_euclid(1_000_000_000);
+    let (y, m, d) = ch_civil_from_days(unix_secs.div_euclid(86_400));
+    let sod = unix_secs.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    if rem_ns == 0 || prec == 0 {
+        Some(format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}"))
+    } else {
+        let frac = format!("{rem_ns:09}");
+        let width = usize::from(prec).clamp(1, 9);
+        Some(format!(
+            "{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{}",
+            &frac[..width]
+        ))
+    }
+}
+
 /// `prefix` (ASCII case-insensitive, ending in `(`) ... `)` around `s`: the text between them.
 fn strip_ascii_ci_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;

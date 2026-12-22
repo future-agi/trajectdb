@@ -5395,11 +5395,17 @@ fn regex_abort_tripped(ctx: &EvalContext, guard: &Option<crate::query::regex::Ab
 }
 
 fn eval_ctx_extras_from_qctx(qctx: &QueryExecutionContext) -> Option<Box<EvalContextExtras>> {
+    let legacy_temporal_eval = legacy_dml_temporal_apply();
     let regex_abort = regex_abort_hook_from_qctx(qctx);
-    if qctx.pg_dialect || qctx.clickhouse_dialect || regex_abort.is_some() {
+    if qctx.pg_dialect
+        || qctx.clickhouse_dialect
+        || legacy_temporal_eval
+        || regex_abort.is_some()
+    {
         Some(Box::new(EvalContextExtras {
             pg_dialect: qctx.pg_dialect,
             clickhouse_dialect: qctx.clickhouse_dialect,
+            legacy_temporal_eval,
             regex_abort,
             ..EvalContextExtras::default()
         }))
@@ -7890,6 +7896,29 @@ fn execute_statement_inner_body(
                             )?;
                             ctx.comparison_sources = ComparisonSources::default();
                             ctx.comparison_sources.bind_custom(&schema, &actual_name);
+                            let legacy_temporal = legacy_dml_temporal_apply();
+                            if let Some(extras) = ctx.extras.as_deref_mut() {
+                                extras.subscript_column_types = None;
+                                extras.legacy_temporal_eval = legacy_temporal;
+                            } else if legacy_temporal {
+                                ctx.extras = Some(Box::new(EvalContextExtras {
+                                    legacy_temporal_eval: true,
+                                    ..Default::default()
+                                }));
+                            }
+                            if !legacy_temporal {
+                                if custom_map_subscript_binding_skipped() {
+                                    ctx.bind_temporal_subscript_types(&schema, &actual_name);
+                                    if !table.eq_ignore_ascii_case(&actual_name) {
+                                        ctx.bind_temporal_subscript_types(&schema, &table);
+                                    }
+                                } else {
+                                    ctx.bind_subscript_types(&schema, &actual_name);
+                                    if !table.eq_ignore_ascii_case(&actual_name) {
+                                        ctx.bind_subscript_types(&schema, &table);
+                                    }
+                                }
+                            }
                             bind_alter_custom_map_subscripts(
                                 &mut ctx,
                                 &schema,
@@ -7945,6 +7974,29 @@ fn execute_statement_inner_body(
                             )?;
                             ctx.comparison_sources = ComparisonSources::default();
                             ctx.comparison_sources.bind_custom(&schema, &actual_name);
+                            let legacy_temporal = legacy_dml_temporal_apply();
+                            if let Some(extras) = ctx.extras.as_deref_mut() {
+                                extras.subscript_column_types = None;
+                                extras.legacy_temporal_eval = legacy_temporal;
+                            } else if legacy_temporal {
+                                ctx.extras = Some(Box::new(EvalContextExtras {
+                                    legacy_temporal_eval: true,
+                                    ..Default::default()
+                                }));
+                            }
+                            if !legacy_temporal {
+                                if custom_map_subscript_binding_skipped() {
+                                    ctx.bind_temporal_subscript_types(&schema, &actual_name);
+                                    if !table.eq_ignore_ascii_case(&actual_name) {
+                                        ctx.bind_temporal_subscript_types(&schema, &table);
+                                    }
+                                } else {
+                                    ctx.bind_subscript_types(&schema, &actual_name);
+                                    if !table.eq_ignore_ascii_case(&actual_name) {
+                                        ctx.bind_subscript_types(&schema, &table);
+                                    }
+                                }
+                            }
                             bind_alter_custom_map_subscripts(
                                 &mut ctx,
                                 &schema,
@@ -8753,8 +8805,19 @@ fn execute_statement_inner_body(
                 join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                 ..EvalContext::default()
             };
-            if let (Some(actual_name), Some(schema)) = (custom_target.as_deref(), custom_schema.as_ref()) {
+            let legacy_temporal = legacy_dml_temporal_apply();
+            if legacy_temporal {
+                ctx.extras
+                    .get_or_insert_with(Default::default)
+                    .legacy_temporal_eval = true;
+            }
+            if let (Some(actual_name), Some(schema)) =
+                (custom_target.as_deref(), custom_schema.as_ref())
+            {
                 ctx.bind_subscript_types(schema, actual_name);
+                if !legacy_temporal && !table.eq_ignore_ascii_case(actual_name) {
+                    ctx.bind_subscript_types(schema, &table);
+                }
             }
             let outer_target = custom_target.as_deref().unwrap_or(&table);
             if let Some(ref wc) = where_clause {
@@ -8889,8 +8952,19 @@ fn execute_statement_inner_body(
                 join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                 ..EvalContext::default()
             };
-            if let (Some(actual_name), Some(schema)) = (custom_target.as_deref(), custom_schema.as_ref()) {
+            let legacy_temporal = legacy_dml_temporal_apply();
+            if legacy_temporal {
+                ctx.extras
+                    .get_or_insert_with(Default::default)
+                    .legacy_temporal_eval = true;
+            }
+            if let (Some(actual_name), Some(schema)) =
+                (custom_target.as_deref(), custom_schema.as_ref())
+            {
                 ctx.bind_subscript_types(schema, actual_name);
+                if !legacy_temporal && !table.eq_ignore_ascii_case(actual_name) {
+                    ctx.bind_subscript_types(schema, &table);
+                }
             }
             let outer_target = if is_spans {
                 "spans"
@@ -14897,7 +14971,7 @@ impl TupleSubquerySet {
                             && ((!tid_normalized_in_hash
                                 && ctx.normalize_otel_trace_id
                                 && expr_is_trace_id_col(l_e))
-                                || expr_is_timestamp_col(l_e)))
+                                || expr_is_temporal_in_ctx(l_e, ctx)))
                 }
                 JsonValue::Bool(_) => {
                     (rhs_mask & TUPLE_COL_STR) != 0 && extract_attr_key(l_e).is_some()
@@ -14954,6 +15028,9 @@ struct EvalContextExtras {
     /// Declared types for Map/Array columns so subscripts resolve ClickHouse type defaults
     /// even for empty or nested collections (`TRA-231`).
     subscript_column_types: Option<Arc<HashMap<String, CustomColType>>>,
+    /// Preserves pre-level-2 column-name temporal comparison during replicated DML apply
+    /// for entries below [`crate::cluster::apply_level::LEVEL_DATETIME64_DML_INSTANT_COMPARE`].
+    legacy_temporal_eval: bool,
     /// Exact sort-type metadata for columns produced by set operations, subqueries, or wrapper
     /// expressions so ORDER BY preserves numeric ordering without altering `toTypeName`.
     wide_sort_column_types: Option<Arc<HashMap<String, SortExprType>>>,
@@ -15111,6 +15188,24 @@ impl EvalContext {
         }
     }
 
+    fn bind_temporal_subscript_types(&mut self, schema: &CustomTableSchema, qualifier: &str) {
+        let qual_low = qualifier.to_ascii_lowercase();
+        for col in &schema.columns {
+            if !custom_col_type_is_temporal(&col.col_type) {
+                continue;
+            }
+            let extras = self.extras.get_or_insert_with(Default::default);
+            let types = Arc::make_mut(
+                extras
+                    .subscript_column_types
+                    .get_or_insert_with(Default::default),
+            );
+            let name = col.name.to_ascii_lowercase();
+            types.insert(format!("{qual_low}.{name}"), col.col_type.clone());
+            types.entry(name).or_insert_with(|| col.col_type.clone());
+        }
+    }
+
     fn bind_subscript_types_map(
         &mut self,
         col_types: &HashMap<String, CustomColType>,
@@ -15133,6 +15228,32 @@ impl EvalContext {
             }
             types.entry(low).or_insert_with(|| ty.clone());
         }
+    }
+
+    #[inline]
+    fn is_legacy_temporal_eval(&self) -> bool {
+        self.extras
+            .as_deref()
+            .is_some_and(|e| e.legacy_temporal_eval)
+            || legacy_dml_temporal_apply()
+    }
+
+    fn column_custom_type(&self, col: &str) -> Option<&CustomColType> {
+        if self.is_legacy_temporal_eval() {
+            return None;
+        }
+        let types = self
+            .extras
+            .as_deref()
+            .and_then(|e| e.subscript_column_types.as_deref())?;
+        let low = col.to_ascii_lowercase();
+        if let Some(ty) = types.get(&low) {
+            return Some(ty);
+        }
+        if let Some((_, bare)) = low.rsplit_once('.') {
+            return types.get(bare);
+        }
+        None
     }
 
     fn bind_wide_sort_types_map(
@@ -17433,26 +17554,33 @@ fn push_ct_cmp_pred(
             | CustomColType::DateTime64Tz(_, _),
         ) => match val {
             JsonValue::String(s) => {
-                let has_iso_sep =
-                    s.contains('T') || s.contains('t') || s.ends_with('Z') || s.ends_with('z');
-                if !has_iso_sep {
+                if legacy_dml_temporal_apply() {
+                    let has_iso_sep =
+                        s.contains('T') || s.contains('t') || s.ends_with('Z') || s.ends_with('z');
+                    if !has_iso_sep {
+                        push_str(col, op, s.clone(), out);
+                        is_declared
+                    } else {
+                        match op {
+                            BinOp::Ge | BinOp::Gt => {
+                                let norm = s
+                                    .trim_end_matches(['Z', 'z'])
+                                    .replace(['T', 't'], " ");
+                                out.push(CtColPred::GteStr(col, norm));
+                                false
+                            }
+                            BinOp::Le | BinOp::Lt => {
+                                out.push(CtColPred::LteStr(col, s.clone()));
+                                false
+                            }
+                            _ => false,
+                        }
+                    }
+                } else if crate::model::span::parse_timestamp_str_to_ns(s).is_some() {
                     push_str(col, op, s.clone(), out);
                     is_declared
                 } else {
-                    match op {
-                        BinOp::Ge | BinOp::Gt => {
-                            let norm = s
-                                .trim_end_matches(['Z', 'z'])
-                                .replace(['T', 't'], " ");
-                            out.push(CtColPred::GteStr(col, norm));
-                            false
-                        }
-                        BinOp::Le | BinOp::Lt => {
-                            out.push(CtColPred::LteStr(col, s.clone()));
-                            false
-                        }
-                        _ => false,
-                    }
+                    false
                 }
             }
             JsonValue::Int(i) => {
@@ -17479,6 +17607,18 @@ fn push_ct_cmp_pred(
             | CustomColType::Enum16(_),
         ) => match val {
             JsonValue::String(s) => {
+                if !legacy_dml_temporal_apply()
+                    && is_timestamp_col_name(&col)
+                    && (s.contains('T')
+                        || s.contains('t')
+                        || s.ends_with('Z')
+                        || s.ends_with('z')
+                        || s.contains('+')
+                        || s.get(11..).is_some_and(|rest| rest.contains('-')))
+                    && crate::model::span::parse_timestamp_str_to_ns(s).is_some()
+                {
+                    return false;
+                }
                 push_str(col, op, s.clone(), out);
                 is_declared
             }
@@ -17768,6 +17908,12 @@ fn collect_custom_ct_predicates(
                 && let Some((rc, Some(rty), true)) = resolve_custom_pred_col(&raw_r, schema)
                 && let (Some(lf), Some(rf)) = (ct_col_cmp_family(lty), ct_col_cmp_family(rty))
                 && lf == rf
+                && !(lf == 2
+                    && !legacy_dml_temporal_apply()
+                    && (is_timestamp_col_name(&lc)
+                        || is_timestamp_col_name(&rc)
+                        || custom_col_type_is_temporal(lty)
+                        || custom_col_type_is_temporal(rty)))
             {
                 out.push(CtColPred::ColCmp {
                     left_col: lc,
@@ -27600,12 +27746,20 @@ fn cmp_bytes_maybe_ts(a: &[u8], b: &[u8], is_ts: bool) -> Ordering {
         && let (Ok(sa), Ok(sb)) = (std::str::from_utf8(a), std::str::from_utf8(b))
         && looks_like_iso_datetime(sa)
         && looks_like_iso_datetime(sb)
-        && let (Some(na), Some(nb)) = (
-            crate::model::span::parse_timestamp_str_to_ns(sa),
-            crate::model::span::parse_timestamp_str_to_ns(sb),
-        )
     {
-        return na.cmp(&nb);
+        if legacy_dml_temporal_apply() {
+            if let (Some(na), Some(nb)) = (
+                crate::model::span::parse_timestamp_str_to_ns(sa),
+                crate::model::span::parse_timestamp_str_to_ns(sb),
+            ) {
+                return na.cmp(&nb);
+            }
+        } else if let (Some(na), Some(nb)) = (
+            parse_iso_str_to_unix_ns_signed(sa),
+            parse_iso_str_to_unix_ns_signed(sb),
+        ) {
+            return na.cmp(&nb);
+        }
     }
     a.cmp(b)
 }
@@ -30775,19 +30929,19 @@ fn decorrelate_where_subqueries(
                         let cop = VjCmpOp::from_binop(*op)?;
                         match (left.as_ref(), right.as_ref()) {
                             (Expr::Column(lc), Expr::Literal(lit)) => {
-                                let (_, cn, kind, _) = resolve_col(lc)?;
+                                let (_, cn, kind, is_ts) = resolve_col(lc)?;
                                 Some(VjBoolExpr::CmpColLit {
                                     col: add_col(&cn),
                                     op: cop,
-                                    lit: VjLit::for_column(lit, kind, &cn)?,
+                                    lit: VjLit::for_column(lit, kind, is_ts)?,
                                 })
                             }
                             (Expr::Literal(lit), Expr::Column(rc)) => {
-                                let (_, cn, kind, _) = resolve_col(rc)?;
+                                let (_, cn, kind, is_ts) = resolve_col(rc)?;
                                 Some(VjBoolExpr::CmpColLit {
                                     col: add_col(&cn),
                                     op: cop.flip(),
-                                    lit: VjLit::for_column(lit, kind, &cn)?,
+                                    lit: VjLit::for_column(lit, kind, is_ts)?,
                                 })
                             }
                             (Expr::Column(lc), Expr::Column(rc)) => {
@@ -42375,7 +42529,170 @@ fn is_timestamp_col_name(col: &str) -> bool {
 }
 
 #[inline]
-fn expr_is_timestamp_col(expr: &Expr) -> bool {
+fn legacy_dml_temporal_apply() -> bool {
+    crate::storage::custom_tables::legacy_ct_temporal_apply()
+}
+
+static CANONICAL_DT64_NS_TYPE: CustomColType = CustomColType::DateTime64(9);
+
+#[inline]
+fn cast_target_is_datetime_ns(target_type: &str) -> bool {
+    let up = target_type.trim().to_ascii_uppercase();
+    up.starts_with("DATETIME") || up.starts_with("TIMESTAMP")
+}
+
+fn temporal_branches_are_heterogeneous<'a>(
+    iter: impl Iterator<Item = Option<&'a CustomColType>>,
+) -> bool {
+    let mut first: Option<crate::storage::custom_tables::CtTemporalKind> = None;
+    for opt in iter {
+        let Some(ct) = opt else {
+            continue;
+        };
+        let k = crate::storage::custom_tables::CtTemporalKind::from_col_type(ct);
+        if !k.is_temporal() {
+            continue;
+        }
+        match first {
+            None => first = Some(k),
+            Some(prev) if prev != k => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn expr_temporal_type<'a>(expr: &Expr, ctx: &'a EvalContext) -> Option<&'a CustomColType> {
+    if ctx.is_legacy_temporal_eval() {
+        return None;
+    }
+    fn merge_branches<'a>(
+        mut iter: impl Iterator<Item = Option<&'a CustomColType>>,
+    ) -> Option<&'a CustomColType> {
+        let mut chosen: Option<&'a CustomColType> = None;
+        for opt in &mut iter {
+            let Some(ct) = opt else {
+                continue;
+            };
+            match chosen {
+                None => chosen = Some(ct),
+                Some(prev) => {
+                    let k1 = crate::storage::custom_tables::CtTemporalKind::from_col_type(prev);
+                    let k2 = crate::storage::custom_tables::CtTemporalKind::from_col_type(ct);
+                    if k1 != k2 {
+                        return Some(&CANONICAL_DT64_NS_TYPE);
+                    }
+                }
+            }
+        }
+        chosen
+    }
+    match expr {
+        Expr::Column(c) => ctx
+            .column_custom_type(c)
+            .filter(|ct| custom_col_type_is_temporal(ct)),
+        Expr::Cast { target_type, .. } if cast_target_is_datetime_ns(target_type) => {
+            Some(&CANONICAL_DT64_NS_TYPE)
+        }
+        Expr::Function { name, args }
+            if matches!(
+                name.as_str(),
+                "MIN" | "MAX" | "MINORNULL" | "MAXORNULL" | "MINIF" | "MIN_IF" | "MAXIF"
+                    | "MAX_IF" | "ANY" | "ANYHEAVY" | "ANYLAST" | "ANY_LAST"
+            ) =>
+        {
+            args.first().and_then(|a| expr_temporal_type(a, ctx))
+        }
+        Expr::Function { name, args } if matches!(name.as_str(), "COALESCE" | "IFNULL") => {
+            merge_branches(args.iter().map(|a| expr_temporal_type(a, ctx)))
+        }
+        Expr::Function { name, args } if name == "IF" && args.len() >= 3 => {
+            merge_branches([&args[1], &args[2]].into_iter().map(|a| expr_temporal_type(a, ctx)))
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => merge_branches(
+            branches
+                .iter()
+                .map(|(_, e)| expr_temporal_type(e, ctx))
+                .chain(std::iter::once(
+                    else_expr.as_deref().and_then(|e| expr_temporal_type(e, ctx)),
+                )),
+        ),
+        _ => None,
+    }
+}
+
+/// Resolve the winning branch's declared temporal column type on `row` for conditional
+/// expressions (`COALESCE`, `IFNULL`, `IF`, `CASE`) so heterogeneous precisions (e.g.
+/// `COALESCE(d3, d)` where `d3` is `DateTime64(3)` and `d` is `DateTime`) never apply
+/// one branch's scale to another branch's integer epoch value.
+fn expr_effective_temporal_type<'a>(
+    expr: &Expr,
+    row: &RowMap,
+    ctx: &'a EvalContext,
+) -> Option<&'a CustomColType> {
+    if ctx.is_legacy_temporal_eval() {
+        return None;
+    }
+    let merged = expr_temporal_type(expr, ctx)?;
+    match expr {
+        Expr::Function { name, args } if matches!(name.as_str(), "COALESCE" | "IFNULL") => {
+            for a in args {
+                if !matches!(eval_expr(a, row, ctx), JsonValue::Null) {
+                    return expr_effective_temporal_type(a, row, ctx);
+                }
+            }
+            None
+        }
+        Expr::Function { name, args } if name == "IF" && args.len() >= 3 => {
+            let chosen = if eval_bool(&args[0], row, ctx) {
+                &args[1]
+            } else {
+                &args[2]
+            };
+            expr_effective_temporal_type(chosen, row, ctx)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let op_val = operand.as_ref().map(|o| eval_expr(o, row, ctx));
+            for (cond, res) in branches {
+                let matched = match (&op_val, operand.as_deref()) {
+                    (Some(ov), Some(op_expr)) => {
+                        let cv = eval_expr(cond, row, ctx);
+                        val_eq_sql(ov, &cv, op_expr, cond, ctx)
+                    }
+                    _ => eval_bool(cond, row, ctx),
+                };
+                if matched {
+                    return expr_effective_temporal_type(res, row, ctx);
+                }
+            }
+            else_expr
+                .as_deref()
+                .and_then(|e| expr_effective_temporal_type(e, row, ctx))
+        }
+        _ => Some(merged),
+    }
+}
+
+#[inline]
+fn cast_target_is_temporal(target_type: &str) -> bool {
+    let up = target_type.trim().to_ascii_uppercase();
+    up.starts_with("DATETIME")
+        || up.starts_with("TIMESTAMP")
+        || up == "DATE"
+        || up == "DATE32"
+}
+
+#[inline]
+fn legacy_expr_is_timestamp_col(expr: &Expr) -> bool {
     match expr {
         Expr::Column(c) => is_timestamp_col_name(c),
         Expr::Function { name, args }
@@ -42396,10 +42713,336 @@ fn expr_is_timestamp_col(expr: &Expr) -> bool {
                     | "MAX"
             ) =>
         {
-            args.iter().any(expr_is_timestamp_col)
+            args.iter().any(legacy_expr_is_timestamp_col)
         }
-        Expr::Cast { expr, .. } => expr_is_timestamp_col(expr),
+        Expr::Cast { expr, .. } => legacy_expr_is_timestamp_col(expr),
         _ => false,
+    }
+}
+
+#[inline]
+fn expr_is_temporal_in_ctx(expr: &Expr, ctx: &EvalContext) -> bool {
+    if ctx.is_legacy_temporal_eval() {
+        return legacy_expr_is_timestamp_col(expr);
+    }
+    match expr {
+        Expr::Column(c) => match ctx.column_custom_type(c) {
+            Some(ct) => {
+                custom_col_type_is_temporal(ct)
+                    || (matches!(
+                        unwrap_custom_col_type(ct),
+                        CustomColType::Int64
+                            | CustomColType::UInt64
+                            | CustomColType::String
+                            | CustomColType::FixedString(_)
+                    ) && is_timestamp_col_name(c))
+            }
+            None => is_timestamp_col_name(c),
+        },
+        Expr::Function { name, args } => match name.as_str() {
+            "TODATETIME64"
+            | "TODATETIME"
+            | "PARSEDATETIME64BESTEFFORT"
+            | "PARSEDATETIME64BESTEFFORTORNULL"
+            | "PARSEDATETIMEBESTEFFORT"
+            | "PARSEDATETIMEBESTEFFORTORNULL"
+            | "FROMUNIXTIMESTAMP"
+            | "FROMUNIXTIMESTAMP64MILLI"
+            | "FROMUNIXTIMESTAMP64MICRO"
+            | "FROMUNIXTIMESTAMP64NANO"
+            | "NOW"
+            | "NOW64"
+            | "TOSTARTOFHOUR"
+            | "TOSTARTOFDAY"
+            | "TODATE"
+            | "TOSTARTOFMINUTE"
+            | "TOSTARTOFSECOND"
+            | "TOSTARTOFFIVEMINUTES"
+            | "TOSTARTOFTENMINUTES"
+            | "TOSTARTOFFIFTEENMINUTES"
+            | "TOSTARTOFWEEK"
+            | "TOMONDAY"
+            | "TOLASTDAYOFWEEK"
+            | "TOSTARTOFMONTH"
+            | "TOSTARTOFQUARTER"
+            | "TOSTARTOFYEAR"
+            | "TOSTARTOFINTERVAL"
+            | "DATE_TRUNC"
+            | "TIME_BUCKET"
+            | "TIMESTAMP_LIT"
+            | "DATE_LIT" => true,
+            "COALESCE"
+            | "IFNULL"
+            | "MIN"
+            | "MAX"
+            | "MINORNULL"
+            | "MAXORNULL"
+            | "MINIF"
+            | "MIN_IF"
+            | "MAXIF"
+            | "MAX_IF"
+            | "ANY"
+            | "ANYHEAVY"
+            | "ANYLAST"
+            | "ANY_LAST" => args.iter().any(|a| expr_is_temporal_in_ctx(a, ctx)),
+            "IF" if args.len() >= 3 => {
+                expr_is_temporal_in_ctx(&args[1], ctx) || expr_is_temporal_in_ctx(&args[2], ctx)
+            }
+            _ => false,
+        },
+        Expr::Cast { expr, target_type } => {
+            if cast_target_is_temporal(target_type) {
+                true
+            } else {
+                let up = target_type.trim().to_ascii_uppercase();
+                if matches!(up.as_str(), "STRING" | "TEXT" | "VARCHAR" | "CHAR")
+                    || up.starts_with("VARCHAR(")
+                    || up.starts_with("CHAR(")
+                    || up.starts_with("FIXEDSTRING(")
+                {
+                    false
+                } else {
+                    expr_is_temporal_in_ctx(expr, ctx)
+                }
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(_, e)| expr_is_temporal_in_ctx(e, ctx))
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_is_temporal_in_ctx(e, ctx))
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn temporal_value_to_unix_ns_for_col(v: &JsonValue, ct: &CustomColType) -> Option<i64> {
+    let kind = crate::storage::custom_tables::CtTemporalKind::from_col_type(ct);
+    if !kind.is_temporal() {
+        return value_to_unix_ns(v);
+    }
+    match v {
+        JsonValue::Int(i) => kind.i64_to_ns_signed(*i),
+        JsonValue::Float(f) if f.is_finite() => {
+            if let Some(u) = kind.f64_to_ns_u64(*f)
+                && let Ok(i) = i64::try_from(u)
+            {
+                return Some(i);
+            }
+            kind.i64_to_ns_signed(*f as i64)
+        }
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if !t.is_empty()
+                && (t.bytes().all(|b| b.is_ascii_digit())
+                    || (t.starts_with('-')
+                        && t.len() > 1
+                        && t[1..].bytes().all(|b| b.is_ascii_digit())))
+                && let Ok(i) = t.parse::<i64>()
+            {
+                return kind.i64_to_ns_signed(i);
+            }
+            parse_iso_str_to_unix_ns_signed(t)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn temporal_operand_to_unix_ns(
+    val: &JsonValue,
+    own_ty: Option<&CustomColType>,
+    sibling_ty: Option<&CustomColType>,
+    own_raw_ns: bool,
+) -> Option<i64> {
+    if let Some(ct) = own_ty {
+        return temporal_value_to_unix_ns_for_col(val, ct);
+    }
+    if own_raw_ns {
+        return match val {
+            JsonValue::Int(i) => Some(*i),
+            JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
+            JsonValue::String(s) => parse_iso_str_to_unix_ns_signed(s),
+            _ => None,
+        };
+    }
+    match val {
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if !t.is_empty()
+                && (t.bytes().all(|b| b.is_ascii_digit())
+                    || (t.starts_with('-')
+                        && t.len() > 1
+                        && t[1..].bytes().all(|b| b.is_ascii_digit())))
+                && let Ok(i) = t.parse::<i64>()
+            {
+                return match sibling_ty {
+                    Some(ct) => temporal_value_to_unix_ns_for_col(&JsonValue::Int(i), ct),
+                    None => Some(i),
+                };
+            }
+            parse_iso_str_to_unix_ns_signed(t)
+        }
+        JsonValue::Int(_) | JsonValue::Float(_) => match sibling_ty {
+            Some(ct) => temporal_value_to_unix_ns_for_col(val, ct),
+            None => value_to_unix_ns(val),
+        },
+        _ => None,
+    }
+}
+
+#[inline]
+fn compare_sql_exprs(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    left: &Expr,
+    right: &Expr,
+    is_equality: bool,
+    ctx: &EvalContext,
+) -> Option<Ordering> {
+    compare_sql_exprs_in_row(lv, rv, left, right, is_equality, None, ctx)
+}
+
+#[inline]
+fn compare_sql_exprs_in_row(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    left: &Expr,
+    right: &Expr,
+    is_equality: bool,
+    row: Option<&RowMap>,
+    ctx: &EvalContext,
+) -> Option<Ordering> {
+    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+        return None;
+    }
+    let lt_ty = match row {
+        Some(r) => expr_effective_temporal_type(left, r, ctx),
+        None => expr_temporal_type(left, ctx),
+    };
+    let rt_ty = match row {
+        Some(r) => expr_effective_temporal_type(right, r, ctx),
+        None => expr_temporal_type(right, ctx),
+    };
+    let is_ts = lt_ty.is_some()
+        || rt_ty.is_some()
+        || expr_is_temporal_in_ctx(left, ctx)
+        || expr_is_temporal_in_ctx(right, ctx);
+    if is_ts && !ctx.is_legacy_temporal_eval() {
+        if lt_ty.is_some() || rt_ty.is_some() {
+            let l_ns = temporal_operand_to_unix_ns(lv, lt_ty, rt_ty, expr_returns_unix_ns(left));
+            let r_ns = temporal_operand_to_unix_ns(rv, rt_ty, lt_ty, expr_returns_unix_ns(right));
+            if let (Some(na), Some(nb)) = (l_ns, r_ns) {
+                return Some(na.cmp(&nb));
+            }
+        } else if let (JsonValue::String(sa), JsonValue::String(sb)) = (lv, rv)
+            && looks_like_iso_datetime(sa)
+            && looks_like_iso_datetime(sb)
+            && let (Some(na), Some(nb)) = (
+                parse_iso_str_to_unix_ns_signed(sa),
+                parse_iso_str_to_unix_ns_signed(sb),
+            )
+        {
+            return Some(na.cmp(&nb));
+        }
+    }
+    let equality = is_equality.then_some((left, right));
+    compare_sql(lv, rv, is_ts, equality, ctx)
+}
+
+#[inline]
+fn normalize_hetero_temporal_int(
+    win_expr: &Expr,
+    val: &JsonValue,
+    row: &RowMap,
+    ctx: &EvalContext,
+) -> Option<i64> {
+    if matches!(win_expr, Expr::Cast { .. }) {
+        return value_to_unix_ns_auto(val);
+    }
+    let ct = expr_effective_temporal_type(win_expr, row, ctx)?;
+    temporal_value_to_unix_ns_for_col(val, ct)
+}
+
+#[inline]
+fn compare_json_for_expr(a: &JsonValue, b: &JsonValue, expr: &Expr, ctx: &EvalContext) -> Ordering {
+    if ctx.is_legacy_temporal_eval() {
+        return compare_json_total(a, b);
+    }
+    let ty = expr_temporal_type(expr, ctx);
+    let is_ts = ty.is_some() || expr_is_temporal_in_ctx(expr, ctx);
+    if is_ts {
+        let raw_ns = expr_returns_unix_ns(expr);
+        let na = temporal_operand_to_unix_ns(a, ty, ty, raw_ns);
+        let nb = temporal_operand_to_unix_ns(b, ty, ty, raw_ns);
+        return match (na, nb) {
+            (Some(x), Some(y)) => x.cmp(&y).then_with(|| compare_json_total(a, b)),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (None, None) => compare_json_total(a, b),
+        };
+    }
+    compare_json_total(a, b)
+}
+
+#[inline]
+fn compare_json_temporal_tiebreak(a: &JsonValue, b: &JsonValue, desc: bool) -> Ordering {
+    let ord = compare_json_total(a, b);
+    if desc { ord.reverse() } else { ord }
+}
+
+#[inline]
+fn compare_json_ordered_temporal(
+    a: &JsonValue,
+    b: &JsonValue,
+    desc: bool,
+    nulls_first: Option<bool>,
+    is_ts: bool,
+    temporal_ty: Option<&CustomColType>,
+) -> Ordering {
+    if legacy_dml_temporal_apply() || (!is_ts && temporal_ty.is_none()) {
+        return compare_json_ordered(a, b, desc, nulls_first);
+    }
+    match (matches!(a, JsonValue::Null), matches!(b, JsonValue::Null)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => match nulls_first {
+            Some(true) => Ordering::Less,
+            Some(false) => Ordering::Greater,
+            None => {
+                if desc {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+        },
+        (false, true) => match nulls_first {
+            Some(true) => Ordering::Greater,
+            Some(false) => Ordering::Less,
+            None => {
+                if desc {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+        },
+        (false, false) => {
+            let na = temporal_operand_to_unix_ns(a, temporal_ty, temporal_ty, false);
+            let nb = temporal_operand_to_unix_ns(b, temporal_ty, temporal_ty, false);
+            let ord = match (na, nb) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => compare_json_total(a, b),
+            };
+            if desc { ord.reverse() } else { ord }
+        }
     }
 }
 
@@ -42547,9 +43190,16 @@ fn compare_json_with_ts(lv: &JsonValue, rv: &JsonValue, is_ts_col: bool) -> Orde
         (JsonValue::String(sa), JsonValue::String(sb))
             if is_ts_col && looks_like_iso_datetime(sa) && looks_like_iso_datetime(sb) =>
         {
-            if let (Some(na), Some(nb)) = (
-                crate::model::span::parse_timestamp_str_to_ns(sa),
-                crate::model::span::parse_timestamp_str_to_ns(sb),
+            if legacy_dml_temporal_apply() {
+                if let (Some(na), Some(nb)) = (
+                    crate::model::span::parse_timestamp_str_to_ns(sa),
+                    crate::model::span::parse_timestamp_str_to_ns(sb),
+                ) {
+                    return na.cmp(&nb);
+                }
+            } else if let (Some(na), Some(nb)) = (
+                parse_iso_str_to_unix_ns_signed(sa),
+                parse_iso_str_to_unix_ns_signed(sb),
             ) {
                 return na.cmp(&nb);
             }
@@ -42693,9 +43343,7 @@ fn sql_eq_3vl(
         let text = if *b { "true" } else { "false" };
         return Some(s.eq_ignore_ascii_case(text));
     }
-    let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
-        && (expr_is_timestamp_col(lhs_expr) || expr_is_timestamp_col(rhs_expr));
-    let ord = compare_sql(lv, rv, is_ts, Some((lhs_expr, rhs_expr)), ctx)?;
+    let ord = compare_sql_exprs(lv, rv, lhs_expr, rhs_expr, true, ctx)?;
     Some(ord == Ordering::Equal)
 }
 
@@ -42963,17 +43611,37 @@ fn eval_literal_list(
         return JsonValue::Null;
     }
     let is_tid = ctx.normalize_otel_trace_id && expr_is_trace_id_col(lhs);
+    let lhs_ty = expr_temporal_type(lhs, ctx);
+    let lhs_is_ts = lhs_ty.is_some() || expr_is_temporal_in_ctx(lhs, ctx);
+    let lhs_raw_ns = expr_returns_unix_ns(lhs);
+    let lhs_ns = if lhs_is_ts && !ctx.is_legacy_temporal_eval() {
+        temporal_operand_to_unix_ns(value, lhs_ty, lhs_ty, lhs_raw_ns)
+    } else {
+        None
+    };
     let mut has_null = false;
     for item in list {
-        let hit = match (value, item) {
-            (_, Literal::Null) => {
-                has_null = true;
+        if matches!(item, Literal::Null) {
+            has_null = true;
+            continue;
+        }
+        if lhs_is_ts
+            && let Some(l_ns) = lhs_ns
+        {
+            let item_v = ast_literal_to_json(item);
+            if let Some(r_ns) = temporal_operand_to_unix_ns(&item_v, None, lhs_ty, false) {
+                if l_ns == r_ns {
+                    return JsonValue::Bool(!negated);
+                }
                 continue;
             }
+        }
+        let hit = match (value, item) {
+            (_, Literal::Null) => unreachable!(),
             (JsonValue::Int(a), Literal::Int(b)) => a == b,
             (JsonValue::String(a), Literal::Str(b)) if !is_tid => a == b,
             (JsonValue::Int(_) | JsonValue::Float(_), Literal::Str(s)) => {
-                let Some(ord) = compare_number_text(value, s, expr_is_timestamp_col(lhs)) else {
+                let Some(ord) = compare_number_text(value, s, lhs_is_ts) else {
                     if dynamic_operand(lhs, &ctx.comparison_sources) {
                         continue;
                     }
@@ -42985,7 +43653,7 @@ fn eval_literal_list(
             (JsonValue::String(s), Literal::Int(_) | Literal::Float(_))
                 if dynamic_operand(lhs, &ctx.comparison_sources) =>
             {
-                compare_number_text(&ast_literal_to_json(item), s, expr_is_timestamp_col(lhs))
+                compare_number_text(&ast_literal_to_json(item), s, lhs_is_ts)
                     .is_some_and(|ord| ord == Ordering::Equal)
             }
             (JsonValue::String(_), Literal::Str(_)) => {
@@ -43024,16 +43692,31 @@ pub(crate) fn outside_attribute_range(
     attribute && value.as_str().is_none_or(|s| parse_comparison_number(s).is_none())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_between(
     value: &JsonValue,
     low: &JsonValue,
     high: &JsonValue,
-    is_ts: bool,
+    expr: &Expr,
+    low_expr: &Expr,
+    high_expr: &Expr,
     negated: bool,
     ctx: &EvalContext,
 ) -> JsonValue {
-    let ge = compare_sql(value, low, is_ts, None, ctx).map(|ord| ord != Ordering::Less);
-    let le = compare_sql(value, high, is_ts, None, ctx).map(|ord| ord != Ordering::Greater);
+    let (ge, le) = if ctx.is_legacy_temporal_eval() {
+        let is_ts = legacy_expr_is_timestamp_col(expr);
+        (
+            compare_sql(value, low, is_ts, None, ctx).map(|ord| ord != Ordering::Less),
+            compare_sql(value, high, is_ts, None, ctx).map(|ord| ord != Ordering::Greater),
+        )
+    } else {
+        (
+            compare_sql_exprs(value, low, expr, low_expr, false, ctx)
+                .map(|ord| ord != Ordering::Less),
+            compare_sql_exprs(value, high, expr, high_expr, false, ctx)
+                .map(|ord| ord != Ordering::Greater),
+        )
+    };
     match (ge, le) {
         (Some(false), _) | (_, Some(false)) => JsonValue::Bool(negated),
         (Some(true), Some(true)) => JsonValue::Bool(!negated),
@@ -43510,11 +44193,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 {
                     return JsonValue::Null;
                 }
-                let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
-                    && (expr_is_timestamp_col(left) || expr_is_timestamp_col(right));
-                let equality = matches!(op, BinOp::Eq | BinOp::Neq)
-                    .then_some((left.as_ref(), right.as_ref()));
-                let Some(ord) = compare_sql(&lv, &rv, is_ts, equality, ctx) else {
+                let Some(ord) = compare_sql_exprs_in_row(
+                    &lv,
+                    &rv,
+                    left,
+                    right,
+                    matches!(op, BinOp::Eq | BinOp::Neq),
+                    Some(row),
+                    ctx,
+                ) else {
                     return JsonValue::Null;
                 };
                 let b = match op {
@@ -43541,34 +44228,55 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             let lo = eval_expr(low, row, ctx);
             let hi = eval_expr(high, row, ctx);
-            eval_between(&v, &lo, &hi, expr_is_timestamp_col(expr), *negated, ctx)
+            eval_between(&v, &lo, &hi, expr, low, high, *negated, ctx)
         }
         Expr::Case {
             operand,
             branches,
             else_expr,
         } => {
+            let mut chosen: Option<(&Expr, JsonValue)> = None;
             if let Some(op_expr) = operand {
                 let op_val = eval_expr(op_expr, row, ctx);
                 if !matches!(op_val, JsonValue::Null) {
                     for (when_expr, then_expr) in branches {
                         let w_val = eval_expr(when_expr, row, ctx);
                         if !matches!(w_val, JsonValue::Null) && val_eq_sql(&op_val, &w_val, op_expr, when_expr, ctx) {
-                            return eval_expr(then_expr, row, ctx);
+                            chosen = Some((then_expr, eval_expr(then_expr, row, ctx)));
+                            break;
                         }
                     }
                 }
             } else {
                 for (cond, val) in branches {
                     if eval_bool(cond, row, ctx) {
-                        return eval_expr(val, row, ctx);
+                        chosen = Some((val, eval_expr(val, row, ctx)));
+                        break;
                     }
                 }
             }
-            else_expr
-                .as_deref()
-                .map(|e| eval_expr(e, row, ctx))
-                .unwrap_or(JsonValue::Null)
+            let (win_expr, val) = match chosen {
+                Some(pair) => pair,
+                None => match else_expr.as_deref() {
+                    Some(e) => (e, eval_expr(e, row, ctx)),
+                    None => return JsonValue::Null,
+                },
+            };
+            if !ctx.is_legacy_temporal_eval()
+                && matches!(val, JsonValue::Int(_))
+                && temporal_branches_are_heterogeneous(
+                    branches
+                        .iter()
+                        .map(|(_, e)| expr_temporal_type(e, ctx))
+                        .chain(std::iter::once(
+                            else_expr.as_deref().and_then(|e| expr_temporal_type(e, ctx)),
+                        )),
+                )
+                && let Some(ns) = normalize_hetero_temporal_int(win_expr, &val, row, ctx)
+            {
+                return JsonValue::Int(ns);
+            }
+            val
         }
         Expr::UnaryNeg(inner) => match eval_expr(inner, row, ctx) {
             JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
@@ -43576,7 +44284,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             _ => JsonValue::Null,
         },
         Expr::Cast { expr, target_type } => {
-            let v = eval_expr(expr, row, ctx);
+            let mut v = eval_expr(expr, row, ctx);
+            if !ctx.is_legacy_temporal_eval()
+                && cast_target_is_temporal(target_type)
+                && matches!(v, JsonValue::Int(_))
+                && let Some(src_ct) = expr_effective_temporal_type(expr, row, ctx)
+                && let Some(ns) = temporal_value_to_unix_ns_for_col(&v, src_ct)
+            {
+                v = JsonValue::Int(ns);
+            }
             match eval_cast_value(v, target_type) {
                 Ok(out) => out,
                 Err(err) => {
@@ -43841,12 +44557,19 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Null;
                     }
                 };
-                let ts = match eval_expr(&args[1], row, ctx).as_i64() {
-                    Some(v) => v,
-                    None => return JsonValue::Null,
-                };
                 let bucket_ns = bucket_ms.saturating_mul(1_000_000);
-                JsonValue::Int((ts / bucket_ns) * bucket_ns)
+                if ctx.is_legacy_temporal_eval() {
+                    let ts = match eval_expr(&args[1], row, ctx).as_i64() {
+                        Some(v) => v,
+                        None => return JsonValue::Null,
+                    };
+                    JsonValue::Int((ts / bucket_ns) * bucket_ns)
+                } else {
+                    let Some(ts) = eval_expr_to_unix_ns_typed(&args[1], row, ctx) else {
+                        return JsonValue::Null;
+                    };
+                    JsonValue::Int(ts.div_euclid(bucket_ns).saturating_mul(bucket_ns))
+                }
             }
             "DATE_TRUNC" => {
                 // Calendar-exact DATE_TRUNC across year, quarter, month, week (Monday), day,
@@ -43961,15 +44684,25 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(dv, JsonValue::Null) {
                     return JsonValue::Null;
                 }
+                let dv_ty = expr_effective_temporal_type(&args[2], row, ctx);
                 match dv {
-                    JsonValue::Int(ts_ns) => iv
-                        .apply_to_ts_ns(ts_ns)
-                        .map(JsonValue::Int)
-                        .unwrap_or(JsonValue::Null),
+                    JsonValue::Int(raw_i) => {
+                        let ts_ns = match dv_ty {
+                            Some(ct) => temporal_value_to_unix_ns_for_col(&JsonValue::Int(raw_i), ct)
+                                .unwrap_or(raw_i),
+                            None => raw_i,
+                        };
+                        iv.apply_to_ts_ns(ts_ns)
+                            .map(JsonValue::Int)
+                            .unwrap_or(JsonValue::Null)
+                    }
                     JsonValue::String(ref s) => {
                         if let Some(exact) = iv.apply_to_date_str(s) {
                             JsonValue::String(exact)
-                        } else if let Some(ts_ns) = value_to_unix_ns(&dv) {
+                        } else if let Some(ts_ns) = match dv_ty {
+                            Some(ct) => temporal_value_to_unix_ns_for_col(&dv, ct),
+                            None => value_to_unix_ns(&dv),
+                        } {
                             iv.apply_to_ts_ns(ts_ns)
                                 .map(|ns| JsonValue::String(format_ts_ns_iso_datetime(ns)))
                                 .unwrap_or(JsonValue::Null)
@@ -44162,42 +44895,42 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             "TOSTARTOFSECOND" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| JsonValue::Int(trunc_ns_fixed(ts, 1_000_000_000)))
                 .unwrap_or(JsonValue::Null),
             "TOSTARTOFMINUTE" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| JsonValue::Int(trunc_ns_fixed(ts, 60_000_000_000)))
                 .unwrap_or(JsonValue::Null),
             "TOSTARTOFFIVEMINUTES" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| JsonValue::Int(trunc_ns_fixed(ts, 300_000_000_000)))
                 .unwrap_or(JsonValue::Null),
             "TOSTARTOFTENMINUTES" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| JsonValue::Int(trunc_ns_fixed(ts, 600_000_000_000)))
                 .unwrap_or(JsonValue::Null),
             "TOSTARTOFFIFTEENMINUTES" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| JsonValue::Int(trunc_ns_fixed(ts, 900_000_000_000)))
                 .unwrap_or(JsonValue::Null),
             "TOSTARTOFHOUR" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| JsonValue::Int(trunc_ns_fixed(ts, 3_600_000_000_000)))
                 .unwrap_or(JsonValue::Null),
             "TOSTARTOFDAY" | "TODATE" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| JsonValue::Int(trunc_ns_fixed(ts, 86_400_000_000_000)))
                 .unwrap_or(JsonValue::Null),
             "TOMONDAY" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| {
                     let days = ts.div_euclid(86_400_000_000_000);
                     // 1970-01-01 was Thursday (offset 3 from Monday)
@@ -44214,7 +44947,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     }
                 };
                 args.first()
-                    .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                    .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                     .map(|ts| {
                         let ns = if monday_start {
                             let days = ts.div_euclid(86_400_000_000_000);
@@ -44236,7 +44969,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     }
                 };
                 args.first()
-                    .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                    .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                     .map(|ts| {
                         let days = ts.div_euclid(86_400_000_000_000);
                         // 1970-01-01 was Thursday (offset 3 from Monday, offset 4 from Sunday)
@@ -44272,7 +45005,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 .unwrap_or(JsonValue::Null),
             "TOSTARTOFMONTH" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| {
                     let days = ts.div_euclid(86_400_000_000_000);
                     let (y, m, _) = civil_from_days(days);
@@ -44281,7 +45014,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 .unwrap_or(JsonValue::Null),
             "TORELATIVEDAYNUM" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| JsonValue::Int(ts.div_euclid(86_400_000_000_000)))
                 .unwrap_or(JsonValue::Null),
             "TODAY" => {
@@ -44305,11 +45038,25 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let nb = eval_expr(&args[3], row, ctx).as_i64().unwrap_or(10).clamp(1, 10_000);
                 JsonValue::Int(compute_width_bucket(v, lo, hi, nb))
             }
-            "COALESCE" | "IFNULL" => args
-                .iter()
-                .map(|a| eval_expr(a, row, ctx))
-                .find(|v| !matches!(v, JsonValue::Null))
-                .unwrap_or(JsonValue::Null),
+            "COALESCE" | "IFNULL" => {
+                let Some((win_arg, val)) = args
+                    .iter()
+                    .map(|a| (a, eval_expr(a, row, ctx)))
+                    .find(|(_, v)| !matches!(v, JsonValue::Null))
+                else {
+                    return JsonValue::Null;
+                };
+                if !ctx.is_legacy_temporal_eval()
+                    && matches!(val, JsonValue::Int(_))
+                    && temporal_branches_are_heterogeneous(
+                        args.iter().map(|a| expr_temporal_type(a, ctx)),
+                    )
+                    && let Some(ns) = normalize_hetero_temporal_int(win_arg, &val, row, ctx)
+                {
+                    return JsonValue::Int(ns);
+                }
+                val
+            }
             "NULLIF" => {
                 if args.len() < 2 {
                     return JsonValue::Null;
@@ -44326,11 +45073,22 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 3 {
                     return JsonValue::Null;
                 }
-                if eval_bool(&args[0], row, ctx) {
-                    eval_expr(&args[1], row, ctx)
+                let chosen = if eval_bool(&args[0], row, ctx) {
+                    &args[1]
                 } else {
-                    eval_expr(&args[2], row, ctx)
+                    &args[2]
+                };
+                let val = eval_expr(chosen, row, ctx);
+                if !ctx.is_legacy_temporal_eval()
+                    && matches!(val, JsonValue::Int(_))
+                    && temporal_branches_are_heterogeneous(
+                        [&args[1], &args[2]].into_iter().map(|a| expr_temporal_type(a, ctx)),
+                    )
+                    && let Some(ns) = normalize_hetero_temporal_int(chosen, &val, row, ctx)
+                {
+                    return JsonValue::Int(ns);
                 }
+                val
             }
             "MULTIIF" => {
                 if args.len() < 3 || args.len() % 2 == 0 {
@@ -44612,17 +45370,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let unit_v = eval_expr(&args[0], row, ctx);
-                let start_v = eval_expr(&args[1], row, ctx);
-                let end_v = eval_expr(&args[2], row, ctx);
-                if matches!(unit_v, JsonValue::Null)
-                    || matches!(start_v, JsonValue::Null)
-                    || matches!(end_v, JsonValue::Null)
-                {
+                if matches!(unit_v, JsonValue::Null) {
                     return JsonValue::Null;
                 }
-                let (Some(s_ns), Some(e_ns)) =
-                    (value_to_unix_ns(&start_v), value_to_unix_ns(&end_v))
-                else {
+                let (Some(s_ns), Some(e_ns)) = (
+                    eval_expr_to_unix_ns_typed(&args[1], row, ctx),
+                    eval_expr_to_unix_ns_typed(&args[2], row, ctx),
+                ) else {
                     return JsonValue::Null;
                 };
                 match date_diff_by_unit_checked(&format_cell(&unit_v), s_ns, e_ns) {
@@ -44635,23 +45389,41 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             "TOUNIXTIMESTAMP64MICRO" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
-                .map(|ns| JsonValue::Int(ns / 1_000))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
+                .map(|ns| {
+                    JsonValue::Int(if ctx.is_legacy_temporal_eval() {
+                        ns / 1_000
+                    } else {
+                        ns.div_euclid(1_000)
+                    })
+                })
                 .unwrap_or(JsonValue::Null),
             "TOUNIXTIMESTAMP64MILLI" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
-                .map(|ns| JsonValue::Int(ns / 1_000_000))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
+                .map(|ns| {
+                    JsonValue::Int(if ctx.is_legacy_temporal_eval() {
+                        ns / 1_000_000
+                    } else {
+                        ns.div_euclid(1_000_000)
+                    })
+                })
                 .unwrap_or(JsonValue::Null),
             "TOUNIXTIMESTAMP64NANO" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(JsonValue::Int)
                 .unwrap_or(JsonValue::Null),
             "TOUNIXTIMESTAMP" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
-                .map(|ns| JsonValue::Int(ns / 1_000_000_000))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
+                .map(|ns| {
+                    JsonValue::Int(if ctx.is_legacy_temporal_eval() {
+                        ns / 1_000_000_000
+                    } else {
+                        ns.div_euclid(1_000_000_000)
+                    })
+                })
                 .unwrap_or(JsonValue::Null),
             "JSONHAS" => {
                 if args.len() < 2 {
@@ -45740,7 +46512,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }
-                let Some(ts_ns) = value_to_unix_ns(&eval_expr(&args[0], row, ctx)) else {
+                let Some(ts_ns) = eval_expr_to_unix_ns_typed(&args[0], row, ctx) else {
                     return JsonValue::Null;
                 };
                 if let Expr::Function {
@@ -45800,17 +46572,41 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let v = eval_expr(a, row, ctx);
-                let ns_opt = match &v {
-                    JsonValue::Null => None,
-                    JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
-                    JsonValue::Float(f) if f.is_finite() => {
-                        if f.abs() < 1e11 {
-                            Some((*f * 1e9) as i64)
-                        } else {
-                            Some(*f as i64)
-                        }
+                let ns_opt = if let Some(ct) = expr_effective_temporal_type(a, row, ctx) {
+                    temporal_value_to_unix_ns_for_col(&v, ct)
+                } else if !ctx.is_legacy_temporal_eval() && expr_returns_unix_ns(a) {
+                    match &v {
+                        JsonValue::Int(i) => Some(*i),
+                        JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
+                        _ => value_to_unix_ns(&v),
                     }
-                    _ => value_to_unix_ns(&v).map(normalize_epoch_to_ns),
+                } else {
+                    match &v {
+                        JsonValue::Null => None,
+                        JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
+                        JsonValue::Float(f) if f.is_finite() => {
+                            if f.abs() < 1e11 {
+                                Some((*f * 1e9) as i64)
+                            } else {
+                                Some(*f as i64)
+                            }
+                        }
+                        JsonValue::String(s) if !ctx.is_legacy_temporal_eval() => {
+                            let t = s.trim();
+                            if !t.is_empty()
+                                && (t.bytes().all(|b| b.is_ascii_digit())
+                                    || (t.starts_with('-')
+                                        && t.len() > 1
+                                        && t[1..].bytes().all(|b| b.is_ascii_digit())))
+                                && let Ok(i) = t.parse::<i64>()
+                            {
+                                Some(normalize_epoch_to_ns(i))
+                            } else {
+                                parse_iso_str_to_unix_ns_signed(t)
+                            }
+                        }
+                        _ => value_to_unix_ns(&v).map(normalize_epoch_to_ns),
+                    }
                 };
                 match ns_opt {
                     Some(ns) => {
@@ -45836,7 +46632,40 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let v = eval_expr(a, row, ctx);
-                let Some(ns) = value_to_unix_ns(&v).map(normalize_epoch_to_ns) else {
+                let ns_opt = if ctx.is_legacy_temporal_eval() {
+                    value_to_unix_ns(&v).map(normalize_epoch_to_ns)
+                } else if let Some(ct) = expr_effective_temporal_type(a, row, ctx) {
+                    temporal_value_to_unix_ns_for_col(&v, ct)
+                } else if expr_returns_unix_ns(a) {
+                    match &v {
+                        JsonValue::Int(i) => Some(*i),
+                        JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
+                        _ => value_to_unix_ns(&v),
+                    }
+                } else {
+                    match &v {
+                        JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
+                        JsonValue::Float(f) if f.is_finite() => {
+                            Some(normalize_epoch_to_ns(*f as i64))
+                        }
+                        JsonValue::String(s) => {
+                            let t = s.trim();
+                            if !t.is_empty()
+                                && (t.bytes().all(|b| b.is_ascii_digit())
+                                    || (t.starts_with('-')
+                                        && t.len() > 1
+                                        && t[1..].bytes().all(|b| b.is_ascii_digit())))
+                                && let Ok(i) = t.parse::<i64>()
+                            {
+                                Some(normalize_epoch_to_ns(i))
+                            } else {
+                                parse_iso_str_to_unix_ns_signed(t)
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(ns) = ns_opt else {
                     return JsonValue::Null;
                 };
                 let prec = args
@@ -46760,7 +47589,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }
-                let Some(ts_ns) = value_to_unix_ns(&eval_expr(&args[0], row, ctx)) else {
+                let Some(ts_ns) = eval_expr_to_unix_ns_typed(&args[0], row, ctx) else {
                     return JsonValue::Null;
                 };
                 let fmt = format_cell(&eval_expr(&args[1], row, ctx));
@@ -46771,7 +47600,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }
-                let Some(ts_ns) = value_to_unix_ns(&eval_expr(&args[0], row, ctx)) else {
+                let Some(ts_ns) = eval_expr_to_unix_ns_typed(&args[0], row, ctx) else {
                     return JsonValue::Null;
                 };
                 let Some(delta) = parse_json_to_i64(&eval_expr(&args[1], row, ctx)) else {
@@ -46803,7 +47632,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }
-                let Some(ts_ns) = value_to_unix_ns(&eval_expr(&args[0], row, ctx)) else {
+                let Some(ts_ns) = eval_expr_to_unix_ns_typed(&args[0], row, ctx) else {
                     return JsonValue::Null;
                 };
                 let Some(delta) = parse_json_to_i64(&eval_expr(&args[1], row, ctx)) else {
@@ -47484,7 +48313,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 .unwrap_or(JsonValue::Int(0)),
             "TOYYYYMM" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| {
                     let (y, m, _) = civil_from_days(ts.div_euclid(86_400_000_000_000));
                     JsonValue::Int(y * 100 + m as i64)
@@ -47492,7 +48321,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 .unwrap_or(JsonValue::Null),
             "TOYYYYMMDD" => args
                 .first()
-                .and_then(|a| value_to_unix_ns(&eval_expr(a, row, ctx)))
+                .and_then(|a| eval_expr_to_unix_ns_typed(a, row, ctx))
                 .map(|ts| {
                     let (y, m, d) = civil_from_days(ts.div_euclid(86_400_000_000_000));
                     JsonValue::Int(y * 10000 + (m as i64) * 100 + d as i64)
@@ -48057,6 +48886,12 @@ fn try_eval_date_interval_binary(
     };
 
     let dv = eval_expr(date_expr, row, ctx);
+    let dv = match (&dv, expr_effective_temporal_type(date_expr, row, ctx)) {
+        (JsonValue::Int(_), Some(ct)) => temporal_value_to_unix_ns_for_col(&dv, ct)
+            .map(JsonValue::Int)
+            .unwrap_or(dv),
+        _ => dv,
+    };
     apply_calendar_interval(signed_iv, &dv)
 }
 
@@ -50920,6 +51755,154 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+/// Parse an ISO-8601 / RFC 3339 / ClickHouse date or datetime string into signed Unix epoch
+/// nanoseconds (supporting pre-1970 dates, `Z`, `±HH:MM`, `±HHMM`, `±HH`, and basic ISO).
+pub(crate) fn parse_iso_str_to_unix_ns_signed(raw: &str) -> Option<i64> {
+    parse_iso_str_to_unix_ns_signed_inner(raw, legacy_dml_temporal_apply())
+}
+
+/// Level-2 variant of [`parse_iso_str_to_unix_ns_signed`] independent of the caller's current
+/// apply-level scope (used when validating whether a string temporal block can safely carry
+/// `TemporalZmMode::CanonicalNs` bounds for level-2 pruning).
+pub(crate) fn parse_iso_str_to_unix_ns_signed_v2(raw: &str) -> Option<i64> {
+    parse_iso_str_to_unix_ns_signed_inner(raw, false)
+}
+
+fn parse_iso_str_to_unix_ns_signed_inner(raw: &str, legacy: bool) -> Option<i64> {
+    let t = raw.trim();
+    if t.len() < 10 || !t.is_ascii() {
+        return None;
+    }
+    let extended;
+    let t = if !legacy
+        && t.len() >= 15
+        && matches!(t.as_bytes()[8], b'T' | b't')
+        && t[..8].bytes().all(|b| b.is_ascii_digit())
+        && t[9..15].bytes().all(|b| b.is_ascii_digit())
+    {
+        extended = format!(
+            "{}-{}-{}T{}:{}:{}",
+            &t[..4],
+            &t[4..6],
+            &t[6..8],
+            &t[9..11],
+            &t[11..13],
+            &t[13..]
+        );
+        extended.as_str()
+    } else {
+        t
+    };
+    let bytes = t.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let y: i64 = t[0..4].parse().ok()?;
+    let mo: u32 = t[5..7].parse().ok()?;
+    let d: u32 = t[8..10].parse().ok()?;
+    let max_day = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if d < 1 || d > max_day {
+        return None;
+    }
+    let mut h: i64 = 0;
+    let mut mi: i64 = 0;
+    let mut sec: i64 = 0;
+    let mut frac_ns: i64 = 0;
+    let mut tz_offset_sec: i64 = 0;
+    let mut extra_leap_ns: i64 = 0;
+    if t.len() > 10 {
+        if bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ' {
+            return None;
+        }
+        let rest = &t[11..];
+        if rest.len() < 8 || rest.as_bytes()[2] != b':' || rest.as_bytes()[5] != b':' {
+            return None;
+        }
+        h = rest[0..2].parse().ok()?;
+        mi = rest[3..5].parse().ok()?;
+        sec = rest[6..8].parse().ok()?;
+        let max_sec = if legacy { 59 } else { 60 };
+        if !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=max_sec).contains(&sec) {
+            return None;
+        }
+        if sec == 60 {
+            sec = 59;
+            extra_leap_ns = 1_000_000_000;
+        }
+        let mut tail = &rest[8..];
+        if let Some(after_dot) = tail.strip_prefix('.') {
+            let frac_len = after_dot
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if frac_len == 0 {
+                return None;
+            }
+            let frac_str = &after_dot[..frac_len];
+            let mut scale = 100_000_000i64;
+            for b in frac_str.bytes().take(9) {
+                frac_ns += ((b - b'0') as i64) * scale;
+                scale /= 10;
+            }
+            tail = &after_dot[frac_len..];
+        }
+        let mut tail = if legacy { tail } else { tail.trim() };
+        if !tail.is_empty() && !tail.eq_ignore_ascii_case("Z") {
+            let sign = if let Some(s) = tail.strip_prefix('+') {
+                tail = s;
+                1i64
+            } else {
+                tail = tail.strip_prefix('-')?;
+                -1i64
+            };
+            let (hh, mm) = if let Some((hh, mm)) = tail.split_once(':') {
+                (hh, mm)
+            } else if tail.len() == 4 {
+                (&tail[0..2], &tail[2..4])
+            } else if !legacy && tail.len() == 2 {
+                (tail, "00")
+            } else {
+                return None;
+            };
+            if hh.len() != 2
+                || mm.len() != 2
+                || !hh.bytes().all(|b| b.is_ascii_digit())
+                || !mm.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let tzh: i64 = hh.parse().ok()?;
+            let tzm: i64 = mm.parse().ok()?;
+            if !(0..=23).contains(&tzh) || !(0..=59).contains(&tzm) {
+                return None;
+            }
+            tz_offset_sec = sign * (tzh * 3600 + tzm * 60);
+        }
+    }
+    let days = days_from_civil(y, mo, d);
+    let total_secs = days
+        .saturating_mul(86_400)
+        .saturating_add(h * 3600 + mi * 60 + sec)
+        .saturating_sub(tz_offset_sec);
+    Some(
+        total_secs
+            .saturating_mul(1_000_000_000)
+            .saturating_add(frac_ns)
+            .saturating_add(extra_leap_ns),
+    )
+}
+
 /// Parse an integer nanosecond timestamp or ISO-8601 string (`YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z]`) to epoch nanos.
 fn value_to_unix_ns(v: &JsonValue) -> Option<i64> {
     match v {
@@ -50930,108 +51913,7 @@ fn value_to_unix_ns(v: &JsonValue) -> Option<i64> {
             if let Ok(i) = t.parse::<i64>() {
                 return Some(i);
             }
-            // ISO-8601 date / datetime parser: YYYY-MM-DD([T ]HH:MM:SS(.frac)?)?(Z|+-HH:MM)?
-            if t.len() < 10 || !t.is_ascii() {
-                return None;
-            }
-            let bytes = t.as_bytes();
-            if bytes[4] != b'-' || bytes[7] != b'-' {
-                return None;
-            }
-            let y: i64 = t[0..4].parse().ok()?;
-            let mo: u32 = t[5..7].parse().ok()?;
-            let d: u32 = t[8..10].parse().ok()?;
-            let max_day = match mo {
-                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-                4 | 6 | 9 | 11 => 30,
-                2 => {
-                    if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
-                        29
-                    } else {
-                        28
-                    }
-                }
-                _ => return None,
-            };
-            if d < 1 || d > max_day {
-                return None;
-            }
-            let mut h: i64 = 0;
-            let mut mi: i64 = 0;
-            let mut sec: i64 = 0;
-            let mut frac_ns: i64 = 0;
-            let mut tz_offset_sec: i64 = 0;
-            if t.len() > 10 {
-                if bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ' {
-                    return None;
-                }
-                let rest = &t[11..];
-                if rest.len() < 8 || rest.as_bytes()[2] != b':' || rest.as_bytes()[5] != b':' {
-                    return None;
-                }
-                h = rest[0..2].parse().ok()?;
-                mi = rest[3..5].parse().ok()?;
-                sec = rest[6..8].parse().ok()?;
-                if !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=59).contains(&sec) {
-                    return None;
-                }
-                let mut tail = &rest[8..];
-                if let Some(after_dot) = tail.strip_prefix('.') {
-                    let frac_len = after_dot
-                        .bytes()
-                        .take_while(|b| b.is_ascii_digit())
-                        .count();
-                    if frac_len == 0 {
-                        return None;
-                    }
-                    let frac_str = &after_dot[..frac_len];
-                    let mut scale = 100_000_000i64;
-                    for b in frac_str.bytes().take(9) {
-                        frac_ns += ((b - b'0') as i64) * scale;
-                        scale /= 10;
-                    }
-                    tail = &after_dot[frac_len..];
-                }
-                if !tail.is_empty() && !tail.eq_ignore_ascii_case("Z") {
-                    let sign = if let Some(s) = tail.strip_prefix('+') {
-                        tail = s;
-                        1i64
-                    } else {
-                        tail = tail.strip_prefix('-')?;
-                        -1i64
-                    };
-                    let (hh, mm) = if let Some((hh, mm)) = tail.split_once(':') {
-                        (hh, mm)
-                    } else if tail.len() == 4 {
-                        (&tail[0..2], &tail[2..4])
-                    } else {
-                        return None;
-                    };
-                    if hh.len() != 2
-                        || mm.len() != 2
-                        || !hh.bytes().all(|b| b.is_ascii_digit())
-                        || !mm.bytes().all(|b| b.is_ascii_digit())
-                    {
-                        return None;
-                    }
-                    let tzh: i64 = hh.parse().ok()?;
-                    let tzm: i64 = mm.parse().ok()?;
-                    if !(0..=23).contains(&tzh) || !(0..=59).contains(&tzm) {
-                        return None;
-                    }
-                    tz_offset_sec = sign * (tzh * 3600 + tzm * 60);
-                }
-            }
-            let days = days_from_civil(y, mo, d);
-            let total_secs = days
-                .saturating_mul(86_400)
-                .saturating_add(h * 3600 + mi * 60 + sec)
-                .saturating_sub(tz_offset_sec);
-            Some(
-                total_secs
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(frac_ns),
-            )
+            parse_iso_str_to_unix_ns_signed(t)
         }
         _ => None,
     }
@@ -51222,7 +52104,10 @@ fn norm_f64(v: f64) -> f64 {
 
 #[inline]
 fn val_eq_sql(a: &JsonValue, b: &JsonValue, lhs: &Expr, rhs: &Expr, ctx: &EvalContext) -> bool {
-    compare_sql(a, b, false, Some((lhs, rhs)), ctx) == Some(Ordering::Equal)
+    if ctx.is_legacy_temporal_eval() {
+        return compare_sql(a, b, false, Some((lhs, rhs)), ctx) == Some(Ordering::Equal);
+    }
+    compare_sql_exprs(a, b, lhs, rhs, true, ctx) == Some(Ordering::Equal)
 }
 
 #[inline]
@@ -51750,6 +52635,11 @@ fn scale_epoch_int_to_ns(v: i64) -> i64 {
 /// misclassify near-1970 values like `±3.6e12 ns` as milliseconds!).
 #[inline]
 fn expr_returns_unix_ns(expr: &Expr) -> bool {
+    expr_returns_unix_ns_for_eval(expr, false)
+}
+
+#[inline]
+fn expr_returns_unix_ns_for_eval(expr: &Expr, legacy: bool) -> bool {
     if let Expr::Column(c) = expr {
         let base = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
         if matches!(
@@ -51800,7 +52690,16 @@ fn expr_returns_unix_ns(expr: &Expr) -> bool {
                     | "SUBTRACTMICROSECONDS"
                     | "ADDWEEKS"
                     | "SUBTRACTWEEKS"
-            )
+            ) || (!legacy
+                && matches!(
+                    name.as_str(),
+                    "TODATETIME64"
+                        | "TODATETIME"
+                        | "PARSEDATETIME64BESTEFFORT"
+                        | "PARSEDATETIME64BESTEFFORTORNULL"
+                        | "PARSEDATETIMEBESTEFFORT"
+                        | "PARSEDATETIMEBESTEFFORTORNULL"
+                ))
     )
 }
 
@@ -51817,10 +52716,122 @@ fn eval_date_trunc_ts_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option
 }
 
 #[inline]
-fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<i64> {
+fn eval_expr_to_unix_ns_typed(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<i64> {
+    if ctx.is_legacy_temporal_eval() {
+        return value_to_unix_ns(&eval_expr(expr, row, ctx));
+    }
+    match expr {
+        Expr::Function { name, args } if matches!(name.as_str(), "COALESCE" | "IFNULL") => {
+            for a in args {
+                let v = eval_expr(a, row, ctx);
+                if !matches!(v, JsonValue::Null) {
+                    return if let Some(ct) = expr_effective_temporal_type(a, row, ctx) {
+                        temporal_value_to_unix_ns_for_col(&v, ct)
+                    } else {
+                        value_to_unix_ns(&v)
+                    };
+                }
+            }
+            return None;
+        }
+        Expr::Function { name, args } if name == "IF" && args.len() >= 3 => {
+            let chosen = if eval_bool(&args[0], row, ctx) {
+                &args[1]
+            } else {
+                &args[2]
+            };
+            return eval_expr_to_unix_ns_typed(chosen, row, ctx);
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let op_val = operand.as_ref().map(|o| eval_expr(o, row, ctx));
+            for (cond, res) in branches {
+                let matched = match (&op_val, operand.as_deref()) {
+                    (Some(ov), Some(op_expr)) => {
+                        let cv = eval_expr(cond, row, ctx);
+                        val_eq_sql(ov, &cv, op_expr, cond, ctx)
+                    }
+                    _ => eval_bool(cond, row, ctx),
+                };
+                if matched {
+                    return eval_expr_to_unix_ns_typed(res, row, ctx);
+                }
+            }
+            return else_expr
+                .as_deref()
+                .and_then(|e| eval_expr_to_unix_ns_typed(e, row, ctx));
+        }
+        _ => {}
+    }
     let v = eval_expr(expr, row, ctx);
     if matches!(v, JsonValue::Null) {
         return None;
+    }
+    if let Some(ct) = expr_temporal_type(expr, ctx) {
+        return temporal_value_to_unix_ns_for_col(&v, ct);
+    }
+    value_to_unix_ns(&v)
+}
+
+#[inline]
+fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<i64> {
+    if !ctx.is_legacy_temporal_eval() {
+        match expr {
+            Expr::Function { name, args } if matches!(name.as_str(), "COALESCE" | "IFNULL") => {
+                for a in args {
+                    let v = eval_expr(a, row, ctx);
+                    if !matches!(v, JsonValue::Null) {
+                        return if let Some(ct) = expr_effective_temporal_type(a, row, ctx) {
+                            temporal_value_to_unix_ns_for_col(&v, ct)
+                        } else {
+                            eval_expr_to_unix_ns(a, row, ctx)
+                        };
+                    }
+                }
+                return None;
+            }
+            Expr::Function { name, args } if name == "IF" && args.len() >= 3 => {
+                let chosen = if eval_bool(&args[0], row, ctx) {
+                    &args[1]
+                } else {
+                    &args[2]
+                };
+                return eval_expr_to_unix_ns(chosen, row, ctx);
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                let op_val = operand.as_ref().map(|o| eval_expr(o, row, ctx));
+                for (cond, res) in branches {
+                    let matched = match (&op_val, operand.as_deref()) {
+                        (Some(ov), Some(op_expr)) => {
+                            let cv = eval_expr(cond, row, ctx);
+                            val_eq_sql(ov, &cv, op_expr, cond, ctx)
+                        }
+                        _ => eval_bool(cond, row, ctx),
+                    };
+                    if matched {
+                        return eval_expr_to_unix_ns(res, row, ctx);
+                    }
+                }
+                return else_expr
+                    .as_deref()
+                    .and_then(|e| eval_expr_to_unix_ns(e, row, ctx));
+            }
+            _ => {}
+        }
+    }
+    let v = eval_expr(expr, row, ctx);
+    if matches!(v, JsonValue::Null) {
+        return None;
+    }
+    if let Some(ct) = expr_temporal_type(expr, ctx) {
+        return temporal_value_to_unix_ns_for_col(&v, ct);
     }
     let is_raw_ns_col = match expr {
         Expr::Column(c) => {
@@ -51832,7 +52843,7 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
         }
         _ => false,
     };
-    if is_raw_ns_col || expr_returns_unix_ns(expr) {
+    if is_raw_ns_col || expr_returns_unix_ns_for_eval(expr, ctx.is_legacy_temporal_eval()) {
         match &v {
             JsonValue::Int(i) => Some(*i),
             JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
@@ -51947,7 +52958,7 @@ fn merged_value_to_unix_ns(arg: Option<&Expr>, v: &JsonValue) -> Option<i64> {
     if matches!(v, JsonValue::Null) {
         return None;
     }
-    if arg.is_some_and(expr_returns_unix_ns) {
+    if arg.is_some_and(|e| expr_returns_unix_ns_for_eval(e, legacy_dml_temporal_apply())) {
         return match v {
             JsonValue::Int(i) => Some(*i),
             JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
@@ -52279,7 +53290,7 @@ fn eval_regexp_replace_checked(
     }
 }
 
-fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
+pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
     match (a, b) {
         (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
         (JsonValue::Null, _) => Ordering::Less,
@@ -55291,6 +56302,40 @@ fn sort_projected_rows(
         keyed.push((keys, row));
     }
     charge(&mut pending, &mut charged)?;
+    let ob_temporal: Vec<(bool, Option<&CustomColType>)> = order_by
+        .iter()
+        .map(|ob| {
+            if let Some(ref e) = ob.expr {
+                let ty = expr_temporal_type(e, ctx);
+                return (ty.is_some() || expr_is_temporal_in_ctx(e, ctx), ty);
+            }
+            if let Ok(ord) = ob.column.trim().parse::<usize>()
+                && ord >= 1
+                && ord <= projections.len()
+                && let SelectItem::Expr { expr, .. } = &projections[ord - 1]
+            {
+                let ty = expr_temporal_type(expr, ctx);
+                return (ty.is_some() || expr_is_temporal_in_ctx(expr, ctx), ty);
+            }
+            for item in projections {
+                if let SelectItem::Expr {
+                    expr,
+                    alias: Some(al),
+                } = item
+                    && al.eq_ignore_ascii_case(&ob.column)
+                {
+                    let ty = expr_temporal_type(expr, ctx);
+                    return (ty.is_some() || expr_is_temporal_in_ctx(expr, ctx), ty);
+                }
+            }
+            if let Some(ct) = ctx.column_custom_type(&ob.column) {
+                let is_t = custom_col_type_is_temporal(ct);
+                (is_t, is_t.then_some(ct))
+            } else {
+                (is_timestamp_col_name(&ob.column), None)
+            }
+        })
+        .collect();
     let wide_int_flags: Vec<Option<bool>> = ob_sort_types
         .iter()
         .enumerate()
@@ -55302,17 +56347,45 @@ fn sort_projected_rows(
         })
         .collect();
     keyed.sort_by(|(ka, _), (kb, _)| {
-        for (((va, vb), ob), &wide_unsigned) in ka.iter().zip(kb).zip(order_by).zip(&wide_int_flags)
+        for ((((va, vb), ob), &(is_ts, temporal_ty)), &wide_unsigned) in ka
+            .iter()
+            .zip(kb)
+            .zip(order_by)
+            .zip(&ob_temporal)
+            .zip(&wide_int_flags)
         {
-            let ord = compare_json_ordered_maybe_wide(
-                va,
-                vb,
-                ob.desc,
-                ob.nulls_first,
-                wide_unsigned,
-            );
+            let ord = if is_ts || temporal_ty.is_some() {
+                compare_json_ordered_temporal(
+                    va,
+                    vb,
+                    ob.desc,
+                    ob.nulls_first,
+                    is_ts,
+                    temporal_ty,
+                )
+            } else {
+                compare_json_ordered_maybe_wide(
+                    va,
+                    vb,
+                    ob.desc,
+                    ob.nulls_first,
+                    wide_unsigned,
+                )
+            };
             if ord != Ordering::Equal {
                 return ord;
+            }
+        }
+        if !legacy_dml_temporal_apply() {
+            for (((va, vb), ob), &(is_ts, temporal_ty)) in
+                ka.iter().zip(kb).zip(order_by).zip(&ob_temporal)
+            {
+                if is_ts || temporal_ty.is_some() {
+                    let ord = compare_json_temporal_tiebreak(va, vb, ob.desc);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
             }
         }
         Ordering::Equal
@@ -57132,17 +58205,14 @@ fn eval_agg_expr(
                         let eq = trace_id_json_eq(&lv, &rv);
                         return Ok(JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq }));
                     }
-                    let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
-                        && (expr_is_timestamp_col(left) || expr_is_timestamp_col(right));
-                    let equality = matches!(op, BinOp::Eq | BinOp::Neq)
-                        .then_some((left.as_ref(), right.as_ref()));
-                    if equality.is_none()
+                    let is_eq = matches!(op, BinOp::Eq | BinOp::Neq);
+                    if !is_eq
                         && (outside_attribute_range(left, &lv, right, &ctx.comparison_sources)
                             || outside_attribute_range(right, &rv, left, &ctx.comparison_sources))
                     {
                         return Ok(JsonValue::Null);
                     }
-                    let Some(ord) = compare_sql(&lv, &rv, is_ts, equality, ctx) else {
+                    let Some(ord) = compare_sql_exprs(&lv, &rv, left, right, is_eq, ctx) else {
                         return Ok(JsonValue::Null);
                     };
                     JsonValue::Bool(match op {
@@ -57221,7 +58291,7 @@ fn eval_agg_expr(
             }
             let lo = eval_agg_expr(low, group, projected, ctx, qctx)?;
             let hi = eval_agg_expr(high, group, projected, ctx, qctx)?;
-            Ok(eval_between(&v, &lo, &hi, expr_is_timestamp_col(inner), *negated, ctx))
+            Ok(eval_between(&v, &lo, &hi, inner, low, high, *negated, ctx))
         }
         Expr::InList { expr: lhs, list } | Expr::NotInList { expr: lhs, list } => {
             let negated = matches!(expr, Expr::NotInList { .. });
@@ -57798,7 +58868,7 @@ fn eval_agg_expr(
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
                             Some(u) => compare_wide_int_json(x, y, u),
-                            None => compare_json_total(x, y),
+                            None => compare_json_for_expr(x, y, a, ctx),
                         };
                         if best.as_ref().is_none_or(|b| ord(&v, b) == Ordering::Less) {
                             best = Some(v);
@@ -57824,7 +58894,7 @@ fn eval_agg_expr(
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
                             Some(u) => compare_wide_int_json(x, y, u),
-                            None => compare_json_total(x, y),
+                            None => compare_json_for_expr(x, y, a, ctx),
                         };
                         if best.as_ref().is_none_or(|b| ord(&v, b) == Ordering::Greater) {
                             best = Some(v);
@@ -57855,7 +58925,7 @@ fn eval_agg_expr(
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
                         Some(u) => compare_wide_int_json(x, y, u),
-                        None => compare_json_total(x, y),
+                        None => compare_json_for_expr(x, y, &args[0], ctx),
                     };
                     if best.as_ref().is_none_or(|b| ord(&v, b) == Ordering::Less) {
                         best = Some(v);
@@ -57885,7 +58955,7 @@ fn eval_agg_expr(
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
                         Some(u) => compare_wide_int_json(x, y, u),
-                        None => compare_json_total(x, y),
+                        None => compare_json_for_expr(x, y, &args[0], ctx),
                     };
                     if best.as_ref().is_none_or(|b| ord(&v, b) == Ordering::Greater) {
                         best = Some(v);
@@ -58435,7 +59505,7 @@ fn eval_agg_expr(
                     let take = match &best_key {
                         None => true,
                         Some(bk) => {
-                            let ord = compare_json_total(&k, bk);
+                            let ord = compare_json_for_expr(&k, bk, &args[1], ctx);
                             if want_max {
                                 match ord {
                                     Ordering::Greater => true,
@@ -58443,7 +59513,7 @@ fn eval_agg_expr(
                                         (JsonValue::Null, JsonValue::Null) => false,
                                         (JsonValue::Null, _) => true,
                                         (_, JsonValue::Null) => false,
-                                        _ => compare_json_total(&cand_val, &best_val)
+                                        _ => compare_json_for_expr(&cand_val, &best_val, &args[0], ctx)
                                             == Ordering::Greater,
                                     },
                                     Ordering::Less => false,
@@ -58455,7 +59525,7 @@ fn eval_agg_expr(
                                         (JsonValue::Null, JsonValue::Null) => false,
                                         (JsonValue::Null, _) => true,
                                         (_, JsonValue::Null) => false,
-                                        _ => compare_json_total(&cand_val, &best_val)
+                                        _ => compare_json_for_expr(&cand_val, &best_val, &args[0], ctx)
                                             == Ordering::Less,
                                     },
                                     Ordering::Greater => false,
@@ -59932,14 +61002,14 @@ fn eval_agg_expr(
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
                         .filter(|v| !matches!(v, JsonValue::Null))
-                        .min_by(compare_json_total)
+                        .min_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE"
                     | "ARGMAXIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
                         .filter(|v| !matches!(v, JsonValue::Null))
-                        .max_by(compare_json_total)
+                        .max_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     _ => Ok(group
                         .first()
@@ -60002,19 +61072,39 @@ fn eval_agg_expr(
                     }
                 }
                 let mut lit_args = Vec::with_capacity(args.len());
-                for a in args {
+                let mut synth_temporal: Vec<(String, CustomColType, JsonValue)> = Vec::new();
+                for (ai, a) in args.iter().enumerate() {
                     if matches!(a, Expr::Lambda { .. }) {
                         lit_args.push(a.clone());
                     } else {
                         let av = eval_agg_expr(a, group, projected, ctx, qctx)?;
-                        lit_args.push(json_to_literal_expr(av));
+                        if let Some(ct) = expr_temporal_type(a, ctx) {
+                            let col_name = format!("__agg_t_{ai}");
+                            synth_temporal.push((col_name.clone(), ct.clone(), av));
+                            lit_args.push(Expr::Column(col_name));
+                        } else {
+                            lit_args.push(json_to_literal_expr(av));
+                        }
                     }
                 }
                 let synth = Expr::Function {
                     name: name.clone(),
                     args: lit_args,
                 };
-                Ok(eval_expr(&synth, projected, ctx))
+                if synth_temporal.is_empty() {
+                    Ok(eval_expr(&synth, projected, ctx))
+                } else {
+                    let mut synth_row = projected.clone();
+                    let mut synth_types: HashMap<String, CustomColType> =
+                        HashMap::with_capacity(synth_temporal.len());
+                    for (col_name, ct, av) in synth_temporal {
+                        synth_types.insert(col_name.clone(), ct);
+                        synth_row.insert(col_name, av);
+                    }
+                    let mut synth_ctx = ctx.clone();
+                    synth_ctx.bind_subscript_types_map(&synth_types, None);
+                    Ok(eval_expr(&synth, &synth_row, &synth_ctx))
+                }
             }
         },
         Expr::Literal(_) | Expr::Exists(_) | Expr::ScalarSubquery(_) => Ok(eval_expr(
@@ -63122,19 +64212,23 @@ fn try_custom_table_fast_agg(
                 }
             }
             Expr::Function { name, args } => {
-                let is_dt64_9_col = |cname: &str| {
+                let is_dt64_raw_ns_col = |cname: &str| {
+                    let legacy = legacy_dml_temporal_apply();
                     schema.columns.iter().any(|c| {
                         c.name.eq_ignore_ascii_case(cname)
-                            && matches!(
-                                unwrap_custom_col_type(&c.col_type),
-                                CustomColType::DateTime64(9) | CustomColType::DateTime64Tz(9, _)
-                            )
+                            && match unwrap_custom_col_type(&c.col_type) {
+                                CustomColType::DateTime64(9)
+                                | CustomColType::DateTime64Tz(9, _) => true,
+                                CustomColType::DateTime64(7 | 8)
+                                | CustomColType::DateTime64Tz(7 | 8, _) => !legacy,
+                                _ => false,
+                            }
                     })
                 };
                 match name.as_str() {
                     "TOSTARTOFMINUTE" if args.len() == 1 => {
                         let cname = resolve_expr_col(&args[0])?;
-                        if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[0]) {
+                        if is_dt64_raw_ns_col(&cname) || expr_returns_unix_ns(&args[0]) {
                             Some(CustomGroupKey::TimeBucketMinuteRawNs(cname))
                         } else {
                             Some(CustomGroupKey::TimeBucketMinute(cname))
@@ -63148,7 +64242,7 @@ fn try_custom_table_fast_agg(
                             && !expr_returns_unix_ns(&args[1])
                         {
                             let cname = resolve_expr_col(&args[1])?;
-                            if is_dt64_9_col(&cname) {
+                            if is_dt64_raw_ns_col(&cname) {
                                 Some(CustomGroupKey::TimeBucketMinuteRawNs(cname))
                             } else {
                                 Some(CustomGroupKey::TimeBucketMinute(cname))
@@ -63163,7 +64257,7 @@ fn try_custom_table_fast_agg(
                         };
                         if u.eq_ignore_ascii_case("minute") || u.eq_ignore_ascii_case("min") {
                             let cname = resolve_expr_col(&args[1])?;
-                            if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[1]) {
+                            if is_dt64_raw_ns_col(&cname) || expr_returns_unix_ns(&args[1]) {
                                 None
                             } else {
                                 Some(CustomGroupKey::ExtractMinute(cname))
@@ -63181,7 +64275,7 @@ fn try_custom_table_fast_agg(
                                 )?))
                             } else {
                                 let cname = resolve_expr_col(&args[1])?;
-                                if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[1]) {
+                                if is_dt64_raw_ns_col(&cname) || expr_returns_unix_ns(&args[1]) {
                                     None
                                 } else {
                                     Some(CustomGroupKey::ExtractHour(cname))
@@ -63193,7 +64287,7 @@ fn try_custom_table_fast_agg(
                     }
                     "TOMINUTE" if args.len() == 1 => {
                         let cname = resolve_expr_col(&args[0])?;
-                        if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[0]) {
+                        if is_dt64_raw_ns_col(&cname) || expr_returns_unix_ns(&args[0]) {
                             None
                         } else {
                             Some(CustomGroupKey::ExtractMinute(cname))
@@ -63212,7 +64306,7 @@ fn try_custom_table_fast_agg(
                             )?))
                         } else {
                             let cname = resolve_expr_col(&args[0])?;
-                            if is_dt64_9_col(&cname) || expr_returns_unix_ns(&args[0]) {
+                            if is_dt64_raw_ns_col(&cname) || expr_returns_unix_ns(&args[0]) {
                                 None
                             } else {
                                 Some(CustomGroupKey::ExtractHour(cname))
@@ -64029,10 +65123,31 @@ fn try_custom_table_fast_agg(
                     order_by: Vec::new(),
                 });
             }
+            let col_is_declared_temporal = |col_name: &str| {
+                schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .is_some_and(|c| custom_col_type_is_temporal(&c.col_type))
+            };
             let mut order_by = Vec::with_capacity(order_col_indices.len());
             for &(pos, desc, _) in &order_col_indices {
                 match &out_kinds[pos] {
                     OutKind::GroupKey(g_idx) => {
+                        if !legacy_dml_temporal_apply() {
+                            let is_temp_gk = match group_keys.get(*g_idx) {
+                                Some(
+                                    CustomGroupKey::Column(cn)
+                                    | CustomGroupKey::CaseWhenIntEqAnd { then_col: cn, .. }
+                                    | CustomGroupKey::CaseWhenStrEq { then_col: cn, .. }
+                                    | CustomGroupKey::CaseWhenLike { then_col: cn, .. },
+                                ) => col_is_declared_temporal(cn),
+                                _ => false,
+                            };
+                            if is_temp_gk {
+                                return None;
+                            }
+                        }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
                             is_group_key: true,
                             index: *g_idx,
@@ -64040,6 +65155,15 @@ fn try_custom_table_fast_agg(
                         });
                     }
                     OutKind::Agg(a_idx) => {
+                        if !legacy_dml_temporal_apply()
+                            && matches!(
+                                fast_aggs.get(*a_idx),
+                                Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn))
+                                    if col_is_declared_temporal(cn)
+                            )
+                        {
+                            return None;
+                        }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
                             is_group_key: false,
                             index: *a_idx,
@@ -64286,6 +65410,28 @@ fn try_custom_table_fast_agg(
         (!s.is_empty()).then(|| Arc::new(s))
     };
 
+    let fast_synth_col_types: HashMap<String, CustomColType> = {
+        let mut m = HashMap::new();
+        for c in &schema.columns {
+            m.insert(c.name.to_ascii_lowercase(), c.col_type.clone());
+        }
+        for (i, gk) in group_keys.iter().enumerate() {
+            if let CustomGroupKey::Column(cn) = gk
+                && let Some(c) = schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(cn))
+            {
+                m.insert(format!("__fg_{i}"), c.col_type.clone());
+            }
+        }
+        for (i, agg) in fast_aggs.iter().enumerate() {
+            if let CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn) = agg
+                && let Some(c) = schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(cn))
+            {
+                m.insert(format!("__fa_{i}"), c.col_type.clone());
+            }
+        }
+        m
+    };
+
     if !having_pushed_down && let Some(ref hav_rw) = having_rw {
         let mut hav_extras = eval_ctx_extras_from_qctx(qctx);
         if let Some(ref ns_cols) = fast_raw_ns_cols {
@@ -64293,7 +65439,7 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let hav_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+        let mut hav_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
         ) {
             EvalContext {
@@ -64316,6 +65462,9 @@ fn try_custom_table_fast_agg(
                 ..EvalContext::default()
             }
         };
+        if !legacy_dml_temporal_apply() {
+            hav_ctx.bind_subscript_types_map(&fast_synth_col_types, None);
+        }
         let mut synth = BTreeMap::new();
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
@@ -64391,7 +65540,7 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let proj_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+        let mut proj_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
         ) {
             EvalContext {
@@ -64414,6 +65563,9 @@ fn try_custom_table_fast_agg(
                 ..EvalContext::default()
             }
         };
+        if !legacy_dml_temporal_apply() {
+            proj_ctx.bind_subscript_types_map(&fast_synth_col_types, None);
+        }
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
         let mut synth = BTreeMap::new();
@@ -64457,11 +65609,62 @@ fn try_custom_table_fast_agg(
     }
 
     if !order_col_indices.is_empty() {
+        let order_temporal: Vec<(bool, Option<&CustomColType>)> = order_col_indices
+            .iter()
+            .map(|&(idx, _, _)| match out_kinds.get(idx) {
+                Some(OutKind::GroupKey(g_idx)) => match group_keys.get(*g_idx) {
+                    Some(CustomGroupKey::Column(cn)) => schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(cn))
+                        .map(|c| {
+                            let t = custom_col_type_is_temporal(&c.col_type);
+                            (t, t.then_some(&c.col_type))
+                        })
+                        .unwrap_or((false, None)),
+                    _ => (false, None),
+                },
+                Some(OutKind::Agg(a_idx)) => match fast_aggs.get(*a_idx) {
+                    Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn)) => schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(cn))
+                        .map(|c| {
+                            let t = custom_col_type_is_temporal(&c.col_type);
+                            (t, t.then_some(&c.col_type))
+                        })
+                        .unwrap_or((false, None)),
+                    _ => (false, None),
+                },
+                _ => (false, None),
+            })
+            .collect();
         let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
-            for &(idx, desc, nf) in &order_col_indices {
-                let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
+            for (&(idx, desc, nf), &(is_ts, temporal_ty)) in
+                order_col_indices.iter().zip(&order_temporal)
+            {
+                let cmp = compare_json_ordered_temporal(
+                    &a[idx],
+                    &b[idx],
+                    desc,
+                    nf,
+                    is_ts,
+                    temporal_ty,
+                );
                 if cmp != Ordering::Equal {
                     return cmp;
+                }
+            }
+            if !legacy_dml_temporal_apply() {
+                for (&(idx, desc, _), &(is_ts, temporal_ty)) in
+                    order_col_indices.iter().zip(&order_temporal)
+                {
+                    if is_ts || temporal_ty.is_some() {
+                        let cmp = compare_json_temporal_tiebreak(&a[idx], &b[idx], desc);
+                        if cmp != Ordering::Equal {
+                            return cmp;
+                        }
+                    }
                 }
             }
             Ordering::Equal
@@ -65552,10 +66755,31 @@ enum VjLit {
     Str(String),
 }
 
+#[inline]
+fn vj_col_is_temporal(
+    ctx_extras: Option<&EvalContextExtras>,
+    qual_col: &str,
+    bare_col: &str,
+) -> bool {
+    if !legacy_dml_temporal_apply()
+        && let Some(types) = ctx_extras.and_then(|e| e.subscript_column_types.as_deref())
+    {
+        let qlow = qual_col.to_ascii_lowercase();
+        if let Some(ct) = types.get(&qlow) {
+            return custom_col_type_is_temporal(ct) || is_timestamp_col_name(bare_col);
+        }
+        let blow = bare_col.to_ascii_lowercase();
+        if let Some(ct) = types.get(&blow) {
+            return custom_col_type_is_temporal(ct) || is_timestamp_col_name(bare_col);
+        }
+    }
+    is_timestamp_col_name(bare_col)
+}
+
 impl VjLit {
     // The typed join kernels have no runtime error channel. Convert once
     // when possible, otherwise defer to the checked SQL evaluator.
-    fn for_column(lit: &Literal, kind: u8, name: &str) -> Option<Self> {
+    fn for_column(lit: &Literal, kind: u8, is_ts: bool) -> Option<Self> {
         Some(match lit {
             Literal::Null => VjLit::Null,
             Literal::Bool(b) => VjLit::Bool(*b),
@@ -65563,7 +66787,7 @@ impl VjLit {
             Literal::Int(i) => VjLit::Int(*i),
             Literal::Float(f) => VjLit::Float(*f),
             Literal::Str(s) if matches!(kind, 1 | 2) => {
-                if is_timestamp_col_name(name) {
+                if is_ts {
                     return None;
                 }
                 match Literal::parse_numeric(s)? {
@@ -65572,7 +66796,20 @@ impl VjLit {
                     _ => return None,
                 }
             }
-            Literal::Str(s) => VjLit::Str(s.clone()),
+            Literal::Str(s) => {
+                if !legacy_dml_temporal_apply()
+                    && is_ts
+                    && (s.contains('T')
+                        || s.contains('t')
+                        || s.ends_with('Z')
+                        || s.ends_with('z')
+                        || s.contains('+')
+                        || s.get(11..).is_some_and(|rest| rest.contains('-')))
+                {
+                    return None;
+                }
+                VjLit::Str(s.clone())
+            }
         })
     }
 }
@@ -76276,11 +77513,12 @@ fn try_execute_vectorized_ctseg_join_agg(
                     return None;
                 };
                 let (ri, cn, kind) = resolve_qual_col(c)?;
+                let is_ts = vj_col_is_temporal(ctx_extras, c, &cn);
                 let cr = add_col_ref(ri, &cn);
                 Some(VjBoolExpr::Between {
                     col: cr,
-                    low: VjLit::for_column(lo_l, kind, &cn)?,
-                    high: VjLit::for_column(hi_l, kind, &cn)?,
+                    low: VjLit::for_column(lo_l, kind, is_ts)?,
+                    high: VjLit::for_column(hi_l, kind, is_ts)?,
                     negated: *negated,
                 })
             }
@@ -76290,6 +77528,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     return None;
                 };
                 let (ri, cn, kind) = resolve_qual_col(c)?;
+                let is_ts = vj_col_is_temporal(ctx_extras, c, &cn);
                 let cr = add_col_ref(ri, &cn);
                 let mut ints = Vec::new();
                 let mut floats = Vec::new();
@@ -76297,7 +77536,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 let mut bools = Vec::new();
                 let mut has_null = false;
                 for lit in list {
-                    match VjLit::for_column(lit, kind, &cn)? {
+                    match VjLit::for_column(lit, kind, is_ts)? {
                         VjLit::Null => has_null = true,
                         VjLit::Int(i) => ints.push(i),
                         VjLit::Float(f) => floats.push(f),
@@ -76416,20 +77655,22 @@ fn try_execute_vectorized_ctseg_join_agg(
                     match (left.as_ref(), right.as_ref()) {
                         (Expr::Column(lc), Expr::Literal(lit)) => {
                             let (ri, cn, kind) = resolve_qual_col(lc)?;
+                            let is_ts = vj_col_is_temporal(ctx_extras, lc, &cn);
                             let cr = add_col_ref(ri, &cn);
                             Some(VjBoolExpr::CmpColLit {
                                 col: cr,
                                 op: cop,
-                                lit: VjLit::for_column(lit, kind, &cn)?,
+                                lit: VjLit::for_column(lit, kind, is_ts)?,
                             })
                         }
                         (Expr::Literal(lit), Expr::Column(rc)) => {
                             let (ri, cn, kind) = resolve_qual_col(rc)?;
+                            let is_ts = vj_col_is_temporal(ctx_extras, rc, &cn);
                             let cr = add_col_ref(ri, &cn);
                             Some(VjBoolExpr::CmpColLit {
                                 col: cr,
                                 op: cop.flip(),
-                                lit: VjLit::for_column(lit, kind, &cn)?,
+                                lit: VjLit::for_column(lit, kind, is_ts)?,
                             })
                         }
                         (Expr::Column(lc), Expr::Column(rc)) => {
@@ -76444,7 +77685,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 left: lcr,
                                 op: cop,
                                 right: rcr,
-                                is_ts: is_timestamp_col_name(&lcn) || is_timestamp_col_name(&rcn),
+                                is_ts: vj_col_is_temporal(ctx_extras, lc, &lcn)
+                                    || vj_col_is_temporal(ctx_extras, rc, &rcn),
                             })
                         }
                         (
@@ -78270,10 +79512,12 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
-            // Spawned loaders resolve the custom-table worker cap and apply-level context like
-            // this thread does, and also propagate named-key encrypted column read tracking so
-            // cache-bypass headers are never lost on parallel star-join dimension loads.
+            // Spawned loaders resolve the custom-table worker cap, dedicated DateTime64 legacy
+            // flag, and apply-level context like this thread does, and also propagate named-key
+            // encrypted column read tracking so cache-bypass headers are never lost on parallel
+            // star-join dimension loads.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
+            let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
             let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let join_legacy = join_exact_int_agg_legacy();
             let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
@@ -78288,26 +79532,34 @@ fn try_execute_vectorized_ctseg_join_agg(
                                     crate::cluster::apply_level::with_apply_context(
                                         apply_ctx,
                                         || {
-                                            with_join_exact_int_agg_legacy(join_legacy, || {
-                                                if track_enc {
-                                                    crate::storage::custom_tables::track_named_encrypted_col_reads(
+                                            crate::storage::custom_tables::with_ct_datetime64_legacy(
+                                                dt_legacy,
+                                                || {
+                                                    with_join_exact_int_agg_legacy(
+                                                        join_legacy,
                                                         || {
-                                                            crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                                cap_pin,
-                                                                || load_fn(u, &u_preds),
-                                                            )
+                                                            if track_enc {
+                                                                crate::storage::custom_tables::track_named_encrypted_col_reads(
+                                                                    || {
+                                                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                                            cap_pin,
+                                                                            || load_fn(u, &u_preds),
+                                                                        )
+                                                                    },
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                                        cap_pin,
+                                                                        || load_fn(u, &u_preds),
+                                                                    ),
+                                                                    false,
+                                                                )
+                                                            }
                                                         },
                                                     )
-                                                } else {
-                                                    (
-                                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                            cap_pin,
-                                                            || load_fn(u, &u_preds),
-                                                        ),
-                                                        false,
-                                                    )
-                                                }
-                                            })
+                                                },
+                                            )
                                         },
                                     );
                                 (u, loaded, saw_enc)
@@ -105758,6 +107010,20 @@ fn compute_window_columns(
                     keyed.push((idx, keys));
                 }
                 check_ctx()?;
+                let win_ob_temporal: Vec<(bool, Option<&CustomColType>)> = order_by
+                    .iter()
+                    .map(|ob| {
+                        if let Some(ref oe) = ob.expr {
+                            let ty = expr_temporal_type(oe, ctx);
+                            (ty.is_some() || expr_is_temporal_in_ctx(oe, ctx), ty)
+                        } else if let Some(ct) = ctx.column_custom_type(&ob.column) {
+                            let is_t = custom_col_type_is_temporal(ct);
+                            (is_t, is_t.then_some(ct))
+                        } else {
+                            (is_timestamp_col_name(&ob.column), None)
+                        }
+                    })
+                    .collect();
                 let resolved_flags: Vec<Option<bool>> = win_sort_types
                     .iter()
                     .enumerate()
@@ -105769,21 +107035,48 @@ fn compute_window_columns(
                     })
                     .collect();
                 keyed.sort_by(|(_, ka), (_, kb)| {
-                    for (((va, vb), ob), &wide_unsigned) in ka
+                    for ((((va, vb), ob), &(is_ts, temporal_ty)), &wide_unsigned) in ka
                         .iter()
                         .zip(kb.iter())
                         .zip(order_by.iter())
+                        .zip(&win_ob_temporal)
                         .zip(&resolved_flags)
                     {
-                        let ord = compare_json_ordered_maybe_wide(
-                            va,
-                            vb,
-                            ob.desc,
-                            ob.nulls_first,
-                            wide_unsigned,
-                        );
+                        let ord = if is_ts || temporal_ty.is_some() {
+                            compare_json_ordered_temporal(
+                                va,
+                                vb,
+                                ob.desc,
+                                ob.nulls_first,
+                                is_ts,
+                                temporal_ty,
+                            )
+                        } else {
+                            compare_json_ordered_maybe_wide(
+                                va,
+                                vb,
+                                ob.desc,
+                                ob.nulls_first,
+                                wide_unsigned,
+                            )
+                        };
                         if ord != Ordering::Equal {
                             return ord;
+                        }
+                    }
+                    if !legacy_dml_temporal_apply() {
+                        for (((va, vb), ob), &(is_ts, temporal_ty)) in ka
+                            .iter()
+                            .zip(kb.iter())
+                            .zip(order_by.iter())
+                            .zip(&win_ob_temporal)
+                        {
+                            if is_ts || temporal_ty.is_some() {
+                                let ord = compare_json_temporal_tiebreak(va, vb, ob.desc);
+                                if ord != Ordering::Equal {
+                                    return ord;
+                                }
+                            }
                         }
                     }
                     Ordering::Equal
@@ -114925,6 +116218,1283 @@ mod tests {
         assert_eq!(l1_spill[2], JsonValue::Float(0.0));
         assert_eq!(l1_spill[3], JsonValue::Float(0.0));
         assert_eq!(l1_spill[4], JsonValue::Null);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datetime64_dml_instant_compare_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+        let dir = test_temp_dir("apply_level_datetime64_dml_instant_compare");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for sql in [
+            "CREATE TABLE dt_dml (id Int64, event_time DateTime64(3), marker String) ENGINE=MergeTree ORDER BY id",
+            "INSERT INTO dt_dml VALUES (1, '2026-03-08 07:30:00', 'orig'), (2, '2026-03-08 08:00:00', 'orig')",
+        ] {
+            db.query(sql).unwrap();
+        }
+        let ids_with = |marker: &str| -> Vec<i64> {
+            db.query(&format!(
+                "SELECT id FROM dt_dml WHERE marker = '{marker}' ORDER BY id"
+            ))
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect()
+        };
+        // `'2026-03-08T02:30:00-05:00'` is the exact UTC instant `'2026-03-08 07:30:00'`,
+        // but lexicographically `'2026-03-08T...' > '2026-03-08 08:00:00'` when `event_time`
+        // is evaluated without its declared DateTime64 type.
+        let update_sql = |marker: &str| {
+            format!(
+                "UPDATE dt_dml SET marker = '{marker}' WHERE event_time = '2026-03-08T02:30:00-05:00'"
+            )
+        };
+        let alter_update_sql = |marker: &str| {
+            format!(
+                "ALTER TABLE dt_dml UPDATE marker = '{marker}' WHERE event_time = '2026-03-08T02:30:00-05:00'"
+            )
+        };
+
+        // Unstamped and level < LEVEL_DATETIME64_DML_INSTANT_COMPARE preserve pre-level-2
+        // column-name comparison for both UPDATE and ALTER TABLE UPDATE.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
+            db.query(&update_sql("unstamped")).unwrap();
+        });
+        assert!(ids_with("unstamped").is_empty());
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query(&update_sql("below")).unwrap();
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query(&alter_update_sql("below_alter")).unwrap();
+        });
+        assert!(ids_with("below").is_empty());
+        assert!(ids_with("below_alter").is_empty());
+
+        // Entries at LEVEL_DATETIME64_DML_INSTANT_COMPARE and direct statements adopt
+        // declared-type instant comparison.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 34, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            db.query(&update_sql("adopted")).unwrap();
+        });
+        assert_eq!(ids_with("adopted"), vec![1]);
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 35, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            db.query(&alter_update_sql("adopted_alter")).unwrap();
+        });
+        assert_eq!(ids_with("adopted_alter"), vec![1]);
+
+        db.query(&update_sql("direct")).unwrap();
+        assert_eq!(ids_with("direct"), vec![1]);
+
+        // Same gate for DELETE FROM and ALTER TABLE DELETE WHERE.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 36, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query("DELETE FROM dt_dml WHERE event_time = '2026-03-08T02:30:00-05:00'")
+                .unwrap();
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 37, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query(
+                "ALTER TABLE dt_dml DELETE WHERE event_time = '2026-03-08T02:30:00-05:00'",
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT id FROM dt_dml ORDER BY id")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 38, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            db.query(
+                "ALTER TABLE dt_dml DELETE WHERE event_time = '2026-03-08T02:30:00-05:00'",
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT id FROM dt_dml ORDER BY id")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        db.query("DELETE FROM dt_dml WHERE event_time = '2026-03-08T03:00:00-05:00'")
+            .unwrap();
+        assert!(
+            db.query("SELECT id FROM dt_dml")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+
+        // Level-2 replicated ALTER TABLE UPDATE / DELETE WHERE must bind ONLY temporal column
+        // types when `custom_map_subscript_binding_skipped()` is true, keeping non-temporal
+        // Array/Map subscript types unbound (matching dev's replicated ALTER semantics).
+        db.query(
+            "CREATE TABLE dt_alter_scope (id Int64, event_time DateTime64(3), arr Array(Int64), marker String) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO dt_alter_scope VALUES \
+             (1, '2026-03-08 07:30:00', [], 'orig'), \
+             (2, '2026-03-08 08:00:00', [], 'orig')",
+        )
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 39, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            // Temporal comparison matches row 1 while `arr[1]` stays unbound (NULL, not 0).
+            db.query(
+                "ALTER TABLE dt_alter_scope UPDATE marker = 'temporal_only' \
+                 WHERE event_time = '2026-03-08T02:30:00-05:00' AND arr[1] IS NULL",
+            )
+            .unwrap();
+            // `arr[1] = 0` must NOT match during replicated ALTER TABLE DELETE WHERE.
+            db.query("ALTER TABLE dt_alter_scope DELETE WHERE arr[1] = 0")
+                .unwrap();
+        });
+        let scope_rows: Vec<(i64, String)> = db
+            .query("SELECT id, marker FROM dt_alter_scope ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            scope_rows,
+            vec![(1, "temporal_only".into()), (2, "orig".into())],
+            "replicated level-2 ALTER TABLE must bind only temporal types, not Array/Map"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datetime64_tuple_in_and_tuple_eq_follow_the_entry_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+        let dir = test_temp_dir("apply_level_dt64_tuple_in_and_eq");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for sql in [
+            "CREATE TABLE dt_teq (id Int64, k Int64, ev_dt DateTime64(3), marker String) ENGINE=MergeTree ORDER BY id",
+            "INSERT INTO dt_teq VALUES (1, 10, '2024-01-01 00:00:00', 'orig'), (2, 20, '2024-01-02 00:00:00', 'orig')",
+            "CREATE TABLE dt_tin_rhs (k Int64, ev_dt DateTime64(3)) ENGINE=MergeTree ORDER BY k",
+            "INSERT INTO dt_tin_rhs VALUES (10, '2024-01-01T00:00:00Z')",
+        ] {
+            db.query(sql).unwrap();
+        }
+
+        let ids_with = |marker: &str| -> Vec<i64> {
+            db.query(&format!(
+                "SELECT id FROM dt_teq WHERE marker = '{marker}' ORDER BY id"
+            ))
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect()
+        };
+
+        // Level 1 (and unstamped): preserves pre-level-2 string/canonical tuple comparison
+        // where `'2024-01-01 00:00:00'` != `'2024-01-01T00:00:00Z'`.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 91, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query(
+                "UPDATE dt_teq SET marker = 'l1_eq' WHERE (k, ev_dt) = (10, '2024-01-01T00:00:00Z')",
+            )
+            .unwrap();
+            db.query(
+                "UPDATE dt_teq SET marker = 'l1_in' WHERE (k, ev_dt) IN (SELECT k, ev_dt FROM dt_tin_rhs)",
+            )
+            .unwrap();
+        });
+        assert!(ids_with("l1_eq").is_empty(), "level-1 tuple equality must match pre-level-2");
+        assert!(ids_with("l1_in").is_empty(), "level-1 tuple IN subquery must match pre-level-2");
+
+        // Level 2: declared DateTime64 instant comparison activates for both tuple equality and
+        // tuple IN subquery.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 92, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            db.query(
+                "UPDATE dt_teq SET marker = 'l2_eq' WHERE (k, ev_dt) = (10, '2024-01-01T00:00:00Z')",
+            )
+            .unwrap();
+        });
+        assert_eq!(ids_with("l2_eq"), vec![1], "level-2 tuple equality must match by instant");
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 93, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            db.query(
+                "UPDATE dt_teq SET marker = 'l2_in' WHERE (k, ev_dt) IN (SELECT k, ev_dt FROM dt_tin_rhs)",
+            )
+            .unwrap();
+        });
+        assert_eq!(ids_with("l2_in"), vec![1], "level-2 tuple IN subquery must match by instant");
+
+        // Direct DELETE via tuple IN subquery also matches by instant.
+        db.query("DELETE FROM dt_teq WHERE (k, ev_dt) IN (SELECT k, ev_dt FROM dt_tin_rhs)")
+            .unwrap();
+        let remaining: Vec<i64> = db
+            .query("SELECT id FROM dt_teq ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(remaining, vec![2], "direct DELETE tuple IN subquery must delete row 1");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_1_replicated_dml_preserves_array_subscript_binding() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+        let dir = test_temp_dir("level_1_replicated_dml_array_subscript");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for sql in [
+            "CREATE TABLE arr_dml (id Int64, arr Array(Int64), marker String) ENGINE=MergeTree ORDER BY id",
+            "INSERT INTO arr_dml VALUES (1, [], 'orig'), (2, [10, 20], 'orig')",
+        ] {
+            db.query(sql).unwrap();
+        }
+
+        // Level-1 replicated UPDATE and DELETE must keep declared Array subscript type binding
+        // so out-of-bounds empty-array `arr[1]` resolves to ClickHouse default `0` (not NULL).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query("UPDATE arr_dml SET marker = 'updated' WHERE arr[1] = 0")
+                .unwrap();
+        });
+        let updated: Vec<i64> = db
+            .query("SELECT id FROM arr_dml WHERE marker = 'updated' ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(updated, vec![1], "level-1 replicated UPDATE must preserve Array(Int64) subscript binding");
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query("DELETE FROM arr_dml WHERE arr[1] = 0").unwrap();
+        });
+        let remaining: Vec<i64> = db
+            .query("SELECT id FROM arr_dml ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(remaining, vec![2], "level-1 replicated DELETE must preserve Array(Int64) subscript binding");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_delete_and_update_in_subquery_follow_datetime64_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+        let dir = test_temp_dir("apply_level_datetime64_subquery_dml");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for sql in [
+            "CREATE TABLE dt_sub (id Int64, tag String, ts DateTime64(3)) ENGINE=MergeTree ORDER BY id",
+            "INSERT INTO dt_sub VALUES (1, 'init', '2024-12-31 19:00:00'), (2, 'init', '2025-01-02 00:00:00')",
+        ] {
+            db.query(sql).unwrap();
+        }
+        // Flush so storage predicate pushdown and segment reads are also exercised.
+        db.custom_tables().flush_table("dt_sub").unwrap();
+
+        let rows_in = || -> Vec<(i64, String)> {
+            db.query("SELECT id, tag FROM dt_sub ORDER BY id")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+                .collect()
+        };
+
+        // Level-1 replicated DELETE ... WHERE id IN (SELECT ...) and UPDATE ... WHERE id IN (SELECT ...)
+        // must preserve pre-level-2 behavior (not matching `'2024-12-31 19:00:00'` against
+        // `'2025-01-01T00:00:00+05:00'` on column `ts`).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query(
+                "DELETE FROM dt_sub WHERE id IN (SELECT id FROM dt_sub WHERE ts = '2025-01-01T00:00:00+05:00')",
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            rows_in(),
+            vec![(1, "init".into()), (2, "init".into())],
+            "level-1 DELETE IN subquery must match pre-level-2"
+        );
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            db.query(
+                "UPDATE dt_sub SET tag = 'matched' WHERE id IN (SELECT id FROM dt_sub WHERE ts = '2025-01-01T00:00:00+05:00')",
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            rows_in(),
+            vec![(1, "init".into()), (2, "init".into())],
+            "level-1 UPDATE IN subquery must match pre-level-2"
+        );
+
+        // Level-2 replicated UPDATE ... WHERE id IN (SELECT ...) and DELETE ... WHERE id IN (SELECT ...)
+        // adopt declared-type instant comparison across subqueries and storage pushdown.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            db.query(
+                "UPDATE dt_sub SET tag = 'matched' WHERE id IN (SELECT id FROM dt_sub WHERE ts = '2025-01-01T00:00:00+05:00')",
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            rows_in(),
+            vec![(1, "matched".into()), (2, "init".into())],
+            "level-2 UPDATE IN subquery must use instant compare"
+        );
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 54, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE);
+            db.query(
+                "DELETE FROM dt_sub WHERE id IN (SELECT id FROM dt_sub WHERE ts = '2025-01-01T00:00:00+05:00')",
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            rows_in(),
+            vec![(2, "init".into())],
+            "level-2 DELETE IN subquery must use instant compare"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_level1_parity_across_val_eq_between_funcs_storage_and_fast_agg() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+        let dir = test_temp_dir("apply_level1_full_parity");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let l1 = LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1;
+
+        // 1. val_eq_sql: NULLIF, CASE operand, IS NOT DISTINCT FROM, IN (int) on String created_at.
+        db.query("CREATE TABLE eq_t (id Int64, created_at String) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO eq_t VALUES (1, '2026-03-08 00:00:00'), (2, '1767225600')")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 61, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query(
+                "DELETE FROM eq_t WHERE NULLIF(created_at, '2026-03-08T00:00:00Z') IS NULL",
+            )
+            .unwrap();
+            db.query(
+                "DELETE FROM eq_t WHERE CASE created_at WHEN '2026-03-08T00:00:00Z' THEN 1 ELSE 0 END = 1",
+            )
+            .unwrap();
+            db.query(
+                "DELETE FROM eq_t WHERE created_at IS NOT DISTINCT FROM '2026-03-08T00:00:00Z'",
+            )
+            .unwrap();
+            db.query("DELETE FROM eq_t WHERE created_at IN (1767225600)")
+                .unwrap();
+        });
+        let eq_ids: Vec<i64> = db
+            .query("SELECT id FROM eq_t ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(eq_ids, vec![1], "level-1 val_eq_sql must match dev");
+
+        // 2. BETWEEN: non-temporal label with timestamp-named bounds must stay text compare.
+        db.query(
+            "CREATE TABLE iv_t (id Int64, label String, start_time String, end_time String) ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO iv_t VALUES (1, '2026-03-08 00:00:00', '2026-03-08T00:00:00Z', '2026-03-09T00:00:00Z')",
+        )
+        .unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                db.custom_tables().flush_table("iv_t").unwrap();
+            }
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 62 + u64::from(flushed), || {
+                let _level = ApplyLevelScope::enter(l1);
+                db.query("DELETE FROM iv_t WHERE label BETWEEN start_time AND end_time")
+                    .unwrap();
+            });
+            let iv_ids: Vec<i64> = db
+                .query("SELECT id FROM iv_t ORDER BY id")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(iv_ids, vec![1], "level-1 BETWEEN (flushed={flushed}) must match dev");
+        }
+
+        // 3. Storage numeric/string predicates on flushed DateTime64(3) rows straddling bands.
+        db.query("CREATE TABLE pred_t (id Int64, d3 DateTime64(3)) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO pred_t VALUES (1, 10000000001), (2, 1767225600000)")
+            .unwrap();
+        db.custom_tables().flush_table("pred_t").unwrap();
+        let mut pred_tags: Vec<(i64, String)> = Vec::new();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 64, || {
+            let _level = ApplyLevelScope::enter(l1);
+            for (tag, sql) in [
+                ("gte", "SELECT id FROM pred_t WHERE d3 >= 9999999999 ORDER BY id"),
+                ("neq", "SELECT id FROM pred_t WHERE d3 != '1767225600' ORDER BY id"),
+                ("lt", "SELECT id FROM pred_t WHERE d3 < '9999999999' ORDER BY id"),
+            ] {
+                for r in db.query(sql).unwrap().rows {
+                    pred_tags.push((r[0].as_i64().unwrap(), tag.to_string()));
+                }
+            }
+            db.query(
+                "DELETE FROM pred_t WHERE id IN (SELECT id FROM pred_t WHERE d3 < '9999999999')",
+            )
+            .unwrap();
+        });
+        pred_tags.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        // Under level-1 band-scaling (dev), `9999999999 < 1e10` scales as seconds (~year 2286),
+        // so both rows (10_000_000_001 ms = 1970, 1_767_225_600_000 ms = 2026) satisfy `< '9999999999'`
+        // and neither satisfies `>= 9999999999`.
+        assert_eq!(
+            pred_tags,
+            vec![
+                (1, "lt".into()),
+                (2, "lt".into()),
+                (1, "neq".into()),
+                (2, "neq".into()),
+            ],
+            "level-1 storage predicates must match dev band-scaling"
+        );
+        let pred_surv: Vec<i64> = db
+            .query("SELECT id FROM pred_t ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert!(pred_surv.is_empty(), "level-1 DELETE IN (SELECT d3 < '9999999999') must match dev");
+
+        // 3b. '+'-prefixed numeric string storage predicates at level 1 must NOT parse as timestamps
+        // (dev used parse_timestamp_str_to_ns which rejects leading '+').
+        db.query("CREATE TABLE plus_t (id Int64, d3 DateTime64(3)) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO plus_t VALUES (1, 1000000000000)")
+            .unwrap();
+        db.custom_tables().flush_table("plus_t").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 74, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query("DELETE FROM plus_t WHERE d3 < '+1767225600'")
+                .unwrap();
+            db.query("DELETE FROM plus_t WHERE d3 = '+1000000000'")
+                .unwrap();
+        });
+        let plus_surv: Vec<i64> = db
+            .query("SELECT id FROM plus_t ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            plus_surv,
+            vec![1],
+            "level-1 storage predicate with '+'-prefixed numeric string must keep row 1 like dev"
+        );
+
+        // 4. TIME_BUCKET and toUnixTimestamp* at level 1.
+        db.query("CREATE TABLE fn_src (id Int64, s String, p String, e70 String) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "INSERT INTO fn_src VALUES (1, '2026-03-08 00:00:30', '1969-12-31 23:59:59.5', '1970-01-01 00:00:01')",
+        )
+        .unwrap();
+        let fn_row = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 65, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query(
+                "SELECT time_bucket(60000, s), toUnixTimestamp(p), toUnixTimestamp64Milli(p) FROM fn_src",
+            )
+            .unwrap()
+            .rows
+            .into_iter()
+            .next()
+            .unwrap()
+        });
+        assert!(matches!(fn_row[0], JsonValue::Null), "level-1 time_bucket on ISO string must be NULL");
+        assert_eq!(fn_row[1].as_i64(), Some(0), "level-1 toUnixTimestamp pre-1970 must truncate toward 0");
+        assert_eq!(fn_row[2].as_i64(), Some(-500), "level-1 toUnixTimestamp64Milli pre-1970 must truncate");
+        // Level-1 toYear(toDateTime64(e70, 3)) must keep dev auto-scaling (2001), while direct
+        // evaluation treats non-constant toDateTime64 output as exact Unix ns (1970).
+        let direct_dt64_year = db
+            .query("SELECT toYear(toDateTime64(e70, 3)) FROM fn_src")
+            .unwrap()
+            .rows[0][0]
+            .as_i64();
+        assert_eq!(
+            direct_dt64_year,
+            Some(1970),
+            "direct toYear(toDateTime64(e70, 3)) must not rescale ns"
+        );
+        let l1_dt64_year = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 79, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query("SELECT toYear(toDateTime64(e70, 3)) FROM fn_src")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+        });
+        assert_eq!(
+            l1_dt64_year,
+            Some(2001),
+            "level-1 toYear(toDateTime64(e70, 3)) must match dev auto-scaling"
+        );
+        // Replicated `DELETE ... WHERE toYear(toDateTime(n)) = 1970` with n = 5000:
+        // dev scales 5e12 ns as ms -> 5e18 (year 2128) and keeps row 1 at level 1; direct yields 1970.
+        db.query("CREATE TABLE dt_del_l1 (id Int64, n Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO dt_del_l1 VALUES (1, 5000)").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 86, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query("DELETE FROM dt_del_l1 WHERE toYear(toDateTime(n)) = 1970")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT id FROM dt_del_l1").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "level-1 DELETE WHERE toYear(toDateTime(n)) = 1970 must keep row 1 like dev"
+        );
+        assert_eq!(
+            db.query("SELECT toYear(toDateTime(n)) FROM dt_del_l1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1970),
+            "direct toYear(toDateTime(n)) with n=5000 must return 1970 without rescaling ns"
+        );
+
+        // 5. Conditional eval_expr_to_unix_ns branch recursion must stay disabled at level 1
+        // (covers both COALESCE and DATE_TRUNC(IF(..))).
+        db.query("CREATE TABLE cond_ns (id Int64, start_ns Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO cond_ns VALUES (1, 1700000000000)")
+            .unwrap();
+        let dt_if_year = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 75, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query("SELECT toYear(DATE_TRUNC('year', IF(id = 1, start_ns, 0))) FROM cond_ns")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+        });
+        assert_eq!(
+            dt_if_year,
+            Some(2023),
+            "level-1 DATE_TRUNC(IF(id=1, start_ns, 0)) must band-scale 1.7e12 as ms (2023) like dev"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 66, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query("DELETE FROM cond_ns WHERE toYear(COALESCE(start_ns, 0)) = 2023")
+                .unwrap();
+        });
+        assert!(
+            db.query("SELECT id FROM cond_ns").unwrap().rows.is_empty(),
+            "level-1 toYear(COALESCE(start_ns, 0)) must band-scale 1.7e12 as ms (2023) like dev"
+        );
+
+        // 6. Fast-agg min/max, string ordering, and HAVING/derived type binding at level 1.
+        db.query(
+            "CREATE TABLE fa_t (id Int64, k Int64, d3 DateTime64(3), arr Array(Int64)) ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO fa_t VALUES (1, 1, 1767225600000, [1]), (2, 1, '2026-06-01 00:00:00', [])",
+        )
+        .unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                db.custom_tables().flush_table("fa_t").unwrap();
+            }
+            let last = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                67 + u64::from(flushed),
+                || {
+                    let _level = ApplyLevelScope::enter(l1);
+                    db.query("SELECT max(d3), toTypeName(max(d3)) FROM fa_t GROUP BY k")
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                },
+            );
+            if !flushed {
+                // Memtable fast-agg keeps CtGlobalAcc::Max::finalize legacy int-before-string precedence.
+                assert_eq!(
+                    last[0]
+                        .as_i64()
+                        .or_else(|| last[0].as_str().and_then(|s| s.parse().ok())),
+                    Some(1767225600000),
+                    "level-1 memtable fast-agg max(d3) must return int 1767225600000 like dev"
+                );
+            } else {
+                // Flushing mixed int+string values into one segment uses COL_ENC_JSON_LINES, so
+                // fast-agg falls back to row aggregation (compare_json_total: "1767225600000" < "2026-06-01 00:00:00").
+                assert_eq!(
+                    last[0].as_str(),
+                    Some("2026-06-01 00:00:00"),
+                    "level-1 single-segment mixed max(d3) fallback must match dev"
+                );
+            }
+            assert_ne!(
+                last[1].as_str(),
+                Some("DateTime64(3)"),
+                "level-1 fast-agg toTypeName(max(d3)) (flushed={flushed}) must not bind declared type"
+            );
+        }
+
+        // Flushed multi-segment fast-agg (typed int segment + typed string segment) stays on the
+        // columnar fast-agg path and merges via CtGlobalAcc::Max with legacy int-before-string precedence.
+        db.query("CREATE TABLE fa_t2 (id Int64, k Int64, d3 DateTime64(3)) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO fa_t2 VALUES (1, 1, 1767225600000)")
+            .unwrap();
+        db.custom_tables().flush_table("fa_t2").unwrap();
+        db.query("INSERT INTO fa_t2 VALUES (2, 1, '2026-06-01 00:00:00')")
+            .unwrap();
+        db.custom_tables().flush_table("fa_t2").unwrap();
+        let multi_seg = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 69, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query("SELECT max(d3), min(d3), toTypeName(max(d3)) FROM fa_t2 GROUP BY k")
+                .unwrap()
+                .rows
+                .into_iter()
+                .next()
+                .unwrap()
+        });
+        assert_eq!(
+            multi_seg[0]
+                .as_i64()
+                .or_else(|| multi_seg[0].as_str().and_then(|s| s.parse().ok())),
+            Some(1767225600000),
+            "level-1 two-segment flushed fast-agg max(d3) must return int 1767225600000 like dev"
+        );
+        assert_eq!(
+            multi_seg[1]
+                .as_i64()
+                .or_else(|| multi_seg[1].as_str().and_then(|s| s.parse().ok())),
+            Some(1767225600000),
+            "level-1 two-segment flushed fast-agg min(d3) must keep legacy int-before-string precedence"
+        );
+        assert_ne!(
+            multi_seg[2].as_str(),
+            Some("DateTime64(3)"),
+            "level-1 two-segment flushed fast-agg toTypeName(max(d3)) must not bind declared type"
+        );
+
+        // Single-segment flushed string DateTime64(3) stays on columnar fast-agg and preserves
+        // lexicographical byte ordering ('T' > ' ') for min/max and GROUP BY ... ORDER BY at level 1.
+        db.query("CREATE TABLE fa_str (id Int64, k Int64, d3 DateTime64(3)) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "INSERT INTO fa_str VALUES \
+             (1, 1, '2026-06-01 23:00:00'), (2, 1, '2026-06-01T01:00:00Z'), \
+             (3, 2, '2026-06-01T02:00:00Z')",
+        )
+        .unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                db.custom_tables().flush_table("fa_str").unwrap();
+            }
+            let str_rows = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                70 + u64::from(flushed),
+                || {
+                    let _level = ApplyLevelScope::enter(l1);
+                    db.query(
+                        "SELECT k, min(d3), max(d3), toTypeName(max(d3)) \
+                         FROM fa_str GROUP BY k ORDER BY min(d3) ASC",
+                    )
+                    .unwrap()
+                    .rows
+                },
+            );
+            assert_eq!(str_rows.len(), 2);
+            // Lexicographical (' ' < 'T'): group k=1 min is '2026-06-01 23:00:00' < k=2 '2026-06-01T02:00:00Z'.
+            assert_eq!(str_rows[0][0].as_i64(), Some(1), "level-1 ORDER BY min(d3) (flushed={flushed})");
+            assert_eq!(
+                str_rows[0][1].as_str(),
+                Some("2026-06-01 23:00:00"),
+                "level-1 fast-agg string min(d3) (flushed={flushed}) must use lexicographical order like dev"
+            );
+            assert_eq!(
+                str_rows[0][2].as_str(),
+                Some("2026-06-01T01:00:00Z"),
+                "level-1 fast-agg string max(d3) (flushed={flushed}) must use lexicographical order like dev"
+            );
+            assert_ne!(
+                str_rows[0][3].as_str(),
+                Some("DateTime64(3)"),
+                "level-1 fast-agg string toTypeName(max(d3)) (flushed={flushed}) must not bind declared type"
+            );
+            // Fast-agg HAVING gate (hav_ctx.bind_subscript_types_map): verify directly via
+            // `try_custom_table_fast_agg` (non-vacuous: must return `Some`) that direct/level-2
+            // binds DateTime64(3) on `max(d3)`/`min(d3)` so HAVING matches, while level-1 leaves
+            // `hav_ctx` unbound and returns empty (matching dev).
+            let fa_str_schema = db.custom_tables().describe_table("fa_str").unwrap();
+            let hav_sql =
+                "SELECT k FROM fa_str GROUP BY k HAVING toTypeName(max(d3)) = 'DateTime64(3)'";
+            let Statement::Select(hav_stmt) = crate::query::parser::parse_query(hav_sql).unwrap()
+            else {
+                panic!("expected Select");
+            };
+            let direct_hav_fast = try_custom_table_fast_agg(
+                &db,
+                "fa_str",
+                &fa_str_schema,
+                false,
+                &[],
+                &hav_stmt,
+                &EvalContext::default(),
+                &QueryExecutionContext::default(),
+                Instant::now(),
+            )
+            .unwrap()
+            .expect("fast-agg HAVING toTypeName(max(d3)) must execute on fast-agg path");
+            assert_eq!(
+                direct_hav_fast.rows.len(),
+                2,
+                "direct fast-agg HAVING toTypeName(max(d3)) (flushed={flushed}) must match both groups"
+            );
+            let l1_hav_fast = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                76 + u64::from(flushed),
+                || {
+                    let _level = ApplyLevelScope::enter(l1);
+                    try_custom_table_fast_agg(
+                        &db,
+                        "fa_str",
+                        &fa_str_schema,
+                        false,
+                        &[],
+                        &hav_stmt,
+                        &EvalContext::default(),
+                        &QueryExecutionContext::default(),
+                        Instant::now(),
+                    )
+                    .unwrap()
+                    .expect("level-1 fast-agg HAVING must stay on fast-agg path")
+                },
+            );
+            assert!(
+                l1_hav_fast.rows.is_empty(),
+                "level-1 fast-agg HAVING toTypeName(max(d3)) (flushed={flushed}) must not bind declared type"
+            );
+            // Temporal instant HAVING comparison (`min(d3) = '2026-06-01 01:00:00'`): direct
+            // compares chronologically ('2026-06-01T01:00:00Z' == '2026-06-01 01:00:00' -> group 1);
+            // level-1 keeps lexicographical min ('2026-06-01 23:00:00') -> empty.
+            let direct_ts_hav = db
+                .query("SELECT k FROM fa_str GROUP BY k HAVING min(d3) = '2026-06-01 01:00:00'")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                direct_ts_hav,
+                vec![vec![JsonValue::Int(1)]],
+                "direct fast-agg HAVING min(d3) instant compare (flushed={flushed}) must match group 1"
+            );
+            let l1_ts_hav = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                80 + u64::from(flushed),
+                || {
+                    let _level = ApplyLevelScope::enter(l1);
+                    db.query(
+                        "SELECT k FROM fa_str GROUP BY k HAVING min(d3) = '2026-06-01 01:00:00'",
+                    )
+                    .unwrap()
+                    .rows
+                },
+            );
+            assert!(
+                l1_ts_hav.is_empty(),
+                "level-1 fast-agg HAVING min(d3) (flushed={flushed}) must keep legacy lexicographic min"
+            );
+        }
+
+        // 7. Name-based temporal detection preserved for String / Int64 timestamp-named columns
+        // across single-table SELECT, copart anti-match, Pat3 decorrelation, and vectorized join.
+        db.query("CREATE TABLE raw_ns_t (id Int64, created_ns Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO raw_ns_t VALUES (1, 1700000000000000000)")
+            .unwrap();
+        let res = db
+            .query("SELECT id FROM raw_ns_t WHERE created_ns > '1767225600'")
+            .unwrap();
+        assert!(
+            res.rows.is_empty(),
+            "Int64 created_ns=1.7e18 > '1767225600' must compare by instant and return empty"
+        );
+
+        let admin = resolve_caller_identity(&db, None).unwrap();
+        let empty_ctes = CteMap::new();
+
+        // 7a. Copart self-antimatch (`try_execute_copart_self_antimatch_agg`):
+        // Two disjoint flushed segments on `cop_ord` and `cop_fact` with String `created_at` /
+        // `updated_at` in mixed ISO formats ('2026-03-08 12:00:00' > '2026-03-08T10:00:00Z' by
+        // instant, but '<' lexicographically). With name-based detection kept, copart sets
+        // `late_cols_are_temporal = true`, so `build_dict_rank_pair` aborts raw-byte dict-rank
+        // compare on mixed ISO formats and `vj_cmp_streaming_cols` compares chronologically,
+        // returning [["s100", 1]] instead of empty.
+        assert!(
+            build_dict_rank_pair(
+                &[b"2026-03-08 12:00:00", b"2026-03-08 09:00:00"],
+                &[b"2026-03-08T10:00:00Z"],
+                true,
+            )
+            .is_none(),
+            "build_dict_rank_pair must abort byte-rank path on mixed ISO temporal formats"
+        );
+        db.query("CREATE TABLE dim_s (s_key Int64, s_name String) ENGINE=MergeTree ORDER BY s_key")
+            .unwrap();
+        db.query("INSERT INTO dim_s VALUES (100, 's100'), (200, 's200')")
+            .unwrap();
+        db.custom_tables().flush_table("dim_s").unwrap();
+        db.query("CREATE TABLE cop_ord (o_key Int64, status String) ENGINE=MergeTree ORDER BY o_key")
+            .unwrap();
+        db.query("INSERT INTO cop_ord VALUES (1, 'F'), (2, 'F')")
+            .unwrap();
+        db.custom_tables().flush_table("cop_ord").unwrap();
+        db.query("INSERT INTO cop_ord VALUES (10, 'F'), (11, 'F')")
+            .unwrap();
+        db.custom_tables().flush_table("cop_ord").unwrap();
+        db.query(
+            "CREATE TABLE cop_fact (k Int64, v Int64, created_at String, updated_at String) \
+             ENGINE=MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO cop_fact VALUES \
+             (1, 100, '2026-03-08 12:00:00', '2026-03-08T10:00:00Z'), \
+             (1, 200, '2026-03-08 09:00:00', '2026-03-08T10:00:00Z')",
+        )
+        .unwrap();
+        db.custom_tables().flush_table("cop_fact").unwrap();
+        db.query(
+            "INSERT INTO cop_fact VALUES \
+             (10, 100, '2026-03-08 08:00:00', '2026-03-08T10:00:00Z')",
+        )
+        .unwrap();
+        db.custom_tables().flush_table("cop_fact").unwrap();
+
+        let copart_sql = "SELECT s.s_name, COUNT(*) AS numwait \
+            FROM dim_s s \
+            INNER JOIN cop_fact l1 ON s.s_key = l1.v \
+            INNER JOIN cop_ord o ON o.o_key = l1.k \
+            WHERE o.status = 'F' \
+              AND l1.created_at > l1.updated_at \
+              AND EXISTS (SELECT 1 FROM cop_fact l2 WHERE l2.k = l1.k AND l2.v <> l1.v) \
+              AND NOT EXISTS (SELECT 1 FROM cop_fact l3 WHERE l3.k = l1.k AND l3.v <> l1.v AND l3.created_at > l3.updated_at) \
+            GROUP BY s.s_name";
+        let Statement::Select(copart_stmt) = crate::query::parser::parse_query(copart_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let expected_copart = vec![vec![JsonValue::String("s100".into()), JsonValue::Int(1)]];
+        let fast_res = try_execute_copart_self_antimatch_agg(
+            &db,
+            &copart_stmt,
+            &empty_ctes,
+            None,
+            &admin,
+            Instant::now(),
+        )
+        .unwrap()
+        .expect("copart fast path must execute on String created_at > updated_at");
+        assert_eq!(
+            fast_res.rows, expected_copart,
+            "copart fast path on String created_at > updated_at must compare chronologically"
+        );
+        let copart_rows = db.query(copart_sql).unwrap().rows;
+        assert_eq!(
+            copart_rows, expected_copart,
+            "copart query on String created_at > updated_at must return s100 chronologically"
+        );
+
+        // 7b. Decorrelated Pattern-3 EXISTS (`decorrelate_where_subqueries`):
+        // Flushed table with String `created_at`/`updated_at` and Int64 `created_ns`.
+        db.query(
+            "CREATE TABLE dec_fact (k Int64, v Int64, created_at String, updated_at String, created_ns Int64) \
+             ENGINE=MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO dec_fact VALUES \
+             (1, 10, '2026-03-08 12:00:00', '2026-03-08T10:00:00Z', 1700000000000000000), \
+             (1, 20, '2026-03-08 12:00:00', '2026-03-08T10:00:00Z', 1700000000000000000)",
+        )
+        .unwrap();
+        db.custom_tables().flush_table("dec_fact").unwrap();
+
+        let dec_str_sql = "SELECT l1.v FROM dec_fact l1 \
+            WHERE EXISTS (SELECT 1 FROM dec_fact l2 WHERE l2.k = l1.k AND l2.v <> l1.v AND l2.created_at > l2.updated_at) \
+            ORDER BY l1.v";
+        let Statement::Select(mut dec_stmt) =
+            crate::query::parser::parse_query(dec_str_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let mut dec_ctx = EvalContext::default();
+        decorrelate_where_subqueries(
+            &db,
+            &mut dec_stmt,
+            &empty_ctes,
+            &mut dec_ctx,
+            Instant::now(),
+            None,
+            "",
+            &QueryExecutionContext::default(),
+            0,
+            &admin,
+        )
+        .unwrap();
+        assert!(
+            dec_ctx
+                .extras
+                .as_deref()
+                .is_some_and(|e| !e.corr_ne_tables.is_empty()),
+            "decorrelate_where_subqueries Pat3 must execute on String created_at > updated_at"
+        );
+        let dec_str_ids: Vec<i64> = db
+            .query(dec_str_sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            dec_str_ids,
+            vec![10, 20],
+            "Pat3 decorrelation on String created_at > updated_at must compare chronologically"
+        );
+
+        let dec_ns_sql = "SELECT l1.v FROM dec_fact l1 \
+            WHERE EXISTS (SELECT 1 FROM dec_fact l2 WHERE l2.k = l1.k AND l2.v <> l1.v AND l2.created_ns > '1767225600') \
+            ORDER BY l1.v";
+        let Statement::Select(mut dec_ns_stmt) =
+            crate::query::parser::parse_query(dec_ns_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let mut dec_ns_ctx = EvalContext::default();
+        decorrelate_where_subqueries(
+            &db,
+            &mut dec_ns_stmt,
+            &empty_ctes,
+            &mut dec_ns_ctx,
+            Instant::now(),
+            None,
+            "",
+            &QueryExecutionContext::default(),
+            0,
+            &admin,
+        )
+        .unwrap();
+        assert!(
+            !dec_ns_ctx
+                .extras
+                .as_deref()
+                .is_some_and(|e| !e.corr_ne_tables.is_empty()),
+            "decorrelate_where_subqueries Pat3 must defer Int64 created_ns > '1767225600' when resolve_inner_col sets is_ts=true"
+        );
+        assert!(
+            db.query(dec_ns_sql).unwrap().rows.is_empty(),
+            "Pat3 decorrelation on Int64 created_ns > '1767225600' must compare by instant (empty)"
+        );
+        // Level-1 decorrelation parity on flushed String created_at > updated_at:
+        // dev pushes raw-byte `ColCmp` into storage (`single_branch_pushed_all = true`), where
+        // `'2026-03-08 12:00:00' > '2026-03-08T10:00:00Z'` is false in ASCII -> empty.
+        let l1_dec_str_ids: Vec<i64> =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 82, || {
+                let _level = ApplyLevelScope::enter(l1);
+                db.query(dec_str_sql)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|r| r[0].as_i64().unwrap())
+                    .collect()
+            });
+        assert!(
+            l1_dec_str_ids.is_empty(),
+            "level-1 Pat3 decorrelation on flushed String created_at > updated_at must match dev raw-byte ColCmp pushdown"
+        );
+
+        // 7c. Vectorized join (`try_execute_vectorized_ctseg_join_agg` / `vj_col_is_temporal`):
+        db.query(
+            "CREATE TABLE vj_a (id Int64, k Int64, created_at String, created_ns Int64) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE vj_b (k Int64, updated_at String) ENGINE=MergeTree ORDER BY k")
+            .unwrap();
+        db.query(
+            "INSERT INTO vj_a VALUES (1, 100, '2026-03-08 12:00:00', 1700000000000000000)",
+        )
+        .unwrap();
+        db.query("INSERT INTO vj_b VALUES (100, '2026-03-08T10:00:00Z')")
+            .unwrap();
+        db.custom_tables().flush_table("vj_a").unwrap();
+        db.custom_tables().flush_table("vj_b").unwrap();
+
+        let vj_a_schema = db.custom_tables().describe_table("vj_a").unwrap();
+        let mut vj_ctx = EvalContext::default();
+        vj_ctx.bind_subscript_types(&vj_a_schema, "a");
+
+        // CmpColCol executes inline inside vectorized join with `is_ts = true`.
+        let vj_col_sql = "SELECT a.k, COUNT(*) FROM vj_a a INNER JOIN vj_b b ON a.k = b.k \
+            WHERE a.created_at > b.updated_at GROUP BY a.k";
+        let Statement::Select(vj_col_stmt) =
+            crate::query::parser::parse_query(vj_col_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let vj_col_res = try_execute_vectorized_ctseg_join_agg(
+            &db,
+            &vj_col_stmt,
+            "vj_a",
+            &empty_ctes,
+            None,
+            true,
+            None,
+            true,
+            &[],
+            &[],
+            &vj_ctx,
+            Instant::now(),
+        )
+        .unwrap()
+        .expect("vectorized join CmpColCol must execute inline");
+        assert_eq!(
+            vj_col_res.rows,
+            vec![vec![JsonValue::Int(100), JsonValue::Int(1)]],
+            "vectorized join CmpColCol on String created_at > updated_at must compare chronologically"
+        );
+        assert_eq!(
+            db.query(vj_col_sql).unwrap().rows,
+            vec![vec![JsonValue::Int(100), JsonValue::Int(1)]]
+        );
+
+        // CmpColLit on String `created_at` and Int64 `created_ns`: `vj_col_is_temporal` returns
+        // true so vectorized join defers to SQL instant evaluation (returns None) and produces
+        // exact chronological results end-to-end.
+        let vj_str_lit_sql = "SELECT a.k, COUNT(*) FROM vj_a a INNER JOIN vj_b b ON a.k = b.k \
+            WHERE a.created_at > '2026-03-08T10:00:00Z' GROUP BY a.k";
+        let Statement::Select(vj_str_lit_stmt) =
+            crate::query::parser::parse_query(vj_str_lit_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        assert!(
+            try_execute_vectorized_ctseg_join_agg(
+                &db,
+                &vj_str_lit_stmt,
+                "vj_a",
+                &empty_ctes,
+                None,
+                true,
+                None,
+                true,
+                &[],
+                &[],
+                &vj_ctx,
+                Instant::now(),
+            )
+            .unwrap()
+            .is_none(),
+            "vectorized join must defer String created_at literal compare when vj_col_is_temporal is true"
+        );
+        assert_eq!(
+            db.query(vj_str_lit_sql).unwrap().rows,
+            vec![vec![JsonValue::Int(100), JsonValue::Int(1)]],
+            "vectorized join query on String created_at > '2026-03-08T10:00:00Z' must match row"
+        );
+
+        let vj_ns_lit_sql = "SELECT a.k, COUNT(*) FROM vj_a a INNER JOIN vj_b b ON a.k = b.k \
+            WHERE a.created_ns > '1767225600' GROUP BY a.k";
+        let Statement::Select(vj_ns_lit_stmt) =
+            crate::query::parser::parse_query(vj_ns_lit_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        assert!(
+            try_execute_vectorized_ctseg_join_agg(
+                &db,
+                &vj_ns_lit_stmt,
+                "vj_a",
+                &empty_ctes,
+                None,
+                true,
+                None,
+                true,
+                &[],
+                &[],
+                &vj_ctx,
+                Instant::now(),
+            )
+            .unwrap()
+            .is_none(),
+            "vectorized join must defer Int64 created_ns literal compare when vj_col_is_temporal is true"
+        );
+        assert!(
+            db.query(vj_ns_lit_sql).unwrap().rows.is_empty(),
+            "vectorized join query on Int64 created_ns > '1767225600' must compare by instant (empty)"
+        );
+        // Level-1 vectorized join parity on String created_at > updated_at and Int64 created_ns.
+        let l1_vj_col = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 83, || {
+            let _level = ApplyLevelScope::enter(l1);
+            try_execute_vectorized_ctseg_join_agg(
+                &db,
+                &vj_col_stmt,
+                "vj_a",
+                &empty_ctes,
+                None,
+                true,
+                None,
+                true,
+                &[],
+                &[],
+                &vj_ctx,
+                Instant::now(),
+            )
+            .unwrap()
+            .expect("level-1 vectorized join CmpColCol must execute inline")
+        });
+        assert_eq!(
+            l1_vj_col.rows,
+            vec![vec![JsonValue::Int(100), JsonValue::Int(1)]],
+            "level-1 vectorized join CmpColCol on String created_at > updated_at must match dev"
+        );
+        let l1_vj_ns = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 84, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query(vj_ns_lit_sql).unwrap().rows
+        });
+        assert!(
+            l1_vj_ns.is_empty(),
+            "level-1 vectorized join query on Int64 created_ns > '1767225600' must match dev"
+        );
+        // At level 1, VjLit::for_column keeps dev's inline VjLit::Str byte compare for String
+        // timestamp-named columns ('2026-03-08 12:00:00' > '2026-03-08T10:00:00Z' is false in ASCII).
+        let l1_vj_str_lit = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 87, || {
+            let _level = ApplyLevelScope::enter(l1);
+            try_execute_vectorized_ctseg_join_agg(
+                &db,
+                &vj_str_lit_stmt,
+                "vj_a",
+                &empty_ctes,
+                None,
+                true,
+                None,
+                true,
+                &[],
+                &[],
+                &vj_ctx,
+                Instant::now(),
+            )
+            .unwrap()
+            .expect("level-1 vectorized join CmpColLit on String created_at must run inline like dev")
+        });
+        assert!(
+            l1_vj_str_lit.rows.is_empty(),
+            "level-1 vectorized join String created_at > ISO-T must keep dev inline byte compare"
+        );
+
+        // 7d. Level-1 flushed String temporal-named pushdown parity (dev pushed raw-byte GtStr and
+        // ColCmp on flushed String columns in SELECT/subquery scans, whereas direct queries defer
+        // to chronological compare).
+        db.query(
+            "CREATE TABLE str_ts_l1 (id Int64, created_at String, updated_at String) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO str_ts_l1 VALUES \
+             (1, '2026-03-08 12:00:00', '2026-03-08T10:00:00Z')",
+        )
+        .unwrap();
+        db.custom_tables().flush_table("str_ts_l1").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 85, || {
+            let _level = ApplyLevelScope::enter(l1);
+            db.query(
+                "DELETE FROM str_ts_l1 WHERE id IN \
+                 (SELECT id FROM str_ts_l1 WHERE created_at > '2026-03-08T10:00:00Z')",
+            )
+            .unwrap();
+            db.query(
+                "DELETE FROM str_ts_l1 WHERE id IN \
+                 (SELECT id FROM str_ts_l1 WHERE created_at > updated_at)",
+            )
+            .unwrap();
+        });
+        let str_ts_surv: Vec<i64> = db
+            .query("SELECT id FROM str_ts_l1 ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            str_ts_surv,
+            vec![1],
+            "level-1 flushed String temporal-named subquery pushdown must keep dev raw-byte parity"
+        );
+        // Direct SELECT on the same flushed row compares chronologically and matches row 1.
+        assert_eq!(
+            db.query("SELECT id FROM str_ts_l1 WHERE created_at > '2026-03-08T10:00:00Z'")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "direct query on flushed String created_at > ISO-T literal must compare chronologically"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM str_ts_l1 WHERE created_at > updated_at")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "direct query on flushed String created_at > updated_at must compare chronologically"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
