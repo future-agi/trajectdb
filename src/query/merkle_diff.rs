@@ -489,33 +489,125 @@ pub fn diff_trajectories_merkle(
             common += 1;
         }
 
-        let lca_hash = if common > 0 {
-            Some(chain_a[common - 1].node_hash)
+        // Check whether earlier chronologically aligned DAG steps shared an identical context
+        // head before a mid-trajectory prompt rewrite (such as changing the system prompt) broke
+        // the Merkle root on later turns. Gated behind apply level 2 so level-1 replicated DML
+        // subqueries preserve baseline deepest-head comparison semantics.
+        let use_step_prefix =
+            !crate::cluster::apply_level::legacy_merkle_step_prefix_diff_active();
+        let dag_spans_a: Vec<&Span> = if use_step_prefix {
+            ordered_a
+                .iter()
+                .copied()
+                .filter(|s| s.context_dag_head.is_some())
+                .collect()
         } else {
-            None
+            Vec::new()
         };
-        let shared_prefix_tokens: u64 = chain_a[..common]
-            .iter()
-            .map(|n| n.approx_tokens as u64)
-            .sum();
+        let dag_spans_b: Vec<&Span> = if use_step_prefix {
+            ordered_b
+                .iter()
+                .copied()
+                .filter(|s| s.context_dag_head.is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut shared_dag_steps = 0usize;
+        let max_shared_steps = dag_spans_a.len().min(dag_spans_b.len());
+        while shared_dag_steps < max_shared_steps
+            && dag_spans_a[shared_dag_steps].context_dag_head
+                == dag_spans_b[shared_dag_steps].context_dag_head
+        {
+            shared_dag_steps += 1;
+        }
+
         let total_tokens_a: u64 = chain_a.iter().map(|n| n.approx_tokens as u64).sum();
         let total_tokens_b: u64 = chain_b.iter().map(|n| n.approx_tokens as u64).sum();
         let denom = total_tokens_a.max(total_tokens_b).max(1) as f64;
-        let prefix_share_ratio = (shared_prefix_tokens as f64) / denom;
 
-        let div_node_a = chain_a.get(common).copied();
-        let div_node_b = chain_b.get(common).copied();
-
-        let branch_a_div_span_name = if div_node_a.is_some() {
-            find_divergence_span_name(&ordered_a, common, merkle, &mut node_cache)
+        let shared_step_chain = if use_step_prefix && shared_dag_steps > 0 {
+            let shared_head = dag_spans_a[shared_dag_steps - 1]
+                .context_dag_head
+                .expect("filtered to Some");
+            Some(resolve_dag_chain_cached(shared_head, merkle, &mut node_cache)?)
         } else {
             None
         };
-        let branch_b_div_span_name = if div_node_b.is_some() {
-            find_divergence_span_name(&ordered_b, common, merkle, &mut node_cache)
+
+        let (
+            lca_hash,
+            common_prefix_depth,
+            shared_prefix_tokens,
+            div_node_a,
+            div_node_b,
+            branch_a_div_span_name,
+            branch_b_div_span_name,
+        ) = if let Some(ref sc) = shared_step_chain
+            && common < sc.len()
+        {
+            let lca = sc.last().map(|n| n.node_hash);
+            let shared_toks: u64 = sc.iter().map(|n| n.approx_tokens as u64).sum();
+            let div_span_a = dag_spans_a.get(shared_dag_steps).copied();
+            let div_span_b = dag_spans_b.get(shared_dag_steps).copied();
+            let (dn_a, dn_b) = match (
+                div_span_a.and_then(|s| s.context_dag_head),
+                div_span_b.and_then(|s| s.context_dag_head),
+            ) {
+                (Some(da_h), Some(db_h)) => {
+                    let ca = resolve_dag_chain_cached(da_h, merkle, &mut node_cache)?;
+                    let cb = resolve_dag_chain_cached(db_h, merkle, &mut node_cache)?;
+                    let mlen = ca.len().min(cb.len());
+                    let mut c = 0usize;
+                    while c < mlen && ca[c].node_hash == cb[c].node_hash {
+                        c += 1;
+                    }
+                    (ca.get(c).copied(), cb.get(c).copied())
+                }
+                (Some(da_h), None) => {
+                    let ca = resolve_dag_chain_cached(da_h, merkle, &mut node_cache)?;
+                    (ca.get(sc.len()).or_else(|| ca.first()).copied(), None)
+                }
+                (None, Some(db_h)) => {
+                    let cb = resolve_dag_chain_cached(db_h, merkle, &mut node_cache)?;
+                    (None, cb.get(sc.len()).or_else(|| cb.first()).copied())
+                }
+                (None, None) => (None, None),
+            };
+            (
+                lca,
+                sc.len(),
+                shared_toks,
+                dn_a,
+                dn_b,
+                div_span_a.map(span_display_name),
+                div_span_b.map(span_display_name),
+            )
         } else {
-            None
+            let lca = if common > 0 {
+                Some(chain_a[common - 1].node_hash)
+            } else {
+                None
+            };
+            let shared_toks: u64 = chain_a[..common]
+                .iter()
+                .map(|n| n.approx_tokens as u64)
+                .sum();
+            let dn_a = chain_a.get(common).copied();
+            let dn_b = chain_b.get(common).copied();
+            let name_a = if dn_a.is_some() {
+                find_divergence_span_name(&ordered_a, common, merkle, &mut node_cache)
+            } else {
+                None
+            };
+            let name_b = if dn_b.is_some() {
+                find_divergence_span_name(&ordered_b, common, merkle, &mut node_cache)
+            } else {
+                None
+            };
+            (lca, common, shared_toks, dn_a, dn_b, name_a, name_b)
         };
+        let prefix_share_ratio = ((shared_prefix_tokens as f64) / denom).min(1.0);
 
         let branch_a_div_preview = if hydrate_divergence {
             match div_node_a {
@@ -541,8 +633,8 @@ pub fn diff_trajectories_merkle(
             head_a: Some(ha),
             head_b: Some(hb),
             lca_hash,
-            common_prefix_depth: common,
-            divergence_step_index: common,
+            common_prefix_depth,
+            divergence_step_index: common_prefix_depth,
             shared_prefix_tokens,
             prefix_share_ratio,
             branch_a_len: chain_a.len(),

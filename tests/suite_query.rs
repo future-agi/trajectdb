@@ -159,6 +159,8 @@ mod e2e_v114_sqlancer_and_clickbench_regression;
 mod e2e_v117_vectordbbench_hybrid_regression;
 #[path = "e2e_v180_learned_index.rs"]
 mod e2e_v180_learned_index;
+#[path = "e2e_sql_catalog_scores_and_atql_bounds.rs"]
+mod e2e_sql_catalog_scores_and_atql_bounds;
 #[path = "e2e_v180_sql_mcp_sdk_algebra_analytics.rs"]
 mod e2e_v180_sql_mcp_sdk_algebra_analytics;
 #[path = "e2e_v190_sql_engine_integration.rs"]

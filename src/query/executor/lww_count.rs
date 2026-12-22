@@ -25,31 +25,32 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Instant;
 
 use crate::codec::json::JsonValue;
-use crate::engine::BuiltinColumnExtension;
+use crate::engine::{BuiltinColumnExtension, TrajectDb};
 use crate::error::{DbError, Result};
 use crate::model::ids::{ATTR_RAW_SPAN_ID, ATTR_RLS_TENANT_SCOPE, SpanId, TraceId};
 use crate::model::span::{
-    Span, SpanKind, SpanStatus, lww_deleted_from_fields, lww_version_from_fields,
+    Span, SpanKind, SpanLwwKey, SpanStatus, lww_deleted_from_fields, lww_version_from_fields,
     parse_flexible_bool,
 };
 use crate::query::ast::{Expr, Literal, SelectItem, SelectStmt};
 use crate::query::planner::QueryPlan;
-use crate::storage::attr_store::{DecodedAttrColRepr, DecodedAttrColumn};
+use crate::storage::attr_store::{AttrColType, DecodedAttrColRepr, DecodedAttrColumn};
 use crate::storage::columnar_seg::{ColMask, ColumnarSegment, ProjectedColumns};
 
 use super::{
     EvalContext, FastBuildHasher, FastHashMap, LWW_ATTR_KEYS, QueryExecutionContext, QueryResult,
-    canonical_vec_span_col, collect_vec_pred_col_mask, compare_json_ordered, compare_json_total,
-    compile_vec_pred, default_expr_name, eval_bool, eval_vec_pred_bitmask,
+    RowMap, canonical_vec_span_col, collect_vec_pred_col_mask, compare_json_ordered,
+    compare_json_total, compile_vec_pred, default_expr_name, eval_bool, eval_vec_pred_bitmask,
     expr_references_any_col_in, expr_references_raw_id_cols, extract_dotted_attr_col,
-    is_vec_non_null_core_col, resolve_group_by_exprs, seg_may_have_lww_attrs_fast,
-    seg_may_have_raw_id_attrs_fast, span_to_row_with_exts,
+    is_internal_raw_id_attr, is_vec_non_null_core_col, merge_attr_type_str,
+    resolve_group_by_exprs, seg_may_have_lww_attrs_fast, seg_may_have_raw_id_attrs_fast,
+    span_is_lww_deleted, span_lww_version, span_to_row_with_exts,
 };
 
 const MEMTABLE_RANK: u32 = 0x3FFF_FFFF;
@@ -2461,4 +2462,711 @@ pub(super) fn try_lww_fast_agg(
         text_output: None,
         extra_json: None,
     }))
+}
+
+#[derive(Clone, Copy)]
+struct CompactCatWinner {
+    version: u64,
+    rank_and_flags: u32,
+    row_idx: u32,
+}
+
+impl CompactCatWinner {
+    #[inline]
+    fn new(version: u64, deleted: bool, rank: u32, row_idx: u32) -> Self {
+        let mut rf = rank & RANK_MASK;
+        if deleted {
+            rf |= FLAG_DELETED;
+        }
+        Self {
+            version,
+            rank_and_flags: rf,
+            row_idx,
+        }
+    }
+
+    #[inline]
+    fn deleted(self) -> bool {
+        (self.rank_and_flags & FLAG_DELETED) != 0
+    }
+
+    #[inline]
+    fn rank(self) -> u32 {
+        self.rank_and_flags & RANK_MASK
+    }
+
+    #[inline]
+    fn replaced_by(self, incoming_ver: u64, incoming_del: bool, incoming_rank: u32) -> bool {
+        (incoming_ver, incoming_del, incoming_rank) >= (self.version, self.deleted(), self.rank())
+    }
+}
+
+const CAT_ENTRY_ACCOUNT_BYTES: usize = 2 * std::mem::size_of::<(CompactLwwKey, CompactCatWinner)>();
+
+struct CatPartState<'a> {
+    mem: MemReservation<'a>,
+    part_budget: usize,
+    cur_prefix: u64,
+    cur_mask: u64,
+    queue: VecDeque<(u64, u64)>,
+    scope_interner: CompactStringInterner,
+    raw_interner: CompactStringInterner,
+    dedup: FastHashMap<CompactLwwKey, CompactCatWinner>,
+    dedup_bytes: usize,
+    intern_gen: u64,
+}
+
+impl<'a> CatPartState<'a> {
+    fn new(qctx: &'a QueryExecutionContext, part_budget: usize, initial_cap: usize) -> Self {
+        Self {
+            mem: MemReservation::new(qctx),
+            part_budget,
+            cur_prefix: 0,
+            cur_mask: 0,
+            queue: VecDeque::new(),
+            scope_interner: CompactStringInterner::new(),
+            raw_interner: CompactStringInterner::new(),
+            dedup: FastHashMap::with_capacity_and_hasher(initial_cap, FastBuildHasher::new()),
+            dedup_bytes: 0,
+            intern_gen: 0,
+        }
+    }
+
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        self.dedup_bytes
+            .saturating_add(self.scope_interner.bytes)
+            .saturating_add(self.raw_interner.bytes)
+    }
+
+    fn clear_partition(&mut self) {
+        self.dedup.clear();
+        self.dedup.shrink_to_fit();
+        let freed = self
+            .dedup_bytes
+            .saturating_add(self.scope_interner.clear())
+            .saturating_add(self.raw_interner.clear());
+        self.dedup_bytes = 0;
+        self.intern_gen = self.intern_gen.wrapping_add(1);
+        self.mem.release(freed);
+    }
+
+    fn split_in_place(&mut self, incoming_hash: u64) -> Result<bool> {
+        let bits = self.cur_mask.count_ones();
+        if bits >= MAX_SPLIT_BITS {
+            return Err(DbError::ResourceExhausted(
+                "attribute_catalog LWW radix partitioning reached max split depth".into(),
+            ));
+        }
+        let next_bit = 1u64 << bits;
+        let new_mask = self.cur_mask | next_bit;
+        let keep_prefix = self.cur_prefix;
+        let defer_prefix = self.cur_prefix | next_bit;
+        self.queue.push_front((defer_prefix, new_mask));
+        self.cur_mask = new_mask;
+
+        let before = self.dedup.len();
+        self.dedup.retain(|k, _| {
+            (hash_trace_span(&k.trace_id, &k.span_id) & new_mask) == keep_prefix
+        });
+        let dropped = before.saturating_sub(self.dedup.len());
+        if dropped > 0 {
+            let freed = dropped.saturating_mul(CAT_ENTRY_ACCOUNT_BYTES);
+            self.dedup_bytes = self.dedup_bytes.saturating_sub(freed);
+            self.mem.release(freed);
+            self.dedup.shrink_to_fit();
+        }
+        Ok((incoming_hash & self.cur_mask) == self.cur_prefix)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        tid: TraceId,
+        sid: SpanId,
+        h: u64,
+        scope_str: &str,
+        cached_scope_id: Option<u32>,
+        raw_str: &str,
+        cached_raw_id: Option<u32>,
+        version: u64,
+        deleted: bool,
+        rank: u32,
+        row_idx: u32,
+    ) -> Result<Option<(u32, u32)>> {
+        if (h & self.cur_mask) != self.cur_prefix {
+            return Ok(None);
+        }
+        let opt_scope = cached_scope_id.or_else(|| self.scope_interner.lookup(scope_str));
+        let opt_raw = cached_raw_id.or_else(|| self.raw_interner.lookup(raw_str));
+        if let (Some(scope_id), Some(raw_sid_id)) = (opt_scope, opt_raw) {
+            let key = CompactLwwKey {
+                trace_id: tid,
+                span_id: sid,
+                scope_id,
+                raw_sid_id,
+            };
+            if let Some(slot) = self.dedup.get_mut(&key) {
+                if slot.replaced_by(version, deleted, rank) {
+                    *slot = CompactCatWinner::new(version, deleted, rank, row_idx);
+                }
+                return Ok(Some((scope_id, raw_sid_id)));
+            }
+        }
+
+        let enforce_part_cap = self.mem.qctx.max_memory_bytes > 0;
+        if enforce_part_cap {
+            loop {
+                let extra_scope = self.scope_interner.extra_bytes_if_new(scope_str);
+                let extra_raw = self.raw_interner.extra_bytes_if_new(raw_str);
+                let needed = CAT_ENTRY_ACCOUNT_BYTES
+                    .saturating_add(extra_scope)
+                    .saturating_add(extra_raw);
+                if self.part_budget > 0
+                    && self.total_bytes().saturating_add(needed) > self.part_budget
+                    && !self.dedup.is_empty()
+                    && self.cur_mask.count_ones() < MAX_SPLIT_BITS
+                {
+                    if !self.split_in_place(h)? {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                self.mem.reserve(needed)?;
+                break;
+            }
+        }
+
+        let (scope_id, _) = self.scope_interner.intern_existing_or_new(scope_str)?;
+        let (raw_sid_id, _) = self.raw_interner.intern_existing_or_new(raw_str)?;
+        let key = CompactLwwKey {
+            trace_id: tid,
+            span_id: sid,
+            scope_id,
+            raw_sid_id,
+        };
+        let entry = CompactCatWinner::new(version, deleted, rank, row_idx);
+        match self.dedup.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if o.get().replaced_by(version, deleted, rank) {
+                    o.insert(entry);
+                }
+                if enforce_part_cap {
+                    self.mem.release(CAT_ENTRY_ACCOUNT_BYTES);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(entry);
+                self.dedup_bytes = self.dedup_bytes.saturating_add(CAT_ENTRY_ACCOUNT_BYTES);
+            }
+        }
+        Ok(Some((scope_id, raw_sid_id)))
+    }
+}
+
+struct BoundedCatEntry {
+    ty: &'static str,
+    seg_ids: HashSet<u64>,
+    non_null: u64,
+    min_num: Option<f64>,
+    max_num: Option<f64>,
+}
+
+fn observe_span_attrs_bounded(
+    agg: &mut BTreeMap<String, BoundedCatEntry>,
+    seg_id: Option<u64>,
+    sp: &Span,
+    global_mem: &mut MemReservation<'_>,
+) -> Result<()> {
+    for (k, v) in &sp.attributes {
+        if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+            continue;
+        }
+        let (ty, num) = match v {
+            JsonValue::Int(i) => ("INT64", Some(*i as f64)),
+            JsonValue::Float(f) => ("FLOAT64", Some(*f)),
+            JsonValue::Bool(_) => ("BOOL", None),
+            _ => ("STRING", None),
+        };
+        let valid_num = num.filter(|n| !n.is_nan());
+        if let Some(e) = agg.get_mut(k) {
+            e.ty = merge_attr_type_str(e.ty, ty);
+            if let Some(sid) = seg_id
+                && e.seg_ids.insert(sid)
+            {
+                global_mem.reserve(16)?;
+            }
+            e.non_null += 1;
+            if let Some(n) = valid_num {
+                e.min_num = Some(e.min_num.map_or(n, |c| c.min(n)));
+                e.max_num = Some(e.max_num.map_or(n, |c| c.max(n)));
+            }
+        } else {
+            global_mem.reserve(k.len().saturating_add(128))?;
+            let mut seg_ids = HashSet::new();
+            if let Some(sid) = seg_id {
+                seg_ids.insert(sid);
+            }
+            agg.insert(
+                k.clone(),
+                BoundedCatEntry {
+                    ty,
+                    seg_ids,
+                    non_null: 1,
+                    min_num: valid_num,
+                    max_num: valid_num,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Bounded-memory, radix-partitioned LWW `attribute_catalog` executor for unscoped local stores
+/// while unreconciled LWW updates or versioned memtable rows exist. Splits hash partitions on
+/// demand so per-partition deduplication stays within half of `max_query_memory_bytes` even on
+/// multi-million-span stores, uses zero-payload columnar Pass 1 whenever LWW/scope columns are
+/// shredded, and uses `SA02` metadata directly for segments where every live row is a winner.
+pub(super) fn attribute_catalog_lww_bounded(
+    db: &TrajectDb,
+    qctx: &QueryExecutionContext,
+) -> Result<(Vec<RowMap>, usize, usize)> {
+    // Replicated Multi-Raft apply must never diverge on node-local query deadlines or memory caps.
+    let replicated_apply = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+    let unbounded_qctx;
+    let qctx = if replicated_apply {
+        unbounded_qctx = QueryExecutionContext::new(None, 0, None);
+        &unbounded_qctx
+    } else {
+        qctx
+    };
+    let (segs, memtable, tombstones) = {
+        let g = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let segs = g.columnar.segments.clone();
+        let mem = g.snapshot_all_memtable();
+        let tombs = if g.lww_tombstones.is_empty() {
+            HashMap::new()
+        } else {
+            g.lww_tombstones.clone()
+        };
+        (segs, mem, tombs)
+    };
+
+    if segs.len() >= MEMTABLE_RANK as usize {
+        return super::linked_rls::attribute_catalog(db, &[], qctx);
+    }
+
+    let mut ordered_segs: Vec<&ColumnarSegment> = segs.iter().map(Arc::as_ref).collect();
+    ordered_segs.sort_by_key(|s| s.zonemap.segment_id);
+    let total_segs = ordered_segs.len();
+
+    let lww_key_vec: Vec<String> = LWW_ATTR_KEYS.iter().map(|s| (*s).to_string()).collect();
+    let scope_key_vec: Vec<String> = SCOPE_KEYS.iter().map(|s| (*s).to_string()).collect();
+    let raw_key_vec: Vec<String> = vec![ATTR_RAW_SPAN_ID.to_string()];
+
+    let total_live_rows_hint: usize = ordered_segs
+        .iter()
+        .map(|s| s.live_row_count() as usize)
+        .sum::<usize>()
+        .saturating_add(memtable.len());
+
+    let initial_part_budget = compute_part_budget(qctx);
+    let initial_cap = if qctx.max_memory_bytes == 0 {
+        total_live_rows_hint.min(1_048_576)
+    } else {
+        (initial_part_budget / CAT_ENTRY_ACCOUNT_BYTES.max(1) / 2)
+            .min(total_live_rows_hint)
+            .min(1_048_576)
+    };
+
+    let mut state = CatPartState::new(qctx, initial_part_budget, initial_cap);
+    state.queue.push_back((0, 0));
+
+    let mut global_mem = MemReservation::new(qctx);
+    let mut agg: BTreeMap<String, BoundedCatEntry> = BTreeMap::new();
+    let mut col_mask = ColMask::default();
+    col_mask.add(ColMask::TRACE_ID);
+    col_mask.add(ColMask::SPAN_ID);
+
+    while let Some((prefix, mask)) = state.queue.pop_front() {
+        state.clear_partition();
+        state.part_budget = compute_part_budget(qctx);
+        state.cur_prefix = prefix;
+        state.cur_mask = mask;
+
+        for (seg_idx, &seg) in ordered_segs.iter().enumerate() {
+            qctx.check()?;
+            let n = seg.zonemap.row_count as usize;
+            if n == 0 || seg.live_row_count() == 0 {
+                continue;
+            }
+            seg.verify_legacy_crc_before_prune()?;
+            let has_del = seg.deleted_row_count() > 0;
+            let seg_rank = seg_idx as u32;
+
+            let seg_col_safe = !seg.is_cold_remote()
+                && !LWW_ATTR_KEYS
+                    .iter()
+                    .chain(SCOPE_KEYS.iter())
+                    .chain(&[ATTR_RAW_SPAN_ID])
+                    .any(|k| seg.attr_requires_fast_path_fallback(k));
+
+            let proj_opt = if seg_col_safe {
+                let proj = seg.read_projected_columns(col_mask)?;
+                if proj.trace_ids.is_some() && proj.span_ids.is_some() {
+                    Some(proj)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(proj) = proj_opt {
+                let tids = proj.trace_ids.as_deref().unwrap();
+                let sids = proj.span_ids.as_deref().unwrap();
+                let n = n.min(tids.len()).min(sids.len());
+
+                if state.cur_mask != 0 {
+                    let mut any_in_part = false;
+                    for ri in 0..n {
+                        if has_del && seg.is_row_deleted(ri) {
+                            continue;
+                        }
+                        if (hash_trace_span(&tids[ri], &sids[ri]) & state.cur_mask)
+                            == state.cur_prefix
+                        {
+                            any_in_part = true;
+                            break;
+                        }
+                    }
+                    if !any_in_part {
+                        continue;
+                    }
+                }
+
+                let seg_has_lww = seg_may_have_lww_attrs_fast(seg)
+                    && !matches!(seg.has_any_shredded_attr_key(&LWW_ATTR_KEYS), Ok(Some(false)));
+                let mut versions: Option<Vec<u64>> = None;
+                let mut deleted: Option<Vec<bool>> = None;
+                if seg_has_lww {
+                    let lww_cols = seg.read_shredded_attributes_cached(&lww_key_vec)?;
+                    if lww_cols.contains_key("_version") || lww_cols.contains_key("_peerdb_version")
+                    {
+                        let mut vs = vec![0u64; n];
+                        if let Some(col_pver) = lww_cols.get("_peerdb_version") {
+                            fill_version_col(col_pver, n, &mut vs);
+                        }
+                        if let Some(col_ver) = lww_cols.get("_version") {
+                            fill_version_col(col_ver, n, &mut vs);
+                        }
+                        versions = Some(vs);
+                    }
+                    if lww_cols.contains_key("is_deleted")
+                        || lww_cols.contains_key("_peerdb_is_deleted")
+                    {
+                        let mut ds = vec![false; n];
+                        if let Some(col_pdel) = lww_cols.get("_peerdb_is_deleted") {
+                            fill_deleted_col(col_pdel, n, &mut ds);
+                        }
+                        if let Some(col_del) = lww_cols.get("is_deleted") {
+                            fill_deleted_col(col_del, n, &mut ds);
+                        }
+                        deleted = Some(ds);
+                    }
+                }
+
+                let mut seg_scopes = LocalStringTable::new();
+                let mut row_scope_ids: Option<Vec<u32>> = None;
+                if !matches!(seg.has_any_shredded_attr_key(&SCOPE_KEYS), Ok(Some(false))) {
+                    let scope_cols = seg.read_shredded_attributes_cached(&scope_key_vec)?;
+                    if !scope_cols.is_empty() {
+                        let mut ids = vec![0u32; n];
+                        for &k in &SCOPE_KEYS {
+                            if let Some(col) = scope_cols.get(k) {
+                                fill_scope_col(
+                                    col,
+                                    k != ATTR_RLS_TENANT_SCOPE,
+                                    n,
+                                    seg,
+                                    has_del,
+                                    &mut seg_scopes,
+                                    &mut ids,
+                                );
+                            }
+                        }
+                        row_scope_ids = Some(ids);
+                    }
+                }
+
+                let mut seg_raws = LocalStringTable::new();
+                let mut row_raw_ids: Option<Vec<u32>> = None;
+                if seg_may_have_raw_id_attrs_fast(seg)
+                    && !matches!(
+                        seg.has_any_shredded_attr_key(&[ATTR_RAW_SPAN_ID]),
+                        Ok(Some(false))
+                    )
+                {
+                    let raw_cols = seg.read_shredded_attributes_cached(&raw_key_vec)?;
+                    if let Some(col) = raw_cols.get(ATTR_RAW_SPAN_ID) {
+                        let mut ids = vec![0u32; n];
+                        fill_raw_sid_col(col, n, seg, has_del, &mut seg_raws, &mut ids);
+                        row_raw_ids = Some(ids);
+                    }
+                }
+
+                let mut scope_id_cache: Vec<u32> = vec![u32::MAX; seg_scopes.list.len() + 1];
+                scope_id_cache[0] = 0;
+                let mut raw_id_cache: Vec<u32> = vec![u32::MAX; seg_raws.list.len() + 1];
+                raw_id_cache[0] = 0;
+                let mut cache_gen = state.intern_gen;
+
+                for ri in 0..n {
+                    if (ri & 4095) == 0 {
+                        qctx.check()?;
+                    }
+                    if has_del && seg.is_row_deleted(ri) {
+                        continue;
+                    }
+                    let tid = tids[ri];
+                    let sid = sids[ri];
+                    let h = hash_trace_span(&tid, &sid);
+                    if (h & state.cur_mask) != state.cur_prefix {
+                        continue;
+                    }
+                    if cache_gen != state.intern_gen {
+                        scope_id_cache.fill(u32::MAX);
+                        scope_id_cache[0] = 0;
+                        raw_id_cache.fill(u32::MAX);
+                        raw_id_cache[0] = 0;
+                        cache_gen = state.intern_gen;
+                    }
+                    let l_scope = row_scope_ids.as_ref().map_or(0, |v| v[ri]);
+                    let l_raw = row_raw_ids.as_ref().map_or(0, |v| v[ri]);
+                    let cached_s = {
+                        let id = scope_id_cache[l_scope as usize];
+                        (id != u32::MAX).then_some(id)
+                    };
+                    let cached_r = {
+                        let id = raw_id_cache[l_raw as usize];
+                        (id != u32::MAX).then_some(id)
+                    };
+                    let scope_str = seg_scopes.get(l_scope);
+                    let raw_str = seg_raws.get(l_raw);
+                    let ver = versions.as_ref().map_or(0, |v| v[ri]);
+                    let del = deleted.as_ref().is_some_and(|v| v[ri]);
+                    if let Some((ps, pr)) = state.insert(
+                        tid,
+                        sid,
+                        h,
+                        scope_str,
+                        cached_s,
+                        raw_str,
+                        cached_r,
+                        ver,
+                        del,
+                        seg_rank,
+                        ri as u32,
+                    )? {
+                        if cache_gen != state.intern_gen {
+                            scope_id_cache.fill(u32::MAX);
+                            scope_id_cache[0] = 0;
+                            raw_id_cache.fill(u32::MAX);
+                            raw_id_cache[0] = 0;
+                            cache_gen = state.intern_gen;
+                        }
+                        scope_id_cache[l_scope as usize] = ps;
+                        raw_id_cache[l_raw as usize] = pr;
+                    }
+                }
+            } else {
+                seg.visit_query_rows(qctx, (None, None), None, |ri, sp| {
+                    let h = hash_trace_span(&sp.trace_id, &sp.span_id);
+                    if (h & state.cur_mask) != state.cur_prefix {
+                        return Ok(true);
+                    }
+                    let key = sp.lww_key();
+                    let raw_str = key.raw_span_id.as_deref().unwrap_or("");
+                    let ver = span_lww_version(&sp);
+                    let del = span_is_lww_deleted(&sp);
+                    let _ = state.insert(
+                        sp.trace_id,
+                        sp.span_id,
+                        h,
+                        &key.tenant_scope,
+                        None,
+                        raw_str,
+                        None,
+                        ver,
+                        del,
+                        seg_rank,
+                        ri as u32,
+                    )?;
+                    Ok(true)
+                })?;
+            }
+        }
+
+        for (mi, sp) in memtable.iter().enumerate() {
+            if (mi & 4095) == 0 {
+                qctx.check()?;
+            }
+            let h = hash_trace_span(&sp.trace_id, &sp.span_id);
+            if (h & state.cur_mask) != state.cur_prefix {
+                continue;
+            }
+            let key = sp.lww_key();
+            let raw_str = key.raw_span_id.as_deref().unwrap_or("");
+            let ver = span_lww_version(sp);
+            let del = span_is_lww_deleted(sp);
+            let _ = state.insert(
+                sp.trace_id,
+                sp.span_id,
+                h,
+                &key.tenant_scope,
+                None,
+                raw_str,
+                None,
+                ver,
+                del,
+                MEMTABLE_RANK,
+                mi as u32,
+            )?;
+        }
+
+        let was_single_pass = state.cur_mask == 0;
+        let mut mem_winners: Vec<u32> = Vec::new();
+        let mut seg_winners: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (i, (k, w)) in state.dedup.iter().enumerate() {
+            if (i & 4095) == 0 {
+                qctx.check()?;
+            }
+            if w.deleted() {
+                continue;
+            }
+            if !tombstones.is_empty() {
+                let raw_s = state.raw_interner.get_str(k.raw_sid_id);
+                let lww_key = SpanLwwKey {
+                    tenant_scope: state.scope_interner.get_str(k.scope_id).to_string(),
+                    trace_id: k.trace_id,
+                    span_id: k.span_id,
+                    raw_span_id: (!raw_s.is_empty()).then(|| raw_s.to_string()),
+                };
+                if tombstones.get(&lww_key).is_some_and(|&tv| w.version <= tv) {
+                    continue;
+                }
+            }
+            if w.rank() == MEMTABLE_RANK {
+                mem_winners.push(w.row_idx);
+            } else {
+                seg_winners.entry(w.rank()).or_default().push(w.row_idx);
+            }
+        }
+        state.clear_partition();
+
+        for &mi in &mem_winners {
+            qctx.check()?;
+            if let Some(sp) = memtable.get(mi as usize) {
+                observe_span_attrs_bounded(&mut agg, None, sp, &mut global_mem)?;
+            }
+        }
+
+        let mut seg_keys: Vec<u32> = seg_winners.keys().copied().collect();
+        seg_keys.sort_unstable();
+        for seg_rank in seg_keys {
+            qctx.check()?;
+            let mut row_ids = seg_winners.remove(&seg_rank).unwrap_or_default();
+            if row_ids.is_empty() {
+                continue;
+            }
+            let seg = ordered_segs[seg_rank as usize];
+            let seg_id = seg.zonemap.segment_id;
+
+            // Fast path: when single-pass confirms every row in a deletion-free segment won,
+            // read its SA02 + tail metadata directly without decoding any rows.
+            if was_single_pass
+                && seg.deleted_row_count() == 0
+                && row_ids.len() == seg.zonemap.row_count as usize
+                && let Ok((zms, false)) = seg.read_attribute_catalog_full()
+            {
+                for (k, zm) in zms {
+                    if is_internal_raw_id_attr(&k) {
+                        continue;
+                    }
+                    let ty = match zm.col_type {
+                        AttrColType::Int64 => "INT64",
+                        AttrColType::Float64 => "FLOAT64",
+                        AttrColType::Bool => "BOOL",
+                        AttrColType::String => "STRING",
+                    };
+                    if let Some(e) = agg.get_mut(&k) {
+                        e.ty = merge_attr_type_str(e.ty, ty);
+                        if e.seg_ids.insert(seg_id) {
+                            global_mem.reserve(16)?;
+                        }
+                        e.non_null += zm.non_null_count as u64;
+                        if let Some(mn) = zm.min_num {
+                            e.min_num = Some(e.min_num.map_or(mn, |c| c.min(mn)));
+                        }
+                        if let Some(mx) = zm.max_num {
+                            e.max_num = Some(e.max_num.map_or(mx, |c| c.max(mx)));
+                        }
+                    } else {
+                        global_mem.reserve(k.len().saturating_add(128))?;
+                        let mut seg_ids = HashSet::new();
+                        seg_ids.insert(seg_id);
+                        agg.insert(
+                            k,
+                            BoundedCatEntry {
+                                ty,
+                                seg_ids,
+                                non_null: zm.non_null_count as u64,
+                                min_num: zm.min_num,
+                                max_num: zm.max_num,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+
+            row_ids.sort_unstable();
+            let mut cursor = 0usize;
+            seg.visit_query_rows(qctx, (None, None), None, |ri, sp| {
+                while cursor < row_ids.len() && (row_ids[cursor] as usize) < ri {
+                    cursor += 1;
+                }
+                if cursor < row_ids.len() && row_ids[cursor] as usize == ri {
+                    observe_span_attrs_bounded(&mut agg, Some(seg_id), &sp, &mut global_mem)?;
+                    cursor += 1;
+                }
+                Ok(cursor < row_ids.len())
+            })?;
+        }
+    }
+
+    let rows: Vec<RowMap> = agg
+        .into_iter()
+        .map(|(k, e)| {
+            BTreeMap::from([
+                ("attr_key".into(), JsonValue::String(k)),
+                ("value_type".into(), JsonValue::String(e.ty.into())),
+                ("segment_count".into(), JsonValue::Int(e.seg_ids.len() as i64)),
+                ("non_null_rows".into(), JsonValue::Int(e.non_null as i64)),
+                (
+                    "min_num".into(),
+                    e.min_num.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                ),
+                (
+                    "max_num".into(),
+                    e.max_num.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                ),
+            ])
+        })
+        .collect();
+    Ok((rows, total_segs, total_segs))
 }

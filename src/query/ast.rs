@@ -577,6 +577,7 @@ pub enum Statement {
     DiffTrajectories {
         trace_a: String,
         trace_b: String,
+        lcs_mode: bool,
     },
     DiffTrajectoryFailureCluster {
         where_clause: Option<Expr>,

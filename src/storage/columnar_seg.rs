@@ -5628,6 +5628,37 @@ impl ColumnarSegment {
         ShreddedAttrBlock::read_catalog_from_bytes(&self.read_section_cow("shredded_attrs")?)
     }
 
+    /// Return the full attribute catalog for this segment, including mixed-type and overflow keys
+    /// stored in the shared tail. Returns `(catalog, paths_truncated)` so callers can fall back to
+    /// scanning live spans only when per-span path truncation occurred.
+    pub fn read_attribute_catalog_full(
+        &self,
+    ) -> Result<(
+        std::collections::BTreeMap<String, crate::storage::attr_store::AttrZoneMap>,
+        bool,
+    )> {
+        self.check_legacy_crc()?;
+        if self.zonemap.unique_attr_keys == 0 {
+            return Ok((std::collections::BTreeMap::new(), false));
+        }
+        if self.incomplete_attr_index() {
+            return Ok((std::collections::BTreeMap::new(), true));
+        }
+        let has_tail = self
+            .sa02_dir
+            .as_ref()
+            .is_some_and(|dir| dir.tail_section_len > 0);
+        if !has_tail {
+            let cat = self.read_attribute_catalog()?;
+            if cat.len() >= self.zonemap.unique_attr_keys as usize {
+                return Ok((cat, false));
+            }
+        }
+        ShreddedAttrBlock::read_catalog_with_tail_from_bytes(
+            &self.read_section_cow("shredded_attrs")?,
+        )
+    }
+
     /// Cached O(1) view of this segment's `SA02` shredded attribute catalog.
     pub fn cached_attribute_catalog(
         &self,
@@ -6320,6 +6351,121 @@ impl ColumnarSegment {
         let arc = Arc::new(out);
         pool.insert(key, CachedCol::TraceIndex(arc.clone()), bytes);
         Ok(arc)
+    }
+
+    /// Read spans matching a specific `trace_id` while enforcing per-query deadline and memory
+    /// budgets from `qctx`.
+    pub fn read_trace_spans_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<Vec<Span>> {
+        qctx.check()?;
+        self.verify_legacy_crc_before_prune()?;
+        if !self.zonemap.may_match_trace(trace_id) {
+            return Ok(Vec::new());
+        }
+        if self.footer.section_offsets.contains_key("trace_index") {
+            let idx = self.read_trace_index_cached()?;
+            let Ok(pos) = idx.binary_search_by(|(tid, _, _)| tid.cmp(&trace_id.0)) else {
+                return Ok(Vec::new());
+            };
+            let (_, start_u32, count_u32) = idx[pos];
+            let start_row = start_u32 as usize;
+            let count = count_u32 as usize;
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let seg_total = self.zonemap.row_count as usize;
+            let end_row = start_row
+                .checked_add(count)
+                .ok_or_else(|| DbError::Corruption("trace_index row range overflow".into()))?;
+            if seg_total > crate::codec::columnar::MAX_COL_ROWS || end_row > seg_total {
+                return Err(DbError::Corruption(
+                    "trace_index row range exceeds segment row_count".into(),
+                ));
+            }
+            if self.has_row_groups() {
+                let dir = self.read_row_group_dir()?;
+                let mut out = Vec::with_capacity(count.min(4_096));
+                let mut seen = 0usize;
+                for rg in dir {
+                    qctx.check()?;
+                    let rg_base = rg.start_row as usize;
+                    let rg_end = rg_base.saturating_add(rg.row_count as usize);
+                    if rg_end <= start_row || rg_base >= end_row {
+                        continue;
+                    }
+                    let local_start = start_row.saturating_sub(rg_base);
+                    let local_end = end_row.saturating_sub(rg_base).min(rg.row_count as usize);
+                    for sp in self.read_row_group_slice(rg.rg_idx, rg_base, local_start, local_end)? {
+                        seen += 1;
+                        if seen.is_multiple_of(256) {
+                            qctx.check()?;
+                        }
+                        if sp.trace_id == *trace_id {
+                            qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                            out.push(sp);
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            let raw = lz4::decompress(&self.read_section("rows")?)?;
+            let mut rpos = 0;
+            let total = varint::decode_u64(&raw, &mut rpos)? as usize;
+            if total > crate::codec::columnar::MAX_COL_ROWS || end_row > total {
+                return Err(DbError::Corruption(
+                    "trace_index row range exceeds legacy rows count".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(count.min(4_096));
+            for row_idx in 0..total {
+                if row_idx.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
+                let row_end = rpos
+                    .checked_add(slen)
+                    .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg".into()))?;
+                if row_end > raw.len() {
+                    return Err(DbError::Corruption("truncated span row in .tseg".into()));
+                }
+                if row_idx >= start_row && row_idx < end_row && !self.is_row_deleted(row_idx) {
+                    let sp = Span::decode_bin(&raw[rpos..row_end])?;
+                    qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                    out.push(sp);
+                }
+                rpos = row_end;
+                if row_idx + 1 >= end_row {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if self.has_row_groups() {
+            let dir = self.read_row_group_dir()?;
+            let mut out = Vec::new();
+            let mut seen = 0usize;
+            for rg in dir {
+                qctx.check()?;
+                if *trace_id < rg.min_trace_id || *trace_id > rg.max_trace_id {
+                    continue;
+                }
+                for sp in self.read_row_group(rg.rg_idx)? {
+                    seen += 1;
+                    if seen.is_multiple_of(256) {
+                        qctx.check()?;
+                    }
+                    if sp.trace_id == *trace_id {
+                        qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                        out.push(sp);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        Ok(Vec::new())
     }
 
     /// Read spans matching a specific `trace_id` using Split-Block Bloom pruning + O(log T) binary

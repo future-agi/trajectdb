@@ -612,7 +612,36 @@ pub fn reconstruct_multimodal_timeline(
     voice_turns: &[VoiceTurn],
     media_tracks: &[MediaTrack],
 ) -> Vec<TimelineEvent> {
+    let qctx = crate::query::executor::QueryExecutionContext::new(None, usize::MAX, None);
+    reconstruct_multimodal_timeline_with_ctx(
+        trace_id,
+        spans,
+        actions,
+        media,
+        frames,
+        memories,
+        voice_turns,
+        media_tracks,
+        &qctx,
+    )
+    .expect("unbounded timeline reconstruction cannot fail")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_multimodal_timeline_with_ctx(
+    trace_id: TraceId,
+    spans: &[Span],
+    actions: &[ComputerAction],
+    media: &[MediaAsset],
+    frames: &[SensorFrame],
+    memories: &[MemoryRecord],
+    voice_turns: &[VoiceTurn],
+    media_tracks: &[MediaTrack],
+    qctx: &crate::query::executor::QueryExecutionContext,
+) -> crate::error::Result<Vec<TimelineEvent>> {
+    qctx.check()?;
     let mut events = Vec::new();
+    let mut seen = 0usize;
 
     for vt in voice_turns.iter().filter(|t| t.trace_id == trace_id) {
         let mut linked = Vec::new();
@@ -677,18 +706,24 @@ pub fn reconstruct_multimodal_timeline(
     }
 
     for sp in spans.iter().filter(|s| s.trace_id == trace_id) {
+        seen += 1;
+        if seen.is_multiple_of(256) {
+            qctx.check()?;
+        }
+        let summary = format!(
+            "[{}] {} ({:.1}ms, ${:.4})",
+            sp.kind.as_str(),
+            sp.name,
+            sp.duration_ns() as f64 / 1e6,
+            sp.cost_usd
+        );
+        qctx.reserve_memory(512 + summary.len() + crate::storage::stateless_ingest::span_memory_bytes(sp))?;
         events.push(TimelineEvent {
             timestamp_ns: sp.start_ns,
             step_index: sp.step_index,
             category: "SPAN".into(),
             entity_id: sp.span_id.to_hex(),
-            summary: format!(
-                "[{}] {} ({:.1}ms, ${:.4})",
-                sp.kind.as_str(),
-                sp.name,
-                sp.duration_ns() as f64 / 1e6,
-                sp.cost_usd
-            ),
+            summary,
             linked_media: Vec::new(),
             detail: sp.to_json(),
         });
@@ -792,12 +827,13 @@ pub fn reconstruct_multimodal_timeline(
         });
     }
 
+    qctx.check()?;
     events.sort_by(|a, b| {
         a.timestamp_ns
             .cmp(&b.timestamp_ns)
             .then_with(|| a.step_index.cmp(&b.step_index))
     });
-    events
+    Ok(events)
 }
 
 #[cfg(test)]

@@ -42,14 +42,28 @@ impl ReplayPlan {
 /// so an evaluation harness can deterministically replay from step `target_step` with a new prompt/model.
 pub fn build_replay_plan(
     trace_id: TraceId,
-    mut spans: Vec<Span>,
+    spans: Vec<Span>,
     target_step: u32,
     dag: &MerkleDagStore,
 ) -> Result<ReplayPlan> {
+    let qctx = crate::query::executor::QueryExecutionContext::new(None, usize::MAX, None);
+    build_replay_plan_with_ctx(trace_id, spans, target_step, dag, &qctx)
+}
+
+/// Build a forkable replay checkpoint while enforcing per-query deadline and memory budgets.
+pub fn build_replay_plan_with_ctx(
+    trace_id: TraceId,
+    mut spans: Vec<Span>,
+    target_step: u32,
+    dag: &MerkleDagStore,
+    qctx: &crate::query::executor::QueryExecutionContext,
+) -> Result<ReplayPlan> {
+    qctx.check()?;
     if spans.is_empty() {
         return Err(DbError::NotFound(format!("trace {}", trace_id.to_hex())));
     }
     spans.sort_by(|a, b| a.start_ns.cmp(&b.start_ns).then_with(|| a.step_index.cmp(&b.step_index)));
+    qctx.check()?;
 
     // Find the span at or closest before `target_step`
     let target_span_id = spans
@@ -71,11 +85,19 @@ pub fn build_replay_plan(
             None => Vec::new(),
         },
     };
+    let msg_bytes: usize = reconstructed_messages
+        .iter()
+        .map(|m| m.role.len() + m.content.len() + 64)
+        .sum();
+    qctx.reserve_memory(msg_bytes)?;
 
     // Extract tool cassettes across the trace
     let mut prior_cassettes = Vec::new();
     let mut remaining_cassettes = Vec::new();
-    for s in &spans {
+    for (idx, s) in spans.iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            qctx.check()?;
+        }
         if matches!(s.kind, SpanKind::Tool | SpanKind::Mcp) && !s.tool_name.is_empty() {
             let args_text = match s.tool_args_ref {
                 Some(h) => dag
@@ -93,6 +115,7 @@ pub fn build_replay_plan(
                     .unwrap_or_else(|| s.tool_result.clone()),
                 None => s.tool_result.clone(),
             };
+            qctx.reserve_memory(s.tool_name.len() + args_text.len() + result_text.len() + 128)?;
             let cassette = ToolCassette {
                 step_index: s.step_index,
                 tool_name: s.tool_name.clone(),
@@ -109,6 +132,7 @@ pub fn build_replay_plan(
             }
         }
     }
+    qctx.check()?;
 
     let checkpoint = ReplayCheckpoint {
         checkpoint_id: format!("cp_{}", SpanId::new_random().to_hex()),

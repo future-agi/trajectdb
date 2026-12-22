@@ -182,6 +182,7 @@ struct Snapshot<'a> {
     total: usize,
     mem: Vec<Arc<Span>>,
     lww: bool,
+    tombstones: HashMap<SpanLwwKey, u64>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -213,17 +214,25 @@ impl<'a> Snapshot<'a> {
                 mem,
                 // Remote reads resolve duplicates even without explicit versions.
                 lww: true,
+                tombstones: HashMap::new(),
             });
         }
-        let (mut local, mem, mut lww) = {
+        let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
+        let (mut local, mem, mut lww, tombstones) = {
             let g = db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mem = match scope {
                 Scope::Traces(ids) => g.span_memtable.spans_for_traces(ids),
                 _ => g.snapshot_all_memtable(),
             };
-            let lww = g.memtable_has_lww_attrs()
+            let tombstones = if legacy_attr_cat || g.lww_tombstones.is_empty() {
+                HashMap::new()
+            } else {
+                g.lww_tombstones.clone()
+            };
+            let lww = (!legacy_attr_cat && !tombstones.is_empty())
+                || g.memtable_has_lww_attrs()
                 || g.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
-            (g.columnar.segments.clone(), mem, lww)
+            (g.columnar.segments.clone(), mem, lww, tombstones)
         };
         let total = local.len();
         if !lww {
@@ -247,6 +256,7 @@ impl<'a> Snapshot<'a> {
             total,
             mem,
             lww,
+            tombstones,
         })
     }
 
@@ -450,8 +460,14 @@ impl<'a> Snapshot<'a> {
             let deleted = sp.is_lww_deleted();
             ((sp.lww_version(), deleted, order), !deleted && !span_is_lww_deleted(sp))
         } else {
+            let ver = span_lww_version(sp);
             let deleted = span_is_lww_deleted(sp);
-            ((span_lww_version(sp), deleted, order), !deleted)
+            let tombstoned = !self.tombstones.is_empty()
+                && self
+                    .tombstones
+                    .get(&sp.lww_key())
+                    .is_some_and(|&tv| ver <= tv);
+            ((ver, deleted, order), !deleted && !tombstoned)
         }
     }
 
@@ -535,7 +551,7 @@ impl<'a> Snapshot<'a> {
                 *prev = (rank, ordinal);
             }
             keep.push(true);
-            catalog.observe(sp, self)
+            catalog.observe(order, sp, self)
         })?;
 
         // A policy column can change without changing the LWW key. Check hidden
@@ -593,7 +609,7 @@ impl<'a> Snapshot<'a> {
                 if self.rank(order, sp).1 && visible(sp, self.policies)
                     && *flags.next().ok_or_else(mismatch)?
                 {
-                    catalog.observe(sp, self)?;
+                    catalog.observe(order, sp, self)?;
                 }
                 Ok(())
             })?;
@@ -801,6 +817,8 @@ pub(super) fn retain_visible(
 
 struct CatalogEntry {
     ty: &'static str,
+    segs: u64,
+    last_seg_order: Option<u64>,
     non_null: u64,
     min: Option<f64>,
     max: Option<f64>,
@@ -819,9 +837,13 @@ impl Catalog {
         self.charged = 0;
     }
 
-    fn observe(&mut self, sp: &Span, snapshot: &Snapshot<'_>) -> Result<()> {
+    fn observe(&mut self, order: u64, sp: &Span, snapshot: &Snapshot<'_>) -> Result<()> {
+        let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
         for (k, v) in &sp.attributes {
-            if is_internal_raw_id_attr(k) || (snapshot.db.is_stateless_s3() && matches!(v, JsonValue::Null)) {
+            if is_internal_raw_id_attr(k)
+                || (matches!(v, JsonValue::Null)
+                    && (!legacy_attr_cat || snapshot.db.is_stateless_s3()))
+            {
                 continue;
             }
             let (ty, num) = match v {
@@ -830,16 +852,43 @@ impl Catalog {
                 JsonValue::Bool(_) => ("BOOL", None),
                 _ => ("STRING", None),
             };
+            let valid_num = if legacy_attr_cat {
+                num
+            } else {
+                num.filter(|n| !n.is_nan())
+            };
             if let Some(e) = self.entries.get_mut(k) {
+                if !legacy_attr_cat {
+                    e.ty = merge_attr_type_str(e.ty, ty);
+                }
+                if order != u64::MAX && e.last_seg_order != Some(order) {
+                    e.segs += 1;
+                    e.last_seg_order = Some(order);
+                }
                 e.non_null += 1;
-                if let Some(n) = num {
+                if let Some(n) = valid_num {
                     e.min = Some(e.min.map_or(n, |c| c.min(n)));
                     e.max = Some(e.max.map_or(n, |c| c.max(n)));
                 }
             } else {
                 snapshot.qctx.reserve_memory(k.len() + 128)?;
                 self.charged += k.len() + 128;
-                self.entries.insert(k.clone(), CatalogEntry { ty, non_null: 1, min: num, max: num });
+                let (segs, last_seg_order) = if order != u64::MAX {
+                    (1, Some(order))
+                } else {
+                    (0, None)
+                };
+                self.entries.insert(
+                    k.clone(),
+                    CatalogEntry {
+                        ty,
+                        segs,
+                        last_seg_order,
+                        non_null: 1,
+                        min: valid_num,
+                        max: valid_num,
+                    },
+                );
             }
         }
         Ok(())
@@ -858,21 +907,31 @@ pub(super) fn attribute_catalog(
         snapshot.catalog_lww(&mut catalog)?
     } else {
         let mut seen = CatalogKeys::default();
-        let scanned = snapshot.visit(Scope::Catalog, |_, sp| {
+        let scanned = snapshot.visit(Scope::Catalog, |order, sp| {
             if visible(sp, policies) && seen.record(sp.lww_key(), (), 0, qctx)?.is_none() {
-                catalog.observe(sp, &snapshot)?;
+                catalog.observe(order, sp, &snapshot)?;
             }
             Ok(())
         })?;
         qctx.release_memory(seen.charged);
         scanned
     };
-    let count = if db.is_stateless_s3() { total as i64 } else { 0 };
+    let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
+    let in_replicated_apply = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+    let deterministic_seg_count = if db.is_stateless_s3() { total as i64 } else { 0 };
     let rows: Vec<RowMap> = catalog.entries.into_iter().map(|(k, e)| {
         BTreeMap::from([
             ("attr_key".into(), JsonValue::String(k)),
             ("value_type".into(), JsonValue::String(e.ty.into())),
-            ("segment_count".into(), JsonValue::Int(count)),
+            (
+                "segment_count".into(),
+                JsonValue::Int(if legacy_attr_cat || in_replicated_apply {
+                    deterministic_seg_count
+                } else {
+                    e.segs as i64
+                }),
+            ),
             ("non_null_rows".into(), JsonValue::Int(e.non_null as i64)),
             ("min_num".into(), e.min.map(JsonValue::Float).unwrap_or(JsonValue::Null)),
             ("max_num".into(), e.max.map(JsonValue::Float).unwrap_or(JsonValue::Null)),

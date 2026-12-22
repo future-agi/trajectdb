@@ -6520,6 +6520,12 @@ impl Drop for ShardRaftGroup {
 impl ShardRaftGroup {
     /// Open (or recover from disk) a shard Raft group under `<data_dir>/multi_raft/shard_<id>/`.
     pub fn open(cfg: ShardRaftConfig) -> Result<Arc<Self>> {
+        if cfg.db.has_config_dictionary_allowed_file_dirs() {
+            return Err(DbError::InvalidArgument(
+                "DbConfig::dictionary_allowed_file_dirs is only supported on standalone (non-Multi-Raft) nodes because FILE dictionary paths are node-local"
+                    .into(),
+            ));
+        }
         let persist_dir = cfg
             .data_dir
             .join("multi_raft")
@@ -11311,6 +11317,39 @@ impl ShardRaftGroup {
                             )));
                         }
                         return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
+                    }
+                }
+            }
+            Statement::ReloadDictionary { name } => {
+                if self.leader_ready_for_catalog_check()? {
+                    let dicts = self.db.dictionaries();
+                    if let Some(def) = dicts.get_dictionary(name)? {
+                        if def
+                            .check_owner_access(active_role, is_admin, tenant_scope.as_deref())
+                            .is_err()
+                        {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}' on dictionary '{name}'",
+                                active_role.unwrap_or("")
+                            )));
+                        }
+                        if let crate::storage::dictionaries::DictionarySource::Table(ref tbl) =
+                            def.source
+                            && self.apply_level()
+                                >= crate::cluster::apply_level::LEVEL_DICT_MISSING_SOURCE_RELOAD
+                            && self
+                                .db
+                                .custom_tables()
+                                .sql_table_name_checked(tbl)?
+                                .is_none()
+                        {
+                            self.db
+                                .custom_tables()
+                                .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
+                            return Err(DbError::NotFound(format!(
+                                "source table '{tbl}' for dictionary '{name}' does not exist"
+                            )));
+                        }
                     }
                 }
             }
@@ -43342,6 +43381,143 @@ mod tests {
 
         drop(leader);
         drop(db);
+
+    #[test]
+    fn file_dict_pre_check_preserves_if_not_exists_and_non_admin_403() {
+        // 1. ShardRaftGroup::open refuses DbConfig::dictionary_allowed_file_dirs on Multi-Raft nodes.
+        let dir_reject = temp_dir("file_dict_cfg_reject");
+        fs::create_dir_all(&dir_reject).unwrap();
+        let mut bad_cfg = DbConfig::new(dir_reject.join("db"));
+        bad_cfg.dictionary_allowed_file_dirs = vec![dir_reject.clone()];
+        let bad_db = Arc::new(TrajectDb::open(bad_cfg).unwrap());
+        let open_err = ShardRaftGroup::open(ShardRaftConfig::new(
+            7,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &dir_reject,
+            bad_db,
+        ))
+        .err()
+        .expect("Multi-Raft ShardRaftGroup::open must reject DbConfig::dictionary_allowed_file_dirs");
+        assert!(
+            matches!(open_err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for Multi-Raft dictionary_allowed_file_dirs, got {open_err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir_reject);
+
+        let dir = temp_dir("file_dict_pre_check");
+        let group = purge_test_group(&dir).unwrap();
+        group.trigger_election().unwrap();
+        // Propose and apply a Noop so leader_ready_for_catalog_check() returns Ok(true).
+        let _ = group
+            .propose_cmd_local(MultiRaftCmd::Noop, None)
+            .unwrap()
+            .unwrap();
+        group.apply_committed().unwrap();
+
+        // Seed an existing INLINE dictionary and a non-admin writer role.
+        group.db.query("CREATE ROLE writer_role").unwrap();
+        group.db.query("GRANT ALL ON * TO writer_role").unwrap();
+        group
+            .db
+            .query(
+                "CREATE DICTIONARY existing_d (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+                 SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+            )
+            .unwrap();
+
+        // 2. Admin CREATE DICTIONARY IF NOT EXISTS <existing> ... SOURCE(FILE(...)) must succeed
+        //    (preserving v1.12.0 200 short-circuit).
+        let if_not_exists_sql = "CREATE DICTIONARY IF NOT EXISTS existing_d \
+            (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+            SOURCE(FILE(PATH '/tmp/nonexistent.json' FORMAT 'JSONEachRow')) \
+            LAYOUT(HASHED()) LIFETIME(0)";
+        let _ = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: if_not_exists_sql.into(),
+                    caller_role: None,
+                },
+                None,
+            )
+            .expect("IF NOT EXISTS on existing dictionary must not be rejected pre-log")
+            .unwrap();
+        group.apply_committed().unwrap();
+
+        // 3. At apply level 2, RELOAD DICTIONARY on another tenant's table-backed dictionary whose
+        //    source table does not exist must return PermissionDenied (403) to a non-owner rather
+        //    than leaking the missing source table name via NotFound (404).
+        assert!(group.maybe_propose_apply_level_adoption().unwrap());
+        assert_eq!(group.apply_level(), 2);
+
+        group.db.query("CREATE ROLE owner_role").unwrap();
+        group.db.query("GRANT ALL ON * TO owner_role").unwrap();
+        group
+            .db
+            .query_as_role(
+                "CREATE DICTIONARY owner_missing_src_d (k String, v Float64 DEFAULT -1) PRIMARY KEY k \
+                 SOURCE(CLICKHOUSE(TABLE 'secret_missing_tbl')) LAYOUT(HASHED()) LIFETIME(0)",
+                Some("owner_role"),
+            )
+            .unwrap();
+        let err_non_owner_reload = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: "RELOAD DICTIONARY owner_missing_src_d".into(),
+                    caller_role: Some("writer_role".into()),
+                },
+                None,
+            )
+            .expect_err("non-owner RELOAD DICTIONARY must return PermissionDenied");
+        assert!(
+            matches!(err_non_owner_reload, DbError::PermissionDenied(ref m) if !m.contains("secret_missing_tbl")),
+            "expected PermissionDenied (403) without leaking table name, got {err_non_owner_reload:?}"
+        );
+        let err_owner_reload = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: "RELOAD DICTIONARY owner_missing_src_d".into(),
+                    caller_role: Some("owner_role".into()),
+                },
+                None,
+            )
+            .expect_err("owner RELOAD DICTIONARY over missing table must return NotFound");
+        assert!(
+            matches!(err_owner_reload, DbError::NotFound(ref m) if m.contains("secret_missing_tbl")),
+            "expected NotFound naming secret_missing_tbl for owner, got {err_owner_reload:?}"
+        );
+
+        // 4. Applying a level-2 RELOAD DICTIONARY whose source table is missing at apply time
+        //    must record a deterministic error and keep applying rather than halting the replica.
+        let missing_reload_idx = {
+            let mut rt = group.runtime.lock().unwrap();
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "RELOAD DICTIONARY owner_missing_src_d".into(),
+                caller_role: Some("owner_role".into()),
+            };
+            let idx = rt.node.propose(cmd.to_log_bytes(2)).unwrap();
+            rt.node.commit_index = idx;
+            idx
+        };
+        group
+            .apply_committed()
+            .expect("level-2 missing-source RELOAD DICTIONARY must record error instead of halting");
+        let st = group.status().unwrap();
+        assert!(
+            st.last_apply_error.is_none() && !group.runtime.lock().unwrap().apply_halted,
+            "replica must not halt on level-2 missing-source RELOAD DICTIONARY: {st:?}"
+        );
+        assert!(
+            st.last_applied >= missing_reload_idx,
+            "replica must advance last_applied past missing-source RELOAD DICTIONARY"
+        );
+
+        drop(group);
         let _ = fs::remove_dir_all(&dir);
     }
 }

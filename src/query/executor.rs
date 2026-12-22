@@ -9873,7 +9873,9 @@ fn execute_statement_inner_body(
         }
         Statement::ShowTree { trace_id } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            let tree = db.get_trace_tree(&tid)?;
+            let tree = db.get_trace_tree_with_ctx(&tid, qctx)?;
+            let ascii = tree.render_ascii_with_ctx(qctx)?;
+            let tree_json = tree.to_json_with_ctx(qctx)?;
             Ok(QueryResult {
                 columns: vec!["trace_id".into(), "spans".into(), "depth".into(), "duration_ms".into(), "cost_usd".into()],
                 rows: vec![vec![
@@ -9886,8 +9888,8 @@ fn execute_statement_inner_body(
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 segments_scanned: 1,
                 segments_pruned: 0,
-                text_output: Some(tree.render_ascii()),
-                extra_json: Some(tree.to_json()),
+                text_output: Some(ascii),
+                extra_json: Some(tree_json),
             })
         }
         Statement::ShowLineage => {
@@ -9932,20 +9934,25 @@ fn execute_statement_inner_body(
         }
         Statement::ShowTimeline { trace_id } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            let events = db.get_multimodal_timeline(&tid)?;
-            let rows = events
-                .iter()
-                .map(|e| {
-                    vec![
-                        JsonValue::Int(e.timestamp_ns as i64),
-                        JsonValue::Int(e.step_index as i64),
-                        JsonValue::String(e.category.clone()),
-                        JsonValue::String(e.entity_id.clone()),
-                        JsonValue::String(e.summary.clone()),
-                        JsonValue::String(e.linked_media.join(",")),
-                    ]
-                })
-                .collect();
+            let events = db.get_multimodal_timeline_with_ctx(&tid, qctx)?;
+            let mut rows = Vec::with_capacity(events.len());
+            let mut extra_items = Vec::with_capacity(events.len());
+            for (idx, e) in events.iter().enumerate() {
+                if idx.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                let linked = e.linked_media.join(",");
+                qctx.reserve_memory(512 + e.summary.len() + linked.len())?;
+                rows.push(vec![
+                    JsonValue::Int(e.timestamp_ns as i64),
+                    JsonValue::Int(e.step_index as i64),
+                    JsonValue::String(e.category.clone()),
+                    JsonValue::String(e.entity_id.clone()),
+                    JsonValue::String(e.summary.clone()),
+                    JsonValue::String(linked),
+                ]);
+                extra_items.push(e.to_json());
+            }
             Ok(QueryResult {
                 columns: vec![
                     "timestamp_ns".into(),
@@ -9960,7 +9967,7 @@ fn execute_statement_inner_body(
                 segments_scanned: 1,
                 segments_pruned: 0,
                 text_output: None,
-                extra_json: Some(JsonValue::Array(events.iter().map(|e| e.to_json()).collect())),
+                extra_json: Some(JsonValue::Array(extra_items)),
             })
         }
         Statement::ShowTables => {
@@ -11513,22 +11520,52 @@ fn execute_statement_inner_body(
                     }
                     db.dictionaries().reload_dictionary(&name)?
                 }
-                DictionarySource::Table(tbl) if resolve_custom_table_name(db, tbl).is_some() => {
-                    let target_tbl =
-                        resolve_custom_table_name(db, tbl).unwrap_or_else(|| tbl.clone());
-                    let rls = check_table_and_rls(db, active_role, &target_tbl, false)?;
-                    let rls_pairs: Vec<(String, String)> = rls
-                        .iter()
-                        .map(|p| (p.filter_column.to_ascii_lowercase(), p.filter_value.clone()))
-                        .collect();
-                    db.dictionaries().reload_dictionary_from_table_with_rls(
-                        &name,
-                        db.custom_tables(),
-                        caller.role_name.as_deref(),
-                        caller.tenant_scope.as_deref(),
-                        &rls_pairs,
-                        caller.is_admin && rls_pairs.is_empty(),
-                    )?
+                DictionarySource::Table(tbl) => {
+                    let legacy_reload =
+                        crate::cluster::apply_level::legacy_dict_missing_source_reload_active();
+                    let resolved = if legacy_reload {
+                        resolve_custom_table_name(db, tbl)
+                    } else {
+                        db.custom_tables().sql_table_name_checked(tbl)?
+                    };
+                    if let Some(target_tbl) = resolved {
+                        let rls = check_table_and_rls(db, active_role, &target_tbl, false)?;
+                        let rls_pairs: Vec<(String, String)> = rls
+                            .iter()
+                            .map(|p| {
+                                (p.filter_column.to_ascii_lowercase(), p.filter_value.clone())
+                            })
+                            .collect();
+                        db.dictionaries().reload_dictionary_from_table_with_rls(
+                            &name,
+                            db.custom_tables(),
+                            caller.role_name.as_deref(),
+                            caller.tenant_scope.as_deref(),
+                            &rls_pairs,
+                            caller.is_admin && rls_pairs.is_empty(),
+                        )?
+                    } else if legacy_reload {
+                        db.dictionaries().reload_dictionary(&name)?
+                    } else {
+                        // Check unavailable/corrupt-catalog holds unconditionally (including inside
+                        // replicated apply) so a follower with a node-local corrupt catalog halts
+                        // with Corruption.
+                        db.custom_tables()
+                            .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
+                        let msg = format!(
+                            "source table '{tbl}' for dictionary '{name}' does not exist"
+                        );
+                        // Inside Multi-Raft replicated apply, the custom-table catalog is
+                        // replicated; return InvalidArgument so AppliedEntryError::from_apply_error
+                        // records the deterministic error on every replica instead of halting
+                        // followers on NotFound.
+                        if crate::engine::in_replicated_apply()
+                            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+                        {
+                            return Err(DbError::InvalidArgument(msg));
+                        }
+                        return Err(DbError::NotFound(msg));
+                    }
                 }
                 _ => db.dictionaries().reload_dictionary(&name)?,
             };
@@ -12183,15 +12220,19 @@ fn execute_statement_inner_body(
                     let mut reloaded = 0i64;
                     for d in dicts {
                         match &d.source {
-                            DictionarySource::Table(tbl)
-                                if resolve_custom_table_name(db, tbl).is_some() =>
-                            {
-                                db.dictionaries().reload_dictionary_from_table_scoped(
-                                    &d.name,
-                                    db.custom_tables(),
-                                    caller.tenant_scope.as_deref(),
-                                    caller.is_admin,
-                                )?;
+                            DictionarySource::Table(tbl) => {
+                                if resolve_custom_table_name(db, tbl).is_some() {
+                                    db.dictionaries().reload_dictionary_from_table_scoped(
+                                        &d.name,
+                                        db.custom_tables(),
+                                        caller.tenant_scope.as_deref(),
+                                        caller.is_admin,
+                                    )?;
+                                } else if crate::cluster::apply_level::legacy_dict_missing_source_reload_active() {
+                                    let _ = db.dictionaries().reload_dictionary(&d.name);
+                                } else {
+                                    continue;
+                                }
                             }
                             _ => {
                                 let _ = db.dictionaries().reload_dictionary(&d.name);
@@ -12509,7 +12550,53 @@ fn execute_statement_inner_body(
                 extra_json: Some(rep.to_json()),
             })
         }
-        Statement::DiffTrajectories { trace_a, trace_b } => {
+        Statement::DiffTrajectories {
+            trace_a,
+            trace_b,
+            lcs_mode,
+        } => {
+            if lcs_mode {
+                let rep = db.diff_trajectories_with_ctx(
+                    &trace_a,
+                    &trace_b,
+                    active_role,
+                    Some(qctx),
+                )?;
+                let rows = rep
+                    .diffs
+                    .iter()
+                    .map(|d| {
+                        vec![
+                            JsonValue::String(d.op.clone()),
+                            d.step_a
+                                .map(|s| JsonValue::Int(s as i64))
+                                .unwrap_or(JsonValue::Null),
+                            d.step_b
+                                .map(|s| JsonValue::Int(s as i64))
+                                .unwrap_or(JsonValue::Null),
+                            JsonValue::String(d.label_a.clone()),
+                            JsonValue::String(d.label_b.clone()),
+                            JsonValue::String(d.detail.clone()),
+                        ]
+                    })
+                    .collect();
+                return Ok(QueryResult {
+                    columns: vec![
+                        "op".into(),
+                        "step_a".into(),
+                        "step_b".into(),
+                        "label_a".into(),
+                        "label_b".into(),
+                        "detail".into(),
+                    ],
+                    rows,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: Some(rep.render_ascii()),
+                    extra_json: Some(rep.to_json()),
+                });
+            }
             let diff = db.diff_trajectories_merkle_with_ctx(
                 &trace_a,
                 &trace_b,
@@ -13586,7 +13673,7 @@ fn execute_statement_inner_body(
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
                 db.create_replay_plan_on_branch(&tid, from_step, br, &tenant)?
             } else {
-                db.create_replay_plan(&tid, from_step)?
+                db.create_replay_plan_with_ctx(&tid, from_step, qctx)?
             };
             let txt = format!(
                 "Created Replay Checkpoint {} for trace {} at step {}\nReconstructed {} messages from Merkle-DAG | {} prior cassettes | {} remaining playback cassettes\nSuggested fork trace_id: {}",
@@ -13598,6 +13685,7 @@ fn execute_statement_inner_body(
                 plan.remaining_cassettes.len(),
                 plan.suggested_fork_trace_id.to_hex()
             );
+            let extra = plan.to_json();
             Ok(QueryResult {
                 columns: vec![
                     "checkpoint_id".into(),
@@ -13617,7 +13705,7 @@ fn execute_statement_inner_body(
                 segments_scanned: 0,
                 segments_pruned: 0,
                 text_output: Some(txt),
-                extra_json: Some(plan.to_json()),
+                extra_json: Some(extra),
             })
         }
         Statement::ClusterFailures {
@@ -35935,8 +36023,16 @@ fn execute_select_leaf_inner(
     let deferred_where = ranking
         .as_mut()
         .and_then(|r| r.defer(&mut stmt.where_clause));
+    let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
     let attr_catalog_tenant_scoped = matches!(stmt.from, TableRef::AttributeCatalog)
         && (!span_rls_policies.is_empty() || is_stateless_s3);
+    let attr_catalog_unscoped_lww = matches!(stmt.from, TableRef::AttributeCatalog)
+        && !legacy_attr_cat
+        && span_rls_policies.is_empty()
+        && !is_stateless_s3
+        && guard_opt.as_ref().is_some_and(|g| {
+            g.lww_read_dedup_needed.load(AtomicOrdering::Acquire) || g.memtable_has_lww_attrs()
+        });
     let need_spans = matches!(
         stmt.from,
         TableRef::Spans
@@ -35945,7 +36041,8 @@ fn execute_select_leaf_inner(
             | TableRef::Users
             | TableRef::ExperimentNamed { .. }
             | TableRef::PromptCacheStats
-    ) || attr_catalog_tenant_scoped;
+    ) || attr_catalog_tenant_scoped
+        || attr_catalog_unscoped_lww;
     let mut loaded_spans: Vec<Span> = Vec::new();
     let mut streamed_span_rows: Option<Vec<RowMap>> = None;
     let mut streamed_where_applied = false;
@@ -35955,6 +36052,13 @@ fn execute_select_leaf_inner(
     if attr_catalog_tenant_scoped && !span_rls_policies.is_empty() {
         drop(guard_opt.take());
         let (rows, total, scanned) = linked_rls::attribute_catalog(db, &span_rls_policies, qctx)?;
+        plan.segments_total = total;
+        plan.segments_scanned = scanned;
+        plan.segments_pruned = total.saturating_sub(scanned);
+        streamed_span_rows = Some(rows);
+    } else if attr_catalog_unscoped_lww {
+        drop(guard_opt.take());
+        let (rows, total, scanned) = lww_count::attribute_catalog_lww_bounded(db, qctx)?;
         plan.segments_total = total;
         plan.segments_scanned = scanned;
         plan.segments_pruned = total.saturating_sub(scanned);
@@ -39613,51 +39717,69 @@ fn execute_select_leaf_inner(
                 max_num: Option<f64>,
             }
             let mut agg: BTreeMap<String, AttrCatEntry> = BTreeMap::new();
+            let scan_live_spans = |seg: &ColumnarSegment, agg: &mut BTreeMap<String, AttrCatEntry>| {
+                if let Ok(live_spans) = seg.read_all_spans() {
+                    let mut seg_seen_keys: HashSet<String> = HashSet::new();
+                    for sp in &live_spans {
+                        for (k, v) in &sp.attributes {
+                            if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+                                continue;
+                            }
+                            let (ty, num) = match v {
+                                JsonValue::Int(i) => ("INT64", Some(*i as f64)),
+                                JsonValue::Float(f) => ("FLOAT64", Some(*f)),
+                                JsonValue::Bool(_) => ("BOOL", None),
+                                _ => ("STRING", None),
+                            };
+                            let valid_num = if legacy_attr_cat {
+                                num
+                            } else {
+                                num.filter(|n| !n.is_nan())
+                            };
+                            let first_in_seg = seg_seen_keys.insert(k.clone());
+                            agg.entry(k.clone())
+                                .and_modify(|e| {
+                                    if !legacy_attr_cat {
+                                        e.ty = merge_attr_type_str(e.ty, ty);
+                                    }
+                                    if first_in_seg {
+                                        e.segs += 1;
+                                    }
+                                    e.non_null += 1;
+                                    if let Some(n) = valid_num {
+                                        e.min_num = Some(e.min_num.map_or(n, |c| c.min(n)));
+                                        e.max_num = Some(e.max_num.map_or(n, |c| c.max(n)));
+                                    }
+                                })
+                                .or_insert(AttrCatEntry {
+                                    ty,
+                                    segs: 1,
+                                    non_null: 1,
+                                    min_num: valid_num,
+                                    max_num: valid_num,
+                                });
+                        }
+                    }
+                }
+            };
             for seg in &guard.columnar.segments {
                 if seg.live_row_count() == 0 {
                     continue;
                 }
                 if seg.deleted_row_count() > 0 {
-                    // Audit #13: fall back to `.tdv`-masked live-row scan so soft-deleted attribute
-                    // keys, counts, and min/max zonemap stats never leak via `attribute_catalog`!
-                    if let Ok(live_spans) = seg.read_all_spans() {
-                        let mut seg_seen_keys: HashSet<String> = HashSet::new();
-                        for sp in &live_spans {
-                            for (k, v) in &sp.attributes {
-                                if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
-                                    continue;
-                                }
-                                let (ty, num) = match v {
-                                    JsonValue::Int(i) => ("INT64", Some(*i as f64)),
-                                    JsonValue::Float(f) => ("FLOAT64", Some(*f)),
-                                    JsonValue::Bool(_) => ("BOOL", None),
-                                    _ => ("STRING", None),
-                                };
-                                let first_in_seg = seg_seen_keys.insert(k.clone());
-                                agg.entry(k.clone())
-                                    .and_modify(|e| {
-                                        if first_in_seg {
-                                            e.segs += 1;
-                                        }
-                                        e.non_null += 1;
-                                        if let Some(n) = num {
-                                            e.min_num = Some(e.min_num.map_or(n, |c| c.min(n)));
-                                            e.max_num = Some(e.max_num.map_or(n, |c| c.max(n)));
-                                        }
-                                    })
-                                    .or_insert(AttrCatEntry {
-                                        ty,
-                                        segs: 1,
-                                        non_null: 1,
-                                        min_num: num,
-                                        max_num: num,
-                                    });
-                            }
-                        }
-                    }
+                    scan_live_spans(seg, &mut agg);
                     continue;
                 }
-                if let Ok(zms) = seg.read_attribute_catalog() {
+                let cat_res = if legacy_attr_cat {
+                    seg.read_attribute_catalog().map(|zms| (zms, false))
+                } else {
+                    seg.read_attribute_catalog_full()
+                };
+                if let Ok((zms, truncated)) = cat_res {
+                    if truncated {
+                        scan_live_spans(seg, &mut agg);
+                        continue;
+                    }
                     for (k, zm) in zms {
                         if is_internal_raw_id_attr(&k) {
                             continue;
@@ -39670,6 +39792,9 @@ fn execute_select_leaf_inner(
                         };
                         agg.entry(k)
                             .and_modify(|e| {
+                                if !legacy_attr_cat {
+                                    e.ty = merge_attr_type_str(e.ty, ty);
+                                }
                                 e.segs += 1;
                                 e.non_null += zm.non_null_count as u64;
                                 if let Some(mn) = zm.min_num {
@@ -39691,7 +39816,9 @@ fn execute_select_leaf_inner(
             }
             for sp in guard.flushing_span_memtable.iter().chain(&guard.span_memtable) {
                 for (k, v) in &sp.attributes {
-                    if is_internal_raw_id_attr(k) {
+                    if is_internal_raw_id_attr(k)
+                        || (!legacy_attr_cat && matches!(v, JsonValue::Null))
+                    {
                         continue;
                     }
                     let (ty, num) = match v {
@@ -39700,10 +39827,18 @@ fn execute_select_leaf_inner(
                         JsonValue::Bool(_) => ("BOOL", None),
                         _ => ("STRING", None),
                     };
+                    let valid_num = if legacy_attr_cat {
+                        num
+                    } else {
+                        num.filter(|n| !n.is_nan())
+                    };
                     agg.entry(k.clone())
                         .and_modify(|e| {
+                            if !legacy_attr_cat {
+                                e.ty = merge_attr_type_str(e.ty, ty);
+                            }
                             e.non_null += 1;
-                            if let Some(n) = num {
+                            if let Some(n) = valid_num {
                                 e.min_num = Some(e.min_num.map_or(n, |c| c.min(n)));
                                 e.max_num = Some(e.max_num.map_or(n, |c| c.max(n)));
                             }
@@ -39712,8 +39847,8 @@ fn execute_select_leaf_inner(
                             ty,
                             segs: 0,
                             non_null: 1,
-                            min_num: num,
-                            max_num: num,
+                            min_num: valid_num,
+                            max_num: valid_num,
                         });
                 }
             }
@@ -43968,6 +44103,15 @@ fn trace_to_row(
     r
 }
 
+#[inline]
+fn rollup_score_numeric(sc: &EvalScore) -> Option<f64> {
+    if crate::cluster::apply_level::legacy_numeric_only_rollup_scores_active() {
+        sc.effective_numeric()
+    } else {
+        sc.value_num
+    }
+}
+
 fn conversation_to_row(
     cid: String,
     spans: &[Span],
@@ -43987,7 +44131,7 @@ fn conversation_to_row(
     for tid in &traces {
         if let Some(scs) = scores_by_trace.get(tid) {
             for sc in scs {
-                if let Some(v) = sc.effective_numeric() {
+                if let Some(v) = rollup_score_numeric(sc) {
                     score_vals.push(v);
                 }
             }
@@ -44050,7 +44194,7 @@ fn user_to_row(
     for tid in &traces {
         if let Some(scs) = scores_by_trace.get(tid) {
             for sc in scs {
-                if let Some(v) = sc.effective_numeric() {
+                if let Some(v) = rollup_score_numeric(sc) {
                     score_vals.push(v);
                 }
                 if let Some(p) = sc.effective_pass() {
@@ -44355,13 +44499,35 @@ pub(crate) fn compare_predicate_values(
 }
 
 #[inline]
-fn compare_sql(
+pub(super) fn merge_attr_type_str(a: &'static str, b: &'static str) -> &'static str {
+    if a == b {
+        a
+    } else if matches!((a, b), ("INT64", "FLOAT64") | ("FLOAT64", "INT64")) {
+        "FLOAT64"
+    } else {
+        "STRING"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlPredCmp {
+    Ordered(Ordering),
+    Unordered,
+}
+
+#[inline]
+fn is_json_nan(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Float(f) if f.is_nan())
+}
+
+#[inline]
+fn compare_sql_pred(
     lv: &JsonValue,
     rv: &JsonValue,
     is_ts_col: bool,
     equality: Option<(&Expr, &Expr)>,
     ctx: &EvalContext,
-) -> Option<Ordering> {
+) -> Option<SqlPredCmp> {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return None;
     }
@@ -44369,8 +44535,28 @@ fn compare_sql(
     let ord = compare_predicate_values(lv, rv, is_ts_col, equality);
     if ord.is_none() {
         ctx.record_eval_error(invalid_numeric_comparison());
+        return None;
     }
-    ord
+    if !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+        && (is_json_nan(lv) || is_json_nan(rv))
+    {
+        return Some(SqlPredCmp::Unordered);
+    }
+    ord.map(SqlPredCmp::Ordered)
+}
+
+#[inline]
+fn compare_sql(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    is_ts_col: bool,
+    equality: Option<(&Expr, &Expr)>,
+    ctx: &EvalContext,
+) -> Option<Ordering> {
+    match compare_sql_pred(lv, rv, is_ts_col, equality, ctx) {
+        Some(SqlPredCmp::Ordered(ord)) => Some(ord),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -44443,6 +44629,9 @@ fn in_subquery_matches(
     lhs: &Expr,
     value: &JsonValue,
 ) -> bool {
+    if !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active() && is_json_nan(value) {
+        return false;
+    }
     let key = to_group_key(value);
     if set.contains(&key) {
         return true;
@@ -44541,8 +44730,10 @@ fn sql_eq_3vl(
     }
     let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
         && (expr_is_timestamp_col(lhs_expr) || expr_is_timestamp_col(rhs_expr));
-    let ord = compare_sql(lv, rv, is_ts, Some((lhs_expr, rhs_expr)), ctx)?;
-    Some(ord == Ordering::Equal)
+    match compare_sql_pred(lv, rv, is_ts, Some((lhs_expr, rhs_expr)), ctx)? {
+        SqlPredCmp::Unordered => Some(false),
+        SqlPredCmp::Ordered(ord) => Some(ord == Ordering::Equal),
+    }
 }
 
 fn tuple_elems_eq_3vl(
@@ -44826,7 +45017,9 @@ fn eval_literal_list(
                     ctx.record_eval_error(invalid_numeric_comparison());
                     return JsonValue::Null;
                 };
-                ord == Ordering::Equal
+                (crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+                    || !is_json_nan(value))
+                    && ord == Ordering::Equal
             }
             (JsonValue::String(s), Literal::Int(_) | Literal::Float(_))
                 if dynamic_operand(lhs, &ctx.comparison_sources) =>
@@ -44878,8 +45071,14 @@ fn eval_between(
     negated: bool,
     ctx: &EvalContext,
 ) -> JsonValue {
-    let ge = compare_sql(value, low, is_ts, None, ctx).map(|ord| ord != Ordering::Less);
-    let le = compare_sql(value, high, is_ts, None, ctx).map(|ord| ord != Ordering::Greater);
+    let ge = compare_sql_pred(value, low, is_ts, None, ctx).map(|cmp| match cmp {
+        SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
+        SqlPredCmp::Unordered => false,
+    });
+    let le = compare_sql_pred(value, high, is_ts, None, ctx).map(|cmp| match cmp {
+        SqlPredCmp::Ordered(ord) => ord != Ordering::Greater,
+        SqlPredCmp::Unordered => false,
+    });
     match (ge, le) {
         (Some(false), _) | (_, Some(false)) => JsonValue::Bool(negated),
         (Some(true), Some(true)) => JsonValue::Bool(!negated),
@@ -45360,17 +45559,20 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     && (expr_is_timestamp_col(left) || expr_is_timestamp_col(right));
                 let equality = matches!(op, BinOp::Eq | BinOp::Neq)
                     .then_some((left.as_ref(), right.as_ref()));
-                let Some(ord) = compare_sql(&lv, &rv, is_ts, equality, ctx) else {
+                let Some(cmp) = compare_sql_pred(&lv, &rv, is_ts, equality, ctx) else {
                     return JsonValue::Null;
                 };
-                let b = match op {
-                    BinOp::Eq => ord == Ordering::Equal,
-                    BinOp::Neq => ord != Ordering::Equal,
-                    BinOp::Lt => ord == Ordering::Less,
-                    BinOp::Le => ord != Ordering::Greater,
-                    BinOp::Gt => ord == Ordering::Greater,
-                    BinOp::Ge => ord != Ordering::Less,
-                    _ => false,
+                let b = match cmp {
+                    SqlPredCmp::Unordered => matches!(op, BinOp::Neq),
+                    SqlPredCmp::Ordered(ord) => match op {
+                        BinOp::Eq => ord == Ordering::Equal,
+                        BinOp::Neq => ord != Ordering::Equal,
+                        BinOp::Lt => ord == Ordering::Less,
+                        BinOp::Le => ord != Ordering::Greater,
+                        BinOp::Gt => ord == Ordering::Greater,
+                        BinOp::Ge => ord != Ordering::Less,
+                        _ => false,
+                    },
                 };
                 JsonValue::Bool(b)
             }
@@ -59099,17 +59301,20 @@ fn eval_agg_expr(
                     {
                         return Ok(JsonValue::Null);
                     }
-                    let Some(ord) = compare_sql(&lv, &rv, is_ts, equality, ctx) else {
+                    let Some(cmp) = compare_sql_pred(&lv, &rv, is_ts, equality, ctx) else {
                         return Ok(JsonValue::Null);
                     };
-                    JsonValue::Bool(match op {
-                        BinOp::Eq => ord == Ordering::Equal,
-                        BinOp::Neq => ord != Ordering::Equal,
-                        BinOp::Lt => ord == Ordering::Less,
-                        BinOp::Le => ord != Ordering::Greater,
-                        BinOp::Gt => ord == Ordering::Greater,
-                        BinOp::Ge => ord != Ordering::Less,
-                        _ => false,
+                    JsonValue::Bool(match cmp {
+                        SqlPredCmp::Unordered => matches!(op, BinOp::Neq),
+                        SqlPredCmp::Ordered(ord) => match op {
+                            BinOp::Eq => ord == Ordering::Equal,
+                            BinOp::Neq => ord != Ordering::Equal,
+                            BinOp::Lt => ord == Ordering::Less,
+                            BinOp::Le => ord != Ordering::Greater,
+                            BinOp::Gt => ord == Ordering::Greater,
+                            BinOp::Ge => ord != Ordering::Less,
+                            _ => false,
+                        },
                     })
                 }
             })
@@ -103812,6 +104017,211 @@ fn try_vectorized_entity_rollup(
         }
     }
 
+    // Determine whether this query actually references `trace_count` or
+    // `conversation_count`/`session_count` — including wildcards (`*`, `u.*`, `* EXCEPT (...)`)
+    // and unqualified or qualified references inside correlated subqueries (`EXISTS`,
+    // `ScalarSubquery`, `IN (SELECT ...)`, `NOT IN (SELECT ...)`) — so level-2 rollups skip
+    // building and charging exact distinct sets only when those count columns cannot be read.
+    let (need_trace_count, need_conv_count) = {
+        fn mark_col(raw: &str, need_tc: &mut bool, need_cc: &mut bool) {
+            let c = raw.rsplit('.').next().unwrap_or(raw).to_ascii_lowercase();
+            if c == "trace_count" {
+                *need_tc = true;
+            } else if c == "conversation_count" || c == "session_count" {
+                *need_cc = true;
+            }
+        }
+        fn scan_expr(expr: &Expr, in_subquery: bool, need_tc: &mut bool, need_cc: &mut bool) {
+            match expr {
+                Expr::Column(c) => {
+                    if in_subquery && c.ends_with(".*") {
+                        *need_tc = true;
+                        *need_cc = true;
+                    } else {
+                        mark_col(c, need_tc, need_cc);
+                    }
+                }
+                Expr::JsonExtract { column, .. } => mark_col(column, need_tc, need_cc),
+                Expr::Function { name, args } => {
+                    if name != "__WILDCARD_EXCEPT__" {
+                        for a in args {
+                            scan_expr(a, in_subquery, need_tc, need_cc);
+                        }
+                    }
+                }
+                Expr::Lambda { body, .. } => scan_expr(body, in_subquery, need_tc, need_cc),
+                Expr::CountDistinct(e)
+                | Expr::UnaryNeg(e)
+                | Expr::Cast { expr: e, .. }
+                | Expr::Not(e)
+                | Expr::InList { expr: e, .. }
+                | Expr::NotInList { expr: e, .. }
+                | Expr::IsNull { expr: e, .. } => scan_expr(e, in_subquery, need_tc, need_cc),
+                Expr::Window {
+                    args,
+                    partition_by,
+                    partition_by_exprs,
+                    order_by,
+                    ..
+                } => {
+                    for a in args {
+                        scan_expr(a, in_subquery, need_tc, need_cc);
+                    }
+                    for p in partition_by {
+                        mark_col(p, need_tc, need_cc);
+                    }
+                    for pe in partition_by_exprs {
+                        scan_expr(pe, in_subquery, need_tc, need_cc);
+                    }
+                    for ob in order_by {
+                        if !ob.column.is_empty() {
+                            mark_col(&ob.column, need_tc, need_cc);
+                        }
+                        if let Some(ref e) = ob.expr {
+                            scan_expr(e, in_subquery, need_tc, need_cc);
+                        }
+                    }
+                }
+                Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+                    scan_expr(expr, in_subquery, need_tc, need_cc);
+                    scan_select(subquery, true, need_tc, need_cc);
+                }
+                Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+                    scan_select(subquery, true, need_tc, need_cc);
+                }
+                Expr::Binary { left, right, .. } => {
+                    scan_expr(left, in_subquery, need_tc, need_cc);
+                    scan_expr(right, in_subquery, need_tc, need_cc);
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    scan_expr(expr, in_subquery, need_tc, need_cc);
+                    scan_expr(low, in_subquery, need_tc, need_cc);
+                    scan_expr(high, in_subquery, need_tc, need_cc);
+                }
+                Expr::Case {
+                    operand,
+                    branches,
+                    else_expr,
+                } => {
+                    if let Some(op) = operand {
+                        scan_expr(op, in_subquery, need_tc, need_cc);
+                    }
+                    for (c, v) in branches {
+                        scan_expr(c, in_subquery, need_tc, need_cc);
+                        scan_expr(v, in_subquery, need_tc, need_cc);
+                    }
+                    if let Some(e) = else_expr {
+                        scan_expr(e, in_subquery, need_tc, need_cc);
+                    }
+                }
+                Expr::Literal(_)
+                | Expr::Matches(_)
+                | Expr::SimilarTo { .. }
+                | Expr::Trajectory(_)
+                | Expr::QualifiedTrajectory(_) => {}
+            }
+        }
+        fn scan_select(sub: &SelectStmt, in_subquery: bool, need_tc: &mut bool, need_cc: &mut bool) {
+            for cte in &sub.ctes {
+                scan_select(&cte.query, true, need_tc, need_cc);
+            }
+            for p in &sub.projections {
+                match p {
+                    SelectItem::Wildcard => {
+                        if !in_subquery {
+                            *need_tc = true;
+                            *need_cc = true;
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        if !in_subquery {
+                            match expr {
+                                Expr::Column(c) if c == "*" || c.ends_with(".*") => {
+                                    *need_tc = true;
+                                    *need_cc = true;
+                                }
+                                Expr::Function { name, args } if name == "__WILDCARD_EXCEPT__" => {
+                                    let excluded: Vec<String> = args
+                                        .iter()
+                                        .skip(1)
+                                        .filter_map(|a| match a {
+                                            Expr::Literal(Literal::Str(s)) => {
+                                                Some(s.to_ascii_lowercase())
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    if !excluded.iter().any(|e| e == "trace_count") {
+                                        *need_tc = true;
+                                    }
+                                    if !excluded.iter().any(|e| e == "conversation_count")
+                                        || !excluded.iter().any(|e| e == "session_count")
+                                    {
+                                        *need_cc = true;
+                                    }
+                                }
+                                _ => scan_expr(expr, false, need_tc, need_cc),
+                            }
+                        } else {
+                            scan_expr(expr, true, need_tc, need_cc);
+                        }
+                    }
+                }
+            }
+            if let TableRef::Subquery(ref inner) = sub.from {
+                scan_select(inner, true, need_tc, need_cc);
+            }
+            for j in &sub.joins {
+                if let TableRef::Subquery(ref inner) = j.table {
+                    scan_select(inner, true, need_tc, need_cc);
+                }
+                if let Some(ref on_e) = j.on {
+                    scan_expr(on_e, in_subquery, need_tc, need_cc);
+                }
+            }
+            for aj in &sub.array_joins {
+                scan_expr(&aj.expr, in_subquery, need_tc, need_cc);
+            }
+            if let Some(ref w) = sub.where_clause {
+                scan_expr(w, in_subquery, need_tc, need_cc);
+            }
+            for gb in &sub.group_by {
+                mark_col(gb, need_tc, need_cc);
+            }
+            for ge in &sub.group_by_exprs {
+                scan_expr(ge, in_subquery, need_tc, need_cc);
+            }
+            if let Some(ref h) = sub.having {
+                scan_expr(h, in_subquery, need_tc, need_cc);
+            }
+            for ob in &sub.order_by {
+                if !ob.column.is_empty() {
+                    mark_col(&ob.column, need_tc, need_cc);
+                }
+                if let Some(ref e) = ob.expr {
+                    scan_expr(e, in_subquery, need_tc, need_cc);
+                }
+            }
+            if let Some((_, ref by_exprs)) = sub.limit_by {
+                for be in by_exprs {
+                    scan_expr(be, in_subquery, need_tc, need_cc);
+                }
+            }
+            for (_, right) in &sub.set_ops {
+                scan_select(right, in_subquery, need_tc, need_cc);
+            }
+        }
+        let mut need_tc = false;
+        let mut need_cc = false;
+        scan_select(stmt, false, &mut need_tc, &mut need_cc);
+        for pol in &direct_rls {
+            mark_col(&pol.filter_column, &mut need_tc, &mut need_cc);
+        }
+        (need_tc, need_cc)
+    };
+
     // Compile `span_rls_policies` into a SIMD VecPred (if any!)
     let mut rls_pred: Option<VecPred> = None;
     for pol in span_rls_policies {
@@ -104428,6 +104838,11 @@ fn try_vectorized_entity_rollup(
             (cols, rows)
         }
         TableRef::Conversations => {
+            let legacy_hll =
+                crate::cluster::apply_level::legacy_exact_rollup_distinct_counts_active();
+            let in_replicated_apply = crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+            let need_exact_traces = need_scores || (!legacy_hll && need_trace_count);
             struct ConvAcc {
                 user_id: String,
                 min_start_ns: u64,
@@ -104436,12 +104851,12 @@ fn try_vectorized_entity_rollup(
                 error_count: u64,
                 total_tokens: u64,
                 cost_usd: f64,
-                traces_hll: HllSketch,
-                trace_set: Option<HashSet<TraceId>>,
+                traces_hll: Option<HllSketch>,
+                traces: HashSet<TraceId>,
                 attrs: HashMap<String, (u64, JsonValue)>,
             }
             impl ConvAcc {
-                fn new(s_ns: u64, e_ns: u64, track_traces: bool) -> Self {
+                fn new(s_ns: u64, e_ns: u64, legacy_hll: bool) -> Self {
                     Self {
                         user_id: String::new(),
                         min_start_ns: s_ns,
@@ -104450,12 +104865,8 @@ fn try_vectorized_entity_rollup(
                         error_count: 0,
                         total_tokens: 0,
                         cost_usd: 0.0,
-                        traces_hll: HllSketch::new(),
-                        trace_set: if track_traces {
-                            Some(HashSet::new())
-                        } else {
-                            None
-                        },
+                        traces_hll: legacy_hll.then(HllSketch::new),
+                        traces: HashSet::new(),
                         attrs: HashMap::new(),
                     }
                 }
@@ -104469,10 +104880,10 @@ fn try_vectorized_entity_rollup(
                     if self.user_id.is_empty() && !other.user_id.is_empty() {
                         self.user_id = other.user_id;
                     }
-                    self.traces_hll.merge(&other.traces_hll);
-                    if let (Some(dst), Some(src)) = (&mut self.trace_set, other.trace_set) {
-                        dst.extend(src);
+                    if let (Some(dst), Some(src)) = (&mut self.traces_hll, other.traces_hll) {
+                        dst.merge(&src);
                     }
+                    self.traces.extend(other.traces);
                     for (k, (ts, v)) in other.attrs {
                         match self.attrs.get(&k) {
                             Some((ets, _)) if *ets > ts => {}
@@ -104552,11 +104963,13 @@ fn try_vectorized_entity_rollup(
                         existing
                     } else {
                         qctx.reserve_memory(
-                            512 + cid.len() + 2048 + needed_attrs.len().saturating_mul(64),
+                            512 + cid.len()
+                                + if legacy_hll { 2048 } else { 0 }
+                                + needed_attrs.len().saturating_mul(64),
                         )?;
                         local
                             .entry(cid.to_string())
-                            .or_insert_with(|| ConvAcc::new(s_ns, e_ns, need_scores))
+                            .or_insert_with(|| ConvAcc::new(s_ns, e_ns, legacy_hll))
                     };
                     acc.min_start_ns = acc.min_start_ns.min(s_ns);
                     acc.max_end_ns = acc.max_end_ns.max(e_ns);
@@ -104568,9 +104981,12 @@ fn try_vectorized_entity_rollup(
                         .total_tokens
                         .saturating_add(inps[i].saturating_add(outs[i]));
                     acc.cost_usd += costs[i];
-                    acc.traces_hll.insert_bytes(&tids[i].0);
-                    if let Some(ref mut ts) = acc.trace_set
-                        && ts.insert(tids[i])
+                    if let Some(ref mut hll) = acc.traces_hll {
+                        hll.insert_bytes(&tids[i].0);
+                    }
+                    if need_exact_traces
+                        && acc.traces.insert(tids[i])
+                        && (!in_replicated_apply || legacy_hll)
                     {
                         qctx.reserve_memory(32)?;
                     }
@@ -104656,11 +105072,13 @@ fn try_vectorized_entity_rollup(
                     existing
                 } else {
                     qctx.reserve_memory(
-                        512 + cid.len() + 2048 + needed_attrs.len().saturating_mul(64),
+                        512 + cid.len()
+                            + if legacy_hll { 2048 } else { 0 }
+                            + needed_attrs.len().saturating_mul(64),
                     )?;
                     conv_map
                         .entry(cid)
-                        .or_insert_with(|| ConvAcc::new(sp.start_ns, sp.end_ns, need_scores))
+                        .or_insert_with(|| ConvAcc::new(sp.start_ns, sp.end_ns, legacy_hll))
                 };
                 acc.min_start_ns = acc.min_start_ns.min(sp.start_ns);
                 acc.max_end_ns = acc.max_end_ns.max(sp.end_ns);
@@ -104670,9 +105088,12 @@ fn try_vectorized_entity_rollup(
                 }
                 acc.total_tokens = acc.total_tokens.saturating_add(sp.total_tokens());
                 acc.cost_usd += sp.cost_usd;
-                acc.traces_hll.insert_bytes(&sp.trace_id.0);
-                if let Some(ref mut ts) = acc.trace_set
-                    && ts.insert(sp.trace_id)
+                if let Some(ref mut hll) = acc.traces_hll {
+                    hll.insert_bytes(&sp.trace_id.0);
+                }
+                if need_exact_traces
+                    && acc.traces.insert(sp.trace_id)
+                    && (!in_replicated_apply || legacy_hll)
                 {
                     qctx.reserve_memory(32)?;
                 }
@@ -104721,14 +105142,14 @@ fn try_vectorized_entity_rollup(
             for (cid, acc) in conv_map {
                 let mut score_sum = 0.0f64;
                 let mut score_cnt = 0usize;
-                if let Some(ref ts) = acc.trace_set {
-                    for tid in ts {
+                if need_scores {
+                    for tid in &acc.traces {
                         if invisible_traces.contains(tid) {
                             continue;
                         }
                         if let Some(scs) = scores_by_trace.get(tid) {
                             for sc in scs {
-                                if let Some(v) = sc.effective_numeric() {
+                                if let Some(v) = rollup_score_numeric(sc) {
                                     score_sum += v;
                                     score_cnt += 1;
                                 }
@@ -104736,16 +105157,17 @@ fn try_vectorized_entity_rollup(
                         }
                     }
                 }
+                let t_cnt = acc
+                    .traces_hll
+                    .as_ref()
+                    .map_or(acc.traces.len() as i64, |h| h.estimate() as i64);
                 let mut r = BTreeMap::new();
                 r.insert("conversation_id".into(), JsonValue::String(cid.clone()));
                 r.insert("session_id".into(), JsonValue::String(cid));
                 r.insert("user_id".into(), JsonValue::String(acc.user_id));
                 r.insert("start_ns".into(), JsonValue::Int(acc.min_start_ns as i64));
                 r.insert("end_ns".into(), JsonValue::Int(acc.max_end_ns as i64));
-                r.insert(
-                    "trace_count".into(),
-                    JsonValue::Int(acc.traces_hll.estimate() as i64),
-                );
+                r.insert("trace_count".into(), JsonValue::Int(t_cnt));
                 r.insert("span_count".into(), JsonValue::Int(acc.span_count as i64));
                 r.insert(
                     "duration_ms".into(),
@@ -104775,6 +105197,12 @@ fn try_vectorized_entity_rollup(
             (cols, rows)
         }
         TableRef::Users => {
+            let legacy_hll =
+                crate::cluster::apply_level::legacy_exact_rollup_distinct_counts_active();
+            let in_replicated_apply = crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+            let need_exact_traces = need_scores || (!legacy_hll && need_trace_count);
+            let need_exact_convs = !legacy_hll && need_conv_count;
             struct UserAcc {
                 min_start_ns: u64,
                 max_end_ns: u64,
@@ -104782,14 +105210,15 @@ fn try_vectorized_entity_rollup(
                 error_count: u64,
                 total_tokens: u64,
                 total_cost_usd: f64,
-                traces_hll: HllSketch,
-                convs_hll: HllSketch,
+                traces_hll: Option<HllSketch>,
+                convs_hll: Option<HllSketch>,
+                traces: HashSet<TraceId>,
+                convs: HashSet<String>,
                 active_days: HashSet<u64>,
-                trace_set: Option<HashSet<TraceId>>,
                 attrs: HashMap<String, (u64, JsonValue)>,
             }
             impl UserAcc {
-                fn new(s_ns: u64, e_ns: u64, track_traces: bool) -> Self {
+                fn new(s_ns: u64, e_ns: u64, legacy_hll: bool) -> Self {
                     Self {
                         min_start_ns: s_ns,
                         max_end_ns: e_ns,
@@ -104797,14 +105226,11 @@ fn try_vectorized_entity_rollup(
                         error_count: 0,
                         total_tokens: 0,
                         total_cost_usd: 0.0,
-                        traces_hll: HllSketch::new(),
-                        convs_hll: HllSketch::new(),
+                        traces_hll: legacy_hll.then(HllSketch::new),
+                        convs_hll: legacy_hll.then(HllSketch::new),
+                        traces: HashSet::new(),
+                        convs: HashSet::new(),
                         active_days: HashSet::new(),
-                        trace_set: if track_traces {
-                            Some(HashSet::new())
-                        } else {
-                            None
-                        },
                         attrs: HashMap::new(),
                     }
                 }
@@ -104815,12 +105241,15 @@ fn try_vectorized_entity_rollup(
                     self.error_count += other.error_count;
                     self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
                     self.total_cost_usd += other.total_cost_usd;
-                    self.traces_hll.merge(&other.traces_hll);
-                    self.convs_hll.merge(&other.convs_hll);
-                    self.active_days.extend(other.active_days);
-                    if let (Some(dst), Some(src)) = (&mut self.trace_set, other.trace_set) {
-                        dst.extend(src);
+                    if let (Some(dst), Some(src)) = (&mut self.traces_hll, other.traces_hll) {
+                        dst.merge(&src);
                     }
+                    if let (Some(dst), Some(src)) = (&mut self.convs_hll, other.convs_hll) {
+                        dst.merge(&src);
+                    }
+                    self.traces.extend(other.traces);
+                    self.convs.extend(other.convs);
+                    self.active_days.extend(other.active_days);
                     for (k, (ts, v)) in other.attrs {
                         match self.attrs.get(&k) {
                             Some((ets, _)) if *ets > ts => {}
@@ -104894,11 +105323,13 @@ fn try_vectorized_entity_rollup(
                         existing
                     } else {
                         qctx.reserve_memory(
-                            512 + uid.len() + 4096 + needed_attrs.len().saturating_mul(64),
+                            512 + uid.len()
+                                + if legacy_hll { 4096 } else { 0 }
+                                + needed_attrs.len().saturating_mul(64),
                         )?;
                         local
                             .entry(uid.to_string())
-                            .or_insert_with(|| UserAcc::new(s_ns, e_ns, need_scores))
+                            .or_insert_with(|| UserAcc::new(s_ns, e_ns, legacy_hll))
                     };
                     acc.min_start_ns = acc.min_start_ns.min(s_ns);
                     acc.max_end_ns = acc.max_end_ns.max(e_ns);
@@ -104913,22 +105344,45 @@ fn try_vectorized_entity_rollup(
                     if acc.active_days.insert(s_ns / 86_400_000_000_000) {
                         qctx.reserve_memory(16)?;
                     }
-                    acc.traces_hll.insert_bytes(&tids[i].0);
-                    let c1 = convs.map_or(std::borrow::Cow::Borrowed(""), |c| c.get(i));
-                    if !c1.is_empty() {
-                        acc.convs_hll.insert_str(c1.as_ref());
-                    } else {
-                        let c2 = sesss.map_or(std::borrow::Cow::Borrowed(""), |c| c.get(i));
-                        if !c2.is_empty() {
-                            acc.convs_hll.insert_str(c2.as_ref());
-                        } else {
-                            acc.convs_hll.insert_bytes(&tids[i].0);
-                        }
+                    if let Some(ref mut hll) = acc.traces_hll {
+                        hll.insert_bytes(&tids[i].0);
                     }
-                    if let Some(ref mut ts) = acc.trace_set
-                        && ts.insert(tids[i])
+                    if need_exact_traces
+                        && acc.traces.insert(tids[i])
+                        && (!in_replicated_apply || legacy_hll)
                     {
                         qctx.reserve_memory(32)?;
+                    }
+                    let c1 = convs.map_or(std::borrow::Cow::Borrowed(""), |c| c.get(i));
+                    if let Some(ref mut chll) = acc.convs_hll {
+                        if !c1.is_empty() {
+                            chll.insert_str(c1.as_ref());
+                        } else {
+                            let c2 = sesss.map_or(std::borrow::Cow::Borrowed(""), |c| c.get(i));
+                            if !c2.is_empty() {
+                                chll.insert_str(c2.as_ref());
+                            } else {
+                                chll.insert_bytes(&tids[i].0);
+                            }
+                        }
+                    } else if need_exact_convs {
+                        let conv_cow: std::borrow::Cow<'_, str> = if !c1.is_empty() {
+                            c1
+                        } else {
+                            let c2 = sesss.map_or(std::borrow::Cow::Borrowed(""), |c| c.get(i));
+                            if !c2.is_empty() {
+                                c2
+                            } else {
+                                std::borrow::Cow::Owned(tids[i].to_hex())
+                            }
+                        };
+                        if !acc.convs.contains(conv_cow.as_ref()) {
+                            let owned = conv_cow.into_owned();
+                            if !in_replicated_apply {
+                                qctx.reserve_memory(32 + owned.len())?;
+                            }
+                            acc.convs.insert(owned);
+                        }
                     }
                     for ak in &needed_attrs {
                         if let Some(val) = shredded.get(ak).and_then(|c| c.get_row(i as u32))
@@ -105002,11 +105456,13 @@ fn try_vectorized_entity_rollup(
                     existing
                 } else {
                     qctx.reserve_memory(
-                        512 + uid.len() + 4096 + needed_attrs.len().saturating_mul(64),
+                        512 + uid.len()
+                            + if legacy_hll { 4096 } else { 0 }
+                            + needed_attrs.len().saturating_mul(64),
                     )?;
                     user_map
                         .entry(uid)
-                        .or_insert_with(|| UserAcc::new(sp.start_ns, sp.end_ns, need_scores))
+                        .or_insert_with(|| UserAcc::new(sp.start_ns, sp.end_ns, legacy_hll))
                 };
                 acc.min_start_ns = acc.min_start_ns.min(sp.start_ns);
                 acc.max_end_ns = acc.max_end_ns.max(sp.end_ns);
@@ -105019,18 +105475,38 @@ fn try_vectorized_entity_rollup(
                 if acc.active_days.insert(sp.start_ns / 86_400_000_000_000) {
                     qctx.reserve_memory(16)?;
                 }
-                acc.traces_hll.insert_bytes(&sp.trace_id.0);
-                if !sp.conversation_id.is_empty() {
-                    acc.convs_hll.insert_str(&sp.conversation_id);
-                } else if !sp.session_id.is_empty() {
-                    acc.convs_hll.insert_str(&sp.session_id);
-                } else {
-                    acc.convs_hll.insert_bytes(&sp.trace_id.0);
+                if let Some(ref mut hll) = acc.traces_hll {
+                    hll.insert_bytes(&sp.trace_id.0);
                 }
-                if let Some(ref mut ts) = acc.trace_set
-                    && ts.insert(sp.trace_id)
+                if need_exact_traces
+                    && acc.traces.insert(sp.trace_id)
+                    && (!in_replicated_apply || legacy_hll)
                 {
                     qctx.reserve_memory(32)?;
+                }
+                if let Some(ref mut chll) = acc.convs_hll {
+                    if !sp.conversation_id.is_empty() {
+                        chll.insert_str(&sp.conversation_id);
+                    } else if !sp.session_id.is_empty() {
+                        chll.insert_str(&sp.session_id);
+                    } else {
+                        chll.insert_bytes(&sp.trace_id.0);
+                    }
+                } else if need_exact_convs {
+                    let conv_cow: std::borrow::Cow<'_, str> = if !sp.conversation_id.is_empty() {
+                        std::borrow::Cow::Borrowed(sp.conversation_id.as_str())
+                    } else if !sp.session_id.is_empty() {
+                        std::borrow::Cow::Borrowed(sp.session_id.as_str())
+                    } else {
+                        std::borrow::Cow::Owned(sp.trace_id.to_hex())
+                    };
+                    if !acc.convs.contains(conv_cow.as_ref()) {
+                        let owned = conv_cow.into_owned();
+                        if !in_replicated_apply {
+                            qctx.reserve_memory(32 + owned.len())?;
+                        }
+                        acc.convs.insert(owned);
+                    }
                 }
                 for ak in &needed_attrs {
                     if is_internal_raw_id_attr(ak) {
@@ -105076,14 +105552,14 @@ fn try_vectorized_entity_rollup(
                 let mut score_cnt = 0usize;
                 let mut passes = 0usize;
                 let mut pass_total = 0usize;
-                if let Some(ref ts) = acc.trace_set {
-                    for tid in ts {
+                if need_scores {
+                    for tid in &acc.traces {
                         if invisible_traces.contains(tid) {
                             continue;
                         }
                         if let Some(scs) = scores_by_trace.get(tid) {
                             for sc in scs {
-                                if let Some(v) = sc.effective_numeric() {
+                                if let Some(v) = rollup_score_numeric(sc) {
                                     score_sum += v;
                                     score_cnt += 1;
                                 }
@@ -105107,13 +105583,17 @@ fn try_vectorized_entity_rollup(
                     "active_days".into(),
                     JsonValue::Int(acc.active_days.len() as i64),
                 );
-                let c_cnt = acc.convs_hll.estimate() as i64;
+                let c_cnt = acc
+                    .convs_hll
+                    .as_ref()
+                    .map_or(acc.convs.len() as i64, |h| h.estimate() as i64);
+                let t_cnt = acc
+                    .traces_hll
+                    .as_ref()
+                    .map_or(acc.traces.len() as i64, |h| h.estimate() as i64);
                 r.insert("conversation_count".into(), JsonValue::Int(c_cnt));
                 r.insert("session_count".into(), JsonValue::Int(c_cnt));
-                r.insert(
-                    "trace_count".into(),
-                    JsonValue::Int(acc.traces_hll.estimate() as i64),
-                );
+                r.insert("trace_count".into(), JsonValue::Int(t_cnt));
                 r.insert("span_count".into(), JsonValue::Int(acc.span_count as i64));
                 r.insert("total_tokens".into(), JsonValue::Int(acc.total_tokens as i64));
                 r.insert("total_cost_usd".into(), JsonValue::Float(acc.total_cost_usd));
@@ -113273,7 +113753,7 @@ pub fn extract_entity_shuffle_accumulators_with_exclude(
             }
             if let Some(scs) = scores_by_trace.get(tid) {
                 for sc in scs {
-                    if let Some(v) = sc.effective_numeric() {
+                    if let Some(v) = rollup_score_numeric(sc) {
                         score_sum += v;
                         score_count += 1;
                     }
@@ -113343,7 +113823,7 @@ pub fn extract_entity_shuffle_accumulators_with_exclude(
             let mut pcnt = 0u64;
             let mut ptot = 0u64;
             for sc in scs {
-                if let Some(v) = sc.effective_numeric() {
+                if let Some(v) = rollup_score_numeric(sc) {
                     ssum += v;
                     scnt += 1;
                 }
