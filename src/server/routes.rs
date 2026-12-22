@@ -1477,15 +1477,22 @@ fn dispatch_http_route(
             let spans_res = if let Some(ref eid) = export_id
                 && !eid.trim().is_empty()
             {
-                db.export_hydrated_spans_page_for_key(eid, offset, limit)
+                db.export_rebalanced_spans_page_for_key(eid, offset, limit)
             } else {
-                db.export_hydrated_spans_page(offset, limit)
+                db.export_rebalanced_spans_page(offset, limit)
             };
             match spans_res {
                 Ok(spans) => {
                     let arr: Vec<JsonValue> = spans.iter().map(|s| s.to_internal_json()).collect();
                     let mut out = BTreeMap::new();
                     out.insert("count".into(), JsonValue::Int(arr.len() as i64));
+                    if let Ok(modes) = db.spans_clear_modes() {
+                        let mut mm = BTreeMap::new();
+                        for (col, mode) in modes {
+                            mm.insert(col, JsonValue::String(mode.as_str().into()));
+                        }
+                        out.insert("spans_clear_modes".into(), JsonValue::Object(mm));
+                    }
                     out.insert("spans".into(), JsonValue::Array(arr));
                     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
                 }
@@ -5762,7 +5769,7 @@ fn skip_native_span_extension(
     ext: &crate::engine::BuiltinColumnExtension,
     name_low: &str,
 ) -> bool {
-    ext.cleared_before_ns.is_none()
+    !ext.is_cleared()
         && ext.attr_key.eq_ignore_ascii_case(&ext.name)
         && is_native_span_field_or_alias(name_low)
         && !is_lossy_native_span_field(name_low)
@@ -6224,7 +6231,34 @@ fn handle_ingest_spans_impl(
                 if parse_query_param(&req.query, "new_span_batch").as_deref() == Some("1") {
                     db.ingest_spans_dedup(spans)
                 } else {
-                    db.import_stored_spans(spans)
+                    // Gate the replicated-apply mode check on `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`
+                    // so a level-1 target group with a legacy leader cannot diverge from followers
+                    // (the coordinator also pre-checks modes before proposing the import).
+                    let mode_check =
+                        if crate::cluster::apply_level::legacy_spans_clear_epoch_active() {
+                            Ok(())
+                        } else {
+                            match parse_query_param(&req.query, "spans_clear_modes") {
+                                Some(raw)
+                                    if raw.trim()
+                                        == crate::engine::SPANS_CLEAR_MODES_LEGACY_UNKNOWN =>
+                                {
+                                    db.check_rebalance_import_clear_modes(None)
+                                }
+                                Some(raw) if !raw.trim().is_empty() => {
+                                    crate::engine::parse_spans_clear_modes_param(&raw).and_then(
+                                        |src_modes| {
+                                            db.check_rebalance_import_clear_modes(Some(&src_modes))
+                                        },
+                                    )
+                                }
+                                _ => Ok(()),
+                            }
+                        };
+                    match mode_check {
+                        Ok(()) => db.import_rebalanced_spans(spans),
+                        Err(e) => Err(e),
+                    }
                 };
             // One outcome event per batch as well. The resource names only the span count, never
             // row values. The intent above is the record that the batch was attempted, so a failed
@@ -11114,8 +11148,7 @@ fn handle_clickhouse_http(
                     ClickHouseHttpInsertTarget::Spans => {
                         let span_exts = db.builtin_table_extensions("spans");
                         let can_move_native = span_exts.iter().all(|e| {
-                            e.cleared_before_ns.is_none()
-                                && e.attr_key.eq_ignore_ascii_case(&e.name)
+                            !e.is_cleared() && e.attr_key.eq_ignore_ascii_case(&e.name)
                         });
                         let has_attrs_extra_ext = span_exts
                             .iter()
@@ -11383,8 +11416,7 @@ fn handle_clickhouse_http(
                     ClickHouseHttpInsertTarget::Spans => {
                         let span_exts = db.builtin_table_extensions("spans");
                         let can_move_native = span_exts.iter().all(|e| {
-                            e.cleared_before_ns.is_none()
-                                && e.attr_key.eq_ignore_ascii_case(&e.name)
+                            !e.is_cleared() && e.attr_key.eq_ignore_ascii_case(&e.name)
                         });
                         let has_attrs_extra_ext = span_exts
                             .iter()
@@ -11434,6 +11466,7 @@ fn handle_clickhouse_http(
                                 let next_ref = &next_idx;
                                 let failed_ref = &failed;
                                 let parse_ref = &parse_one;
+                                let apply_ctx = crate::cluster::apply_level::capture_apply_context();
                                 std::thread::scope(|scope| {
                                     let mut handles = Vec::with_capacity(workers);
                                     for _ in 0..workers {
@@ -11442,30 +11475,35 @@ fn handle_clickhouse_http(
                                                 Vec<(usize, Span)>,
                                                 (u16, i32, String),
                                             > {
-                                                let mut local = Vec::new();
-                                                while !failed_ref
-                                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                                {
-                                                    let idx = next_ref.fetch_add(
-                                                        1,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                    if idx >= lines_ref.len() {
-                                                        break;
-                                                    }
-                                                    let (lineno, l) = lines_ref[idx];
-                                                    match parse_ref(lineno, l) {
-                                                        Ok(sp) => local.push((idx, sp)),
-                                                        Err(e) => {
-                                                            failed_ref.store(
-                                                                true,
+                                                crate::cluster::apply_level::with_apply_context(
+                                                    apply_ctx,
+                                                    || {
+                                                        let mut local = Vec::new();
+                                                        while !failed_ref
+                                                            .load(std::sync::atomic::Ordering::Relaxed)
+                                                        {
+                                                            let idx = next_ref.fetch_add(
+                                                                1,
                                                                 std::sync::atomic::Ordering::Relaxed,
                                                             );
-                                                            return Err(e);
+                                                            if idx >= lines_ref.len() {
+                                                                break;
+                                                            }
+                                                            let (lineno, l) = lines_ref[idx];
+                                                            match parse_ref(lineno, l) {
+                                                                Ok(sp) => local.push((idx, sp)),
+                                                                Err(e) => {
+                                                                    failed_ref.store(
+                                                                        true,
+                                                                        std::sync::atomic::Ordering::Relaxed,
+                                                                    );
+                                                                    return Err(e);
+                                                                }
+                                                            }
                                                         }
-                                                    }
-                                                }
-                                                Ok(local)
+                                                        Ok(local)
+                                                    },
+                                                )
                                             },
                                         ));
                                     }

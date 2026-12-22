@@ -450,6 +450,18 @@ fn span_to_catalog_json(span: &SpanRecord, include_alert_override: bool) -> Json
     }
     if include_alert_override {
         span.insert_rls_alert_tenant_override_json(&mut obj);
+        if let Some(epoch_val) = span.attributes.get(crate::model::ids::ATTR_WRITE_EPOCH) {
+            match obj.get_mut("attributes") {
+                Some(JsonValue::Object(attrs)) => {
+                    attrs.insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val.clone());
+                }
+                _ => {
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val.clone());
+                    obj.insert("attributes".into(), JsonValue::Object(attrs));
+                }
+            }
+        }
     }
     JsonValue::Object(obj)
 }
@@ -464,6 +476,14 @@ fn parse_opt_hash256(v: &JsonValue, key: &str) -> Result<Option<Hash256>> {
 fn span_from_catalog_json(v: &JsonValue) -> Result<SpanRecord> {
     let mut span = Span::from_json(v)?;
     span.rls_alert_tenant_override = Span::parse_rls_alert_tenant_override_json(v);
+    if let Some(epoch_val) = v
+        .get("attributes")
+        .and_then(|a| a.get(crate::model::ids::ATTR_WRITE_EPOCH))
+        .cloned()
+    {
+        span.attributes
+            .insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val);
+    }
     span.context_dag_head = parse_opt_hash256(v, "context_dag_head")?;
     if let Some(depth) = v.get("context_depth").and_then(|x| x.as_u64()) {
         span.context_depth = depth as u32;

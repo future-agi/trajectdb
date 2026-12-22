@@ -18,6 +18,8 @@ mod e2e_join_exact_integer_aggregates;
 mod e2e_query_limits_cancel_and_arrayjoin_count;
 #[path = "e2e_quoted_keyword_identifiers.rs"]
 mod e2e_quoted_keyword_identifiers;
+#[path = "e2e_sql_trajectory_session_atql_scoping.rs"]
+mod e2e_sql_trajectory_session_atql_scoping;
 #[path = "e2e_tra07_clickhouse_native_utf8.rs"]
 mod e2e_tra07_clickhouse_native_utf8;
 #[path = "e2e_tra08_correlated_subquery_errors.rs"]

@@ -840,7 +840,7 @@ impl Catalog {
     fn observe(&mut self, order: u64, sp: &Span, snapshot: &Snapshot<'_>) -> Result<()> {
         let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
         for (k, v) in &sp.attributes {
-            if is_internal_raw_id_attr(k)
+            if is_hidden_span_attr(k)
                 || (matches!(v, JsonValue::Null)
                     && (!legacy_attr_cat || snapshot.db.is_stateless_s3()))
             {

@@ -48,7 +48,7 @@ use super::{
     RowMap, canonical_vec_span_col, collect_vec_pred_col_mask, compare_json_ordered,
     compare_json_total, compile_vec_pred, default_expr_name, eval_bool, eval_vec_pred_bitmask,
     expr_references_any_col_in, expr_references_raw_id_cols, extract_dotted_attr_col,
-    is_internal_raw_id_attr, is_vec_non_null_core_col, merge_attr_type_str,
+    is_hidden_span_attr, is_vec_non_null_core_col, merge_attr_type_str,
     resolve_group_by_exprs, seg_may_have_lww_attrs_fast, seg_may_have_raw_id_attrs_fast,
     span_is_lww_deleted, span_lww_version, span_to_row_with_exts,
 };
@@ -2679,7 +2679,7 @@ fn observe_span_attrs_bounded(
     global_mem: &mut MemReservation<'_>,
 ) -> Result<()> {
     for (k, v) in &sp.attributes {
-        if is_internal_raw_id_attr(k) || matches!(v, JsonValue::Null) {
+        if is_hidden_span_attr(k) || matches!(v, JsonValue::Null) {
             continue;
         }
         let (ty, num) = match v {
@@ -3094,7 +3094,7 @@ pub(super) fn attribute_catalog_lww_bounded(
                 && let Ok((zms, false)) = seg.read_attribute_catalog_full()
             {
                 for (k, zm) in zms {
-                    if is_internal_raw_id_attr(&k) {
+                    if is_hidden_span_attr(&k) {
                         continue;
                     }
                     let ty = match zm.col_type {

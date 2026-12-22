@@ -2421,9 +2421,10 @@ impl CoordinatorState {
         req: &HttpRequest,
         spans: &mut [Span],
     ) -> std::result::Result<(), (u16, String)> {
-        // Always strip any client-supplied reserved RLS scope marker before stamping (`TRA-13`).
+        // Always strip any client-supplied reserved internal markers before stamping.
         for sp in spans.iter_mut() {
             sp.attributes.remove(crate::model::ids::ATTR_RLS_TENANT_SCOPE);
+            sp.attributes.remove(crate::model::ids::ATTR_WRITE_EPOCH);
         }
         let Some(policy) = self.resolve_caller_policy(req)? else {
             return Ok(());
@@ -5357,6 +5358,18 @@ fn propose_http_write_via_multiraft(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> Result<(u16, Vec<u8>)> {
+    propose_http_write_via_multiraft_with_fields(router, sid, method, full_path, body, fwd_hdrs, &[])
+}
+
+fn propose_http_write_via_multiraft_with_fields(
+    router: &ShardLeaderRouter,
+    sid: u32,
+    method: &str,
+    full_path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    extra_fields: &[(&str, JsonValue)],
+) -> Result<(u16, Vec<u8>)> {
     if router.tracker().candidate_replicas(sid).is_empty() {
         return Ok((
             503,
@@ -5397,7 +5410,7 @@ fn propose_http_write_via_multiraft(
     {
         clean_headers.insert("x-clickhouse-user".into(), u);
     }
-    match router.propose_local_http_write_quorum(
+    match router.propose_local_http_write_quorum_with_fields(
         sid,
         method.to_string(),
         path,
@@ -5405,6 +5418,7 @@ fn propose_http_write_via_multiraft(
         body,
         clean_headers,
         auth_token,
+        extra_fields,
         Duration::from_secs(30),
     ) {
         Ok(receipt) => {
@@ -16174,6 +16188,61 @@ pub fn migration_body_has_refused_lww_full_reconcile(body: &[u8]) -> bool {
     })
 }
 
+/// `true` when `stmt` is an `ALTER TABLE spans CLEAR COLUMN` (including every built-in `spans`
+/// alias recognized by `executor::normalize_builtin_extensible_table`).
+fn is_spans_clear_column_ddl(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::{AlterTableAction, Statement};
+    match stmt {
+        Statement::AlterTable { table, actions, .. } => {
+            let bare = table.rsplit('.').next().unwrap_or(table).trim();
+            let is_spans = bare.eq_ignore_ascii_case("spans")
+                || bare.eq_ignore_ascii_case("observations")
+                || bare.eq_ignore_ascii_case("tracer_observation_span")
+                || bare.eq_ignore_ascii_case("tracer_observation_span_v2");
+            is_spans
+                && actions
+                    .iter()
+                    .any(|a| matches!(a, AlterTableAction::ClearColumn { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// `true` when a `POST /api/v1/admin/migrations/record` request body contains any
+/// `ALTER TABLE <spans alias> CLEAR COLUMN` statement.
+fn migration_body_has_spans_clear_column(
+    body: &[u8],
+    sql_dialect: crate::query::lexer::SqlDialect,
+) -> bool {
+    let Ok(s) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let Ok(parsed) = json::parse(s) else {
+        return false;
+    };
+    let mut sqls: Vec<String> = Vec::new();
+    if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(st) = item.as_str() {
+                sqls.push(st.to_string());
+            }
+        }
+    } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+        sqls.push(sql.to_string());
+    }
+    sqls.iter().any(|s| {
+        crate::storage::migrations::split_sql_statements(s)
+            .into_iter()
+            .chain(
+                crate::storage::migrations::split_sql_statements_checked(s).unwrap_or_default(),
+            )
+            .any(|stmt_sql| {
+                crate::query::parser::parse_query_with_dialect(&stmt_sql, sql_dialect)
+                    .is_ok_and(|stmt| is_spans_clear_column_ddl(&stmt))
+            })
+    })
+}
+
 /// `true` for a schema statement: `CREATE`, `ALTER`, `DROP` or `RENAME` of a table, view,
 /// materialized view, dictionary or database. An `ALTER TABLE` that deletes, updates or clears
 /// rows (`DELETE`, `UPDATE`, `CLEAR COLUMN`) is a row change, not a schema change.
@@ -16330,7 +16399,8 @@ fn broadcast_cluster_ddl(
     // that fails on one build can succeed on another. Refuse a schema statement while the
     // replicas of any target shard report different binary versions, before any shard is asked.
     // Row and erasure statements (`DELETE`, `DELETE USER`, `PURGE`, `UPDATE`, `TRUNCATE`,
-    // `ALTER TABLE ... DELETE`, `... UPDATE`, `... CLEAR COLUMN`) are never refused here.
+    // `ALTER TABLE ... DELETE`, `... UPDATE`, `... CLEAR COLUMN`) bypass this binary-version check;
+    // `ALTER TABLE <spans> CLEAR COLUMN` is separately checked for uniform apply level below.
     if let Some(ref router) = state.multi_raft_router
         && crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
             .is_ok_and(|stmt| is_cluster_schema_ddl(&stmt))
@@ -16346,6 +16416,36 @@ fn broadcast_cluster_ddl(
             ));
         }
     }
+    let expected_spans_clear_level: Option<u32> = if let Some(ref router) = state.multi_raft_router
+        && shards.len() > 1
+        && crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+            .is_ok_and(|stmt| is_spans_clear_column_ddl(&stmt))
+    {
+        let shard_ids: Vec<u32> = shards.iter().map(|(sid, _)| *sid).collect();
+        match router.check_shards_spans_clear_apply_level_uniform(&shard_ids) {
+            Ok(lvl) => lvl,
+            Err(detail) => {
+                return Err(HttpResponse::error_json(
+                    503,
+                    &format!(
+                        "ALTER TABLE spans CLEAR COLUMN refused while shards span mixed apply levels: \
+                         {detail}; complete apply-level adoption across all shards, then retry"
+                    ),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let spans_clear_propose_fields: Vec<(&str, JsonValue)> = expected_spans_clear_level
+        .map(|lvl| {
+            vec![(
+                crate::cluster::multi_raft::EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY,
+                JsonValue::Int(i64::from(lvl)),
+            )]
+        })
+        .unwrap_or_default();
+    let spans_clear_propose_fields_ref = spans_clear_propose_fields.as_slice();
     let mut q_obj = BTreeMap::new();
     q_obj.insert("query".into(), JsonValue::String(sql.to_string()));
     let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
@@ -16383,11 +16483,12 @@ fn broadcast_cluster_ddl(
                                 sql.to_string(),
                                 role_ref.map(str::to_string),
                             );
-                            let res = match router.propose_cmd_with_admin_assertion(
+                            let res = match router.propose_cmd_with_admin_assertion_and_fields(
                                 sid,
                                 &ddl_cmd,
                                 None,
                                 ddl_assertion_ref,
+                                spans_clear_propose_fields_ref,
                                 Duration::from_secs(30),
                             ) {
                                 Ok(_) => Ok((200u16, Vec::new())),
@@ -16396,13 +16497,14 @@ fn broadcast_cluster_ddl(
                             return (sid, res);
                         }
                         let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                        let res = propose_http_write_via_multiraft(
+                        let res = propose_http_write_via_multiraft_with_fields(
                             router,
                             sid,
                             "POST",
                             "/api/v1/query",
                             q_bytes,
                             &sh_hdrs,
+                            spans_clear_propose_fields_ref,
                         );
                         return (sid, res);
                     }
@@ -20345,6 +20447,55 @@ fn broadcast_admin_all_replicas(
         let qualified_inverse_rewrites =
             migration_qualified_inverse_rewrites_at(body, cluster_apply_level);
         let stamped_body = stamped_body_vec.as_slice();
+        let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
+        let expected_spans_clear_level: Option<u32> =
+            if migration_body_has_spans_clear_column(body, sql_dialect) {
+                let mut check_shard_ids = shard_ids.clone();
+                if let Ok(mig) = state.active_migration.read()
+                    && let Some(ref m) = *mig
+                    && !matches!(m.phase, RebalancePhase::Committed | RebalancePhase::Aborted(_))
+                    && !check_shard_ids.contains(&m.new_shard_id)
+                {
+                    check_shard_ids.push(m.new_shard_id);
+                }
+                for (psid, _) in state.pending_prune_source_shards() {
+                    if !check_shard_ids.contains(&psid) {
+                        check_shard_ids.push(psid);
+                    }
+                }
+                let lvl = if check_shard_ids.len() > 1 {
+                    match router.check_shards_spans_clear_apply_level_uniform(&check_shard_ids) {
+                        Ok(lvl) => lvl,
+                        Err(detail) => {
+                            return HttpResponse::error_json(
+                                503,
+                                &format!(
+                                    "migration containing ALTER TABLE spans CLEAR COLUMN refused while shards \
+                                     span mixed apply levels: {detail}; complete apply-level adoption across \
+                                     all shards, then retry"
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                if state.has_active_migration_in_flight() {
+                    state.migration_delete_seq.fetch_add(1, Ordering::AcqRel);
+                }
+                lvl
+            } else {
+                None
+            };
+        let mig_spans_clear_fields: Vec<(&str, JsonValue)> = expected_spans_clear_level
+            .map(|lvl| {
+                vec![(
+                    crate::cluster::multi_raft::EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY,
+                    JsonValue::Int(i64::from(lvl)),
+                )]
+            })
+            .unwrap_or_default();
+        let mig_spans_clear_fields_ref = mig_spans_clear_fields.as_slice();
         // Snapshot pre-existing tables per shard before executing reversible CREATE migrations so
         // a shard that fails partway through can safely drop ONLY tables newly created in this run.
         // A shard that already records this version runs nothing (it answers `already_applied`
@@ -20411,13 +20562,14 @@ fn broadcast_admin_all_replicas(
                     let rep_cnt = *rep_cnt_ref;
                     scope.spawn(move || {
                         let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                        let res = propose_http_write_via_multiraft(
+                        let res = propose_http_write_via_multiraft_with_fields(
                             router,
                             sid,
                             "POST",
                             path,
                             stamped_body,
                             &sh_hdrs,
+                            mig_spans_clear_fields_ref,
                         );
                         (sid, rep_cnt, res)
                     })
@@ -38228,6 +38380,67 @@ fn run_post_cutover_roll_forward_inner(
     Ok(report_json)
 }
 
+/// Probe a shard's per-column `spans` `CLEAR COLUMN` modes via `/api/v1/internal/shard/export`
+/// (`None` when a legacy replica omits `spans_clear_modes`, `Some(map)` otherwise) and immediately
+/// release any pinned export snapshot.
+fn probe_shard_spans_clear_modes(
+    state: &CoordinatorState,
+    shard_id: u32,
+    endpoints: &[String],
+    internal_hdrs: &[(String, String)],
+    rebalance_epoch: u64,
+    del_seq: u64,
+) -> std::result::Result<Option<BTreeMap<String, crate::engine::SpansClearMode>>, (u16, String)> {
+    let export_id = format!("rebalance-{rebalance_epoch}-modes-s{shard_id}-d{del_seq}");
+    let path = format!("/api/v1/internal/shard/export?offset=0&limit=1&export_id={export_id}");
+    let (code, body) = send_with_safe_failover(
+        state,
+        endpoints,
+        "GET",
+        &path,
+        &[],
+        internal_hdrs,
+        true,
+        state.max_fanin_bytes,
+    )
+    .map_err(|e| (502, format!("clear-mode probe on shard {shard_id} failed: {e}")))?;
+    if !(200..300).contains(&code) {
+        let err_code = if code == 401 || code == 403 { code } else { 502 };
+        return Err((
+            err_code,
+            format!(
+                "clear-mode probe on shard {shard_id} HTTP {code}: {}",
+                String::from_utf8_lossy(&body)
+            ),
+        ));
+    }
+    let val = json::parse(&String::from_utf8_lossy(&body)).map_err(|e| {
+        (
+            502,
+            format!("invalid JSON from shard {shard_id} clear-mode probe: {e}"),
+        )
+    })?;
+    if val
+        .get("spans")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        let release_path =
+            format!("/api/v1/internal/shard/export?offset=2147483647&limit=1&export_id={export_id}");
+        let _ = send_with_safe_failover(
+            state,
+            endpoints,
+            "GET",
+            &release_path,
+            &[],
+            internal_hdrs,
+            true,
+            state.max_fanin_bytes,
+        );
+    }
+    Ok(crate::engine::parse_spans_clear_modes_json(&val))
+}
+
 /// Paginate hydrated spans AND eval scores from every source shard, select records owned by
 /// `new_shard_id` in `target_ring`, and push idempotent batches to `/api/v1/internal/shard/import`
 /// (spans) and `/api/v1/scores` (scores) so eval scores are NEVER orphaned on shard migration!
@@ -38244,6 +38457,16 @@ fn backfill_pass_for_migration(
 ) -> std::result::Result<u64, (u16, String)> {
     const PAGE_LIMIT: usize = 2_000;
     let mut imported_count = 0u64;
+    let dst_probe_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
+    let mut dst_clear_modes_seq = state.migration_delete_seq.load(Ordering::Acquire);
+    let mut dst_clear_modes = probe_shard_spans_clear_modes(
+        state,
+        new_shard_id,
+        new_eps,
+        &dst_probe_hdrs,
+        rebalance_epoch,
+        dst_clear_modes_seq,
+    )?;
 
     for (src_sid, src_eps) in source_shards {
         let mut current_del_seq = state.migration_delete_seq.load(Ordering::Acquire);
@@ -38271,6 +38494,17 @@ fn backfill_pass_for_migration(
                 current_del_seq = observed_del_seq;
                 export_id = format!("rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}");
                 offset = 0;
+            }
+            if observed_del_seq != dst_clear_modes_seq {
+                dst_clear_modes_seq = observed_del_seq;
+                dst_clear_modes = probe_shard_spans_clear_modes(
+                    state,
+                    new_shard_id,
+                    new_eps,
+                    &dst_probe_hdrs,
+                    rebalance_epoch,
+                    dst_clear_modes_seq,
+                )?;
             }
             let path = format!(
                 "/api/v1/internal/shard/export?offset={offset}&limit={PAGE_LIMIT}&export_id={export_id}"
@@ -38316,6 +38550,17 @@ fn backfill_pass_for_migration(
                     format!("invalid JSON from shard {src_sid} export: {e}"),
                 )
             })?;
+            let src_clear_modes = crate::engine::parse_spans_clear_modes_json(&val);
+            // Fail closed on the coordinator BEFORE proposing any `/shard/import` Raft entry
+            // whenever source and target shards hold mismatched L1/L2 `CLEAR COLUMN` modes (or
+            // when a legacy replica omits `spans_clear_modes` opposite a level-2 cleared shard).
+            crate::engine::check_rebalance_spans_clear_modes_compatible_opt(
+                Some(*src_sid),
+                src_clear_modes.as_ref(),
+                Some(new_shard_id),
+                dst_clear_modes.as_ref(),
+            )
+            .map_err(|e| (409, e.to_string()))?;
             let spans = val
                 .get("spans")
                 .and_then(|v| v.as_array())
@@ -38345,12 +38590,23 @@ fn backfill_pass_for_migration(
                     .to_canonical_string()
                     .into_bytes();
                 let imp_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
+                let imp_path = match src_clear_modes.as_ref() {
+                    None => format!(
+                        "/api/v1/internal/shard/import?spans_clear_modes={}",
+                        crate::engine::SPANS_CLEAR_MODES_LEGACY_UNKNOWN
+                    ),
+                    Some(modes) if !modes.is_empty() => format!(
+                        "/api/v1/internal/shard/import?spans_clear_modes={}",
+                        crate::engine::format_spans_clear_modes_param(modes)
+                    ),
+                    Some(_) => "/api/v1/internal/shard/import".to_string(),
+                };
                 let (imp_code, imp_body) = send_shard_write(
                     state,
                     new_shard_id,
                     new_eps,
                     "POST",
-                    "/api/v1/internal/shard/import",
+                    &imp_path,
                     &payload,
                     &imp_hdrs,
                 )
@@ -38361,7 +38617,7 @@ fn backfill_pass_for_migration(
                     )
                 })?;
                 if !(200..300).contains(&imp_code) {
-                    let err_code = if imp_code == 401 || imp_code == 403 {
+                    let err_code = if matches!(imp_code, 401 | 403 | 409) {
                         imp_code
                     } else {
                         502
@@ -46644,6 +46900,203 @@ mod tests {
             "SELECT 1",
         ] {
             assert!(!classify(sql), "{sql} is not a schema statement");
+        }
+    }
+
+    #[test]
+    fn test_is_spans_clear_column_ddl_and_migration_body_cover_all_aliases() {
+        let dialect = crate::query::lexer::SqlDialect::ClickHouse;
+        for sql in [
+            "ALTER TABLE spans CLEAR COLUMN c",
+            "ALTER TABLE observations CLEAR COLUMN c",
+            "ALTER TABLE tracer_observation_span CLEAR COLUMN c",
+            "ALTER TABLE tracer_observation_span_v2 CLEAR COLUMN c",
+            "ALTER TABLE default.tracer_observation_span_v2 CLEAR COLUMN c",
+            "ALTER TABLE TRACER_OBSERVATION_SPAN_V2 CLEAR COLUMN c",
+        ] {
+            let stmt = crate::query::parser::parse_query_with_dialect(sql, dialect)
+                .unwrap_or_else(|e| panic!("{sql} must parse: {e}"));
+            assert!(
+                is_spans_clear_column_ddl(&stmt),
+                "{sql} must be classified as spans CLEAR COLUMN"
+            );
+            let mig_arr = format!(r#"{{"version":"v1","statements":["SELECT 1","{sql}"]}}"#);
+            assert!(
+                migration_body_has_spans_clear_column(mig_arr.as_bytes(), dialect),
+                "{sql} in migration statements array must be detected"
+            );
+            let mig_sql = format!(r#"{{"version":"v1","sql":"SELECT 1; {sql}"}}"#);
+            assert!(
+                migration_body_has_spans_clear_column(mig_sql.as_bytes(), dialect),
+                "{sql} in migration sql field must be detected"
+            );
+        }
+        for sql in [
+            "ALTER TABLE spans ADD COLUMN c Int64 DEFAULT 0",
+            "ALTER TABLE custom_tbl CLEAR COLUMN c",
+            "SELECT 1",
+        ] {
+            let stmt = crate::query::parser::parse_query_with_dialect(sql, dialect)
+                .unwrap_or_else(|e| panic!("{sql} must parse: {e}"));
+            assert!(
+                !is_spans_clear_column_ddl(&stmt),
+                "{sql} must not be classified as spans CLEAR COLUMN"
+            );
+            let mig_arr = format!(r#"{{"version":"v1","statements":["{sql}"]}}"#);
+            assert!(
+                !migration_body_has_spans_clear_column(mig_arr.as_bytes(), dialect),
+                "{sql} must not trigger spans CLEAR COLUMN migration gate"
+            );
+        }
+    }
+
+    #[test]
+    fn test_spans_clear_column_503_gate_refuses_mixed_apply_levels_for_ddl_and_migrations() {
+        let status = |shard: u32, node: u64, level: u32| {
+            format!(
+                r#"{{"shard_id":{shard},"node_id":{node},"role":"LEADER","binary_version":"1.12.0","apply_level":{level}}}"#
+            )
+        };
+        let (s0_addr, s0_seen) = spawn_recording_json_http(status(0, 1, 1));
+        let (s1_addr, s1_seen) = spawn_recording_json_http(status(1, 2, 2));
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{s0_addr}"), s0_addr.clone())],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{s1_addr}"), s1_addr.clone())],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        // 1. Direct SQL DDL with alias `tracer_observation_span_v2` must be refused with 503
+        //    before any propose RPC is sent.
+        let req = credentialed_write("/api/v1/query", b"");
+        let Err(ddl_resp) = broadcast_cluster_ddl(
+            coord.state(),
+            &req,
+            "ALTER TABLE tracer_observation_span_v2 CLEAR COLUMN c",
+            &[],
+        ) else {
+            panic!("mixed-level CLEAR COLUMN via tracer_observation_span_v2 must return 503");
+        };
+        assert_eq!(
+            ddl_resp.status,
+            503,
+            "expected 503 on mixed apply levels, got: {}",
+            String::from_utf8_lossy(&ddl_resp.body)
+        );
+        assert!(
+            String::from_utf8_lossy(&ddl_resp.body).contains("mixed apply levels"),
+            "{}",
+            String::from_utf8_lossy(&ddl_resp.body)
+        );
+
+        // 2. Migration record containing `ALTER TABLE tracer_observation_span_v2 CLEAR COLUMN`
+        //    must also be refused with 503 before any propose RPC is sent.
+        let mig_resp = broadcast_admin_all_replicas(
+            coord.state(),
+            "/api/v1/admin/migrations/record",
+            br#"{"version":"mixed_clear_v1","statements":["ALTER TABLE tracer_observation_span_v2 CLEAR COLUMN c"]}"#,
+            &[],
+        );
+        assert_eq!(
+            mig_resp.status,
+            503,
+            "expected 503 for mixed-level CLEAR COLUMN migration, got: {}",
+            String::from_utf8_lossy(&mig_resp.body)
+        );
+        assert!(
+            String::from_utf8_lossy(&mig_resp.body).contains("mixed apply levels"),
+            "{}",
+            String::from_utf8_lossy(&mig_resp.body)
+        );
+
+        // Confirm only `/status` probes ran (zero `/propose` calls reached either shard).
+        for (sid, seen) in [(0, &s0_seen), (1, &s1_seen)] {
+            let reqs = seen.lock().unwrap();
+            assert!(
+                reqs.iter().any(|r| r.starts_with(&format!("GET /raft/group/{sid}/status "))),
+                "shard {sid} must be status-probed: {reqs:?}"
+            );
+            assert!(
+                !reqs.iter().any(|r| r.contains("/propose")),
+                "shard {sid} must receive zero propose RPCs when 503 gate fires: {reqs:?}"
+            );
+        }
+
+        // 3. When shards are at a uniform level (both level 1), the coordinator attaches
+        //    `"expected_spans_clear_apply_level":1` to each `/propose` RPC body so a shard
+        //    leader that adopts level 2 between probe and propose rejects before appending.
+        let uniform_body = |shard: u32, node: u64| {
+            format!(
+                r#"{{"shard_id":{shard},"node_id":{node},"role":"LEADER","binary_version":"1.12.0","protocol_version":2,"apply_level":1,"supported_ops":["apply_local_http_write","execute_ddl"],"committed":true,"index":1,"term":1,"leader_id":{node},"http_status":200,"http_body_b64":"e30="}}"#
+            )
+        };
+        let (u0_addr, u0_seen) = spawn_recording_json_http(uniform_body(0, 1));
+        let (u1_addr, u1_seen) = spawn_recording_json_http(uniform_body(1, 2));
+        let mut u_replicas = HashMap::new();
+        u_replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{u0_addr}"), u0_addr.clone())],
+        );
+        u_replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{u1_addr}"), u1_addr.clone())],
+        );
+        let u_router = Arc::new(ShardLeaderRouter::with_replicas(u_replicas, None, "localhost"));
+        for (sid, addr) in [(0u32, &u0_addr), (1u32, &u1_addr)] {
+            u_router.tracker().update_replica_supported_ops(
+                sid,
+                addr,
+                vec![
+                    "apply_local_http_write".to_string(),
+                    "execute_ddl".to_string(),
+                ],
+            );
+        }
+        let u_ring = parse_shard_spec(&format!("0=http://{u0_addr},1=http://{u1_addr}")).unwrap();
+        let u_coord = spawn_coordinator_with_config(
+            u_ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(u_router),
+        )
+        .unwrap();
+        let u_req = credentialed_write("/api/v1/query", b"");
+        let _ = broadcast_cluster_ddl(
+            u_coord.state(),
+            &u_req,
+            "ALTER TABLE tracer_observation_span_v2 CLEAR COLUMN c",
+            &[],
+        );
+        let _ = broadcast_admin_all_replicas(
+            u_coord.state(),
+            "/api/v1/admin/migrations/record",
+            br#"{"version":"uniform_clear_v1","statements":["ALTER TABLE tracer_observation_span_v2 CLEAR COLUMN c"]}"#,
+            &[],
+        );
+        for (sid, seen) in [(0, &u0_seen), (1, &u1_seen)] {
+            let reqs = seen.lock().unwrap();
+            let propose_reqs: Vec<&String> = reqs
+                .iter()
+                .filter(|r| r.starts_with(&format!("POST /raft/group/{sid}/propose ")))
+                .collect();
+            assert!(
+                propose_reqs.len() >= 2,
+                "shard {sid} must receive propose RPCs for both DDL and migration: {reqs:?}"
+            );
+            assert!(
+                propose_reqs
+                    .iter()
+                    .all(|r| r.contains(r#""expected_spans_clear_apply_level":1"#)),
+                "every CLEAR COLUMN propose RPC on shard {sid} must carry expected_spans_clear_apply_level=1: {propose_reqs:?}"
+            );
         }
     }
 

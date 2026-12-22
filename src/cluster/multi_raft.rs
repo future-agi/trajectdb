@@ -689,6 +689,29 @@ pub(crate) fn current_raft_apply_step() -> Option<(u32, u64, u32)> {
     })
 }
 
+/// Peek the current `(shard_id, raft_index, step_ordinal)` without mutating step counters.
+/// Inside a [`ScopedRaftApplyStatement`], reflects the active `(stmt_idx, action_idx)` slot even
+/// before `next_raft_apply_step()` is called; outside a statement scope (e.g. `IngestSpanBatch`),
+/// returns the current `CURRENT_RAFT_APPLY_STEP` (0 when no earlier step ran in this entry).
+pub(crate) fn peek_raft_apply_step() -> Option<(u32, u64, u32)> {
+    CURRENT_RAFT_APPLY_ENTRY.with(|c| {
+        c.get().map(|(shard_id, raft_index)| {
+            let step = if IN_RAFT_APPLY_STATEMENT.with(|f| f.get()) {
+                let stmt_idx = CURRENT_RAFT_APPLY_STMT_INDEX.with(|s| s.get()).max(1);
+                let action_idx = CURRENT_RAFT_APPLY_ACTION_INDEX
+                    .with(|a| a.get())
+                    .clamp(1, RAFT_APPLY_STATEMENT_STRIDE - 1);
+                stmt_idx
+                    .saturating_mul(RAFT_APPLY_STATEMENT_STRIDE)
+                    .saturating_add(action_idx)
+            } else {
+                CURRENT_RAFT_APPLY_STEP.with(|s| s.get())
+            };
+            (shard_id, raft_index, step)
+        })
+    })
+}
+
 struct ScopedRaftApplyEntry {
     prev_entry: Option<(u32, u64)>,
     prev_step: u32,
@@ -2382,6 +2405,62 @@ pub fn check_uniform_binary_versions(
         "replicas run different binary versions ({})",
         summary.join("; ")
     ))
+}
+
+/// Optional top-level key on `/raft/group/<sid>/propose` carrying the uniform `CLEAR COLUMN`
+/// apply-level bucket (`1` for level 1, `2` for level 2+) verified by the coordinator before
+/// fanning out `ALTER TABLE <spans> CLEAR COLUMN` (either directly or inside a migration).
+/// Checked atomically under the leader's runtime lock against `rt.effective_apply_level()` before
+/// appending to Raft so an `adopt_apply_level` between probe and propose fails closed with HTTP 503.
+pub const EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY: &str = "expected_spans_clear_apply_level";
+
+/// Check that every shard participating in `ALTER TABLE spans CLEAR COLUMN` uses the same
+/// clear-column apply semantics (all below `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`, or all at or
+/// above it). Returns `Ok(None)` for `<= 1` shard, `Ok(Some(1))` when all shards are at level 1,
+/// and `Ok(Some(LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH))` when all shards are at level 2+.
+/// Each shard entry provides `(is_leader, reported_apply_level)` from answering replicas; `0`
+/// means the replica predates apply levels and is treated as level 1.
+pub fn check_uniform_spans_clear_apply_levels(
+    shard_reports: &[(u32, Vec<(bool, u32)>)],
+) -> std::result::Result<Option<u32>, String> {
+    if shard_reports.len() <= 1 {
+        return Ok(None);
+    }
+    let mut l1_shards: Vec<u32> = Vec::new();
+    let mut l2_shards: Vec<u32> = Vec::new();
+    for (sid, reports) in shard_reports {
+        if reports.is_empty() {
+            return Err(format!("shard {sid} apply level unavailable"));
+        }
+        let eff_level = reports
+            .iter()
+            .find(|(is_leader, _)| *is_leader)
+            .map(|(_, lvl)| *lvl)
+            .or_else(|| reports.iter().map(|(_, lvl)| *lvl).max())
+            .unwrap_or(0);
+        let eff_level = if eff_level == 0 {
+            crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+        } else {
+            eff_level
+        };
+        if eff_level >= crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH {
+            l2_shards.push(*sid);
+        } else {
+            l1_shards.push(*sid);
+        }
+    }
+    if !l1_shards.is_empty() && !l2_shards.is_empty() {
+        return Err(format!(
+            "level-1 shards {l1_shards:?} and level-2+ shards {l2_shards:?} would apply different CLEAR COLUMN semantics"
+        ));
+    }
+    if !l2_shards.is_empty() {
+        Ok(Some(
+            crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
+        ))
+    } else {
+        Ok(Some(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED))
+    }
 }
 
 /// Deterministic command replicated through a shard's Raft consensus log.
@@ -8651,6 +8730,17 @@ impl ShardRaftGroup {
                 }
             }
 
+            // Install built-in schema extensions (including `span_clear_epoch`) before importing
+            // data chunks so `import_stored_spans` evaluates the exact same bounded write-epoch
+            // predicate as restart/WAL replay and secondary rebuild.
+            for &seq in &session.catalog_chunks {
+                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                if let Some(ref ext_json) = part.builtin_schema_extensions_json {
+                    self.db
+                        .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
+                }
+            }
+
             // Spans and scores replay after the purge, so the surviving spans of a partially
             // deleted trace come back with the rest of the snapshot.
             for &seq in &session.data_chunks {
@@ -8668,7 +8758,7 @@ impl ShardRaftGroup {
             let mut catalog_import = StreamCatalogImport::default();
             for &seq in &session.catalog_chunks {
                 let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                self.apply_stream_snapshot_catalog(&part, &mut catalog_import)?;
+                self.apply_stream_snapshot_catalog(&part, &mut catalog_import, false)?;
             }
             self.finish_stream_snapshot_catalog(catalog_import)?;
 
@@ -8791,6 +8881,7 @@ impl ShardRaftGroup {
         &self,
         part: &SnapshotStreamChunk,
         import: &mut StreamCatalogImport,
+        apply_builtin_ext: bool,
     ) -> Result<()> {
         match &part.catalog_part {
             None => {}
@@ -8866,7 +8957,9 @@ impl ShardRaftGroup {
             }
             self.db.bump_data_generation();
         }
-        if let Some(ref ext_json) = part.builtin_schema_extensions_json {
+        if apply_builtin_ext
+            && let Some(ref ext_json) = part.builtin_schema_extensions_json
+        {
             self.db
                 .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
         }
@@ -9003,6 +9096,12 @@ impl ShardRaftGroup {
             }
         }
 
+        // Install built-in schema extensions (including `span_clear_epoch`) before importing
+        // spans so `import_stored_spans` sees the snapshot's exact clear epoch.
+        if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
+            self.db
+                .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
+        }
         // Insert spans missing locally PLUS surviving spans from any purged partial-delete trace!
         let to_insert: Vec<Span> = snap
             .spans
@@ -9027,10 +9126,6 @@ impl ShardRaftGroup {
                 .custom_tables()
                 .import_state_bytes_with_id_remap(ct_json.as_bytes())?;
             self.db.bump_data_generation();
-        }
-        if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
-            self.db
-                .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
         }
         if let Some(ref db_json) = snap.databases_json {
             self.db.replace_databases_bytes(db_json.as_bytes())?;
@@ -11666,6 +11761,7 @@ impl ShardRaftGroup {
         match self.propose_cmd_local_within(
             cmd,
             expected_fencing_term,
+            None,
             issuer,
             CATALOG_CHANGE_APPLY_WAIT,
             &mut false,
@@ -11697,10 +11793,12 @@ impl ShardRaftGroup {
     /// handed to the Raft log. An error returned while it is still `false` is the leader's own
     /// refusal of the command; nothing was appended, so the refusal is the definite answer and a
     /// retry of the same command gets it again.
+    #[allow(clippy::too_many_arguments)]
     fn propose_cmd_local_within(
         &self,
         mut cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
+        expected_spans_clear_apply_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         catalog_wait: Duration,
         reached_log: &mut bool,
@@ -12742,6 +12840,20 @@ impl ShardRaftGroup {
                     "shard {} apply level changed from {checked_level} to {stamp_level} during proposal; retry write",
                     self.shard_id
                 )));
+            }
+            if let Some(expected_lvl) = expected_spans_clear_apply_level {
+                let expected_is_l2 = expected_lvl
+                    >= crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH;
+                let actual_is_l2 = stamp_level
+                    >= crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH;
+                if expected_is_l2 != actual_is_l2 {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {} apply level crossed spans CLEAR COLUMN boundary \
+                         (expected level {expected_lvl}, active level {stamp_level}); \
+                         retry once all shards adopt the same apply level",
+                        self.shard_id
+                    )));
+                }
             }
             let cmd_bytes = stamped.to_log_bytes_issued(
                 stamp_level,
@@ -13985,8 +14097,15 @@ impl MultiRaftManager {
         let group = self
             .get_group(shard_id)
             .ok_or_else(|| DbError::NotFound(format!("shard {shard_id} not hosted on node {}", self.node_id)))?;
-        self.propose_cmd_quorum_classified(&group, cmd, expected_fencing_term, issuer, timeout)
-            .result
+        self.propose_cmd_quorum_classified(
+            &group,
+            cmd,
+            expected_fencing_term,
+            None,
+            issuer,
+            timeout,
+        )
+        .result
     }
 
     /// [`Self::propose_cmd_quorum_issued`] on an already resolved `group`, also reporting what
@@ -14008,6 +14127,7 @@ impl MultiRaftManager {
         group: &ShardRaftGroup,
         cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
+        expected_spans_clear_apply_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         timeout: Duration,
     ) -> ClassifiedProposal {
@@ -14016,6 +14136,7 @@ impl MultiRaftManager {
         match group.propose_cmd_local_within(
             cmd,
             expected_fencing_term,
+            expected_spans_clear_apply_level,
             issuer,
             catalog_change_wait_within(timeout),
             &mut reached_log,
@@ -15478,6 +15599,18 @@ impl MultiRaftTransport {
                         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
                     },
                 };
+                let expected_spans_clear_apply_level = match v.get(EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY) {
+                    None | Some(JsonValue::Null) => None,
+                    Some(val) => match val.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
+                        Some(lvl) => Some(lvl),
+                        None => {
+                            return HttpResponse::error_json(
+                                400,
+                                "expected_spans_clear_apply_level must be a positive integer",
+                            );
+                        }
+                    },
+                };
                 // An advancing fence (`"fence_advance":1`) gets its `new_term` here, on the
                 // leader: exactly one past the base term (the Raft term or a higher term either
                 // fencing guard has observed), so the caller never chooses an absolute term.
@@ -15585,6 +15718,7 @@ impl MultiRaftTransport {
                     &group,
                     cmd,
                     expected_fencing_term,
+                    expected_spans_clear_apply_level,
                     issuer.as_ref(),
                     Duration::from_millis(timeout_ms),
                 );
@@ -17880,6 +18014,57 @@ impl ShardLeaderRouter {
         Ok(min_apply_level.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_MIN))
     }
 
+    /// Probe every replica of `shard_ids` and refuse `ALTER TABLE spans CLEAR COLUMN` if shards
+    /// span mixed apply levels (some at level 1 timestamp masking, others at level 2+ write-epoch
+    /// masking).
+    pub fn check_shards_spans_clear_apply_level_uniform(
+        &self,
+        shard_ids: &[u32],
+    ) -> std::result::Result<Option<u32>, String> {
+        if shard_ids.len() <= 1 {
+            return Ok(None);
+        }
+        let probes: Vec<(u32, String)> = shard_ids
+            .iter()
+            .flat_map(|&sid| {
+                self.tracker
+                    .replicas(sid)
+                    .into_iter()
+                    .map(move |ep| (sid, ep.raft_addr))
+            })
+            .collect();
+        let answers: Vec<(u32, bool, u32)> = std::thread::scope(|scope| {
+            let transport = &self.transport;
+            let handles: Vec<_> = probes
+                .iter()
+                .map(|(sid, addr)| {
+                    scope.spawn(move || {
+                        transport
+                            .send_status(addr, *sid)
+                            .ok()
+                            .map(|st| (*sid, st.role == RaftRole::Leader, st.apply_level))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        let shard_reports: Vec<(u32, Vec<(bool, u32)>)> = shard_ids
+            .iter()
+            .map(|&sid| {
+                let reps = answers
+                    .iter()
+                    .filter(|(s, _, _)| *s == sid)
+                    .map(|(_, is_leader, lvl)| (*is_leader, *lvl))
+                    .collect();
+                (sid, reps)
+            })
+            .collect();
+        check_uniform_spans_clear_apply_levels(&shard_reports)
+    }
+
     /// Probe replicas of `shard_id` via `/status` to discover the active leader and refresh cache.
     pub fn discover_leader(&self, shard_id: u32) -> Option<(ShardReplicaEndpoint, ShardGroupStatus)> {
         let replicas = self.tracker.candidate_replicas(shard_id);
@@ -18014,15 +18199,41 @@ impl ShardLeaderRouter {
         assertion: Option<&AdminAssertion>,
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
-        match assertion {
-            Some(a) => self.propose_cmd_with_failover_fields(
+        self.propose_cmd_with_admin_assertion_and_fields(
+            shard_id,
+            cmd,
+            expected_fencing_term,
+            assertion,
+            &[],
+            timeout,
+        )
+    }
+
+    /// [`Self::propose_cmd_with_admin_assertion`] with additional top-level propose JSON fields
+    /// (for example `expected_spans_clear_apply_level`).
+    pub fn propose_cmd_with_admin_assertion_and_fields(
+        &self,
+        shard_id: u32,
+        cmd: &MultiRaftCmd,
+        expected_fencing_term: Option<u64>,
+        assertion: Option<&AdminAssertion>,
+        extra_fields: &[(&str, JsonValue)],
+        timeout: Duration,
+    ) -> Result<ProposeReceipt> {
+        let mut fields: Vec<(&str, JsonValue)> = extra_fields.to_vec();
+        if let Some(a) = assertion {
+            fields.push(("admin_assertion", a.to_json()));
+        }
+        if fields.is_empty() {
+            self.propose_cmd_with_failover(shard_id, cmd, expected_fencing_term, timeout)
+        } else {
+            self.propose_cmd_with_failover_fields(
                 shard_id,
                 cmd,
                 expected_fencing_term,
-                &[("admin_assertion", a.to_json())],
+                &fields,
                 timeout,
-            ),
-            None => self.propose_cmd_with_failover(shard_id, cmd, expected_fencing_term, timeout),
+            )
         }
     }
 
@@ -18183,6 +18394,34 @@ impl ShardLeaderRouter {
         auth_token: Option<String>,
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
+        self.propose_local_http_write_quorum_with_fields(
+            shard_id,
+            method,
+            path,
+            query,
+            body,
+            headers,
+            auth_token,
+            &[],
+            timeout,
+        )
+    }
+
+    /// [`Self::propose_local_http_write_quorum`] with extra top-level propose JSON fields (for
+    /// example `expected_spans_clear_apply_level`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_local_http_write_quorum_with_fields(
+        &self,
+        shard_id: u32,
+        method: String,
+        path: String,
+        query: String,
+        body: &[u8],
+        headers: BTreeMap<String, String>,
+        auth_token: Option<String>,
+        extra_fields: &[(&str, JsonValue)],
+        timeout: Duration,
+    ) -> Result<ProposeReceipt> {
         let body_b64 = if body.is_empty() {
             String::new()
         } else {
@@ -18198,7 +18437,11 @@ impl ShardLeaderRouter {
             auth_token,
             principal: None,
         };
-        self.propose_cmd_with_failover(shard_id, &cmd, None, timeout)
+        if extra_fields.is_empty() {
+            self.propose_cmd_with_failover(shard_id, &cmd, None, timeout)
+        } else {
+            self.propose_cmd_with_failover_fields(shard_id, &cmd, None, extra_fields, timeout)
+        }
     }
 
     /// Core routing loop: tries cached leader, follows `NotLeader` hints immediately,
@@ -50652,6 +50895,132 @@ mod routed_replication_tests {
             ProposerHttpIdempCheck::Proceed
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_propose_rejects_crossed_spans_clear_apply_level_precondition() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_STATE_FILE, encode_apply_level_state};
+        use crate::DbConfig;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_propose_spans_clear_lvl_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let mk_propose_req = |expected_lvl: u32| -> HttpRequest {
+            let cmd = MultiRaftCmd::execute_ddl(
+                0,
+                "ALTER TABLE spans CLEAR COLUMN c".to_string(),
+                None,
+            );
+            let mut body = BTreeMap::new();
+            body.insert("cmd".into(), cmd.to_json());
+            body.insert(
+                EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY.into(),
+                JsonValue::Int(i64::from(expected_lvl)),
+            );
+            body.insert("timeout_ms".into(), JsonValue::Int(5000));
+            HttpRequest {
+                method: "POST".into(),
+                path: "/raft/group/0/propose".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: JsonValue::Object(body).to_canonical_string().into_bytes(),
+            }
+        };
+
+        // 1. Level-2 leader rejects expected level 1 (probe/propose adoption race) with HTTP 503
+        //    and does NOT append to the Raft log, then accepts expected level 2 with HTTP 200.
+        let db_l2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_l2"))).unwrap());
+        db_l2
+            .query("ALTER TABLE spans ADD COLUMN c Int64 DEFAULT -1")
+            .unwrap();
+        let raft_l2 = dir.join("raft_l2");
+        let shard_l2 = raft_l2.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_l2).unwrap();
+        fs::write(
+            shard_l2.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(2),
+        )
+        .unwrap();
+        let g_l2 = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &raft_l2,
+            db_l2.clone(),
+        ))
+        .unwrap();
+        assert!(g_l2.trigger_election().unwrap().is_none());
+        let mgr_l2 = MultiRaftManager::new(1, &raft_l2, "127.0.0.1:0");
+        mgr_l2.add_shard_group(g_l2.clone()).unwrap();
+
+        let idx_before = g_l2.status().unwrap().log_len;
+        let resp_mismatch = MultiRaftTransport::dispatch_http_request(&mgr_l2, &mk_propose_req(1));
+        assert_eq!(
+            resp_mismatch.status,
+            503,
+            "level-2 leader must reject expected_spans_clear_apply_level=1 with 503: {}",
+            String::from_utf8_lossy(&resp_mismatch.body)
+        );
+        assert!(
+            String::from_utf8_lossy(&resp_mismatch.body)
+                .contains("crossed spans CLEAR COLUMN boundary"),
+            "{}",
+            String::from_utf8_lossy(&resp_mismatch.body)
+        );
+        assert_eq!(
+            g_l2.status().unwrap().log_len,
+            idx_before,
+            "refused proposal must not append to the Raft log"
+        );
+
+        let resp_match = MultiRaftTransport::dispatch_http_request(&mgr_l2, &mk_propose_req(2));
+        assert_eq!(
+            resp_match.status,
+            200,
+            "level-2 leader must accept expected_spans_clear_apply_level=2: {}",
+            String::from_utf8_lossy(&resp_match.body)
+        );
+        assert!(g_l2.status().unwrap().log_len > idx_before);
+
+        // 2. Level-1 leader rejects expected level 2 with HTTP 503 (no append) and accepts level 1.
+        let db_l1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_l1"))).unwrap());
+        db_l1
+            .query("ALTER TABLE spans ADD COLUMN c Int64 DEFAULT -1")
+            .unwrap();
+        let raft_l1 = dir.join("raft_l1");
+        let mut cfg_l1 = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &raft_l1,
+            db_l1.clone(),
+        );
+        cfg_l1.apply_level_max_override = Some(1);
+        let g_l1 = ShardRaftGroup::open(cfg_l1).unwrap();
+        assert!(g_l1.trigger_election().unwrap().is_none());
+        let mgr_l1 = MultiRaftManager::new(1, &raft_l1, "127.0.0.1:0");
+        mgr_l1.add_shard_group(g_l1.clone()).unwrap();
+
+        let idx_l1_before = g_l1.status().unwrap().log_len;
+        let resp_l1_mismatch =
+            MultiRaftTransport::dispatch_http_request(&mgr_l1, &mk_propose_req(2));
+        assert_eq!(resp_l1_mismatch.status, 503);
+        assert_eq!(g_l1.status().unwrap().log_len, idx_l1_before);
+
+        let resp_l1_match = MultiRaftTransport::dispatch_http_request(&mgr_l1, &mk_propose_req(1));
+        assert_eq!(resp_l1_match.status, 200);
+        assert!(g_l1.status().unwrap().log_len > idx_l1_before);
+
+        drop(mgr_l2);
+        drop(g_l2);
+        drop(mgr_l1);
+        drop(g_l1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

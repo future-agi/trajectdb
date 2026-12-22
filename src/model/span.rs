@@ -9,8 +9,8 @@ use crate::codec::json::{self, JsonValue};
 use crate::codec::varint;
 use crate::error::{DbError, Result};
 pub use crate::model::ids::{
-    is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE,
+    is_hidden_span_attr, is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID,
+    ATTR_RAW_TRACE_ID, ATTR_RLS_TENANT_SCOPE, ATTR_WRITE_EPOCH,
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
@@ -972,6 +972,26 @@ impl Span {
             .filter(|s| !s.is_empty())
     }
 
+    /// Stamp the monotonic table clear epoch active when this span was committed.
+    #[inline]
+    pub fn stamp_write_epoch(&mut self, epoch: u64) {
+        if epoch == 0 {
+            self.attributes.remove(ATTR_WRITE_EPOCH);
+        } else {
+            self.attributes
+                .insert(ATTR_WRITE_EPOCH.to_string(), JsonValue::Int(epoch as i64));
+        }
+    }
+
+    /// Return the server-stamped write epoch recorded at commit time (0 if absent).
+    #[inline]
+    pub fn write_epoch(&self) -> u64 {
+        self.attributes
+            .get(ATTR_WRITE_EPOCH)
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+    }
+
     /// Bare metadata used by legacy rows and project-facing APIs. An integer
     /// identifier is formatted in decimal without passing through a float.
     pub fn tenant_scope(&self) -> String {
@@ -1505,12 +1525,12 @@ impl Span {
             );
         }
         if !self.attributes.is_empty() {
-            let has_internal = self.attributes.keys().any(|k| is_internal_raw_id_attr(k));
+            let has_internal = self.attributes.keys().any(|k| is_hidden_span_attr(k));
             if has_internal {
                 let public_attrs: BTreeMap<String, JsonValue> = self
                     .attributes
                     .iter()
-                    .filter(|(k, _)| !is_internal_raw_id_attr(k))
+                    .filter(|(k, _)| !is_hidden_span_attr(k))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if !public_attrs.is_empty() {
@@ -1592,28 +1612,32 @@ impl Span {
     }
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
-    /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`]
-    /// and any in-memory [`Self::rls_alert_tenant_override`] that [`Self::to_json`] intentionally
-    /// hides from public API responses.
+    /// export/import, geo-replication), preserving server-stamped [`ATTR_RLS_TENANT_SCOPE`], any
+    /// stored [`ATTR_WRITE_EPOCH`] attribute verbatim (independent of the current thread's
+    /// apply-level state, so level-1 user-supplied values survive snapshot transfer and rebalance
+    /// intact), and any in-memory [`Self::rls_alert_tenant_override`] while [`Self::to_json`]
+    /// continues hiding internal span attributes from public API responses.
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
         if let JsonValue::Object(ref mut m) = val {
-            if let Some(rls_scope) = self.rls_tenant_scope() {
-                match m.get_mut("attributes") {
+            let rls_scope = self.rls_tenant_scope();
+            let write_epoch_val = self.attributes.get(ATTR_WRITE_EPOCH);
+            if rls_scope.is_some() || write_epoch_val.is_some() {
+                let mut insert_attr = |k: &str, v: JsonValue| match m.get_mut("attributes") {
                     Some(JsonValue::Object(attrs)) => {
-                        attrs.insert(
-                            ATTR_RLS_TENANT_SCOPE.into(),
-                            JsonValue::String(rls_scope.to_string()),
-                        );
+                        attrs.insert(k.into(), v);
                     }
                     _ => {
                         let mut attrs = BTreeMap::new();
-                        attrs.insert(
-                            ATTR_RLS_TENANT_SCOPE.into(),
-                            JsonValue::String(rls_scope.to_string()),
-                        );
+                        attrs.insert(k.into(), v);
                         m.insert("attributes".into(), JsonValue::Object(attrs));
                     }
+                };
+                if let Some(scope) = rls_scope {
+                    insert_attr(ATTR_RLS_TENANT_SCOPE, JsonValue::String(scope.to_string()));
+                }
+                if let Some(epoch_val) = write_epoch_val {
+                    insert_attr(ATTR_WRITE_EPOCH, epoch_val.clone());
                 }
             }
             self.insert_rls_alert_tenant_override_json(m);
@@ -1622,8 +1646,9 @@ impl Span {
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] and any [`Self::rls_alert_tenant_override`] while public
-    /// [`Self::from_json`] continues to strip or ignore them.
+    /// [`ATTR_RLS_TENANT_SCOPE`], any stored [`ATTR_WRITE_EPOCH`] value verbatim (independent of
+    /// the current thread's apply-level state), and any [`Self::rls_alert_tenant_override`] while
+    /// public [`Self::from_json`] continues to strip or ignore them.
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1632,10 +1657,17 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let write_epoch_val = v
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_WRITE_EPOCH))
+            .cloned();
         let alert_override = Self::parse_rls_alert_tenant_override_json(v);
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
+        }
+        if let Some(epoch_val) = write_epoch_val {
+            sp.attributes.insert(ATTR_WRITE_EPOCH.into(), epoch_val);
         }
         sp.rls_alert_tenant_override = alert_override;
         Ok(sp)
@@ -1962,10 +1994,10 @@ impl Span {
             let deleted = lww_deleted_from_fields(native, peer);
             s.attributes.insert("is_deleted".into(), JsonValue::Bool(deleted));
         }
-        // Defense-in-depth anti-spoofing: strip any client-supplied internal `__trajectdb_raw_*`
-        // keys regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
+        // Defense-in-depth anti-spoofing: strip any client-supplied internal span attributes
+        // regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
         // `resource_attrs`, or `attributes_extra` before stamping authentic non-canonical raw IDs.
-        s.attributes.retain(|k, _| !is_internal_raw_id_attr(k));
+        s.attributes.retain(|k, _| !is_hidden_span_attr(k));
         // Store lossless original raw IDs ONLY when non-canonical (ZERO overhead for OTel hex!).
         if let Some(raw_tid) = raw_trace_id {
             s.attributes

@@ -321,7 +321,7 @@ ALTER TABLE spans RENAME COLUMN customer_region TO region;
 -- 3. Widen/change column type or default (lazy coercion on read)
 ALTER TABLE spans MODIFY COLUMN billing_cost_cents Float64 DEFAULT 0.0;
 
--- 4. Clear historical values prior to now() (records cleared_before_ns watermark)
+-- 4. Clear historical values written before this CLEAR (advances spans write-order clear epoch)
 ALTER TABLE spans CLEAR COLUMN metadata_json;
 
 -- 5. Remove an extension column (core built-in columns are protected from DROP/RENAME)

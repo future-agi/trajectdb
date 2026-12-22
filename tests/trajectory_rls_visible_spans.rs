@@ -938,9 +938,8 @@ fn with_session_and_env(mut sp: Span, session_id: &str, env: &str) -> Span {
     sp
 }
 
-/// Deferred RLS trajectory evaluation must apply the exact same trace-scoped prefilter
-/// (`project_id`/`org_id`/`workspace_id`/`user_id`/`session_id`/`conversation_id` + ±1h time
-/// bounds) as the columnar matcher so admin, promoted-column RLS roles, and deferred RLS roles
+/// Deferred RLS trajectory evaluation must apply the exact same whole-trace (`trace_id`-only)
+/// prefilter as the columnar matcher so admin, promoted-column RLS roles, and deferred RLS roles
 /// agree on fully visible spans and never flip answers across CDC-offload, LWW, or flush states.
 #[test]
 fn trajectory_deferred_and_columnar_prefilter_parity_across_roles_and_storage_states() {
@@ -960,8 +959,11 @@ fn trajectory_deferred_and_columnar_prefilter_parity_across_roles_and_storage_st
     let base_ns = 1_700_000_000_000_000_000u64;
     let two_hours_ns = 2 * 3_600_000_000_000u64;
 
-    // Trace 1: all spans visible to admin and `tt` (tenant_id='A'), but middle TOOL has project_id='B'.
-    // `WHERE project_id = 'A' AND TRAJECTORY 'LLM -> LLM'` must match identically for admin and `tt`.
+    // Trace 1: all spans visible to admin, `te`, and `tt` (tenant_id='A'), while middle TOOL has
+    // project_id='B' (hidden only from `ta` whose RLS policy requires project_id='A').
+    // Under whole-trace evaluation, `WHERE project_id = 'A' AND TRAJECTORY 'LLM -> LLM'` matches
+    // ONLY `ta` (which cannot see TOOL(B)), while admin/`te`/`tt` see the full `LLM -> TOOL -> LLM`
+    // trace consistently across columnar and deferred paths.
     let tid_proj = TraceId([0xa1; 16]);
     db.ingest_spans(vec![
         with_session_and_env(
@@ -1071,9 +1073,9 @@ fn trajectory_deferred_and_columnar_prefilter_parity_across_roles_and_storage_st
     .unwrap();
 
     // Trace 3: all spans visible to all roles, with LLM at `base_ns` and TOOL 2 hours later
-    // (> 1h grace window of `build_trajectory_prefilter`) under session_id='T1'.
-    // With `start_ns <= base_ns + 10_000_000`, both columnar and deferred prefilters drop the
-    // TOOL span (`base_ns + 2h > cutoff + 1h`), so `TRAJECTORY 'LLM -> TOOL'` returns 0 for all roles.
+    // under session_id='T1'. Under whole-trace evaluation, `start_ns <= base_ns + 10_000_000`
+    // filters only the returned spans, NOT sibling spans during trajectory matching, so
+    // `TRAJECTORY 'LLM -> TOOL'` matches the 2h trace and returns 1 span (the LLM) for all roles.
     let tid_time = TraceId([0xa3; 16]);
     db.ingest_spans(vec![
         with_session_and_env(
@@ -1114,45 +1116,72 @@ fn trajectory_deferred_and_columnar_prefilter_parity_across_roles_and_storage_st
     let proj_tid_hex = tid_proj.to_hex();
     let time_cutoff = base_ns + 10_000_000;
     let assert_all_parity = |stage: &str| {
-        // Case A: WHERE project_id = 'A' AND TRAJECTORY 'LLM -> LLM' on Trace 1.
-        let sql_proj_spans = format!(
+        // Case A: WHERE project_id = 'A' AND TRAJECTORY on Trace 1.
+        let sql_proj_adj = format!(
             "SELECT span_id FROM spans WHERE trace_id = '{proj_tid_hex}' AND project_id = 'A' AND TRAJECTORY 'LLM -> LLM'"
         );
-        for role in [None, Some("ta"), Some("te"), Some("tt")] {
+        let sql_proj_full = format!(
+            "SELECT span_id FROM spans WHERE trace_id = '{proj_tid_hex}' AND project_id = 'A' AND TRAJECTORY 'LLM -> TOOL -> LLM'"
+        );
+        // `ta` has RLS `project_id = 'A'`, so TOOL(B) is hidden and `ta` sees `LLM -> LLM`.
+        assert_eq!(
+            row_count(&db, &sql_proj_adj, Some("ta")),
+            2,
+            "{stage} role=ta: RLS hides TOOL(B), so LLM->LLM matches 2"
+        );
+        assert_eq!(
+            row_count(&db, &sql_proj_full, Some("ta")),
+            0,
+            "{stage} role=ta: RLS hides TOOL(B), so LLM->TOOL->LLM matches 0"
+        );
+        // Admin, `te`, and `tt` can all see TOOL(B), so whole-trace evaluation sees `LLM -> TOOL -> LLM`.
+        for role in [None, Some("te"), Some("tt")] {
             assert_eq!(
-                row_count(&db, &sql_proj_spans, role),
-                2,
+                row_count(&db, &sql_proj_adj, role),
+                0,
                 "{stage} role={role:?}: spans project_id='A' AND LLM->LLM must match identically"
+            );
+            assert_eq!(
+                row_count(&db, &sql_proj_full, role),
+                2,
+                "{stage} role={role:?}: spans project_id='A' AND LLM->TOOL->LLM must match identically"
             );
         }
 
-        // Case B: WHERE session_id = 'S1' AND TRAJECTORY 'LLM -> LLM' on Trace 2.
-        let sql_sess_spans =
+        // Case B: WHERE session_id = 'S1' AND TRAJECTORY on Trace 2 (all spans visible to all roles).
+        let sql_sess_adj =
             "SELECT span_id FROM spans WHERE session_id = 'S1' AND TRAJECTORY 'LLM -> LLM'";
-        let sql_sess_traces =
-            "SELECT trace_id FROM traces WHERE session_id = 'S1' AND TRAJECTORY 'LLM -> LLM'";
+        let sql_sess_full_spans =
+            "SELECT span_id FROM spans WHERE session_id = 'S1' AND TRAJECTORY 'LLM -> TOOL -> LLM'";
+        let sql_sess_full_traces =
+            "SELECT trace_id FROM traces WHERE session_id = 'S1' AND TRAJECTORY 'LLM -> TOOL -> LLM'";
         for role in [None, Some("ta"), Some("te"), Some("tt")] {
             assert_eq!(
-                row_count(&db, sql_sess_spans, role),
-                2,
+                row_count(&db, sql_sess_adj, role),
+                0,
                 "{stage} role={role:?}: spans session_id='S1' AND LLM->LLM must match identically"
             );
             assert_eq!(
-                row_count(&db, sql_sess_traces, role),
+                row_count(&db, sql_sess_full_spans, role),
+                2,
+                "{stage} role={role:?}: spans session_id='S1' AND LLM->TOOL->LLM must match identically"
+            );
+            assert_eq!(
+                row_count(&db, sql_sess_full_traces, role),
                 1,
-                "{stage} role={role:?}: traces session_id='S1' AND LLM->LLM must match identically"
+                "{stage} role={role:?}: traces session_id='S1' AND LLM->TOOL->LLM must match identically"
             );
         }
 
-        // Case C: ±1h time-window prefilter parity on Trace 3.
+        // Case C: Long time-window (>1h) whole-trace parity on Trace 3.
         let sql_time_spans = format!(
             "SELECT span_id FROM spans WHERE session_id = 'T1' AND start_ns <= {time_cutoff} AND TRAJECTORY 'LLM -> TOOL'"
         );
         for role in [None, Some("ta"), Some("te"), Some("tt")] {
             assert_eq!(
                 row_count(&db, &sql_time_spans, role),
-                0,
-                "{stage} role={role:?}: ±1h time-bound prefilter parity must match identically"
+                1,
+                "{stage} role={role:?}: >1h time-window whole-trace parity must match identically"
             );
         }
     };
@@ -1314,19 +1343,48 @@ fn trajectory_bloom_exception_segment_keeps_exact_prefilter_parity_across_roles_
     db.flush().unwrap();
 
     let tid_hex = tid_target.to_hex();
-    let sql_scoped = format!(
+    let sql_scoped_adj = format!(
         "SELECT span_id FROM spans WHERE trace_id = '{tid_hex}' AND project_id = 'A' AND TRAJECTORY 'LLM -> LLM'"
     );
-    let sql_unscoped =
+    let sql_unscoped_adj =
         "SELECT span_id FROM spans WHERE project_id = 'A' AND TRAJECTORY 'LLM -> LLM'";
+    let sql_scoped_full = format!(
+        "SELECT span_id FROM spans WHERE trace_id = '{tid_hex}' AND project_id = 'A' AND TRAJECTORY 'LLM -> TOOL -> LLM'"
+    );
+    let sql_unscoped_full =
+        "SELECT span_id FROM spans WHERE project_id = 'A' AND TRAJECTORY 'LLM -> TOOL -> LLM'";
 
     let assert_bloom_parity = |stage: &str| {
-        for sql in [sql_scoped.as_str(), sql_unscoped] {
-            for role in [None, Some("ta"), Some("te"), Some("tt")] {
+        // `ta` has RLS `project_id = 'A'` (bloom-exception attribute!), so TOOL(B) stays hidden
+        // via deferred RLS fallback across all memtable/flush states.
+        for sql in [sql_scoped_adj.as_str(), sql_unscoped_adj] {
+            assert_eq!(
+                row_count(&db, sql, Some("ta")),
+                2,
+                "{stage} role=ta: bloom-exception segment must preserve RLS hiding of TOOL(B) ({sql})"
+            );
+        }
+        for sql in [sql_scoped_full.as_str(), sql_unscoped_full] {
+            assert_eq!(
+                row_count(&db, sql, Some("ta")),
+                0,
+                "{stage} role=ta: bloom-exception segment must preserve RLS hiding of TOOL(B) ({sql})"
+            );
+        }
+        // Admin, `te`, and `tt` can all see TOOL(B), so whole-trace evaluation sees `LLM -> TOOL -> LLM`.
+        for role in [None, Some("te"), Some("tt")] {
+            for sql in [sql_scoped_adj.as_str(), sql_unscoped_adj] {
+                assert_eq!(
+                    row_count(&db, sql, role),
+                    0,
+                    "{stage} role={role:?}: bloom-exception segment must preserve whole-trace parity ({sql})"
+                );
+            }
+            for sql in [sql_scoped_full.as_str(), sql_unscoped_full] {
                 assert_eq!(
                     row_count(&db, sql, role),
                     2,
-                    "{stage} role={role:?}: bloom-exception segment must preserve exact project_id prefilter parity ({sql})"
+                    "{stage} role={role:?}: bloom-exception segment must preserve whole-trace parity ({sql})"
                 );
             }
         }

@@ -23,6 +23,9 @@ pub const ATTR_RAW_PARENT_SPAN_ID: &str = "__trajectdb_raw_parent_span_id";
 /// (canonical `col=val[;col2=val2]` sorted by column name, `TRA-13`). Clients can NEVER set or
 /// spoof this key; it is stripped/rejected on every ingest entrypoint and hidden from public JSON.
 pub const ATTR_RLS_TENANT_SCOPE: &str = "__trajectdb_rls_scope";
+/// Server-stamped internal attribute key recording the monotonic table clear epoch active when
+/// this span was committed. Omitted when no extension column has been cleared (epoch 0).
+pub const ATTR_WRITE_EPOCH: &str = "__trajectdb_write_epoch";
 
 /// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs or
 /// server-stamped RLS tenant scope) that must be stripped/rejected on client ingest and hidden
@@ -36,6 +39,21 @@ pub fn is_internal_raw_id_attr(key: &str) -> bool {
             | ATTR_RAW_PARENT_SPAN_ID
             | ATTR_RLS_TENANT_SCOPE
     )
+}
+
+/// Returns `true` when `key` is an internal `spans` attribute that must be hidden from public
+/// span output and stripped from client span inputs (all [`is_internal_raw_id_attr`] keys, plus
+/// [`ATTR_WRITE_EPOCH`] whenever apply level 2+ write-epoch semantics are active).
+///
+/// Kept separate from [`is_internal_raw_id_attr`] so custom tables with a user column named
+/// `__trajectdb_write_epoch`, background `.tidx` FST indexers, PII redaction, and fulltext
+/// indexers while `span_clear_epoch == 0` (level 1) keep exact `v1.12.0` behavior without
+/// depending on apply-thread state.
+#[inline]
+pub fn is_hidden_span_attr(key: &str) -> bool {
+    is_internal_raw_id_attr(key)
+        || (key == ATTR_WRITE_EPOCH
+            && !crate::cluster::apply_level::legacy_spans_clear_epoch_active())
 }
 
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
