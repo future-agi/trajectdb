@@ -72,7 +72,7 @@ impl SpanDeletePlan<'_> {
         let kr = config.resolved_key_ring();
         self.prev_journal_snap =
             Some(snapshot_ivf_exclusions(&config.data_dir, self.ids, kr.as_ref())?);
-        record_erasure_exclusions_durable_for_config(config, self.ids, &HashSet::new())
+        record_ivf_exclusions_durable(&config.data_dir, self.ids, &HashSet::new(), kr.as_ref())
     }
 }
 

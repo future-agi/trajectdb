@@ -459,6 +459,7 @@ impl TrajectDb {
             ] {
                 fs::rename(stage.0.join(file), dir.join(file))?;
             }
+            let _ = fs::remove_file(osp_secondary_exclusions_path(&root));
             crate::storage::kernel_io::sync_dir(dir)?;
             indexes.dirty = false;
             drop(indexes);

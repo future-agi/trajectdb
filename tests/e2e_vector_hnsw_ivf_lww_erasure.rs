@@ -5297,24 +5297,18 @@ fn object_store_primary_wal_replay_of_span_only_erasure_preserves_multimodal_bm2
     let d_action_sketch = embed_text_sketch(&d_action.searchable_text(), 16);
 
     let top1_span_id = |db: &TrajectDb, v: &[f32]| -> Option<String> {
-        let q_body = format!(
-            r#"{{"vector":{},"k":1}}"#,
-            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
-                .to_canonical_string()
-        );
-        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
-        assert_eq!(st, 200, "{txt}");
-        hit_span_ids(&j).into_iter().next()
+        db.search_vector_raw(v, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .map(|h| h.span_id.to_hex())
     };
     let all_hit_sids = |db: &TrajectDb, v: &[f32]| -> Vec<String> {
-        let q_body = format!(
-            r#"{{"vector":{},"k":10}}"#,
-            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
-                .to_canonical_string()
-        );
-        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
-        assert_eq!(st, 200, "{txt}");
-        hit_span_ids(&j)
+        db.search_vector_raw(v, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.span_id.to_hex())
+            .collect()
     };
 
     let mut expected_sids: Vec<(&str, Vec<f32>, String)> = Vec::new();
@@ -5441,4 +5435,173 @@ fn object_store_primary_wal_replay_of_span_only_erasure_preserves_multimodal_bm2
     // Reopen #2: verifies the re-indexed surviving multimodal records persisted cleanly to disk.
     let db3 = open_osp(crash_tmp.path());
     assert_osp_state(&db3, "after flush and second reopen");
+}
+
+/// Regression: In `object_store_primary = true` mode with a local `.tivf` index (so
+/// `ivf_exclusions.bin` outlives secondary-index flushes), open-time WAL replay of an unrelated
+/// span erasure must NEVER merge old `ivf_exclusions.bin` trace/span exclusions into BM25/HNSW
+/// removals and wipe out live spans written to a previously erased trace (including spans stored
+/// in cold remote segments).
+#[test]
+fn object_store_primary_wal_replay_preserves_post_erasure_live_span_with_ivf_present() {
+    let live_tmp = TempDirGuard::new("osp_ivf_post_erase_live");
+    let crash_tmp = TempDirGuard::new("osp_ivf_post_erase_crash");
+    let store = Arc::new(InMemoryObjectStore::new());
+
+    let open_osp = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.object_store_primary = true;
+        cfg.cold_store = Some(store.clone());
+        cfg.vector_dim = 16;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let t_reused = TraceId::new_random();
+    let s_old = SpanId::new_random();
+    let s_new = SpanId::new_random();
+    let s_new_hex = s_new.to_hex();
+
+    let t_bg = TraceId::new_random();
+    let s_bg = SpanId::new_random();
+
+    let t_other = TraceId::new_random();
+    let s_other = SpanId::new_random();
+    let s_other_hex = s_other.to_hex();
+
+    let mut emb_old = vec![0.0f32; 16];
+    emb_old[0] = 1.0;
+    let mut emb_bg = vec![0.0f32; 16];
+    emb_bg[1] = 1.0;
+    let mut emb_new = vec![0.0f32; 16];
+    emb_new[2] = 1.0;
+    let mut emb_other = vec![0.0f32; 16];
+    emb_other[3] = 1.0;
+
+    let top1_span_id = |db: &TrajectDb, v: &[f32]| -> Option<String> {
+        db.search_vector_raw(v, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .map(|h| h.span_id.to_hex())
+    };
+    let all_hit_sids = |db: &TrajectDb, v: &[f32]| -> Vec<String> {
+        db.search_vector_raw(v, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.span_id.to_hex())
+            .collect()
+    };
+
+    {
+        let db = open_osp(live_tmp.path());
+        let mk_txt = |tid, sid, user: &str, tok: &str, emb: Vec<f32>, ts| {
+            let mut sp = mk_span(tid, sid, user, tok, Some(emb), ts, None, None);
+            sp.output_text = tok.into();
+            sp
+        };
+        // 1. Seed initial spans on `t_reused` and `t_bg`, flush to cold remote segments, and
+        //    build a local `.tivf` so `ivf_exclusions.bin` outlives secondary-index flushes.
+        db.ingest_spans(vec![
+            mk_txt(t_reused, s_old, "u_old", "ospivfoldtok99", emb_old.clone(), 1_000),
+            mk_txt(t_bg, s_bg, "u_bg", "ospivfbgtok99", emb_bg.clone(), 1_100),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: t_reused,
+                    span_id: s_old,
+                    tenant_id: String::new(),
+                    vector: emb_old.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: t_bg,
+                    span_id: s_bg,
+                    tenant_id: String::new(),
+                    vector: emb_bg.clone(),
+                },
+            ],
+            &IvfBuildConfig {
+                dim: 16,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        // 2. Purge `t_reused` (recording `t_reused` in `ivf_exclusions.bin`), then flush secondary
+        //    indexes so `fulltext.tidx`/`vectors.thnsw` reflect the purge while `ivf_exclusions.bin`
+        //    remains on disk beside `vectors.tivf`.
+        db.purge_trace(&t_reused).unwrap();
+        db.flush().unwrap();
+        assert!(
+            live_tmp.path().join("ivf_exclusions.bin").exists(),
+            "ivf_exclusions.bin must remain on disk while local vectors.tivf exists"
+        );
+        assert!(
+            !live_tmp
+                .path()
+                .join("indexes")
+                .join("osp_secondary_exclusions.bin")
+                .exists(),
+            "osp_secondary_exclusions.bin must be cleared unconditionally on secondary-index flush"
+        );
+
+        // 3. Ingest a NEW live span on the SAME `t_reused` trace plus an unrelated span, and flush
+        //    both into cold remote segments (and into `fulltext.tidx`/`vectors.thnsw`).
+        db.ingest_spans(vec![
+            mk_txt(t_reused, s_new, "u_new", "ospnewlivespantok99", emb_new.clone(), 2_000),
+            mk_txt(t_other, s_other, "osp_unrelated_del", "ospunrelateddeltok99", emb_other.clone(), 2_100),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        assert_eq!(
+            top1_span_id(&db, &emb_new).as_deref(),
+            Some(s_new_hex.as_str()),
+            "pre-crash HNSW must index new live span on previously erased trace"
+        );
+
+        // 4. Run an unrelated selector-based span DELETE with NO flush and snapshot crash state.
+        db.query("DELETE FROM spans WHERE user_id = 'osp_unrelated_del'")
+            .unwrap();
+        copy_dir_recursive(live_tmp.path(), crash_tmp.path());
+    }
+
+    let assert_preserved = |db: &TrajectDb, phase: &str| {
+        assert!(
+            db.search_fulltext("ospunrelateddeltok99", 10)
+                .unwrap()
+                .is_empty(),
+            "{phase}: unrelated deleted span must be absent from BM25"
+        );
+        assert!(
+            !all_hit_sids(db, &emb_other).contains(&s_other_hex),
+            "{phase}: unrelated deleted span must be absent from HNSW"
+        );
+        let new_ft = db.search_fulltext("ospnewlivespantok99", 10).unwrap();
+        assert!(
+            new_ft.iter().any(|h| h.doc_ref.span_id == s_new),
+            "{phase}: live span written to previously erased trace must stay in BM25: {new_ft:?}"
+        );
+        assert_eq!(
+            top1_span_id(db, &emb_new).as_deref(),
+            Some(s_new_hex.as_str()),
+            "{phase}: live span written to previously erased trace must stay top-1 in HNSW"
+        );
+    };
+
+    // 5. Reopen #1: replays unrelated `SpanDelete` under `object_store_primary = true`.
+    {
+        let db2 = open_osp(crash_tmp.path());
+        assert_preserved(&db2, "after object_store_primary crash replay");
+        db2.flush().unwrap();
+    }
+
+    // 6. Reopen #2: verifies the live span stayed persisted across flush + reopen.
+    let db3 = open_osp(crash_tmp.path());
+    assert_preserved(&db3, "after flush and second reopen");
 }
