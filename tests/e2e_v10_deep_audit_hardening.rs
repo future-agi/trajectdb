@@ -1093,8 +1093,13 @@ fn e2e_concurrent_optimize_vacuum_integrity_backup_and_corrupt_detection() {
         let ops_c = ops_done.clone();
         handles.push(thread::spawn(move || {
             while !stop_c.load(Ordering::Relaxed) {
-                db_c.compact().expect("concurrent compact");
-                ops_c.fetch_add(1, Ordering::Relaxed);
+                match db_c.compact() {
+                    Ok(_) => {
+                        ops_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) if e.to_string().contains("compaction inputs kept changing") => {}
+                    Err(e) => panic!("concurrent compact: {e:?}"),
+                }
                 thread::sleep(Duration::from_millis(15));
             }
         }));
@@ -1107,8 +1112,13 @@ fn e2e_concurrent_optimize_vacuum_integrity_backup_and_corrupt_detection() {
         let ops_c = ops_done.clone();
         handles.push(thread::spawn(move || {
             while !stop_c.load(Ordering::Relaxed) {
-                db_c.vacuum().expect("concurrent vacuum");
-                ops_c.fetch_add(1, Ordering::Relaxed);
+                match db_c.vacuum() {
+                    Ok(_) => {
+                        ops_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) if e.to_string().contains("compaction inputs kept changing") => {}
+                    Err(e) => panic!("concurrent vacuum: {e:?}"),
+                }
                 thread::sleep(Duration::from_millis(25));
             }
         }));

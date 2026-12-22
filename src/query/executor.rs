@@ -15721,7 +15721,7 @@ pub(crate) fn is_datetime_cast_target(raw: &str) -> bool {
 /// all four s/ms/µs/ns tiers at level 2+ and parse strings), `parseDateTime*BestEffort*`,
 /// `fromUnixTimestamp*` (explicit Unix-epoch constructors), clock functions
 /// (`today`/`yesterday`/`now`/`now64`/`current_timestamp`), and the level-2+
-/// `__CORR_SCALAR_LOOKUP_NS` correlated scalar lookup.
+/// `__CORR_SCALAR_LOOKUP_NS` / `__CORR_GEN_SCALAR_LOOKUP_NS` correlated scalar lookups.
 ///
 /// `DATE_TRUNC`, `TOSTARTOFYEAR`, and `TOSTARTOFQUARTER` are intentionally excluded because
 /// `eval_expr_to_unix_ns` takes `Int` arguments raw without normalizing when the argument is a
@@ -15745,6 +15745,7 @@ fn is_always_unix_ns_function(name: &str) -> bool {
         || name.eq_ignore_ascii_case("NOW64")
         || name.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
         || name.eq_ignore_ascii_case("__CORR_SCALAR_LOOKUP_NS")
+        || name.eq_ignore_ascii_case("__CORR_GEN_SCALAR_LOOKUP_NS")
 }
 
 /// True for non-numeric string literals (e.g. ISO date/datetime text) that `value_to_unix_ns`
@@ -34493,6 +34494,8 @@ fn try_decorrelate_general_scalar(
         JsonValue::Null
     };
 
+    let corr_is_already_ns = crate::cluster::apply_level::epoch_datetime_compare_active()
+        && subquery_projection_scale(db, sub, ctes) == OperandScale::AlreadyUnixNs;
     let ex = ctx
         .extras
         .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
@@ -34509,7 +34512,12 @@ fn try_decorrelate_general_scalar(
         args.push(Expr::Column(oc));
     }
     Ok(Some(Expr::Function {
-        name: "__CORR_GEN_SCALAR_LOOKUP".into(),
+        name: if corr_is_already_ns {
+            "__CORR_GEN_SCALAR_LOOKUP_NS"
+        } else {
+            "__CORR_GEN_SCALAR_LOOKUP"
+        }
+        .into(),
         args,
     }))
 }
@@ -49478,7 +49486,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let exists = entry.set.contains(&key);
                 JsonValue::Bool(if negated { !exists } else { exists })
             }
-            "__CORR_GEN_SCALAR_LOOKUP" => {
+            "__CORR_GEN_SCALAR_LOOKUP" | "__CORR_GEN_SCALAR_LOOKUP_NS" => {
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }

@@ -1576,7 +1576,9 @@ fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
          UPDATE s_2pc SET note = 'post' WHERE id = 1; \
          PREPARE TRANSACTION 'gid_s2pc_b2b';",
     );
-    thread::sleep(Duration::from_millis(200));
+    wait_until(Duration::from_secs(30), "2PC gid_s2pc_b2b prepared", || {
+        handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 1
+    });
     pg.exec_sql("COMMIT PREPARED 'gid_s2pc_b2b';");
 
     // 4. 2PC tx: pre-ALTER UPDATE + ALTER COLUMN TYPE ... USING + post-ALTER UPDATE.
@@ -1587,7 +1589,9 @@ fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
          UPDATE o_2pc SET note = 'post' WHERE id = 1; \
          PREPARE TRANSACTION 'gid_o2pc_retype';",
     );
-    thread::sleep(Duration::from_millis(200));
+    wait_until(Duration::from_secs(30), "2PC gid_o2pc_retype prepared", || {
+        handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 2
+    });
     pg.exec_sql("COMMIT PREPARED 'gid_o2pc_retype';");
 
     // 5. 2PC tx with ADD COLUMN followed by ROLLBACK PREPARED must not mutate destination.
@@ -1597,7 +1601,9 @@ fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
          UPDATE o_2pc SET rolled_back_col = 'nope' WHERE id = 2; \
          PREPARE TRANSACTION 'gid_o2pc_abort';",
     );
-    thread::sleep(Duration::from_millis(200));
+    wait_until(Duration::from_secs(30), "2PC gid_o2pc_abort prepared", || {
+        handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 3
+    });
     pg.exec_sql("ROLLBACK PREPARED 'gid_o2pc_abort';");
 
     pg.exec_sql("INSERT INTO o_2pc (id, amount, note) VALUES (21, 900, 'sentinel');");
