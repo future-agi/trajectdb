@@ -6243,12 +6243,21 @@ fn infer_prepared_schemas(
     Ok((encode_arrow_ipc_schema(&schema)?, parameter_schema_ipc))
 }
 
+const MAX_FLIGHT_CELL_DEPTH: usize = 32;
+const MAX_FLIGHT_LIST_PREALLOC: usize = 4096;
+
 fn flight_arrow_cell_to_json(
     array: &dyn Array,
     row_idx: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    depth: usize,
 ) -> Result<JsonValue> {
+    if depth >= MAX_FLIGHT_CELL_DEPTH {
+        return Err(DbError::InvalidArgument(
+            "nested Arrow cell exceeds maximum depth".into(),
+        ));
+    }
     let charge = |acc: &mut usize, delta: usize| -> Result<()> {
         *acc = acc.saturating_add(delta);
         if *acc > max_cell_bytes {
@@ -6543,13 +6552,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<ListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow ListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6560,13 +6571,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<LargeListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow LargeListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6577,13 +6590,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<FixedSizeListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow FixedSizeListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6593,6 +6608,7 @@ fn flight_arrow_cell_to_json(
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| DbError::Codec("Arrow StructArray downcast failed".into()))?;
+            charge(cell_bytes_acc, fields.len().max(1))?;
             let mut m = BTreeMap::new();
             for (fi, field) in fields.iter().enumerate() {
                 m.insert(
@@ -6602,6 +6618,7 @@ fn flight_arrow_cell_to_json(
                         row_idx,
                         cell_bytes_acc,
                         max_cell_bytes,
+                        depth + 1,
                     )?,
                 );
             }
@@ -6702,6 +6719,7 @@ fn batches_to_positional_param_rows_bounded(
                     r,
                     &mut cell_bytes,
                     max_bytes,
+                    0,
                 )?);
             }
             rows.push(vals);
@@ -6746,6 +6764,7 @@ fn batches_to_named_rows(
                     r,
                     &mut cell_bytes,
                     MAX_FLIGHT_INGEST_BYTES,
+                    0,
                 )?;
                 map.insert(cname.clone(), v);
             }
@@ -13915,5 +13934,98 @@ mod tests {
             "prefetched stream during drain must receive UNAVAILABLE (14), goaway={goaway_codes:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flight_arrow_cell_bounds_large_lists_and_nesting_depth() {
+        use arrow_array::builder::{LargeListBuilder, ListBuilder, NullBuilder};
+        use arrow_array::NullArray;
+
+        // 1. Large List(Null), LargeList(Null), and FixedSizeList(Null) with 1_000_000 elements
+        // must be rejected against the cell byte budget before pre-allocating an unbounded Vec.
+        let mut lb = ListBuilder::new(NullBuilder::new());
+        lb.values().append_nulls(1_000_000);
+        lb.append(true);
+        let list_arr = lb.finish();
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&list_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized List(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized List(Null), got {err:?}"
+        );
+
+        let mut llb = LargeListBuilder::new(NullBuilder::new());
+        llb.values().append_nulls(1_000_000);
+        llb.append(true);
+        let large_list_arr = llb.finish();
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&large_list_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized LargeList(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized LargeList(Null), got {err:?}"
+        );
+
+        let fsl_arr = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Null, true)),
+            1_000_000,
+            Arc::new(NullArray::new(1_000_000)),
+            None,
+        );
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&fsl_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized FixedSizeList(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized FixedSizeList(Null), got {err:?}"
+        );
+
+        // 2. Deeply nested (>32 levels) List/FixedSizeList and Struct cells return InvalidArgument.
+        let mut nested_list: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+        for _ in 0..=MAX_FLIGHT_CELL_DEPTH {
+            let field = Arc::new(Field::new("item", nested_list.data_type().clone(), true));
+            nested_list = Arc::new(FixedSizeListArray::new(field, 1, nested_list, None));
+        }
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(nested_list.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect_err("deeply nested list should exceed maximum depth");
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for deeply nested list, got {err:?}"
+        );
+
+        let mut nested_struct: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+        for _ in 0..=MAX_FLIGHT_CELL_DEPTH {
+            let fields = Fields::from(vec![Field::new(
+                "inner",
+                nested_struct.data_type().clone(),
+                true,
+            )]);
+            nested_struct = Arc::new(StructArray::new(fields, vec![nested_struct], None));
+        }
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(nested_struct.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect_err("deeply nested struct should exceed maximum depth");
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for deeply nested struct, got {err:?}"
+        );
+
+        // 3. Moderate nesting within depth and budget decodes normally.
+        let mut shallow: ArrayRef = Arc::new(Int64Array::from(vec![42]));
+        for _ in 0..3 {
+            let field = Arc::new(Field::new("item", shallow.data_type().clone(), true));
+            shallow = Arc::new(FixedSizeListArray::new(field, 1, shallow, None));
+        }
+        let mut acc = 0usize;
+        let val = flight_arrow_cell_to_json(shallow.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect("shallow nested list should decode");
+        assert_eq!(
+            val,
+            JsonValue::Array(vec![JsonValue::Array(vec![JsonValue::Array(vec![
+                JsonValue::Int(42)
+            ])])])
+        );
     }
 }
