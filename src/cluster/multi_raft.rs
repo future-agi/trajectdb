@@ -45224,7 +45224,7 @@ mod routed_replication_tests {
             "follower must remain unrefreshed"
         );
 
-        // Even after the leader's local passive refresh, a level-2 replicated write by `writer`
+        // Even after a local superuser read on the leader, a level-2 replicated write by `writer`
         // (with an applicable row policy) MUST still be refused deterministically on the leader
         // instead of entering Raft and halting the unrefreshed follower.
         let dml_sql =
@@ -45237,7 +45237,8 @@ mod routed_replication_tests {
                     "{label}: timed out waiting for level-2 leader refusal"
                 );
                 let l = wait_level2_leader();
-                // Ensure the current leader has passively refreshed (if leadership moved).
+                // Issue a local superuser read on the current leader (if leadership moved) to
+                // confirm passive refresh stays suppressed and never flips legacy RLS refusal.
                 let _ = dbs[l].query("SELECT dictGet('file_dict','secret',toUInt64(1))");
                 match groups[l].propose_cmd_local(cmd.clone(), None) {
                     Err(DbError::PermissionDenied(_)) => return,
