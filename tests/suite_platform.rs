@@ -22,6 +22,8 @@ mod e2e_edge_sql_recall_and_sync_blobs;
 mod e2e_http_scale_admission;
 #[path = "e2e_branch_writes_lake_refresh_retention.rs"]
 mod e2e_branch_writes_lake_refresh_retention;
+#[path = "e2e_mcap_robotics_pgwire_experiments_geo.rs"]
+mod e2e_mcap_robotics_pgwire_experiments_geo;
 #[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]
 mod e2e_streaming_kafka_compressed_and_nats_checkpoints;
 #[path = "e2e_sdk_idempotency_routes.rs"]

@@ -126,7 +126,14 @@ impl ExperimentDiffReport {
         m.insert("paired_t_test".into(), JsonValue::Object(pt));
 
         let mut wm = BTreeMap::new();
-        wm.insert("delta_b_minus_a".into(), JsonValue::Float(self.welch.delta_b_minus_a));
+        wm.insert(
+            "delta_b_minus_a".into(),
+            if self.welch.delta_b_minus_a.is_finite() {
+                JsonValue::Float(self.welch.delta_b_minus_a)
+            } else {
+                JsonValue::Null
+            },
+        );
         wm.insert("t_statistic".into(), JsonValue::Float(self.welch.t_statistic));
         wm.insert("df".into(), JsonValue::Float(self.welch.degrees_of_freedom));
         wm.insert("p_value".into(), JsonValue::Float(self.welch.p_value));
@@ -172,10 +179,19 @@ impl ExperimentDiffReport {
             .first()
             .copied()
             .unwrap_or(self.paired_t.p_value);
+        let fmt_score = |s: &ExperimentSummary| {
+            if s.scored_count > 0 && s.mean_score.is_finite() {
+                format!("{:.4}", s.mean_score)
+            } else {
+                "N/A".to_string()
+            }
+        };
+        let mean_a_str = fmt_score(&self.exp_a);
+        let mean_b_str = fmt_score(&self.exp_b);
         format!(
             "=== Experiment Diff: {} vs {} (metric='{}', paired={}) ===\n\
-             {:<20} | mean_score={:.4} | pass_rate={:.1}% | pass^3={:.1}% | mean_cost=${:.4} | p95={:.1}ms | steps={:.1}\n\
-             {:<20} | mean_score={:.4} | pass_rate={:.1}% | pass^3={:.1}% | mean_cost=${:.4} | p95={:.1}ms | steps={:.1}\n\
+             {:<20} | mean_score={} | pass_rate={:.1}% | pass^3={:.1}% | mean_cost=${:.4} | p95={:.1}ms | steps={:.1}\n\
+             {:<20} | mean_score={} | pass_rate={:.1}% | pass^3={:.1}% | mean_cost=${:.4} | p95={:.1}ms | steps={:.1}\n\
              Score Delta (B - A): {:+.4}  95% Bootstrap CI: [{:+.4}, {:+.4}] (excludes_zero={})\n\
              Paired t-test:       t={:.3}, df={:.1}, p={:.5}, holm_p={:.5} (significant={})\n\
              Welch's t-test:      t={:.3}, df={:.1}, p={:.5} (significant={})\n\
@@ -186,14 +202,14 @@ impl ExperimentDiffReport {
             self.metric_name,
             self.paired_items,
             self.exp_a.experiment_id,
-            self.exp_a.mean_score,
+            mean_a_str,
             self.exp_a.pass_rate * 100.0,
             self.exp_a.pass_pow_3 * 100.0,
             self.exp_a.mean_cost_usd,
             self.exp_a.p95_latency_ms,
             self.exp_a.mean_steps,
             self.exp_b.experiment_id,
-            self.exp_b.mean_score,
+            mean_b_str,
             self.exp_b.pass_rate * 100.0,
             self.exp_b.pass_pow_3 * 100.0,
             self.exp_b.mean_cost_usd,
@@ -228,7 +244,14 @@ fn summary_to_json(s: &ExperimentSummary) -> JsonValue {
     m.insert("experiment_id".into(), JsonValue::String(s.experiment_id.clone()));
     m.insert("trace_count".into(), JsonValue::Int(s.trace_count as i64));
     m.insert("scored_count".into(), JsonValue::Int(s.scored_count as i64));
-    m.insert("mean_score".into(), JsonValue::Float(s.mean_score));
+    m.insert(
+        "mean_score".into(),
+        if s.scored_count > 0 && s.mean_score.is_finite() {
+            JsonValue::Float(s.mean_score)
+        } else {
+            JsonValue::Null
+        },
+    );
     m.insert("pass_rate".into(), JsonValue::Float(s.pass_rate));
     m.insert("pass_at_1".into(), JsonValue::Float(s.pass_at_1));
     m.insert("pass_pow_3".into(), JsonValue::Float(s.pass_pow_3));
@@ -299,7 +322,11 @@ pub fn summarize_experiment(exp_id: &str, items: &[TraceSummaryForEval]) -> Expe
         experiment_id: exp_id.to_string(),
         trace_count: items.len(),
         scored_count: scores.len(),
-        mean_score: mean(&scores),
+        mean_score: if scores.is_empty() {
+            f64::NAN
+        } else {
+            mean(&scores)
+        },
         pass_rate: if n > 0 { c as f64 / n as f64 } else { 0.0 },
         pass_at_1: item_pass_at_1,
         pass_pow_3: item_pass_pow_3,
@@ -529,10 +556,16 @@ pub fn diff_experiments(
 }
 
 /// Pareto-optimal experiments across (higher mean_score, lower mean_cost_usd, lower p95_latency_ms).
+/// Ungraded experiments (`scored_count == 0` or non-finite `mean_score`) are excluded so they
+/// neither join the Pareto frontier nor dominate graded runs.
 pub fn pareto_frontier(summaries: &[ExperimentSummary]) -> Vec<String> {
+    let scored: Vec<&ExperimentSummary> = summaries
+        .iter()
+        .filter(|s| s.scored_count > 0 && s.mean_score.is_finite())
+        .collect();
     let mut frontier = Vec::new();
-    for (i, a) in summaries.iter().enumerate() {
-        let dominated = summaries.iter().enumerate().any(|(j, b)| {
+    for (i, a) in scored.iter().enumerate() {
+        let dominated = scored.iter().enumerate().any(|(j, b)| {
             i != j
                 && b.mean_score >= a.mean_score
                 && b.mean_cost_usd <= a.mean_cost_usd

@@ -2464,10 +2464,12 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         thread::sleep(Duration::from_millis(25));
     };
 
-    // Warm `trace_tenant_cache` for `cached_tid` -> `us_co` ONLY on node 0 (leaving nodes 1 and 2
-    // cold!). Under level-2 replicated apply, `enforce_geo_residency_for_memory` must NOT consult
-    // `trace_tenant_cache`, so an untenanted memory referencing `cached_tid` must return 403 on
-    // EVERY replica (including node 0!) with zero divergence and zero follower halts.
+    // Warm `trace_tenant_cache` for `cached_tid` -> `us_co` ONLY on node 0, then purge the span
+    // from durable storage so `cached_tid` exists ONLY in node 0's uninvalidated in-memory
+    // `trace_tenant_cache` (leaving nodes 1 and 2 cold and all replicas' durable storage empty).
+    // Under level-2 replicated apply, leader stamping and `enforce_geo_residency_for_memory` must
+    // NEVER consult `trace_tenant_cache`, so an untenanted memory referencing `cached_tid` must
+    // return 403 regardless of which node is leader, with zero divergence and zero follower halts.
     let cached_tid = TraceId::new_random();
     dbs[0]
         .ingest_spans_lww(vec![make_lww_span(
@@ -2479,6 +2481,10 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
             false,
         )])
         .expect("warm node 0 trace_tenant_cache");
+    dbs[0].flush().expect("flush cache_only_node0");
+    dbs[0]
+        .purge_trace(&cached_tid)
+        .expect("purge cache_only_node0 so trace stays cache-only");
 
     let leader_group = nodes[leader_idx].shard_group(0).expect("leader shard 0");
     let propose_http_raw = |path: &str, body: &str| {

@@ -351,10 +351,95 @@ std::thread_local! {
         const { std::cell::Cell::new(0) };
     static CURRENT_RAFT_APPLY_OWNER_RESOLVED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static CURRENT_RAFT_APPLY_MCAP_SPEC_DECODE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static CURRENT_RAFT_APPLY_RESOLVED_TRACE_TENANTS: std::cell::RefCell<
+        Option<BTreeMap<TraceId, StampedTraceTenant>>,
+    > = const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     static CURRENT_RAFT_APPLY_ICEBERG_TABLE_UUID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Leader-resolved tenant attribution for a `TraceId`, stamped into a Multi-Raft log entry's
+/// envelope under [`RESOLVED_TRACE_TENANTS_ENVELOPE_KEY`] at apply level >=
+/// [`crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`].
+///
+/// Every replica reads only this stamped value during level-2 apply and never consults its local
+/// `trace_tenant_cache`, stateless-S3, or local segments, eliminating replica divergence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StampedTraceTenant {
+    Resolved(String),
+    Unresolved,
+    Contested,
+}
+
+impl StampedTraceTenant {
+    fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Resolved(tenant) => JsonValue::String(tenant.clone()),
+            Self::Unresolved => {
+                let mut m = BTreeMap::new();
+                m.insert("status".into(), JsonValue::String("unresolved".into()));
+                JsonValue::Object(m)
+            }
+            Self::Contested => {
+                let mut m = BTreeMap::new();
+                m.insert("status".into(), JsonValue::String("contested".into()));
+                JsonValue::Object(m)
+            }
+        }
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self> {
+        match v {
+            JsonValue::String(tenant) => Ok(Self::Resolved(tenant.clone())),
+            JsonValue::Null => Ok(Self::Unresolved),
+            JsonValue::Object(m) => match m.get("status").and_then(JsonValue::as_str) {
+                Some("unresolved") => Ok(Self::Unresolved),
+                Some("contested") => Ok(Self::Contested),
+                _ => Err(DbError::InvalidArgument(format!(
+                    "Multi-Raft entry has a malformed '{RESOLVED_TRACE_TENANTS_ENVELOPE_KEY}' status"
+                ))),
+            },
+            _ => Err(DbError::InvalidArgument(format!(
+                "Multi-Raft entry has a malformed '{RESOLVED_TRACE_TENANTS_ENVELOPE_KEY}' value"
+            ))),
+        }
+    }
+}
+
+/// Return the leader-stamped owning tenant for `trace_id` from the Multi-Raft log entry
+/// currently being applied on this thread, or `None` if stamped `Unresolved`/`Contested` or
+/// absent from the envelope.
+pub(crate) fn current_raft_apply_resolved_trace_tenant(trace_id: &TraceId) -> Option<String> {
+    current_raft_apply_entry()?;
+    CURRENT_RAFT_APPLY_RESOLVED_TRACE_TENANTS.with(|cell| {
+        cell.borrow().as_ref().and_then(|map| match map.get(trace_id) {
+            Some(StampedTraceTenant::Resolved(tenant)) => Some(tenant.clone()),
+            Some(StampedTraceTenant::Unresolved | StampedTraceTenant::Contested) | None => None,
+        })
+    })
+}
+
+/// Restores the enclosing resolved-trace-tenants map on drop, including on early return or unwind.
+struct ScopedRaftApplyResolvedTraceTenants {
+    prev: Option<BTreeMap<TraceId, StampedTraceTenant>>,
+}
+
+impl ScopedRaftApplyResolvedTraceTenants {
+    fn enter(map: Option<BTreeMap<TraceId, StampedTraceTenant>>) -> Self {
+        let prev = CURRENT_RAFT_APPLY_RESOLVED_TRACE_TENANTS.with(|c| c.replace(map));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRaftApplyResolvedTraceTenants {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CURRENT_RAFT_APPLY_RESOLVED_TRACE_TENANTS.with(|c| c.replace(prev));
+    }
 }
 
 /// Return the leader-chosen compaction cutoff (Unix nanoseconds) of the `execute_ddl_at` or
@@ -468,6 +553,34 @@ fn is_iceberg_drop_table_http_write(method: &str, path: &str) -> bool {
     )
 }
 
+/// `true` while this thread applies a Multi-Raft log entry whose envelope carries
+/// [`MCAP_SPEC_DECODE_ENVELOPE_KEY`]: the shard leader checked [`MCAP_SPEC_DECODE_CAPABILITY`]
+/// before proposing an MCAP upload that uses official spec `DataEnd` (`0x0F`) or linked-block
+/// LZ4 (`B.Indep = 0`). The flag comes from the entry alone, so every replica applies the entry
+/// under the same MCAP decoder rules, and an unstamped entry from a leader on an earlier release
+/// keeps legacy level-1 MCAP decoding.
+pub(crate) fn current_raft_apply_mcap_spec_decode() -> bool {
+    current_raft_apply_entry().is_some()
+        && CURRENT_RAFT_APPLY_MCAP_SPEC_DECODE.with(|c| c.get())
+}
+
+/// Restores the enclosing MCAP spec-decode flag on drop, including on early return or unwind.
+struct ScopedRaftApplyMcapSpecDecode {
+    prev: bool,
+}
+
+impl ScopedRaftApplyMcapSpecDecode {
+    fn enter(enabled: bool) -> Self {
+        let prev = CURRENT_RAFT_APPLY_MCAP_SPEC_DECODE.with(|c| c.replace(enabled));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRaftApplyMcapSpecDecode {
+    fn drop(&mut self) {
+        CURRENT_RAFT_APPLY_MCAP_SPEC_DECODE.with(|c| c.set(self.prev));
+    }
+}
 /// Apply semantics level stamped on the Raft log entry being applied on this thread (see
 /// [`MULTI_RAFT_SEMANTICS_LEVEL`]). Outside Multi-Raft apply, and for every entry without a
 /// stamp, it is 0. Code that changes how an entry applies at level `L` checks
@@ -1886,10 +1999,32 @@ const RESOLVED_OWNER_ENVELOPE_KEY: &str = "resolved_owner";
 /// records the exact same `table-uuid`.
 const ICEBERG_TABLE_UUID_ENVELOPE_KEY: &str = "iceberg_table_uuid";
 
+/// Capability, advertised like [`STRICT_WRITE_VALUES_CAPABILITY`], of a build that decodes MCAP
+/// uploads carrying official spec `DataEnd` (`0x0F`) or linked-block LZ4 (`B.Indep = 0`) when
+/// marked by the leader in the log envelope ([`MCAP_SPEC_DECODE_ENVELOPE_KEY`]). An earlier
+/// build fails those uploads with HTTP 500 and halts apply. Until every peer has advertised it in
+/// a confirmed reply (`all_peers_advertise_locked`), the leader refuses spec MCAP uploads
+/// retryably before the Raft log.
+pub const MCAP_SPEC_DECODE_CAPABILITY: &str = "mcap_spec_decode";
+
+/// Log envelope key, next to `purge_floor_ns`, with which a shard leader on this release marks an
+/// `apply_local_http_write` MCAP upload entry after [`MCAP_SPEC_DECODE_CAPABILITY`] passed. Only
+/// the leader writes the envelope: `MultiRaftCmd::from_json` never reads this key, and a leader
+/// on an earlier release never writes it. See [`current_raft_apply_mcap_spec_decode`].
+const MCAP_SPEC_DECODE_ENVELOPE_KEY: &str = "mcap_spec_decode";
+
+/// Log envelope key, next to `purge_floor_ns`, with which a shard leader stamps trace-tenant
+/// resolutions (`trace_id_hex -> tenant | {"status":"unresolved"} | {"status":"contested"}`) for
+/// entries proposed at apply level >= [`crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`].
+/// Only the leader writes the envelope: `MultiRaftCmd::from_json` never reads this key. At level 2,
+/// replicated apply reads only these stamped values and never consults node-local caches or storage.
+const RESOLVED_TRACE_TENANTS_ENVELOPE_KEY: &str = "resolved_trace_tenants";
+
 /// Complete set of `MultiRaftCmd` ops supported by this build, plus the capabilities
 /// [`ERASURE_HALT_CAPABILITY`], [`MEDIA_IMAGE_OWNER_CAPABILITY`], [`EDGE_SYNC_OWNER_CAPABILITY`],
-/// [`SEMANTICS_LEVEL_CAPABILITY`], [`SNAPSHOT_FORMAT_V3_CAPABILITY`] and
-/// [`STRICT_WRITE_VALUES_CAPABILITY`], which are not commands.
+/// [`MCAP_SPEC_DECODE_CAPABILITY`], [`SEMANTICS_LEVEL_CAPABILITY`],
+/// [`SNAPSHOT_FORMAT_V3_CAPABILITY`] and [`STRICT_WRITE_VALUES_CAPABILITY`], which are not
+/// commands.
 pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     "ingest_span_batch",
     "ingest_score_batch",
@@ -1907,6 +2042,7 @@ pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     ERASURE_HALT_CAPABILITY,
     MEDIA_IMAGE_OWNER_CAPABILITY,
     EDGE_SYNC_OWNER_CAPABILITY,
+    MCAP_SPEC_DECODE_CAPABILITY,
     SEMANTICS_LEVEL_CAPABILITY,
     SNAPSHOT_FORMAT_V3_CAPABILITY,
     STRICT_WRITE_VALUES_CAPABILITY,
@@ -2226,12 +2362,14 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
 /// proposed command, `execute_ddl_at` included), always writes the apply level key; the other
 /// keys mark entries that apply differently. Release 1.12.0 writes none of them: its entries
 /// hold the command's own fields and, for commands that can purge, `purge_floor_ns`.
-const POST_1_12_0_ENVELOPE_KEYS: [&str; 5] = [
+const POST_1_12_0_ENVELOPE_KEYS: [&str; 7] = [
     crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY,
     SEMANTICS_LEVEL_ENVELOPE_KEY,
     STRICT_WRITE_VALUES_LOG_KEY,
     RESOLVED_OWNER_ENVELOPE_KEY,
     ICEBERG_TABLE_UUID_ENVELOPE_KEY,
+    MCAP_SPEC_DECODE_ENVELOPE_KEY,
+    RESOLVED_TRACE_TENANTS_ENVELOPE_KEY,
 ];
 
 /// What the top level of a Raft log command shows, read without decoding the command
@@ -3227,7 +3365,7 @@ impl MultiRaftCmd {
     // The envelope also carries the apply level the leader proposed the entry under
     // (`crate::cluster::apply_level`); builds that predate apply levels ignore the key.
     fn to_log_bytes(&self, apply_level: u32) -> Vec<u8> {
-        self.to_log_bytes_issued(apply_level, None, false, false, false)
+        self.to_log_bytes_issued(apply_level, None, LogEnvelopeFlags::default())
     }
 
     /// Test helper: the envelope a leader on this build writes at
@@ -3239,53 +3377,35 @@ impl MultiRaftCmd {
         self.to_log_bytes_issued(
             crate::cluster::apply_level::APPLY_LEVEL_MIN,
             None,
-            false,
-            strict_write_values,
-            owner_resolved,
+            LogEnvelopeFlags {
+                strict_write_values,
+                owner_resolved,
+                ..LogEnvelopeFlags::default()
+            },
         )
     }
 
     // Same envelope as `to_log_bytes`, plus `issued_by`: who issued a role-less command, next to
     // `purge_floor_ns` and the apply level. `from_json` reads fields by name, so this build and
     // earlier ones decode and apply the entry exactly as without the `issued_by` key.
-    // `stamped_compaction` writes the stamped op name instead of the legacy one, so the
+    // `flags.stamped_compaction` writes the stamped op name instead of the legacy one, so the
     // floor is also the TTL cutoff of the compaction the entry runs.
-    // `strict_write_values` is set only when every peer advertises
+    // `flags.strict_write_values` is set only when every peer advertises
     // `STRICT_WRITE_VALUES_CAPABILITY`, so every replica applies the stamped entry the same way.
-    // `owner_resolved` adds `RESOLVED_OWNER_ENVELOPE_KEY` to an `apply_local_http_write` entry;
-    // only the shard leader sets it, from its own decision in `propose`.
+    // `flags.owner_resolved` adds `RESOLVED_OWNER_ENVELOPE_KEY` to an `apply_local_http_write`
+    // entry; `flags.mcap_spec_decode` adds `MCAP_SPEC_DECODE_ENVELOPE_KEY`; only the shard leader
+    // sets them, from its own decisions in `propose`.
     fn to_log_bytes_issued(
         &self,
         apply_level: u32,
         issuer: Option<&ProposalIssuer>,
-        stamped_compaction: bool,
-        strict_write_values: bool,
-        owner_resolved: bool,
-    ) -> Vec<u8> {
-        self.to_log_bytes_issued_with_iceberg_uuid(
-            apply_level,
-            issuer,
-            stamped_compaction,
-            strict_write_values,
-            owner_resolved,
-            None,
-        )
-    }
-
-    fn to_log_bytes_issued_with_iceberg_uuid(
-        &self,
-        apply_level: u32,
-        issuer: Option<&ProposalIssuer>,
-        stamped_compaction: bool,
-        strict_write_values: bool,
-        owner_resolved: bool,
-        iceberg_table_uuid: Option<&str>,
+        flags: LogEnvelopeFlags,
     ) -> Vec<u8> {
         let mut value = self.to_json();
         if let JsonValue::Object(fields) = &mut value {
             if self.can_purge() {
                 fields.insert("purge_floor_ns".into(), JsonValue::Int(now_unix_nanos() as i64));
-                if stamped_compaction && let Some(op) = self.stamped_compaction_op_name() {
+                if flags.stamped_compaction && let Some(op) = self.stamped_compaction_op_name() {
                     fields.insert("op".into(), JsonValue::String(op.into()));
                 }
             }
@@ -3296,18 +3416,39 @@ impl MultiRaftCmd {
             if let Some(issuer) = issuer {
                 fields.insert("issued_by".into(), issuer.to_json());
             }
-            if strict_write_values && self.runs_sql_writes() {
+            if flags.strict_write_values && self.runs_sql_writes() {
                 fields.insert(STRICT_WRITE_VALUES_LOG_KEY.into(), JsonValue::Bool(true));
             }
-            if owner_resolved && matches!(self, Self::ApplyLocalHttpWrite { .. }) {
+            if flags.owner_resolved && matches!(self, Self::ApplyLocalHttpWrite { .. }) {
                 fields.insert(RESOLVED_OWNER_ENVELOPE_KEY.into(), JsonValue::Bool(true));
             }
-            if let Some(uuid) = iceberg_table_uuid
+            if let Some(ref uuid) = flags.iceberg_table_uuid
                 && matches!(self, Self::ApplyLocalHttpWrite { .. })
             {
                 fields.insert(
                     ICEBERG_TABLE_UUID_ENVELOPE_KEY.into(),
-                    JsonValue::String(uuid.to_string()),
+                    JsonValue::String(uuid.clone()),
+                );
+            }
+            if flags.mcap_spec_decode && matches!(self, Self::ApplyLocalHttpWrite { .. }) {
+                fields.insert(MCAP_SPEC_DECODE_ENVELOPE_KEY.into(), JsonValue::Bool(true));
+            }
+            if let Some(ref resolved_tenants) = flags.resolved_trace_tenants
+                && !resolved_tenants.is_empty()
+                && matches!(
+                    self,
+                    Self::ExecuteDdl { .. }
+                        | Self::IngestScoreBatch { .. }
+                        | Self::ApplyLocalHttpWrite { .. }
+                )
+            {
+                let mut m = BTreeMap::new();
+                for (tid, status) in resolved_tenants {
+                    m.insert(tid.to_hex(), status.to_json());
+                }
+                fields.insert(
+                    RESOLVED_TRACE_TENANTS_ENVELOPE_KEY.into(),
+                    JsonValue::Object(m),
                 );
             }
         }
@@ -3415,6 +3556,8 @@ impl MultiRaftCmd {
         };
         let owner_resolved = matches!(cmd, Self::ApplyLocalHttpWrite { .. })
             && v.get(RESOLVED_OWNER_ENVELOPE_KEY).and_then(JsonValue::as_bool) == Some(true);
+        let mcap_spec_decode = matches!(cmd, Self::ApplyLocalHttpWrite { .. })
+            && v.get(MCAP_SPEC_DECODE_ENVELOPE_KEY).and_then(JsonValue::as_bool) == Some(true);
         let strict_write_values = cmd.runs_sql_writes()
             && v.get(STRICT_WRITE_VALUES_LOG_KEY).and_then(JsonValue::as_bool) == Some(true);
         let iceberg_table_uuid = if matches!(cmd, Self::ApplyLocalHttpWrite { .. }) {
@@ -3425,6 +3568,34 @@ impl MultiRaftCmd {
         } else {
             None
         };
+        let resolved_trace_tenants = match v.get(RESOLVED_TRACE_TENANTS_ENVELOPE_KEY) {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Object(obj))
+                if matches!(
+                    cmd,
+                    Self::ExecuteDdl { .. }
+                        | Self::IngestScoreBatch { .. }
+                        | Self::ApplyLocalHttpWrite { .. }
+                ) =>
+            {
+                let mut map = BTreeMap::new();
+                for (k, val) in obj {
+                    let tid = TraceId::from_hex(k).map_err(|_| {
+                        DbError::InvalidArgument(format!(
+                            "Multi-Raft entry has an invalid trace_id key '{k}' in '{RESOLVED_TRACE_TENANTS_ENVELOPE_KEY}'"
+                        ))
+                    })?;
+                    map.insert(tid, StampedTraceTenant::from_json(val)?);
+                }
+                Some(map)
+            }
+            Some(JsonValue::Object(_)) => None,
+            Some(_) => {
+                return Err(DbError::InvalidArgument(format!(
+                    "Multi-Raft entry has a malformed '{RESOLVED_TRACE_TENANTS_ENVELOPE_KEY}' value"
+                )));
+            }
+        };
         Ok((
             cmd,
             LogEnvelope {
@@ -3433,11 +3604,25 @@ impl MultiRaftCmd {
                 stamped_compaction,
                 semantics_level,
                 owner_resolved,
+                mcap_spec_decode,
                 strict_write_values,
                 iceberg_table_uuid,
+                resolved_trace_tenants,
             },
         ))
     }
+}
+
+/// Optional leader-written flags included in a Multi-Raft log entry's envelope by
+/// [`MultiRaftCmd::to_log_bytes_issued`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LogEnvelopeFlags {
+    stamped_compaction: bool,
+    strict_write_values: bool,
+    owner_resolved: bool,
+    mcap_spec_decode: bool,
+    iceberg_table_uuid: Option<String>,
+    resolved_trace_tenants: Option<BTreeMap<TraceId, StampedTraceTenant>>,
 }
 
 /// What a Multi-Raft log entry's envelope carries next to its command
@@ -3458,10 +3643,15 @@ struct LogEnvelope {
     /// Whether the leader marked an `apply_local_http_write` entry with
     /// [`RESOLVED_OWNER_ENVELOPE_KEY`].
     owner_resolved: bool,
+    /// Whether the leader marked an `apply_local_http_write` MCAP entry with
+    /// [`MCAP_SPEC_DECODE_ENVELOPE_KEY`].
+    mcap_spec_decode: bool,
     /// Whether the leader stamped an SQL entry with [`STRICT_WRITE_VALUES_LOG_KEY`].
     strict_write_values: bool,
     /// Optional leader-generated table UUID for an Iceberg REST `create_table` entry.
     iceberg_table_uuid: Option<String>,
+    /// Leader-resolved trace tenants stamped under [`RESOLVED_TRACE_TENANTS_ENVELOPE_KEY`].
+    resolved_trace_tenants: Option<BTreeMap<TraceId, StampedTraceTenant>>,
 }
 
 /// Highest `epoch_fence` `new_term` (at most `MAX_RAFT_TERM`) among `entries`, read from each
@@ -9032,7 +9222,9 @@ impl ShardRaftGroup {
             }
 
             // Spans and scores replay after the purge, so the surviving spans of a partially
-            // deleted trace come back with the rest of the snapshot.
+            // deleted trace come back with the rest of the snapshot. Keep snapshot replay on the
+            // cache-only trace-tenant lookup path (no node-local storage fallback).
+            let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
             for &seq in &session.data_chunks {
                 let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                 if !part.spans.is_empty() {
@@ -9357,6 +9549,7 @@ impl ShardRaftGroup {
         apply_level: u32,
         snap_apply_level: u32,
     ) -> Result<(HashSet<TraceId>, HashSet<TraceId>)> {
+        let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
         // Reconcile STRICTLY within this shard's trace ownership (`owned_traces ∪ snap_all_traces`)
         // at exact `SpanLwwKey` granularity (tenant_scope + trace_id + span_id + raw_span_id) so:
         // - Partial-trace `DeleteByFilter` deletions NEVER resurrect on snapshot install (Audit #6),
@@ -10066,6 +10259,12 @@ impl ShardRaftGroup {
         // Iceberg table UUID stamped by the leader keeps every replica aligned on create.
         let _iceberg_table_uuid =
             ScopedRaftApplyIcebergTableUuid::enter(envelope.iceberg_table_uuid.clone());
+        // Spec MCAP (0x0F DataEnd / linked-block LZ4) at apply level 1 runs only for entries
+        // the leader marked after confirming every peer advertised MCAP_SPEC_DECODE_CAPABILITY.
+        let _mcap_spec_decode = ScopedRaftApplyMcapSpecDecode::enter(envelope.mcap_spec_decode);
+        // Level >= 2 geo-residency trace-tenant resolution reads only the leader-stamped map.
+        let _resolved_trace_tenants =
+            ScopedRaftApplyResolvedTraceTenants::enter(envelope.resolved_trace_tenants.clone());
         match self.apply_single_entry_inner(cmd, envelope, entry, is_locally_proposed) {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
@@ -12365,6 +12564,19 @@ impl ShardRaftGroup {
         let mut image_owner = false;
         // Whether the command is an edge-sync push whose chunks have an owner; checked the same way.
         let mut edge_owner = false;
+        // Whether the command is an MCAP upload that requires official spec DataEnd (0x0F) or
+        // linked-block LZ4 (B.Indep=0) decoding; checked against peers' builds below.
+        let mut mcap_spec_decode = false;
+        // Trace IDs whose owning tenant may be needed by level-2 geo-residency gates at apply,
+        // resolved authoritatively on the leader before appending so apply is replica-deterministic.
+        let mut geo_trace_ids: HashSet<TraceId> = HashSet::new();
+        let mut geo_overlay_spans: Vec<Span> = Vec::new();
+        let mut geo_precheck_scores: Option<Vec<crate::model::eval::EvalScore>> = None;
+        let mut geo_precheck_http: Option<(HttpRequest, crate::engine::AuthenticatedPrincipal)> =
+            None;
+        let mut geo_precheck_branch_ops: Vec<crate::storage::branching::BranchPreviewOp> =
+            Vec::new();
+        let mut geo_precheck_branch_err: Option<DbError> = None;
         // A computed value for a `Vector(N)` column that only an apply-time check could verify.
         // The statement is refused below, under the runtime lock, when the entry will not be
         // stamped for strict value checks.
@@ -12479,6 +12691,22 @@ impl ShardRaftGroup {
                     &stmt,
                     dml_role.as_deref(),
                 )?;
+                let mut ddl_branch_ops = Vec::new();
+                let mut ddl_sim_prepared = HashMap::new();
+                if let Err(e) = self.db.extract_branch_ops_from_statement(
+                    &stmt,
+                    caller_role.as_deref(),
+                    &mut ddl_sim_prepared,
+                    &mut ddl_branch_ops,
+                    0,
+                ) {
+                    geo_precheck_branch_err = Some(e);
+                } else if !ddl_branch_ops.is_empty() {
+                    let (btids, bspans) = self.db.extract_branch_ops_geo_trace_ids(&ddl_branch_ops);
+                    geo_trace_ids.extend(btids);
+                    geo_overlay_spans.extend(bspans);
+                    geo_precheck_branch_ops = ddl_branch_ops;
+                }
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
                 // (e.g. `ALTER TABLE ... UPDATE col = now()`).
@@ -12611,6 +12839,12 @@ impl ShardRaftGroup {
                     )?;
                     pre_check_apply_level = Some(score_level);
                 }
+                for sc in &scores {
+                    if self.db.score_needs_trace_tenant_geo_lookup(sc) {
+                        geo_trace_ids.insert(sc.trace_id);
+                    }
+                }
+                geo_precheck_scores = Some(scores);
             }
             MultiRaftCmd::InsertCustomRows {
                 table,
@@ -12800,6 +13034,21 @@ impl ShardRaftGroup {
                     })?;
                     pre_check_apply_level = Some(edge_level);
                 }
+                if method.eq_ignore_ascii_case("POST")
+                    && path.trim_end_matches('/') == "/api/v1/robotics/mcap"
+                {
+                    mcap_spec_decode =
+                        crate::server::routes::mcap_request_requires_spec_decode(&auth_req);
+                }
+                let (http_geo_tids, http_overlay_spans) =
+                    crate::server::routes::extract_replicated_http_geo_trace_ids(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    );
+                geo_trace_ids.extend(http_geo_tids);
+                geo_overlay_spans.extend(http_overlay_spans);
+                geo_precheck_http = Some((auth_req.clone(), verified.clone()));
                 // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
                 // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
                 // the Raft log, so disallowed writes are refused without entering the log while
@@ -13025,6 +13274,73 @@ impl ShardRaftGroup {
                 ));
             }
         }
+
+        // Resolve trace tenants authoritatively on the leader BEFORE acquiring `runtime` so lock
+        // ordering is respected and level-2 apply never consults node-local cache or storage.
+        // At apply level >= 2 with geo enforcement active, also pre-check deterministic
+        // geo-residency violations before appending to the Raft log.
+        let geo_enforcement_active = self.db.geo_residency_enforcement_active();
+        let mut ran_level2_geo_trace_resolution = false;
+        let mut ran_level2_geo_precheck = false;
+        let resolved_trace_tenants = if !geo_trace_ids.is_empty() || geo_enforcement_active {
+            let effective_level = self
+                .runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .effective_apply_level();
+            if effective_level >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
+            {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                let stamped = if !geo_trace_ids.is_empty() {
+                    let res = if geo_enforcement_active {
+                        Some(self.db.resolve_trace_tenants_authoritative_with_spans(
+                            &geo_trace_ids,
+                            &geo_overlay_spans,
+                        )?)
+                    } else {
+                        self.db
+                            .resolve_trace_tenants_authoritative_with_spans(
+                                &geo_trace_ids,
+                                &geo_overlay_spans,
+                            )
+                            .ok()
+                    };
+                    ran_level2_geo_trace_resolution = true;
+                    res
+                } else {
+                    None
+                };
+                if geo_enforcement_active {
+                    if let Some(ref scores) = geo_precheck_scores {
+                        self.db
+                            .enforce_geo_residency_for_scores_with_stamped(scores, stamped.as_ref())?;
+                    }
+                    if let Some(err) = geo_precheck_branch_err.take() {
+                        return Err(err);
+                    }
+                    if !geo_precheck_branch_ops.is_empty() {
+                        self.db.precheck_branch_ops_geo_with_stamped(
+                            &geo_precheck_branch_ops,
+                            stamped.as_ref(),
+                        )?;
+                    }
+                    if let Some((ref http_req, ref http_principal)) = geo_precheck_http {
+                        crate::server::routes::precheck_replicated_http_geo_residency(
+                            &self.db,
+                            http_req,
+                            http_principal,
+                            stamped.as_ref(),
+                        )?;
+                    }
+                    ran_level2_geo_precheck = true;
+                }
+                stamped
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         run_before_append_test_hook();
 
@@ -13270,6 +13586,18 @@ impl ShardRaftGroup {
                     self.shard_id
                 )));
             }
+            // An older build cannot decode spec 0x0F DataEnd or linked-block LZ4 (B.Indep=0)
+            // MCAP uploads and halts apply with HTTP 500. Pause such uploads retryably until every
+            // peer has confirmed MCAP_SPEC_DECODE_CAPABILITY (matching strict_write_values so an
+            // unreached or restarted peer on an earlier release cannot receive a stamped entry).
+            if mcap_spec_decode
+                && !Self::all_peers_advertise_locked(&rt, MCAP_SPEC_DECODE_CAPABILITY)
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {} spec MCAP uploads (0x0F DataEnd or linked-block LZ4) are paused during a rolling upgrade until every peer advertises '{MCAP_SPEC_DECODE_CAPABILITY}'; retry after every replica runs this release",
+                    self.shard_id
+                )));
+            }
             let cur_term = rt.node.current_term;
             if let Some(ft) = expected_fencing_term
                 && ft < cur_term
@@ -13382,6 +13710,20 @@ impl ShardRaftGroup {
             // stamped compaction op. Also mark the owner the leader resolved, after its capability
             // check passed above. An owned entry keeps the strict value stamp like any other entry.
             let stamp_level = rt.effective_apply_level();
+            if stamp_level >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
+                && ((!geo_trace_ids.is_empty() && !ran_level2_geo_trace_resolution)
+                    || (geo_enforcement_active
+                        && !ran_level2_geo_precheck
+                        && (geo_precheck_scores.is_some()
+                            || geo_precheck_http.is_some()
+                            || !geo_precheck_branch_ops.is_empty()
+                            || geo_precheck_branch_err.is_some())))
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {} advanced to apply level {stamp_level} while resolving geo trace tenants; retry proposal",
+                    self.shard_id
+                )));
+            }
             if let Some(checked_level) = geo_pre_checked_level
                 && checked_level < stamp_level
             {
@@ -13426,13 +13768,23 @@ impl ShardRaftGroup {
             } else {
                 None
             };
-            let cmd_bytes = stamped.to_log_bytes_issued_with_iceberg_uuid(
+            let cmd_bytes = stamped.to_log_bytes_issued(
                 stamp_level,
                 issuer,
-                stamped_compaction,
-                strict_write_values,
-                image_owner || edge_owner,
-                iceberg_table_uuid.as_deref(),
+                LogEnvelopeFlags {
+                    stamped_compaction,
+                    strict_write_values,
+                    owner_resolved: image_owner || edge_owner,
+                    mcap_spec_decode,
+                    iceberg_table_uuid,
+                    resolved_trace_tenants: if stamp_level
+                        >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
+                    {
+                        resolved_trace_tenants
+                    } else {
+                        None
+                    },
+                },
             );
             let encoded_est = APPEND_ENTRIES_ENVELOPE_OVERHEAD_BYTES
                 .saturating_add(estimate_append_entry_encoded_bytes(cmd_bytes.len()));
@@ -42920,6 +43272,112 @@ mod tests {
         Ok(())
     }
 
+
+    /// A leader proposes and stamps a spec MCAP upload (`0x0F` `DataEnd` or linked-block LZ4)
+    /// only once every peer has confirmed `MCAP_SPEC_DECODE_CAPABILITY`. Unknown, older, or
+    /// unconfirmed peers pause the upload retryably (`ResourceExhausted`) before the Raft log.
+    #[test]
+    fn leader_pauses_spec_mcap_until_every_peer_advertises_capability() -> Result<()> {
+        use crate::ingest::mcap::{
+            McapCompression, McapHeader, McapMessage, McapWriteOptions, McapWriter,
+        };
+        let dir = temp_dir("mcap_spec_decode_gate");
+        let group = purge_test_group(&dir)?;
+        group.trigger_election()?;
+        group.apply_committed()?;
+        let mut w = McapWriter::new(
+            McapHeader::default(),
+            McapWriteOptions {
+                compression: McapCompression::None,
+                use_chunks: false,
+                chunk_target_bytes: 1024,
+            },
+        );
+        let sid = w.add_schema("s", "raw", b"")?;
+        let cid = w.add_channel(sid, "/t", "raw", BTreeMap::new())?;
+        w.write_message(&McapMessage {
+            channel_id: cid,
+            sequence: 0,
+            log_time: 100,
+            publish_time: 100,
+            data: b"ok".to_vec(),
+        })?;
+        let spec_mcap = w.finish()?;
+        let make_cmd = || {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/x-mcap".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(&spec_mcap),
+                headers,
+                auth_token: None,
+                principal: None,
+            }
+        };
+        let assert_mcap_gate_refusal = |res: Result<std::result::Result<(u64, u64, usize), NotLeader>>,
+                                        label: &str| {
+            match res {
+                Err(DbError::ResourceExhausted(msg)) => assert!(
+                    msg.contains(MCAP_SPEC_DECODE_CAPABILITY),
+                    "{label}: expected {MCAP_SPEC_DECODE_CAPABILITY} gate refusal, got: {msg}"
+                ),
+                other => panic!("{label}: expected ResourceExhausted, got: {other:?}"),
+            }
+        };
+
+        group.runtime.lock().unwrap().node.peers = vec![2, 3];
+        // Quorum supports apply_local_http_write (node 1 + peer 2), while peer 3 is unknown.
+        group.record_peer_ops(2, Some(all_ops()));
+        assert_mcap_gate_refusal(
+            group.propose_cmd_local(make_cmd(), None),
+            "peer 3 unknown",
+        );
+        // Peer 3 runs an earlier build that supports apply_local_http_write without mcap_spec_decode.
+        let ops_without_mcap: Vec<String> = all_ops()
+            .into_iter()
+            .filter(|op| op != MCAP_SPEC_DECODE_CAPABILITY)
+            .collect();
+        group.record_peer_ops(3, Some(ops_without_mcap));
+        assert_mcap_gate_refusal(
+            group.propose_cmd_local(make_cmd(), None),
+            "peer 3 lacks mcap_spec_decode",
+        );
+        // Peer 3 advertised mcap_spec_decode, then had a failed RPC leaving caps unconfirmed.
+        group.record_peer_ops(3, Some(all_ops()));
+        group.unconfirm_peer_snapshot_caps(3);
+        assert_mcap_gate_refusal(
+            group.propose_cmd_local(make_cmd(), None),
+            "peer 3 unconfirmed after failed RPC",
+        );
+        // Peer 3 re-confirms -> proposal succeeds and carries the mcap_spec_decode envelope stamp.
+        group.record_peer_ops(3, Some(all_ops()));
+        let (idx, _, _) = group
+            .propose_cmd_local(make_cmd(), None)?
+            .expect("leader must accept once every peer advertises mcap_spec_decode");
+        let raw = group
+            .runtime
+            .lock()
+            .unwrap()
+            .node
+            .log
+            .iter()
+            .find(|e| e.index == idx)
+            .expect("appended log entry")
+            .command
+            .clone();
+        let (_, env) = MultiRaftCmd::decode_log_entry(&raw)?;
+        assert!(
+            env.mcap_spec_decode,
+            "committed spec MCAP entry must carry mcap_spec_decode envelope stamp"
+        );
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// Coordinator SQL and Multi-Raft migrations are logged as `ApplyLocalHttpWrite` entries. A
     /// stamped one is refused at apply on a follower like a stamped `ExecuteDdl`: the replica
     /// records the HTTP 400 answer, records no apply error, does not halt and writes nothing. The
@@ -50897,11 +51355,27 @@ mod routed_replication_tests {
                 ADOPT_APPLY_LEVEL_OP,
             ),
             (
-                compaction.to_log_bytes_issued(level, None, true, false, false),
+                compaction.to_log_bytes_issued(
+                    level,
+                    None,
+                    LogEnvelopeFlags {
+                        stamped_compaction: true,
+                        ..LogEnvelopeFlags::default()
+                    },
+                ),
                 EXECUTE_DDL_AT_OP,
             ),
             (
-                http_write_cmd().to_log_bytes_issued(level, None, false, true, true),
+                http_write_cmd().to_log_bytes_issued(
+                    level,
+                    None,
+                    LogEnvelopeFlags {
+                        strict_write_values: true,
+                        owner_resolved: true,
+                        mcap_spec_decode: true,
+                        ..LogEnvelopeFlags::default()
+                    },
+                ),
                 "apply_local_http_write",
             ),
         ] {
@@ -52617,6 +53091,232 @@ mod routed_replication_tests {
 
         node.set_partitioned(false);
         node.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolved_trace_tenants_envelope_roundtrip_and_apply_ignores_local_cache() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+
+        let tid_ok = TraceId::new_random();
+        let tid_unres = TraceId::new_random();
+        let tid_cont = TraceId::new_random();
+        let mut map = BTreeMap::new();
+        map.insert(tid_ok, StampedTraceTenant::Resolved("eu-corp".into()));
+        map.insert(tid_unres, StampedTraceTenant::Unresolved);
+        map.insert(tid_cont, StampedTraceTenant::Contested);
+
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                format!(
+                    r#"{{"memory_id":"m_ok","content":"hi","source_trace_id":"{}"}}"#,
+                    tid_ok.to_hex()
+                )
+                .as_bytes(),
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: vec!["*".into()],
+                unscoped_single_tenant: false,
+                auth_method: "test".into(),
+            }),
+        };
+        let bytes = cmd.to_log_bytes_issued(
+            crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+            None,
+            LogEnvelopeFlags {
+                resolved_trace_tenants: Some(map.clone()),
+                ..LogEnvelopeFlags::default()
+            },
+        );
+        let head = log_command_head(&bytes).expect("log_command_head");
+        assert!(head.post_1_12_0_envelope);
+        assert_eq!(
+            head.apply_level,
+            crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
+        );
+        let (_, env) = MultiRaftCmd::decode_log_entry(&bytes).expect("decode_log_entry");
+        assert_eq!(env.resolved_trace_tenants, Some(map));
+
+        // Malformed `resolved_trace_tenants` must fail decode cleanly (halt apply).
+        let bad_bytes = br#"{"op":"apply_local_http_write","apply_level":2,"method":"POST","path":"/api/v1/memories","query":"","body_b64":"","headers":{},"resolved_trace_tenants":{"not_a_trace":"eu-corp"}}"#;
+        assert!(MultiRaftCmd::decode_log_entry(bad_bytes).is_err());
+        let bad_status = format!(
+            r#"{{"op":"apply_local_http_write","apply_level":2,"method":"POST","path":"/api/v1/memories","query":"","body_b64":"","headers":{{}},"resolved_trace_tenants":{{"{}":{{"status":"bogus"}}}}}}"#,
+            tid_ok.to_hex()
+        );
+        assert!(MultiRaftCmd::decode_log_entry(bad_status.as_bytes()).is_err());
+
+        // Follower DB has ZERO spans for `tid_ok`, but HAS local EU spans (and warm cache!) for
+        // `tid_unres` and `tid_cont`. Applying level-2 entries must follow ONLY the leader stamp!
+        let dir = temp_dir("resolved_trace_tenants_follower");
+        let mut cfg = DbConfig::new(dir.join("db")).with_geo_default_deny_unregistered(true);
+        cfg.region_id = Some("eu-west-1".into());
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        let eu = RegionId::new("eu-west-1").unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+        )
+        .unwrap();
+        for tid in [tid_unres, tid_cont] {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
+            db.ingest_spans(vec![Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "local_warm".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now_unix_nanos(),
+                end_ns: now_unix_nanos() + 1_000,
+                attributes: attrs,
+                ..Span::default()
+            }])
+            .unwrap();
+        }
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            Arc::clone(&db),
+        ))
+        .unwrap();
+
+        // 1. Follower applies `tid_ok` memory (stamped Resolved("eu-corp")) even with ZERO spans!
+        let entry_ok = RaftLogEntry {
+            term: 1,
+            index: 1,
+            command: bytes,
+        };
+        let out_ok = group
+            .apply_single_entry(&entry_ok, false)
+            .expect("stamped Resolved memory must apply on follower without local spans");
+        assert_eq!(out_ok.http_response.as_ref().map(|r| r.0), Some(201));
+
+        // 2. Follower applies `tid_unres` and `tid_cont` scores/memories/RL signals stamped
+        //    Unresolved/Contested: MUST fail with PermissionDenied (NOT write!) despite warm local
+        //    cache + local EU spans!
+        for (idx_off, (tid, status)) in [
+            (tid_unres, StampedTraceTenant::Unresolved),
+            (tid_cont, StampedTraceTenant::Contested),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut stamp = BTreeMap::new();
+            stamp.insert(tid, status);
+            let sc = EvalScore {
+                score_id: format!("sc_deny_{idx_off}"),
+                trace_id: tid,
+                span_id: None,
+                name: "acc".into(),
+                value_num: Some(0.5),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: "v1".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: now_unix_nanos(),
+                version_ns: now_unix_nanos(),
+            };
+            let sc_bytes = MultiRaftCmd::IngestScoreBatch {
+                fencing_term: 1,
+                scores_json: JsonValue::Array(vec![sc.to_json()]).to_canonical_string(),
+                caller_role: None,
+                tenant_scope: None,
+            }
+            .to_log_bytes_issued(
+                crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+                None,
+                LogEnvelopeFlags {
+                    resolved_trace_tenants: Some(stamp),
+                    ..LogEnvelopeFlags::default()
+                },
+            );
+            let entry_deny = RaftLogEntry {
+                term: 1,
+                index: 10 + idx_off as u64,
+                command: sc_bytes,
+            };
+            // Geo-residency policy is node-local config, so if a committed entry ever hits
+            // `geo_residency_violation` on a follower it MUST fail closed (halt) rather than
+            // silently skipping a committed write — AND it must NOT fall back to local cache to
+            // write the row!
+            let res = group.apply_single_entry(&entry_deny, false);
+            assert!(
+                matches!(res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+                "follower must fail closed on stamped Unresolved/Contested score despite warm local cache: {:?}",
+                res.err()
+            );
+        }
+
+        // 3. Follower directly applying a committed level-2 POST /api/v1/memories with NO
+        //    tenant/trace MUST ALSO fail closed (halt, not silently skip) and write ZERO rows!
+        let empty_mem_bytes = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"memory_id":"m_no_tenant","content":"denied"}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: vec!["*".into()],
+                unscoped_single_tenant: false,
+                auth_method: "test".into(),
+            }),
+        }
+        .to_log_bytes_issued(
+            crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+            None,
+            LogEnvelopeFlags::default(),
+        );
+        let empty_mem_res = group.apply_single_entry(
+            &RaftLogEntry {
+                term: 1,
+                index: 20,
+                command: empty_mem_bytes,
+            },
+            false,
+        );
+        assert!(
+            matches!(
+                empty_mem_res,
+                Err(DbError::Storage(ref m)) | Err(DbError::PermissionDenied(ref m))
+                    if m.contains("geo_residency_violation")
+            ),
+            "follower must fail closed on committed empty-tenant memory geo denial: {:?}",
+            empty_mem_res.err()
+        );
+
+        // Verify ONLY `m_ok` was written and ZERO denied scores or memories were written.
+        let mems = db.query("SELECT memory_id FROM memories").unwrap();
+        assert_eq!(mems.rows.len(), 1);
+        let scores = db.query("SELECT score_id FROM scores").unwrap();
+        assert_eq!(scores.rows.len(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -57393,6 +58093,160 @@ mod routed_replication_tests {
             meta_dir.join("v0.metadata.json").exists(),
             "level-1 purge must keep files for v1.12.0 parity"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn snapshot_install_and_direct_writes_do_not_pollute_level1_trace_tenant_cache() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+
+        let dir = temp_dir("snapshot_and_direct_trace_tenant_cache_parity");
+        let db_dir = dir.join("db");
+        let tid_eu = TraceId::new_random();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        let open_geo_db = |path: &std::path::Path| {
+            let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+            cfg.region_id = Some("eu-west-1".into());
+            TrajectDb::open(cfg).expect("open geo db")
+        };
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
+        let eu_span = Span {
+            trace_id: tid_eu,
+            span_id: SpanId::new_random(),
+            name: "eu_root".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_000,
+            end_ns: 2_000,
+            attributes: attrs,
+            ..Span::default()
+        };
+        let mk_score = |score_id: &str| EvalScore {
+            score_id: score_id.into(),
+            trace_id: tid_eu,
+            span_id: None,
+            name: "accuracy".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 3_000,
+            version_ns: 3_000,
+        };
+
+        // 1. Seed `eu_span` to disk and reopen so `trace_tenant_cache` is EMPTY.
+        {
+            let db = open_geo_db(&db_dir);
+            db.set_geo_residency_policy(
+                GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu.clone()]).unwrap(),
+            )
+            .unwrap();
+            db.ingest_spans(vec![eu_span.clone()]).unwrap();
+            db.flush().unwrap();
+        }
+
+        let db = Arc::new(open_geo_db(&db_dir));
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            7,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            Arc::clone(&db),
+        ))
+        .expect("open shard group");
+
+        // 2. Direct client write resolves `tid_eu` from durable storage on cache miss and succeeds,
+        //    WITHOUT writing into the shared `trace_tenant_cache`.
+        db.put_scores(vec![mk_score("sc_direct_ok")])
+            .expect("direct client write must resolve trace tenant from storage");
+
+        // 3. Level-1 Multi-Raft apply on the SAME `db` must still see a cache miss (exact dev
+        //    parity — direct write did NOT pollute `trace_tenant_cache`)!
+        let sc_l1 = mk_score("sc_l1_miss");
+        let l1_cmd = MultiRaftCmd::IngestScoreBatch {
+            fencing_term: 1,
+            scores_json: JsonValue::Array(vec![sc_l1.to_json()]).to_canonical_string(),
+            caller_role: None,
+            tenant_scope: None,
+        }
+        .to_log_bytes(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED);
+        let l1_res = group.apply_single_entry(
+            &RaftLogEntry {
+                term: 1,
+                index: 1,
+                command: l1_cmd,
+            },
+            false,
+        );
+        assert!(
+            matches!(l1_res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+            "level-1 apply must stay cache-only and not observe direct write storage lookup: {:?}",
+            l1_res.err()
+        );
+
+        // 4. BOTH legacy (`install_snapshot_into_db`) and streamed (`handle_install_snapshot_chunk`)
+        //    snapshot installs carrying ONLY an unscoped score for `tid_eu` (no span in snapshot)
+        //    must stay cache-only (never falling back to node-local storage)!
+        let score_json = mk_score("sc_snap_only").to_json().to_canonical_string();
+        for streamed in [false, true] {
+            let tag = if streamed {
+                SNAPSHOT_STREAM_CHUNK_TAG
+            } else {
+                SNAPSHOT_FORMAT_TAG
+            };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[],"scores":[{score_json}],"apply_level":1}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 2,
+                data,
+            };
+            let snap_res = group.handle_install_snapshot_chunk(&req, 0, total_len, true);
+            assert!(
+                matches!(snap_res, Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")),
+                "streamed={streamed}: snapshot install must stay cache-only and not fall back to local storage: {snap_res:?}"
+            );
+        }
+
+        // 5. A snapshot carrying BOTH the span and score succeeds because `import_stored_spans`
+        //    populates `trace_tenant_cache` identically to dev.
+        let span_json = eu_span.to_internal_json().to_canonical_string();
+        let data_with_span = format!(
+            r#"{{"format":"{SNAPSHOT_FORMAT_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":6,"fencing_term":2,"fencing_leader_id":1,"spans":[{span_json}],"scores":[{score_json}],"apply_level":1}}"#
+        )
+        .into_bytes();
+        let total_len = data_with_span.len();
+        let ok_resp = group
+            .handle_install_snapshot_chunk(
+                &InstallSnapshotReq {
+                    term: 2,
+                    leader_id: 1,
+                    last_included_index: 6,
+                    last_included_term: 2,
+                    data: data_with_span,
+                },
+                0,
+                total_len,
+                true,
+            )
+            .expect("snapshot with span + score must install cleanly");
+        assert!(ok_resp.success);
         let _ = fs::remove_dir_all(&dir);
     }
 

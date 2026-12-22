@@ -5128,6 +5128,19 @@ impl EvalLsmStore {
         )
     }
 
+    pub(crate) fn put_sensor_frame_with_marker(
+        &mut self,
+        frame: &SensorFrame,
+        nan_positional: bool,
+    ) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::SensorFrame,
+            &frame.lsm_key(),
+            frame.timestamp_ns,
+            frame.encode_bin_with_marker(nan_positional),
+        )
+    }
+
     pub fn all_sensor_frames(&self) -> Result<Vec<SensorFrame>> {
         let rows = self.scan_prefix(LsmNamespace::SensorFrame, "")?;
         rows.into_iter()

@@ -3784,6 +3784,7 @@ fn pre_check_memory_json_geo_residency(
     db: &TrajectDb,
     val: &JsonValue,
     principal: &AuthenticatedPrincipal,
+    stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
 ) -> crate::error::Result<()> {
     let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "memories") else {
         return Ok(());
@@ -3810,7 +3811,7 @@ fn pre_check_memory_json_geo_residency(
             return Ok(());
         }
     }
-    db.enforce_geo_residency_for_memory_with_cache(&mem, false)?;
+    db.enforce_geo_residency_for_memory_with_stamped(&mem, stamped)?;
     if let Some(old_id) = val.get("supersedes").and_then(|x| x.as_str())
         && let Ok(guard) = db.inner.read()
         && let Ok(Some(existing_old)) = guard.eval_lsm.get_memory(old_id)
@@ -3821,16 +3822,84 @@ fn pre_check_memory_json_geo_residency(
         {
             return Ok(());
         }
-        db.enforce_geo_residency_for_memory_with_cache(&existing_old, false)?;
+        db.enforce_geo_residency_for_memory_with_stamped(&existing_old, stamped)?;
     }
     Ok(())
 }
 
+fn extract_rl_signal_body_tenants(val: &JsonValue, principal: &AuthenticatedPrincipal) -> Vec<String> {
+    if !principal.is_superuser {
+        return Vec::new();
+    }
+    let mut ts = Vec::new();
+    let mut push_val = |v: &JsonValue| match v {
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if !t.is_empty() && !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                ts.push(t.to_string());
+            }
+        }
+        JsonValue::Int(i) => {
+            let t = i.to_string();
+            if !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                ts.push(t);
+            }
+        }
+        _ => {}
+    };
+    for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
+        if let Some(v) = val.get(key) {
+            push_val(v);
+        }
+    }
+    if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
+        for (k, v) in attrs {
+            let kl = k.trim().to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
+            ) {
+                push_val(v);
+            }
+        }
+    }
+    ts
+}
+
+fn resolve_rl_signal_explicit_tenant_l2(
+    preds: &[(String, String)],
+    principal: &AuthenticatedPrincipal,
+    body_tenants: Vec<String>,
+) -> Option<String> {
+    if principal.is_superuser {
+        body_tenants.into_iter().next()
+    } else {
+        ["tenant_id", "project_id", "org_id", "workspace_id"]
+            .iter()
+            .find_map(|k| {
+                preds
+                    .iter()
+                    .find(|(col, _)| col == k)
+                    .map(|(_, v)| v.clone())
+            })
+            .or_else(|| {
+                let scopes = extract_principal_tenant_scopes(principal, None);
+                if scopes.len() == 1 {
+                    scopes.into_iter().next()
+                } else {
+                    None
+                }
+            })
+    }
+}
+
 /// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
-/// apply level 2+. Structured routes use the same cache-free deterministic tenant extraction as
-/// level-2 replicated apply, while `/api/v1/edge/sync` push memories consult in-batch span hints
-/// and `trace_tenant_cache` matching `put_memory`, so disallowed writes are refused before
-/// entering the Raft log without weakening fail-closed follower halt semantics on policy drift.
+/// apply level 2+. Structured routes use cache-free deterministic tenant extraction matching
+/// level-2 replicated apply, while `/api/v1/edge/sync` push memories (along with `/api/v1/memories`,
+/// `/mcp` `trajectdb_store_memory`, and `/api/v1/rl/signals`) are pre-checked in
+/// `precheck_replicated_http_geo_residency` using leader-stamped `resolved_trace_tenants`, so
+/// disallowed writes are refused before entering the Raft log without weakening fail-closed
+/// follower halt semantics on policy drift.
 pub(crate) fn pre_check_local_http_write_geo_residency(
     db: &TrajectDb,
     method: &str,
@@ -4135,122 +4204,12 @@ pub(crate) fn pre_check_local_http_write_geo_residency(
                     return Ok(());
                 }
             }
-            let mut memories: Vec<MemoryRecord> = Vec::new();
-            if let Some(arr) = val.get("memories").and_then(|v| v.as_array()) {
-                if arr.len() > MAX_EDGE_SYNC_MEMORIES {
-                    return Ok(());
-                }
-                if !arr.is_empty()
-                    && !matches!(principal_can_access_memories_table(db, principal), Ok(true) if principal_can_write_table(db, principal, "memories"))
-                {
-                    return Ok(());
-                }
-                for item in arr {
-                    let norm = normalize_edge_sync_memory_json(item);
-                    let Ok(mem) = MemoryRecord::from_json(&norm) else {
-                        return Ok(());
-                    };
-                    memories.push(mem);
-                }
-                if validate_and_stamp_memory_rls(principal, &mut memories).is_err() {
-                    return Ok(());
-                }
-            }
             if !spans.is_empty() {
                 db.enforce_geo_residency_for_spans(&spans)?;
             }
-            if principal.is_admin && !memories.is_empty() {
-                db.enforce_geo_residency_for_edge_sync_memories(&memories, &spans)?;
-            }
-        }
-        "/api/v1/memories" => {
-            pre_check_memory_json_geo_residency(db, &val, principal)?;
-        }
-        "/mcp" => {
-            if principal.can_write
-                && val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
-                && let Some(params) = val.get("params")
-                && params.get("name").and_then(|v| v.as_str()) == Some("trajectdb_store_memory")
-            {
-                let args = params.get("arguments").cloned().unwrap_or(JsonValue::Null);
-                pre_check_memory_json_geo_residency(db, &args, principal)?;
-            }
-        }
-        "/api/v1/rl/signals" => {
-            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "rl_signals") else {
-                return Ok(());
-            };
-            if validate_raw_json_rls_fields(&val, &preds, "rl_signals").is_err() {
-                return Ok(());
-            }
-            if RlSignal::from_json(&val).is_err() {
-                return Ok(());
-            }
-            let body_tenants: Vec<String> = if principal.is_superuser {
-                let mut ts = Vec::new();
-                let mut push_val = |v: &JsonValue| match v {
-                    JsonValue::String(s) => {
-                        let t = s.trim();
-                        if !t.is_empty() && !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
-                            ts.push(t.to_string());
-                        }
-                    }
-                    JsonValue::Int(i) => {
-                        let t = i.to_string();
-                        if !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
-                            ts.push(t);
-                        }
-                    }
-                    _ => {}
-                };
-                for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
-                    if let Some(v) = val.get(key) {
-                        push_val(v);
-                    }
-                }
-                if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
-                    for (k, v) in attrs {
-                        let kl = k.trim().to_ascii_lowercase();
-                        if matches!(
-                            kl.as_str(),
-                            "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
-                        ) {
-                            push_val(v);
-                        }
-                    }
-                }
-                ts
-            } else {
-                Vec::new()
-            };
-            if body_tenants.len() > 1 {
-                db.enforce_geo_residency_for_tenants(&body_tenants)?;
-            }
-            let explicit_tenant = if principal.is_superuser {
-                body_tenants.into_iter().next()
-            } else {
-                ["tenant_id", "project_id", "org_id", "workspace_id"]
-                    .iter()
-                    .find_map(|k| {
-                        preds
-                            .iter()
-                            .find(|(col, _)| col == k)
-                            .map(|(_, v)| v.clone())
-                    })
-                    .or_else(|| {
-                        let scopes = extract_principal_tenant_scopes(principal, None);
-                        if scopes.len() == 1 {
-                            scopes.into_iter().next()
-                        } else {
-                            None
-                        }
-                    })
-            };
-            if let Some(tenant) = explicit_tenant {
-                db.enforce_geo_residency_for_tenants(&[tenant])?;
-            } else {
-                db.enforce_geo_residency_for_tenants(&[String::new()])?;
-            }
+            // `/api/v1/edge/sync` push memories, `/api/v1/memories`, `/mcp` `trajectdb_store_memory`,
+            // and `/api/v1/rl/signals` are pre-checked in `precheck_replicated_http_geo_residency`
+            // using the leader-stamped `resolved_trace_tenants` map.
         }
         _ => {}
     }
@@ -11042,6 +11001,818 @@ fn normalize_custom_table_datetime_int_cells(
     }
 }
 
+/// Decode ClickHouse HTTP `POST /` `INSERT INTO scores` rows (both `JSONEachRow` and `Native`,
+/// decompressing `Content-Encoding` when present and applying built-in score column extensions)
+/// for Multi-Raft leader trace-tenant stamping and geo-residency pre-checks.
+fn decode_clickhouse_http_score_rows(db: &TrajectDb, req: &HttpRequest) -> Option<Vec<JsonValue>> {
+    let body_cow: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(req.body.as_slice()),
+    };
+    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    let parsed = parse_clickhouse_http_insert(&q_param, body_cow.as_ref())?;
+    let (resolved, _) =
+        resolve_clickhouse_http_insert_target(db, &parsed.target, &parsed.table_name);
+    if resolved != Some(ClickHouseHttpInsertTarget::Scores) {
+        return None;
+    }
+    let mut rows_json = Vec::new();
+    match parsed.format {
+        ClickHouseHttpInsertFormat::JsonEachRow => {
+            let txt = std::str::from_utf8(parsed.payload_bytes).ok()?;
+            for line in txt.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(mut v) = json::parse(trimmed) {
+                    strip_spoofed_internal_raw_id_attrs(&mut v);
+                    rows_json.push(v);
+                }
+            }
+        }
+        ClickHouseHttpInsertFormat::Native => {
+            let (decoded_cols, mut decoded_rows) =
+                crate::server::clickhouse_tcp::decode_http_native_blocks(parsed.payload_bytes)
+                    .ok()?;
+            remap_native_rows_to_explicit_cols(
+                &decoded_cols,
+                &parsed.explicit_cols,
+                &mut decoded_rows,
+            );
+            for mut row_map in decoded_rows {
+                strip_spoofed_internal_raw_id_attrs_map(&mut row_map);
+                rows_json.push(JsonValue::Object(row_map));
+            }
+        }
+    }
+    apply_score_builtin_extensions(db, &mut rows_json);
+    Some(rows_json)
+}
+
+/// SQL dialect honored by `handle_query_impl` for a request: ClickHouse when the
+/// `x-trajectdb-sql-dialect` header says `clickhouse`, otherwise Standard.
+fn request_sql_dialect(req: &HttpRequest) -> crate::query::lexer::SqlDialect {
+    if req
+        .headers
+        .get("x-trajectdb-sql-dialect")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("clickhouse"))
+    {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    }
+}
+
+/// Build the exact SQL string that `handle_clickhouse_http` parses and executes for a ClickHouse
+/// HTTP `POST /` request: join `query` param + body, strip trailing `FORMAT`/`SETTINGS`, apply
+/// `qualify_create_table_with_database` + `replace_current_database_calls` when a non-default
+/// active database is selected (returning `None` if that database does not exist), and THEN run
+/// `substitute_clickhouse_params`.
+fn clickhouse_http_effective_sql(db: &TrajectDb, req: &HttpRequest) -> Option<String> {
+    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(&req.body),
+    };
+    let mut sql = parse_query_param(&req.query, "query").unwrap_or_default();
+    if parse_clickhouse_http_insert(&sql, &body).is_some() {
+        return None;
+    }
+    let trimmed = std::str::from_utf8(&body).ok()?.trim();
+    if !trimmed.is_empty() {
+        if !sql.is_empty() {
+            sql.push(' ');
+        }
+        sql.push_str(trimmed);
+    }
+    let (stripped, _) = strip_trailing_clickhouse_format(&sql);
+    let mut effective = stripped;
+    let (active_db, _) = resolve_clickhouse_http_database(req).ok()?;
+    if !active_db.eq_ignore_ascii_case("default") {
+        if !active_db.eq_ignore_ascii_case("system")
+            && !is_database_ddl_statement(&effective)
+            && !db
+                .list_databases()
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&active_db))
+        {
+            return None;
+        }
+        let qualified = qualify_create_table_with_database(&effective, &active_db);
+        effective = replace_current_database_calls(&qualified, &active_db, true);
+    }
+    let ch_params = extract_clickhouse_query_params(&req.query);
+    substitute_clickhouse_params(&effective, &ch_params).ok()
+}
+
+/// Extract ordered branch operations (`CREATE BRANCH`, `DROP BRANCH`, `MERGE BRANCH`, including
+/// via `EXECUTE <prepared>`) triggered by an HTTP request across REST `/api/v1/branches/merge`,
+/// MCP `manage_branch` / `trajectdb_query_sql` (Standard SQL), `/api/v1/query` (honoring
+/// `x-trajectdb-sql-dialect` and non-default `database()` rewrite),
+/// `/api/v1/admin/migrations/record` (skipping versions already recorded, reading `statements`
+/// array else `sql` string), `/api/v1/admin/migrations/rollback` (`inverse_sqls` array), and
+/// ClickHouse `POST /` (query-param + body SQL, non-default `database()` rewrite, and `param_*`
+/// substitution in `SqlDialect::ClickHouse`).
+fn extract_branch_ops_from_http(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<Vec<crate::storage::branching::BranchPreviewOp>> {
+    use crate::query::lexer::SqlDialect;
+    use crate::storage::branching::BranchPreviewOp;
+
+    let mut out = Vec::new();
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(out);
+    }
+    // ClickHouse `POST /` and non-default `/api/v1/query` paths (explicit non-default database,
+    // ClickHouse dialect, read-only, non-main branch, or rebalance-exclude filter) execute via
+    // `execute_sql_with_database_role_dialect_filter_ro_and_branch`, which maps superusers to
+    // `None`. Plain `POST /api/v1/query`, `handle_mcp_rpc`, and migration handlers pass
+    // `principal.resolved_role.as_deref()` directly.
+    let query_role = if principal.is_superuser {
+        None
+    } else {
+        principal.resolved_role.as_deref()
+    };
+    let raw_role = principal.resolved_role.as_deref();
+    let mut sim_prepared: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    match req.path.trim_end_matches('/') {
+        "/api/v1/branches/merge" => {
+            if let Ok(val) = parse_http_json_object_or_empty(req)
+                && let Ok(source) = json_req_str(&val, &["source", "source_branch"], "source")
+                && let Ok(target) = json_req_str(&val, &["target", "target_branch"], "target")
+                && let Ok(policy) = parse_merge_policy_json(&val)
+                && let Ok(req_tenant) = json_opt_tenant(&val)
+                && let Ok(eff_tenant) =
+                    resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
+            {
+                out.push(BranchPreviewOp::Merge {
+                    source: source.to_string(),
+                    target: target.to_string(),
+                    tenant_id: eff_tenant,
+                    policy,
+                });
+            }
+        }
+        "/mcp" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val.get("method").and_then(JsonValue::as_str) == Some("tools/call")
+                && let Some(params) = val.get("params")
+                && let Some(args) = params.get("arguments")
+            {
+                match params.get("name").and_then(JsonValue::as_str) {
+                    Some("manage_branch")
+                        if args
+                            .get("action")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|a| a.trim().eq_ignore_ascii_case("merge")) =>
+                    {
+                        if let Ok(source) =
+                            json_req_str(args, &["source", "source_branch"], "source")
+                            && let Ok(target) =
+                                json_req_str(args, &["target", "target_branch"], "target")
+                            && let Ok(policy) = parse_merge_policy_json(args)
+                            && let Ok(req_tenant) = json_opt_tenant(args)
+                            && let Ok(eff_tenant) = resolve_v190_tenant_required(
+                                db,
+                                principal,
+                                req_tenant.as_deref(),
+                            )
+                        {
+                            out.push(BranchPreviewOp::Merge {
+                                source: source.to_string(),
+                                target: target.to_string(),
+                                tenant_id: eff_tenant,
+                                policy,
+                            });
+                        }
+                    }
+                    Some("trajectdb_query_sql") => {
+                        // `handle_mcp_rpc` always executes `trajectdb_query_sql` in
+                        // `SqlDialect::Standard` with `principal.resolved_role.as_deref()`.
+                        if let Some(sql) = args
+                            .get("query")
+                            .or_else(|| args.get("sql"))
+                            .and_then(JsonValue::as_str)
+                            && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(
+                                sql,
+                                SqlDialect::Standard,
+                            )
+                        {
+                            db.extract_branch_ops_from_statement(
+                                &stmt,
+                                raw_role,
+                                &mut sim_prepared,
+                                &mut out,
+                                0,
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "/api/v1/query" => {
+            if let Ok(s) = std::str::from_utf8(&req.body) {
+                let parsed_json_opt = json::parse(s).ok();
+                let sql_opt = match parsed_json_opt {
+                    Some(ref v) => v
+                        .get("query")
+                        .or_else(|| v.get("sql"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string),
+                    None => Some(s.trim().to_string()),
+                };
+                if let Some(mut sql) = sql_opt
+                    && !sql.is_empty()
+                    && let Ok((active_db, has_explicit_db)) = resolve_clickhouse_http_database(req)
+                {
+                    let dialect = request_sql_dialect(req);
+                    let clickhouse_dialect = dialect == SqlDialect::ClickHouse;
+                    let scoped_db_some =
+                        has_explicit_db && !active_db.eq_ignore_ascii_case("default");
+                    let mut db_ok = true;
+                    if scoped_db_some {
+                        if !active_db.eq_ignore_ascii_case("system")
+                            && !is_database_ddl_statement(&sql)
+                            && !db
+                                .list_databases()
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(&active_db))
+                        {
+                            db_ok = false;
+                        } else {
+                            let qualified = qualify_create_table_with_database(&sql, &active_db);
+                            sql = replace_current_database_calls(
+                                &qualified,
+                                &active_db,
+                                clickhouse_dialect,
+                            );
+                        }
+                    }
+                    let branch_opt = resolve_request_branch_opt(req, parsed_json_opt.as_ref());
+                    let eff_branch_some = branch_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|b| !b.is_empty() && b != crate::storage::branching::MAIN_BRANCH);
+                    let exclude_migrated_some = req
+                        .headers
+                        .get("x-trajectdb-exclude-migrated-to")
+                        .and_then(|v| {
+                            crate::query::executor::RebalanceExcludeFilter::parse_header(v)
+                        })
+                        .is_some();
+                    let read_only = request_is_read_only(req);
+                    let effective_role = if read_only
+                        || eff_branch_some
+                        || clickhouse_dialect
+                        || exclude_migrated_some
+                        || scoped_db_some
+                    {
+                        query_role
+                    } else {
+                        raw_role
+                    };
+                    if db_ok
+                        && let Ok(stmt) =
+                            crate::query::parser::parse_query_with_dialect(&sql, dialect)
+                    {
+                        db.extract_branch_ops_from_statement(
+                            &stmt,
+                            effective_role,
+                            &mut sim_prepared,
+                            &mut out,
+                            0,
+                        )?;
+                    }
+                }
+            }
+        }
+        "/api/v1/admin/migrations/record" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Some(version) = val
+                    .get("version")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                && !matches!(db.migrations().get_applied(version), Ok(Some(_)))
+            {
+                let sqls: Vec<String> = if let Some(arr) =
+                    val.get("statements").and_then(JsonValue::as_array)
+                {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                } else if let Some(sql) = val.get("sql").and_then(JsonValue::as_str) {
+                    crate::storage::migrations::split_sql_statements(sql)
+                } else {
+                    Vec::new()
+                };
+                let mut parsed = Vec::with_capacity(sqls.len());
+                let mut all_ok = true;
+                for sql in &sqls {
+                    match crate::query::parser::parse_query_with_dialect(sql, SqlDialect::Standard)
+                    {
+                        Ok(stmt) => parsed.push(stmt),
+                        Err(_) => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok {
+                    for stmt in &parsed {
+                        db.extract_branch_ops_from_statement(
+                            stmt,
+                            raw_role,
+                            &mut sim_prepared,
+                            &mut out,
+                            0,
+                        )?;
+                    }
+                }
+            }
+        }
+        "/api/v1/admin/migrations/rollback" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val
+                    .get("version")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty())
+                && !val
+                    .get("clear_progress")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false)
+                && let Some(arr) = val.get("inverse_sqls").and_then(JsonValue::as_array)
+            {
+                let sqls: Vec<String> = arr
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let mut parsed = Vec::with_capacity(sqls.len());
+                let mut all_ok = true;
+                for sql in &sqls {
+                    match crate::query::parser::parse_query_with_dialect(sql, SqlDialect::Standard)
+                    {
+                        Ok(stmt) => parsed.push(stmt),
+                        Err(_) => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok {
+                    for stmt in &parsed {
+                        db.extract_branch_ops_from_statement(
+                            stmt,
+                            raw_role,
+                            &mut sim_prepared,
+                            &mut out,
+                            0,
+                        )?;
+                    }
+                }
+            }
+        }
+        "" => {
+            if let Some(effective) = clickhouse_http_effective_sql(db, req)
+                && let Ok(stmt) =
+                    crate::query::parser::parse_query_with_dialect(&effective, SqlDialect::ClickHouse)
+            {
+                db.extract_branch_ops_from_statement(
+                    &stmt,
+                    query_role,
+                    &mut sim_prepared,
+                    &mut out,
+                    0,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// Extract the set of `TraceId`s whose owning tenant may be needed by geo-residency write gates
+/// when applying a replicated HTTP write at apply level >= `LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`,
+/// along with any in-batch spans carried in the same request (for `POST /api/v1/edge/sync` and
+/// branch merges onto `main`).
+///
+/// The shard leader resolves these trace IDs authoritatively from storage at propose time and
+/// stamps the results into the Raft log envelope (`resolved_trace_tenants`), so level-2 apply
+/// never consults node-local caches or storage.
+pub(crate) fn extract_replicated_http_geo_trace_ids(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> (std::collections::HashSet<TraceId>, Vec<Span>) {
+    let mut tids = std::collections::HashSet::new();
+    let mut overlay_spans = Vec::new();
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return (tids, overlay_spans);
+    }
+    if let Ok(branch_ops) = extract_branch_ops_from_http(db, req, principal)
+        && !branch_ops.is_empty()
+    {
+        let (btids, bspans) = db.extract_branch_ops_geo_trace_ids(&branch_ops);
+        tids.extend(btids);
+        overlay_spans.extend(bspans);
+    }
+    let norm_path = req.path.trim_end_matches('/');
+    match norm_path {
+        "/api/v1/scores" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                let rows: Vec<&JsonValue> = if let Some(arr) = val.as_array() {
+                    arr.iter().collect()
+                } else if let Some(arr) = val.get("scores").and_then(JsonValue::as_array) {
+                    arr.iter().collect()
+                } else {
+                    vec![&val]
+                };
+                for row in rows {
+                    if let Ok(sc) = crate::model::eval::EvalScore::from_json(row)
+                        && db.score_needs_trace_tenant_geo_lookup(&sc)
+                    {
+                        tids.insert(sc.trace_id);
+                    }
+                }
+            }
+        }
+        "/api/v1/annotations" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Some(tid_s) = val.get("trace_id").and_then(JsonValue::as_str)
+                && let Ok(tid) = TraceId::parse_flexible(tid_s)
+            {
+                tids.insert(tid);
+            }
+        }
+        "/api/v1/rl/signals" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(sig) = crate::model::rl::RlSignal::from_json(&val)
+            {
+                let preds = resolve_ingest_rls_predicates(db, principal, "rl_signals")
+                    .unwrap_or_default();
+                let body_tenants = extract_rl_signal_body_tenants(&val, principal);
+                let explicit_tenant =
+                    resolve_rl_signal_explicit_tenant_l2(&preds, principal, body_tenants);
+                if explicit_tenant.is_none() {
+                    tids.insert(sig.trace_id);
+                }
+            }
+        }
+        "/api/v1/memories" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                if let Ok(mem) = MemoryRecord::from_json(&val)
+                    && db.memory_needs_trace_tenant_geo_lookup(&mem)
+                    && let Some(tid) = mem.source_trace_id
+                {
+                    tids.insert(tid);
+                }
+                if let Some(old_id) = val.get("supersedes").and_then(JsonValue::as_str)
+                    && let Ok(guard) = db.inner.read()
+                    && let Ok(Some(existing_old)) = guard.eval_lsm.get_memory(old_id)
+                    && db.memory_needs_trace_tenant_geo_lookup(&existing_old)
+                    && let Some(tid) = existing_old.source_trace_id
+                {
+                    tids.insert(tid);
+                }
+            }
+        }
+        "/mcp" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val.get("method").and_then(JsonValue::as_str) == Some("tools/call")
+                && let Some(params) = val.get("params")
+                && params.get("name").and_then(JsonValue::as_str) == Some("trajectdb_store_memory")
+                && let Some(args) = params.get("arguments")
+            {
+                if let Ok(mem) = MemoryRecord::from_json(args)
+                    && db.memory_needs_trace_tenant_geo_lookup(&mem)
+                    && let Some(tid) = mem.source_trace_id
+                {
+                    tids.insert(tid);
+                }
+                if let Some(old_id) = args.get("supersedes").and_then(JsonValue::as_str)
+                    && let Ok(guard) = db.inner.read()
+                    && let Ok(Some(existing_old)) = guard.eval_lsm.get_memory(old_id)
+                    && db.memory_needs_trace_tenant_geo_lookup(&existing_old)
+                    && let Some(tid) = existing_old.source_trace_id
+                {
+                    tids.insert(tid);
+                }
+            }
+        }
+        "/api/v1/media" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val
+                    .get("trace_id")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|t| !t.trim().is_empty())
+                && let Ok(asset) = MediaAsset::from_json(&val)
+                && db.media_needs_trace_tenant_geo_lookup(&asset.attributes, &asset.user_id)
+            {
+                tids.insert(asset.trace_id);
+            }
+        }
+        "/api/v1/media/image" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(Some(owner)) = resolve_raw_image_owner(&val, principal)
+                && let Some(tid) = owner.trace_id
+                && db.media_needs_trace_tenant_geo_lookup(&BTreeMap::new(), &owner.user_id)
+            {
+                tids.insert(tid);
+            }
+        }
+        "/api/v1/edge/sync" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val.get("mode").and_then(JsonValue::as_str) == Some("push")
+            {
+                if let Some(mems) = val.get("memories").and_then(JsonValue::as_array) {
+                    for item in mems {
+                        let norm = normalize_edge_sync_memory_json(item);
+                        if let Ok(mem) = MemoryRecord::from_json(&norm)
+                            && db.memory_needs_trace_tenant_geo_lookup(&mem)
+                            && let Some(tid) = mem.source_trace_id
+                        {
+                            tids.insert(tid);
+                        }
+                    }
+                }
+                if !tids.is_empty()
+                    && let Some(spans) = val.get("spans").and_then(JsonValue::as_array)
+                {
+                    for item in spans {
+                        let norm = normalize_edge_sync_span_json(item);
+                        if let Ok(sp) = Span::from_json(&norm) {
+                            overlay_spans.push(sp);
+                        }
+                    }
+                }
+            }
+        }
+        "" => {
+            if let Some(rows_json) = decode_clickhouse_http_score_rows(db, req) {
+                for row in &rows_json {
+                    if let Ok(sc) = crate::model::eval::EvalScore::from_json(row)
+                        && db.score_needs_trace_tenant_geo_lookup(&sc)
+                    {
+                        tids.insert(sc.trace_id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (tids, overlay_spans)
+}
+
+/// Leader propose-time geo-residency pre-check for replicated HTTP writes at apply level >= 2
+/// (`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`). Refuses deterministic geo-residency violations
+/// across every stamped HTTP route before appending to the Raft log so rejected writes return 403
+/// cleanly without entering the log or halting followers.
+pub(crate) fn precheck_replicated_http_geo_residency(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+) -> crate::error::Result<()> {
+    if !db.geo_residency_enforcement_active() || !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(());
+    }
+    let branch_ops = extract_branch_ops_from_http(db, req, principal)?;
+    if !branch_ops.is_empty() {
+        db.precheck_branch_ops_geo_with_stamped(&branch_ops, stamped)?;
+    }
+    let norm_path = req.path.trim_end_matches('/');
+    let precheck_score_rows = |rows: &[JsonValue]| -> crate::error::Result<()> {
+        let mut scores = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Ok(sc) = crate::model::eval::EvalScore::from_json(row) else {
+                return Ok(());
+            };
+            scores.push(sc);
+        }
+        if db
+            .validate_score_json_write_scope(rows, &mut scores, principal.resolved_role.as_deref())
+            .is_err()
+        {
+            return Ok(());
+        }
+        db.enforce_geo_residency_for_scores_with_stamped(&scores, stamped)
+    };
+
+    match norm_path {
+        "/api/v1/memories" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                pre_check_memory_json_geo_residency(db, &val, principal, stamped)?;
+            }
+        }
+        "/mcp" => {
+            if principal.can_write
+                && let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val.get("method").and_then(JsonValue::as_str) == Some("tools/call")
+                && let Some(params) = val.get("params")
+                && params.get("name").and_then(JsonValue::as_str) == Some("trajectdb_store_memory")
+                && let Some(args) = params.get("arguments")
+            {
+                pre_check_memory_json_geo_residency(db, args, principal, stamped)?;
+            }
+        }
+        "/api/v1/rl/signals" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(sig) = crate::model::rl::RlSignal::from_json(&val)
+            {
+                let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "rl_signals") else {
+                    return Ok(());
+                };
+                if validate_raw_json_rls_fields(&val, &preds, "rl_signals").is_err() {
+                    return Ok(());
+                }
+                let body_tenants = extract_rl_signal_body_tenants(&val, principal);
+                if body_tenants.len() > 1 {
+                    db.enforce_geo_residency_for_tenants(&body_tenants)?;
+                }
+                let explicit_tenant =
+                    resolve_rl_signal_explicit_tenant_l2(&preds, principal, body_tenants);
+                db.enforce_geo_residency_for_rl_signal_with_stamped(
+                    &sig,
+                    explicit_tenant.as_deref(),
+                    stamped,
+                )?;
+            }
+        }
+        "/api/v1/scores" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+            {
+                let rows: Vec<JsonValue> = if let Some(arr) = val.as_array() {
+                    arr.to_vec()
+                } else if let Some(arr) = val.get("scores").and_then(JsonValue::as_array) {
+                    arr.to_vec()
+                } else {
+                    vec![val]
+                };
+                precheck_score_rows(&rows)?;
+            }
+        }
+        "/api/v1/annotations" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Some(tid_s) = val.get("trace_id").and_then(JsonValue::as_str)
+                && let Ok(tid) = TraceId::parse_flexible(tid_s)
+            {
+                let comment = val
+                    .get("comment")
+                    .or_else(|| val.get("rationale"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let sc = crate::model::eval::EvalScore {
+                    score_id: String::new(),
+                    trace_id: tid,
+                    span_id: None,
+                    name: "annotation".into(),
+                    value_num: None,
+                    value_bool: None,
+                    value_cat: None,
+                    source: crate::model::eval::ScoreSource::Human,
+                    evaluator_version: "human".into(),
+                    rationale: comment.to_string(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: 0,
+                    version_ns: 0,
+                };
+                db.enforce_geo_residency_for_scores_with_stamped(&[sc], stamped)?;
+            }
+        }
+        "/api/v1/media" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(asset) = MediaAsset::from_json(&val)
+            {
+                db.enforce_geo_residency_for_media_with_stamped(
+                    &asset.attributes,
+                    &asset.user_id,
+                    Some(&asset.trace_id),
+                    stamped,
+                )?;
+            }
+        }
+        "/api/v1/media/image" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(Some(owner)) = resolve_raw_image_owner(&val, principal)
+            {
+                db.enforce_geo_residency_for_media_with_stamped(
+                    &BTreeMap::new(),
+                    &owner.user_id,
+                    owner.trace_id.as_ref(),
+                    stamped,
+                )?;
+            }
+        }
+        "/api/v1/edge/sync" => {
+            if principal.is_admin
+                && let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && val.get("mode").and_then(JsonValue::as_str) == Some("push")
+                && let Some(mems) = val.get("memories").and_then(JsonValue::as_array)
+            {
+                if let Some(arr) = val.get("spans").and_then(JsonValue::as_array) {
+                    if arr.len() > MAX_EDGE_SYNC_SPANS {
+                        return Ok(());
+                    }
+                    if !arr.is_empty()
+                        && db
+                            .check_span_write_rbac(principal.resolved_role.as_deref())
+                            .is_err()
+                    {
+                        return Ok(());
+                    }
+                    let mut spans = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let norm = normalize_edge_sync_span_json(item);
+                        let Ok(mut sp) = Span::from_json(&norm) else {
+                            return Ok(());
+                        };
+                        apply_span_builtin_extensions(db, &norm, &mut sp);
+                        spans.push(sp);
+                    }
+                    if check_span_write_rls_scope(db, principal, &mut spans).is_err() {
+                        return Ok(());
+                    }
+                }
+                if mems.len() > MAX_EDGE_SYNC_MEMORIES {
+                    return Ok(());
+                }
+                if !mems.is_empty()
+                    && !matches!(principal_can_access_memories_table(db, principal), Ok(true) if principal_can_write_table(db, principal, "memories"))
+                {
+                    return Ok(());
+                }
+                let mut memories = Vec::with_capacity(mems.len());
+                for item in mems {
+                    let norm = normalize_edge_sync_memory_json(item);
+                    let Ok(mem) = MemoryRecord::from_json(&norm) else {
+                        return Ok(());
+                    };
+                    memories.push(mem);
+                }
+                if validate_and_stamp_memory_rls(principal, &mut memories).is_err() {
+                    return Ok(());
+                }
+                for mem in &memories {
+                    db.enforce_geo_residency_for_memory_with_stamped(mem, stamped)?;
+                }
+            }
+        }
+        "" => {
+            if let Some(rows_json) = decode_clickhouse_http_score_rows(db, req) {
+                precheck_score_rows(&rows_json)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
     if let Some(date) =
         col_type.and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(v, t))
@@ -13373,7 +14144,16 @@ fn handle_pareto(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
                         .map(|s| {
                             let mut sm = BTreeMap::new();
                             sm.insert("experiment_id".into(), JsonValue::String(s.experiment_id));
-                            sm.insert("mean_score".into(), JsonValue::Float(s.mean_score));
+                            sm.insert("trace_count".into(), JsonValue::Int(s.trace_count as i64));
+                            sm.insert("scored_count".into(), JsonValue::Int(s.scored_count as i64));
+                            sm.insert(
+                                "mean_score".into(),
+                                if s.scored_count > 0 && s.mean_score.is_finite() {
+                                    JsonValue::Float(s.mean_score)
+                                } else {
+                                    JsonValue::Null
+                                },
+                            );
                             sm.insert("mean_cost_usd".into(), JsonValue::Float(s.mean_cost_usd));
                             sm.insert("p95_latency_ms".into(), JsonValue::Float(s.p95_latency_ms));
                             JsonValue::Object(sm)
@@ -24014,6 +24794,49 @@ fn exec_manage_continuous_alert_json(
 }
 
 // ── 5. Robotics MCAP Ingest, Hard-Scenario Mining & Fleet Flight-Recorder Policies ───────────────
+
+/// Returns `true` when an HTTP `POST /api/v1/robotics/mcap` request carries an MCAP payload
+/// that uses official spec `DataEnd` (`0x0F`) or linked-block LZ4 (`B.Indep = 0`).
+pub(crate) fn mcap_request_requires_spec_decode(req: &HttpRequest) -> bool {
+    if req.body.len() > MAX_HTTP_MCAP_B64_CHARS {
+        return false;
+    }
+    let content_type = req
+        .headers
+        .get("content-type")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_raw_mcap = req.body.starts_with(b"\x89MCAP0\r\n")
+        || content_type.starts_with("application/octet-stream")
+        || content_type.starts_with("application/x-mcap")
+        || content_type.starts_with("application/mcap");
+    if is_raw_mcap {
+        if req.body.len() > MAX_HTTP_MCAP_BYTES {
+            return false;
+        }
+        return crate::ingest::mcap::mcap_bytes_require_spec_decode(&req.body);
+    }
+    let Ok(val) = parse_http_json_object_or_empty(req) else {
+        return false;
+    };
+    let Ok(b64) = json_req_str(
+        &val,
+        &["mcap_base64", "mcap_b64", "data_b64"],
+        "mcap_base64",
+    ) else {
+        return false;
+    };
+    if b64.len() > MAX_HTTP_MCAP_B64_CHARS {
+        return false;
+    }
+    let Ok(decoded) = base64::base64_decode(b64.trim()) else {
+        return false;
+    };
+    if decoded.len() > MAX_HTTP_MCAP_BYTES {
+        return false;
+    }
+    crate::ingest::mcap::mcap_bytes_require_spec_decode(&decoded)
+}
 
 fn handle_robotics_ingest_mcap(
     db: &TrajectDb,

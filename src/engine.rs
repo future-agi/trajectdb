@@ -2416,6 +2416,8 @@ thread_local! {
     /// During replicated SQL/HTTP apply, use the leader's timestamp for erasures.
     /// Older log entries have no timestamp and use a deterministic zero floor.
     static REPLICATED_PURGE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// `true` while the current thread is installing a Multi-Raft snapshot (legacy or streamed).
+    static IN_SNAPSHOT_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `true` while the current thread executes a statement applied from a replicated log. The
@@ -2423,6 +2425,11 @@ thread_local! {
 /// and runs the ordinary compaction instead.
 pub(crate) fn in_replicated_apply() -> bool {
     REPLICATED_PURGE_FLOOR.get().is_some()
+}
+
+/// `true` while the current thread is installing a Multi-Raft snapshot (legacy or streamed).
+pub(crate) fn in_snapshot_install() -> bool {
+    IN_SNAPSHOT_INSTALL.get()
 }
 
 /// Leader timestamp (Unix nanoseconds) recorded in the replicated entry applied on this thread:
@@ -2590,6 +2597,24 @@ impl ReplicatedApplyGuard {
 impl Drop for ReplicatedApplyGuard {
     fn drop(&mut self) {
         REPLICATED_PURGE_FLOOR.set(self.prev);
+    }
+}
+
+/// Restore the enclosing snapshot-install context on early return or unwind.
+pub(crate) struct SnapshotInstallGuard {
+    prev: bool,
+}
+
+impl SnapshotInstallGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = IN_SNAPSHOT_INSTALL.replace(true);
+        Self { prev }
+    }
+}
+
+impl Drop for SnapshotInstallGuard {
+    fn drop(&mut self) {
+        IN_SNAPSHOT_INSTALL.set(self.prev);
     }
 }
 
@@ -6144,8 +6169,8 @@ impl TrajectDb {
                     eval_lsm.put_memory(&m)?;
                 }
                 WalRecordType::SensorFrame => {
-                    let f = SensorFrame::decode_bin(&entry.payload)?;
-                    eval_lsm.put_sensor_frame(&f)?;
+                    let (f, nan_positional) = SensorFrame::decode_bin_with_marker(&entry.payload)?;
+                    eval_lsm.put_sensor_frame_with_marker(&f, nan_positional)?;
                 }
                 WalRecordType::PlanGraph => {
                     let p = PlanGraph::decode_bin(&entry.payload)?;
@@ -16355,7 +16380,14 @@ impl TrajectDb {
     pub fn put_rl_signal(&self, sig: RlSignal) -> Result<()> {
         self.ensure_writable()?;
         if self.geo_residency_enforcement_active() {
-            let tenant = if self.geo_route_gate_enabled() && Self::is_in_replicated_apply() {
+            // Inside a Multi-Raft apply entry at level >= 2, `lookup_cached_trace_tenant` reads
+            // ONLY the leader-stamped `resolved_trace_tenants` envelope (never node-local cache
+            // or storage). Outside Multi-Raft apply during generic replicated apply at level >= 2,
+            // stay cache-free.
+            let tenant = if self.geo_route_gate_enabled()
+                && Self::is_in_replicated_apply()
+                && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+            {
                 String::new()
             } else {
                 self.lookup_cached_trace_tenant(&sig.trace_id)
@@ -26152,9 +26184,11 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::SensorFrame => {
-                    if let Ok(f) = SensorFrame::decode_bin(&entry.payload) {
+                    if let Ok((f, nan_positional)) =
+                        SensorFrame::decode_bin_with_marker(&entry.payload)
+                    {
                         db.wal.append(WalRecordType::SensorFrame, &entry.payload)?;
-                        db.eval_lsm.put_sensor_frame(&f)?;
+                        db.eval_lsm.put_sensor_frame_with_marker(&f, nan_positional)?;
                         if db.merkle.needs_reference_tracking() {
                             for hash in f.modal_blob_refs.values() {
                                 db.merkle.reference_payload(hash);
@@ -27260,7 +27294,19 @@ impl TrajectDb {
                 summaries.push(summarize_experiment(&eid, &items));
             }
         }
-        summaries.sort_by(|a, b| b.mean_score.total_cmp(&a.mean_score));
+        summaries.sort_by(|a, b| {
+            let a_scored = a.scored_count > 0 && a.mean_score.is_finite();
+            let b_scored = b.scored_count > 0 && b.mean_score.is_finite();
+            b_scored
+                .cmp(&a_scored)
+                .then_with(|| match (a_scored, b_scored) {
+                    (true, true) => b
+                        .mean_score
+                        .total_cmp(&a.mean_score)
+                        .then_with(|| a.experiment_id.cmp(&b.experiment_id)),
+                    _ => a.experiment_id.cmp(&b.experiment_id),
+                })
+        });
         let frontier = pareto_frontier(&summaries);
         Ok((summaries, frontier))
     }
@@ -44515,6 +44561,57 @@ fn resolve_trace_tenants_in_segments(
     }
 }
 
+/// Fallible sibling of [`resolve_trace_tenants_in_segments`] used at Multi-Raft propose time on
+/// the shard leader: propagates every segment read error instead of silently skipping unreadable
+/// segments so leader-stamped trace tenants never guess on node-local I/O errors.
+fn resolve_trace_tenants_in_segments_strict(
+    segments: &[Arc<ColumnarSegment>],
+    needed_tids: &HashSet<TraceId>,
+    out: &mut HashMap<TraceId, Option<String>>,
+) -> Result<()> {
+    use crate::storage::columnar_seg::ColMask;
+    if needed_tids.is_empty() {
+        return Ok(());
+    }
+    let mut tid_mask = ColMask::default();
+    tid_mask.add(ColMask::TRACE_ID);
+    for seg in segments {
+        let n = seg.zonemap.row_count as usize;
+        if n == 0 || seg.live_row_count() == 0 {
+            continue;
+        }
+        if !needed_tids.iter().any(|tid| seg.zonemap.may_match_trace(tid)) {
+            continue;
+        }
+        let proj = seg.read_projected_columns(tid_mask)?;
+        let Some(tids) = proj.trace_ids.as_ref() else {
+            return Err(DbError::Storage(
+                "columnar segment missing trace_id projection during trace tenant resolution"
+                    .into(),
+            ));
+        };
+        let limit = n.min(tids.len());
+        let mut matched_rows = Vec::new();
+        for (i, tid) in tids.iter().enumerate().take(limit) {
+            if !seg.is_row_deleted(i) && needed_tids.contains(tid) {
+                matched_rows.push(i as u32);
+            }
+        }
+        if matched_rows.is_empty() {
+            continue;
+        }
+        for chunk in matched_rows.chunks(4_096) {
+            let spans = seg.read_spans_at_rows(chunk)?;
+            for sp in spans {
+                if !span_is_deleted(&sp) {
+                    record_trace_tenant_entry(out, sp.trace_id, span_tenant_id(&sp).into_owned());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn detect_existing_tde_files(storage_root: &Path) -> bool {
     let kms_dir = storage_root.join("kms");
     if kms_dir.join("named_keys.tae2").exists()
@@ -46639,10 +46736,23 @@ impl TrajectDb {
         }
     }
 
-    /// Resolve a `trace_id`'s unambiguous owning tenant across memtable + columnar segments.
+    /// Resolve a `trace_id`'s unambiguous owning tenant across memtable + columnar segments
+    /// (and stateless S3 segments when configured).
     /// Returns `Some(Some(t))` when uniquely owned by tenant `t`, `Some(None)` when contested
     /// across >=2 tenants, and `None` when no live span with `trace_id` exists anywhere.
     fn resolve_trace_tenant_from_storage(&self, trace_id: TraceId) -> Option<Option<String>> {
+        if let Some(ref s3_eng) = self.stateless_s3 {
+            let Ok(spans) = s3_eng.read_trace_spans(trace_id) else {
+                return None;
+            };
+            let mut found: HashMap<TraceId, Option<String>> = HashMap::new();
+            for sp in &spans {
+                if !span_is_deleted(sp) {
+                    record_trace_tenant_entry(&mut found, trace_id, span_tenant_id(sp).into_owned());
+                }
+            }
+            return found.remove(&trace_id);
+        }
         let (mem_spans, segs) = {
             let Ok(db) = self.inner.read() else {
                 return None;
@@ -46662,6 +46772,429 @@ impl TrajectDb {
         needed.insert(trace_id);
         resolve_trace_tenants_in_segments(&segs, &needed, &mut found);
         found.remove(&trace_id)
+    }
+
+    /// Authoritatively resolve `trace_ids`' owning tenants from live durable storage + memtable
+    /// (plus any in-batch `overlay_spans` being ingested ahead of memory writes in the same
+    /// request, such as `POST /api/v1/edge/sync`), NEVER reading the uninvalidated
+    /// `trace_tenant_cache`. Fails closed with [`DbError::Storage`] whenever resolution would
+    /// depend on unavailable node-local state (stateless-S3 read error, detached cold segments,
+    /// or a columnar segment read error).
+    pub(crate) fn resolve_trace_tenants_authoritative_with_spans(
+        &self,
+        trace_ids: &HashSet<TraceId>,
+        overlay_spans: &[Span],
+    ) -> Result<BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>> {
+        use crate::cluster::multi_raft::StampedTraceTenant;
+        if trace_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut found: HashMap<TraceId, Option<String>> = HashMap::new();
+        for sp in overlay_spans {
+            if trace_ids.contains(&sp.trace_id) && !span_is_deleted(sp) {
+                record_trace_tenant_entry(&mut found, sp.trace_id, span_tenant_id(sp).into_owned());
+            }
+        }
+        if let Some(ref s3_eng) = self.stateless_s3 {
+            for &tid in trace_ids {
+                let spans = s3_eng.read_trace_spans(tid)?;
+                for sp in &spans {
+                    if !span_is_deleted(sp) {
+                        record_trace_tenant_entry(&mut found, tid, span_tenant_id(sp).into_owned());
+                    }
+                }
+            }
+        } else {
+            let (mem_spans, segs) = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if db.columnar.has_pending_cold() {
+                    return Err(DbError::Storage(
+                        "cannot resolve trace tenant while cold segments are detached".into(),
+                    ));
+                }
+                let mut m = Vec::new();
+                for &tid in trace_ids {
+                    m.extend(db.span_memtable.spans_for_trace(&tid));
+                }
+                (m, db.columnar.snapshot_segments())
+            };
+            for sp in &mem_spans {
+                if trace_ids.contains(&sp.trace_id) && !span_is_deleted(sp) {
+                    record_trace_tenant_entry(
+                        &mut found,
+                        sp.trace_id,
+                        span_tenant_id(sp).into_owned(),
+                    );
+                }
+            }
+            resolve_trace_tenants_in_segments_strict(&segs, trace_ids, &mut found)?;
+        }
+        let mut out = BTreeMap::new();
+        for &tid in trace_ids {
+            let entry = match found.remove(&tid) {
+                Some(Some(t)) => StampedTraceTenant::Resolved(t),
+                Some(None) => StampedTraceTenant::Contested,
+                None => StampedTraceTenant::Unresolved,
+            };
+            out.insert(tid, entry);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn score_needs_trace_tenant_geo_lookup(&self, sc: &EvalScore) -> bool {
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants = Vec::new();
+        if let Some(meta) = sc.parse_rationale_metadata() {
+            extract_geo_tenants_from_map(&meta, oidc_col.as_deref(), &mut tenants);
+        }
+        tenants.is_empty() && sc.tenant_scope().is_empty()
+    }
+
+    pub(crate) fn memory_needs_trace_tenant_geo_lookup(&self, mem: &MemoryRecord) -> bool {
+        if mem.source_trace_id.is_none() {
+            return false;
+        }
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants = Vec::new();
+        extract_geo_tenants_from_map(&mem.attributes, oidc_col.as_deref(), &mut tenants);
+        if tenants.is_empty()
+            && oidc_col.as_deref() == Some("user_id")
+            && !mem.user_id.trim().is_empty()
+        {
+            return false;
+        }
+        tenants.is_empty()
+    }
+
+    pub(crate) fn media_needs_trace_tenant_geo_lookup(
+        &self,
+        attributes: &BTreeMap<String, JsonValue>,
+        user_id: &str,
+    ) -> bool {
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants = Vec::new();
+        extract_geo_tenants_from_map(attributes, oidc_col.as_deref(), &mut tenants);
+        if tenants.is_empty()
+            && oidc_col.as_deref() == Some("user_id")
+            && !user_id.trim().is_empty()
+        {
+            return false;
+        }
+        tenants.is_empty()
+    }
+
+    /// Maximum nested `EXECUTE <prepared>` indirection depth allowed during leader branch-merge
+    /// preview at apply level >= 2 (`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`). Chains deeper than
+    /// this cap are refused fail-closed before appending to the Raft log.
+    pub(crate) const MAX_PREPARED_EXECUTE_PREVIEW_DEPTH: usize = 8;
+
+    /// Extract ordered [`BranchPreviewOp`] items from a parsed SQL statement, resolving
+    /// `EXECUTE <prepared>` against both intra-request `PREPARE`/`DEALLOCATE` statements and
+    /// persisted role-scoped prepared statements (`db.prepared_stmts`, always parsed in
+    /// `SqlDialect::Standard` to match `execute_prepared_in_database`).
+    ///
+    /// Fails closed with [`DbError::InvalidArgument`] if nested `EXECUTE` depth exceeds
+    /// [`Self::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH`].
+    pub(crate) fn extract_branch_ops_from_statement(
+        &self,
+        stmt: &crate::query::ast::Statement,
+        role: Option<&str>,
+        sim_prepared: &mut HashMap<String, Option<String>>,
+        out: &mut Vec<crate::storage::branching::BranchPreviewOp>,
+        depth: usize,
+    ) -> Result<()> {
+        use crate::query::ast::Statement;
+        use crate::query::lexer::SqlDialect;
+        use crate::storage::branching::BranchPreviewOp;
+
+        match stmt {
+            Statement::CreateBranch {
+                name,
+                parent,
+                tenant,
+                ..
+            } => {
+                if let Ok(eff_opt) =
+                    crate::query::executor::resolve_merkle_tenant_scope(self, tenant.as_deref(), role)
+                {
+                    let eff = eff_opt.unwrap_or_else(|| {
+                        crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                    });
+                    out.push(BranchPreviewOp::Create {
+                        name: name.clone(),
+                        parent: parent.clone(),
+                        tenant_id: eff,
+                    });
+                }
+            }
+            Statement::DropBranch {
+                name,
+                if_exists,
+                tenant,
+            } => {
+                if let Ok(eff_opt) =
+                    crate::query::executor::resolve_merkle_tenant_scope(self, tenant.as_deref(), role)
+                {
+                    let eff = eff_opt.unwrap_or_else(|| {
+                        crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                    });
+                    out.push(BranchPreviewOp::Drop {
+                        name: name.clone(),
+                        if_exists: *if_exists,
+                        tenant_id: eff,
+                    });
+                }
+            }
+            Statement::MergeBranch {
+                source,
+                target,
+                policy,
+                tenant,
+            } => {
+                if let Ok(eff_opt) =
+                    crate::query::executor::resolve_merkle_tenant_scope(self, tenant.as_deref(), role)
+                {
+                    let eff = eff_opt.unwrap_or_else(|| {
+                        crate::storage::branching::DEFAULT_TENANT_ID.to_string()
+                    });
+                    out.push(BranchPreviewOp::Merge {
+                        source: source.clone(),
+                        target: target.clone(),
+                        tenant_id: eff,
+                        policy: *policy,
+                    });
+                }
+            }
+            Statement::PrepareStmt { name, sql_template } => {
+                let key = Self::prepared_stmt_key(role, name);
+                sim_prepared.insert(key, Some(sql_template.clone()));
+            }
+            Statement::DeallocatePrepared { name } => {
+                let key = Self::prepared_stmt_key(role, name);
+                sim_prepared.insert(key, None);
+            }
+            Statement::ExecutePrepared { name, params } => {
+                if depth >= Self::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH {
+                    return Err(DbError::InvalidArgument(format!(
+                        "prepared EXECUTE nesting depth limit ({}) exceeded",
+                        Self::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH
+                    )));
+                }
+                let key = Self::prepared_stmt_key(role, name);
+                let template_opt = match sim_prepared.get(&key) {
+                    Some(opt) => opt.clone(),
+                    None => self
+                        .inner
+                        .read()
+                        .ok()
+                        .and_then(|g| g.prepared_stmts.get(&key).cloned()),
+                };
+                if let Some(template) = template_opt
+                    && let Ok(bound_sql) = bind_prepared_params(&template, params)
+                    && let Ok(inner_stmt) = crate::query::parser::parse_query_with_dialect(
+                        &bound_sql,
+                        SqlDialect::Standard,
+                    )
+                {
+                    self.extract_branch_ops_from_statement(
+                        &inner_stmt,
+                        role,
+                        sim_prepared,
+                        out,
+                        depth + 1,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Collect trace IDs (and pending in-branch overlay spans) for eval scores that a sequence of
+    /// branch operations (`CREATE`/`DROP`/`MERGE BRANCH`) would materialize onto `main`, so the
+    /// Multi-Raft leader can resolve and stamp `resolved_trace_tenants` at apply level >= 2 before
+    /// proposing.
+    pub(crate) fn extract_branch_ops_geo_trace_ids(
+        &self,
+        ops: &[crate::storage::branching::BranchPreviewOp],
+    ) -> (HashSet<TraceId>, Vec<Span>) {
+        let mut tids = HashSet::new();
+        let mut overlay_spans = Vec::new();
+        if ops.is_empty() {
+            return (tids, overlay_spans);
+        }
+        let Ok((staged_spans, staged_evals)) = self.branches.preview_branch_ops_onto_main(ops)
+        else {
+            return (tids, overlay_spans);
+        };
+        for ev in &staged_evals {
+            if self.score_needs_trace_tenant_geo_lookup(ev) {
+                tids.insert(ev.trace_id);
+            }
+        }
+        if !tids.is_empty() {
+            for mut sp in staged_spans {
+                if tids.contains(&sp.trace_id) {
+                    sp.attributes.remove("is_deleted");
+                    sp.attributes.remove("_peerdb_is_deleted");
+                    overlay_spans.push(sp);
+                }
+            }
+        }
+        (tids, overlay_spans)
+    }
+
+    /// Pre-check geo-residency at Multi-Raft propose time ONLY for the pending spans and eval
+    /// scores that a sequence of branch operations would materialize onto `main`, using the
+    /// leader-stamped `resolved_trace_tenants` map for eval scores without explicit tenant
+    /// metadata. Already-merged overlay entries and `TargetWins`-skipped entries are excluded so
+    /// valid re-merges are never refused.
+    pub(crate) fn precheck_branch_ops_geo_with_stamped(
+        &self,
+        ops: &[crate::storage::branching::BranchPreviewOp],
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if ops.is_empty() || !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let Ok((mut staged_spans, staged_evals)) = self.branches.preview_branch_ops_onto_main(ops)
+        else {
+            return Ok(());
+        };
+        if !staged_spans.is_empty() {
+            for sp in &mut staged_spans {
+                sp.attributes.remove("is_deleted");
+                sp.attributes.remove("_peerdb_is_deleted");
+            }
+            self.enforce_geo_residency_for_spans(&staged_spans)?;
+        }
+        if !staged_evals.is_empty() {
+            self.enforce_geo_residency_for_scores_with_stamped(&staged_evals, stamped)?;
+        }
+        Ok(())
+    }
+
+    fn lookup_stamped_trace_tenant(
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+        trace_id: &TraceId,
+    ) -> Option<String> {
+        use crate::cluster::multi_raft::StampedTraceTenant;
+        stamped.and_then(|m| match m.get(trace_id) {
+            Some(StampedTraceTenant::Resolved(t)) => Some(t.clone()),
+            Some(StampedTraceTenant::Unresolved | StampedTraceTenant::Contested) | None => None,
+        })
+    }
+
+    pub(crate) fn enforce_geo_residency_for_scores_with_stamped(
+        &self,
+        scores: &[EvalScore],
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if !self.geo_residency_enforcement_active() || scores.is_empty() {
+            return Ok(());
+        }
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants: Vec<String> = Vec::with_capacity(scores.len());
+        for sc in scores {
+            let mut item_tenants = Vec::new();
+            if let Some(meta) = sc.parse_rationale_metadata() {
+                extract_geo_tenants_from_map(&meta, oidc_col.as_deref(), &mut item_tenants);
+            }
+            if item_tenants.is_empty() {
+                let ts = sc.tenant_scope();
+                if !ts.is_empty() {
+                    item_tenants.push(ts);
+                } else if let Some(tid) = Self::lookup_stamped_trace_tenant(stamped, &sc.trace_id) {
+                    item_tenants.push(tid);
+                }
+            }
+            if item_tenants.is_empty() {
+                tenants.push(String::new());
+            } else {
+                tenants.extend(item_tenants);
+            }
+        }
+        self.enforce_geo_residency_for_tenants(&tenants)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_memory_with_stamped(
+        &self,
+        mem: &MemoryRecord,
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants = Vec::new();
+        extract_geo_tenants_from_map(&mem.attributes, oidc_col.as_deref(), &mut tenants);
+        if tenants.is_empty()
+            && oidc_col.as_deref() == Some("user_id")
+            && !mem.user_id.trim().is_empty()
+        {
+            tenants.push(mem.user_id.trim().to_ascii_lowercase());
+        }
+        if tenants.is_empty()
+            && let Some(ref tid) = mem.source_trace_id
+            && let Some(t) = Self::lookup_stamped_trace_tenant(stamped, tid)
+        {
+            tenants.push(t);
+        }
+        if tenants.is_empty() {
+            tenants.push(String::new());
+        }
+        self.enforce_geo_residency_for_tenants(&tenants)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_media_with_stamped(
+        &self,
+        attributes: &BTreeMap<String, JsonValue>,
+        user_id: &str,
+        trace_id: Option<&TraceId>,
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let oidc_col = self.configured_oidc_tenant_col();
+        let mut tenants = Vec::new();
+        extract_geo_tenants_from_map(attributes, oidc_col.as_deref(), &mut tenants);
+        if tenants.is_empty()
+            && oidc_col.as_deref() == Some("user_id")
+            && !user_id.trim().is_empty()
+        {
+            tenants.push(user_id.trim().to_string());
+        }
+        if tenants.is_empty()
+            && let Some(tid) = trace_id
+            && let Some(t) = Self::lookup_stamped_trace_tenant(stamped, tid)
+        {
+            tenants.push(t);
+        }
+        if tenants.is_empty() {
+            tenants.push(String::new());
+        }
+        self.enforce_geo_residency_for_tenants(&tenants)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_rl_signal_with_stamped(
+        &self,
+        sig: &RlSignal,
+        explicit_tenant: Option<&str>,
+        stamped: Option<&BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>>,
+    ) -> Result<()> {
+        if !self.geo_residency_enforcement_active() {
+            return Ok(());
+        }
+        let tenant = if let Some(t) = explicit_tenant {
+            validate_store_label("tenant_id", t)?
+        } else {
+            Self::lookup_stamped_trace_tenant(stamped, &sig.trace_id).unwrap_or_default()
+        };
+        self.enforce_geo_residency_for_tenants(&[tenant])
     }
 
     fn index_live_rl_signal(&self, sig: &RlSignal) {
@@ -48709,7 +49242,11 @@ impl TrajectDb {
                     }
                 })
                 .or_else(|| {
-                    if sf.ee_pose[0] != 0.0 || sf.ee_pose[1] != 0.0 || sf.ee_pose[2] != 0.0 {
+                    if sf.ee_pose[0].is_finite()
+                        && sf.ee_pose[1].is_finite()
+                        && sf.ee_pose[2].is_finite()
+                        && (sf.ee_pose[0] != 0.0 || sf.ee_pose[1] != 0.0 || sf.ee_pose[2] != 0.0)
+                    {
                         Some([
                             sf.ee_pose[0] as f32,
                             sf.ee_pose[1] as f32,
@@ -54438,10 +54975,41 @@ impl TrajectDb {
     }
 
     fn lookup_cached_trace_tenant(&self, trace_id: &TraceId) -> Option<String> {
-        self.trace_tenant_cache
-            .read()
-            .ok()
-            .and_then(|c| c.get(trace_id).and_then(|opt| opt.clone()))
+        if crate::cluster::multi_raft::current_raft_apply_entry().is_some() {
+            if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+            ) {
+                return self
+                    .trace_tenant_cache
+                    .read()
+                    .ok()
+                    .and_then(|c| c.get(trace_id).cloned())
+                    .flatten();
+            }
+            return crate::cluster::multi_raft::current_raft_apply_resolved_trace_tenant(trace_id);
+        }
+        if let Ok(c) = self.trace_tenant_cache.read()
+            && let Some(entry) = c.get(trace_id)
+        {
+            return entry.clone();
+        }
+        // Snapshot installs (legacy and streamed) and replicated apply below level 2 keep
+        // cache-only lookups and never fall back to node-local storage.
+        if in_snapshot_install()
+            || in_replicated_apply()
+            || crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+            )
+        {
+            return None;
+        }
+        // Direct client writes fall back to durable storage on cache miss without mutating the
+        // shared `trace_tenant_cache` so level-1 Multi-Raft apply on the same node never observes
+        // storage-resolved entries that the cache would not otherwise hold.
+        match self.resolve_trace_tenant_from_storage(*trace_id) {
+            Some(Some(tenant)) => Some(tenant),
+            Some(None) | None => None,
+        }
     }
 
     /// Shared fail-closed geo-residency write gate invoked BEFORE mutating WAL, memtable, LSM,
@@ -54529,7 +55097,15 @@ impl TrajectDb {
     }
 
     pub(crate) fn enforce_geo_residency_for_memory(&self, mem: &MemoryRecord) -> Result<()> {
-        let allow_trace_cache = !(self.geo_route_gate_enabled() && Self::is_in_replicated_apply());
+        // Inside a Multi-Raft apply entry at level >= 2, `lookup_cached_trace_tenant` reads ONLY
+        // the leader-stamped `resolved_trace_tenants` envelope (never node-local cache or storage).
+        // Outside Multi-Raft apply during generic replicated apply at level >= 2, stay cache-free.
+        let allow_trace_cache = if crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            true
+        } else {
+            !(self.geo_route_gate_enabled() && Self::is_in_replicated_apply())
+        };
         self.enforce_geo_residency_for_memory_with_cache(mem, allow_trace_cache)
     }
 
@@ -54561,52 +55137,6 @@ impl TrajectDb {
             tenants.push(String::new());
         }
         self.enforce_geo_residency_for_tenants(&tenants)
-    }
-
-    pub(crate) fn enforce_geo_residency_for_edge_sync_memories(
-        &self,
-        memories: &[MemoryRecord],
-        batch_spans: &[Span],
-    ) -> Result<()> {
-        if memories.is_empty() || !self.geo_residency_enforcement_active() {
-            return Ok(());
-        }
-        let oidc_col = self.configured_oidc_tenant_col();
-        let batch_hints = collect_span_training_hints(batch_spans);
-        for mem in memories {
-            let mut tenants = Vec::new();
-            extract_geo_tenants_from_map(&mem.attributes, oidc_col.as_deref(), &mut tenants);
-            if tenants.is_empty()
-                && oidc_col.as_deref() == Some("user_id")
-                && !mem.user_id.trim().is_empty()
-            {
-                tenants.push(mem.user_id.trim().to_ascii_lowercase());
-            }
-            if tenants.is_empty()
-                && let Some(ref tid) = mem.source_trace_id
-            {
-                let mut resolved: Option<Option<String>> = self
-                    .trace_tenant_cache
-                    .read()
-                    .ok()
-                    .and_then(|c| c.get(tid).cloned());
-                if let Some(batch_entry) = batch_hints.trace_tenants.get(tid) {
-                    match (&resolved, batch_entry) {
-                        (None, Some(t)) => resolved = Some(Some(t.clone())),
-                        (Some(Some(prev)), Some(t)) if prev.eq_ignore_ascii_case(t) => {}
-                        _ => resolved = Some(None),
-                    }
-                }
-                if let Some(Some(t)) = resolved {
-                    tenants.push(t);
-                }
-            }
-            if tenants.is_empty() {
-                tenants.push(String::new());
-            }
-            self.enforce_geo_residency_for_tenants(&tenants)?;
-        }
-        Ok(())
     }
 
     /// Fail-closed write enforcement called BEFORE mutating WAL/memtable/LWW state:

@@ -2111,6 +2111,29 @@ impl std::fmt::Debug for BranchCatalog {
     }
 }
 
+/// Lightweight read-only branch operation used by Multi-Raft propose-time preview
+/// ([`BranchCatalog::preview_branch_ops_onto_main`]) to simulate chained branch DDL/merge
+/// statements in a single request without mutating catalog state or persisting to disk.
+#[derive(Debug, Clone)]
+pub enum BranchPreviewOp {
+    Create {
+        name: String,
+        parent: Option<String>,
+        tenant_id: String,
+    },
+    Drop {
+        name: String,
+        if_exists: bool,
+        tenant_id: String,
+    },
+    Merge {
+        source: String,
+        target: String,
+        tenant_id: String,
+        policy: MergeConflictPolicy,
+    },
+}
+
 impl BranchCatalog {
     /// Create a pure in-memory `BranchCatalog` (no disk persistence).
     pub fn in_memory() -> Self {
@@ -3317,6 +3340,439 @@ impl BranchCatalog {
     ) -> Result<MergeReport> {
         self.merge_branch_with_applied(source, target, tenant_id, policy)
             .map(|applied| applied.report)
+    }
+
+    /// Pure read-only preview of Phase 1 of [`Self::merge_branch_with_applied`]: returns ONLY the
+    /// pending spans and eval scores that would actually be staged for write onto `target` under
+    /// `policy` (skipping entries already merged in an earlier forward merge, convergent writes,
+    /// and `TargetWins` conflicts, and returning empty vectors when `FailOnConflict` would abort).
+    pub fn preview_merge_staged(
+        &self,
+        source: &str,
+        target: &str,
+        tenant_id: &str,
+        policy: MergeConflictPolicy,
+    ) -> Result<(Vec<SpanRecord>, Vec<EvalRecord>)> {
+        validate_branch_name(source)?;
+        validate_branch_name(target)?;
+        validate_tenant_id(tenant_id)?;
+        if source == target {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let op = BranchPreviewOp::Merge {
+            source: source.to_string(),
+            target: target.to_string(),
+            tenant_id: tenant_id.to_string(),
+            policy,
+        };
+        self.preview_branch_ops_staged(std::slice::from_ref(&op), false)
+    }
+
+    /// Pure read-only simulation of a sequence of branch operations (`CREATE BRANCH`,
+    /// `DROP BRANCH`, `MERGE BRANCH`) in request order, returning ONLY the pending spans and
+    /// eval scores that would actually be materialized onto `main` across all merges in the
+    /// sequence. Handles chained merges (e.g. `MERGE BRANCH a INTO b; MERGE BRANCH b INTO main`
+    /// or `CREATE BRANCH tmp FROM a; MERGE BRANCH tmp INTO main`) without mutating catalog state.
+    pub fn preview_branch_ops_onto_main(
+        &self,
+        ops: &[BranchPreviewOp],
+    ) -> Result<(Vec<SpanRecord>, Vec<EvalRecord>)> {
+        self.preview_branch_ops_staged(ops, true)
+    }
+
+    fn preview_branch_ops_staged(
+        &self,
+        ops: &[BranchPreviewOp],
+        only_main_target: bool,
+    ) -> Result<(Vec<SpanRecord>, Vec<EvalRecord>)> {
+        if ops.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let mut sim_seq = g.catalog_seq;
+        let mut sim_branches: BTreeMap<(String, String), BranchMeta> = BTreeMap::new();
+        let mut sim_mains: BTreeMap<String, BranchMeta> = BTreeMap::new();
+        let mut sim_dropped: BTreeSet<(String, String)> = BTreeSet::new();
+
+        let mut total_spans: Vec<SpanRecord> = Vec::new();
+        let mut total_evals: Vec<EvalRecord> = Vec::new();
+
+        let load_branch = |name: &str,
+                           tenant_id: &str,
+                           sim_branches: &BTreeMap<(String, String), BranchMeta>,
+                           sim_mains: &BTreeMap<String, BranchMeta>,
+                           sim_dropped: &BTreeSet<(String, String)>|
+         -> Option<BranchMeta> {
+            if name == MAIN_BRANCH {
+                Some(
+                    sim_mains
+                        .get(tenant_id)
+                        .cloned()
+                        .or_else(|| g.main_overlays.get(tenant_id).cloned())
+                        .unwrap_or_else(|| BranchMeta::new_main(tenant_id)),
+                )
+            } else {
+                let key = (tenant_id.to_string(), name.to_string());
+                if sim_dropped.contains(&key) {
+                    return None;
+                }
+                sim_branches
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| g.branches.get(&key).cloned())
+            }
+        };
+
+        for op in ops {
+            match op {
+                BranchPreviewOp::Create {
+                    name,
+                    parent,
+                    tenant_id,
+                } => {
+                    if validate_branch_name(name).is_err()
+                        || validate_tenant_id(tenant_id).is_err()
+                        || name == MAIN_BRANCH
+                    {
+                        break;
+                    }
+                    if let Some(p) = parent
+                        && validate_branch_name(p).is_err()
+                    {
+                        break;
+                    }
+                    let key = (tenant_id.clone(), name.clone());
+                    let exists = !sim_dropped.contains(&key)
+                        && (sim_branches.contains_key(&key) || g.branches.contains_key(&key));
+                    if exists {
+                        break;
+                    }
+                    let parent_name = parent.as_deref().unwrap_or(MAIN_BRANCH);
+                    let parent_snapshot = if parent_name == MAIN_BRANCH {
+                        sim_mains
+                            .get(tenant_id)
+                            .cloned()
+                            .or_else(|| g.main_overlays.get(tenant_id).cloned())
+                    } else {
+                        let Some(pm) = load_branch(
+                            parent_name,
+                            tenant_id,
+                            &sim_branches,
+                            &sim_mains,
+                            &sim_dropped,
+                        ) else {
+                            break;
+                        };
+                        Some(pm)
+                    };
+                    let next_depth = parent_snapshot
+                        .as_ref()
+                        .map_or(1, |pm| pm.lineage.len() + 1);
+                    if next_depth > MAX_BRANCH_NESTING_DEPTH {
+                        break;
+                    }
+                    sim_seq = sim_seq.saturating_add(1);
+                    let internal_fork_seq = sim_seq;
+                    let (
+                        overlay_span_ids,
+                        overlay_spans,
+                        tombstone_span_ids,
+                        overlay_evals,
+                        overlay_table_rows,
+                        span_write_seqs,
+                        eval_write_seqs,
+                        table_row_seqs,
+                        merge_sources,
+                        lineage,
+                    ) = if let Some(pm) = parent_snapshot {
+                        let mut lin = pm.lineage;
+                        lin.push((parent_name.to_string(), internal_fork_seq));
+                        (
+                            pm.overlay_span_ids,
+                            pm.overlay_spans,
+                            pm.tombstone_span_ids,
+                            pm.overlay_evals,
+                            pm.overlay_table_rows,
+                            pm.span_write_seqs,
+                            pm.eval_write_seqs,
+                            pm.table_row_seqs,
+                            pm.merge_sources,
+                            lin,
+                        )
+                    } else {
+                        (
+                            BTreeSet::new(),
+                            BTreeMap::new(),
+                            BTreeSet::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            vec![(MAIN_BRANCH.to_string(), internal_fork_seq)],
+                        )
+                    };
+                    let meta = BranchMeta {
+                        name: name.clone(),
+                        branch_id: generate_branch_id(),
+                        tenant_id: tenant_id.clone(),
+                        parent_branch: parent.clone(),
+                        fork_seq: 0,
+                        created_at_ns: 0,
+                        updated_at_ns: 0,
+                        base_segment_ids: Vec::new(),
+                        merkle_root_pin: [0u8; 32],
+                        overlay_span_ids,
+                        overlay_spans,
+                        tombstone_span_ids,
+                        overlay_evals,
+                        overlay_table_rows,
+                        description: String::new(),
+                        internal_fork_seq,
+                        lineage,
+                        span_write_seqs,
+                        eval_write_seqs,
+                        table_row_seqs,
+                        merged_into_seqs: BTreeMap::new(),
+                        merge_sources,
+                    };
+                    sim_dropped.remove(&key);
+                    sim_branches.insert(key, meta);
+                }
+                BranchPreviewOp::Drop {
+                    name,
+                    if_exists,
+                    tenant_id,
+                } => {
+                    if validate_branch_name(name).is_err()
+                        || validate_tenant_id(tenant_id).is_err()
+                        || name == MAIN_BRANCH
+                    {
+                        break;
+                    }
+                    let key = (tenant_id.clone(), name.clone());
+                    let exists = !sim_dropped.contains(&key)
+                        && (sim_branches.contains_key(&key) || g.branches.contains_key(&key));
+                    if !exists {
+                        if *if_exists {
+                            continue;
+                        }
+                        break;
+                    }
+                    sim_branches.remove(&key);
+                    sim_dropped.insert(key);
+                }
+                BranchPreviewOp::Merge {
+                    source,
+                    target,
+                    tenant_id,
+                    policy,
+                } => {
+                    if validate_branch_name(source).is_err()
+                        || validate_branch_name(target).is_err()
+                        || validate_tenant_id(tenant_id).is_err()
+                        || source == target
+                    {
+                        break;
+                    }
+                    let Some(mut src_meta) = load_branch(
+                        source,
+                        tenant_id,
+                        &sim_branches,
+                        &sim_mains,
+                        &sim_dropped,
+                    ) else {
+                        break;
+                    };
+                    let Some(mut dst_meta) = load_branch(
+                        target,
+                        tenant_id,
+                        &sim_branches,
+                        &sim_mains,
+                        &sim_dropped,
+                    ) else {
+                        break;
+                    };
+                    if bind_merge_tombstones(&mut src_meta, &dst_meta).is_err()
+                        || bind_merge_tombstones(&mut dst_meta, &src_meta).is_err()
+                    {
+                        break;
+                    }
+                    let dst_id_key = branch_id_key(&dst_meta);
+                    let src_id_key = branch_id_key(&src_meta);
+
+                    let source_after = fork_lca_seq(&src_meta, &dst_meta)
+                        .max(src_meta.merged_into_seqs.get(&dst_id_key).copied().unwrap_or(0));
+                    let last_reverse = dst_meta.merged_into_seqs.get(&src_id_key).copied();
+                    let target_after = source_after.max(last_reverse.unwrap_or(0));
+                    let is_pending = |seq: u64| {
+                        seq > source_after
+                            && Some(seq) != last_reverse
+                            && src_meta.merge_sources.get(&seq) != Some(&dst_id_key)
+                    };
+
+                    let mut staged_span_upserts: Vec<(String, SpanRecord)> = Vec::new();
+                    let mut staged_span_tombstones: Vec<String> = Vec::new();
+                    let mut staged_eval_upserts: Vec<(String, EvalRecord)> = Vec::new();
+                    let mut has_conflict = false;
+
+                    let mut src_touched_spans: BTreeSet<&str> = BTreeSet::new();
+                    for (sid, &wseq) in &src_meta.span_write_seqs {
+                        if is_pending(wseq) {
+                            src_touched_spans.insert(sid.as_str());
+                        }
+                    }
+                    for sid in src_meta.overlay_spans.keys() {
+                        if !src_meta.span_write_seqs.contains_key(sid) {
+                            src_touched_spans.insert(sid.as_str());
+                        }
+                    }
+                    for sid in &src_meta.tombstone_span_ids {
+                        if !src_meta.span_write_seqs.contains_key(sid) {
+                            src_touched_spans.insert(sid.as_str());
+                        }
+                    }
+
+                    for sid in src_touched_spans {
+                        let src_live = src_meta.overlay_spans.get(sid);
+                        let src_tomb = src_meta.tombstone_span_ids.contains(sid);
+                        if src_live.is_none() && !src_tomb {
+                            continue;
+                        }
+                        let dst_wseq = dst_meta.span_write_seqs.get(sid).copied().unwrap_or(0);
+                        let dst_changed = dst_wseq > target_after;
+                        if !dst_changed {
+                            if let Some(sp) = src_live {
+                                staged_span_upserts.push((sid.to_string(), sp.clone()));
+                            } else {
+                                staged_span_tombstones.push(sid.to_string());
+                            }
+                            continue;
+                        }
+                        let dst_live = dst_meta.overlay_spans.get(sid);
+                        let dst_tomb = dst_meta.tombstone_span_ids.contains(sid);
+                        match (src_live, src_tomb, dst_live, dst_tomb) {
+                            (Some(sl), _, Some(dl), _) if spans_semantically_equal(sl, dl) => {
+                                continue;
+                            }
+                            (None, true, None, true) => continue,
+                            (Some(_), _, Some(_), _)
+                            | (Some(_), _, _, true)
+                            | (None, true, Some(_), _) => {
+                                has_conflict = true;
+                                if *policy == MergeConflictPolicy::SourceWins {
+                                    if let Some(sp) = src_live {
+                                        staged_span_upserts.push((sid.to_string(), sp.clone()));
+                                    } else {
+                                        staged_span_tombstones.push(sid.to_string());
+                                    }
+                                }
+                            }
+                            _ => {
+                                if let Some(sp) = src_live {
+                                    staged_span_upserts.push((sid.to_string(), sp.clone()));
+                                } else {
+                                    staged_span_tombstones.push(sid.to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    for (ekey, src_eval) in &src_meta.overlay_evals {
+                        let src_wseq = src_meta
+                            .eval_write_seqs
+                            .get(ekey)
+                            .copied()
+                            .unwrap_or(src_meta.internal_fork_seq.saturating_add(1));
+                        if !is_pending(src_wseq) {
+                            continue;
+                        }
+                        let dst_wseq = dst_meta.eval_write_seqs.get(ekey).copied().unwrap_or(0);
+                        let dst_changed = dst_wseq > target_after;
+                        if !dst_changed {
+                            staged_eval_upserts.push((ekey.clone(), src_eval.clone()));
+                            continue;
+                        }
+                        if dst_meta.overlay_evals.get(ekey) == Some(src_eval) {
+                            continue;
+                        }
+                        has_conflict = true;
+                        if *policy == MergeConflictPolicy::SourceWins {
+                            staged_eval_upserts.push((ekey.clone(), src_eval.clone()));
+                        }
+                    }
+
+                    if *policy == MergeConflictPolicy::FailOnConflict && has_conflict {
+                        break;
+                    }
+
+                    sim_seq = sim_seq.saturating_add(1);
+                    let merge_seq = sim_seq;
+                    let spans_merged = staged_span_upserts.len();
+                    let tombstones_merged = staged_span_tombstones.len();
+                    let evals_merged = staged_eval_upserts.len();
+
+                    if !only_main_target || target.trim() == MAIN_BRANCH {
+                        total_spans.extend(staged_span_upserts.iter().map(|(_, sp)| sp.clone()));
+                        total_evals.extend(staged_eval_upserts.iter().map(|(_, ev)| ev.clone()));
+                    }
+
+                    let mut new_target = dst_meta;
+                    if let Some(&previous) = src_meta.merged_into_seqs.get(&dst_id_key) {
+                        new_target
+                            .merge_sources
+                            .entry(previous)
+                            .or_insert_with(|| src_id_key.clone());
+                    }
+                    for (sid, sp) in staged_span_upserts {
+                        new_target.tombstone_span_ids.remove(&sid);
+                        new_target.overlay_span_ids.insert(sid.clone());
+                        new_target.overlay_spans.insert(sid.clone(), sp);
+                        new_target.span_write_seqs.insert(sid, merge_seq);
+                    }
+                    for sid in staged_span_tombstones {
+                        new_target.overlay_spans.remove(&sid);
+                        new_target.overlay_span_ids.remove(&sid);
+                        new_target.tombstone_span_ids.insert(sid.clone());
+                        new_target.span_write_seqs.insert(sid, merge_seq);
+                    }
+                    for (ekey, ev) in staged_eval_upserts {
+                        new_target.overlay_evals.insert(ekey.clone(), ev);
+                        new_target.eval_write_seqs.insert(ekey, merge_seq);
+                    }
+                    if spans_merged + tombstones_merged + evals_merged > 0 {
+                        new_target.merge_sources.insert(merge_seq, src_id_key);
+                    }
+                    let merged_span_entries =
+                        new_target.overlay_spans.len() + new_target.tombstone_span_ids.len();
+                    if merged_span_entries > MAX_OVERLAY_SPANS_PER_BRANCH
+                        || new_target.overlay_evals.len() > MAX_OVERLAY_EVALS_PER_BRANCH
+                    {
+                        break;
+                    }
+
+                    if target == MAIN_BRANCH {
+                        sim_mains.insert(tenant_id.clone(), new_target);
+                    } else {
+                        sim_branches.insert((tenant_id.clone(), target.clone()), new_target);
+                    }
+                    src_meta.merged_into_seqs.insert(dst_id_key, merge_seq);
+                    if source == MAIN_BRANCH {
+                        sim_mains.insert(tenant_id.clone(), src_meta);
+                    } else {
+                        sim_branches.insert((tenant_id.clone(), source.clone()), src_meta);
+                    }
+                }
+            }
+        }
+
+        Ok((total_spans, total_evals))
     }
 
     /// Atomically 3-way merge `source` into `target` and return both [`MergeReport`] and the

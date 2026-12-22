@@ -2,7 +2,7 @@
 //!
 //! - Implements the official **MCAP v0 binary specification** (`\x89MCAP0\r\n` magic, `Header 0x01`,
 //!   `Footer 0x02`, `Schema 0x03`, `Channel 0x04`, `Message 0x05`, `Chunk 0x06` with `""`/`"none"`,
-//!   standard LZ4 Frame `"lz4"`, and `"zstd"` compression, `DataEnd 0x0A`, and Summary `Statistics 0x0B`).
+//!   standard LZ4 Frame `"lz4"`, and `"zstd"` compression, `DataEnd 0x0F`, and Summary `Statistics 0x0B`).
 //! - Exact **IEEE 802.3 CRC-32** verification on chunks, data section, and summary footer.
 //! - Bounded DoS-safe streaming reader (`MAX_MCAP_RECORD_BYTES = 128 MiB`,
 //!   `MAX_MCAP_CHUNK_UNCOMPRESSED = 256 MiB`, zero panics on malformed/truncated/zip-bomb files).
@@ -43,12 +43,12 @@ pub const OP_CHUNK: u8 = 0x06;
 pub const OP_MESSAGE_INDEX: u8 = 0x07;
 pub const OP_CHUNK_INDEX: u8 = 0x08;
 pub const OP_ATTACHMENT: u8 = 0x09;
-pub const OP_DATA_END: u8 = 0x0A;
+pub const OP_ATTACHMENT_INDEX: u8 = 0x0A;
 pub const OP_STATISTICS: u8 = 0x0B;
 pub const OP_METADATA: u8 = 0x0C;
 pub const OP_METADATA_INDEX: u8 = 0x0D;
 pub const OP_SUMMARY_OFFSET: u8 = 0x0E;
-pub const OP_ATTACHMENT_INDEX: u8 = 0x0F;
+pub const OP_DATA_END: u8 = 0x0F;
 
 /// MCAP Chunk compression mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -348,8 +348,14 @@ fn lz4_frame_compress(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Bounds-checked pure-Rust standard LZ4 raw block decompressor (for independent LZ4 Frame blocks).
-fn lz4_raw_block_decompress_bounded(src: &[u8], out: &mut Vec<u8>, max_total: usize) -> Result<()> {
+/// Bounds-checked pure-Rust standard LZ4 raw block decompressor supporting both
+/// independent (`B.Indep=1`) and linked/dependent (`B.Indep=0`) LZ4 Frame blocks.
+fn lz4_raw_block_decompress_bounded(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    max_total: usize,
+    independent_blocks: bool,
+) -> Result<()> {
     let block_start = out.len();
     let mut ip = 0usize;
 
@@ -396,8 +402,12 @@ fn lz4_raw_block_decompress_bounded(src: &[u8], out: &mut Vec<u8>, max_total: us
         }
         let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
         ip += 2;
-        let written_in_block = out.len() - block_start;
-        if offset == 0 || offset > written_in_block {
+        let max_lookback = if independent_blocks {
+            out.len() - block_start
+        } else {
+            out.len()
+        };
+        if offset == 0 || offset > max_lookback {
             return Err(DbError::Codec(format!(
                 "LZ4 frame invalid match offset {offset}"
             )));
@@ -450,6 +460,16 @@ fn lz4_raw_block_decompress_bounded(src: &[u8], out: &mut Vec<u8>, max_total: us
     Ok(())
 }
 
+/// Returns `true` when spec MCAP `DataEnd` (`0x0F`) and linked-block LZ4 (`B.Indep=0`)
+/// decoding is enabled on this thread: outside Multi-Raft apply, at or above
+/// [`crate::cluster::apply_level::LEVEL_MCAP_SPEC_DECODE`], or inside a Multi-Raft entry
+/// stamped by its leader with `mcap_spec_decode`.
+fn mcap_spec_decode_enabled() -> bool {
+    !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_MCAP_SPEC_DECODE,
+    ) || crate::cluster::multi_raft::current_raft_apply_mcap_spec_decode()
+}
+
 /// Bounds-checked standard LZ4 Frame (`0x184D2204`) decompressor immune to zip-bombs.
 fn lz4_frame_decompress_bounded(src: &[u8], max_uncompressed: usize) -> Result<Vec<u8>> {
     if src.len() < 7 {
@@ -462,7 +482,8 @@ fn lz4_frame_decompress_bounded(src: &[u8], max_uncompressed: usize) -> Result<V
     if (flg >> 6) != 0b01 {
         return Err(DbError::Codec("unsupported LZ4 frame version".into()));
     }
-    if (flg & 0x20) == 0 {
+    let independent_blocks = (flg & 0x20) != 0;
+    if !independent_blocks && !mcap_spec_decode_enabled() {
         return Err(DbError::Codec(
             "LZ4 frame with dependent blocks (B.Indep=0) is unsupported".into(),
         ));
@@ -559,7 +580,12 @@ fn lz4_frame_decompress_bounded(src: &[u8], max_uncompressed: usize) -> Result<V
             }
             out.extend_from_slice(block_bytes);
         } else {
-            lz4_raw_block_decompress_bounded(block_bytes, &mut out, max_uncompressed)?;
+            lz4_raw_block_decompress_bounded(
+                block_bytes,
+                &mut out,
+                max_uncompressed,
+                independent_blocks,
+            )?;
         }
     }
 
@@ -872,7 +898,7 @@ impl McapWriter {
         Ok(())
     }
 
-    /// Finalize the MCAP v0 file (`DataEnd 0x0A`, Summary Schemas/Channels/`Statistics 0x0B`,
+    /// Finalize the MCAP v0 file (`DataEnd 0x0F`, Summary Schemas/Channels/`Statistics 0x0B`,
     /// `Footer 0x02` with exact `summary_crc`, and trailing `\x89MCAP0\r\n` magic).
     pub fn finish(mut self) -> Result<Vec<u8>> {
         if self.finished {
@@ -886,7 +912,7 @@ impl McapWriter {
             self.stats.message_end_time = 0;
         }
 
-        // DataEnd (0x0A): IEEE CRC-32 of all bytes from file start up to DataEnd record
+        // DataEnd (0x0F): IEEE CRC-32 of all bytes from file start up to DataEnd record
         let data_crc = crc32_ieee(&self.out);
         write_mcap_record(OP_DATA_END, &data_crc.to_le_bytes(), &mut self.out);
 
@@ -1184,6 +1210,85 @@ fn parse_inner_chunk_records(
     Ok(())
 }
 
+/// Returns `true` when `data` uses official MCAP v0 spec `DataEnd` (`0x0F`) or a linked-block
+/// LZ4 chunk (`B.Indep = 0`) that releases prior to `MCAP_SPEC_DECODE_CAPABILITY` cannot decode.
+/// Bounded and DoS-safe; malformed or truncated inputs return `false` so the regular decoder
+/// reports the exact error.
+pub(crate) fn mcap_bytes_require_spec_decode(data: &[u8]) -> bool {
+    if data.len() < MCAP_MAGIC.len() * 2
+        || &data[..8] != MCAP_MAGIC
+        || &data[data.len() - 8..] != MCAP_MAGIC
+    {
+        return false;
+    }
+    let body_end = data.len() - 8;
+    let mut pos = 8usize;
+    let mut record_counter = 0usize;
+    while pos < body_end {
+        record_counter += 1;
+        if record_counter > MAX_MCAP_RECORDS || pos + 9 > body_end {
+            return false;
+        }
+        let op = data[pos];
+        pos += 1;
+        let Ok(rec_len_u64) = read_u64_le(data, &mut pos) else {
+            return false;
+        };
+        if rec_len_u64 > MAX_MCAP_RECORD_BYTES as u64 {
+            return false;
+        }
+        let Ok(rec_len) = usize::try_from(rec_len_u64) else {
+            return false;
+        };
+        let Some(end) = pos.checked_add(rec_len) else {
+            return false;
+        };
+        if end > body_end {
+            return false;
+        }
+        let body = &data[pos..end];
+        pos = end;
+
+        match op {
+            OP_DATA_END => return true,
+            OP_CHUNK => {
+                let mut p = 28usize;
+                if p > body.len() {
+                    return false;
+                }
+                let Ok(comp_str) = read_mcap_string(body, &mut p) else {
+                    return false;
+                };
+                let Ok(records_len) = read_u64_le(body, &mut p) else {
+                    return false;
+                };
+                let Ok(records_len_usize) = usize::try_from(records_len) else {
+                    return false;
+                };
+                let Some(rec_end) = p.checked_add(records_len_usize) else {
+                    return false;
+                };
+                if rec_end > body.len() {
+                    return false;
+                }
+                if matches!(McapCompression::parse(&comp_str), Ok(McapCompression::Lz4)) {
+                    let comp_payload = &body[p..rec_end];
+                    if comp_payload.len() >= 7
+                        && comp_payload[0..4] == LZ4_FRAME_MAGIC
+                        && (comp_payload[4] >> 6) == 0b01
+                        && (comp_payload[4] & 0x20) == 0
+                    {
+                        return true;
+                    }
+                }
+            }
+            OP_FOOTER => break,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Read and strictly verify an **MCAP v0** binary file buffer (bounds-checked, cumulative zip-bomb
 /// safe, verifying leading/trailing magic, chunk IEEE CRC-32, `DataEnd` CRC-32, and `Footer`
 /// summary CRC-32). Permits spec-optional `crc == 0` ("CRC omitted") fields.
@@ -1217,8 +1322,11 @@ fn read_mcap_inner(data: &[u8], strict_crc: bool) -> Result<McapEpisode> {
     let mut messages = Vec::new();
     let mut statistics: Option<McapStatistics> = None;
     let mut chunks_read = 0u32;
+    let spec_mcap_decode = mcap_spec_decode_enabled();
     let mut in_summary = false;
     let mut actual_summary_start: Option<u64> = None;
+    let mut legacy_data_end: Option<(usize, u64, u32)> = None;
+    let mut message_or_chunk_after_legacy_end = false;
     let mut record_counter = 0usize;
     let mut total_uncompressed_bytes = 0usize;
 
@@ -1273,6 +1381,9 @@ fn read_mcap_inner(data: &[u8], strict_crc: bool) -> Result<McapEpisode> {
                         "MCAP Message record is forbidden inside summary section".into(),
                     ));
                 }
+                if legacy_data_end.is_some() {
+                    message_or_chunk_after_legacy_end = true;
+                }
                 messages.push(parse_message_body(body)?);
             }
             OP_CHUNK => {
@@ -1280,6 +1391,9 @@ fn read_mcap_inner(data: &[u8], strict_crc: bool) -> Result<McapEpisode> {
                     return Err(DbError::Corruption(
                         "MCAP Chunk record is forbidden inside summary section".into(),
                     ));
+                }
+                if legacy_data_end.is_some() {
+                    message_or_chunk_after_legacy_end = true;
                 }
                 let mut p = 0usize;
                 let start_t = read_u64_le(body, &mut p)?;
@@ -1365,31 +1479,34 @@ fn read_mcap_inner(data: &[u8], strict_crc: bool) -> Result<McapEpisode> {
                 chunks_read += 1;
             }
             OP_DATA_END => {
-                if in_summary {
-                    return Err(DbError::Corruption(
-                        "MCAP duplicate DataEnd record".into(),
-                    ));
-                }
-                if body.len() != 4 {
-                    return Err(DbError::Codec("MCAP DataEnd body must be 4 bytes".into()));
-                }
-                let stored_crc = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                if stored_crc == 0 {
-                    if strict_crc {
+                if spec_mcap_decode {
+                    if in_summary {
                         return Err(DbError::Corruption(
-                            "MCAP strict mode rejects DataEnd with zero/disabled CRC32".into(),
+                            "MCAP duplicate DataEnd record".into(),
                         ));
                     }
-                } else {
-                    let actual_crc = crc32_ieee(&data[..rec_start]);
-                    if actual_crc != stored_crc {
-                        return Err(DbError::Corruption(format!(
-                            "MCAP DataEnd CRC32 mismatch: expected {stored_crc:#010x}, got {actual_crc:#010x}"
-                        )));
+                    if body.len() != 4 {
+                        return Err(DbError::Codec("MCAP DataEnd body must be 4 bytes".into()));
                     }
+                    let stored_crc = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    if stored_crc == 0 {
+                        if strict_crc {
+                            return Err(DbError::Corruption(
+                                "MCAP strict mode rejects DataEnd with zero/disabled CRC32".into(),
+                            ));
+                        }
+                    } else {
+                        let actual_crc = crc32_ieee(&data[..rec_start]);
+                        if actual_crc != stored_crc {
+                            return Err(DbError::Corruption(format!(
+                                "MCAP DataEnd CRC32 mismatch: expected {stored_crc:#010x}, got {actual_crc:#010x}"
+                            )));
+                        }
+                    }
+                    legacy_data_end = None;
+                    in_summary = true;
+                    actual_summary_start = Some(pos as u64);
                 }
-                in_summary = true;
-                actual_summary_start = Some(pos as u64);
             }
             OP_STATISTICS => {
                 statistics = Some(parse_statistics_body(body)?);
@@ -1402,6 +1519,33 @@ fn read_mcap_inner(data: &[u8], strict_crc: bool) -> Result<McapEpisode> {
                 let summary_start = read_u64_le(body, &mut p)?;
                 let summary_offset_start = read_u64_le(body, &mut p)?;
                 let summary_crc = read_u32_le(body, &mut p)?;
+                if !in_summary
+                    && let Some((ld_rec_start, ld_end, ld_crc)) = legacy_data_end
+                    && summary_start == ld_end
+                {
+                    if message_or_chunk_after_legacy_end {
+                        return Err(DbError::Corruption(
+                            "MCAP Message or Chunk record is forbidden inside summary section"
+                                .into(),
+                        ));
+                    }
+                    if ld_crc == 0 {
+                        if strict_crc {
+                            return Err(DbError::Corruption(
+                                "MCAP strict mode rejects DataEnd with zero/disabled CRC32".into(),
+                            ));
+                        }
+                    } else {
+                        let actual_crc = crc32_ieee(&data[..ld_rec_start]);
+                        if actual_crc != ld_crc {
+                            return Err(DbError::Corruption(format!(
+                                "MCAP DataEnd CRC32 mismatch: expected {ld_crc:#010x}, got {actual_crc:#010x}"
+                            )));
+                        }
+                    }
+                    in_summary = true;
+                    actual_summary_start = Some(ld_end);
+                }
                 if strict_crc && !in_summary {
                     return Err(DbError::Corruption(
                         "MCAP strict mode requires DataEnd before Footer".into(),
@@ -1442,13 +1586,52 @@ fn read_mcap_inner(data: &[u8], strict_crc: bool) -> Result<McapEpisode> {
                 });
                 break;
             }
+            OP_ATTACHMENT_INDEX => {
+                if !spec_mcap_decode {
+                    // Unstamped level-1 Multi-Raft apply: keep exact earlier-release semantics
+                    // where every 0x0A record is processed immediately as DataEnd (enforcing
+                    // duplicate, length, CRC, and no-message/chunk-after-DataEnd checks even
+                    // when Footer.summary_start == 0).
+                    if in_summary {
+                        return Err(DbError::Corruption(
+                            "MCAP duplicate DataEnd record".into(),
+                        ));
+                    }
+                    if body.len() != 4 {
+                        return Err(DbError::Codec("MCAP DataEnd body must be 4 bytes".into()));
+                    }
+                    let stored_crc = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    if stored_crc == 0 {
+                        if strict_crc {
+                            return Err(DbError::Corruption(
+                                "MCAP strict mode rejects DataEnd with zero/disabled CRC32".into(),
+                            ));
+                        }
+                    } else {
+                        let actual_crc = crc32_ieee(&data[..rec_start]);
+                        if actual_crc != stored_crc {
+                            return Err(DbError::Corruption(format!(
+                                "MCAP DataEnd CRC32 mismatch: expected {stored_crc:#010x}, got {actual_crc:#010x}"
+                            )));
+                        }
+                    }
+                    in_summary = true;
+                    actual_summary_start = Some(pos as u64);
+                } else if !in_summary && body.len() == 4 && legacy_data_end.is_none() {
+                    // Legacy writers emitted DataEnd as opcode 0x0A with a 4-byte CRC-32 body
+                    // immediately before summary_start. Spec AttachmentIndex records belong in the
+                    // summary and are larger than 4 bytes, so defer an unambiguous pre-summary
+                    // candidate until Footer instead of skipping legacy files.
+                    let stored_crc = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    legacy_data_end = Some((rec_start, pos as u64, stored_crc));
+                }
+            }
             OP_MESSAGE_INDEX
             | OP_CHUNK_INDEX
             | OP_ATTACHMENT
             | OP_METADATA
             | OP_METADATA_INDEX
-            | OP_SUMMARY_OFFSET
-            | OP_ATTACHMENT_INDEX => {
+            | OP_SUMMARY_OFFSET => {
                 // Valid optional MCAP records safely skipped after strict bounds check
             }
             _ => {

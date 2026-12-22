@@ -13432,6 +13432,13 @@ fn execute_statement_inner_body(
             metric,
         } => {
             let rep = db.diff_experiments(&exp_a, &exp_b, &metric)?;
+            let score_cell = |s: &crate::eval::diff::ExperimentSummary| {
+                if s.scored_count > 0 && s.mean_score.is_finite() {
+                    JsonValue::Float(s.mean_score)
+                } else {
+                    JsonValue::Null
+                }
+            };
             Ok(QueryResult {
                 columns: vec![
                     "experiment".into(),
@@ -13446,7 +13453,7 @@ fn execute_statement_inner_body(
                     vec![
                         JsonValue::String(rep.exp_a.experiment_id.clone()),
                         JsonValue::Int(rep.exp_a.trace_count as i64),
-                        JsonValue::Float(rep.exp_a.mean_score),
+                        score_cell(&rep.exp_a),
                         JsonValue::Float(rep.exp_a.pass_rate),
                         JsonValue::Float(rep.exp_a.pass_pow_3),
                         JsonValue::Float(rep.exp_a.mean_cost_usd),
@@ -13455,7 +13462,7 @@ fn execute_statement_inner_body(
                     vec![
                         JsonValue::String(rep.exp_b.experiment_id.clone()),
                         JsonValue::Int(rep.exp_b.trace_count as i64),
-                        JsonValue::Float(rep.exp_b.mean_score),
+                        score_cell(&rep.exp_b),
                         JsonValue::Float(rep.exp_b.pass_rate),
                         JsonValue::Float(rep.exp_b.pass_pow_3),
                         JsonValue::Float(rep.exp_b.mean_cost_usd),
