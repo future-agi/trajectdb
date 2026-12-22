@@ -302,29 +302,26 @@ impl Sources {
                 let (tid, sid, txt, attrs, embedding) = match ns {
                     LsmNamespace::MediaAsset => {
                         let a = MediaAsset::decode_bin(payload)?;
-                        (
-                            a.trace_id,
-                            a.span_id,
-                            a.searchable_text(),
-                            a.attributes,
-                            None,
-                        )
+                        let sid = a
+                            .span_id
+                            .unwrap_or_else(|| synthetic_multimodal_span_id("media", &a.asset_id));
+                        (a.trace_id, sid, a.searchable_text(), a.attributes, None)
                     }
                     LsmNamespace::ComputerAction => {
                         let a = ComputerAction::decode_bin(payload)?;
-                        (
-                            a.trace_id,
-                            a.span_id,
-                            a.searchable_text(),
-                            a.attributes,
-                            None,
-                        )
+                        let sid = a.span_id.unwrap_or_else(|| {
+                            synthetic_multimodal_span_id("action", &a.action_id)
+                        });
+                        (a.trace_id, sid, a.searchable_text(), a.attributes, None)
                     }
                     LsmNamespace::VoiceTurn => {
                         let a = VoiceTurn::decode_bin(payload)?;
+                        let sid = a
+                            .span_id
+                            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &a.turn_id));
                         (
                             a.trace_id,
-                            a.span_id,
+                            sid,
                             a.searchable_text(),
                             a.attributes,
                             a.embedding,
@@ -332,7 +329,6 @@ impl Sources {
                     }
                     _ => unreachable!(),
                 };
-                let sid = sid.unwrap_or_else(SpanId::new_random);
                 if !txt.trim().is_empty() {
                     let mut paths = Vec::new();
                     for (k, v) in attrs.iter().take(32) {

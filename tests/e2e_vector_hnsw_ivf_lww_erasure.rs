@@ -4151,3 +4151,234 @@ fn shard_import_honors_and_persists_durable_lww_tombstones() {
         "imported delete must persist in durable tombstone store across compaction and restart: {rows_b:?}"
     );
 }
+
+/// Regression: `VACUUM` secondary-index rebuild must assign the same deterministic synthetic
+/// `SpanId` to span-less `MediaAsset`, `ComputerAction`, and `VoiceTurn` records as live ingest
+/// and `secondary_ids_for_purge_keys`, so subsequent `delete_user_data` prunes all erased
+/// multimodal entries from both BM25 and HNSW (and keeps them absent across restart).
+#[test]
+fn vacuum_rebuild_then_user_erasure_prunes_spanless_multimodal_bm25_and_hnsw() {
+    use trajectdb::multimodal::{ComputerAction, ComputerActionType, VoiceTurn};
+
+    let tmp = TempDirGuard::new("vac_erasure_spanless_mm");
+    let open_at = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 16;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let t_erase = TraceId::new_random();
+    let t_keep = TraceId::new_random();
+    let t_erase_hex = t_erase.to_hex();
+    let t_keep_hex = t_keep.to_hex();
+
+    let erase_media_tok = "erasedmediavacuum99";
+    let erase_action_tok = "erasedactionvacuum99";
+    let erase_voice_tok = "erasedvoicevacuum99";
+    let keep_media_tok = "keptmediavacuum99";
+    let keep_action_tok = "keptactionvacuum99";
+    let keep_voice_tok = "keptvoicevacuum99";
+
+    let mut erase_voice_emb = vec![0.0f32; 16];
+    erase_voice_emb[0] = 1.0;
+    let mut keep_voice_emb = vec![0.0f32; 16];
+    keep_voice_emb[1] = 1.0;
+
+    let mk_media = |id: &str, tid: TraceId, user: &str, tok: &str| MediaAsset {
+        asset_id: id.into(),
+        trace_id: tid,
+        span_id: None,
+        user_id: user.into(),
+        step_index: 0,
+        timestamp_ns: 1_500,
+        modality: MediaModality::Screenshot,
+        mime_type: "image/png".into(),
+        blob_hash: Hash256::ZERO,
+        byte_len: 0,
+        width: Some(16),
+        height: Some(16),
+        duration_ms: None,
+        sample_rate_hz: None,
+        fps: None,
+        codec: "png".into(),
+        transcript: tok.into(),
+        caption: String::new(),
+        storage_tier: "HOT".into(),
+        attributes: BTreeMap::new(),
+    };
+    let mk_action = |id: &str, tid: TraceId, user: &str, tok: &str| ComputerAction {
+        action_id: id.into(),
+        trace_id: tid,
+        span_id: None,
+        user_id: user.into(),
+        step_index: 1,
+        timestamp_ns: 1_600,
+        action_type: ComputerActionType::TypeText,
+        x: None,
+        y: None,
+        end_x: None,
+        end_y: None,
+        button: String::new(),
+        text_input: tok.into(),
+        key_combo: String::new(),
+        scroll_dx: 0,
+        scroll_dy: 0,
+        target_selector: String::new(),
+        app_name: "browser".into(),
+        window_title: String::new(),
+        url: String::new(),
+        viewport_w: None,
+        viewport_h: None,
+        before_media_id: None,
+        after_media_id: None,
+        audio_media_id: None,
+        latency_ms: 1.0,
+        succeeded: true,
+        attributes: BTreeMap::new(),
+    };
+    let mk_voice = |id: &str, tid: TraceId, user: &str, tok: &str, emb: Vec<f32>| VoiceTurn {
+        turn_id: id.into(),
+        trace_id: tid,
+        span_id: None,
+        user_id: user.into(),
+        turn_index: 0,
+        spoken_text: tok.into(),
+        embedding: Some(emb),
+        ..VoiceTurn::default()
+    };
+
+    let erase_media = mk_media("asset_erase_vac", t_erase, "u_erase", erase_media_tok);
+    let keep_media = mk_media("asset_keep_vac", t_keep, "u_keep", keep_media_tok);
+    let erase_action = mk_action("act_erase_vac", t_erase, "u_erase", erase_action_tok);
+    let keep_action = mk_action("act_keep_vac", t_keep, "u_keep", keep_action_tok);
+    let erase_voice = mk_voice(
+        "vt_erase_vac",
+        t_erase,
+        "u_erase",
+        erase_voice_tok,
+        erase_voice_emb.clone(),
+    );
+    let keep_voice = mk_voice(
+        "vt_keep_vac",
+        t_keep,
+        "u_keep",
+        keep_voice_tok,
+        keep_voice_emb.clone(),
+    );
+
+    let erase_media_sketch = embed_text_sketch(&erase_media.searchable_text(), 16);
+    let keep_media_sketch = embed_text_sketch(&keep_media.searchable_text(), 16);
+    let erase_action_sketch = embed_text_sketch(&erase_action.searchable_text(), 16);
+    let keep_action_sketch = embed_text_sketch(&keep_action.searchable_text(), 16);
+
+    let vec_hit_traces = |db: &TrajectDb, v: &[f32]| -> Vec<String> {
+        let q_body = format!(
+            r#"{{"vector":{},"k":10}}"#,
+            JsonValue::Array(v.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+                .to_canonical_string()
+        );
+        let (st, txt, j) = post_json(db, "/api/v1/vectors/search", &q_body);
+        assert_eq!(st, 200, "{txt}");
+        j.get("hits")
+            .and_then(|h| h.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| {
+                        h.get("trace_id")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let assert_erased_absent_and_kept_present = |db: &TrajectDb, phase: &str| {
+        for tok in [erase_media_tok, erase_action_tok, erase_voice_tok] {
+            let hits = db.search_fulltext(tok, 10).unwrap();
+            assert!(
+                hits.is_empty(),
+                "{phase}: erased multimodal token {tok} must be absent from BM25: {hits:?}"
+            );
+        }
+        for (label, qv) in [
+            ("media_sketch", erase_media_sketch.as_slice()),
+            ("action_sketch", erase_action_sketch.as_slice()),
+            ("voice_emb", erase_voice_emb.as_slice()),
+        ] {
+            let traces = vec_hit_traces(db, qv);
+            assert!(
+                !traces.contains(&t_erase_hex),
+                "{phase}: erased {label} trace must be absent from HNSW: {traces:?}"
+            );
+        }
+
+        for tok in [keep_media_tok, keep_action_tok, keep_voice_tok] {
+            let hits = db.search_fulltext(tok, 10).unwrap();
+            assert!(
+                hits.iter().any(|h| h.doc_ref.trace_id == t_keep),
+                "{phase}: kept multimodal token {tok} must stay searchable in BM25: {hits:?}"
+            );
+        }
+        for (label, qv) in [
+            ("media_sketch", keep_media_sketch.as_slice()),
+            ("action_sketch", keep_action_sketch.as_slice()),
+            ("voice_emb", keep_voice_emb.as_slice()),
+        ] {
+            let traces = vec_hit_traces(db, qv);
+            assert!(
+                traces.contains(&t_keep_hex),
+                "{phase}: kept {label} trace must stay searchable in HNSW: {traces:?}"
+            );
+        }
+    };
+
+    {
+        let db = open_at(tmp.path());
+        db.ingest_spans(vec![
+            mk_span(t_erase, SpanId::new_random(), "u_erase", "erase_owner", None, 1_000, None, None),
+            mk_span(t_keep, SpanId::new_random(), "u_keep", "keep_owner", None, 2_000, None, None),
+        ])
+        .unwrap();
+        db.put_media_blob(b"erase_png", erase_media).unwrap();
+        db.put_media_blob(b"keep_png", keep_media).unwrap();
+        db.put_computer_action(erase_action).unwrap();
+        db.put_computer_action(keep_action).unwrap();
+        db.put_voice_turn(erase_voice).unwrap();
+        db.put_voice_turn(keep_voice).unwrap();
+        db.flush().unwrap();
+
+        // Rebuild secondary indexes via VACUUM (exercises `secondary_rebuild::Sources::add_linked_text`).
+        db.vacuum().unwrap();
+
+        // Sanity check: all 3 span-less multimodal records for `u_erase` are indexed before erasure.
+        for tok in [erase_media_tok, erase_action_tok, erase_voice_tok] {
+            let hits = db.search_fulltext(tok, 10).unwrap();
+            assert!(
+                hits.iter().any(|h| h.doc_ref.trace_id == t_erase),
+                "pre-erasure BM25 must find {tok} after VACUUM: {hits:?}"
+            );
+        }
+        for (label, qv) in [
+            ("media_sketch", erase_media_sketch.as_slice()),
+            ("action_sketch", erase_action_sketch.as_slice()),
+            ("voice_emb", erase_voice_emb.as_slice()),
+        ] {
+            let traces = vec_hit_traces(&db, qv);
+            assert!(
+                traces.contains(&t_erase_hex),
+                "pre-erasure HNSW must find {label} after VACUUM: {traces:?}"
+            );
+        }
+
+        // Erase `u_erase` and verify immediate BM25 + HNSW removal before restart.
+        db.delete_user_data("u_erase").unwrap();
+        assert_erased_absent_and_kept_present(&db, "post-erasure before restart");
+    }
+
+    // Reopen from disk without a second VACUUM: erased records must stay absent in BM25 + HNSW.
+    let db2 = open_at(tmp.path());
+    assert_erased_absent_and_kept_present(&db2, "after restart");
+}

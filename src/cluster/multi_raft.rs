@@ -46487,7 +46487,7 @@ mod routed_replication_tests {
                 &owned,
                 &owned,
                 LEVEL_DURABLE_LWW_TOMBSTONES,
-            LEVEL_DURABLE_LWW_TOMBSTONES,
+                LEVEL_DURABLE_LWW_TOMBSTONES,
             )?;
 
             // Simulate crash right after snapshot DB install / Raft snapshot persistence and
