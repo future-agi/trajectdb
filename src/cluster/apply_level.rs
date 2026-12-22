@@ -581,6 +581,9 @@ std::thread_local! {
     /// without emitting `\0__tdb_v1:` markers, leaving binary `cost_usd` untouched) so replicas,
     /// WAL replay, segment flushes, rollbacks, and canonical level-1 snapshots agree on those fields.
     static CANONICALIZE_NON_FINITE_FLOATS: Cell<bool> = const { Cell::new(false) };
+    /// Active during level-1 Multi-Raft apply once `non_finite_float_v1` has activated so
+    /// custom-table writes preserve non-finite floats even while `apply_level` is still 1.
+    static NON_FINITE_FLOAT_FEATURE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of whether the calling thread keeps pre-`LEVEL_HASTOKEN_CASE_SENSITIVE`
     /// `hasToken` semantics (case-folded matching, `Bool` ClickHouse type name,
     /// `hasTokenCaseInsensitive` unavailable). Scoped exclusively to `hasToken` so forwarding to
@@ -1062,6 +1065,29 @@ impl Drop for CanonicalizeNonFiniteFloatsScope {
 #[inline]
 pub(crate) fn canonicalize_non_finite_floats_active() -> bool {
     CANONICALIZE_NON_FINITE_FLOATS.with(Cell::get)
+}
+
+/// RAII guard active during Multi-Raft apply when `non_finite_float_v1` is active for the entry.
+pub(crate) struct NonFiniteFloatFeatureScope {
+    prev: bool,
+}
+
+impl NonFiniteFloatFeatureScope {
+    pub(crate) fn enter(active: bool) -> Self {
+        let prev = NON_FINITE_FLOAT_FEATURE_ACTIVE.with(|c| c.replace(active));
+        Self { prev }
+    }
+}
+
+impl Drop for NonFiniteFloatFeatureScope {
+    fn drop(&mut self) {
+        NON_FINITE_FLOAT_FEATURE_ACTIVE.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+pub(crate) fn non_finite_float_feature_active() -> bool {
+    NON_FINITE_FLOAT_FEATURE_ACTIVE.with(Cell::get)
 }
 
 impl Drop for ApplyLevelScope {

@@ -6196,7 +6196,9 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
             .parse::<f64>()
             .ok()
             .filter(|f| {
-                f.is_finite() || crate::cluster::apply_level::non_finite_float_semantics_enabled()
+                f.is_finite()
+                    || (crate::cluster::apply_level::non_finite_float_semantics_enabled()
+                        && !crate::cluster::apply_level::legacy_relational_type_coercion_active())
             })
             .map(JsonValue::Float)
             .unwrap_or_else(|| val.clone()),
@@ -15432,7 +15434,9 @@ impl CustomTableStore {
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
         let mut coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
-        if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+        if crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && !crate::cluster::apply_level::non_finite_float_feature_active()
+        {
             for row in &mut coerced_rows {
                 for v in row.values_mut() {
                     sanitize_non_finite_floats_to_null(v);
@@ -15544,7 +15548,9 @@ impl CustomTableStore {
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
         let mut coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
-        if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+        if crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && !crate::cluster::apply_level::non_finite_float_feature_active()
+        {
             for row in &mut coerced_rows {
                 for v in row.values_mut() {
                     sanitize_non_finite_floats_to_null(v);
@@ -29961,13 +29967,14 @@ impl CustomTableStore {
 
         let keep_clean = state.clean_deduped || surviving.is_empty();
         let keep_clean_l2 = state.clean_deduped_level2 || surviving.is_empty();
-        self.replace_all_data_locked_with_raft_step_and_l2(
+        self.replace_all_data_locked_with_raft_step_and_l2_cancellable(
             table,
             state,
             &surviving,
             keep_clean,
             keep_clean_l2,
             raft_step,
+            None,
         )?;
         if surviving.is_empty() {
             self.persist_entry(state, None)?;
@@ -34432,25 +34439,6 @@ impl CustomTableStore {
     /// Atomically replace all segments + memtable of `table` with `rows` in a
     /// single new `.ctseg` (or 0 segments if `rows` is empty), update manifest,
     /// remove old `.ctseg` files, and reset `.wal`.
-    fn replace_all_data_locked_with_l2(
-        &self,
-        table: &str,
-        state: &mut TableState,
-        rows: &[StoredRow],
-        mark_clean_deduped: bool,
-        mark_clean_deduped_level2: bool,
-    ) -> Result<()> {
-        self.replace_all_data_locked_with_raft_step_and_l2_cancellable(
-            table,
-            state,
-            rows,
-            mark_clean_deduped,
-            mark_clean_deduped_level2,
-            None,
-            None,
-        )
-    }
-
     fn replace_all_data_locked_with_raft_step(
         &self,
         table: &str,
@@ -34470,6 +34458,7 @@ impl CustomTableStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replace_all_data_locked_with_raft_step_and_l2_cancellable(
         &self,
         table: &str,
@@ -38387,7 +38376,8 @@ fn encode_json_column_with_profile(
     } else {
         buf.push(COL_ENC_JSON_LINES);
         let allow_internal_tag =
-            allow_nf && !crate::cluster::apply_level::canonicalize_non_finite_floats_active();
+            (allow_nf || crate::cluster::apply_level::non_finite_float_feature_active())
+                && !crate::cluster::apply_level::canonicalize_non_finite_floats_active();
         for v in values {
             if matches!(v, JsonValue::Null) {
                 buf.extend_from_slice(&0u32.to_le_bytes());
@@ -43244,7 +43234,8 @@ fn encode_extra_column(extras: &[BTreeMap<String, JsonValue>]) -> Vec<u8> {
     } else {
         buf.push(COL_ENC_JSON_LINES);
         let allow_internal_tag =
-            allow_nf && !crate::cluster::apply_level::canonicalize_non_finite_floats_active();
+            (allow_nf || crate::cluster::apply_level::non_finite_float_feature_active())
+                && !crate::cluster::apply_level::canonicalize_non_finite_floats_active();
         for m in extras {
             if m.is_empty() {
                 buf.extend_from_slice(&0u32.to_le_bytes());
@@ -63727,7 +63718,11 @@ const CT_ROW_DECODE_MAX_PASSES: usize = 8;
 /// `BTreeMap` leaf node or `Vec<JsonValue>`.
 fn estimate_json_heap_bytes(v: &JsonValue) -> usize {
     match v {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => 0,
         JsonValue::String(s) => {
             if s.is_empty() {
                 0
@@ -80073,10 +80068,10 @@ pub(crate) fn validate_and_normalize_temporal_value_for_type_name_at(
                     }
                     Ok(ParsedTemporal::Infinity(_)) => Ok(None),
                     Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
-                        "column '{col_name}' of type {col_type}: date/time field value out of range: '{s}'"
+                        "column '{col_name}' of type {col_type}: date/time field value out of range"
                     ))),
                     Err(TemporalParseError::Syntax) => Err(DbError::InvalidArgument(format!(
-                        "column '{col_name}' of type {col_type}: invalid input syntax for type timestamp: '{s}'"
+                        "column '{col_name}' of type {col_type}: invalid input syntax for type timestamp"
                     ))),
                 }
             }
@@ -80087,9 +80082,6 @@ pub(crate) fn validate_and_normalize_temporal_value_for_type_name_at(
     } else if low == "interval" || low.starts_with("interval ") || low.starts_with("interval(") {
         match val {
             JsonValue::String(s) if is_valid_interval_str(s) => Ok(None),
-            JsonValue::String(s) => Err(DbError::InvalidArgument(format!(
-                "column '{col_name}' of type {col_type}: invalid input syntax for type interval: '{s}'"
-            ))),
             _ => Err(DbError::InvalidArgument(format!(
                 "column '{col_name}' of type {col_type}: invalid input syntax for type interval"
             ))),
@@ -110515,7 +110507,7 @@ fn non_nullable_float_null_refusal_follows_the_entry_apply_level() {
             ("score".into(), JsonValue::Null),
             ("score32".into(), JsonValue::Null),
         ]);
-        normalize_mutated_row(&mut row, &original, &schema, &declared)
+        normalize_mutated_row(&mut row, &original, &schema, &declared, &mut None)
     };
     assert!(
         coerce_custom_rows_for_schema(&schema, rows()).is_err(),

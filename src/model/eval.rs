@@ -558,6 +558,7 @@ impl EvalScore {
         .find_map(|k| match v.get(k) {
             Some(JsonValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
             Some(JsonValue::Int(i)) => Some(i.to_string()),
+            Some(JsonValue::UInt(u)) => Some(u.to_string()),
             _ => None,
         })
         .unwrap_or_default();
@@ -608,6 +609,7 @@ impl EvalScore {
             match val {
                 JsonValue::Bool(b) => value_bool = Some(*b),
                 JsonValue::Int(i) => value_num = Some(*i as f64),
+                JsonValue::UInt(u) => value_num = Some(*u as f64),
                 JsonValue::Float(f) if f.is_finite() => value_num = Some(*f),
                 JsonValue::String(s) if !s.is_empty() => value_cat = Some(s.clone()),
                 _ => {}

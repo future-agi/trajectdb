@@ -1091,6 +1091,10 @@ fn hash_json_value_typed(val: Option<&JsonValue>, buf: &mut Vec<u8>) {
             buf.push(3);
             buf.extend_from_slice(&i.to_le_bytes());
         }
+        Some(JsonValue::UInt(u)) => {
+            buf.push(8);
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
         Some(JsonValue::Float(f)) => {
             buf.push(4);
             let bits = if *f == 0.0 {

@@ -839,14 +839,15 @@ fn pgwire_datetime64_ns_text_wire_truncates_to_microseconds() {
     // Nanosecond projection remains exact
     assert_eq!(pg_cell_str(&resp.rows[1][2]).as_deref(), Some("123456000"));
 
-    // Integer-stored DateTime64 cells must NOT be misinterpreted as seconds/dates in text mode
+    // Integer-stored DateTime64(9) cells must use nanosecond scale (not seconds/dates) and
+    // format as microsecond-truncated PostgreSQL timestamptz wire text in text mode
     db.query("INSERT INTO ts_events VALUES (4, -876543211)").unwrap();
     let int_ts = pg_simple(&mut s, "SELECT ts FROM ts_events WHERE id = 4");
     assert!(int_ts.error_code.is_none(), "int dt64 query error: {:?}", int_ts.error_msg);
     assert_eq!(
         pg_cell_str(&int_ts.rows[0][0]).as_deref(),
-        Some("-876543211"),
-        "integer DateTime64 cell must stay raw integer text in default text mode"
+        Some("1969-12-31 23:59:59.123456+00"),
+        "integer DateTime64(9) cell must format using nanosecond scale truncated to microseconds"
     );
 
     drop(srv);

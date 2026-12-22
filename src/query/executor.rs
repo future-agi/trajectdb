@@ -36927,7 +36927,6 @@ fn execute_select_leaf_inner(
         }
     }
 
-    let memtable_has_lww_flag = guard.memtable_has_lww_attrs();
     let memtable_has_raw_id_flag = guard.memtable_has_raw_id_attrs();
     let raw_id_bloom_hit = memtable_has_raw_id_flag
         || guard
@@ -37033,12 +37032,11 @@ fn execute_select_leaf_inner(
         let eff_lww_read_dedup = g
             .lww_read_dedup_needed
             .load(std::sync::atomic::Ordering::Acquire);
-        let (mut memtable_snap, snap_has_lww) = if qctx.skip_memtable && !eff_lww_read_dedup {
+        let (mut memtable_snap, _snap_has_lww) = if qctx.skip_memtable && !eff_lww_read_dedup {
             (Vec::new(), false)
         } else {
             g.span_memtable.snapshot_all_with_lww_flag()
         };
-        let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
         let use_durable_lww_tombs = g.use_durable_lww_tombstones();
         let fast_has_lww_tombs =
             use_durable_lww_tombs && eff_lww_read_dedup && !g.lww_tombstones.is_empty();
@@ -37047,7 +37045,7 @@ fn execute_select_leaf_inner(
         } else {
             None
         };
-        let eff_lww_active = eff_lww_read_dedup || eff_memtable_has_lww || fast_has_lww_tombs;
+        let eff_lww_active = eff_lww_read_dedup || fast_has_lww_tombs;
         // This list replaces `matching_segs` when LWW is active, so it keeps every segment for
         // BM25 statements too, as the standard path's copy does (`TRA-28`).
         let lww_candidate_segs: Vec<Arc<ColumnarSegment>> = if eff_lww_active {
@@ -37925,13 +37923,12 @@ fn execute_select_leaf_inner(
                 let eff_lww_read_dedup = g
                     .lww_read_dedup_needed
                     .load(std::sync::atomic::Ordering::Acquire);
-                let (mut memtable_snap, snap_has_lww) =
+                let (mut memtable_snap, _snap_has_lww) =
                     if qctx.skip_memtable && !eff_lww_read_dedup {
                         (Vec::new(), false)
                     } else {
                         g.span_memtable.snapshot_all_with_lww_flag()
                     };
-                let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
                 let use_durable_lww_tombs = g.use_durable_lww_tombstones();
                 let has_lww_tombs =
                     use_durable_lww_tombs && eff_lww_read_dedup && !g.lww_tombstones.is_empty();
@@ -37940,7 +37937,7 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 };
-                let eff_lww_active = eff_lww_read_dedup || eff_memtable_has_lww || has_lww_tombs;
+                let eff_lww_active = eff_lww_read_dedup || has_lww_tombs;
 
                 // PETABYTE LOCK-FREE COLUMNAR ENTITY ROLLUP for `traces`, `users`, `sessions`/`conversations`!
                 // Rolls up directly from ProjectedColumns + targeted ShreddedAttrBlock (ZERO Span::decode_bin!),
@@ -85034,7 +85031,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
-                                let run_load = || {
+                                let run_table_load = || {
                                     crate::storage::custom_tables::with_ct_worker_cap_pin(
                                         cap_pin,
                                         || {
@@ -85067,21 +85064,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                                                                             || {
                                                                                 if track_enc {
                                                                                     crate::storage::custom_tables::track_named_encrypted_col_reads(
-                                                                                        || {
-                                                                                            crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                                                                cap_pin,
-                                                                                                || load_fn(u, &u_preds),
-                                                                                            )
-                                                                                        },
+                                                                                        run_table_load,
                                                                                     )
                                                                                 } else {
-                                                                                    (
-                                                                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                                                            cap_pin,
-                                                                                            || load_fn(u, &u_preds),
-                                                                                        ),
-                                                                                        false,
-                                                                                    )
+                                                                                    (run_table_load(), false)
                                                                                 }
                                                                             },
                                                                         )

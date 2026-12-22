@@ -10072,7 +10072,7 @@ impl ShardRaftGroup {
                 let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
                 for &seq in &session.tombstone_chunks {
                     let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    for (k, v) in part.lww_tombstones {
+                    for (k, v) in part.0.lww_tombstones {
                         snap_tombs
                             .entry(k)
                             .and_modify(|cur| *cur = (*cur).max(v))
@@ -10398,6 +10398,25 @@ impl ShardRaftGroup {
             false,
         )
         .map(|(owned, _)| owned)
+    }
+
+    #[cfg(test)]
+    fn install_snapshot_into_db_at_level(
+        &self,
+        snap: &ShardSnapshotPayload,
+        owned_traces: &HashSet<TraceId>,
+        prev_tombstone_traces: &HashSet<TraceId>,
+        apply_level: u32,
+        snap_apply_level: u32,
+    ) -> Result<(HashSet<TraceId>, HashSet<TraceId>)> {
+        self.install_snapshot_into_db_at_level_with_internal_floats(
+            snap,
+            owned_traces,
+            prev_tombstone_traces,
+            apply_level,
+            snap_apply_level,
+            false,
+        )
     }
 
     fn install_snapshot_into_db_at_level_with_internal_floats(
@@ -11122,12 +11141,17 @@ impl ShardRaftGroup {
         // in JSON-serialized span fields and custom-table rows to `Null` on replicated writes
         // (e.g. `ApplyLocalHttpWrite` OTLP `/v1/traces`), leaving binary `cost_usd` untouched, so
         // every replica, WAL replay, segment flush, and canonical level-1 snapshot agree on them.
+        let non_finite_feature_active = self.non_finite_float_active_for_index(entry.index)?;
         let canonicalize_non_finite = envelope.apply_level
             < crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
-            && !self.non_finite_float_active_for_index(entry.index)?;
+            && !non_finite_feature_active;
         let _canonicalize_non_finite =
             crate::cluster::apply_level::CanonicalizeNonFiniteFloatsScope::enter(
                 canonicalize_non_finite,
+            );
+        let _non_finite_feature =
+            crate::cluster::apply_level::NonFiniteFloatFeatureScope::enter(
+                non_finite_feature_active,
             );
         let _semantics_level = ScopedRaftApplySemanticsLevel::enter(envelope.semantics_level);
         // Image and edge-sync owners are recorded only for entries the leader marked.
@@ -22416,7 +22440,7 @@ fn format_materialized_temporal_keyword(
     }
 }
 
-fn skip_sql_ws_and_comments(s: &str, mut i: usize) -> usize {
+fn skip_sql_ws_and_comments_at(s: &str, mut i: usize) -> usize {
     let bytes = s.as_bytes();
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
@@ -22580,7 +22604,7 @@ fn rewrite_insert_values_temporal_keywords(
         }
         if let Some((end, _)) = sql_quoted_span_end(s, i, dialect) {
             let tok = &s[i..end];
-            let next_non_ws = skip_sql_ws_and_comments(s, end);
+            let next_non_ws = skip_sql_ws_and_comments_at(s, end);
             let ends_slot = bytes
                 .get(next_non_ws)
                 .is_some_and(|&b| b == b',' || b == b')');
@@ -22720,7 +22744,7 @@ fn rewrite_update_assignments_temporal_keywords(
                 continue;
             }
             if top_level && after_eq {
-                let next = skip_sql_ws_and_comments(s, end);
+                let next = skip_sql_ws_and_comments_at(s, end);
                 let ends_rhs = next >= bytes.len()
                     || matches!(bytes[next], b',' | b';')
                     || s[next..]
@@ -37599,9 +37623,10 @@ mod tests {
                 command: make_cmd(&page1).to_log_bytes_issued(
                     LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
                     None,
-                    false,
-                    false,
-                    true,
+                    LogEnvelopeFlags {
+                        owner_resolved: true,
+                        ..LogEnvelopeFlags::default()
+                    },
                 ),
             },
             false,
@@ -39586,7 +39611,14 @@ mod tests {
                 sql: sql.into(),
                 caller_role: None,
             }
-            .to_log_bytes_issued(1, None, false, true, false),
+            .to_log_bytes_issued(
+                1,
+                None,
+                LogEnvelopeFlags {
+                    strict_write_values: true,
+                    ..LogEnvelopeFlags::default()
+                },
+            ),
         };
 
         // Sanity check: the `strict_write_values` stamp STILL rejects undecodable container text
@@ -39747,7 +39779,7 @@ mod tests {
                 sql: sql.into(),
                 caller_role: None,
             }
-            .to_log_bytes_issued(LEVEL_STRICT_TEMPORAL_VALUES, None, false, false, false),
+            .to_log_bytes_issued(LEVEL_STRICT_TEMPORAL_VALUES, None, LogEnvelopeFlags::default()),
         };
 
         // Valid level-2 control entries (proves level-2 path works cleanly on valid inputs).
@@ -40874,9 +40906,7 @@ mod tests {
                     command: logged_cmd.to_log_bytes_issued(
                         LEVEL_STRICT_TEMPORAL_VALUES,
                         None,
-                        false,
-                        false,
-                        false,
+                        LogEnvelopeFlags::default(),
                     ),
                 };
                 let outcome = leader.apply_single_entry(&entry, false)?;
@@ -54853,8 +54883,12 @@ mod tests {
 
         // Once peer 3 upgrades and `non_finite_float_v1` activates, a subsequent downgrade of
         // peer 3 causes the leader to withhold both entries and snapshots (capability probe only).
+        // Use a fresh `span_id` so the proposal is a new row rather than an equal-version
+        // replacement of the level-1 span already stored above.
         set_peer_caps(&leader, 3, Some(advertised_capabilities()));
-        let act_span_idx = propose_spans(&leader, std::slice::from_ref(&span));
+        let mut act_span = span.clone();
+        act_span.span_id = SpanId::new_random();
+        let act_span_idx = propose_spans(&leader, std::slice::from_ref(&act_span));
         assert_eq!(
             proposed_cmd_at(&leader, act_span_idx - 1),
             MultiRaftCmd::ActivateFeature {
@@ -55149,6 +55183,7 @@ mod tests {
             databases_json: None,
             mv_catalog_json: None,
             dictionaries_json: None,
+            lww_tombstones: Vec::new(),
         };
         let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
         let follower_single_db = span_parts_db(&dir.join("follower_single"));
@@ -55246,6 +55281,7 @@ mod tests {
             dictionaries_json: None,
             active_features: BTreeMap::new(),
             catalog_part: None,
+            lww_tombstones: Vec::new(),
         };
         let lvl1_chunk_text =
             String::from_utf8(lvl1_chunk.to_raw_json_at_level(Some(APPLY_LEVEL_MIN))).unwrap();
@@ -55623,6 +55659,7 @@ mod tests {
             databases_json: None,
             mv_catalog_json: None,
             dictionaries_json: None,
+            lww_tombstones: Vec::new(),
         };
         let single_bytes =
             single_lvl1_feat.to_bytes_at_level_with_features(Some(APPLY_LEVEL_MIN), &active_features_map);
@@ -55913,6 +55950,7 @@ mod tests {
             databases_json: None,
             mv_catalog_json: Some(assembled_l2),
             dictionaries_json: None,
+            lww_tombstones: Vec::new(),
         };
         let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
         let follower_single_db = span_parts_db(&dir.join("follower_single"));
@@ -55998,6 +56036,7 @@ mod tests {
             databases_json: None,
             mv_catalog_json: Some(l1_whole),
             dictionaries_json: None,
+            lww_tombstones: Vec::new(),
         };
         let l1_bytes = single_l1.to_bytes_at_level(Some(APPLY_LEVEL_MIN));
         assert!(
@@ -57069,7 +57108,14 @@ mod tests {
                             .into(),
                         None,
                     )
-                    .to_log_bytes_issued(1, None, false, true, false),
+                    .to_log_bytes_issued(
+                1,
+                None,
+                LogEnvelopeFlags {
+                    strict_write_values: true,
+                    ..LogEnvelopeFlags::default()
+                },
+            ),
                 },
                 RaftLogEntry {
                     index: 2,
@@ -57079,7 +57125,14 @@ mod tests {
                         "INSERT INTO t_raft_strict VALUES (1, 1.5, 2.5), (2, NULL, NULL)".into(),
                         None,
                     )
-                    .to_log_bytes_issued(1, None, false, true, false),
+                    .to_log_bytes_issued(
+                1,
+                None,
+                LogEnvelopeFlags {
+                    strict_write_values: true,
+                    ..LogEnvelopeFlags::default()
+                },
+            ),
                 },
                 RaftLogEntry {
                     index: 3,
@@ -57090,7 +57143,14 @@ mod tests {
                             .into(),
                         None,
                     )
-                    .to_log_bytes_issued(1, None, false, true, false),
+                    .to_log_bytes_issued(
+                1,
+                None,
+                LogEnvelopeFlags {
+                    strict_write_values: true,
+                    ..LogEnvelopeFlags::default()
+                },
+            ),
                 },
             ],
             leader_commit: 3,

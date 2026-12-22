@@ -1210,12 +1210,21 @@ impl IvfVectorIndex {
         // Validate exact dimensions and finiteness up front, normalize for Cosine, and exclude
         // zero-norm vectors under Cosine (where cosine distance is undefined, matching SQL).
         let (meta, adapted) = prepare_flat_vectors_prehashed(items, dim, norm, workers)?;
-        Self::build_and_save_from_adapted(&meta, &adapted, cfg, out_path, workers, max_exact_elems)
+        Self::build_and_save_from_adapted(
+            &meta,
+            &adapted,
+            raw_ids,
+            cfg,
+            out_path,
+            workers,
+            max_exact_elems,
+        )
     }
 
     fn build_and_save_from_adapted(
         items: &[PrehashedItemMeta],
         adapted: &[f32],
+        raw_ids: Option<&[(Option<String>, Option<String>)]>,
         cfg: &IvfBuildConfig,
         out_path: &Path,
         workers: usize,
@@ -2179,6 +2188,12 @@ impl IvfVectorIndex {
                     .checked_mul(self.dim)
                     .ok_or_else(|| DbError::Storage("TIVF compacted vector buffer overflow".into()))?,
             );
+            let preserve_raw_ids = !self.raw_id_dir.is_empty();
+            let mut rebuilt_raw_ids: Vec<(Option<String>, Option<String>)> = if preserve_raw_ids {
+                Vec::with_capacity(new_total_usize)
+            } else {
+                Vec::new()
+            };
             for (cid, ((keep, rq_raw), dir)) in cluster_keeps
                 .into_iter()
                 .zip(self.directory.iter())
@@ -2187,6 +2202,37 @@ impl IvfVectorIndex {
                 if keep.is_empty() {
                     continue;
                 }
+                let old_raw_by_idx: HashMap<u32, RawIdClusterEntry> =
+                    if preserve_raw_ids && let Some(old_entry) = self.raw_id_dir.get(cid)
+                        && old_entry.len > 0
+                    {
+                        let raw_buf = read_range(
+                            backing_file,
+                            old_entry.off,
+                            old_entry.len,
+                            old_entry.crc,
+                            "raw_ids",
+                        )?;
+                        decode_verified_raw_id_cluster_block(
+                            &raw_buf,
+                            old_entry.crc,
+                            cid as u32,
+                            self.is_encrypted,
+                            active_kr,
+                            IvfAadContext {
+                                dim: self.dim,
+                                nlist: self.nlist,
+                                total_vectors: self.total_vectors,
+                                rot_seed: self.rot_seed,
+                                rabitq_bits: self.rabitq_bits,
+                            },
+                        )?
+                        .into_iter()
+                        .map(|e| (e.local_idx, e))
+                        .collect()
+                    } else {
+                        HashMap::new()
+                    };
                 let old_cnt = dir.count as usize;
                 let exact_vals = if can_rebuild_from_exact {
                     let enc_ex = read_range(backing_file, dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
@@ -2262,6 +2308,18 @@ impl IvfVectorIndex {
                         tenant_hash,
                     });
                     adapted.extend_from_slice(vec_slice);
+                    if preserve_raw_ids {
+                        let pair = old_raw_by_idx
+                            .get(&(old_i as u32))
+                            .map(|e| {
+                                (
+                                    (!e.raw_trace_id.is_empty()).then(|| e.raw_trace_id.clone()),
+                                    (!e.raw_span_id.is_empty()).then(|| e.raw_span_id.clone()),
+                                )
+                            })
+                            .unwrap_or((None, None));
+                        rebuilt_raw_ids.push(pair);
+                    }
                 }
             }
             #[cfg(not(unix))]
@@ -2291,6 +2349,7 @@ impl IvfVectorIndex {
             let rebuilt = Self::build_and_save_from_adapted(
                 &meta,
                 &adapted,
+                preserve_raw_ids.then_some(rebuilt_raw_ids.as_slice()),
                 &rebuild_cfg,
                 out_path,
                 workers,

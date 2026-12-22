@@ -5989,16 +5989,6 @@ pub(crate) fn encode_http_native_chunk(
     out
 }
 
-/// Encode positional rows directly as a ClickHouse HTTP `FORMAT Native` (`rev = 0`) block without
-/// allocating an intermediate `Vec<RowMap>`.
-pub(crate) fn encode_http_native_block_rows_with_hints(
-    cols: &[String],
-    rows: &[Vec<JsonValue>],
-    type_hints: &[String],
-) -> Vec<u8> {
-    encode_http_native_block_rows_with_hints_and_rev(cols, rows, type_hints, 0)
-}
-
 pub(crate) fn encode_http_native_block_rows_with_hints_and_rev(
     cols: &[String],
     rows: &[Vec<JsonValue>],

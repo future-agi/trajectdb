@@ -132,6 +132,13 @@ impl PkKey {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(b) => Self::Bool(*b),
             JsonValue::Int(i) => Self::Int(*i),
+            JsonValue::UInt(u) => {
+                if let Ok(i) = i64::try_from(*u) {
+                    Self::Int(i)
+                } else {
+                    Self::UInt(*u)
+                }
+            }
             JsonValue::Float(f) => {
                 if f.is_nan() {
                     Self::FloatNaN
@@ -349,6 +356,11 @@ impl UserTable {
             }
             for col in &self.columns {
                 row.entry(col.name.clone()).or_insert(JsonValue::Null);
+            }
+        }
+        if !non_finite_float_encode_enabled() {
+            for v in row.values_mut() {
+                v.canonicalize_non_finite_in_place();
             }
         }
         row.entry("_rowid".into())
@@ -1672,6 +1684,11 @@ impl LiveUserTable {
                     row.entry(col.name.clone()).or_insert(JsonValue::Null);
                 }
             }
+            if !non_finite_float_encode_enabled() {
+                for v in row.values_mut() {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
             if !row.contains_key("_rowid") {
                 row.insert("_rowid".into(), JsonValue::Int(next_rowid as i64));
                 next_rowid = next_rowid.saturating_add(1);
@@ -2452,6 +2469,11 @@ impl StagedTableOverlay {
                 }
                 for col in &cols {
                     row.entry(col.name.clone()).or_insert(JsonValue::Null);
+                }
+            }
+            if !non_finite_float_encode_enabled() {
+                for v in row.values_mut() {
+                    v.canonicalize_non_finite_in_place();
                 }
             }
             let auto_rowid = !row.contains_key("_rowid");

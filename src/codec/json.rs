@@ -433,6 +433,10 @@ impl JsonValue {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             JsonValue::Int(i) => push_i64(out, *i),
+            JsonValue::UInt(u) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{u}");
+            }
             JsonValue::Float(f) => {
                 if f.is_finite() {
                     let s = f.to_string();
@@ -548,16 +552,20 @@ pub(crate) fn collect_non_finite_floats(val: &JsonValue) -> Vec<JsonValue> {
     fn walk(v: &JsonValue, path: &mut Vec<JsonValue>, out: &mut Vec<JsonValue>) {
         match v {
             JsonValue::Float(f) if !f.is_finite() => {
-                let tag = if f.is_nan() {
-                    "NaN"
+                let tag: String = if f.is_nan() {
+                    if f.to_bits() == f64::NAN.to_bits() {
+                        "NaN".into()
+                    } else {
+                        format!("NaN:{:016x}", f.to_bits())
+                    }
                 } else if *f == f64::INFINITY {
-                    "Infinity"
+                    "Infinity".into()
                 } else {
-                    "-Infinity"
+                    "-Infinity".into()
                 };
                 out.push(JsonValue::Array(vec![
                     JsonValue::Array(path.clone()),
-                    JsonValue::String(tag.into()),
+                    JsonValue::String(tag),
                 ]));
             }
             JsonValue::Array(arr) => {
@@ -603,7 +611,21 @@ pub(crate) fn restore_non_finite_floats(root: &mut JsonValue, entries: &[JsonVal
             "NaN" => f64::NAN,
             "Infinity" => f64::INFINITY,
             "-Infinity" => f64::NEG_INFINITY,
-            _ => continue,
+            other => {
+                if let Some(hex) = other.strip_prefix("NaN:")
+                    && hex.len() == 16
+                    && let Ok(bits) = u64::from_str_radix(hex, 16)
+                {
+                    let parsed = f64::from_bits(bits);
+                    if parsed.is_nan() {
+                        parsed
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
         };
         let mut cur = &mut *root;
         for step in path {
@@ -627,7 +649,9 @@ pub(crate) fn restore_non_finite_floats(root: &mut JsonValue, entries: &[JsonVal
                 }
             }
         }
-        *cur = JsonValue::Float(f);
+        if !matches!(cur, JsonValue::Float(existing) if !existing.is_finite()) {
+            *cur = JsonValue::Float(f);
+        }
     }
 }
 

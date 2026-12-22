@@ -9361,21 +9361,6 @@ impl ColumnarStore {
             .0)
     }
 
-    pub(crate) fn compact_tenant_partitioned_with_report_and_barriers_cancellable(
-        &mut self,
-        target_rows: usize,
-        watermark_barriers: &[u64],
-        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<HotCompactionReport> {
-        Ok(self
-            .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
-                target_rows,
-                watermark_barriers,
-                shutdown_cancel,
-            )?
-            .0)
-    }
-
     pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers(
         &mut self,
         target_rows: usize,

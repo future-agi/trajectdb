@@ -431,6 +431,8 @@ pub(super) fn hits_with_partitions(
                 node_id: u32::MAX,
                 trace_id,
                 span_id,
+                raw_trace_id: None,
+                raw_span_id: None,
                 distance: dist,
                 similarity,
             };

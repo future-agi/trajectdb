@@ -3105,26 +3105,6 @@ fn format_pg_timestamp_micros(pg_micros: i64) -> String {
     }
 }
 
-fn format_pg_timestamp_text(pg_micros: i64, with_tz: bool) -> String {
-    let unix_micros = pg_micros.saturating_add(PG_EPOCH_UNIX_MICROS);
-    let unix_secs = unix_micros.div_euclid(1_000_000);
-    let rem_micros = unix_micros.rem_euclid(1_000_000);
-    let unix_days = unix_secs.div_euclid(86_400);
-    let sod = unix_secs.rem_euclid(86_400);
-    let (y, m, d) = unix_days_to_civil(unix_days);
-    let hh = sod / 3600;
-    let mm = (sod % 3600) / 60;
-    let ss = sod % 60;
-    let tz = if with_tz { "+00" } else { "" };
-    if rem_micros == 0 {
-        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}{tz}")
-    } else {
-        let frac_full = format!("{rem_micros:06}");
-        let frac = frac_full.trim_end_matches('0');
-        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac}{tz}")
-    }
-}
-
 fn parse_pg_date_to_pg_days(v: &JsonValue) -> Option<i32> {
     match v {
         JsonValue::String(s) => {
@@ -11037,26 +11017,42 @@ fn try_handle_pg_catalog_query(
             }
         }
     }
-    if from_tables.len() > 1
-        || from_tail_trimmed.starts_with('(')
-        || upper.contains(" JOIN ")
-        || upper.contains(" OVER(")
-        || upper.contains(" OVER (")
-        || upper.contains("(SELECT ")
-        || upper.contains("( SELECT ")
-        || upper.contains(" ANY(")
-        || upper.contains(" ANY (")
-        || upper.contains(" SOME(")
-        || upper.contains(" SOME (")
-        || upper.contains(" ALL(")
-        || upper.contains(" ALL (")
-        || upper.contains(" UNION ")
-        || upper.contains("TO_REGTYPE")
-        || upper.contains("::REGTYPE")
-        || upper.contains("::REGCLASS")
-        || upper.contains("PG_GET_EXPR")
-        || upper.contains("FORMAT_TYPE")
-        || upper.contains("CAST(")
+    let is_pg_client_compat_catalog_query = upper.contains("_PG_EXPANDARRAY")
+        || upper.contains("PG_CATALOG.PG_INDEX")
+        || upper.contains("OPERATOR(PG_CATALOG.~)")
+        || upper.contains("RELTOASTRELID")
+        || upper.contains("PG_CATALOG.PG_GET_INDEXDEF(")
+        || upper.contains("PG_CATALOG.PG_GET_CONSTRAINTDEF(")
+        || upper.contains("PG_CATALOG.PG_GET_STATISTICSOBJDEF_COLUMNS(")
+        || upper.contains("PG_CATALOG.PG_GET_TRIGGERDEF(")
+        || upper.contains("PG_CATALOG.PG_PARTITION_ANCESTORS(")
+        || upper.contains("ARRAY(SELECT ")
+        || upper.contains("A.ATTCOLLATION <> T.TYPCOLLATION")
+        || upper.contains("PG_CATALOG.PG_PUBLICATION")
+        || upper.contains("PG_CATALOG.PG_POLICY")
+        || upper.contains("PG_CATALOG.PG_STATISTIC_EXT")
+        || upper.contains("PG_CATALOG.PG_INHERITS");
+    if !is_pg_client_compat_catalog_query
+        && (from_tables.len() > 1
+            || from_tail_trimmed.starts_with('(')
+            || upper.contains(" JOIN ")
+            || upper.contains(" OVER(")
+            || upper.contains(" OVER (")
+            || upper.contains("(SELECT ")
+            || upper.contains("( SELECT ")
+            || upper.contains(" ANY(")
+            || upper.contains(" ANY (")
+            || upper.contains(" SOME(")
+            || upper.contains(" SOME (")
+            || upper.contains(" ALL(")
+            || upper.contains(" ALL (")
+            || upper.contains(" UNION ")
+            || upper.contains("TO_REGTYPE")
+            || upper.contains("::REGTYPE")
+            || upper.contains("::REGCLASS")
+            || upper.contains("PG_GET_EXPR")
+            || upper.contains("FORMAT_TYPE")
+            || upper.contains("CAST("))
     {
         return None;
     }
@@ -13433,6 +13429,21 @@ pub(crate) fn materialize_pg_catalog_table(
         )),
         "pg_proc" | "pg_trigger" | "pg_depend" | "pg_shdepend" | "pg_rewrite" | "pg_extension"
         | "pg_sequence" => Ok(to_maps(&["oid"], Vec::new())),
+        "pg_partitioned_table" => Ok(to_maps(&["partrelid", "partstrat"], Vec::new())),
+        "pg_rules" => Ok(to_maps(&["rulename", "ev_class"], Vec::new())),
+        "pg_foreign_table" => Ok(to_maps(&["ftrelid"], Vec::new())),
+        "pg_policy" => Ok(to_maps(
+            &["oid", "polname", "polrelid", "polcmd", "polpermissive", "polroles", "polqual", "polwithcheck"],
+            Vec::new(),
+        )),
+        "pg_statistic_ext" => Ok(to_maps(
+            &["oid", "stxrelid", "stxname", "stxnamespace", "stxkind", "stxstattarget"],
+            Vec::new(),
+        )),
+        "pg_publication" => Ok(to_maps(&["oid", "pubname", "pubowner", "puballtables"], Vec::new())),
+        "pg_publication_rel" => Ok(to_maps(&["oid", "prpubid", "prrelid", "prqual", "prattrs"], Vec::new())),
+        "pg_publication_namespace" => Ok(to_maps(&["oid", "pnpubid", "pnnspid"], Vec::new())),
+        "pg_publication_tables" => Ok(to_maps(&["pubname", "schemaname", "tablename"], Vec::new())),
         _ => Err(crate::error::DbError::NotFound(format!(
             "table 'pg_catalog.{table_lower}' not found"
         ))),
@@ -13473,6 +13484,15 @@ pub(crate) fn is_known_virtual_pg_catalog_table(table_lower: &str) -> bool {
             | "pg_extension"
             | "pg_sequence"
             | "pg_auth_members"
+            | "pg_partitioned_table"
+            | "pg_rules"
+            | "pg_foreign_table"
+            | "pg_policy"
+            | "pg_statistic_ext"
+            | "pg_publication"
+            | "pg_publication_rel"
+            | "pg_publication_namespace"
+            | "pg_publication_tables"
     )
 }
 
@@ -14438,7 +14458,7 @@ fn projected_pg_type(
                     if matches!(arg, Expr::Literal(Literal::Null)) {
                         continue;
                     }
-                    let arg_ty = projected_pg_type(arg, columns, for_prepared_describe)?;
+                    let arg_ty = projected_pg_type(arg, columns, qual_columns, for_prepared_describe)?;
                     match elem_oid {
                         None => elem_oid = Some(arg_ty.oid),
                         Some(cur) if cur == arg_ty.oid => {}
@@ -15176,10 +15196,12 @@ fn describe_statement_columns_detailed(
         active_database,
         &[],
         expand_join_star,
+        for_prepared_describe,
         join_star_out,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn describe_statement_columns_detailed_with_params(
     db: &TrajectDb,
     sql: &str,
@@ -15187,6 +15209,7 @@ fn describe_statement_columns_detailed_with_params(
     active_database: Option<&str>,
     param_oids: &[u32],
     expand_join_star: bool,
+    for_prepared_describe: bool,
     join_star_out: Option<&mut Option<JoinStarShape>>,
 ) -> Option<(Vec<String>, Vec<PgResultType>, Vec<bool>)> {
     let cleaned = strip_pg_sql_comments(sql);
@@ -15377,7 +15400,9 @@ fn describe_statement_columns_detailed_with_params(
                     }
                     _ => return,
                 };
-                let Some(tcols) = resolve_table_pg_columns(db, tbl_name, &catalog_access) else {
+                let Some(tcols) =
+                    resolve_table_pg_columns(db, tbl_name, &catalog_access, for_prepared_describe)
+                else {
                     return;
                 };
                 let bare_tbl = tbl_name.rsplit('.').next().unwrap_or(tbl_name);
@@ -15434,7 +15459,8 @@ fn describe_statement_columns_detailed_with_params(
             register_select_qual_cols(&select, &mut qual_col_oid_map);
         }
         if join_star.is_none() && has_star && expand_join_star {
-            join_star = describe_join_star_columns(db, &select, &catalog_access);
+            join_star =
+                describe_join_star_columns(db, &select, &catalog_access, for_prepared_describe);
         }
         if projections.is_empty() {
             projections = select.projections;
@@ -16316,22 +16342,8 @@ fn send_data_row(
             }
             JsonValue::Int(_) if matches!(oid, OID_TIMESTAMP | OID_TIMESTAMPTZ) => {
                 let s = parse_pg_timestamp_to_pg_micros_with_prec(v, ty.scale)
-                    .map(|m| format_pg_timestamp_text(m, false))
+                    .map(|m| format_pg_timestamp_wire_text(m, oid == OID_TIMESTAMPTZ))
                     .unwrap_or_else(|| format_text_cell(v));
-                b.extend_from_slice(&(s.len() as i32).to_be_bytes());
-                b.extend_from_slice(s.as_bytes());
-            }
-            JsonValue::String(raw) if oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ => {
-                let needs_microsecond_truncation = raw.split_once('.').is_some_and(|(_, frac)| {
-                    frac.bytes().take_while(|c| c.is_ascii_digit()).count() > 6
-                });
-                let s = if needs_microsecond_truncation
-                    && let Some(pg_us) = parse_pg_timestamp_to_pg_micros(v)
-                {
-                    format_pg_timestamp_wire_text(pg_us, oid == OID_TIMESTAMPTZ)
-                } else {
-                    format_text_cell(v)
-                };
                 b.extend_from_slice(&(s.len() as i32).to_be_bytes());
                 b.extend_from_slice(s.as_bytes());
             }

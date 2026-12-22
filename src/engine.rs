@@ -7532,6 +7532,7 @@ impl TrajectDb {
                 &ivf_remote_exclusions_path(&storage_root),
             ))?;
         }
+        let active_kr = active_master_kr;
         let ivf_journal = load_ivf_exclusions(&storage_root, active_kr)?;
         let remote_descriptor = load_remote_ivf_descriptor(&storage_root, active_kr);
         let remote_ivf_dim = remote_descriptor.as_ref().map(|d| d.dim);
@@ -14651,7 +14652,10 @@ impl TrajectDb {
             self.data_generation.fetch_add(1, Ordering::SeqCst);
             false
         };
-        if memtable_dup && let Ok(db) = self.inner.read() {
+        if !already_lww_reconciled
+            && memtable_dup
+            && let Ok(db) = self.inner.read()
+        {
             set_lww_dedup_needed_durable(&db);
         }
 
@@ -15121,10 +15125,17 @@ impl TrajectDb {
         // Detect unversioned span rewrites (same `(trace_id, span_id)` re-sent without `_version`)
         // across the coalesced batch, active/flushing memtable, and flushed segments so every query
         // shape (point lookup, scan, aggregate, filter, LIKE, SEARCH_TEXT, BM25, RRF, vector)
-        // reconciles to the same visible row.
-        if !mark_lww_unreconciled && !db.lww_read_dedup_needed.load(Ordering::Acquire) {
+        // reconciles to the same visible row. Skip already-reconciled `ingest_spans_lww` requests,
+        // which atomically prune superseded memtable/segment copies without needing read-time dedup.
+        if !mark_lww_unreconciled
+            && any_unreconciled_req
+            && !db.lww_read_dedup_needed.load(Ordering::Acquire)
+        {
             let mut batch_seen: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(total_spans);
             'dup_scan: for req in reqs.iter() {
+                if req.already_lww_reconciled {
+                    continue;
+                }
                 for &(tid, sid) in &req.span_ids {
                     if !batch_seen.insert((tid, sid))
                         || db.span_memtable.contains_span_id(&tid, &sid)
@@ -15135,6 +15146,7 @@ impl TrajectDb {
                 }
             }
             if !mark_lww_unreconciled
+                && !batch_seen.is_empty()
                 && segments_contain_any_span_id(&db.columnar.segments, &batch_seen)
             {
                 mark_lww_unreconciled = true;
@@ -25955,7 +25967,7 @@ impl TrajectDb {
     pub(crate) fn prepared_stmt_sql(&self, name: &str, role: Option<&str>) -> Option<String> {
         let db = self.inner.read().ok()?;
         let key = Self::prepared_stmt_key(role, name);
-        db.prepared_stmts.get(&key).cloned()
+        db.prepared_stmts.get(&key).map(|e| e.sql_template.clone())
     }
 
     pub(crate) fn execute_prepared_in_database(
@@ -28874,11 +28886,12 @@ impl TrajectDb {
             Err(_) => {}
         }
         // Drop any currently tombstoned IDs so erased spans never come back on remote reattach.
-        let tomb_ids: HashSet<[u8; 24]> = db
+        let mut tomb_ids: HashSet<[u8; 24]> = HashSet::new();
+        let _ = db
             .lww_tombstones
-            .keys()
-            .map(|k| pack_ivf_id(k.trace_id, k.span_id))
-            .collect();
+            .for_each_active_key(db_key_ring.as_ref(), |k, _| {
+                tomb_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+            });
         ivf_delta::forget_erased(&mut merged_delta, &tomb_ids, &HashSet::new());
         let kept_delta = ivf_delta::retain_with_partitions(
             merged_delta,
@@ -36439,8 +36452,12 @@ impl TrajectDb {
             // Phase 5a already committed winning live rows into WAL + memtable; clear any
             // superseded tombstone floors BEFORE a tombstone-hit flush writes `lww_tombstones.bin`
             // so a crash after flush cannot leave a stale floor masking a committed live span.
-            for key in live_updates_to_prune.keys() {
-                db.lww_tombstones.remove(key);
+            let clear_kr = db.config.resolved_key_ring();
+            let clear_lsn = db.wal.last_lsn();
+            for (key, &live_ver) in &live_updates_to_prune {
+                let _ = db
+                    .lww_tombstones
+                    .clear_superseded(key, live_ver, clear_lsn, clear_kr.as_ref());
             }
             if mem_has_tombstone_hit {
                 flush_local_data_inner(&mut db, false)?;
@@ -38941,16 +38958,17 @@ fn remove_span_from_hnsw_parts(
     vector: &mut HnswIndex,
     partitions: &mut BTreeMap<usize, HnswIndex>,
     partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
-) {
-    vector.remove(trace_id, span_id);
+) -> bool {
+    let mut removed = vector.remove(trace_id, span_id);
     if let Some(old_dim) = partition_dims.remove(&(trace_id, span_id))
         && let Some(part) = partitions.get_mut(&old_dim)
     {
-        part.remove(trace_id, span_id);
+        removed |= part.remove(trace_id, span_id);
         if part.is_empty() {
             partitions.remove(&old_dim);
         }
     }
+    removed
 }
 
 fn extract_ivf_tenant_tags(sp: &Span) -> ivf_delta::DeltaTenantHashes {
@@ -48472,7 +48490,7 @@ impl TrajectDb {
                         .inner
                         .read()
                         .ok()
-                        .and_then(|g| g.prepared_stmts.get(&key).cloned()),
+                        .and_then(|g| g.prepared_stmts.get(&key).map(|e| e.sql_template.clone())),
                 };
                 if let Some(template) = template_opt
                     && let Ok(bound_sql) = bind_prepared_params(&template, params)
@@ -65609,16 +65627,20 @@ mod tests {
         let ctx_direct = capture_apply_context();
 
         let make_req =
-            |sp: Span, ctx: crate::cluster::apply_level::ApplyContextSnapshot| GroupCommitReq {
-                fallback_spans: Some(vec![sp]),
-                span_count: 1,
-                pre_merkle: None,
-                work_items: Vec::new(),
-                pii_redactions: 0,
-                has_lww_attrs: false,
-                already_lww_reconciled: false,
-                apply_ctx: ctx,
-                done: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
+            |sp: Span, ctx: crate::cluster::apply_level::ApplyContextSnapshot| {
+                let id = (sp.trace_id, sp.span_id);
+                GroupCommitReq {
+                    fallback_spans: Some(vec![sp]),
+                    span_count: 1,
+                    span_ids: vec![id],
+                    pre_merkle: None,
+                    work_items: Vec::new(),
+                    pii_redactions: 0,
+                    has_lww_attrs: false,
+                    already_lww_reconciled: false,
+                    apply_ctx: ctx,
+                    done: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
+                }
             };
 
         // (a) Direct leader commits a coalesced level-1 follower alongside a direct follower.
