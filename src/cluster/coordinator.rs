@@ -16675,15 +16675,132 @@ fn scatter_gather_parquet_export(
     }
 }
 
-fn is_cdc_delete_tombstone(row: &JsonValue) -> bool {
+fn is_cdc_delete_tombstone(row: &JsonValue, explicit_delete_col: Option<&str>) -> bool {
+    let is_truthy = |v: &JsonValue| match v {
+        JsonValue::Int(i) => *i != 0,
+        JsonValue::Bool(b) => *b,
+        JsonValue::String(s) => {
+            let t = s.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    };
+    if let Some(col) = explicit_delete_col {
+        return row.get(col).is_some_and(is_truthy);
+    }
     for col in ["_peerdb_is_deleted", "is_deleted"] {
         if let Some(v) = row.get(col)
-            && (v.as_i64() == Some(1) || v.as_bool() == Some(true))
+            && is_truthy(v)
         {
             return true;
         }
     }
     false
+}
+
+/// Inspect shard 0's writer catalog via `SHOW CREATE TABLE` to discover the target table's
+/// explicit `ReplacingMergeTree(..., is_deleted_col)` column name (for example
+/// `__trajectdb_cdc_is_deleted` on collision-relocated CDC tables, or `_peerdb_is_deleted` /
+/// `is_deleted` on default CDC tables).
+///
+/// Querying shard 0's writer directly avoids stateless-reader schema lag right after `CREATE TABLE`
+/// or mid-stream `ALTER TABLE RENAME COLUMN`. Returns `Ok(None)` for 4xx (such as table not found),
+/// non-`ReplacingMergeTree` engines, or single-argument `ReplacingMergeTree(ver)` tables (which
+/// fall back to the legacy `_peerdb_is_deleted`/`is_deleted` heuristic). Fails closed on 5xx or
+/// transport errors so a multi-shard tombstone is never silently misrouted.
+fn custom_table_replacing_delete_col(
+    state: &CoordinatorState,
+    shard0_eps: &[String],
+    raw_target_parts: &[&str],
+    fwd_hdrs: &[(String, String)],
+) -> std::result::Result<Option<String>, (u16, String)> {
+    if raw_target_parts.is_empty() {
+        return Ok(None);
+    }
+    let quoted_target = raw_target_parts
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(".");
+    let mut payload = BTreeMap::new();
+    payload.insert(
+        "sql".into(),
+        JsonValue::String(format!("SHOW CREATE TABLE {quoted_target}")),
+    );
+    let body = JsonValue::Object(payload).to_canonical_string();
+    let mut hdrs = fwd_hdrs.to_vec();
+    hdrs.push(("Content-Type".into(), "application/json".into()));
+    let (status, resp_bytes) = match send_with_safe_failover(
+        state,
+        shard0_eps,
+        "POST",
+        "/api/v1/query",
+        body.as_bytes(),
+        &hdrs,
+        true,
+        64 * 1024,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            return Err((
+                502,
+                format!(
+                    "cannot read ReplacingMergeTree schema of '{quoted_target}' for tombstone routing: {e}"
+                ),
+            ));
+        }
+    };
+    if status >= 500 {
+        let msg = String::from_utf8_lossy(&resp_bytes);
+        return Err((
+            status,
+            format!(
+                "cannot read ReplacingMergeTree schema of '{quoted_target}' for tombstone routing: {msg}"
+            ),
+        ));
+    }
+    if status != 200 {
+        return Ok(None);
+    }
+    let Ok(resp_str) = std::str::from_utf8(&resp_bytes) else {
+        return Ok(None);
+    };
+    let Ok(v) = json::parse(resp_str) else {
+        return Ok(None);
+    };
+    let ddl_opt = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .and_then(|rows| rows.first())
+        .and_then(|first_row| {
+            first_row
+                .as_array()
+                .and_then(|cols| cols.first())
+                .and_then(|c| c.as_str())
+                .or_else(|| {
+                    first_row
+                        .as_object()
+                        .and_then(|obj| obj.values().next())
+                        .and_then(|c| c.as_str())
+                })
+        });
+    let Some(ddl) = ddl_opt else {
+        return Ok(None);
+    };
+    match crate::query::parser::parse_query_with_dialect(
+        ddl,
+        crate::query::lexer::SqlDialect::ClickHouse,
+    ) {
+        Ok(crate::query::ast::Statement::CreateCustomTable {
+            engine:
+                crate::query::ast::ClickHouseTableEngineSpec::ReplacingMergeTree {
+                    is_deleted_col,
+                    ..
+                },
+            ..
+        }) => Ok(is_deleted_col),
+        _ => Ok(None),
+    }
 }
 
 /// Distributed ClickHouse `INSERT INTO <table> ... FORMAT JSONEachRow` router:
@@ -16911,13 +17028,40 @@ fn route_clickhouse_jsoneachrow_insert(
             // Partition custom-table rows by `trace_id` (or `id` for `traces` so physical `traces`
             // co-locates on the exact same shard as `spans`!, `trace_session_id` / `end_user_id` /
             // `item_hash` for companion tables); otherwise route to shard 0 (canonical owner).
-            // For CDC delete tombstones (`_peerdb_is_deleted=1` / `is_deleted=1|true`) whose shard
+            // For CDC delete tombstones (using the table's declared `ReplacingMergeTree`
+            // `is_deleted_col` when present, else `_peerdb_is_deleted`/`is_deleted`) whose shard
             // routing key is absent (or `trace_id` is NULL under PostgreSQL REPLICA IDENTITY DEFAULT),
             // broadcast the tombstone to ALL shards so zombie rows are never left behind on shard K!
+            let needs_tombstone_col = all_shards.len() > 1
+                && rows_json.iter().any(|row| {
+                    custom_table_row_shard_key(&target, row).is_none()
+                        || matches!(row.get("trace_id"), Some(JsonValue::Null))
+                });
+            let declared_delete_col = if needs_tombstone_col {
+                match custom_table_replacing_delete_col(
+                    state,
+                    &all_shards[0].endpoints,
+                    &raw_target_parts,
+                    fwd_hdrs,
+                ) {
+                    Ok(col) => col,
+                    Err((code, msg)) => {
+                        return HttpResponse::bytes(
+                            code,
+                            "text/plain; charset=utf-8",
+                            format!("Code: 1002. DB::Exception: {msg}\n").into_bytes(),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
             for row in rows_json {
                 let shard_key = custom_table_row_shard_key(&target, &row);
-                let broadcast_tombstone = is_cdc_delete_tombstone(&row)
-                    && (shard_key.is_none() || matches!(row.get("trace_id"), Some(JsonValue::Null)));
+                let broadcast_tombstone =
+                    is_cdc_delete_tombstone(&row, declared_delete_col.as_deref())
+                        && (shard_key.is_none()
+                            || matches!(row.get("trace_id"), Some(JsonValue::Null)));
                 if broadcast_tombstone {
                     for sg in &all_shards {
                         by_shard

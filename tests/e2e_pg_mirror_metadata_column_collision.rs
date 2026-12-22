@@ -24,12 +24,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use trajectdb::cluster::coordinator::{
+    parse_shard_spec, spawn_coordinator_with_config, CoordinatorConfig,
+};
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::now_unix_nanos;
+use trajectdb::server::http::spawn_server;
+use trajectdb::storage::custom_tables::CustomRow;
 use trajectdb::streaming::pg_cdc::{
     LocalTrajectDbSink, PgCdcCompatColumns, PgCdcSink, PgMirrorCheckpoint, PgMirrorConfig,
-    PgMirrorRunner, PgTlsMode,
+    PgMirrorRunner, PgTlsMode, RemoteHttpTrajectDbSink,
 };
 use trajectdb::streaming::NetworkEndpointPolicy;
 
@@ -1616,4 +1621,269 @@ fn test_live_pg_mirror_metadata_column_collision_snapshot_wal_parity_heal_and_mi
     drop(db_native);
     drop(pg);
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Verifies multi-shard remote coordinator `INSERT INTO <table> FORMAT JSONEachRow` routing for
+/// collision-relocated CDC tables (`ReplacingMergeTree(__trajectdb_cdc_version, __trajectdb_cdc_is_deleted)`):
+/// 1. Live rows whose user source columns carry `is_deleted = 1` / `_peerdb_is_deleted = 1` (with
+///    `__trajectdb_cdc_is_deleted = 0`) are NOT falsely detected as tombstones or broadcast to
+///    every shard — even when `trace_id` is `NULL` or absent.
+/// 2. Real CDC delete tombstones (`__trajectdb_cdc_is_deleted = 1`, `trace_id = NULL` under
+///    `REPLICA IDENTITY DEFAULT`) ARE detected from the table's declared `ReplacingMergeTree`
+///    delete column and broadcast to EVERY shard so zero zombie rows remain on shard K.
+/// 3. Immediately after an online `ALTER TABLE ... RENAME COLUMN _peerdb_is_deleted TO
+///    __trajectdb_cdc_is_deleted`, subsequent deletes using the new delete column broadcast cleanly
+///    to all shards with zero stale schema cache.
+#[test]
+fn test_multishard_coordinator_relocated_cdc_tombstone_broadcast_and_live_flag_isolation() {
+    let dir = temp_dir("coord_relocated_tombstone");
+    let s0_db = TrajectDb::open(DbConfig::new(dir.join("shard0"))).unwrap();
+    let s1_db = TrajectDb::open(DbConfig::new(dir.join("shard1"))).unwrap();
+    let s0_srv = spawn_server(s0_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let s1_srv = spawn_server(s1_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let ring =
+        parse_shard_spec(&format!("0=http://{},1=http://{}", s0_srv.addr, s1_srv.addr)).unwrap();
+    let coord =
+        spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let coord_url = format!("http://{}", coord.addr);
+
+    let sink = RemoteHttpTrajectDbSink::from_url(
+        &coord_url,
+        None,
+        None,
+        None,
+        NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        },
+    )
+    .unwrap();
+
+    // Part A: Relocated table with source columns `is_deleted` AND `_peerdb_is_deleted` plus
+    // non-key `trace_id` and internal `ReplacingMergeTree(__trajectdb_cdc_version, __trajectdb_cdc_is_deleted)`.
+    sink.execute_ddl(
+        "CREATE TABLE IF NOT EXISTS `relocated_events` (\
+            `id` Int64, \
+            `trace_id` Nullable(String), \
+            `is_deleted` Nullable(Int64), \
+            `_peerdb_is_deleted` Nullable(Int64), \
+            `payload` Nullable(String), \
+            `__trajectdb_cdc_version` Int64 DEFAULT 0, \
+            `__trajectdb_cdc_is_deleted` Int64 DEFAULT 0, \
+            `__trajectdb_cdc_synced_at` String DEFAULT ''\
+         ) ENGINE = ReplacingMergeTree(`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`) ORDER BY (`id`)",
+    )
+    .unwrap();
+
+    // 1. Insert 20 keyed live rows whose source `is_deleted = 1` and `_peerdb_is_deleted = 1`,
+    //    distributed across BOTH shard 0 and shard 1 by `trace_id`.
+    let mut keyed_rows = Vec::new();
+    for i in 1..=20i64 {
+        let mut r: CustomRow = BTreeMap::new();
+        r.insert("id".into(), JsonValue::Int(i));
+        r.insert("trace_id".into(), JsonValue::String(format!("trace-reloc-{i:04}")));
+        r.insert("is_deleted".into(), JsonValue::Int(1));
+        r.insert("_peerdb_is_deleted".into(), JsonValue::Int(1));
+        r.insert("payload".into(), JsonValue::String(format!("live-{i}")));
+        r.insert("__trajectdb_cdc_version".into(), JsonValue::Int(100));
+        r.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(0));
+        r.insert(
+            "__trajectdb_cdc_synced_at".into(),
+            JsonValue::String("2026-01-01 00:00:00.000".into()),
+        );
+        keyed_rows.push(r);
+    }
+    sink.insert_rows("relocated_events", keyed_rows, "reloc-keyed-1")
+        .unwrap();
+
+    let s0_after_keyed = s0_db
+        .query("SELECT COUNT(*) FROM `relocated_events` FINAL WHERE `__trajectdb_cdc_is_deleted` = 0")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let s1_after_keyed = s1_db
+        .query("SELECT COUNT(*) FROM `relocated_events` FINAL WHERE `__trajectdb_cdc_is_deleted` = 0")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert!(s0_after_keyed > 0, "expected rows on shard 0, got {s0_after_keyed}");
+    assert!(s1_after_keyed > 0, "expected rows on shard 1, got {s1_after_keyed}");
+    assert_eq!(s0_after_keyed + s1_after_keyed, 20);
+
+    // 2. Insert 2 live rows with `trace_id = NULL` (and one with absent `trace_id`), BOTH carrying
+    //    source `is_deleted = 1` and `_peerdb_is_deleted = 1` while `__trajectdb_cdc_is_deleted = 0`.
+    //    The coordinator must NOT mistake these live rows for tombstones and must route them ONLY
+    //    to shard 0 (shard 1 count must stay unchanged!).
+    let mut null_trace_live = Vec::new();
+    for (id, include_null_trace) in [(101i64, true), (102i64, false)] {
+        let mut r: CustomRow = BTreeMap::new();
+        r.insert("id".into(), JsonValue::Int(id));
+        if include_null_trace {
+            r.insert("trace_id".into(), JsonValue::Null);
+        }
+        r.insert("is_deleted".into(), JsonValue::Int(1));
+        r.insert("_peerdb_is_deleted".into(), JsonValue::Int(1));
+        r.insert("payload".into(), JsonValue::String(format!("live-null-{id}")));
+        r.insert("__trajectdb_cdc_version".into(), JsonValue::Int(100));
+        r.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(0));
+        r.insert(
+            "__trajectdb_cdc_synced_at".into(),
+            JsonValue::String("2026-01-01 00:00:00.000".into()),
+        );
+        null_trace_live.push(r);
+    }
+    sink.insert_rows("relocated_events", null_trace_live, "reloc-null-live")
+        .unwrap();
+
+    let s0_after_null_live = s0_db
+        .query("SELECT COUNT(*) FROM `relocated_events` FINAL WHERE `__trajectdb_cdc_is_deleted` = 0")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let s1_after_null_live = s1_db
+        .query("SELECT COUNT(*) FROM `relocated_events` FINAL WHERE `__trajectdb_cdc_is_deleted` = 0")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        s0_after_null_live,
+        s0_after_keyed + 2,
+        "live rows without trace_id must land on shard 0 only"
+    );
+    assert_eq!(
+        s1_after_null_live, s1_after_keyed,
+        "live rows with source is_deleted=1 must NOT be broadcast to shard 1"
+    );
+    assert_eq!(
+        sink.count_live_rows("relocated_events", "__trajectdb_cdc_is_deleted")
+            .unwrap(),
+        22
+    );
+
+    // 3. Delete all 20 keyed rows using REPLICA IDENTITY DEFAULT tombstones (`trace_id = NULL`,
+    //    `__trajectdb_cdc_is_deleted = 1`). Every shard (including shard 1!) must receive the
+    //    tombstones so zero zombie rows remain on shard 1!
+    let mut tombstones = Vec::new();
+    for i in 1..=20i64 {
+        let mut t: CustomRow = BTreeMap::new();
+        t.insert("id".into(), JsonValue::Int(i));
+        t.insert("trace_id".into(), JsonValue::Null);
+        t.insert("__trajectdb_cdc_version".into(), JsonValue::Int(200));
+        t.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(1));
+        t.insert(
+            "__trajectdb_cdc_synced_at".into(),
+            JsonValue::String("2026-01-01 00:01:00.000".into()),
+        );
+        tombstones.push(t);
+    }
+    sink.insert_rows("relocated_events", tombstones, "reloc-tombstones")
+        .unwrap();
+
+    let s1_after_del = s1_db
+        .query("SELECT COUNT(*) FROM `relocated_events` FINAL WHERE `__trajectdb_cdc_is_deleted` = 0")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        s1_after_del, 0,
+        "relocated CDC delete tombstones must broadcast to shard 1 and leave zero zombie rows"
+    );
+    assert_eq!(
+        sink.count_live_rows("relocated_events", "__trajectdb_cdc_is_deleted")
+            .unwrap(),
+        2,
+        "only the 2 un-deleted live rows (101, 102) must remain visible across the cluster"
+    );
+
+    // Part B: Online mid-stream metadata relocation (`ALTER TABLE ... RENAME COLUMN`) on a 2-shard
+    // coordinator: deletes immediately after renaming `_peerdb_is_deleted` -> `__trajectdb_cdc_is_deleted`
+    // must broadcast to shard 1 with zero stale schema cache.
+    sink.execute_ddl(
+        "CREATE TABLE IF NOT EXISTS `reloc_midstream` (\
+            `id` Int64, \
+            `trace_id` Nullable(String), \
+            `payload` Nullable(String), \
+            `_peerdb_version` Int64 DEFAULT 0, \
+            `_peerdb_is_deleted` Int64 DEFAULT 0, \
+            `_peerdb_synced_at` String DEFAULT ''\
+         ) ENGINE = ReplacingMergeTree(`_peerdb_version`, `_peerdb_is_deleted`) ORDER BY (`id`)",
+    )
+    .unwrap();
+    let mut mid_rows = Vec::new();
+    for i in 1..=12i64 {
+        let mut r: CustomRow = BTreeMap::new();
+        r.insert("id".into(), JsonValue::Int(i));
+        r.insert("trace_id".into(), JsonValue::String(format!("mid-trace-{i:04}")));
+        r.insert("payload".into(), JsonValue::String(format!("m-{i}")));
+        r.insert("_peerdb_version".into(), JsonValue::Int(10));
+        r.insert("_peerdb_is_deleted".into(), JsonValue::Int(0));
+        r.insert("_peerdb_synced_at".into(), JsonValue::String(String::new()));
+        mid_rows.push(r);
+    }
+    sink.insert_rows("reloc_midstream", mid_rows, "mid-seed")
+        .unwrap();
+    assert!(
+        s1_db
+            .query("SELECT COUNT(*) FROM `reloc_midstream` FINAL WHERE `_peerdb_is_deleted` = 0")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+
+    // Relocate metadata columns online and add colliding source column `_peerdb_is_deleted`.
+    sink.execute_ddl(
+        "ALTER TABLE `reloc_midstream` RENAME COLUMN IF EXISTS `_peerdb_version` TO `__trajectdb_cdc_version`",
+    )
+    .unwrap();
+    sink.execute_ddl(
+        "ALTER TABLE `reloc_midstream` RENAME COLUMN IF EXISTS `_peerdb_is_deleted` TO `__trajectdb_cdc_is_deleted`",
+    )
+    .unwrap();
+    sink.execute_ddl(
+        "ALTER TABLE `reloc_midstream` RENAME COLUMN IF EXISTS `_peerdb_synced_at` TO `__trajectdb_cdc_synced_at`",
+    )
+    .unwrap();
+    sink.execute_ddl(
+        "ALTER TABLE `reloc_midstream` ADD COLUMN IF NOT EXISTS `_peerdb_is_deleted` Nullable(Int64)",
+    )
+    .unwrap();
+
+    // Immediately delete all 12 rows using the relocated delete column (`trace_id = NULL`).
+    let mut mid_del = Vec::new();
+    for i in 1..=12i64 {
+        let mut t: CustomRow = BTreeMap::new();
+        t.insert("id".into(), JsonValue::Int(i));
+        t.insert("trace_id".into(), JsonValue::Null);
+        t.insert("__trajectdb_cdc_version".into(), JsonValue::Int(20));
+        t.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(1));
+        t.insert("__trajectdb_cdc_synced_at".into(), JsonValue::String(String::new()));
+        mid_del.push(t);
+    }
+    sink.insert_rows("reloc_midstream", mid_del, "mid-del")
+        .unwrap();
+    let s1_mid_after = s1_db
+        .query("SELECT COUNT(*) FROM `reloc_midstream` FINAL WHERE `__trajectdb_cdc_is_deleted` = 0")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(s1_mid_after, 0, "post-rename deletes must broadcast to shard 1");
+    assert_eq!(
+        sink.count_live_rows("reloc_midstream", "__trajectdb_cdc_is_deleted")
+            .unwrap(),
+        0
+    );
+
+    drop(coord);
+    drop(s0_srv);
+    drop(s1_srv);
+    drop(s0_db);
+    drop(s1_db);
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -275,7 +275,7 @@ impl PgCdcTableMetadataCols {
     }
 
     pub fn collides_with_name(&self, name: &str) -> bool {
-        self.names().iter().any(|m| m.eq_ignore_ascii_case(name))
+        self.names().contains(&name)
     }
 
     fn uses_internal_prefix(&self) -> bool {
@@ -326,9 +326,9 @@ impl PgCdcTableMetadataCols {
         validate_pg_ident(&version_col, "metadata version_col")?;
         validate_pg_ident(&is_deleted_col, "metadata is_deleted_col")?;
         validate_pg_ident(&synced_at_col, "metadata synced_at_col")?;
-        if version_col.eq_ignore_ascii_case(&is_deleted_col)
-            || version_col.eq_ignore_ascii_case(&synced_at_col)
-            || is_deleted_col.eq_ignore_ascii_case(&synced_at_col)
+        if version_col == is_deleted_col
+            || version_col == synced_at_col
+            || is_deleted_col == synced_at_col
         {
             return Err(DbError::Corruption(
                 "checkpoint table_metadata_cols must have three distinct column names".into(),
@@ -342,17 +342,16 @@ impl PgCdcTableMetadataCols {
     }
 }
 
-fn pick_non_colliding_metadata_col(base: &str, occupied_lower: &mut HashSet<String>) -> String {
-    if !occupied_lower.contains(&base.to_ascii_lowercase()) {
-        occupied_lower.insert(base.to_ascii_lowercase());
+fn pick_non_colliding_metadata_col(base: &str, occupied: &mut HashSet<String>) -> String {
+    if !occupied.contains(base) {
+        occupied.insert(base.to_string());
         return base.to_string();
     }
     let mut suffix = 1u64;
     loop {
         let candidate = format!("{base}_{suffix}");
-        let lower = candidate.to_ascii_lowercase();
-        if !occupied_lower.contains(&lower) {
-            occupied_lower.insert(lower);
+        if !occupied.contains(&candidate) {
+            occupied.insert(candidate.clone());
             return candidate;
         }
         suffix += 1;
@@ -360,7 +359,9 @@ fn pick_non_colliding_metadata_col(base: &str, occupied_lower: &mut HashSet<Stri
 }
 
 /// Resolve per-table CDC metadata column names so they never collide with any source column name
-/// (checked case-insensitively).
+/// (exact-case, matching TrajectDB's custom-table column identity so case variants such as
+/// `IS_DELETED` or `_PEERDB_IS_DELETED` remain distinct columns without relocating existing
+/// mirrors).
 ///
 /// When `existing` is `Some(prev)` and none of `prev`'s metadata names collide with `columns`,
 /// `prev` is preserved unchanged so re-copies keep writing to the target table's existing
@@ -372,50 +373,38 @@ pub fn resolve_pg_cdc_metadata_cols<'a>(
     compat: PgCdcCompatColumns,
     existing: Option<&PgCdcTableMetadataCols>,
 ) -> PgCdcTableMetadataCols {
-    let mut source_lower: HashSet<String> = HashSet::new();
+    let mut source_names: HashSet<String> = HashSet::new();
     for c in columns {
-        source_lower.insert(c.to_ascii_lowercase());
+        source_names.insert(c.to_string());
     }
     let current = existing
         .cloned()
         .unwrap_or_else(|| PgCdcTableMetadataCols::for_compat(compat));
-    if !current
-        .names()
-        .iter()
-        .any(|m| source_lower.contains(&m.to_ascii_lowercase()))
-    {
+    if !current.names().iter().any(|m| source_names.contains(*m)) {
         return current;
     }
-    let mut occupied_lower = source_lower.clone();
+    let mut occupied = source_names.clone();
     if existing.is_some() {
         for m in current.names() {
-            occupied_lower.insert(m.to_ascii_lowercase());
+            occupied.insert(m.to_string());
         }
     }
     if existing.is_some() && current.uses_internal_prefix() {
-        let version_col = if source_lower.contains(&current.version_col.to_ascii_lowercase()) {
-            pick_non_colliding_metadata_col(INTERNAL_CDC_VERSION_COL_BASE, &mut occupied_lower)
+        let version_col = if source_names.contains(&current.version_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_VERSION_COL_BASE, &mut occupied)
         } else {
             current.version_col
         };
-        let is_deleted_col =
-            if source_lower.contains(&current.is_deleted_col.to_ascii_lowercase()) {
-                pick_non_colliding_metadata_col(
-                    INTERNAL_CDC_IS_DELETED_COL_BASE,
-                    &mut occupied_lower,
-                )
-            } else {
-                current.is_deleted_col
-            };
-        let synced_at_col =
-            if source_lower.contains(&current.synced_at_col.to_ascii_lowercase()) {
-                pick_non_colliding_metadata_col(
-                    INTERNAL_CDC_SYNCED_AT_COL_BASE,
-                    &mut occupied_lower,
-                )
-            } else {
-                current.synced_at_col
-            };
+        let is_deleted_col = if source_names.contains(&current.is_deleted_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_IS_DELETED_COL_BASE, &mut occupied)
+        } else {
+            current.is_deleted_col
+        };
+        let synced_at_col = if source_names.contains(&current.synced_at_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_SYNCED_AT_COL_BASE, &mut occupied)
+        } else {
+            current.synced_at_col
+        };
         PgCdcTableMetadataCols {
             version_col,
             is_deleted_col,
@@ -423,11 +412,11 @@ pub fn resolve_pg_cdc_metadata_cols<'a>(
         }
     } else {
         let version_col =
-            pick_non_colliding_metadata_col(INTERNAL_CDC_VERSION_COL_BASE, &mut occupied_lower);
+            pick_non_colliding_metadata_col(INTERNAL_CDC_VERSION_COL_BASE, &mut occupied);
         let is_deleted_col =
-            pick_non_colliding_metadata_col(INTERNAL_CDC_IS_DELETED_COL_BASE, &mut occupied_lower);
+            pick_non_colliding_metadata_col(INTERNAL_CDC_IS_DELETED_COL_BASE, &mut occupied);
         let synced_at_col =
-            pick_non_colliding_metadata_col(INTERNAL_CDC_SYNCED_AT_COL_BASE, &mut occupied_lower);
+            pick_non_colliding_metadata_col(INTERNAL_CDC_SYNCED_AT_COL_BASE, &mut occupied);
         PgCdcTableMetadataCols {
             version_col,
             is_deleted_col,
@@ -452,7 +441,7 @@ fn validate_pg_cdc_metadata_names_against<'a>(
             PgCdcCompatColumns::Native => "native",
         };
         return Err(DbError::InvalidArgument(format!(
-            "PostgreSQL table '{schema}.{pg_table}' has source column '{name}', which collides with active {mode} pg-mirror metadata column layout ({:?})",
+            "PostgreSQL table '{schema}.{pg_table}' has source column '{name}', which collides with active {mode} pg-mirror metadata column layout ({:?}); rename the source column and restart, leave the table out with --tables, or rebuild the mirror into a clean destination (see the PostgreSQL CDC guide)",
             meta_cols.names()
         )));
     }
@@ -4313,14 +4302,21 @@ impl PgMirrorCheckpoint {
         PgCdcTableMetadataCols::for_compat(compat)
     }
 
-    /// Zero-allocation lookup of `(version_col, is_deleted_col, synced_at_col)` for a CDC row
-    /// operation on the hot WAL flush / truncate / heal paths.
+    /// Zero-allocation O(1) fast-path lookup of `(version_col, is_deleted_col, synced_at_col)` for
+    /// a CDC row operation on the hot WAL flush / truncate / heal paths.
     fn metadata_col_names_for<'a>(
         &'a self,
         source_key: Option<&str>,
         target_table: &str,
         compat: PgCdcCompatColumns,
     ) -> (&'a str, &'a str, &'a str) {
+        if self.table_metadata_cols.is_empty() {
+            return (
+                compat.version_col(),
+                compat.is_deleted_col(),
+                compat.synced_at_col(),
+            );
+        }
         if let Some(sk) = source_key
             && let Some(mc) = self.table_metadata_cols.get(sk)
         {
@@ -14735,14 +14731,21 @@ impl PgMirrorRunner {
             };
 
             // 00. Relocate active CDC metadata columns on the destination table BEFORE any
-            //     source-column RENAME/ADD DDL whenever an incoming Relation introduces a source
-            //     column whose name collides with the table's current metadata columns.
+            //     source-column RENAME/ADD DDL whenever an incoming Relation introduces a new
+            //     source column whose exact name collides with the table's current metadata columns.
+            //     Only columns not already tracked in `ck.tables[key].columns` trigger relocation
+            //     so a legacy checkpoint is never renamed away without a matching `ADD COLUMN`.
             {
                 let cur_meta = ck.metadata_cols_for(&key, self.cfg.compat_columns);
-                let collides = effective_rel
-                    .columns
-                    .iter()
-                    .any(|c| cur_meta.collides_with_name(&c.name));
+                let tracked_names: HashSet<&str> = ck
+                    .tables
+                    .get(&key)
+                    .map(|ex| ex.columns.iter().map(|(c, _, _)| c.as_str()).collect())
+                    .unwrap_or_default();
+                let collides = effective_rel.columns.iter().any(|c| {
+                    !tracked_names.contains(c.name.as_str())
+                        && cur_meta.collides_with_name(&c.name)
+                });
                 if collides {
                     let mut all_names: Vec<String> = Vec::new();
                     if let Some(ex_ref) = ck.tables.get(&key) {
@@ -15577,17 +15580,16 @@ impl PgMirrorRunner {
     pub fn verify_parity(&self) -> Result<Vec<PgTableParityReport>> {
         let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
         let table_specs = self.ensure_publication_and_resolve_tables(&mut sql_conn, false)?;
-        let ck = self.reload_checkpoint_from_disk().ok();
+        let ck = self.reload_checkpoint_from_disk()?;
         let mut pg_counts: Vec<(String, String, String, u64, String)> =
             Vec::with_capacity(table_specs.len());
         let mut target_pg_totals: HashMap<String, u64> = HashMap::new();
         let mut target_sources_count: HashMap<String, usize> = HashMap::new();
         for (schema, pg_table) in table_specs {
             let key = format!("{schema}.{pg_table}");
-            let del_col = if let Some(ref c) = ck
-                && (c.tables.contains_key(&key) || c.table_metadata_cols.contains_key(&key))
+            let del_col = if ck.tables.contains_key(&key) || ck.table_metadata_cols.contains_key(&key)
             {
-                c.metadata_cols_for(&key, self.cfg.compat_columns)
+                ck.metadata_cols_for(&key, self.cfg.compat_columns)
                     .is_deleted_col
             } else {
                 self.resolve_pg_cdc_metadata_cols_on_conn(&mut sql_conn, &schema, &pg_table)?
@@ -17116,7 +17118,7 @@ fn build_create_mirror_table_ddl(
     validate_pg_ident(del_col, "metadata is_deleted_col")?;
     validate_pg_ident(sync_col, "metadata synced_at_col")?;
     let mut col_defs = Vec::with_capacity(columns.len() + 3);
-    let mut seen_lower = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for (name, oid, nullable) in columns {
         validate_pg_ident(name, "column")?;
         if meta_cols.collides_with_name(name) {
@@ -17128,15 +17130,15 @@ fn build_create_mirror_table_ddl(
         let is_pk = pk_columns.contains(name);
         let tdb_ty = pg_oid_to_trajectdb_type(*oid, *nullable && !is_pk);
         col_defs.push(format!("`{name}` {tdb_ty}"));
-        seen_lower.insert(name.to_ascii_lowercase());
+        seen.insert(name.as_str());
     }
-    if !seen_lower.contains(&ver_col.to_ascii_lowercase()) {
+    if !seen.contains(ver_col) {
         col_defs.push(format!("`{ver_col}` Int64 DEFAULT 0"));
     }
-    if !seen_lower.contains(&del_col.to_ascii_lowercase()) {
+    if !seen.contains(del_col) {
         col_defs.push(format!("`{del_col}` Int64 DEFAULT 0"));
     }
-    if !seen_lower.contains(&sync_col.to_ascii_lowercase()) {
+    if !seen.contains(sync_col) {
         col_defs.push(format!("`{sync_col}` String DEFAULT ''"));
     }
     let order_cols: Vec<String> = pk_columns.iter().map(|c| format!("`{c}`")).collect();
@@ -17483,15 +17485,28 @@ mod tests {
         assert_eq!(peerdb_cols.is_deleted_col, "__trajectdb_cdc_is_deleted");
         assert_eq!(peerdb_cols.synced_at_col, "__trajectdb_cdc_synced_at");
 
-        // Native collision (including single-column or mixed-case collision).
+        // Exact-case Native collision selects internal non-colliding columns, while uppercase case
+        // variants stay separate columns so existing mirrors never silently relocate.
         let native_cols = resolve_pg_cdc_metadata_cols(
-            ["id", "IS_DELETED"],
+            ["id", "is_deleted"],
             PgCdcCompatColumns::Native,
             None,
         );
         assert_eq!(native_cols.version_col, "__trajectdb_cdc_version");
         assert_eq!(native_cols.is_deleted_col, "__trajectdb_cdc_is_deleted");
         assert_eq!(native_cols.synced_at_col, "__trajectdb_cdc_synced_at");
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(["id", "IS_DELETED"], PgCdcCompatColumns::Native, None),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::Native)
+        );
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(
+                ["id", "_PEERDB_IS_DELETED"],
+                PgCdcCompatColumns::PeerDb,
+                None
+            ),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb)
+        );
 
         // Iterative suffixing when the source table ALSO defines __trajectdb_cdc_* columns.
         let iterative = resolve_pg_cdc_metadata_cols(
