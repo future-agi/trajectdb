@@ -79999,7 +79999,12 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             }
         }
-        rows.reserve(merged.len());
+        // Order groups deterministically by ascending `Vec<TypedGroupKey>` (matching generic
+        // `execute_aggregation`'s `BTreeMap<Vec<TypedGroupKey>, _>` iteration order) and use it as
+        // the strict total-order tie-breaker for `ORDER BY` + `LIMIT` so neither hash iteration
+        // order nor `select_nth_unstable_by` can ever disagree with generic stable `sort_by`.
+        let mut grouped: Vec<(Vec<TypedGroupKey>, Vec<JsonValue>)> =
+            Vec::with_capacity(merged.len());
         for (gk, accs) in merged {
             let gvals: Vec<JsonValue> = gk
                 .into_iter()
@@ -80014,39 +80019,44 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     VjGroupKey::DictCode(_) => JsonValue::Null,
                 })
                 .collect();
+            let tkey: Vec<TypedGroupKey> = gvals.iter().map(to_group_key).collect();
             let avals: Vec<JsonValue> = accs.iter().map(LjAcc::finalize).collect();
             let row: Vec<JsonValue> = out_exprs
                 .iter()
                 .map(|e| e.eval(&gvals, &avals))
                 .collect();
-            rows.push(row);
+            grouped.push((tkey, row));
         }
-    }
 
-    if !order_specs.is_empty() {
-        let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
-            for &(idx, desc, nf) in &order_specs {
-                let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
-                if cmp != Ordering::Equal {
-                    return cmp;
-                }
-            }
-            Ordering::Equal
-        };
-        if let Some(lim) = stmt.limit {
-            let k = stmt.offset.saturating_add(lim);
-            if k == 0 {
-                rows.clear();
-            } else if rows.len() > k.saturating_mul(2) {
-                rows.select_nth_unstable_by(k - 1, cmp_rows);
-                rows.truncate(k);
-                rows.sort_by(cmp_rows);
-            } else {
-                rows.sort_by(cmp_rows);
-            }
+        if order_specs.is_empty() {
+            grouped.sort_by(|a, b| a.0.cmp(&b.0));
         } else {
-            rows.sort_by(cmp_rows);
+            let cmp_grouped = |a: &(Vec<TypedGroupKey>, Vec<JsonValue>),
+                               b: &(Vec<TypedGroupKey>, Vec<JsonValue>)| {
+                for &(idx, desc, nf) in &order_specs {
+                    let cmp = compare_json_ordered(&a.1[idx], &b.1[idx], desc, nf);
+                    if cmp != Ordering::Equal {
+                        return cmp;
+                    }
+                }
+                a.0.cmp(&b.0)
+            };
+            if let Some(lim) = stmt.limit {
+                let k = stmt.offset.saturating_add(lim);
+                if k == 0 {
+                    grouped.clear();
+                } else if grouped.len() > k.saturating_mul(2) {
+                    grouped.select_nth_unstable_by(k - 1, cmp_grouped);
+                    grouped.truncate(k);
+                    grouped.sort_by(cmp_grouped);
+                } else {
+                    grouped.sort_by(cmp_grouped);
+                }
+            } else {
+                grouped.sort_by(cmp_grouped);
+            }
         }
+        rows = grouped.into_iter().map(|(_, r)| r).collect();
     }
     if stmt.offset > 0 {
         if stmt.offset >= rows.len() {
@@ -80733,7 +80743,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
             false
         }
     });
-    let mut rows: Vec<Vec<JsonValue>> = Vec::new();
+    let mut sequenced_rows: Vec<((u32, u32, u32), Vec<JsonValue>)> = Vec::new();
     if residual_outer_expr.is_none()
         && part_tile_cols.len() == 1
         && ord_specs.len() == 1
@@ -80860,14 +80870,16 @@ fn try_execute_vectorized_ctseg_row_number_topk(
             .iter()
             .map(|m| m.lock().map_or(0, |g| g.len() * max_k))
             .sum();
-        rows.reserve(total_est);
+        sequenced_rows.reserve(total_est);
         for sh in shards {
             let map = sh
                 .into_inner()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             for (pk_opt, top) in map {
                 let pk_json = pk_opt.map_or(JsonValue::Null, JsonValue::Int);
-                for (rank_idx, &(ov_opt, _)) in top.vals.iter().enumerate().take(top.len as usize) {
+                for (rank_idx, &(ov_opt, seq)) in
+                    top.vals.iter().enumerate().take(top.len as usize)
+                {
                     let ov_json = ov_opt.map_or(JsonValue::Null, JsonValue::Float);
                     let rn_json = JsonValue::Int((rank_idx + 1) as i64);
                     let mut row = Vec::with_capacity(out_inner_idxs.len());
@@ -80880,7 +80892,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                             row.push(ov_json.clone());
                         }
                     }
-                    rows.push(row);
+                    sequenced_rows.push((seq, row));
                 }
             }
         }
@@ -81001,7 +81013,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                 .into_inner()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             for (_, entries) in map {
-                for (rank_idx, (_okeys, _seq, mut payload)) in entries.into_iter().enumerate() {
+                for (rank_idx, (_okeys, seq, mut payload)) in entries.into_iter().enumerate() {
                     payload[rn_idx] = JsonValue::Int((rank_idx + 1) as i64);
                     if let Some(ref pred) = residual_outer_expr {
                         let mut rmap: RowMap = BTreeMap::new();
@@ -81023,37 +81035,44 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                         .iter()
                         .map(|&ii| payload[ii].clone())
                         .collect();
-                    rows.push(row);
+                    sequenced_rows.push((seq, row));
                 }
             }
         }
     }
 
-    if !outer_order_specs.is_empty() {
-        let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
+    // Order surviving rows by canonical scan order `(seg_order, tile_idx, row_in_tile)` (matching
+    // generic in-place window evaluation) and use it as the strict total-order tie-breaker for
+    // outer `ORDER BY` + `LIMIT`.
+    if outer_order_specs.is_empty() {
+        sequenced_rows.sort_by_key(|(seq, _)| *seq);
+    } else {
+        let cmp_seq_rows = |a: &((u32, u32, u32), Vec<JsonValue>),
+                            b: &((u32, u32, u32), Vec<JsonValue>)| {
             for &(idx, desc, nf) in &outer_order_specs {
-                let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
+                let cmp = compare_json_ordered(&a.1[idx], &b.1[idx], desc, nf);
                 if cmp != Ordering::Equal {
                     return cmp;
                 }
             }
-            Ordering::Equal
+            a.0.cmp(&b.0)
         };
         if let Some(lim) = outer.limit {
             let k = outer.offset.saturating_add(lim);
             if k == 0 {
-                rows.clear();
-            } else if rows.len() > k.saturating_mul(2) {
-                rows.select_nth_unstable_by(k - 1, cmp_rows);
-                rows.truncate(k);
-                rows.sort_by(cmp_rows);
+                sequenced_rows.clear();
+            } else if sequenced_rows.len() > k.saturating_mul(2) {
+                sequenced_rows.select_nth_unstable_by(k - 1, cmp_seq_rows);
+                sequenced_rows.truncate(k);
+                sequenced_rows.sort_by(cmp_seq_rows);
             } else {
-                rows.sort_by(cmp_rows);
+                sequenced_rows.sort_by(cmp_seq_rows);
             }
         } else {
-            rows.sort_by(cmp_rows);
+            sequenced_rows.sort_by(cmp_seq_rows);
         }
     }
+    let mut rows: Vec<Vec<JsonValue>> = sequenced_rows.into_iter().map(|(_, r)| r).collect();
     if outer.offset > 0 {
         if outer.offset >= rows.len() {
             rows.clear();

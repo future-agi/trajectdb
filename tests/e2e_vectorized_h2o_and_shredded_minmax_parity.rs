@@ -695,6 +695,26 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
              FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
              GROUP BY x.id5, r.id5 ORDER BY r.id5 DESC, x.id5 ASC",
         ),
+        (
+            "left_join_unordered_group_by_deterministic_key_order",
+            "SELECT x.grp, COUNT(*) AS cnt, SUM(x.v1) AS sv1 \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+             GROUP BY x.grp",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT x.grp, COUNT(*) AS cnt, SUM(x.v1) AS sv1 \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
+             GROUP BY x.grp",
+        ),
+        (
+            "left_join_tied_order_by_agg_limit_deterministic_key_order",
+            "SELECT x.grp, COUNT(x.v1) AS cnt, SUM(x.v1) AS sv1 \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+             GROUP BY x.grp ORDER BY cnt DESC LIMIT 2",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT x.grp, COUNT(x.v1) AS cnt, SUM(x.v1) AS sv1 \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
+             GROUP BY x.grp ORDER BY cnt DESC LIMIT 2",
+        ),
     ];
 
     for (label, fast_sql, gen_sql) in fast_queries {
@@ -928,6 +948,58 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
               FROM base WHERE v3 IS NOT NULL) t \
              WHERE rn = 2 ORDER BY id6",
             1usize,
+        ),
+        (
+            "tier1_unordered_limit_scan_order",
+            "SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM h2o_rn WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 LIMIT 3",
+            "WITH base AS (SELECT * FROM h2o_rn) \
+             SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 LIMIT 3",
+            2usize,
+        ),
+        (
+            "tier1_tied_order_by_v3_limit_scan_order",
+            "SELECT id6, v3, rn FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM h2o_rn WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 ORDER BY v3 DESC LIMIT 3",
+            "WITH base AS (SELECT * FROM h2o_rn) \
+             SELECT id6, v3, rn FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 ORDER BY v3 DESC LIMIT 3",
+            2usize,
+        ),
+        (
+            "tier2_unordered_and_tied_limit_scan_order",
+            "SELECT id6, v3, tag, rn FROM \
+             (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM h2o_rn WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 ORDER BY v3 DESC LIMIT 5",
+            "WITH base AS (SELECT * FROM h2o_rn) \
+             SELECT id6, v3, tag, rn FROM \
+             (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 ORDER BY v3 DESC LIMIT 5",
+            2usize,
+        ),
+        (
+            "tier1_unordered_and_tied_limit_scan_order",
+            "SELECT id6, v3, rn FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM h2o_rn WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 ORDER BY rn ASC LIMIT 5",
+            "WITH base AS (SELECT * FROM h2o_rn) \
+             SELECT id6, v3, rn FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 ORDER BY rn ASC LIMIT 5",
+            2usize,
         ),
     ];
 
