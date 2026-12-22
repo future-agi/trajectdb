@@ -898,6 +898,66 @@ fn users_and_conversations_exact_distinct_counts_above_512() {
     db.flush().unwrap();
     verify("flushed", None);
     verify("flushed", Some("role_p"));
+
+    // Verify level-2 rollups skip exact distinct set allocation/charging when count columns
+    // (`trace_count`, `conversation_count`, `session_count`) are not referenced:
+    // 1,200 traces * 32 B = 38.4 KiB exceeds a 16 KiB budget, while 2 users without exact sets
+    // use ~2 KiB.
+    drop(db);
+    let mut tight_cfg = DbConfig::new(&dir.0);
+    tight_cfg.max_query_memory_bytes = 16 * 1024;
+    let tight_db = TrajectDb::open(tight_cfg).unwrap();
+    let u_no_cnt = tight_db
+        .query("SELECT user_id, span_count FROM users WHERE user_id = 'heavy'")
+        .expect("users rollup omitting count columns must not allocate exact distinct sets");
+    assert_eq!(u_no_cnt.rows.len(), 1);
+    assert_eq!(u_no_cnt.rows[0][1].as_i64(), Some(2400));
+    let u_with_cnt = tight_db
+        .query("SELECT user_id, trace_count FROM users WHERE user_id = 'heavy'")
+        .expect_err("users rollup requesting trace_count must charge exact distinct sets");
+    assert!(
+        matches!(u_with_cnt, DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted for users trace_count under 16 KiB, got {u_with_cnt:?}"
+    );
+    let u_with_conv_cnt = tight_db
+        .query("SELECT user_id, conversation_count FROM users WHERE user_id = 'heavy'")
+        .expect_err("users rollup requesting conversation_count must charge exact distinct sets");
+    assert!(
+        matches!(u_with_conv_cnt, DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted for users conversation_count under 16 KiB, got {u_with_conv_cnt:?}"
+    );
+
+    // Same check for `conversations`: 1 conversation with 600 traces (600 * 32 B = 19.2 KiB > 12 KiB).
+    let conv_dir = TempDir::new("conv_exact_omit_budget");
+    let mut conv_cfg = DbConfig::new(&conv_dir.0);
+    conv_cfg.max_query_memory_bytes = 12 * 1024;
+    let conv_db = TrajectDb::open(conv_cfg).unwrap();
+    let conv_spans: Vec<Span> = (0..600u64)
+        .map(|i| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "step".into(),
+            user_id: "u1".into(),
+            conversation_id: "single-big-conv".into(),
+            start_ns: now + i * 1_000,
+            end_ns: now + i * 1_000 + 100,
+            ..Span::default()
+        })
+        .collect();
+    conv_db.ingest_spans(conv_spans).unwrap();
+    conv_db.flush().unwrap();
+    let c_no_cnt = conv_db
+        .query("SELECT conversation_id, span_count FROM conversations WHERE conversation_id = 'single-big-conv'")
+        .expect("conversations rollup omitting trace_count must not allocate exact distinct sets");
+    assert_eq!(c_no_cnt.rows.len(), 1);
+    assert_eq!(c_no_cnt.rows[0][1].as_i64(), Some(600));
+    let c_with_cnt = conv_db
+        .query("SELECT conversation_id, trace_count FROM conversations WHERE conversation_id = 'single-big-conv'")
+        .expect_err("conversations rollup requesting trace_count must charge exact distinct sets");
+    assert!(
+        matches!(c_with_cnt, DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted for conversations trace_count under 12 KiB, got {c_with_cnt:?}"
+    );
 }
 
 #[test]
@@ -1774,6 +1834,44 @@ fn apply_level_2_gates_nan_rollup_scores_and_exact_counts() {
     assert!(
         !sd_l1.contains_key("k.sd_null"),
         "level-1 soft-deleted segment scan must skip NULL attribute values: {sd_l1:?}"
+    );
+
+    // Role-scoped attribute_catalog.segment_count must be deterministic (0 in local mode) inside
+    // replicated apply at level 2 so replicas never diverge on node-local flush/compaction layout,
+    // while direct role-scoped queries still report per-segment counts.
+    sd_db.query("CREATE ROLE rls_seg_role").unwrap();
+    sd_db.query("GRANT SELECT ON * TO rls_seg_role").unwrap();
+    sd_db
+        .query("CREATE POLICY pol_seg ON spans FOR rls_seg_role USING (name = 'keep')")
+        .unwrap();
+    let direct_seg_cnt: BTreeMap<String, i64> = sd_db
+        .query_as_role(
+            "SELECT attr_key, segment_count FROM attribute_catalog",
+            Some("rls_seg_role"),
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_i64().unwrap()))
+        .collect();
+    assert_eq!(direct_seg_cnt.get("k.sd_live"), Some(&1));
+    let repl_seg_cnt: BTreeMap<String, i64> = {
+        let _lvl = ApplyLevelScope::enter(2);
+        sd_db
+            .query_as_role_replicated_apply(
+                "SELECT attr_key, segment_count FROM attribute_catalog",
+                Some("rls_seg_role"),
+            )
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_i64().unwrap()))
+            .collect()
+    };
+    assert_eq!(
+        repl_seg_cnt.get("k.sd_live"),
+        Some(&0),
+        "replicated-apply role-scoped attribute_catalog.segment_count must be deterministic (0): {repl_seg_cnt:?}"
     );
 }
 

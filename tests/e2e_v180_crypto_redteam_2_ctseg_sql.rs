@@ -803,10 +803,22 @@ fn tra99_post_shred_memtable_and_retired_name() {
                 "retired column must remain inaccessible for {sql}: {res:?}"
             );
         }
-        assert!(
-            matches!(db.custom_tables().flush_table("patients"), Err(DbError::Corruption(_))),
-            "SHRED must mark the purged memtable column before a flush"
-        );
+        // Flushing after a durable SHRED ENCRYPTION KEY must succeed cleanly (omitting the
+        // shredded column block and truncating WAL) while preserving non-shredded columns and
+        // keeping reads of the shredded column failing closed with PermissionDenied.
+        db.custom_tables()
+            .flush_table("patients")
+            .expect("flush after SHRED ENCRYPTION KEY must succeed cleanly");
+        let after_flush_plain = db
+            .query("SELECT id, email, plan FROM patients ORDER BY id")
+            .unwrap();
+        assert_eq!(after_flush_plain.rows.len(), 2);
+        assert_eq!(after_flush_plain.rows[1][1].as_str(), Some("b@med.io"));
+        assert_eq!(after_flush_plain.rows[1][2].as_str(), Some("silver"));
+        assert!(matches!(
+            db.query("SELECT ssn FROM patients WHERE id = 2"),
+            Err(DbError::PermissionDenied(ref m)) if m.contains("ssn_k")
+        ));
     }
 }
 

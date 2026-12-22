@@ -917,15 +917,17 @@ pub(super) fn attribute_catalog(
         scanned
     };
     let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
-    let legacy_seg_count = if db.is_stateless_s3() { total as i64 } else { 0 };
+    let in_replicated_apply = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+    let deterministic_seg_count = if db.is_stateless_s3() { total as i64 } else { 0 };
     let rows: Vec<RowMap> = catalog.entries.into_iter().map(|(k, e)| {
         BTreeMap::from([
             ("attr_key".into(), JsonValue::String(k)),
             ("value_type".into(), JsonValue::String(e.ty.into())),
             (
                 "segment_count".into(),
-                JsonValue::Int(if legacy_attr_cat {
-                    legacy_seg_count
+                JsonValue::Int(if legacy_attr_cat || in_replicated_apply {
+                    deterministic_seg_count
                 } else {
                     e.segs as i64
                 }),

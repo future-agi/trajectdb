@@ -1575,7 +1575,7 @@ pub(crate) struct DbInner {
     pub flush_errors_total: AtomicU64,
     pub s3_errors_total: AtomicU64,
     pub scrub_corrupted_objects: AtomicU64,
-    pub query_cache: Mutex<HashMap<String, (u64, QueryResult)>>,
+    pub query_cache: Mutex<HashMap<String, (u64, QueryResult, bool)>>,
     pub query_log: Mutex<VecDeque<QueryLogEntry>>,
     pub active_txs: HashMap<String, TransactionState>,
     pub next_tx_id: u64,
@@ -4533,6 +4533,27 @@ impl TrajectDb {
                 let _ = columnar.forget_missing_held_remote_segments(cs);
             }
         }
+        // Custom-table WAL replay at open must recognize every key in `shredded_keys` (including
+        // `pending = true` records whose vault slot was already removed before a crash mid-SHRED)
+        // so a replica restarting mid-SHRED can still reopen and replay/complete the retirement.
+        // The post-open in-memory retired set stays strictly limited to committed (`!pending`)
+        // records so maintenance visibility matches `is_named_key_retired` deterministically across
+        // replicas.
+        let (wal_replay_retired_named_keys, initial_retired_named_keys): (
+            HashSet<String>,
+            HashSet<String>,
+        ) = {
+            let guard = shredded_keys
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let wal_replay = guard.keys().cloned().collect();
+            let committed = guard
+                .iter()
+                .filter(|(_, r)| !r.pending)
+                .map(|(k, _)| k.clone())
+                .collect();
+            (wal_replay, committed)
+        };
         let custom_tables = if read_only
             && let Some(ref cs) = effective_cold_store
         {
@@ -4551,15 +4572,18 @@ impl TrajectDb {
                     initial_ct_manifest_key.as_deref(),
                     key_ring.clone(),
                 )?;
+                ct.set_retired_named_keys(initial_retired_named_keys);
                 if config.block_cache_bytes == 0 {
                     ct.set_block_cache_capacity_bytes(0);
                 }
                 Arc::new(ct)
             } else {
-                let ct = CustomTableStore::open_with_keyring_and_profile(
+                let ct = CustomTableStore::open_with_keyring_profile_and_retired_keys(
                     &storage_root,
                     key_ring.clone(),
                     config.compression_profile,
+                    &wal_replay_retired_named_keys,
+                    initial_retired_named_keys,
                 )?;
                 if config.block_cache_bytes == 0 {
                     ct.set_block_cache_capacity_bytes(0);
@@ -4567,10 +4591,12 @@ impl TrajectDb {
                 Arc::new(ct)
             }
         } else {
-            let ct = CustomTableStore::open_with_keyring_and_profile(
+            let ct = CustomTableStore::open_with_keyring_profile_and_retired_keys(
                 &storage_root,
                 key_ring.clone(),
                 config.compression_profile,
+                &wal_replay_retired_named_keys,
+                initial_retired_named_keys,
             )?;
             if config.block_cache_bytes == 0 {
                 ct.set_block_cache_capacity_bytes(0);
@@ -9717,6 +9743,12 @@ impl TrajectDb {
         Ok(())
     }
 
+    pub(crate) fn is_named_key_retired(&self, clean: &str) -> bool {
+        self.shredded_keys
+            .read()
+            .is_ok_and(|retired| retired.get(clean).is_some_and(|r| !r.pending))
+    }
+
     fn commit_named_key_change(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
@@ -13301,6 +13333,18 @@ impl TrajectDb {
         scores: &mut [EvalScore],
         role: Option<&str>,
     ) -> Result<()> {
+        let require_existing_trace = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_STRICT_SCORE_TRACE_RLS,
+        );
+        self.validate_score_write_scope_with_trace_mode(scores, role, require_existing_trace)
+    }
+
+    pub(crate) fn validate_score_write_scope_with_trace_mode(
+        &self,
+        scores: &mut [EvalScore],
+        role: Option<&str>,
+        require_existing_trace: bool,
+    ) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
         };
@@ -13387,7 +13431,7 @@ impl TrajectDb {
         if !tenant_span_policies.is_empty() && !scores.is_empty() {
             let trace_ids: HashSet<TraceId> = scores.iter().map(|s| s.trace_id).collect();
             let mut spans_by_trace: HashMap<TraceId, Vec<Span>> = HashMap::new();
-            let segments_snap: Vec<Arc<ColumnarSegment>> = {
+            let (segments_snap, has_pending_cold): (Vec<Arc<ColumnarSegment>>, bool) = {
                 let db = self
                     .inner
                     .read()
@@ -13398,17 +13442,26 @@ impl TrajectDb {
                         .or_default()
                         .push((*sp).clone());
                 }
-                db.columnar.segments.clone()
+                (db.columnar.segments.clone(), db.columnar.has_pending_cold())
             };
             // Probe segments completely off-lock using Split-Block Bloom + O(log T) `trace_index`.
-            if let Some(ref s3_eng) = self.stateless_s3 {
+            // Remote `stateless_s3` reads depend on each node's remote manifest view, so a miss
+            // there is treated as uncertain (halting Storage error rather than a recorded client
+            // PermissionDenied) whenever `require_existing_trace` is active.
+            let remote_span_read_uncertain = if let Some(ref s3_eng) = self.stateless_s3 {
                 for &tid in &trace_ids {
-                    let found = s3_eng.read_trace_spans(tid)?;
+                    let found = s3_eng
+                        .read_trace_spans(tid)
+                        .map_err(map_replicated_hydration_error)?;
                     if !found.is_empty() {
                         spans_by_trace.entry(tid).or_default().extend(found);
                     }
                 }
-            }
+                true
+            } else {
+                false
+            };
+            let span_visibility_uncertain = has_pending_cold || remote_span_read_uncertain;
             // TRA-80: a legacy trace Bloom miss must not hide a foreign tenant's span.
             verify_legacy_segment_crcs(&segments_snap)?;
             for seg in &segments_snap {
@@ -13417,7 +13470,9 @@ impl TrajectDb {
                 }
                 for &tid in &trace_ids {
                     if seg.zonemap.may_match_trace(&tid) {
-                        let found = seg.read_trace_spans(&tid)?;
+                        let found = seg
+                            .read_trace_spans(&tid)
+                            .map_err(map_replicated_hydration_error)?;
                         if !found.is_empty() {
                             spans_by_trace.entry(tid).or_default().extend(found);
                         }
@@ -13426,12 +13481,32 @@ impl TrajectDb {
             }
 
             for sc in scores.iter() {
-                let Some(trace_spans) = spans_by_trace.get(&sc.trace_id) else {
-                    continue;
+                let is_session_derived = sc.span_id.is_none()
+                    && extract_score_rationale_meta_value(&sc.rationale, "session_id", "session_id")
+                        .is_some_and(|sess| {
+                            let trimmed = sess.trim();
+                            !trimmed.is_empty()
+                                && crate::model::eval::derive_session_trace_id(trimmed)
+                                    == sc.trace_id
+                        });
+                let Some(trace_spans) = spans_by_trace
+                    .get(&sc.trace_id)
+                    .filter(|sp| !sp.is_empty())
+                else {
+                    if is_session_derived || !require_existing_trace {
+                        continue;
+                    }
+                    if span_visibility_uncertain {
+                        return Err(DbError::Storage(
+                            REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                        ));
+                    }
+                    return Err(DbError::PermissionDenied(format!(
+                        "cross-tenant score write rejected: cannot score unknown or invisible trace '{}' under active RLS policy for role '{}'",
+                        sc.trace_id.to_hex(),
+                        role_info.role_name
+                    )));
                 };
-                if trace_spans.is_empty() {
-                    continue;
-                }
                 if let Some(target_sid) = sc.span_id {
                     let matching_span: Vec<&Span> = trace_spans
                         .iter()
@@ -13449,6 +13524,23 @@ impl TrajectDb {
                                 role_info.role_name
                             )));
                         }
+                        if require_existing_trace && has_pending_cold && !is_session_derived {
+                            return Err(DbError::Storage(
+                                REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                            ));
+                        }
+                    } else if require_existing_trace {
+                        if span_visibility_uncertain {
+                            return Err(DbError::Storage(
+                                REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                            ));
+                        }
+                        return Err(DbError::PermissionDenied(format!(
+                            "cross-tenant score write rejected: cannot score unknown or invisible span '{}:{}' under active RLS policy for role '{}'",
+                            sc.trace_id.to_hex(),
+                            target_sid.to_hex(),
+                            role_info.role_name
+                        )));
                     } else if !trace_spans
                         .iter()
                         .all(|sp| span_matches_rls_policies(sp, &tenant_span_policies))
@@ -13468,6 +13560,10 @@ impl TrajectDb {
                         sc.trace_id.to_hex(),
                         role_info.role_name
                     )));
+                } else if require_existing_trace && has_pending_cold && !is_session_derived {
+                    return Err(DbError::Storage(
+                        REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                    ));
                 }
             }
         }
@@ -26246,9 +26342,12 @@ impl TrajectDb {
                     if self.span_memtable.in_flight_inserts() == 0
                         && db.data_generation.load(Ordering::SeqCst) == gen_now
                         && let Ok(cache) = db.query_cache.lock()
-                        && let Some((cached_gen, cached_res)) = cache.get(ck)
+                        && let Some((cached_gen, cached_res, cached_named_enc)) = cache.get(ck)
                         && *cached_gen == gen_now
                     {
+                        if *cached_named_enc {
+                            crate::storage::custom_tables::mark_named_encrypted_col_read();
+                        }
                         db.query_cache_hits.fetch_add(1, Ordering::Relaxed);
                         let mut out = cached_res.clone();
                         out.elapsed_ms = q_start.elapsed().as_secs_f64() * 1000.0;
@@ -26357,14 +26456,21 @@ impl TrajectDb {
                     BindMode::Sql
                 };
                 STATELESS_CUSTOM_INSERT_PUBLISHED.with(|published| published.set(false));
-                let res = execute_statement_inner(
-                    self,
-                    stmt,
-                    effective_role.as_deref(),
-                    session_id,
-                    &qctx,
-                    binding,
-                )?;
+                let (res, saw_named_encrypted_col) =
+                    crate::storage::custom_tables::track_named_encrypted_col_reads(|| {
+                        execute_statement_inner(
+                            self,
+                            stmt,
+                            effective_role.as_deref(),
+                            session_id,
+                            &qctx,
+                            binding,
+                        )
+                    });
+                let res = res?;
+                if saw_named_encrypted_col {
+                    crate::storage::custom_tables::mark_named_encrypted_col_read();
+                }
                 // `INSERT ... VALUES` into a custom table changes nothing else in the catalog,
                 // and it returned only after a published bundle held its rows, so a second
                 // publish here would upload the same bundle again. Any other statement, and an
@@ -26398,7 +26504,7 @@ impl TrajectDb {
                         if cache.len() >= cache_cap {
                             cache.clear();
                         }
-                        cache.insert(ck, (gen_now, res.clone()));
+                        cache.insert(ck, (gen_now, res.clone(), saw_named_encrypted_col));
                     }
                     if let Ok(mut log) = db.query_log.lock() {
                         if log.len() >= 256 {
@@ -40038,11 +40144,36 @@ impl TrajectDb {
         role: Option<&str>,
         extra_rls: &[RlsPolicy],
     ) -> Result<Vec<Span>> {
+        self.list_branch_spans_for_role_with_ctx(
+            branch,
+            tenant_id,
+            trace_id,
+            role,
+            extra_rls,
+            None,
+        )
+    }
+
+    pub fn list_branch_spans_for_role_with_ctx(
+        &self,
+        branch: &str,
+        tenant_id: &str,
+        trace_id: Option<&TraceId>,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<Vec<Span>> {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
         let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
         let mut base_spans = match trace_id {
             Some(tid) => {
-                let mut ts = self.get_trace_spans_hydrated(tid)?;
+                let mut ts = match qctx {
+                    Some(ctx) => self.get_trace_spans_hydrated_with_ctx(tid, ctx)?,
+                    None => self.get_trace_spans_hydrated(tid)?,
+                };
                 if let Some(target_t) = base_tenant_filter {
                     ts.retain(|sp| span_tenant_id(sp) == target_t);
                 }
@@ -40073,8 +40204,18 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        for sp in &mut out {
+        for (idx, sp) in out.iter_mut().enumerate() {
+            if let Some(ctx) = qctx
+                && idx.is_multiple_of(64)
+            {
+                ctx.check()?;
+            }
+            let before = crate::storage::stateless_ingest::span_memory_bytes(sp);
             let _ = hydrate_span_with_handle(sp, &merkle_handle)?;
+            if let Some(ctx) = qctx {
+                let after = crate::storage::stateless_ingest::span_memory_bytes(sp);
+                ctx.reserve_memory(after.saturating_sub(before))?;
+            }
         }
         if !read_policies.is_empty() {
             out.retain(|sp| {
@@ -40132,9 +40273,29 @@ impl TrajectDb {
         role: Option<&str>,
         extra_rls: &[RlsPolicy],
     ) -> Result<Vec<Span>> {
+        self.get_trace_spans_hydrated_on_branch_for_role_with_ctx(
+            trace_id, branch, tenant_id, role, extra_rls, None,
+        )
+    }
+
+    pub fn get_trace_spans_hydrated_on_branch_for_role_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<Vec<Span>> {
         if branch.trim() == MAIN_BRANCH {
+            if let Some(ctx) = qctx {
+                ctx.check()?;
+            }
             let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
-            let mut spans = self.get_trace_spans_hydrated(trace_id)?;
+            let mut spans = match qctx {
+                Some(ctx) => self.get_trace_spans_hydrated_with_ctx(trace_id, ctx)?,
+                None => self.get_trace_spans_hydrated(trace_id)?,
+            };
             if !read_policies.is_empty() {
                 spans.retain(|sp| {
                     crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
@@ -40142,7 +40303,14 @@ impl TrajectDb {
             }
             return Ok(spans);
         }
-        self.list_branch_spans_for_role(branch, tenant_id, Some(trace_id), role, extra_rls)
+        self.list_branch_spans_for_role_with_ctx(
+            branch,
+            tenant_id,
+            Some(trace_id),
+            role,
+            extra_rls,
+            qctx,
+        )
     }
 
     pub fn get_trace_tree_on_branch(
@@ -40162,13 +40330,30 @@ impl TrajectDb {
         role: Option<&str>,
         extra_rls: &[RlsPolicy],
     ) -> Result<TraceTree> {
-        let spans = self.get_trace_spans_hydrated_on_branch_for_role(
-            trace_id, branch, tenant_id, role, extra_rls,
+        self.get_trace_tree_on_branch_for_role_with_ctx(
+            trace_id, branch, tenant_id, role, extra_rls, None,
+        )
+    }
+
+    pub fn get_trace_tree_on_branch_for_role_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<TraceTree> {
+        let spans = self.get_trace_spans_hydrated_on_branch_for_role_with_ctx(
+            trace_id, branch, tenant_id, role, extra_rls, qctx,
         )?;
         if spans.is_empty() {
             return Err(DbError::NotFound(format!("trace {}", trace_id.to_hex())));
         }
-        Ok(TraceTree::build(*trace_id, spans))
+        match qctx {
+            Some(ctx) => TraceTree::build_with_ctx(*trace_id, spans, ctx),
+            None => Ok(TraceTree::build(*trace_id, spans)),
+        }
     }
 
     pub fn rehydrate_trajectory_on_branch(
@@ -42535,6 +42720,12 @@ fn hydrate_view_attributes(
 /// Merkle-DAG or FastCDC payload locally. Never includes chunk hex hashes, node hashes, or paths.
 pub(crate) const REPLICATED_HYDRATION_STORAGE_MSG: &str =
     "cannot hydrate span payload during replicated apply: local payload storage unavailable";
+
+/// Fixed client-facing error message when strict score write-scope validation cannot verify
+/// target trace/span visibility because cold span segments are detached or span storage is
+/// remote-backed. Never includes trace/span IDs, roles, or paths.
+pub(crate) const REPLICATED_SCORE_SCOPE_STORAGE_MSG: &str =
+    "cannot validate score write scope: local span storage is incomplete or detached; attach cold object store first";
 
 /// `true` for an error kind that depends on this replica's own storage (a missing or unreadable
 /// chunk, a failed read, a poisoned lock, a stored-data corruption, an object store fault).
