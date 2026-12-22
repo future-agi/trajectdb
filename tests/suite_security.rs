@@ -1,5 +1,7 @@
 //! Consolidated integration test harness: security, auth, RLS, TLS, compliance, and audit suites.
 
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/require.rs"]
 mod require;
 
