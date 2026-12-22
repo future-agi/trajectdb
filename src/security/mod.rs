@@ -637,7 +637,7 @@ impl RoleDef {
                 .unwrap_or(true);
             if should_warn {
                 eprintln!(
-                    "[SECURITY WARNING] Migrated pre-v2 persisted role '{role_name}' with empty allowed_tables to explicit wildcard '*'; run `REVOKE SELECT ON * FROM {role_name}` and explicit `GRANT SELECT ON <table> TO {role_name}` to restrict table access (TRA-46)."
+                    "[SECURITY WARNING] Migrated pre-v2 persisted role '{role_name}' with empty allowed_tables to explicit wildcard '*'; run `REVOKE SELECT ON * FROM {role_name}` and explicit `GRANT SELECT ON <table> TO {role_name}` to restrict table access."
                 );
             }
         }

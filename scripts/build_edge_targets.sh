@@ -267,6 +267,8 @@ stage_npm_package() {
   cp sdk/wasm/trajectdb_wasm.mjs "$stage_dir/trajectdb_wasm.mjs"
   cp sdk/wasm/trajectdb_wasm.d.ts "$stage_dir/trajectdb_wasm.d.ts"
   cp sdk/wasm/package.json "$stage_dir/package.json"
+  cp sdk/wasm/README.md "$stage_dir/README.md"
+  cp LICENSE "$stage_dir/LICENSE"
   local raw_bytes gz_bytes raw_budget_kb gz_budget_kb
   raw_bytes=$(wc -c < "$stage_dir/trajectdb.wasm" | tr -d ' ')
   gz_bytes=$(gzip -9 -c "$stage_dir/trajectdb.wasm" | wc -c | tr -d ' ')

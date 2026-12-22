@@ -107,7 +107,7 @@ first, without a port (any port matches), for `kubectl port-forward` to a local 
 {{- $full := include "trajectdb.fullname" . -}}
 {{- $ns := .Release.Namespace -}}
 {{- $scheme := include "trajectdb.shardScheme" . -}}
-{{- $port := ternary 7001 8081 .Values.tls.enabled -}}
+{{- $port := 7001 -}}
 {{- $list := list -}}
 {{- range $i := until (int .Values.raft.replicas) -}}
 {{- $list = append $list (printf "%s://%s-raft-%d.%s-raft.%s.svc.cluster.local:%d" $scheme $full $i $full $ns $port) -}}

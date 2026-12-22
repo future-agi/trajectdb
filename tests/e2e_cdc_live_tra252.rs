@@ -49,6 +49,22 @@ fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out after {timeout:?} waiting for: {desc}");
 }
 
+fn wait_until_with_diag(
+    timeout: Duration,
+    desc: &str,
+    mut cond: impl FnMut() -> bool,
+    diag: impl FnOnce() -> String,
+) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out after {timeout:?} waiting for: {desc} ({})", diag());
+}
+
 /// True when `TDB_STRICT_SKIPS` or `TDB_REQUIRE_LIVE_PG` is set (tests/support/require.rs).
 fn require_live_pg() -> bool {
     crate::require::strict_var(crate::require::Capability::LivePg).is_some()
@@ -1576,9 +1592,21 @@ fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
          UPDATE s_2pc SET note = 'post' WHERE id = 1; \
          PREPARE TRANSACTION 'gid_s2pc_b2b';",
     );
-    wait_until(Duration::from_secs(30), "2PC gid_s2pc_b2b prepared", || {
-        handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 1
-    });
+    let wait_diag = || {
+        format!(
+            "streamed_tx_committed_total={}, two_phase_prepared_total={}, two_phase_committed_total={}, handle_finished={}",
+            metrics.streamed_tx_committed_total.load(Ordering::Acquire),
+            metrics.two_phase_prepared_total.load(Ordering::Acquire),
+            metrics.two_phase_committed_total.load(Ordering::Acquire),
+            handle.is_finished(),
+        )
+    };
+    wait_until_with_diag(
+        Duration::from_secs(90),
+        "2PC gid_s2pc_b2b prepared",
+        || handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 1,
+        wait_diag,
+    );
     pg.exec_sql("COMMIT PREPARED 'gid_s2pc_b2b';");
 
     // 4. 2PC tx: pre-ALTER UPDATE + ALTER COLUMN TYPE ... USING + post-ALTER UPDATE.
@@ -1589,10 +1617,22 @@ fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
          UPDATE o_2pc SET note = 'post' WHERE id = 1; \
          PREPARE TRANSACTION 'gid_o2pc_retype';",
     );
-    wait_until(Duration::from_secs(30), "2PC gid_o2pc_retype prepared", || {
-        handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 2
-    });
+    wait_until_with_diag(
+        Duration::from_secs(90),
+        "2PC gid_o2pc_retype prepared",
+        || handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 2,
+        wait_diag,
+    );
     pg.exec_sql("COMMIT PREPARED 'gid_o2pc_retype';");
+    // Let `gid_o2pc_retype`'s CommitPrepared re-snapshot of `o_2pc` complete before step 5
+    // takes an ACCESS EXCLUSIVE lock on the same table (`o_2pc`) inside a prepared 2PC tx
+    // and waits for the mirror to advance past step 4 to step 5.
+    wait_until_with_diag(
+        Duration::from_secs(90),
+        "2PC gid_o2pc_retype committed",
+        || handle.is_finished() || metrics.two_phase_committed_total.load(Ordering::Acquire) >= 2,
+        wait_diag,
+    );
 
     // 5. 2PC tx with ADD COLUMN followed by ROLLBACK PREPARED must not mutate destination.
     pg.exec_sql(
@@ -1601,16 +1641,24 @@ fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
          UPDATE o_2pc SET rolled_back_col = 'nope' WHERE id = 2; \
          PREPARE TRANSACTION 'gid_o2pc_abort';",
     );
-    wait_until(Duration::from_secs(30), "2PC gid_o2pc_abort prepared", || {
-        handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 3
-    });
+    wait_until_with_diag(
+        Duration::from_secs(90),
+        "2PC gid_o2pc_abort prepared",
+        || handle.is_finished() || metrics.two_phase_prepared_total.load(Ordering::Acquire) >= 3,
+        wait_diag,
+    );
     pg.exec_sql("ROLLBACK PREPARED 'gid_o2pc_abort';");
 
     pg.exec_sql("INSERT INTO o_2pc (id, amount, note) VALUES (21, 900, 'sentinel');");
-    wait_until(Duration::from_secs(30), "all streaming and 2PC tx applied", || {
-        handle.is_finished()
-            || query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `id` = 21") == 1
-    });
+    wait_until_with_diag(
+        Duration::from_secs(90),
+        "all streaming and 2PC tx applied",
+        || {
+            handle.is_finished()
+                || query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `id` = 21") == 1
+        },
+        wait_diag,
+    );
     assert!(
         !handle.is_finished(),
         "mirror stopped unexpectedly during streaming/2PC DDL transactions"

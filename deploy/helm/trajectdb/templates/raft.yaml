@@ -106,6 +106,8 @@ spec:
             {{- if .Values.raft.tls.verifyPeerIdentity }}
             - --verify-peer-identity
             {{- end }}
+            {{- else if .Values.allowInsecureBind }}
+            - --allow-insecure-bind
             {{- end }}
           ports:
             - name: raft-mtls

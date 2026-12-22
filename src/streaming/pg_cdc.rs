@@ -7754,7 +7754,11 @@ struct PgPublicationTableFilter {
 
 fn is_missing_pg15_pub_filter_col_error(err: &DbError) -> bool {
     let msg = err.to_string();
-    msg.contains("attnames") || msg.contains("rowfilter")
+    msg.contains("attnames")
+        || msg.contains("rowfilter")
+        || msg.contains("prattrs")
+        || msg.contains("prqual")
+        || msg.contains("pg_publication_namespace")
 }
 
 fn parse_pg_pub_attnames(raw: &str) -> Result<BTreeSet<String>> {
@@ -9553,6 +9557,11 @@ impl PgMirrorRunner {
 
     /// Fetch the publication membership token for a single `(schema, pg_table)`.
     /// Returns `Ok(Some(token))` if currently published, `Ok(None)` if absent from the publication.
+    ///
+    /// Queries `pg_publication`, `pg_publication_rel`, and `pg_publication_namespace` directly
+    /// instead of `pg_publication_tables`, because PostgreSQL's `pg_get_publication_tables()` view
+    /// helper opens every table in the publication with `AccessShareLock` and would block on an
+    /// unrelated table locked by a concurrent DDL or prepared 2PC transaction.
     fn fetch_table_pub_membership(
         &self,
         sql_conn: &mut PgWireClient,
@@ -9577,10 +9586,26 @@ impl PgMirrorRunner {
                 "  'unknown'",
                 ") ",
                 "FROM pg_publication p ",
-                "JOIN pg_publication_tables pt ON pt.pubname = p.pubname ",
-                "JOIN pg_namespace n ON n.nspname = pt.schemaname ",
-                "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename ",
-                "WHERE p.pubname = '{pub_name}' AND n.nspname = '{schema}' AND c.relname = '{pg_table}'"
+                "JOIN pg_namespace n ON n.nspname = '{schema}' ",
+                "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '{pg_table}' ",
+                "WHERE p.pubname = '{pub_name}' ",
+                "  AND (",
+                "    EXISTS (",
+                "      SELECT 1 FROM pg_publication_rel pr ",
+                "      WHERE pr.prpubid = p.oid ",
+                "        AND (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid)))",
+                "    ) ",
+                "    OR (",
+                "      c.relkind IN ('r', 'p') AND c.relpersistence = 'p' ",
+                "      AND (",
+                "        (p.puballtables AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%') ",
+                "        OR EXISTS (",
+                "          SELECT 1 FROM pg_publication_namespace pn ",
+                "          WHERE pn.pnpubid = p.oid AND pn.pnnspid = n.oid",
+                "        )",
+                "      )",
+                "    )",
+                "  )"
             ),
             pub_name = pub_name,
             schema = schema,
@@ -9600,10 +9625,17 @@ impl PgMirrorRunner {
                         "  CASE WHEN p.puballtables THEN 'all' ELSE 'pub' END",
                         ") ",
                         "FROM pg_publication p ",
-                        "JOIN pg_publication_tables pt ON pt.pubname = p.pubname ",
-                        "JOIN pg_namespace n ON n.nspname = pt.schemaname ",
-                        "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename ",
-                        "WHERE p.pubname = '{pub_name}' AND n.nspname = '{schema}' AND c.relname = '{pg_table}'"
+                        "JOIN pg_namespace n ON n.nspname = '{schema}' ",
+                        "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '{pg_table}' ",
+                        "WHERE p.pubname = '{pub_name}' ",
+                        "  AND (",
+                        "    EXISTS (",
+                        "      SELECT 1 FROM pg_publication_rel pr ",
+                        "      WHERE pr.prpubid = p.oid ",
+                        "        AND (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid)))",
+                        "    ) ",
+                        "    OR (c.relkind IN ('r', 'p') AND c.relpersistence = 'p' AND p.puballtables AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%')",
+                        "  )"
                     ),
                     pub_name = pub_name,
                     schema = schema,
@@ -9619,6 +9651,98 @@ impl PgMirrorRunner {
             .and_then(|row| row.first())
             .and_then(|v| v.clone())
             .filter(|s| !s.is_empty()))
+    }
+
+    /// Refresh PostgreSQL 15+ publication column list and row filter for a single
+    /// `(schema, pg_table)` without invoking `pg_publication_tables` (which locks every relation
+    /// in the publication via `pg_get_publication_tables()`).
+    fn fetch_publication_table_filter_for_table(
+        &self,
+        sql_conn: &mut PgWireClient,
+        schema: &str,
+        pg_table: &str,
+    ) -> Result<Option<PgPublicationTableFilter>> {
+        if !self.pg_catalog_available.load(Ordering::Acquire)
+            || !self.pub_filters_supported.load(Ordering::Acquire)
+        {
+            return Ok(None);
+        }
+        validate_pg_ident(schema, "schema")?;
+        validate_pg_ident(pg_table, "pg_table")?;
+        let pub_name = &self.cfg.publication_name;
+        let q = format!(
+            concat!(
+                "SELECT n.nspname, c.relname, ",
+                "CASE WHEN pr.prattrs IS NULL THEN NULL ",
+                "     ELSE (SELECT array_to_json(array_agg(a.attname ORDER BY a.attnum))::text ",
+                "           FROM pg_attribute a ",
+                "           WHERE a.attrelid = pr.prrelid ",
+                "             AND a.attnum > 0 AND NOT a.attisdropped ",
+                "             AND a.attnum = ANY(pr.prattrs::smallint[])) ",
+                "END AS attnames, ",
+                "pg_get_expr(pr.prqual, pr.prrelid) AS rowfilter ",
+                "FROM pg_publication p ",
+                "JOIN pg_namespace n ON n.nspname = '{schema}' ",
+                "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '{pg_table}' ",
+                "JOIN pg_publication_rel pr ON pr.prpubid = p.oid ",
+                "  AND (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid))) ",
+                "WHERE p.pubname = '{pub_name}' ",
+                "UNION ALL ",
+                "SELECT n.nspname, c.relname, NULL::text AS attnames, NULL::text AS rowfilter ",
+                "FROM pg_publication p ",
+                "JOIN pg_namespace n ON n.nspname = '{schema}' ",
+                "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '{pg_table}' ",
+                "WHERE p.pubname = '{pub_name}' ",
+                "  AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p' ",
+                "  AND (",
+                "    (p.puballtables AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%') ",
+                "    OR EXISTS (",
+                "      SELECT 1 FROM pg_publication_namespace pn ",
+                "      WHERE pn.pnpubid = p.oid AND pn.pnnspid = n.oid",
+                "    )",
+                "  )"
+            ),
+            pub_name = pub_name,
+            schema = schema,
+            pg_table = pg_table
+        );
+        let res = match sql_conn.simple_query(&q) {
+            Ok(r) => r,
+            Err(e) if is_missing_pg15_pub_filter_col_error(&e) => {
+                self.pub_filters_supported.store(false, Ordering::Release);
+                if let Ok(mut g) = self.pub_table_filters.lock() {
+                    g.clear();
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut raw_rows: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        if let Some(first) = res.first() {
+            for row in &first.rows {
+                if row.len() >= 4
+                    && let (Some(Some(s)), Some(Some(t))) = (row.first(), row.get(1))
+                {
+                    let attnames = row.get(2).and_then(|v| v.clone());
+                    let rowfilter = row.get(3).and_then(|v| v.clone());
+                    raw_rows.push((s.clone(), t.clone(), attnames, rowfilter));
+                }
+            }
+        }
+        let merged = merge_pg_publication_table_rows(&raw_rows)?;
+        let key = format!("{schema}.{pg_table}");
+        let filter = merged.get(&key).cloned();
+        if let Ok(mut g) = self.pub_table_filters.lock() {
+            match &filter {
+                Some(f) => {
+                    g.insert(key, f.clone());
+                }
+                None => {
+                    g.remove(&key);
+                }
+            }
+        }
+        Ok(filter)
     }
 
     fn cached_pub_table_filter(&self, key: &str) -> Option<PgPublicationTableFilter> {
@@ -10758,7 +10882,7 @@ impl PgMirrorRunner {
             &key,
             &self.cfg.destination_table_name(schema, pg_table),
         )?;
-        let _ = self.fetch_publication_table_filters(sql_conn)?;
+        let _ = self.fetch_publication_table_filter_for_table(sql_conn, schema, pg_table)?;
         let prior_meta = ck.tables.get(&key).cloned();
         let prior_ddl_state = ck.table_column_ddl.get(&key).cloned().unwrap_or_default();
         let target_name = self.cfg.destination_table_name(schema, pg_table);
@@ -16098,7 +16222,11 @@ impl PgMirrorRunner {
         let siblings = self.shared_destination_siblings(&ck, &key, &meta.target_table);
         if !need_upsert.is_empty() || !extra_candidates.is_empty() {
             let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
-            let _ = self.fetch_publication_table_filters(&mut sql_conn)?;
+            let _ = self.fetch_publication_table_filter_for_table(
+                &mut sql_conn,
+                &report.schema,
+                &report.pg_table,
+            )?;
             let _ = sql_conn.simple_query(
                 "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
             );
