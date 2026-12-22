@@ -2068,9 +2068,23 @@ fn infer_expr_ch_type_depth(
             | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL"
             | "MAPCONTAINS_COLUMN" | "JSONHAS" | "SEARCH_TEXT" | "TEXT_SEARCH"
             | "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" | "PHRASE_SEARCH" | "FUZZY_SEARCH"
-            | "ST_DWITHIN" | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS" | "HASTOKEN"
+            | "ST_DWITHIN" | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS"
             | "HASALLTOKENS" | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => {
                 Some("Bool".into())
+            }
+            "HASTOKEN" => {
+                if crate::cluster::apply_level::hastoken_legacy_for_current_thread() {
+                    Some("Bool".into())
+                } else {
+                    Some("UInt8".into())
+                }
+            }
+            "HASTOKENCASEINSENSITIVE" => {
+                if crate::cluster::apply_level::hastoken_legacy_for_current_thread() {
+                    None
+                } else {
+                    Some("UInt8".into())
+                }
             }
             "CONTAINS" | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" => {
                 Some(maybe_wrap_nullable(
@@ -13232,6 +13246,8 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::Flush => {
             db.flush()?;
+            db.mv_catalog().flush()?;
+            db.custom_tables().flush_all()?;
             Ok(QueryResult {
                 columns: vec!["status".into()],
                 rows: vec![vec![JsonValue::String("FLUSHED".into())]],
@@ -17880,10 +17896,34 @@ fn extract_ct_text_pred(
             let JsonValue::String(tok) = extract_ct_literal_json(&args[1])? else {
                 return None;
             };
+            let case_sensitive =
+                !crate::cluster::apply_level::hastoken_legacy_for_current_thread();
+            let pred = if case_sensitive {
+                CtTextPred::TermExact(tok)
+            } else {
+                CtTextPred::Term(tok.to_lowercase())
+            };
             Some((
                 CtColPred::Text {
                     col,
-                    pred: CtTextPred::Term(tok.to_lowercase()),
+                    pred,
+                    negated,
+                },
+                is_declared,
+            ))
+        }
+        "HASTOKENCASEINSENSITIVE"
+            if args.len() == 2
+                && !crate::cluster::apply_level::hastoken_legacy_for_current_thread() =>
+        {
+            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let JsonValue::String(tok) = extract_ct_literal_json(&args[1])? else {
+                return None;
+            };
+            Some((
+                CtColPred::Text {
+                    col,
+                    pred: CtTextPred::TermAsciiCi(tok),
                     negated,
                 },
                 is_declared,
@@ -20616,6 +20656,7 @@ fn inspect_expr_for_fast_path(
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -44398,11 +44439,41 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let text = format_cell(&av);
-                let tok = format_cell(&bv).to_lowercase();
-                JsonValue::Bool(crate::storage::custom_tables::ascii_alnum_has_token_bytes(
-                    text.as_bytes(),
-                    tok.as_bytes(),
-                ))
+                let case_sensitive =
+                    !crate::cluster::apply_level::hastoken_legacy_for_current_thread();
+                if case_sensitive {
+                    let tok = format_cell(&bv);
+                    JsonValue::Bool(crate::storage::custom_tables::has_token_exact_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ))
+                } else {
+                    let tok = format_cell(&bv).to_lowercase();
+                    JsonValue::Bool(crate::storage::custom_tables::ascii_alnum_has_token_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ))
+                }
+            }
+            "HASTOKENCASEINSENSITIVE"
+                if !crate::cluster::apply_level::hastoken_legacy_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let av = eval_expr(&args[0], row, ctx);
+                let bv = eval_expr(&args[1], row, ctx);
+                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
+                let text = format_cell(&av);
+                let tok = format_cell(&bv);
+                JsonValue::Bool(
+                    crate::storage::custom_tables::has_token_case_insensitive_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ),
+                )
             }
             "HASALLTOKENS" => {
                 if args.len() < 2 {
@@ -48466,6 +48537,11 @@ fn coerce_dict_get_result(func_name: &str, raw: JsonValue) -> JsonValue {
 }
 
 fn is_known_scalar_function(name: &str) -> bool {
+    if name == "HASTOKENCASEINSENSITIVE"
+        && crate::cluster::apply_level::hastoken_legacy_for_current_thread()
+    {
+        return false;
+    }
     matches!(
         name,
         "LOWER"
@@ -48746,6 +48822,7 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "PHRASE_SEARCH"
             | "FUZZY_SEARCH"
             | "HASTOKEN"
+            | "HASTOKENCASEINSENSITIVE"
             | "HASALLTOKENS"
             | "HASANYTOKENS"
             | "MATCHPHRASE"
@@ -94159,6 +94236,7 @@ fn collect_entity_expr_info(
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -96117,6 +96195,7 @@ fn expr_needs_payload_hydration_inner(expr: &Expr, legacy: bool) -> bool {
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -109998,6 +110077,390 @@ mod tests {
         });
         let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
         assert_eq!(matches(), earlier, "a migration statement outside Raft");
+    }
+
+    #[test]
+    fn hastoken_case_sensitivity_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        let dir = test_temp_dir("apply_level_hastoken");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE ht_lvl (
+                id Int64,
+                Body String,
+                INDEX idx_body(Body) TYPE text(tokenizer = 'splitByNonAlpha')
+            ) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO ht_lvl VALUES (1, 'Error in segment'), (2, 'error in segment')")
+            .unwrap();
+        db.custom_tables().flush_table("ht_lvl").unwrap();
+        db.query("INSERT INTO ht_lvl VALUES (3, 'ERROR in memtable'), (4, 'error in memtable')")
+            .unwrap();
+
+        let eval_direct = || {
+            let scalar = db
+                .query("SELECT hasToken('Error foo', 'error')")
+                .unwrap()
+                .rows[0][0]
+                .clone();
+            let tbl_cnt = db
+                .query("SELECT count() FROM ht_lvl WHERE hasToken(Body, 'error')")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            let ci_ok = db
+                .query("SELECT hasTokenCaseInsensitive('Error foo', 'error')")
+                .is_ok();
+            (scalar, tbl_cnt, ci_ok)
+        };
+
+        assert_eq!(eval_direct(), (JsonValue::Bool(false), 2, true));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            assert_eq!(
+                eval_direct(),
+                (JsonValue::Bool(true), 4, false),
+                "unstamped Multi-Raft entry keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                assert_eq!(
+                    eval_direct(),
+                    (JsonValue::Bool(true), 4, false),
+                    "entry below adopting level keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                assert_eq!(
+                    eval_direct(),
+                    (JsonValue::Bool(false), 2, true),
+                    "entry at adopting level evaluates hasToken case-sensitively and accepts hasTokenCaseInsensitive"
+                );
+            }
+        });
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                eval_direct(),
+                (JsonValue::Bool(true), 4, false),
+                "migration statement outside Raft keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hastoken_type_name_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        let dir = test_temp_dir("apply_level_hastoken_type");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let type_names = || {
+            let row = db
+                .query(
+                    "SELECT toTypeName(hasToken('a b','a')), toTypeName(NOT hasToken('a b','a'))",
+                )
+                .unwrap()
+                .rows
+                .into_iter()
+                .next()
+                .unwrap();
+            (row[0].clone(), row[1].clone())
+        };
+
+        // (1) Outside any replicated entry: UInt8 for hasToken, NOT hasToken, hasTokenCaseInsensitive.
+        let direct_all = db
+            .query(
+                "SELECT toTypeName(hasToken('a b','a')), \
+                 toTypeName(NOT hasToken('a b','a')), \
+                 toTypeName(hasTokenCaseInsensitive('A b','a'))",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            direct_all[0],
+            vec![
+                JsonValue::String("UInt8".into()),
+                JsonValue::String("UInt8".into()),
+                JsonValue::String("UInt8".into()),
+            ]
+        );
+
+        let bool_pair = (
+            JsonValue::String("Bool".into()),
+            JsonValue::String("Bool".into()),
+        );
+        let u8_pair = (
+            JsonValue::String("UInt8".into()),
+            JsonValue::String("UInt8".into()),
+        );
+
+        // (2) Unstamped Multi-Raft entry and entry below adopting level keep Bool.
+        // (3) Entry at adopting level returns UInt8.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            assert_eq!(
+                type_names(),
+                bool_pair,
+                "unstamped Multi-Raft entry keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                assert_eq!(
+                    type_names(),
+                    bool_pair,
+                    "entry below adopting level keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                assert_eq!(
+                    type_names(),
+                    u8_pair,
+                    "entry at adopting level returns UInt8 for toTypeName(hasToken(...)) and NOT hasToken(...)"
+                );
+                assert_eq!(
+                    db.query("SELECT toTypeName(hasTokenCaseInsensitive('A b','a'))")
+                        .unwrap()
+                        .rows[0][0],
+                    JsonValue::String("UInt8".into()),
+                );
+            }
+        });
+
+        // (4) Migration statement outside Raft keeps Bool.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                type_names(),
+                bool_pair,
+                "migration statement outside Raft keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hastoken_parallel_span_segments_follow_entry_apply_level() {
+        use std::sync::Barrier;
+
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+
+        let dir = test_temp_dir("apply_level_hastoken_parallel_spans");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Flush 8 separate span segments with 64 spans each (2 segments lowercase 'error' = 128
+        // spans, 6 segments mixed/upper case = 384 spans, 512 total). Using `name` (non-payload)
+        // with `SELECT DISTINCT` bypasses vectorized fast paths and payload fallback so the query
+        // goes directly through `parallel_decode_segments_fast_rows` on the scoped worker pool.
+        const SPANS_PER_SEG: usize = 64;
+        let outputs = [
+            "Error in seg0",
+            "ERROR in seg1",
+            "error in seg2",
+            "eRrOr in seg3",
+            "Error in seg4",
+            "ERROR in seg5",
+            "error in seg6",
+            "ErRoR in seg7",
+        ];
+        for (i, output) in outputs.iter().enumerate() {
+            let mut batch = Vec::with_capacity(SPANS_PER_SEG);
+            for j in 0..SPANS_PER_SEG {
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                let raw = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"{output} span_{i}_{j}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"model":"m","input":"in","output":"{output} payload_{j}"}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    1_000_000 + ((i * SPANS_PER_SEG + j) as u64) * 1_000,
+                    1_000_500 + ((i * SPANS_PER_SEG + j) as u64) * 1_000,
+                );
+                batch.push(Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap());
+            }
+            db.ingest_spans(batch).unwrap();
+            db.flush().unwrap();
+        }
+
+        let exact_cnt = (2 * SPANS_PER_SEG) as i64;
+        let folded_cnt = (8 * SPANS_PER_SEG) as i64;
+
+        let run_parallel_checks = || {
+            let cnt = db
+                .query("SELECT DISTINCT span_id FROM spans WHERE hasToken(name, 'error')")
+                .unwrap()
+                .rows
+                .len() as i64;
+            let type_rows = db
+                .query("SELECT DISTINCT toTypeName(hasToken(name, 'error')) FROM spans")
+                .unwrap()
+                .rows;
+            let ci_cnt = db
+                .query(
+                    "SELECT DISTINCT span_id FROM spans WHERE hasTokenCaseInsensitive(name, 'error')",
+                )
+                .ok()
+                .map(|r| r.rows.len() as i64);
+            (cnt, type_rows, ci_cnt)
+        };
+
+        let u8_type = vec![vec![JsonValue::String("UInt8".into())]];
+        let bool_type = vec![vec![JsonValue::String("Bool".into())]];
+
+        // Direct query outside any replicated entry: exact-case + UInt8 + CI available.
+        assert_eq!(
+            run_parallel_checks(),
+            (exact_cnt, u8_type.clone(), Some(folded_cnt))
+        );
+
+        // Replicated Multi-Raft entry: unstamped and level 1 keep case-folded + Bool on every
+        // pool worker; level 2 uses exact-case + UInt8 + CI available.
+        let caller_tid = std::thread::current().id();
+        let observe_helper_eval = || {
+            let barrier = Arc::new(Barrier::new(2));
+            let rows = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                let ht_match = db
+                    .query("SELECT hasToken('Error in seg', 'error')")
+                    .unwrap()
+                    .rows[0][0]
+                    .clone();
+                let ht_ty = db
+                    .query("SELECT toTypeName(hasToken('Error in seg', 'error'))")
+                    .unwrap()
+                    .rows[0][0]
+                    .clone();
+                let ci_ok = db
+                    .query("SELECT hasTokenCaseInsensitive('Error in seg', 'error')")
+                    .is_ok();
+                let regex_len = db
+                    .query("SELECT length(extractAll('aaa-b', '(a*)'))")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                (
+                    std::thread::current().id(),
+                    ht_match,
+                    ht_ty,
+                    ci_ok,
+                    regex_len,
+                )
+            });
+            let helper: Vec<_> = rows.into_iter().filter(|r| r.0 != caller_tid).collect();
+            assert_eq!(helper.len(), 1, "must execute on a pool helper thread");
+            (
+                helper[0].1.clone(),
+                helper[0].2.clone(),
+                helper[0].3,
+                helper[0].4,
+            )
+        };
+        // Outside apply or on a helper thread at dev, `extractAll('aaa-b', '(a*)')` skips the
+        // adjacent empty match and yields `['aaa', '', '']` (length 3).
+        const DEV_HELPER_REGEX_LEN: i64 = 3;
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            for _ in 0..4 {
+                assert_eq!(
+                    run_parallel_checks(),
+                    (folded_cnt, bool_type.clone(), None),
+                    "unstamped Multi-Raft entry must forward hasToken legacy to parallel span workers"
+                );
+            }
+            // Deterministically prove on a helper thread that hasToken keeps level-1 legacy while
+            // unrelated level-2 gates (regex adjacent-empty-match skip) retain dev helper behaviour.
+            assert_eq!(
+                observe_helper_eval(),
+                (
+                    JsonValue::Bool(true),
+                    JsonValue::String("Bool".into()),
+                    false,
+                    DEV_HELPER_REGEX_LEN,
+                ),
+                "helper thread inside unstamped entry must keep legacy hasToken without changing extractAll"
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                for _ in 0..4 {
+                    assert_eq!(
+                        run_parallel_checks(),
+                        (folded_cnt, bool_type.clone(), None),
+                        "level-1 entry must forward hasToken legacy to parallel span workers"
+                    );
+                }
+                assert_eq!(
+                    observe_helper_eval(),
+                    (
+                        JsonValue::Bool(true),
+                        JsonValue::String("Bool".into()),
+                        false,
+                        DEV_HELPER_REGEX_LEN,
+                    ),
+                    "helper thread inside level-1 entry must keep legacy hasToken without changing extractAll"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                for _ in 0..4 {
+                    assert_eq!(
+                        run_parallel_checks(),
+                        (exact_cnt, u8_type.clone(), Some(folded_cnt)),
+                        "level-2 entry must evaluate case-sensitively and UInt8 on parallel span workers"
+                    );
+                }
+                assert_eq!(
+                    observe_helper_eval(),
+                    (
+                        JsonValue::Bool(false),
+                        JsonValue::String("UInt8".into()),
+                        true,
+                        DEV_HELPER_REGEX_LEN,
+                    ),
+                    "helper thread inside level-2 entry must evaluate exact-case hasToken + UInt8"
+                );
+            }
+        });
+
+        // Migration statement outside Raft: workers inherit hasToken legacy ONLY.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            for _ in 0..4 {
+                assert_eq!(
+                    run_parallel_checks(),
+                    (folded_cnt, bool_type.clone(), None),
+                    "migration statement outside Raft must forward hasToken legacy to parallel span workers"
+                );
+            }
+            assert_eq!(
+                observe_helper_eval(),
+                (
+                    JsonValue::Bool(true),
+                    JsonValue::String("Bool".into()),
+                    false,
+                    DEV_HELPER_REGEX_LEN,
+                ),
+                "helper thread inside ReplicatedApplyGuard must keep legacy hasToken without changing extractAll"
+            );
+        }
+
+        // Pool workers remain clean for subsequent non-apply queries.
+        assert_eq!(run_parallel_checks(), (exact_cnt, u8_type, Some(folded_cnt)));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Inside a Multi-Raft entry, the numeric index of an `IN (subquery)` set for a declared DML
