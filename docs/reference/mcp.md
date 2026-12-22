@@ -1,6 +1,11 @@
 # Model Context Protocol
 
-The standalone [JSON-RPC dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) accepts JSON at `POST /mcp` and advertises protocol version `2024-11-05`. Use an HTTP host that accepts ordinary JSON responses. A host that requires SSE or stdio needs an adapter.
+The standalone [JSON-RPC dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) accepts JSON at `POST /mcp` and serves two protocol eras on the same endpoint:
+
+- **2026-07-28** uses stateless per-request metadata. Each request carries `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in `params._meta`, mirrored in the `MCP-Protocol-Version` and `Mcp-Method` HTTP headers, with `Mcp-Name` for `tools/call`. Clients query `server/discover` for supported versions, capabilities and server identity.
+- **Legacy handshake** (`2024-11-05`) keeps the `initialize`, `notifications/initialized`, `ping`, `tools/list` and `tools/call` flow. A request with neither modern headers nor modern `_meta` keys is handled as legacy, and a request that sends a legacy `MCP-Protocol-Version` such as `2025-11-25` stays on the legacy path.
+
+Use an HTTP host that accepts ordinary JSON responses. A host that requires SSE or stdio needs an adapter.
 
 ## Configure a client
 
@@ -15,7 +20,39 @@ curl -fsS http://127.0.0.1:4318/mcp \
   | python3 -c 'import json,sys; print([tool["name"] for tool in json.load(sys.stdin)["result"]["tools"]])'
 ```
 
-Call `initialize` to inspect capabilities. Send `notifications/initialized` to acknowledge initialization. Use `tools/list` for discovery and `tools/call` for invocation. See the [Python and curl host examples](../interfaces/http-rest-api.md#host-setup) or the [TypeScript client](../getting-started/sdks-and-ingestion.md#typescript-sdk).
+Call `initialize` and send `notifications/initialized` for the legacy handshake. Use `tools/list` for discovery and `tools/call` for invocation in both eras. See the [Python and curl host examples](../interfaces/http-rest-api.md#host-setup) or the [TypeScript client](../getting-started/sdks-and-ingestion.md#typescript-sdk).
+
+### Request metadata headers (2026-07-28)
+
+| Header | Required for | Must match |
+| --- | --- | --- |
+| `MCP-Protocol-Version` | Every 2026-07-28 request | `params._meta["io.modelcontextprotocol/protocolVersion"]` |
+| `Mcp-Method` | Every 2026-07-28 request | `method` |
+| `Mcp-Name` | `tools/call` | `params.name` |
+
+Header names are case-insensitive and header values are case-sensitive. A value that cannot be represented as plain ASCII uses the `=?base64?{Base64}?=` sentinel; the server decodes `Mcp-Name` before comparing it with `params.name`.
+
+<!-- test -->
+```bash
+curl -fsS http://127.0.0.1:4318/mcp \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "server/discover",
+    "params": {
+      "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+      }
+    }
+  }'
+```
+
+Every 2026-07-28 result includes `resultType: "complete"` and `_meta["io.modelcontextprotocol/serverInfo"]`. `tools/list` and `server/discover` also include `ttlMs` and `cacheScope: "public"`; the static tool manifest is identical for every role.
 
 ## Keys held by agents
 
@@ -62,6 +99,19 @@ The [generator](https://github.com/future-agi/trajectdb/blob/main/scripts/genera
 | `list_streaming_pipelines` | Read | Superuser | `tenant_id` |
 
 <!-- tools:end -->
+
+## Protocol compatibility
+
+| Request | Response behavior |
+| --- | --- |
+| Modern headers and `_meta` (`2026-07-28`) | Served under 2026-07-28 rules. Success uses HTTP 200. JSON-RPC `-32020` HeaderMismatch, `-32022` UnsupportedProtocolVersion and `-32602` Invalid params use HTTP 400; `-32601` unknown method or tool uses HTTP 404; other JSON-RPC errors and `result.isError` use HTTP 200. |
+| Declared version is unsupported (in `MCP-Protocol-Version` or `_meta`) | HTTP 400 with `-32022`. `error.data.supported` lists supported versions and `error.data.requested` echoes the declared value. The request is never served under a different version. |
+| Required header missing, malformed or mismatched with the body | HTTP 400 with `-32020` HeaderMismatch. |
+| Required `_meta` field missing or invalid | HTTP 400 with `-32602` Invalid params. |
+| Neither modern headers nor modern `_meta` keys | Legacy path, including `initialize`, `notifications/initialized` and `ping`. Legacy JSON-RPC errors stay inside HTTP 200 responses. |
+| Legacy `MCP-Protocol-Version` header (for example `2025-11-25`) without modern markers | Legacy path. |
+
+Authentication is enforced before protocol handling, and per-tool RBAC/RLS applies to `tools/call` in both eras. For method-specific outcomes, see [JSON-RPC errors](error-codes.md#mcp) and `result.isError`.
 
 ## Limits
 
