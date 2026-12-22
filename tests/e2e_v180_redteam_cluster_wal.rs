@@ -3250,3 +3250,300 @@ fn snapshot_catchup_refuses_unmarked_chunks_until_leadership_moves_to_an_upgrade
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_multiraft_three_replica_coordinator_delete_user_commits_all_shards() {
+    let dir = tmp_dir("mr_3rep_coord_deluser");
+
+    // Spin up 2 shards, each backed by an independent 3-replica Multi-Raft group + HTTP servers.
+    let mut ring = ConsistentHashRing::new(128);
+    let mut replica_map: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    let mut shard_nodes: Vec<Vec<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut shard_dbs: Vec<Vec<Arc<TrajectDb>>> = Vec::new();
+    let mut shard_http_servers = Vec::new();
+
+    for sid in 0..2u32 {
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut http_eps = Vec::new();
+        let mut mr_reps = Vec::new();
+
+        for r in 0..3u64 {
+            let nid = u64::from(sid) * 10 + r + 1;
+            let mut cfg = MultiRaftNodeConfig::new(
+                nid,
+                "127.0.0.1:0",
+                dir.join(format!("s{sid}_raft_{nid}")),
+            );
+            cfg.heartbeat_ms = 50;
+            cfg.election_timeout_ms = 240;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn multiraft node"));
+        }
+        for node in &nodes {
+            let nid = node.node_id();
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("s{sid}_db_{nid}"))))
+                    .expect("open shard replica db"),
+            );
+            let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn replica http");
+            let http_url = format!("http://{}", srv.addr);
+            http_eps.push(http_url.clone());
+            mr_reps.push(ShardReplicaEndpoint::new(
+                nid,
+                sid,
+                http_url,
+                node.addr().to_string(),
+            ));
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != nid)
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            node.add_shard(sid, peers, db.clone(), None)
+                .expect("add multiraft shard");
+            dbs.push(db);
+            shard_http_servers.push(srv);
+        }
+        ring.add_shard(sid, http_eps);
+        replica_map.insert(sid, mr_reps);
+        shard_nodes.push(nodes);
+        shard_dbs.push(dbs);
+    }
+
+    // Wait for leader election and initial term commit on both 3-replica Raft groups.
+    let mut leader_idxs = Vec::new();
+    for (sid, nodes) in shard_nodes.iter().enumerate() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut found = None;
+        while Instant::now() < deadline {
+            for (i, n) in nodes.iter().enumerate() {
+                if let Ok(st) = n.shard_status(sid as u32)
+                    && st.role == RaftRole::Leader
+                    && st.commit_index >= 1
+                {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        leader_idxs.push(found.expect("multiraft shard must elect a leader"));
+    }
+
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        replica_map,
+        None,
+        "localhost",
+    ));
+    let coord = spawn_coordinator_with_config(
+        ring.clone(),
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .expect("spawn multiraft coordinator");
+
+    // Pick traces routing to shard 0 and shard 1, including a mixed trace (alice + bob spans) on
+    // each shard with span-level and trace-level eval scores.
+    let pick_traces_for_shard = |target_sid: u32, count: usize, start: u128| -> Vec<TraceId> {
+        let mut out = Vec::with_capacity(count);
+        let mut i = start;
+        while out.len() < count {
+            let tid = TraceId(i.to_be_bytes());
+            if ring.route(&tid.to_hex()).map(|s| s.shard_id) == Some(target_sid) {
+                out.push(tid);
+            }
+            i += 1;
+        }
+        out
+    };
+
+    for sid in 0..2u32 {
+        let tids = pick_traces_for_shard(sid, 3, (u128::from(sid) + 1) * 10_000);
+        let (t_alice, t_bob, t_mixed) = (tids[0], tids[1], tids[2]);
+
+        let sp_alice = make_span(t_alice, "alice", "alice-private-payload");
+        let sp_bob = make_span(t_bob, "bob", "bob-retained-payload");
+        let sp_mix_alice = make_span(t_mixed, "alice", "alice-mixed-payload");
+        let sp_mix_bob = make_span(t_mixed, "bob", "bob-mixed-payload");
+
+        let spans_json = JsonValue::Array(vec![
+            sp_alice.to_json(),
+            sp_bob.to_json(),
+            sp_mix_alice.to_json(),
+            sp_mix_bob.to_json(),
+        ])
+        .to_canonical_string();
+        let (st, body) = http_req(
+            &coord.addr,
+            "POST",
+            "/api/v1/spans/batch",
+            spans_json.as_bytes(),
+            &[],
+        );
+        assert!(
+            (200..300).contains(&st),
+            "span ingest failed on shard {sid}: HTTP {st} {body}"
+        );
+
+        let mut sc_alice = make_score(t_alice, "quality", 0.2, &format!("sc_a_{sid}"));
+        sc_alice.rationale = "alice confidential rationale".into();
+        let mut sc_bob = make_score(t_bob, "quality", 0.9, &format!("sc_b_{sid}"));
+        sc_bob.rationale = "bob kept rationale".into();
+        let mut sc_mix_a = make_score(t_mixed, "quality", 0.3, &format!("sc_ma_{sid}"));
+        sc_mix_a.span_id = Some(sp_mix_alice.span_id);
+        sc_mix_a.rationale = "alice mixed span rationale".into();
+        let mut sc_mix_b = make_score(t_mixed, "quality", 0.8, &format!("sc_mb_{sid}"));
+        sc_mix_b.span_id = Some(sp_mix_bob.span_id);
+        sc_mix_b.rationale = "bob mixed span rationale".into();
+        let mut sc_mix_trace = make_score(t_mixed, "quality", 0.7, &format!("sc_mt_{sid}"));
+        sc_mix_trace.rationale = "shared trace rationale".into();
+
+        for sc in [sc_alice, sc_bob, sc_mix_a, sc_mix_b, sc_mix_trace] {
+            let payload = sc.to_json().to_canonical_string();
+            let (sst, sbody) =
+                http_req(&coord.addr, "POST", "/api/v1/scores", payload.as_bytes(), &[]);
+            assert!(
+                (200..300).contains(&sst),
+                "score ingest failed on shard {sid}: HTTP {sst} {sbody}"
+            );
+        }
+    }
+
+    // Record commit_index before DELETE USER and inject a 3.0 s leader apply delay on shard 0
+    // (exceeding the legacy 0.8 s / 1.6 s / 2.5 s attempt caps) to verify a single clean Raft
+    // commit without duplicate proposals or HTTP 503 committed_shards [].
+    let pre_commit: Vec<u64> = (0..2usize)
+        .map(|sid| {
+            shard_nodes[sid][leader_idxs[sid]]
+                .shard_status(sid as u32)
+                .unwrap()
+                .commit_index
+        })
+        .collect();
+    shard_nodes[0][leader_idxs[0]].set_test_delay_next_propose_ms(3_000);
+
+    let (del_status, del_body) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        br#"{"query":"DELETE USER 'alice'"}"#,
+        &[],
+    );
+    assert_eq!(
+        del_status, 200,
+        "Multi-Raft coordinator DELETE USER must return 200 (not 503): {del_body}"
+    );
+    let del_json = json::parse(&del_body).expect("valid DELETE USER response JSON");
+    let committed_shards: Vec<i64> = del_json
+        .get("committed_shards")
+        .and_then(|v| v.as_array())
+        .expect("200 DELETE USER response must include committed_shards")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    assert_eq!(
+        committed_shards,
+        vec![0, 1],
+        "expected all shards in committed_shards: {del_body}"
+    );
+
+    // Verify each shard appended exactly one Raft entry for DELETE USER and wait for all 6
+    // replicas (leaders + followers) to apply through that index.
+    let mut target_indices = Vec::new();
+    for sid in 0..2usize {
+        let post = shard_nodes[sid][leader_idxs[sid]]
+            .shard_status(sid as u32)
+            .unwrap()
+            .commit_index;
+        assert_eq!(
+            post,
+            pre_commit[sid] + 1,
+            "shard {sid} DELETE USER must commit in exactly 1 Raft entry (pre={}, post={})",
+            pre_commit[sid],
+            post
+        );
+        target_indices.push(post);
+    }
+    for sid in 0..2usize {
+        let need = target_indices[sid];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if shard_nodes[sid]
+                .iter()
+                .all(|n| n.shard_status(sid as u32).is_ok_and(|st| st.last_applied >= need))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        for (r, node) in shard_nodes[sid].iter().enumerate() {
+            let st = node.shard_status(sid as u32).unwrap();
+            assert!(
+                st.last_applied >= need,
+                "shard {sid} replica {r} did not apply up to {need} (last_applied={})",
+                st.last_applied
+            );
+        }
+    }
+
+    // Verify per-replica span and score erasure across ALL 6 replicas (leader + 2 followers per shard).
+    for (sid, dbs) in shard_dbs.iter().enumerate() {
+        let expected_scores: HashSet<String> = [
+            format!("sc_b_{sid}"),
+            format!("sc_mb_{sid}"),
+            format!("sc_mt_{sid}"),
+        ]
+        .into_iter()
+        .collect();
+        for (r, db) in dbs.iter().enumerate() {
+            let alice_spans = db
+                .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+                .unwrap();
+            assert_eq!(
+                alice_spans.rows[0][0].as_i64(),
+                Some(0),
+                "shard {sid} replica {r} still has alice spans"
+            );
+            let bob_spans = db
+                .query("SELECT count() FROM spans WHERE user_id = 'bob'")
+                .unwrap();
+            assert_eq!(
+                bob_spans.rows[0][0].as_i64(),
+                Some(2),
+                "shard {sid} replica {r} lost bob spans"
+            );
+            let scores = db
+                .query("SELECT score_id, rationale FROM scores")
+                .unwrap();
+            let got_ids: HashSet<String> = scores
+                .rows
+                .iter()
+                .filter_map(|row| row[0].as_str().map(str::to_string))
+                .collect();
+            assert_eq!(
+                got_ids, expected_scores,
+                "shard {sid} replica {r} unexpected surviving scores"
+            );
+            for row in &scores.rows {
+                let rat = row[1].as_str().unwrap_or("");
+                assert!(
+                    !rat.contains("alice"),
+                    "shard {sid} replica {r} retained erased user rationale: {rat}"
+                );
+            }
+        }
+    }
+
+    coord.stop();
+    for srv in shard_http_servers {
+        srv.stop();
+    }
+    for nodes in shard_nodes {
+        for n in nodes {
+            n.stop();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
