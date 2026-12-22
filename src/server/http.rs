@@ -642,12 +642,14 @@ fn detect_host_memory_bytes() -> u64 {
 
 /// Parse a cgroup memory limit file: v2 `memory.max` (`max` means no limit) or v1
 /// `memory.limit_in_bytes`. `None` for no limit, `0` or an unparsable value.
+#[cfg(any(target_os = "linux", test))]
 fn parse_cgroup_memory_limit(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().filter(|&bytes| bytes > 0)
 }
 
 /// Extract relative cgroup paths for unified cgroup v2 (`0::/path`) and cgroup v1 `memory`
 /// controller (`N:...,memory,...:/path`) from `/proc/self/cgroup` content.
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_self_cgroup(text: &str) -> (Option<String>, Option<String>) {
     let mut v2_rel: Option<String> = None;
     let mut v1_mem_rel: Option<String> = None;
@@ -669,6 +671,7 @@ fn parse_proc_self_cgroup(text: &str) -> (Option<String>, Option<String>) {
 }
 
 /// Join only normal path components of `rel` onto `root`, rejecting `..` or absolute escapes.
+#[cfg(any(target_os = "linux", test))]
 fn safe_join_cgroup_rel(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
     let mut out = root.to_path_buf();
     for comp in std::path::Path::new(rel).components() {
@@ -683,6 +686,7 @@ fn safe_join_cgroup_rel(root: &std::path::Path, rel: &str) -> Option<std::path::
 
 /// Walk a cgroup directory hierarchy from `root/<rel>` up to `root`, reading `file_name` at each
 /// level and returning the tightest (minimum) positive byte limit found.
+#[cfg(any(target_os = "linux", test))]
 fn collect_cgroup_hierarchy_min_limit(
     root: &std::path::Path,
     rel_path: Option<&str>,
@@ -713,6 +717,7 @@ fn collect_cgroup_hierarchy_min_limit(
 /// Resolve the tightest effective container memory limit from cgroup v2 (`memory.max`) and
 /// cgroup v1 (`memory.limit_in_bytes`) trees, walking nested cgroup hierarchies reported by
 /// `/proc/self/cgroup` so hybrid hosts and non-cgroup-namespaced pods still honor their cap.
+#[cfg(any(target_os = "linux", test))]
 fn cgroup_memory_limit_from_roots(
     v2_root: &std::path::Path,
     v1_mem_root: &std::path::Path,

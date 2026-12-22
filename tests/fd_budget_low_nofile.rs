@@ -316,28 +316,51 @@ mod linux {
 /// an explicit validation message instead of silently falling back to auto-sized defaults.
 #[test]
 fn malformed_http_admission_flags_exit_nonzero() {
+    let base = std::env::temp_dir().join(format!(
+        "trajectdb_bad_admission_flags_{}",
+        trajectdb::SpanId::new_random().to_hex()
+    ));
+    let data_dir = base.join("data");
+    let store_dir = base.join("store");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let data_str = data_dir.to_str().unwrap().to_string();
+    let store_str = store_dir.to_str().unwrap().to_string();
+
     let cases: &[(&[&str], &str)] = &[
         (
-            &["serve", "--http-max-queue", "2k"],
+            &["serve", "--data", &data_str, "--http-max-queue", "2k"],
             "invalid --http-max-queue '2k'",
         ),
         (
-            &["serve", "--http-max-queue", "0"],
+            &["serve", "--data", &data_str, "--http-max-queue", "0"],
             "invalid --http-max-queue '0'",
         ),
         (
-            &["serve", "--http-max-connections", "not-a-number"],
+            &[
+                "serve",
+                "--data",
+                &data_str,
+                "--http-max-connections",
+                "not-a-number",
+            ],
             "invalid --http-max-connections 'not-a-number'",
         ),
         (
-            &["serve", "--http-max-pending-per-ip", "-1"],
+            &[
+                "serve",
+                "--data",
+                &data_str,
+                "--http-max-pending-per-ip",
+                "-1",
+            ],
             "invalid --http-max-pending-per-ip '-1'",
         ),
         (
             &[
                 "reader",
-                "--object-store",
-                "file:///tmp/trajectdb_unused_admission_check",
+                "--object-store-dir",
+                &store_str,
                 "--http-max-queue",
                 "0",
             ],
@@ -361,4 +384,6 @@ fn malformed_http_admission_flags_exit_nonzero() {
             "args {args:?}: expected stderr to contain {expected_err:?}, got:\n{stderr}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&base);
 }
