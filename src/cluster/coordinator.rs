@@ -13637,6 +13637,24 @@ fn reader_leader_commit_index(state: &CoordinatorState, shard_id: u32, bound_ms:
     index
 }
 
+/// Whether a reader `400`/`404` response came from multi-shard reader target-shard dispatch
+/// (shard not mounted, no published replica, missing/invalid `X-TrajectDB-Target-Shard` header,
+/// or unimplemented route) rather than an application-level `400`/`404` from a mounted shard
+/// (such as a missing trace/dataset or an invalid request parameter).
+fn is_reader_shard_routing_error(status: u16, body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    match status {
+        404 => {
+            text.contains("not mounted on this reader")
+                || text.contains("no published replica for the configured shard")
+                || text.contains("no shards are mounted on this reader")
+                || text.contains("route not found:")
+        }
+        400 => text.contains("X-TrajectDB-Target-Shard"),
+        _ => false,
+    }
+}
+
 /// Dispatch one read-only shard HTTP request under the active read-routing policy:
 /// when `use_readers` is true, tries BLAKE3 HRW stateless reader candidates first with
 /// `X-TrajectDB-Target-Shard`, validates `X-TrajectDB-Served-Shard` + Multi-Raft checkpoint
@@ -13818,24 +13836,33 @@ fn dispatch_shard_read_with_policy(
                 break;
             }
             Ok((c @ (400 | 404), _resp_hdrs, rb)) => {
-                // Fail-closed multi-shard reader miss (e.g., shard not mounted on this
-                // reader): try next reader, fall back to owning shard writer if allowed,
-                // or return 503 under ReadRoutingPolicy::ReadersOnly!
-                // Preserve 404 when calling `/api/v1/internal/dremel/query` so a legacy
-                // reader pod triggers mixed-version fallback cleanly.
-                let err_code = if path == "/api/v1/internal/dremel/query" && c == 404 {
-                    404
+                // Under `PreferReaders` (`allow_writer_fallback`), any reader 400/404 is treated
+                // as a miss so untailed objects/tables fall back cleanly to the owning writer.
+                // Under `ReadersOnly`, only actual reader shard-routing / route misses fail
+                // closed with 503 (or preserve 404 on `/api/v1/internal/dremel/query` for
+                // mixed-version fallback); application-level 400/404 answers from a healthy
+                // reader serving the target shard (e.g. missing trace/dataset or invalid ID)
+                // are propagated directly to the caller.
+                let is_dremel_404 = path == "/api/v1/internal/dremel/query" && c == 404;
+                if allow_writer_fallback || is_dremel_404 || is_reader_shard_routing_error(c, &rb) {
+                    let err_code = if is_dremel_404 { 404 } else { 503 };
+                    last_reader_err = Some((
+                        err_code,
+                        format!(
+                            "reader pod does not serve target shard {shard_id}: {}",
+                            String::from_utf8_lossy(&rb)
+                        ),
+                    ));
+                    release(rb);
                 } else {
-                    503
-                };
-                last_reader_err = Some((
-                    err_code,
-                    format!(
-                        "reader pod does not serve target shard {shard_id}: {}",
-                        String::from_utf8_lossy(&rb)
-                    ),
-                ));
-                release(rb);
+                    state.health.record_success(rep);
+                    state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
+                    if let Some(flag) = used_cold_reader {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    reader_hit = Some((c, rb));
+                    break;
+                }
             }
             Ok((503, resp_hdrs, rb)) => {
                 // A busy reader that refused the request before running it stays in

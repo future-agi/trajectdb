@@ -3458,6 +3458,63 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
         );
     }
 
+    // With healthy readers mounted for the target shard under `readers_only`, application-level
+    // 404 and 400 responses on key-routed REST reads must propagate unchanged (never rewritten to 503).
+    let absent_trace_hex = TraceId::new_random().to_hex();
+    {
+        let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "GET",
+            &format!("/api/v1/traces/{absent_trace_hex}"),
+            &[],
+            "",
+        );
+        assert_eq!(
+            code, 404,
+            "GET /api/v1/traces/<absent> under readers_only with healthy readers must return 404: {body}"
+        );
+        assert!(
+            coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before,
+            "GET /api/v1/traces/<absent> must route through readers"
+        );
+
+        let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "GET",
+            "/api/v1/datasets/does-not-exist",
+            &[],
+            "",
+        );
+        assert_eq!(
+            code, 404,
+            "GET /api/v1/datasets/<missing> under readers_only with healthy readers must return 404: {body}"
+        );
+        assert!(
+            coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before,
+            "GET /api/v1/datasets/<missing> must route through readers"
+        );
+
+        let routed_before = coord_ro.state().reader_routed_queries.load(Ordering::Relaxed);
+        let (code, body) = http_req(
+            &coord_ro.addr,
+            "GET",
+            "/api/v1/traces/00000000000000000000000000000000",
+            &[],
+            "",
+        );
+        assert_eq!(
+            code, 400,
+            "GET /api/v1/traces/<zero> under readers_only with healthy readers must return 400: {body}"
+        );
+        assert!(body.contains("invalid trace_id"), "{body}");
+        assert!(
+            coord_ro.state().reader_routed_queries.load(Ordering::Relaxed) > routed_before,
+            "GET /api/v1/traces/<zero> must route through readers"
+        );
+    }
+
     // Phase 1b: Under a Multi-Raft router with a staleness bound, shuffle JOINs and entity queries
     // enforce `X-TrajectDB-Served-Shard`, `X-TrajectDB-Raft-Index`, and `reader_max_staleness_ms`.
     {
@@ -3577,6 +3634,18 @@ fn readers_only_routes_joins_entities_and_trace_reads_to_readers_and_fails_close
             code, 503,
             "GET /api/v1/traces/<id> under readers_only with readers down (pref={pref_hdr:?}) must fail closed 503: {body}"
         );
+
+        for (label, req_path) in [
+            ("absent_trace", format!("/api/v1/traces/{absent_trace_hex}")),
+            ("absent_dataset", "/api/v1/datasets/does-not-exist".to_string()),
+            ("invalid_trace", "/api/v1/traces/00000000000000000000000000000000".to_string()),
+        ] {
+            let (code, body) = http_req(&coord_ro.addr, "GET", &req_path, &trace_hdrs, "");
+            assert_eq!(
+                code, 503,
+                "GET {req_path} ({label}) under readers_only with readers down (pref={pref_hdr:?}) must fail closed 503: {body}"
+            );
+        }
 
         let mut arrow_hdrs = vec![("Content-Type", "application/json")];
         if let Some(h) = pref_hdr {
