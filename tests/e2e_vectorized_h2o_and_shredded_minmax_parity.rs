@@ -715,6 +715,16 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
              FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
              GROUP BY x.grp ORDER BY cnt DESC LIMIT 2",
         ),
+        (
+            "left_join_tied_order_by_many_groups_select_nth_unstable_parity",
+            "SELECT x.id2, COUNT(x.v1) AS cnt, SUM(x.v1) AS sv1 \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+             GROUP BY x.id2 ORDER BY cnt DESC LIMIT 3",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT x.id2, COUNT(x.v1) AS cnt, SUM(x.v1) AS sv1 \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
+             GROUP BY x.id2 ORDER BY cnt DESC LIMIT 3",
+        ),
     ];
 
     for (label, fast_sql, gen_sql) in fast_queries {
@@ -810,6 +820,58 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
                     "{label} col {ci}: expected exact JsonValue::Int, got {val:?}",
                 );
             }
+        }
+    }
+
+    // `AS OF` time-travel on either side of a custom-table LEFT JOIN must bail cleanly out of
+    // `try_execute_vectorized_ctseg_left_join_agg` to the generic path:
+    // - Left-side `AS OF` returns the generic Iceberg-only error.
+    // - Right-side `AS OF` bails cleanly (`ct_left_join_agg_hits` unchanged) and matches generic.
+    {
+        let left_as_of = "SELECT x.grp, COUNT(*) AS cnt \
+            FROM jx AS OF VERSION 'v1' AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+            GROUP BY x.grp";
+        let before = vectorized_perf_path_hits();
+        let err = db.query(left_as_of).unwrap_err();
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_left_join_agg_hits, before.ct_left_join_agg_hits,
+            "left_join_left_as_of_time_travel_errors: AS OF query must not hit LEFT JOIN fast path"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("only supported on Apache Iceberg v2 external tables"),
+            "left_join_left_as_of_time_travel_errors: unexpected error: {msg}"
+        );
+    }
+    {
+        let right_as_of = "SELECT x.grp, COUNT(*) AS cnt, SUM(x.v1) AS sv1 \
+            FROM jx AS x LEFT JOIN jmedium AS OF SNAPSHOT 1 AS r ON x.id2 = r.id2 \
+            GROUP BY x.grp ORDER BY x.grp";
+        let right_as_of_gen = "WITH lx AS (SELECT * FROM jx) \
+            SELECT x.grp, COUNT(*) AS cnt, SUM(x.v1) AS sv1 \
+            FROM lx AS x LEFT JOIN jmedium AS OF SNAPSHOT 1 AS r ON x.id2 = r.id2 \
+            GROUP BY x.grp ORDER BY x.grp";
+        let before = vectorized_perf_path_hits();
+        let res = db.query(right_as_of);
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_left_join_agg_hits, before.ct_left_join_agg_hits,
+            "left_join_right_as_of_time_travel: AS OF query must not hit LEFT JOIN fast path"
+        );
+        let gen_res = db.query(right_as_of_gen);
+        match (res, gen_res) {
+            (Ok(r), Ok(g)) => {
+                assert_rows_parity(&r.rows, &g.rows, 1e-9, "left_join_right_as_of_parity");
+            }
+            (Err(e1), Err(e2)) => {
+                assert_eq!(
+                    e1.to_string(),
+                    e2.to_string(),
+                    "left_join_right_as_of_error_parity"
+                );
+            }
+            (r, g) => panic!("left_join_right_as_of mismatch: fast={r:?} generic={g:?}"),
         }
     }
 }
@@ -976,7 +1038,20 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
             2usize,
         ),
         (
-            "tier2_unordered_and_tied_limit_scan_order",
+            "tier2_unordered_limit_scan_order",
+            "SELECT id6, v3, tag, rn FROM \
+             (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM h2o_rn WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 LIMIT 5",
+            "WITH base AS (SELECT * FROM h2o_rn) \
+             SELECT id6, v3, tag, rn FROM \
+             (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base WHERE v3 IS NOT NULL) t \
+             WHERE rn <= 2 LIMIT 5",
+            2usize,
+        ),
+        (
+            "tier2_tied_order_by_v3_limit_scan_order",
             "SELECT id6, v3, tag, rn FROM \
              (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
               FROM h2o_rn WHERE v3 IS NOT NULL) t \
@@ -989,7 +1064,7 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
             2usize,
         ),
         (
-            "tier1_unordered_and_tied_limit_scan_order",
+            "tier1_tied_order_by_rn_limit_scan_order",
             "SELECT id6, v3, rn FROM \
              (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
               FROM h2o_rn WHERE v3 IS NOT NULL) t \
@@ -1214,5 +1289,46 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
             .execute_sql_with_database_and_role(gen_sql, Some("analytics_db"), &principal)
             .unwrap();
         assert_rows_parity(&res.rows, &gen_res.rows, 1e-9, label);
+    }
+
+    // Derived table with inner `ORDER BY` must bail cleanly to generic so inner ordering is
+    // preserved under `LIMIT` (and `AS OF` time-travel must bail and raise the Iceberg-only error).
+    {
+        let inner_ob_fast = "SELECT id6, v3 FROM \
+            (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+             FROM h2o_rn WHERE v3 IS NOT NULL ORDER BY v3 ASC) t \
+            WHERE rn <= 2 LIMIT 3";
+        let inner_ob_gen = "WITH base AS (SELECT * FROM h2o_rn) \
+            SELECT id6, v3 FROM \
+            (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+             FROM base WHERE v3 IS NOT NULL ORDER BY v3 ASC) t \
+            WHERE rn <= 2 LIMIT 3";
+        let before = vectorized_perf_path_hits();
+        let res = db.query(inner_ob_fast).unwrap();
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_row_number_topk_hits, before.ct_row_number_topk_hits,
+            "topk_inner_order_by_must_bail"
+        );
+        let gen_res = db.query(inner_ob_gen).unwrap();
+        assert_rows_parity(&res.rows, &gen_res.rows, 1e-9, "topk_inner_order_by_parity");
+    }
+    {
+        let as_of_sql = "SELECT id6, v3 FROM \
+            (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+             FROM h2o_rn AS OF SNAPSHOT 1 WHERE v3 IS NOT NULL) t \
+            WHERE rn <= 2 LIMIT 3";
+        let before = vectorized_perf_path_hits();
+        let err = db.query(as_of_sql).unwrap_err();
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_row_number_topk_hits, before.ct_row_number_topk_hits,
+            "topk_as_of_time_travel_must_bail"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("only supported on Apache Iceberg v2 external tables"),
+            "topk_as_of_time_travel: unexpected error: {msg}"
+        );
     }
 }

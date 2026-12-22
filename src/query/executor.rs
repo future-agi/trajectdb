@@ -78243,11 +78243,20 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     if crate::storage::custom_tables::ct_int_expr_legacy() {
         return Ok(None);
     }
-    if stmt.joins.len() != 1 {
+    if stmt.joins.len() != 1
+        || stmt.time_travel.is_some()
+        || stmt.branch.is_some()
+        || !stmt.from_column_aliases.is_empty()
+    {
         return Ok(None);
     }
     let jc = &stmt.joins[0];
-    if !matches!(jc.kind, JoinKind::Left) || jc.any_strictness || !jc.using_cols.is_empty() {
+    if !matches!(jc.kind, JoinKind::Left)
+        || jc.any_strictness
+        || !jc.using_cols.is_empty()
+        || jc.time_travel.is_some()
+        || !jc.column_aliases.is_empty()
+    {
         return Ok(None);
     }
     let Some(ref on_expr) = jc.on else {
@@ -80107,11 +80116,19 @@ fn try_execute_vectorized_ctseg_row_number_topk(
     let TableRef::Subquery(ref inner) = outer.from else {
         return Ok(None);
     };
-    if !inner.ctes.is_empty()
+    if outer.time_travel.is_some()
+        || outer.branch.is_some()
+        || !outer.group_by_exprs.is_empty()
+        || inner.time_travel.is_some()
+        || inner.branch.is_some()
+        || !inner.from_column_aliases.is_empty()
+        || !inner.ctes.is_empty()
         || !inner.set_ops.is_empty()
         || !inner.joins.is_empty()
         || !inner.group_by.is_empty()
+        || !inner.group_by_exprs.is_empty()
         || inner.having.is_some()
+        || !inner.order_by.is_empty()
         || !inner.array_joins.is_empty()
         || select_has_row_multiplying_func(inner)
         || inner.sample.is_some()
