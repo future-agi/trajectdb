@@ -690,20 +690,22 @@ pub fn span_existing_cost_is_replica_dependent(existing: &Span) -> bool {
 /// `OmittedLevel2`, or `ExplicitLevel2` — including non-auto-priceable spans):
 /// - `(ExplicitLevel2, ExplicitLevel2)` and direct unit-level `(Legacy, Legacy)` return `false`.
 /// - `(AutoEstimated, AutoEstimated)` and `(OmittedLevel2, OmittedLevel2)` return `false` when
-///   `prev_pricing_hash == Some(span_pricing_inputs_hash(span))` (identical replay/retry) and
-///   `true` when pricing inputs changed (e.g., token-count rewrite with omitted cost).
+///   `prev_input_hash == Some(incoming_input_hash)` (identical replay/retry or rewrite of fields
+///   unreferenced by the view and pricing table) and `true` when pricing inputs or cost-filtered
+///   view-referenced inputs changed.
 /// - Every other provenance transition returns `true`.
 pub fn view_cost_provenance_needs_independence_check(
     prev: CostProvenance,
-    prev_pricing_hash: Option<u64>,
-    span: &Span,
+    prev_input_hash: Option<u64>,
+    incoming_provenance: CostProvenance,
+    incoming_input_hash: u64,
 ) -> bool {
-    match (prev, span.cost_provenance) {
+    match (prev, incoming_provenance) {
         (CostProvenance::ExplicitLevel2, CostProvenance::ExplicitLevel2)
         | (CostProvenance::Legacy, CostProvenance::Legacy) => false,
         (CostProvenance::AutoEstimated, CostProvenance::AutoEstimated)
         | (CostProvenance::OmittedLevel2, CostProvenance::OmittedLevel2) => {
-            prev_pricing_hash != Some(span_pricing_inputs_hash(span))
+            prev_input_hash != Some(incoming_input_hash)
         }
         _ => true,
     }

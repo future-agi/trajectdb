@@ -4028,6 +4028,15 @@ impl LoadedMv {
             .as_ref()
             .is_some_and(MvFilter::reads_cost_usd);
         let mv_reads_cost = where_reads_cost || self.def.reads_cost_usd();
+        let incoming_input_hash = if matches!(
+            span.cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+                | crate::model::span::CostProvenance::OmittedLevel2
+        ) {
+            Some(self.omitted_view_input_hash(span, accessor, where_reads_cost))
+        } else {
+            None
+        };
         if let Some(ref key_bytes) = lww_key_bytes
             && let Some(prev) = self
                 .seen_store
@@ -4062,16 +4071,17 @@ impl LoadedMv {
                     || !crate::model::span::view_cost_provenance_needs_independence_check(
                         prev.cost_provenance,
                         prev.pricing_hash,
-                        span,
+                        span.cost_provenance,
+                        incoming_input_hash.unwrap_or(0),
                     ))
             {
                 // Identical live retry at equal version with identical group & aggregate inputs
                 // -> strictly idempotent no-op (avoids redundant WAL deltas, never double-counts
                 // non-retractable aggregates, and preserves `has_retraction == false`).
-                // When the stored and incoming cost provenances (or omitted-cost pricing inputs)
-                // can correspond to a `cost_usd` transition on a peer with a different
-                // `auto_cost_estimation` setting, require that evaluating the MV never read
-                // `cost_usd` (including threshold aggregates, conditional combinators, and
+                // When the stored and incoming cost provenances (or omitted-cost pricing /
+                // cost-filtered view inputs) can correspond to a transition on a peer with a
+                // different `auto_cost_estimation` setting, require that evaluating the MV never
+                // read `cost_usd` (including threshold aggregates, conditional combinators, and
                 // `WHERE cost_usd` filters) so all replicas agree identically on retraction and
                 // `has_retraction`.
                 return false;
@@ -4138,7 +4148,7 @@ impl LoadedMv {
             return false;
         }
 
-        let pricing_hash = crate::model::span::span_omitted_pricing_hash(span);
+        let pricing_hash = incoming_input_hash;
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor) {
             touched_groups.insert(canon_key.clone());
             if let Some(key_bytes) = lww_key_bytes {
@@ -4287,6 +4297,65 @@ impl LoadedMv {
         self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
         touched_seen.push((key_bytes, rec));
         true
+    }
+
+    /// Compute a deterministic 64-bit fingerprint for post-level-2 omitted-cost spans that is
+    /// strictly independent of node-local `auto_cost_estimation`. Always covers pricing inputs
+    /// (`model` and all token counters); for `cost_usd`-filtered MVs (`where_reads_cost`), also
+    /// covers every non-cost input referenced by this MV's `WHERE`, `GROUP BY`, aggregate
+    /// expressions, and `*IfState` combinators (probed under fixed sentinel `cost_usd` values
+    /// `0.0` and `1e9`), so an equal-`_version` rewrite of any field read by the view retracts
+    /// identically on `auto_on` and `auto_off` while rewrites of unreferenced fields and restart
+    /// WAL replays stay strict no-ops.
+    fn omitted_view_input_hash(
+        &self,
+        span: &Span,
+        accessor: &dyn RowAccessor,
+        where_reads_cost: bool,
+    ) -> u64 {
+        let base_hash = crate::model::span::span_pricing_inputs_hash(span);
+        if !where_reads_cost {
+            return base_hash;
+        }
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"mv_cf_v1");
+        buf.extend_from_slice(&base_hash.to_le_bytes());
+        for sentinel_cost in [0.0_f64, 1.0e9_f64] {
+            let const_acc = ConstCostRowAccessor {
+                inner: accessor,
+                cost_usd: sentinel_cost,
+            };
+            if let Some(ref wf) = self.def.where_filter {
+                hash_mv_filter_leaves(wf, &const_acc, &mut buf);
+            }
+            for gk in &self.def.group_by_keys {
+                let s = extract_group_key(gk, &const_acc).to_canonical_string();
+                buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+            for spec in &self.def.aggregates {
+                if let Some(ref cond) = spec.condition {
+                    hash_mv_filter_leaves(cond, &const_acc, &mut buf);
+                    buf.push(u8::from(cond.eval(&const_acc)));
+                } else {
+                    buf.push(2);
+                }
+                match preview_aggregate_contrib(spec, &const_acc) {
+                    Some(v) => {
+                        let bits = if v == 0.0 {
+                            0.0_f64.to_bits()
+                        } else {
+                            v.to_bits()
+                        };
+                        buf.push(1);
+                        buf.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    None => buf.push(0),
+                }
+            }
+        }
+        let out = crate::crypto::blake3::hash(&buf);
+        u64::from_le_bytes(out[..8].try_into().unwrap())
     }
 
     /// Pure read-only check of whether `row` produces the exact same group key and aggregate
@@ -7823,6 +7892,59 @@ impl RowAccessor for CostReadProbeRowAccessor<'_> {
 
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
         self.inner.get_attribute(key)
+    }
+}
+
+/// Wrapper over a [`RowAccessor`] that substitutes a fixed deterministic `cost_usd` sentinel so
+/// `omitted_view_input_hash` probes every non-cost expression of a `cost_usd`-filtered MV
+/// identically across replicas regardless of node-local `auto_cost_estimation`.
+struct ConstCostRowAccessor<'a> {
+    inner: &'a dyn RowAccessor,
+    cost_usd: f64,
+}
+
+impl RowAccessor for ConstCostRowAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        self.inner.matches_mv_scope(def)
+    }
+
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        if matches!(field, "cost" | "cost_usd") {
+            return Some(JsonValue::Float(self.cost_usd));
+        }
+        self.inner.get_value(field)
+    }
+
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.inner.get_attribute(key)
+    }
+}
+
+fn hash_mv_filter_leaves(filter: &MvFilter, row: &dyn RowAccessor, buf: &mut Vec<u8>) {
+    match filter {
+        MvFilter::IsNotNull(f)
+        | MvFilter::IsNotEmpty(f)
+        | MvFilter::Equals { field: f, .. }
+        | MvFilter::NotEquals { field: f, .. }
+        | MvFilter::GreaterThan { field: f, .. }
+        | MvFilter::GreaterOrEqual { field: f, .. }
+        | MvFilter::LessThan { field: f, .. }
+        | MvFilter::LessOrEqual { field: f, .. } => {
+            if let Some(v) = eval_mv_expr(f, row) {
+                let s = v.to_canonical_string();
+                buf.push(1);
+                buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            } else {
+                buf.push(0);
+            }
+        }
+        MvFilter::And(items) | MvFilter::Or(items) => {
+            for item in items {
+                hash_mv_filter_leaves(item, row, buf);
+            }
+        }
+        MvFilter::Not(inner) => hash_mv_filter_leaves(inner, row, buf),
     }
 }
 

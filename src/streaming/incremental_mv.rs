@@ -1897,6 +1897,70 @@ impl CompiledRollupView {
             })
     }
 
+    fn omitted_view_input_hash(
+        &self,
+        span: &Span,
+        bucket_start_ns: u64,
+        where_reads_cost: bool,
+        key_scratch: &mut Vec<u8>,
+    ) -> u64 {
+        let base_hash = crate::model::span::span_pricing_inputs_hash(span);
+        if !where_reads_cost {
+            return base_hash;
+        }
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"rv_cf_v1");
+        buf.extend_from_slice(&base_hash.to_le_bytes());
+        buf.extend_from_slice(&bucket_start_ns.to_le_bytes());
+        self.encode_group_key(span, key_scratch);
+        buf.extend_from_slice(&(key_scratch.len() as u32).to_le_bytes());
+        buf.extend_from_slice(key_scratch.as_slice());
+        for f in &self.filters {
+            if !matches!(
+                f,
+                CompiledFilter::Gt(NumField::CostUsd, _)
+                    | CompiledFilter::Gte(NumField::CostUsd, _)
+                    | CompiledFilter::Lt(NumField::CostUsd, _)
+                    | CompiledFilter::Lte(NumField::CostUsd, _)
+            ) {
+                buf.push(u8::from(f.matches(span)));
+            }
+        }
+        for cm in &self.metrics {
+            match cm {
+                CompiledMetric::Count => buf.push(0),
+                CompiledMetric::Sum(f)
+                | CompiledMetric::Min(f)
+                | CompiledMetric::Max(f)
+                | CompiledMetric::Avg(f)
+                | CompiledMetric::QuantileDDSketch { field: f, .. } => {
+                    if matches!(f, NumField::CostUsd) {
+                        buf.push(2);
+                    } else if let Some(v) = f.extract(span) {
+                        let bits = if v == 0.0 {
+                            0.0_f64.to_bits()
+                        } else {
+                            v.to_bits()
+                        };
+                        buf.push(1);
+                        buf.extend_from_slice(&bits.to_le_bytes());
+                    } else {
+                        buf.push(3);
+                    }
+                }
+                CompiledMetric::UniqHll(field) => match field.hash_span(span) {
+                    Some(h) => {
+                        buf.push(4);
+                        buf.extend_from_slice(&h.to_le_bytes());
+                    }
+                    None => buf.push(5),
+                },
+            }
+        }
+        let out = crate::crypto::blake3::hash(&buf);
+        u64::from_le_bytes(out[..8].try_into().unwrap())
+    }
+
     fn preview_matches_seen(
         &self,
         st: &ViewMutableState,
@@ -1968,6 +2032,15 @@ impl CompiledRollupView {
         // contribution a second time.
         let mut replaced_bucket: Option<u64> = None;
         let where_reads_cost = self.where_reads_cost_usd();
+        let incoming_input_hash = if matches!(
+            span.cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+                | crate::model::span::CostProvenance::OmittedLevel2
+        ) {
+            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
+        } else {
+            None
+        };
         if let Some(ref lk) = lww_key
             && let Some(prev) = st.seen.get(lk).cloned()
         {
@@ -1993,7 +2066,8 @@ impl CompiledRollupView {
                     || !crate::model::span::view_cost_provenance_needs_independence_check(
                         prev.cost_provenance,
                         prev.pricing_hash,
-                        span,
+                        span.cost_provenance,
+                        incoming_input_hash.unwrap_or(0),
                     ))
             {
                 return;
@@ -2034,7 +2108,8 @@ impl CompiledRollupView {
                         st.buckets.remove(&prev.bucket_start_ns);
                     }
                 }
-            } else if allow_equal_ver_replace
+            }
+            if allow_equal_ver_replace
                 && in_ver == prev.version
                 && !prev.is_deleted
                 && where_reads_cost
@@ -2047,10 +2122,10 @@ impl CompiledRollupView {
                 ) || span.replaced_eqver_ambiguous_cost)
             {
                 // On a peer with the opposite `auto_cost_estimation` setting, `prev` may have
-                // matched the `cost_usd` WHERE filter and been retracted here; keep
-                // `stale_non_retractable` identical across replicas. Gated on
-                // `allow_equal_ver_replace` so level-1 apply and level-1 open-time replay preserve
-                // exact v1.12.0/dev behavior.
+                // matched or missed the `cost_usd` WHERE filter; keep `stale_non_retractable`
+                // identical across replicas (even when an HLL field was empty on the prior row).
+                // Gated on `allow_equal_ver_replace` so level-1 apply and level-1 open-time
+                // replay preserve exact v1.12.0/dev behavior.
                 st.stale_non_retractable = true;
             }
         }
@@ -2084,7 +2159,7 @@ impl CompiledRollupView {
             return;
         }
 
-        let pricing_hash = crate::model::span::span_omitted_pricing_hash(span);
+        let pricing_hash = incoming_input_hash;
         for f in &self.filters {
             if !f.matches(span) {
                 let record_filtered = replaced_bucket.is_some()
