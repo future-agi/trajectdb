@@ -62913,24 +62913,6 @@ fn try_build_ct_agg_expr(
     }
 }
 
-/// `true` when `e` uses only integer columns (`resolve_int`, Int8 through UInt64), integer
-/// literals, unary `-` and the binary `+`, `-` and `*`. The row path evaluates such an
-/// expression in integers, so `MIN` and `MAX` over it return an exact integer, while the
-/// custom-table fast path computes them in Float64.
-fn ct_expr_is_int_only(e: &Expr, resolve_int: &impl Fn(&Expr) -> Option<String>) -> bool {
-    match e {
-        Expr::Column(_) => resolve_int(e).is_some(),
-        Expr::Literal(Literal::Int(_)) => true,
-        Expr::UnaryNeg(inner) => ct_expr_is_int_only(inner, resolve_int),
-        Expr::Binary { left, op, right } => {
-            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                && ct_expr_is_int_only(left, resolve_int)
-                && ct_expr_is_int_only(right, resolve_int)
-        }
-        _ => false,
-    }
-}
-
 /// `true` when `e` contains a Float64 literal ([`CtAggExpr::FloatConst`]).
 fn ct_agg_expr_has_float_const(e: &CtAggExpr) -> bool {
     match e {
@@ -63294,13 +63276,6 @@ fn try_custom_table_fast_agg(
                     if let Some(c) = resolve_expr_col(arg0) {
                         Some(CustomFastAgg::MinCol(c))
                     } else {
-                        // The fast path takes `MIN` of an integer expression in Float64; the row
-                        // path returns the exact integer. Replicated apply keeps the fast path.
-                        if !crate::storage::custom_tables::ct_int_expr_legacy()
-                            && ct_expr_is_int_only(arg0, &resolve_expr_int_col)
-                        {
-                            return None;
-                        }
                         try_build_ct_agg_expr(arg0, &resolve_num_col).map(CustomFastAgg::MinExpr)
                     }
                 }
@@ -63309,12 +63284,6 @@ fn try_custom_table_fast_agg(
                     if let Some(c) = resolve_expr_col(arg0) {
                         Some(CustomFastAgg::MaxCol(c))
                     } else {
-                        // As for `MIN` above: an integer expression goes to the row path.
-                        if !crate::storage::custom_tables::ct_int_expr_legacy()
-                            && ct_expr_is_int_only(arg0, &resolve_expr_int_col)
-                        {
-                            return None;
-                        }
                         try_build_ct_agg_expr(arg0, &resolve_num_col).map(CustomFastAgg::MaxExpr)
                     }
                 }

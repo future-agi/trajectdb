@@ -966,3 +966,166 @@ fn test_tra164_custom_table_minmax_int_expr_exact_and_sum_total_no_wrap() {
         }
     }
 }
+
+/// Custom-table `MIN` and `MAX` over `Int64` expressions preserve exact 64-bit integer
+/// arithmetic and comparison for values above `2^53` (where `Float64` rounds `2^53 + 1` to
+/// `2^53`), across memtable, flushed segments, small and wide (>256 row vectorized chunk)
+/// tables, grouped and ungrouped queries, and direct columnar fast-path execution.
+#[test]
+fn custom_table_minmax_int64_expr_preserves_precision_above_2_pow_53() {
+    use trajectdb::storage::custom_tables::{CtAggExpr, CustomFastAgg};
+
+    let dir = TempDir::new("minmax_int64_prec");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 2^53 (exact in f64) vs 2^53 + 1 (rounds to 2^53 in f64!).
+    let base: i64 = 9_007_199_254_740_992;
+    let base_p1: i64 = 9_007_199_254_740_993;
+
+    // Wide table (320 rows) ensures flushed segments hit compressed/vectorized 128-row chunk
+    // paths in `custom_tables.rs`, while group 'w' tests Int64 wrapping overflow near i64::MAX.
+    db.query("CREATE TABLE mm_prec (id Int64, g String, x Int64, y Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let mut vals = Vec::with_capacity(320);
+    for i in 0..300i64 {
+        let x = if i % 2 == 0 { base } else { base_p1 };
+        vals.push(format!("({i}, 'a', {x}, 1)"));
+    }
+    for i in 300..310i64 {
+        let x = if i == 300 { base } else { base_p1 };
+        vals.push(format!("({i}, 'b', {x}, 2)"));
+    }
+    // Group 'w': x = i64::MAX and x = 5 -> x + 1 wraps to i64::MIN and 6.
+    vals.push(format!("(310, 'w', {}, 1)", i64::MAX));
+    vals.push("(311, 'w', 5, 1)".into());
+    db.query(&format!("INSERT INTO mm_prec VALUES {}", vals.join(",")))
+        .unwrap();
+
+    let a = || JsonValue::String("a".into());
+    let b = || JsonValue::String("b".into());
+    let w = || JsonValue::String("w".into());
+
+    for stage in ["memtable", "flushed"] {
+        if stage == "flushed" {
+            db.custom_tables().flush_table("mm_prec").unwrap();
+        }
+
+        // Direct columnar fast-path verification: `MinExpr` and `MaxExpr` themselves compute in
+        // exact Int64 (not Float64) on both memtable and flushed compressed segments.
+        let expr_x_plus_1 =
+            CtAggExpr::Add(Box::new(CtAggExpr::Col("x".into())), Box::new(CtAggExpr::Const(1.0)));
+        let expr_x_plus_y =
+            CtAggExpr::Add(Box::new(CtAggExpr::Col("x".into())), Box::new(CtAggExpr::Col("y".into())));
+        let fast = db
+            .custom_tables()
+            .aggregate_columnar_fast_multi(
+                "mm_prec",
+                false,
+                &[],
+                &["g".to_string()],
+                &[
+                    CustomFastAgg::MinExpr(expr_x_plus_1.clone()),
+                    CustomFastAgg::MaxExpr(expr_x_plus_1),
+                    CustomFastAgg::MinExpr(expr_x_plus_y.clone()),
+                    CustomFastAgg::MaxExpr(expr_x_plus_y),
+                ],
+            )
+            .unwrap()
+            .expect("custom-table fast path must execute Int64 MinExpr/MaxExpr directly");
+        let mut by_g: std::collections::BTreeMap<String, Vec<JsonValue>> =
+            std::collections::BTreeMap::new();
+        for (k, v) in fast {
+            if let JsonValue::String(gs) = &k[0] {
+                by_g.insert(gs.clone(), v);
+            }
+        }
+        assert_eq!(
+            by_g.get("a"),
+            Some(&vec![
+                JsonValue::Int(base + 1),
+                JsonValue::Int(base_p1 + 1),
+                JsonValue::Int(base + 1),
+                JsonValue::Int(base_p1 + 1),
+            ]),
+            "fast path group a ({stage})"
+        );
+        assert_eq!(
+            by_g.get("b"),
+            Some(&vec![
+                JsonValue::Int(base + 1),
+                JsonValue::Int(base_p1 + 1),
+                JsonValue::Int(base + 2),
+                JsonValue::Int(base_p1 + 2),
+            ]),
+            "fast path group b ({stage})"
+        );
+        assert_eq!(
+            by_g.get("w"),
+            Some(&vec![
+                JsonValue::Int(i64::MIN),
+                JsonValue::Int(6),
+                JsonValue::Int(i64::MIN),
+                JsonValue::Int(6),
+            ]),
+            "fast path group w wrapping ({stage})"
+        );
+
+        // End-to-end SQL checks: grouped, ungrouped, and row-path parity.
+        let sql_grp = "SELECT g, min(x + 1), max(x + 1), min(x * 1), max(x * 1), min(x - 1), max(x - 1) \
+                       FROM mm_prec GROUP BY g ORDER BY g";
+        let got_grp = db.query(sql_grp).unwrap();
+        assert_eq!(
+            got_grp.rows,
+            vec![
+                vec![
+                    a(),
+                    JsonValue::Int(base + 1),
+                    JsonValue::Int(base_p1 + 1),
+                    JsonValue::Int(base),
+                    JsonValue::Int(base_p1),
+                    JsonValue::Int(base - 1),
+                    JsonValue::Int(base_p1 - 1),
+                ],
+                vec![
+                    b(),
+                    JsonValue::Int(base + 1),
+                    JsonValue::Int(base_p1 + 1),
+                    JsonValue::Int(base),
+                    JsonValue::Int(base_p1),
+                    JsonValue::Int(base - 1),
+                    JsonValue::Int(base_p1 - 1),
+                ],
+                vec![
+                    w(),
+                    JsonValue::Int(i64::MIN),
+                    JsonValue::Int(6),
+                    JsonValue::Int(5),
+                    JsonValue::Int(i64::MAX),
+                    JsonValue::Int(4),
+                    JsonValue::Int(i64::MAX - 1),
+                ],
+            ],
+            "grouped SQL ({stage})"
+        );
+
+        let sql_ungrp = "SELECT min(x * 1), max(x * 1), min(x + 1), max(x + 1) FROM mm_prec WHERE g = 'a'";
+        let got_ungrp = db.query(sql_ungrp).unwrap();
+        assert_eq!(
+            got_ungrp.rows,
+            vec![vec![
+                JsonValue::Int(base),
+                JsonValue::Int(base_p1),
+                JsonValue::Int(base + 1),
+                JsonValue::Int(base_p1 + 1),
+            ]],
+            "ungrouped filtered SQL ({stage})"
+        );
+
+        // Positive control: Float64 literal preserves Float64 semantics.
+        let got_flt = db.query("SELECT min(x * 1.0), max(x * 1.0) FROM mm_prec WHERE g = 'a'").unwrap();
+        assert!(matches!(got_flt.rows[0][0], JsonValue::Float(_)), "{stage}: {got_flt:?}");
+        assert!(matches!(got_flt.rows[0][1], JsonValue::Float(_)), "{stage}: {got_flt:?}");
+    }
+}
