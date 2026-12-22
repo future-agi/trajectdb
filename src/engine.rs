@@ -9800,7 +9800,15 @@ impl TrajectDb {
         if mounted_new
             && (db.memtable_has_lww_attrs()
                 || !db.lww_tombstones.is_empty()
-                || store_may_hold_lww_rows(&db.columnar))
+                || store_may_hold_lww_rows(&db.columnar)
+                || !before.is_empty()
+                || db.total_memtable_len() > 0
+                || db.columnar.segments.len() > 1
+                || db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.zonemap.may_have_duplicate_span_ids))
         {
             set_lww_dedup_needed_durable(&db);
         }

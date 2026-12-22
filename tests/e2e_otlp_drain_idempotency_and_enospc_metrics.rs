@@ -661,51 +661,56 @@ fn otlp_corrected_payload_same_span_id_is_stored_not_dropped() {
     let grpc_v2 = export_request_with_tokens(0x52, 1, 300);
 
     let before_restart;
+    let before_restart_physical;
     {
         let db = TrajectDb::open_path(&dir).unwrap();
         let h = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
         let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+        let physical_spans = |db: &TrajectDb| -> usize { db.stats().unwrap().total_spans };
 
         // Identical retry is deduplicated.
         for _ in 0..2 {
             let r = http_post(&h.addr, "/v1/traces", "application/json", v1.as_bytes());
             assert!(r.contains("200 OK"), "{r}");
         }
+        assert_eq!(physical_spans(&db), 1);
         assert_eq!(totals(&db).0, 1.0);
         assert_eq!(totals(&db).1, 100.0);
 
-        // Corrected tokens, output, and attribute with no `_version` must be stored (not dropped).
+        // Corrected tokens, output, and attribute with no `_version` must be stored (not dropped),
+        // while SQL queries reconcile the unversioned rewrite to the latest row.
         let r2 = http_post(&h.addr, "/v1/traces", "application/json", v2.as_bytes());
         assert!(r2.contains("200 OK"), "{r2}");
-        assert_eq!(totals(&db).0, 2.0);
-        assert_eq!(totals(&db).1, 350.0);
+        assert_eq!(physical_spans(&db), 2);
+        assert_eq!(totals(&db).0, 1.0);
+        assert_eq!(totals(&db).1, 250.0);
         let r2_dup = http_post(&h.addr, "/v1/traces", "application/json", v2.as_bytes());
         assert!(r2_dup.contains("200 OK"), "{r2_dup}");
-        assert_eq!(totals(&db).0, 2.0);
+        assert_eq!(physical_spans(&db), 2);
+        assert_eq!(totals(&db).0, 1.0);
+        assert_eq!(totals(&db).1, 250.0);
 
         // Output-only change must be stored.
         let r3 = http_post(&h.addr, "/v1/traces", "application/json", v3.as_bytes());
         assert!(r3.contains("200 OK"), "{r3}");
-        assert_eq!(totals(&db).0, 3.0);
-        assert_eq!(totals(&db).1, 600.0);
+        assert_eq!(physical_spans(&db), 3);
+        assert_eq!(totals(&db).0, 1.0);
+        assert_eq!(totals(&db).1, 250.0);
 
         // Attribute-only change must be stored.
         let r4 = http_post(&h.addr, "/v1/traces", "application/json", v4.as_bytes());
         assert!(r4.contains("200 OK"), "{r4}");
-        assert_eq!(totals(&db).0, 4.0);
-        assert_eq!(totals(&db).1, 850.0);
+        assert_eq!(physical_spans(&db), 4);
+        assert_eq!(totals(&db).0, 1.0);
+        assert_eq!(totals(&db).1, 250.0);
 
-        let outs = db
-            .query("SELECT output_text FROM spans")
+        let latest = db
+            .query("SELECT output_text, attributes['custom.tag'] FROM spans")
             .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| format!("{:?}", r[0]))
-            .collect::<Vec<_>>();
-        assert!(
-            outs.iter().any(|s| s.contains("right-output-v3")),
-            "corrected output_text must be stored, got {outs:?}"
-        );
+            .rows;
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0][0], JsonValue::String("right-output-v3".into()));
+        assert_eq!(latest[0][1], JsonValue::String("v4".into()));
 
         // Same rule over OTLP/gRPC protobuf.
         for _ in 0..2 {
@@ -713,15 +718,18 @@ fn otlp_corrected_payload_same_span_id_is_stored_not_dropped() {
             send_grpc_unary(&mut s, 1, EXPORT_PATH, &grpc_v1);
             assert_eq!(read_outcome(&mut s, 1).grpc_status, Some(0));
         }
-        assert_eq!(totals(&db).0, 5.0);
-        assert_eq!(totals(&db).1, 950.0);
+        assert_eq!(physical_spans(&db), 5);
+        assert_eq!(totals(&db).0, 2.0);
+        assert_eq!(totals(&db).1, 350.0);
         let mut s2 = connect(&srv.addr);
         send_grpc_unary(&mut s2, 1, EXPORT_PATH, &grpc_v2);
         assert_eq!(read_outcome(&mut s2, 1).grpc_status, Some(0));
-        assert_eq!(totals(&db).0, 6.0);
-        assert_eq!(totals(&db).1, 1250.0);
+        assert_eq!(physical_spans(&db), 6);
+        assert_eq!(totals(&db).0, 2.0);
+        assert_eq!(totals(&db).1, 550.0);
 
         before_restart = totals(&db);
+        before_restart_physical = physical_spans(&db);
         db.flush().unwrap();
         h.stop();
         srv.stop();
@@ -736,6 +744,11 @@ fn otlp_corrected_payload_same_span_id_is_stored_not_dropped() {
     let mut sg = connect(&srv.addr);
     send_grpc_unary(&mut sg, 1, EXPORT_PATH, &grpc_v2);
     assert_eq!(read_outcome(&mut sg, 1).grpc_status, Some(0));
+    assert_eq!(
+        db.stats().unwrap().total_spans,
+        before_restart_physical,
+        "identical retry of corrected payload after restart must not append physical rows"
+    );
     assert_totals_eq(
         totals(&db),
         before_restart,
