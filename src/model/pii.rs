@@ -19,9 +19,11 @@ impl RedactionReport {
 enum CardRedactionMode {
     /// Match both ungrouped 13-19 digit Luhn runs and separator-grouped card numbers.
     All,
-    /// Match only separator-grouped Luhn-valid card numbers (such as `4111-1111-1111-1111` or
-    /// `3782-822463-10005`, where every non-final digit group has at least 3 digits), preserving
-    /// single-token ungrouped numeric IDs and date-prefixed IDs (`2026-12-22-...`).
+    /// Match only separator-grouped Luhn-valid card numbers with at least three digit groups
+    /// (`separator_count >= 2`) and every non-final digit group of 3..=6 digits (such as
+    /// `4111-1111-1111-1111`, `3782-822463-10005`, or `6011-0009-9013-9424`), preserving
+    /// single-token ungrouped numeric IDs, two-part `<timestamp>-<seq>` / `<YYYYMMDD>-<seq>` IDs,
+    /// and date-prefixed IDs (`2026-12-22-...`).
     GroupedOnly,
 }
 
@@ -450,7 +452,7 @@ fn match_credit_card(bytes: &[u8], i: usize, card_mode: CardRedactionMode) -> Op
     let mut digits = [0u8; 20];
     let mut dcount = 0usize;
     let mut j = i;
-    let mut has_separator = false;
+    let mut separator_count = 0usize;
     let mut group_len = 0usize;
     let mut non_final_groups_valid = true;
     while j < bytes.len() && dcount < 20 {
@@ -461,8 +463,8 @@ fn match_credit_card(bytes: &[u8], i: usize, card_mode: CardRedactionMode) -> Op
             group_len += 1;
             j += 1;
         } else if (b == b'-' || b == b' ') && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
-            has_separator = true;
-            if group_len < 3 {
+            separator_count += 1;
+            if !(3..=6).contains(&group_len) {
                 non_final_groups_valid = false;
             }
             group_len = 0;
@@ -477,7 +479,9 @@ fn match_credit_card(bytes: &[u8], i: usize, card_mode: CardRedactionMode) -> Op
     if j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
         return None;
     }
-    if card_mode == CardRedactionMode::GroupedOnly && (!has_separator || !non_final_groups_valid) {
+    if card_mode == CardRedactionMode::GroupedOnly
+        && (separator_count < 2 || !non_final_groups_valid)
+    {
         return None;
     }
     // Luhn check
@@ -1016,30 +1020,65 @@ mod tests {
         // Positive control: free-text columns always get card detection.
         assert_eq!(span.output_text, "card [REDACTED_CARD]");
 
-        // Negative controls: single-token ungrouped numeric IDs, date-prefixed IDs (even when
+        // Negative controls: single-token ungrouped numeric IDs, two-part timestamp/date-sequence
+        // IDs (Redis stream / Unix-ms / Unix-sec / YYYYMMDD-seq), date-prefixed IDs (even when
         // Luhn-valid in free text), 20-digit dash sequences, and Luhn-invalid grouped digits stay
         // as received in identifier fields.
-        assert_eq!(
-            redact_pii("2026-12-22-1234568").0,
-            "[REDACTED_CARD]",
-            "positive control: 2026-12-22-1234568 is Luhn-valid"
-        );
+        for luhn_id in [
+            "2026-12-22-1234568",
+            "1765555200000-4",
+            "1765555200-0004",
+            "20261222-123451",
+        ] {
+            assert_eq!(
+                redact_pii(luhn_id).0,
+                "[REDACTED_CARD]",
+                "positive control: {luhn_id} is Luhn-valid in free text"
+            );
+        }
         let mut other = Span {
             session_id: "1765555200000000002".into(),
-            user_id: "4111111111111111".into(),
+            user_id: "1765555200000-4".into(),
             conversation_id: "2026-12-22-1234568".into(),
+            generation_id: "1765555200-0004".into(),
+            embodiment_id: "20261222-123451".into(),
+            agent_version: "4111111111111111".into(),
             experiment_id: "4111-1111-1111-1111-9999".into(),
             dataset_item_id: "4111-1111-1111-1112".into(),
             rollout_group_id: "550e8400-e29b-41d4-a716-446655440000".into(),
             ..Span::default()
         };
+        let mut other_msg = ChatMessage::new("assistant", "ok");
+        other_msg.tool_call_id = Some("1765555200000-4".into());
+        other_msg.tool_calls.push(ToolCall {
+            id: "1765555200-0004".into(),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        });
+        other.input_messages.push(other_msg);
+        other.attributes.insert(
+            "session.id".into(),
+            JsonValue::String("20261222-123451".into()),
+        );
         assert_eq!(redact_span_pii(&mut other), 0);
         assert_eq!(other.session_id, "1765555200000000002");
-        assert_eq!(other.user_id, "4111111111111111");
+        assert_eq!(other.user_id, "1765555200000-4");
         assert_eq!(other.conversation_id, "2026-12-22-1234568");
+        assert_eq!(other.generation_id, "1765555200-0004");
+        assert_eq!(other.embodiment_id, "20261222-123451");
+        assert_eq!(other.agent_version, "4111111111111111");
         assert_eq!(other.experiment_id, "4111-1111-1111-1111-9999");
         assert_eq!(other.dataset_item_id, "4111-1111-1111-1112");
         assert_eq!(other.rollout_group_id, "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(
+            other.input_messages[0].tool_call_id.as_deref(),
+            Some("1765555200000-4")
+        );
+        assert_eq!(other.input_messages[0].tool_calls[0].id, "1765555200-0004");
+        assert_eq!(
+            other.attributes["session.id"].as_str(),
+            Some("20261222-123451")
+        );
     }
 
     #[test]
