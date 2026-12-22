@@ -4755,7 +4755,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         let _ = ch.join();
     }
     eprintln!("[trajectdb] flushing memtable, Merkle-DAG, Eval LSM, WAL fsync & S3 sync...");
-    flush_then_checkpoint_audit(|| db.flush(), db.audit_logger())?;
+    flush_then_checkpoint_audit(
+        || db.flush().and_then(|()| db.custom_tables().flush_all()),
+        db.audit_logger(),
+    )?;
     eprintln!("[trajectdb] shutdown complete.");
     Ok(())
 }
