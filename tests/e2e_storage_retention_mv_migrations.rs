@@ -2134,15 +2134,48 @@ fn custom_table_mv_http_sql_idempotency_key_survives_sigkill_retry() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(45));
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = std::io::BufReader::new(stdout_pipe);
+    let mut line = String::new();
+    let mut max_started: Option<i64> = None;
+    let mut acks_seen = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        line.clear();
+        let n = std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if let Some(b) = trimmed.strip_prefix("START:").and_then(|s| s.parse::<i64>().ok()) {
+            max_started = Some(max_started.map_or(b, |prev| prev.max(b)));
+            if acks_seen >= 3 {
+                // Kill right after a new batch starts so at least 3 acked batches plus an
+                // active in-flight batch are interrupted by real SIGKILL.
+                let _ = child.kill();
+                break;
+            }
+        } else if trimmed.starts_with("ACK:") {
+            acks_seen += 1;
+        }
+    }
     let _ = child.kill();
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let max_started: i64 = stdout
-        .lines()
-        .filter_map(|l| l.strip_prefix("START:").and_then(|s| s.parse().ok()))
-        .max()
-        .unwrap_or(0);
+    let _ = child.wait();
+    // Drain any buffered lines emitted before SIGKILL took effect.
+    loop {
+        line.clear();
+        if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Some(b) = line
+            .trim()
+            .strip_prefix("START:")
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            max_started = Some(max_started.map_or(b, |prev| prev.max(b)));
+        }
+    }
+    let max_started = max_started.expect("worker must have started at least one keyed batch before SIGKILL");
 
     // Restart and retry EVERY started batch 0..=max_started (both acked and in-flight at SIGKILL)
     // with their exact original Idempotency-Keys: each batch must exist EXACTLY once!
@@ -2169,5 +2202,65 @@ fn custom_table_mv_http_sql_idempotency_key_survives_sigkill_retry() {
         Some((expected * 7) as f64)
     );
     drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_table_mv_reconcile_reversed_order_by_segment_no_repeat_inflation() {
+    // Rows inserted with descending ORDER BY keys are stored in `.ctseg` with descending
+    // `write_seq` values (e.g., 6, 5, 4, 3, 2). Startup reconciliation must record every
+    // reconciled sequence regardless of physical row order so subsequent restarts never
+    // re-apply rows and inflate the view.
+    let dir = temp_dir("mv_reversed_order_by_seq");
+    let saved_mv_bin;
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE ct_rev (k Int64, g String, v Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_rev ENGINE = AggregatingMergeTree ORDER BY g AS \
+             SELECT g, sumState(v) AS s, countState() AS c FROM ct_rev GROUP BY g",
+        )
+        .unwrap();
+        let mut seed = BTreeMap::new();
+        seed.insert("k".into(), JsonValue::Int(100));
+        seed.insert("g".into(), JsonValue::String("a".into()));
+        seed.insert("v".into(), JsonValue::Int(1));
+        db.insert_custom_rows("ct_rev", vec![seed]).unwrap();
+        db.flush().unwrap();
+        saved_mv_bin = fs::read(dir.join("mv_states").join("mv_rev.bin")).unwrap();
+
+        // Insert k = 5, 4, 3, 2, 1 so write_seq is 2..=6 while physical ORDER BY k order in the
+        // flushed `.ctseg` is strictly descending write_seq: 6, 5, 4, 3, 2.
+        for k in (1..=5i64).rev() {
+            let mut r = BTreeMap::new();
+            r.insert("k".into(), JsonValue::Int(k));
+            r.insert("g".into(), JsonValue::String("a".into()));
+            r.insert("v".into(), JsonValue::Int(10));
+            db.insert_custom_rows("ct_rev", vec![r]).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    // Simulate crash where the 5 rows flushed to `.ctseg` without MV persistence.
+    fs::write(dir.join("mv_states").join("mv_rev.bin"), &saved_mv_bin).unwrap();
+    let _ = fs::remove_file(dir.join("mv_states").join("mv_rev.wal"));
+
+    // Reopen 3 times in a row: first open reconciles all 5 rows (count=6, sum=51); second and
+    // third opens must NOT re-apply any row (zero repeat inflation).
+    for reopen in 1..=3 {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let res = db
+            .query("SELECT g, countMerge(c), sumMerge(s) FROM mv_rev GROUP BY g")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "reopen {reopen}");
+        assert_eq!(res.rows[0][1].as_i64(), Some(6), "reopen {reopen} count");
+        assert_eq!(
+            res.rows[0][2]
+                .as_f64()
+                .or_else(|| res.rows[0][2].as_i64().map(|n| n as f64)),
+            Some(51.0),
+            "reopen {reopen} sum"
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }

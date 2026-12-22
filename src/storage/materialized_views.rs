@@ -6884,8 +6884,7 @@ impl MaterializedViewCatalog {
             let mut prev_groups = HashMap::new();
             let mut touched_groups = HashSet::new();
             let mut matched = 0usize;
-            let mut run_start: Option<u64> = None;
-            let mut run_end: u64 = 0;
+            let mut applied_seqs: Vec<u64> = Vec::with_capacity(rows.len());
             for (seq, row) in rows {
                 if mv.is_custom_seq_applied(*seq) {
                     continue;
@@ -6898,23 +6897,23 @@ impl MaterializedViewCatalog {
                         matched += 1;
                     }
                 }
-                match run_start {
-                    Some(_) if *seq <= run_end.saturating_add(1) => {
-                        run_end = run_end.max(*seq);
-                    }
-                    Some(rs) => {
-                        mv.record_custom_seq_range(rs, run_end);
-                        run_start = Some(*seq);
-                        run_end = *seq;
-                    }
-                    None => {
-                        run_start = Some(*seq);
-                        run_end = *seq;
+                applied_seqs.push(*seq);
+            }
+            if !applied_seqs.is_empty() {
+                applied_seqs.sort_unstable();
+                applied_seqs.dedup();
+                let mut run_start = applied_seqs[0];
+                let mut run_end = run_start;
+                for &seq in &applied_seqs[1..] {
+                    if seq <= run_end.saturating_add(1) {
+                        run_end = run_end.max(seq);
+                    } else {
+                        mv.record_custom_seq_range(run_start, run_end);
+                        run_start = seq;
+                        run_end = seq;
                     }
                 }
-            }
-            if let Some(rs) = run_start {
-                mv.record_custom_seq_range(rs, run_end);
+                mv.record_custom_seq_range(run_start, run_end);
             }
             for &(s, e) in update_seq_ranges {
                 mv.record_custom_seq_range(s, e);

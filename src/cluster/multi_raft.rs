@@ -18846,7 +18846,7 @@ fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<b
                     if let Some(arr) = v.get(field).and_then(|x| x.as_array()) {
                         for item in arr {
                             if let Some(s) = item.as_str() {
-                                checked_shred |= check_migration_sql(s)?;
+                                checked_shred |= check_sql(s, SqlDialect::Standard)?;
                             }
                         }
                     }
@@ -42766,7 +42766,8 @@ mod tests {
         assert!(idx > 0);
 
         // 2b. Nested-comment prefix before CREATE ENCRYPTION KEY is refused by
-        //     `pre_check_http_write_kms_ddl` BEFORE entering the Raft log at level 2.
+        //     `pre_check_http_write_kms_ddl` BEFORE entering the Raft log at level 2
+        //     for both `sql` (nested-split) and `statements` array items (whole-parsed).
         let kms_nested_sql = "/* a /* b */ c */ CREATE ENCRYPTION KEY k_nested";
         let before_kms_log = leader.status().unwrap().log_len;
         let kms_err = propose(mig_sql(token, "v_kms_l2", kms_nested_sql)).unwrap_err();
@@ -42778,6 +42779,30 @@ mod tests {
             leader.status().unwrap().log_len,
             before_kms_log,
             "refused nested-comment KMS DDL migration must not enter the Raft log"
+        );
+        let mut kms_arr_body = BTreeMap::new();
+        kms_arr_body.insert("version".into(), JsonValue::String("v_kms_arr_l2".into()));
+        kms_arr_body.insert(
+            "statements".into(),
+            JsonValue::Array(vec![JsonValue::String(
+                "/* /* */ CREATE ENCRYPTION KEY k_arr -- */".into(),
+            )]),
+        );
+        let kms_arr_cmd = admin_http_post(
+            token,
+            "/api/v1/admin/migrations/record",
+            &JsonValue::Object(kms_arr_body).to_canonical_string(),
+        );
+        let before_kms_arr_log = leader.status().unwrap().log_len;
+        let kms_arr_err = propose(kms_arr_cmd).unwrap_err();
+        assert!(
+            matches!(kms_arr_err, DbError::InvalidArgument(ref m) if m.to_ascii_lowercase().contains("encryption")),
+            "expected KMS DDL refusal for statements array item at level 2, got: {kms_arr_err:?}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            before_kms_arr_log,
+            "refused statements-array KMS DDL migration must not enter the Raft log"
         );
         assert!(leader.status().unwrap().log_len > before_log);
 
