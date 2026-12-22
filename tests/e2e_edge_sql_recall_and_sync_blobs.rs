@@ -4137,7 +4137,7 @@ fn edge_sync_coordinator_copy_budget_stateless_guard_and_high_volume_sdk_pages()
         trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&bomb_64k)).to_hex();
     let bomb_64k_b64 =
         trajectdb::codec::base64::base64_encode(&trajectdb::codec::lz4::compress(&bomb_64k));
-    // Push 5,000 nodes across 10 small pages (each ~32 MiB Merkle hash << 512 MiB cap), then push
+    // Push 5,000 nodes across 10 small pages (each ~32 MiB Merkle hash << 4 GiB cap), then push
     // a single span referencing the 5,000-node tip on standalone stateless-S3 -> atomic 413!
     let mut prev_5k: Option<[u8; 32]> = None;
     let mut batch_nodes = Vec::with_capacity(500);
