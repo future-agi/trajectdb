@@ -1709,6 +1709,11 @@ struct ViewMutableState {
     /// still fills, a snapshot saves only its fill flag, so a crash before the `CREATE`
     /// returns still drops it at load.
     fill_misses_spans: bool,
+    /// Set on a `CREATE ROLLUP VIEW` fill whose DDL has already committed and runs in the
+    /// background (under replicated apply). A snapshot saved while the fill is in progress
+    /// records `needs_rebuild` so a crash before completion rebuilds the view at open instead
+    /// of dropping the committed view.
+    fill_durable: bool,
     /// Goes up whenever `buckets` changes, so a save can tell whether the aggregate pages
     /// listed before still hold the current buckets.
     agg_generation: u64,
@@ -2063,8 +2068,10 @@ impl CompiledRollupView {
     }
 }
 
-/// Keep the new version of a span whose record was replaced on an exit that adds no
-/// contribution, so a replay never retracts the replaced contribution a second time.
+/// Keep the version of a span on an exit that adds no contribution — both when it replaced
+/// a previous record (so a replay never retracts the replaced contribution a second time)
+/// and when an explicit LWW version (`version > 0`) arrives before an older version that
+/// would otherwise match the view.
 fn keep_replacement(
     st: &mut ViewMutableState,
     lww_key: &Option<Vec<u8>>,
@@ -2072,7 +2079,7 @@ fn keep_replacement(
     version: u64,
     bucket_start_ns: u64,
 ) {
-    if replaced_bucket.is_some()
+    if (replaced_bucket.is_some() || version > 0)
         && let Some(lk) = lww_key
     {
         st.seen.insert(
@@ -2745,6 +2752,36 @@ impl IncrementalRollupEngine {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             st.backfilling = false;
             st.needs_rebuild = false;
+            st.fill_durable = false;
+        }
+        Ok(())
+    }
+
+    /// Return `true` while `fill` is still the active registered instance of its view (neither
+    /// dropped nor replaced by a full rebuild).
+    pub(crate) fn is_fill_current(&self, fill: &RollupBackfill) -> bool {
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
+        self.registry
+            .read()
+            .is_ok_and(|reg| reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)))
+    }
+
+    /// Mark a `CREATE ROLLUP VIEW` fill whose DDL has already committed and runs in the
+    /// background so snapshots saved while it fills persist `needs_rebuild`. On a crash before
+    /// the background fill completes, open rebuilds the view from stored spans instead of
+    /// dropping the committed view.
+    pub(crate) fn mark_fill_durable(&self, fill: &RollupBackfill) -> Result<()> {
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
+        {
+            let mut st = fill
+                .view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.fill_durable = true;
+        }
+        if let Ok(mut marks) = self.rebuild_marks.lock() {
+            marks.insert(key);
         }
         Ok(())
     }
@@ -2794,6 +2831,7 @@ impl IncrementalRollupEngine {
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 st.backfilling = false;
                 st.needs_rebuild = true;
+                st.fill_durable = false;
             }
             same
         };
@@ -2806,24 +2844,37 @@ impl IncrementalRollupEngine {
     /// Remove a view whose `CREATE ROLLUP VIEW` fill failed, unless it was already dropped
     /// or replaced.
     pub(crate) fn abandon_backfill(&self, fill: &RollupBackfill) {
-        let Ok(mut reg) = self.registry.write() else {
-            return;
-        };
         let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
-        if reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)) {
-            reg.views.remove(&key);
-            if let Some(list) = reg.by_tenant.get_mut(&key.0) {
-                list.retain(|v| !Arc::ptr_eq(v, &fill.view));
+        let removed = {
+            let Ok(mut reg) = self.registry.write() else {
+                return;
+            };
+            if reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)) {
+                reg.views.remove(&key);
+                if let Some(list) = reg.by_tenant.get_mut(&key.0) {
+                    list.retain(|v| !Arc::ptr_eq(v, &fill.view));
+                }
+                true
+            } else {
+                false
             }
+        };
+        if removed && let Ok(mut marks) = self.rebuild_marks.lock() {
+            marks.remove(&key);
         }
     }
 
     /// Leave a view whose rebuild failed in place with its reads still refused, so a later
     /// rebuild retries it.
     pub(crate) fn fail_rebuild(&self, fill: &RollupBackfill) {
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
         if let Ok(mut st) = fill.view.state.write() {
             st.backfilling = false;
             st.needs_rebuild = true;
+            st.fill_durable = false;
+        }
+        if let Ok(mut marks) = self.rebuild_marks.lock() {
+            marks.insert(key);
         }
     }
 
@@ -2889,7 +2940,11 @@ impl IncrementalRollupEngine {
             .map(|reg| {
                 reg.views
                     .iter()
-                    .filter(|(_, v)| v.state.read().is_ok_and(|st| st.needs_rebuild))
+                    .filter(|(_, v)| {
+                        v.state
+                            .read()
+                            .is_ok_and(|st| st.needs_rebuild || (st.backfilling && st.fill_durable))
+                    })
                     .map(|(k, _)| k.clone())
                     .collect()
             })
@@ -3700,11 +3755,14 @@ impl IncrementalRollupEngine {
                 .state
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            // A `CREATE ROLLUP VIEW` fill already marked for rebuild saves only its fill flag, so
-            // a crash before the statement returns still drops it at load.
+            // A synchronous `CREATE ROLLUP VIEW` fill already marked for rebuild saves only its
+            // fill flag so a crash before the statement returns still drops it at load. A
+            // durable background fill (whose DDL already committed under replicated apply) saves
+            // `needs_rebuild` as well so open rebuilds it instead of dropping the committed view.
             let (backfilling, needs_rebuild) = (
                 st.backfilling,
-                st.needs_rebuild && !(st.backfilling && st.fill_misses_spans),
+                (st.needs_rebuild && !(st.backfilling && st.fill_misses_spans))
+                    || (st.backfilling && st.fill_durable),
             );
             raw.extend_from_slice(&st.ingested_spans.to_le_bytes());
             raw.extend_from_slice(&st.cardinality_overflow_drops.to_le_bytes());
@@ -3817,14 +3875,12 @@ impl IncrementalRollupEngine {
             drop(st);
 
             // Write the run without the view lock; ingest keeps going and reads the frozen
-            // records from memory until the run is installed.
+            // records from memory until the run is installed. Never reclaim records of evicted
+            // buckets: keeping complete per-span LWW versions ensures an out-of-order older
+            // version arriving later for a retained bucket is never counted.
             if let Some(plan) = plan {
                 let name = records_store_name(records_id.unwrap_or_default());
-                let reclaim = |r: &RollupSeenRecord| {
-                    retained_from.is_some_and(|rf| r.bucket_start_ns.max(r.reclaim_bucket_ns) < rf)
-                };
-                let reclaim: &dyn Fn(&RollupSeenRecord) -> bool = &reclaim;
-                let written = plan.write(runs_dir, &name, keyring, Some(reclaim));
+                let written = plan.write(runs_dir, &name, keyring, None);
                 let mut st = view
                     .state
                     .write()
@@ -5113,9 +5169,23 @@ mod record_store_tests {
             .collect();
         feed(&eng, &batch);
         eng.save_snapshot(&dir.snapshot(), None).unwrap();
-        let runs = run_files(&rollup_record_runs_dir(&dir.snapshot()));
-        assert!(!runs.is_empty());
-        for run in runs {
+        let big_id = view(&eng, "big")
+            .state
+            .read()
+            .unwrap()
+            .records_id
+            .expect("big spilled to a run");
+        let big_prefix = format!("{}.", records_store_name(big_id));
+        let big_runs: Vec<PathBuf> = run_files(&rollup_record_runs_dir(&dir.snapshot()))
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&big_prefix))
+            })
+            .collect();
+        assert!(!big_runs.is_empty());
+        for run in big_runs {
             std::fs::remove_file(run).unwrap();
         }
         let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
@@ -5195,8 +5265,33 @@ mod record_store_tests {
         feed(&eng, &[span(1_000_000, 0, "m2", 2.0, 1, false)]);
         eng.save_snapshot(&dir.snapshot(), None).unwrap();
         let runs_dir = rollup_record_runs_dir(&dir.snapshot());
-        assert_eq!(run_files(&runs_dir).len(), 1);
-        damage_data_blocks(&runs_dir);
+        let big_id = view(&eng, "big")
+            .state
+            .read()
+            .unwrap()
+            .records_id
+            .expect("big spilled to a run");
+        let big_prefix = format!("{}.", records_store_name(big_id));
+        let big_runs: Vec<PathBuf> = run_files(&runs_dir)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&big_prefix))
+            })
+            .collect();
+        assert_eq!(big_runs.len(), 1);
+        for run in &big_runs {
+            let mut bytes = std::fs::read(run).unwrap();
+            let len = bytes.len();
+            let mut index_len = [0u8; 8];
+            index_len.copy_from_slice(&bytes[len - 16..len - 8]);
+            let data_end = len - 24 - u64::from_le_bytes(index_len) as usize;
+            for b in &mut bytes[16..data_end] {
+                *b ^= 0xFF;
+            }
+            std::fs::write(run, &bytes).unwrap();
+        }
 
         // The new keys sort after the damaged run, so ingest never reads it. The next save
         // merges the new records with that run and cannot read it.
@@ -5207,7 +5302,15 @@ mod record_store_tests {
         assert!(eng.query_rollup("big", "", None, &[]).is_ok(), "ingest did not read the run");
         feed(&eng, &[span(1_000_001, 0, "m2", 3.0, 1, false)]);
         eng.save_snapshot(&dir.snapshot(), None).unwrap();
-        assert!(run_files(&runs_dir).is_empty(), "the damaged run is no longer listed");
+        let remaining_big_runs: Vec<PathBuf> = run_files(&runs_dir)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&big_prefix))
+            })
+            .collect();
+        assert!(remaining_big_runs.is_empty(), "the damaged run is no longer listed");
         assert_eq!(view(&eng, "big").state.read().unwrap().seen.hot_len(), 0);
         let err = eng.query_rollup("big", "", None, &[]).unwrap_err();
         assert!(err.to_string().contains("per-span LWW records"), "got: {err}");
@@ -5268,12 +5371,12 @@ mod record_store_tests {
         assert_eq!(totals(&eng, "v"), (200, 202.0));
     }
 
-    /// Records of buckets that retention evicted are reclaimed when a merge rewrites every run
-    /// of the view, so they do not pile up. A tombstone of a retained bucket survives that
-    /// merge and still stops a replay of the deleted span, before and after a reopen.
+    /// Full run merges retain every per-span LWW record even after its bucket is evicted,
+    /// so an out-of-order older version arriving later for a still-retained bucket is never
+    /// counted (both for live winners and tombstones), before and after a reopen.
     #[test]
-    fn a_full_merge_reclaims_records_of_evicted_buckets_and_keeps_retained_tombstones() {
-        let dir = TempDir::new("reclaim_evicted");
+    fn a_full_merge_retains_evicted_bucket_records_and_blocks_older_versions_in_retained_buckets() {
+        let dir = TempDir::new("preserve_evicted_lww");
         // No inline budget: every in-memory record moves to a run.
         let save = |eng: &IncrementalRollupEngine| {
             eng.save_snapshot_with_caps(&dir.snapshot(), None, MAX_SNAPSHOT_PAYLOAD_BYTES, 0)
@@ -5285,7 +5388,11 @@ mod record_store_tests {
             st.seen.runs().iter().map(|r| r.total_entries()).sum()
         };
         let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
-        let old: Vec<Span> = (1_000..1_200).map(|i| span(i, 0, "m1", 1.0, 1, false)).collect();
+        // Bucket 0 holds live v2 spans plus a v2 tombstone (span 1_199).
+        let old: Vec<Span> = (1_000..1_199)
+            .map(|i| span(i, 0, "m1", 1.0, 2, false))
+            .chain(std::iter::once(span(1_199, 0, "m1", 0.0, 2, true)))
+            .collect();
         feed(&eng, &old);
         feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
         feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
@@ -5296,22 +5403,79 @@ mod record_store_tests {
         let newer: Vec<Span> = (2_000..2_300).map(|i| span(i, 6, "m1", 1.0, 1, false)).collect();
         feed(&eng, &newer);
         assert_eq!(eng.retained_from_bucket_ns("v", "").unwrap(), Some(BASE_NS + SEC));
-        // More in-memory records than the run holds: the save merges every run and reclaims
-        // the 200 records of bucket 0.
+        // Full merge rewrites every run and keeps all 502 per-span LWW records intact.
         save(&eng);
         assert_eq!(view(&eng, "v").state.read().unwrap().seen.runs().len(), 1);
-        assert_eq!(run_entries(&eng), 2 + 300);
+        assert_eq!(run_entries(&eng), 202 + 300);
         assert_eq!(totals(&eng, "v"), (301, 304.0));
 
-        // Replays change nothing: the deleted span meets its tombstone, and the span of the
-        // evicted bucket falls before `retained_from`.
-        let replays = [span(S, 5, "m1", 10.0, 1, false), span(1_000, 0, "m1", 1.0, 1, false)];
-        feed(&eng, &replays);
+        // Out-of-order older versions arriving in retained bucket 5 for keys whose v2 lived
+        // (or was tombstoned) in evicted bucket 0 must NOT be counted!
+        let late_older = [
+            span(S, 5, "m1", 10.0, 1, false),
+            span(1_000, 5, "m1", 9.0, 1, false),
+            span(1_199, 5, "m1", 7.0, 1, false),
+        ];
+        feed(&eng, &late_older);
         assert_eq!(totals(&eng, "v"), (301, 304.0));
         let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
-        feed(&eng, &replays);
+        feed(&eng, &late_older);
         assert_eq!(totals(&eng, "v"), (301, 304.0));
         assert!(eng.query_rollup("v", "", None, &[]).is_ok());
+    }
+
+    /// An explicit newer LWW version that is not counted on first arrival (outside the view's
+    /// WHERE filter, before `retained_from`, or dropped in a full view) still records its
+    /// version so an out-of-order older version arriving later in a retained bucket matching
+    /// the filter is never counted, before and after save/reopen.
+    #[test]
+    fn uncounted_first_arrival_lww_version_blocks_later_older_version() {
+        let dir = TempDir::new("uncounted_first_lww");
+        // Case 1: WHERE filter rejects v2 on first arrival; later v1 matches WHERE.
+        {
+            let eng = engine_with(view_def("v_where", &["model"], only_model("m1"), 10));
+            feed(&eng, &[span(S, 5, "m2", 50.0, 2, false)]);
+            assert_eq!(totals(&eng, "v_where"), (0, 0.0));
+            feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+            assert_eq!(totals(&eng, "v_where"), (0, 0.0));
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+            let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+            assert_eq!(totals(&eng, "v_where"), (0, 0.0));
+        }
+
+        // Case 2: v2 arrives before `retained_from` on first arrival; later v1 falls in a
+        // retained bucket.
+        {
+            let eng = engine_with(view_def("v_ret", &["model"], Vec::new(), 2));
+            feed(&eng, &[span(1, 1, "m1", 1.0, 1, false)]);
+            feed(&eng, &[span(T, 5, "m1", 4.0, 1, false)]);
+            feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+            assert_eq!(
+                eng.retained_from_bucket_ns("v_ret", "").unwrap(),
+                Some(BASE_NS + 2 * SEC)
+            );
+            // First version seen for S is v2 in evicted bucket 0 (< retained_from).
+            feed(&eng, &[span(S, 0, "m1", 99.0, 2, false)]);
+            assert_eq!(totals(&eng, "v_ret"), (2, 6.0));
+            // Out-of-order v1 arrives in retained bucket 5: must be ignored.
+            feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+            assert_eq!(totals(&eng, "v_ret"), (2, 6.0));
+        }
+
+        // Case 3: v2 arrives in an evicted oldest bucket of a full view; later v1 falls in a
+        // retained bucket.
+        {
+            let eng = engine_with(view_def("v_full", &["model"], Vec::new(), 2));
+            feed(&eng, &[span(T, 5, "m1", 4.0, 1, false)]);
+            feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+            // New group m2 in oldest bucket 5 evicts bucket 5 and drops S v2.
+            feed(&eng, &[span(S, 5, "m2", 99.0, 2, false)]);
+            assert_eq!(totals(&eng, "v_full"), (1, 2.0));
+            // Out-of-order v1 arrives in retained bucket 6: must be ignored.
+            feed(&eng, &[span(S, 6, "m1", 10.0, 1, false)]);
+            assert_eq!(totals(&eng, "v_full"), (1, 2.0));
+        }
     }
 
     /// An update that moves a span to an earlier bucket keeps its record while the bucket of
@@ -5821,8 +5985,20 @@ mod aggregate_page_tests {
     #[test]
     fn a_snapshot_that_fits_keeps_its_layout_and_the_previous_release_refuses_a_paged_view() {
         let dir = TempDir::new("previous");
-        let eng = engine();
-        eng.ingest_batch(&[span(OTHER, 0, "m", 1.0, 1), span(OTHER + 1, 0, "s", 5.0, 1)])
+        let eng = IncrementalRollupEngine::new();
+        let not_s = RollupFilter::NotEq {
+            field: "model".into(),
+            value: "s".into(),
+        };
+        let mut small_def = def("small", Vec::new());
+        small_def.tenant_id = "small_tenant".into();
+        eng.create_view(def("big", vec![not_s])).unwrap();
+        eng.create_view(small_def).unwrap();
+        let mut small_span = span(OTHER + 1, 0, "s", 5.0, 1);
+        small_span
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("small_tenant".into()));
+        eng.ingest_batch(&[span(OTHER, 0, "m", 1.0, 1), small_span])
             .unwrap();
         save(&eng, &dir);
         assert!(!has_pages_section(&dir), "buckets that fit stay inline");
@@ -5838,7 +6014,12 @@ mod aggregate_page_tests {
             previous.query_rollup("big", "", None, &[]).is_err(),
             "the previous release cannot see the pages, so it refuses the view"
         );
-        assert_eq!(count_and_sum(&previous, "small"), (1, 5.0));
+        let res = previous
+            .query_rollup("small", "small_tenant", None, &[])
+            .unwrap();
+        let count: u64 = res.rows.iter().filter_map(|r| r.count("count")).sum();
+        let sum: f64 = res.rows.iter().filter_map(|r| r.sum("sum_cost_usd")).sum();
+        assert_eq!((count, sum), (1, 5.0));
     }
 
     #[test]

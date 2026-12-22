@@ -61371,14 +61371,14 @@ fn span_matches_single_search_text_merkle(
     }
     // Offloaded messages are searched by field value, as the inline messages are: a needle that
     // only names a JSON key (`role`, `content`, `tool_calls`) must not match every message.
-    // A statement applied from a replicated log keeps the byte scan of earlier releases, so every
-    // voter evaluates a committed entry the same way whichever binary version it runs.
-    // `ct_int_expr_legacy` is `in_replicated_apply() || current_raft_apply_entry().is_some()` on
-    // the applying thread, and is also true on every scoped-pool worker that runs a task for it
-    // (`morsel::run_scoped*` copies it to the worker). Reading the thread-locals directly would
-    // give `false` on those workers, so spans verified in parallel would mix the two scans.
+    // A Multi-Raft log entry below `LEVEL_SEARCH_TEXT_VALUE_SCAN` keeps the earlier byte scan so
+    // mixed-version rolling upgrades evaluate committed level-1 entries identically; once a shard
+    // adopts `LEVEL_SEARCH_TEXT_VALUE_SCAN`, replicated apply matches direct SQL and searches
+    // message field values only. `legacy_search_text_byte_scan_active` is also forwarded onto
+    // every scoped-pool worker via `ApplyContextSnapshot` so parallel verification never mixes
+    // the two scans.
     if let Some(head) = sp.context_dag_head {
-        let hit = if crate::storage::custom_tables::ct_int_expr_legacy() {
+        let hit = if crate::cluster::apply_level::legacy_search_text_byte_scan_active() {
             memo.messages_contain(merkle, head, slot, nb)?
         } else {
             memo.message_values_contain(merkle, head, slot, nb)?
@@ -61410,10 +61410,14 @@ fn span_matches_single_search_text_merkle(
 mod search_text_offloaded_message_tests {
     use super::*;
 
-    /// Offloaded messages match by field value outside replicated apply, and keep the byte scan
-    /// (JSON keys included) while a replicated log entry is applied.
+    /// Offloaded messages match by field value on direct queries, standalone migrations, and
+    /// Multi-Raft apply at `LEVEL_SEARCH_TEXT_VALUE_SCAN`; Multi-Raft apply below that level keeps
+    /// the stored-JSON byte scan for mixed-version rolling-upgrade determinism.
     #[test]
-    fn offloaded_messages_match_values_and_apply_keeps_the_byte_scan() {
+    fn offloaded_messages_match_values_and_apply_level_gates_legacy_byte_scan() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_SEARCH_TEXT_VALUE_SCAN,
+        };
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_search_text_values_{}",
             crate::model::ids::SpanId::new_random().to_hex()
@@ -61435,32 +61439,74 @@ mod search_text_offloaded_message_tests {
         assert!(span_matches_single_search_text_merkle(&sp, 2, b"hello", &handle, &mut memo).unwrap());
         assert!(span_matches_single_search_text_merkle(&sp, 3, b"user", &handle, &mut memo).unwrap());
 
+        // Standalone migration outside Multi-Raft uses value-only matching.
         {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            let mut mig_memo = StreamingMerkleMemo::default();
+            assert!(!span_matches_single_search_text_merkle(&sp, 0, b"role", &handle, &mut mig_memo).unwrap());
+            assert!(!span_matches_single_search_text_merkle(&sp, 1, b"content", &handle, &mut mig_memo).unwrap());
+            assert!(span_matches_single_search_text_merkle(&sp, 2, b"hello", &handle, &mut mig_memo).unwrap());
+        }
+
+        // Level-1 Multi-Raft entry preserves the legacy byte scan.
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
             let _apply = crate::engine::ReplicatedApplyGuard::enter(1);
             let mut apply_memo = StreamingMerkleMemo::default();
             assert!(
                 span_matches_single_search_text_merkle(&sp, 0, b"role", &handle, &mut apply_memo)
                     .unwrap(),
-                "replicated apply keeps the byte scan of earlier releases"
+                "level-1 replicated apply keeps the legacy byte scan"
             );
         }
+
+        // Level-2 Multi-Raft entry uses value-only matching, achieving parity with direct SQL.
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_SEARCH_TEXT_VALUE_SCAN);
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(1);
+            let mut apply_memo = StreamingMerkleMemo::default();
+            assert!(
+                !span_matches_single_search_text_merkle(&sp, 0, b"role", &handle, &mut apply_memo)
+                    .unwrap(),
+                "level-2 replicated apply must not match JSON key 'role'"
+            );
+            assert!(
+                !span_matches_single_search_text_merkle(&sp, 1, b"content", &handle, &mut apply_memo)
+                    .unwrap(),
+                "level-2 replicated apply must not match JSON key 'content'"
+            );
+            assert!(
+                span_matches_single_search_text_merkle(&sp, 2, b"hello", &handle, &mut apply_memo)
+                    .unwrap(),
+                "level-2 replicated apply must match message field value 'hello'"
+            );
+            assert!(
+                span_matches_single_search_text_merkle(&sp, 3, b"user", &handle, &mut apply_memo)
+                    .unwrap(),
+                "level-2 replicated apply must match message role value 'user'"
+            );
+        }
+
         let mut after = StreamingMerkleMemo::default();
         assert!(!span_matches_single_search_text_merkle(&sp, 0, b"role", &handle, &mut after).unwrap());
 
-        // A scoped-pool worker running a task for an applying caller carries the caller's apply
-        // state (`with_ct_int_expr_legacy`) without its thread-locals; it must use the same scan.
-        let worker_hit = crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+        // A scoped-pool worker running a task for a level-1 applying caller keeps the byte scan.
+        let worker_hit = crate::cluster::apply_level::with_legacy_search_text_byte_scan(true, || {
             let mut worker_memo = StreamingMerkleMemo::default();
             span_matches_single_search_text_merkle(&sp, 0, b"role", &handle, &mut worker_memo).unwrap()
         });
-        assert!(worker_hit, "a pool worker of an applying caller keeps the byte scan");
+        assert!(worker_hit, "a pool worker of a level-1 applying caller keeps the byte scan");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The pack-ordered verifier fans spans out to pool workers. Inside replicated apply every
-    /// span gets the byte scan, whichever thread verifies it; outside apply none matches a key.
+    /// The pack-ordered verifier fans spans out to pool workers. Inside level-1 replicated apply
+    /// every span keeps the legacy byte scan; inside level-2 replicated apply and outside apply
+    /// every span uses value-only matching across every worker thread.
     #[test]
     fn parallel_verification_inside_apply_uses_one_scan_for_every_span() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_SEARCH_TEXT_VALUE_SCAN,
+        };
         const SPANS: usize = 2_048;
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_search_text_parallel_{}",
@@ -61486,10 +61532,27 @@ mod search_text_offloaded_message_tests {
         let value = StreamingTextPred::SearchTextAll(vec!["hello".to_string()]);
 
         {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
             let _apply = crate::engine::ReplicatedApplyGuard::enter(1);
             let hits = verify_spans_streaming_text_pack_ordered(&spans, &key, &handle, &qctx, true).unwrap();
             let matched = hits.iter().filter(|&&h| h).count();
-            assert_eq!(matched, SPANS, "inside apply every span keeps the byte scan");
+            assert_eq!(matched, SPANS, "inside level-1 apply every span keeps the byte scan");
+        }
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_SEARCH_TEXT_VALUE_SCAN);
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(1);
+            let hits = verify_spans_streaming_text_pack_ordered(&spans, &key, &handle, &qctx, true).unwrap();
+            assert_eq!(
+                hits.iter().filter(|&&h| h).count(),
+                0,
+                "inside level-2 apply no worker matches JSON key 'role'"
+            );
+            let hits = verify_spans_streaming_text_pack_ordered(&spans, &value, &handle, &qctx, true).unwrap();
+            assert_eq!(
+                hits.iter().filter(|&&h| h).count(),
+                SPANS,
+                "inside level-2 apply every worker matches message value 'hello'"
+            );
         }
         let hits = verify_spans_streaming_text_pack_ordered(&spans, &key, &handle, &qctx, true).unwrap();
         assert_eq!(hits.iter().filter(|&&h| h).count(), 0, "a JSON key is not a value");

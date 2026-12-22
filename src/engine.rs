@@ -3463,6 +3463,10 @@ pub struct TrajectDb {
     /// Serializes `.timv` saves so each one subtracts only the batches it counted before
     /// taking its snapshot (`TRA-279`).
     rollup_save_lock: Arc<Mutex<()>>,
+    /// Tracks background `CREATE ROLLUP VIEW` backfills launched from replicated apply so
+    /// replicated reads of a view wait for its fill and shutdown joins every worker cleanly.
+    rollup_bg_fills: Arc<RollupBgFillCoordinator>,
+    _rollup_bg_fills_guard: Arc<RollupBgFillGuard>,
     /// Stateless S3 mode: ingest batches that updated a rollup view since the last rollup
     /// checkpoint, and when this process last took or restored one (`None`: never). See
     /// [`TrajectDb::checkpoint_stateless_rollups`].
@@ -6855,6 +6859,8 @@ impl TrajectDb {
         } else {
             None
         };
+        let rollup_bg_fills = Arc::new(RollupBgFillCoordinator::new());
+        let rollup_bg_fills_guard = Arc::new(RollupBgFillGuard::new(Arc::clone(&rollup_bg_fills)));
         let mut opened = Self {
             instance_id,
             inner: inner_arc,
@@ -6924,6 +6930,8 @@ impl TrajectDb {
                 rollup_replay_unsaved,
             ))),
             rollup_save_lock: Arc::new(Mutex::new(())),
+            rollup_bg_fills,
+            _rollup_bg_fills_guard: rollup_bg_fills_guard,
             stateless_rollup_cadence: Arc::new(Mutex::new((0, None))),
             stateless_rollup_covered: Arc::new(AtomicBool::new(false)),
             stateless_rollup_baseline: Arc::new(Mutex::new(None)),
@@ -17835,67 +17843,9 @@ impl TrajectDb {
         segments: &[Arc<ColumnarSegment>],
         mem: &[Arc<Span>],
         kr: Option<&KeyRing>,
-        mut visit: impl FnMut(&mut [Span]) -> Result<()>,
+        visit: impl FnMut(&mut [Span]) -> Result<()>,
     ) -> Result<()> {
-        let mut segments: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
-        segments.sort_by_key(|seg| seg.zonemap.segment_id);
-        let rows = segments.iter().fold(mem.len() as u64, |n, seg| {
-            n.saturating_add(u64::from(seg.zonemap.row_count))
-        });
-        let mut masks = crate::storage::span_winners::SpanWinnerMasks::new(
-            &self.storage_root,
-            kr,
-            segments.len() + 1,
-            rows,
-        )?;
-        let tracked = |sp: &Span| !sp.trace_id.is_zero() || !sp.span_id.is_zero();
-        for (source, seg) in segments.iter().enumerate() {
-            let mut row = 0usize;
-            seg.for_each_row_group_filtered(|_| true, |batch| {
-                for sp in &batch {
-                    if tracked(sp) {
-                        masks.add(source, row, sp)?;
-                    }
-                    row += 1;
-                }
-                Ok(true)
-            })?;
-        }
-        for (row, sp) in mem.iter().enumerate() {
-            let sp: &Span = sp;
-            if tracked(sp) {
-                masks.add(segments.len(), row, sp)?;
-            }
-        }
-        let losers = masks.finish()?;
-        for (seg, skip) in segments.iter().zip(&losers) {
-            let mut row = 0u32;
-            seg.for_each_row_group_filtered(|_| true, |mut batch| {
-                batch.retain(|sp| {
-                    let keep = !skip.contains(row) && (tracked(sp) || !sp.is_lww_deleted());
-                    row += 1;
-                    keep
-                });
-                visit(&mut batch)?;
-                Ok(true)
-            })?;
-        }
-        let skip = &losers[segments.len()];
-        let mut batch = Vec::with_capacity(mem.len().min(1024));
-        for (row, sp) in mem.iter().enumerate() {
-            let sp: &Span = sp;
-            if !skip.contains(row as u32) && (tracked(sp) || !sp.is_lww_deleted()) {
-                batch.push(sp.clone());
-                if batch.len() == 1024 {
-                    visit(&mut batch)?;
-                    batch.clear();
-                }
-            }
-        }
-        if !batch.is_empty() {
-            visit(&mut batch)?;
-        }
-        Ok(())
+        visit_pinned_span_winners_in(&self.storage_root, segments, mem, kr, None, visit)
     }
 
     fn finish_span_view_rebuild(&self, db: &DbInner) -> Result<()> {
@@ -45274,6 +45224,499 @@ impl RollupFillSource {
     }
 }
 
+#[derive(Default)]
+struct RollupBgFillState {
+    active: HashMap<(String, String), usize>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+struct RollupBgFillCoordinator {
+    state: Mutex<RollupBgFillState>,
+    cv: std::sync::Condvar,
+    shutting_down: AtomicBool,
+}
+
+impl RollupBgFillCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RollupBgFillState::default()),
+            cv: std::sync::Condvar::new(),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    fn begin(&self, key: &(String, String)) {
+        if let Ok(mut st) = self.state.lock() {
+            *st.active.entry(key.clone()).or_insert(0) += 1;
+            st.handles.retain(|h| !h.is_finished());
+        }
+    }
+
+    fn record_handle(&self, handle: std::thread::JoinHandle<()>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.handles.push(handle);
+        } else {
+            let _ = handle.join();
+        }
+    }
+
+    fn finish(&self, key: &(String, String)) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(cnt) = st.active.get_mut(key) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    st.active.remove(key);
+                }
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_for_view(&self, tenant_id: &str, name: &str) {
+        let key = (tenant_id.to_string(), name.to_string());
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        while st.active.get(&key).copied().unwrap_or(0) > 0 {
+            st = match self.cv.wait(st) {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+        }
+    }
+
+    fn wait_all(&self) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        while !st.active.is_empty() {
+            st = match self.cv.wait(st) {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+        }
+    }
+}
+
+struct RollupBgFillGuard {
+    coordinator: Option<Arc<RollupBgFillCoordinator>>,
+}
+
+impl RollupBgFillGuard {
+    fn new(coordinator: Arc<RollupBgFillCoordinator>) -> Self {
+        Self {
+            coordinator: Some(coordinator),
+        }
+    }
+}
+
+impl Drop for RollupBgFillGuard {
+    fn drop(&mut self) {
+        let Some(coord) = self.coordinator.take() else {
+            return;
+        };
+        coord.shutting_down.store(true, Ordering::Release);
+        let handles = match coord.state.lock() {
+            Ok(mut st) => std::mem::take(&mut st.handles),
+            Err(e) => std::mem::take(&mut e.into_inner().handles),
+        };
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Self-contained runner holding the shared handles required to backfill a rollup view from a
+/// pinned snapshot either synchronously (direct DDL) or on a background worker thread
+/// (replicated Multi-Raft apply, so the Raft applier thread never stalls during the scan).
+struct RollupBackfillRunner {
+    #[cfg(test)]
+    instance_id: u64,
+    storage_root: PathBuf,
+    rollup_watermark_path: PathBuf,
+    inner: Arc<RwLock<DbInner>>,
+    tde_transition_lock: Arc<RwLock<()>>,
+    tde_required: Arc<AtomicBool>,
+    rollup_engine: Arc<IncrementalRollupEngine>,
+    rollup_view_index: Arc<RwLock<BTreeSet<(String, String)>>>,
+    rollup_save_lock: Arc<Mutex<()>>,
+    rollup_batches_since_checkpoint: Arc<AtomicUsize>,
+    data_generation: Arc<AtomicU64>,
+    stateless_s3: Option<Arc<crate::storage::stateless_ingest::StatelessS3ServerEngine>>,
+}
+
+impl RollupBackfillRunner {
+    fn rollup_snapshot_path(&self) -> PathBuf {
+        self.storage_root
+            .join("streaming")
+            .join("incremental_mvs.timv")
+    }
+
+    fn rollup_index_path(&self) -> PathBuf {
+        self.storage_root
+            .join("streaming")
+            .join("incremental_mvs.meta")
+    }
+
+    fn require_unlocked_tde_keyring(&self) -> Result<Option<KeyRing>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let resolved = db.config.resolved_key_ring();
+        if resolved.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing cryptographic/persistence operation".into(),
+            ));
+        }
+        let active = resolved.filter(KeyRing::has_master_key);
+        if self.tde_required.load(Ordering::Acquire) && active.is_none() {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing cryptographic/persistence operation".into(),
+            ));
+        }
+        Ok(active)
+    }
+
+    fn save_rollup_checkpoint_locked(
+        &self,
+        _guard: &std::sync::RwLockReadGuard<'_, ()>,
+        with_index: bool,
+        watermark: Option<u64>,
+    ) -> Result<()> {
+        let kr = self.require_unlocked_tde_keyring()?;
+        let _save = self
+            .rollup_save_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let pending = self.rollup_batches_since_checkpoint.load(Ordering::Acquire);
+        let was_released = self.rollup_engine.set_wal_prune_released(false);
+        if let Err(e) = self
+            .rollup_engine
+            .save_snapshot(&self.rollup_snapshot_path(), kr.as_ref())
+        {
+            if was_released {
+                self.rollup_engine.set_wal_prune_released(true);
+            }
+            return Err(e);
+        }
+        let marks_changed = self.rollup_engine.settle_rebuild_marks();
+        if with_index || marks_changed {
+            let idx = self
+                .rollup_view_index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            save_rollup_view_index(
+                &self.rollup_index_path(),
+                &idx,
+                &self.rollup_engine.rebuild_marks(),
+                kr.as_ref(),
+            )?;
+        }
+        let counter = &self.rollup_batches_since_checkpoint;
+        let mut cur = counter.load(Ordering::Acquire);
+        while let Err(actual) = counter.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(pending),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            cur = actual;
+        }
+        if let Some(lsn) = watermark {
+            let _ = write_watermark_atomic(&self.rollup_watermark_path, &lsn.to_string());
+        }
+        Ok(())
+    }
+
+    fn persist_rollup_state(&self) -> Result<()> {
+        let guard = self
+            .tde_transition_lock
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.save_rollup_checkpoint_locked(&guard, true, None)
+    }
+
+    fn persist_rollup_snapshot_best_effort(&self) {
+        let Ok(guard) = self.tde_transition_lock.read() else {
+            return;
+        };
+        if let Err(e) = self.save_rollup_checkpoint_locked(&guard, false, None) {
+            self.rollup_batches_since_checkpoint
+                .store(1, Ordering::Release);
+            eprintln!("[trajectdb] rollup checkpoint skipped (committed spans unaffected): {e}");
+        }
+    }
+
+    fn fill_rollup_views(
+        &self,
+        fills: &[RollupBackfill],
+        source: RollupFillSource,
+        replicated: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool> {
+        if fills.is_empty() {
+            return Ok(true);
+        }
+        let is_stopped = || -> bool {
+            cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || fills.iter().all(|f| !self.rollup_engine.is_fill_current(f))
+        };
+        let fed_since_save = std::cell::Cell::new(0usize);
+        let feed = |batch: &[Span]| -> Result<()> {
+            if is_stopped() {
+                return Ok(());
+            }
+            for fill in fills {
+                if self.rollup_engine.is_fill_current(fill) {
+                    self.rollup_engine.backfill_batch(fill, batch)?;
+                }
+            }
+            #[cfg(test)]
+            rollup_backfill_tests::observe_fill_batch_id(self.instance_id, fills);
+            let save = if replicated {
+                let fed = fed_since_save.get().saturating_add(batch.len());
+                let due = fed >= crate::streaming::incremental_mv::ROLLUP_RECORD_SPILL_THRESHOLD;
+                fed_since_save.set(if due { 0 } else { fed });
+                due
+            } else {
+                self.rollup_engine.record_spill_wanted()
+            };
+            if save && !is_stopped() {
+                self.persist_rollup_snapshot_best_effort();
+            }
+            Ok(())
+        };
+        match source {
+            RollupFillSource::Stateless(segments) => {
+                let Some(s3) = &self.stateless_s3 else {
+                    return Ok(true);
+                };
+                s3.visit_span_winners_in(&segments, |batch| {
+                    if is_stopped() {
+                        return Ok(());
+                    }
+                    for sp in batch.iter_mut() {
+                        restore_stateless_inline_payloads(sp);
+                    }
+                    for chunk in batch.chunks(1_024) {
+                        if is_stopped() {
+                            break;
+                        }
+                        feed(chunk)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            RollupFillSource::Local {
+                segments,
+                mem,
+                merkle,
+                misses_cold: _,
+            } => {
+                let kr = self.require_unlocked_tde_keyring()?;
+                let mut attrs: HashMap<String, bool> = HashMap::new();
+                let stop_check = || is_stopped();
+                visit_pinned_span_winners_in(
+                    &self.storage_root,
+                    &segments,
+                    &mem,
+                    kr.as_ref(),
+                    Some(&stop_check),
+                    |batch| {
+                        if is_stopped() {
+                            return Ok(());
+                        }
+                        let mut kept: Vec<Span> = {
+                            let db = self
+                                .inner
+                                .read()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            batch
+                                .iter()
+                                .filter(|sp| {
+                                    sp.span_id.is_zero()
+                                        || db
+                                            .lww_tombstones
+                                            .get(&sp.lww_key())
+                                            .is_none_or(|&t| t < span_lww_version(sp))
+                                })
+                                .cloned()
+                                .collect()
+                        };
+                        hydrate_view_attributes(&mut kept, &merkle, &mut attrs, |key| {
+                            fills.iter().any(|f| f.reads_attribute(key))
+                        })?;
+                        feed(kept.as_slice())
+                    },
+                )?;
+            }
+        }
+        Ok(!is_stopped())
+    }
+
+    fn run_background(
+        self,
+        fill: RollupBackfill,
+        source: RollupFillSource,
+        misses_cold: bool,
+        coord: Arc<RollupBgFillCoordinator>,
+    ) {
+        let key = (fill.tenant_id().to_string(), fill.name().to_string());
+        struct FinishGuard {
+            coord: Arc<RollupBgFillCoordinator>,
+            key: (String, String),
+        }
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.coord.finish(&self.key);
+            }
+        }
+        let _done = FinishGuard {
+            coord: Arc::clone(&coord),
+            key,
+        };
+        #[cfg(test)]
+        rollup_backfill_tests::pause_after_cut_id(self.instance_id, Some(&coord.shutting_down));
+        if coord.shutting_down.load(Ordering::Acquire) || !self.rollup_engine.is_fill_current(&fill)
+        {
+            return;
+        }
+        match self.fill_rollup_views(
+            std::slice::from_ref(&fill),
+            source,
+            true,
+            Some(&coord.shutting_down),
+        ) {
+            Ok(false) => {
+                // Stopped by shutdown (view stays marked `needs_rebuild` on disk for reopen)
+                // or superseded by a drop / full rebuild.
+            }
+            Ok(true) => {
+                if !self.rollup_engine.is_fill_current(&fill) {
+                    return;
+                }
+                let finished = if misses_cold {
+                    self.rollup_engine.finish_backfill_needing_rebuild(&fill)
+                } else {
+                    self.rollup_engine.finish_backfill(&fill)
+                };
+                if finished.is_ok() {
+                    if let Err(e) = self.persist_rollup_state() {
+                        eprintln!(
+                            "[trajectdb] background rollup backfill persistence failed for '{}': {e}",
+                            fill.name()
+                        );
+                    }
+                    self.data_generation.fetch_add(1, Ordering::Release);
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[trajectdb] background rollup backfill failed for '{}'; reads remain refused until rebuilt: {e}",
+                    fill.name()
+                );
+                if self.rollup_engine.is_fill_current(&fill) {
+                    self.rollup_engine.fail_rebuild(&fill);
+                    let _ = self.persist_rollup_state();
+                }
+            }
+        }
+    }
+}
+
+/// [`TrajectDb::visit_pinned_span_winners`] factored out so background backfill workers can
+/// scan pinned segments and memtable rows without borrowing `&TrajectDb`.
+fn visit_pinned_span_winners_in(
+    storage_root: &Path,
+    segments: &[Arc<ColumnarSegment>],
+    mem: &[Arc<Span>],
+    kr: Option<&KeyRing>,
+    stop: Option<&dyn Fn() -> bool>,
+    mut visit: impl FnMut(&mut [Span]) -> Result<()>,
+) -> Result<()> {
+    let mut segments: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
+    segments.sort_by_key(|seg| seg.zonemap.segment_id);
+    let rows = segments.iter().fold(mem.len() as u64, |n, seg| {
+        n.saturating_add(u64::from(seg.zonemap.row_count))
+    });
+    let mut masks = crate::storage::span_winners::SpanWinnerMasks::new(
+        storage_root,
+        kr,
+        segments.len() + 1,
+        rows,
+    )?;
+    let tracked = |sp: &Span| !sp.trace_id.is_zero() || !sp.span_id.is_zero();
+    for (source, seg) in segments.iter().enumerate() {
+        if stop.is_some_and(|f| f()) {
+            return Ok(());
+        }
+        let mut row = 0usize;
+        seg.for_each_row_group_filtered(|_| true, |batch| {
+            if stop.is_some_and(|f| f()) {
+                return Ok(false);
+            }
+            for sp in &batch {
+                if tracked(sp) {
+                    masks.add(source, row, sp)?;
+                }
+                row += 1;
+            }
+            Ok(true)
+        })?;
+    }
+    if stop.is_some_and(|f| f()) {
+        return Ok(());
+    }
+    for (row, sp) in mem.iter().enumerate() {
+        let sp: &Span = sp;
+        if tracked(sp) {
+            masks.add(segments.len(), row, sp)?;
+        }
+    }
+    let losers = masks.finish()?;
+    for (seg, skip) in segments.iter().zip(&losers) {
+        if stop.is_some_and(|f| f()) {
+            return Ok(());
+        }
+        let mut row = 0u32;
+        seg.for_each_row_group_filtered(|_| true, |mut batch| {
+            if stop.is_some_and(|f| f()) {
+                return Ok(false);
+            }
+            batch.retain(|sp| {
+                let keep = !skip.contains(row) && (tracked(sp) || !sp.is_lww_deleted());
+                row += 1;
+                keep
+            });
+            visit(&mut batch)?;
+            Ok(true)
+        })?;
+    }
+    if stop.is_some_and(|f| f()) {
+        return Ok(());
+    }
+    let skip = &losers[segments.len()];
+    let mut batch = Vec::with_capacity(mem.len().min(1024));
+    for (row, sp) in mem.iter().enumerate() {
+        if stop.is_some_and(|f| f()) {
+            return Ok(());
+        }
+        let sp: &Span = sp;
+        if !skip.contains(row as u32) && (tracked(sp) || !sp.is_lww_deleted()) {
+            batch.push(sp.clone());
+            if batch.len() == 1024 {
+                visit(&mut batch)?;
+                batch.clear();
+            }
+        }
+    }
+    if !batch.is_empty() && !stop.is_some_and(|f| f()) {
+        visit(&mut batch)?;
+    }
+    Ok(())
+}
+
 /// How long a rollup fill waits for in-flight span writes to finish before it pins its
 /// snapshot. Writers are not held back by a waiting fill, so steady overlapping writes can
 /// delay it; it then fails with a timeout instead of waiting forever.
@@ -46336,12 +46779,58 @@ impl TrajectDb {
     /// fail until the fill finishes. A crash before this returns drops the view at the next
     /// open, as if `CREATE` had never run, unless a rebuild started by attaching the cold
     /// object store has already replaced the view.
+    fn rollup_backfill_runner(&self) -> RollupBackfillRunner {
+        RollupBackfillRunner {
+            #[cfg(test)]
+            instance_id: self.instance_id,
+            storage_root: self.storage_root.clone(),
+            rollup_watermark_path: self.rollup_watermark_path.clone(),
+            inner: Arc::clone(&self.inner),
+            tde_transition_lock: Arc::clone(&self.tde_transition_lock),
+            tde_required: Arc::clone(&self.tde_required),
+            rollup_engine: Arc::clone(&self.rollup_engine),
+            rollup_view_index: Arc::clone(&self.rollup_view_index),
+            rollup_save_lock: Arc::clone(&self.rollup_save_lock),
+            rollup_batches_since_checkpoint: Arc::clone(&self.rollup_batches_since_checkpoint),
+            data_generation: Arc::clone(&self.data_generation),
+            stateless_s3: self.stateless_s3.clone(),
+        }
+    }
+
+    /// Block until any background rollup backfill for `(tenant_id, name)` has finished.
+    pub(crate) fn wait_for_rollup_backfill(&self, tenant_id: &str, name: &str) {
+        self.rollup_bg_fills.wait_for_view(tenant_id, name);
+    }
+
+    /// Block until all in-flight background rollup backfills have finished.
+    pub fn wait_for_pending_rollup_backfills(&self) {
+        self.rollup_bg_fills.wait_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_rollup_create(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        rollup_backfill_tests::pause_next_create(self)
+    }
+
+    /// Create an O(1) incremental rollup materialized view and backfill it from stored spans.
+    ///
+    /// Direct calls run the backfill synchronously without holding engine locks so live span
+    /// writes continue while the view fills. Under replicated apply (Multi-Raft), the view is
+    /// registered, its snapshot is pinned, and its durable rebuild mark is persisted under the
+    /// brief cut; the scan then runs on a background worker thread so the Raft applier thread
+    /// never stalls for the scan across any shard hosted on this node.
     pub fn create_rollup_view(&self, def: RollupViewDef) -> Result<()> {
         self.ensure_writable()?;
         let key = (def.tenant_id.clone(), def.name.clone());
+        let replicated = in_rollup_replicated_apply();
         let ctx = rollup_fill_cut_context();
         let cut = self.mv_catalog.source_cut(&MvSourceTable::Spans, &ctx)?;
         let fill = self.rollup_engine.begin_backfill(def)?;
+        if replicated {
+            self.rollup_engine.mark_fill_durable(&fill)?;
+        }
         // Replicated apply also fills while cold segments are detached, and then misses their
         // spans. Only this node's reads of the view are refused, until a rebuild once the cold
         // store is attached; the statement succeeds on every replica alike. The pin reports
@@ -46353,10 +46842,68 @@ impl TrajectDb {
             .and_then(|()| self.pin_rollup_fill_source(Some(&fill)));
         let misses_cold = pinned.as_ref().is_ok_and(RollupFillSource::misses_cold);
         drop(cut);
+        let source = match pinned {
+            Ok(source) => source,
+            Err(e) => {
+                self.rollup_engine.abandon_backfill(&fill);
+                let _ = self.set_rollup_index_entry(&key, false);
+                return Err(e);
+            }
+        };
+        if replicated {
+            // Persist the view definition with its rebuild mark before returning to the Raft
+            // applier so a crash before the background fill finishes rebuilds the view at open
+            // rather than losing the committed DDL.
+            if let Err(e) = self.persist_rollup_state() {
+                self.rollup_engine.abandon_backfill(&fill);
+                let _ = self.set_rollup_index_entry(&key, false);
+                return Err(e);
+            }
+            let coord = Arc::clone(&self.rollup_bg_fills);
+            coord.begin(&key);
+            let runner = self.rollup_backfill_runner();
+            let coord_for_worker = Arc::clone(&coord);
+            let thread_name = format!("tdb-rollup-fill-{}", fill.name());
+            let slot = Arc::new(Mutex::new(Some((runner, fill, source, coord_for_worker))));
+            let worker_slot = Arc::clone(&slot);
+            match std::thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || {
+                    if let Ok(mut guard) = worker_slot.lock()
+                        && let Some((runner, fill, source, coord_for_worker)) = guard.take()
+                    {
+                        drop(guard);
+                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                    }
+                })
+            {
+                Ok(handle) => {
+                    coord.record_handle(handle);
+                    self.bump_data_generation();
+                    return Ok(());
+                }
+                Err(e) => {
+                    // Fallback to inline completion if the OS refuses to spawn a thread.
+                    eprintln!(
+                        "[trajectdb] failed to spawn background rollup backfill thread; falling back to inline fill: {e}"
+                    );
+                    if let Ok(mut guard) = slot.lock()
+                        && let Some((runner, fill, source, coord_for_worker)) = guard.take()
+                    {
+                        drop(guard);
+                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                    } else {
+                        coord.finish(&key);
+                    }
+                    self.bump_data_generation();
+                    return Ok(());
+                }
+            }
+        }
         #[cfg(test)]
         rollup_backfill_tests::pause_after_cut(self);
-        let filled = pinned
-            .and_then(|source| self.fill_rollup_views(std::slice::from_ref(&fill), source))
+        let filled = self
+            .fill_rollup_views(std::slice::from_ref(&fill), source)
             .and_then(|()| {
                 if misses_cold {
                     self.rollup_engine.finish_backfill_needing_rebuild(&fill)
@@ -46445,86 +46992,9 @@ impl TrajectDb {
     /// `ROLLUP_RECORD_SPILL_THRESHOLD` spans the fill has fed, which depends only on the
     /// pinned snapshot and not on node-local memory.
     fn fill_rollup_views(&self, fills: &[RollupBackfill], source: RollupFillSource) -> Result<()> {
-        if fills.is_empty() {
-            return Ok(());
-        }
-        let replicated = in_rollup_replicated_apply();
-        let fed_since_save = std::cell::Cell::new(0usize);
-        let feed = |batch: &[Span]| -> Result<()> {
-            for fill in fills {
-                self.rollup_engine.backfill_batch(fill, batch)?;
-            }
-            #[cfg(test)]
-            rollup_backfill_tests::observe_fill_batch(self, fills);
-            // The early save writes only node-local files and never fails the fill: a failed
-            // save only logs, and moving records to runs changes no total. Replicated apply
-            // decides it from the spans fed, not from the in-memory record count.
-            let save = if replicated {
-                let fed = fed_since_save.get().saturating_add(batch.len());
-                let due = fed >= crate::streaming::incremental_mv::ROLLUP_RECORD_SPILL_THRESHOLD;
-                fed_since_save.set(if due { 0 } else { fed });
-                due
-            } else {
-                self.rollup_engine.record_spill_wanted()
-            };
-            if save {
-                let guard = self.rollup_ingest_guard()?;
-                self.persist_rollup_snapshot_best_effort_locked(&guard);
-            }
-            Ok(())
-        };
-        match source {
-            RollupFillSource::Stateless(segments) => {
-                let Some(s3) = &self.stateless_s3 else {
-                    return Ok(());
-                };
-                s3.visit_span_winners_in(&segments, |batch| {
-                    for sp in batch.iter_mut() {
-                        restore_stateless_inline_payloads(sp);
-                    }
-                    // One call hands over a whole decoded segment, such as a large compaction
-                    // output. Feeding it in slices lets an early save move records to runs
-                    // between them, so in-memory records do not grow with the segment size.
-                    for chunk in batch.chunks(1_024) {
-                        feed(chunk)?;
-                    }
-                    Ok(())
-                })
-            }
-            RollupFillSource::Local {
-                segments,
-                mem,
-                merkle,
-                misses_cold: _,
-            } => {
-                let kr = self.require_unlocked_tde_keyring()?;
-                let mut attrs: HashMap<String, bool> = HashMap::new();
-                self.visit_pinned_span_winners(&segments, &mem, kr.as_ref(), |batch| {
-                    // A tombstone kept only in memory still hides older versions.
-                    let mut kept: Vec<Span> = {
-                        let db = self
-                            .inner
-                            .read()
-                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                        batch
-                            .iter()
-                            .filter(|sp| {
-                                sp.span_id.is_zero()
-                                    || db
-                                        .lww_tombstones
-                                        .get(&sp.lww_key())
-                                        .is_none_or(|&t| t < span_lww_version(sp))
-                            })
-                            .cloned()
-                            .collect()
-                    };
-                    hydrate_view_attributes(&mut kept, &merkle, &mut attrs, |key| {
-                        fills.iter().any(|f| f.reads_attribute(key))
-                    })?;
-                    feed(kept.as_slice())
-                })
-            }
-        }
+        self.rollup_backfill_runner()
+            .fill_rollup_views(fills, source, in_rollup_replicated_apply(), None)
+            .map(|_| ())
     }
 
     /// Rebuild, from stored spans, every rollup view whose saved totals miss updates whose
@@ -46689,6 +47159,9 @@ impl TrajectDb {
         end_ns: Option<u64>,
     ) -> Result<QueryResult> {
         self.mv_catalog.ensure_span_views_ready()?;
+        if in_rollup_replicated_apply() {
+            self.wait_for_rollup_backfill(tenant_id, name);
+        }
         let t0 = Instant::now();
         let def = self
             .rollup_engine

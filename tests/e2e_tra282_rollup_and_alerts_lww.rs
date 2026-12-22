@@ -813,3 +813,84 @@ fn stateless_second_writer_pod_is_refused_rollup_coverage_and_a_replacement_coun
     assert_eq!(query_base_count_sum(&db), (3, 7.0));
     assert_eq!(query_rollup_count_sum(&db, "per_min"), (3, 7.0));
 }
+
+// End-to-end LWW parity after bucket eviction and WHERE-filtered newer versions:
+// 1. When a span's newer version (or tombstone) is counted in an earlier bucket that is later
+//    evicted and persisted across restart, an out-of-order older version arriving later in a
+//    still-retained bucket is never counted by the rollup view.
+// 2. When a span's newer version fails a view's WHERE filter on first arrival, an out-of-order
+//    older version that matches the WHERE filter is never counted.
+#[test]
+fn rollup_evicted_bucket_and_filtered_lww_versions_stay_exact_with_base_table() {
+    const MIN: u64 = 60_000_000_000;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "evicted-lww-parity";
+    let dir1 = TempDirGuard::new("tdb_evicted_lww_1");
+    let span_in_bucket = |span_hex: &str, bucket_idx: u64, model: &str, cost: f64, ver: i64, deleted: bool| {
+        let mut sp = make_lww_span(span_hex, cost, ver, deleted);
+        sp.model = model.into();
+        sp.start_ns = BUCKET_TS + bucket_idx * MIN;
+        sp.end_ns = sp.start_ns + 49_000_000;
+        sp
+    };
+
+    {
+        let db = open_stateless_node(&store, prefix, &dir1);
+        db.query("CREATE ROLLUP VIEW evicted_v BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd) MAX_GROUPS 2")
+            .expect("create evicted_v");
+        db.query("CREATE ROLLUP VIEW filtered_v BUCKET 60s GROUP BY model WHERE model = 'm1' METRICS COUNT, SUM(cost_usd)")
+            .expect("create filtered_v");
+
+        // Bucket 0: live span A (v2, cost 1.0) and tombstoned span B (v2).
+        db.ingest_spans_lww(vec![
+            span_in_bucket("00000000000000aa", 0, "m1", 1.0, 2, false),
+            span_in_bucket("00000000000000bb", 0, "m1", 0.0, 2, true),
+        ])
+        .expect("bucket 0 v2");
+        // Bucket 1 and Bucket 2 fill and evict bucket 0 in evicted_v (MAX_GROUPS = 2).
+        db.ingest_spans_lww(vec![
+            span_in_bucket("00000000000000cc", 1, "m1", 4.0, 1, false),
+            span_in_bucket("00000000000000dd", 2, "m1", 6.0, 1, false),
+        ])
+        .expect("buckets 1 and 2");
+
+        // Filtered view: first arrival for span E is v2 with model = 'm2' (outside WHERE model = 'm1').
+        db.ingest_spans_lww(vec![span_in_bucket("00000000000000ee", 2, "m2", 50.0, 2, false)])
+            .expect("span E v2 m2");
+        db.flush().expect("flush");
+    }
+
+    // Reopen on a replacement node and deliver out-of-order older v1 versions in retained bucket 2.
+    let dir2 = TempDirGuard::new("tdb_evicted_lww_2");
+    let db = open_stateless_node(&store, prefix, &dir2);
+    db.ingest_spans_lww(vec![
+        span_in_bucket("00000000000000aa", 2, "m1", 99.0, 1, false),
+        span_in_bucket("00000000000000bb", 2, "m1", 88.0, 1, false),
+        span_in_bucket("00000000000000ee", 2, "m1", 77.0, 1, false),
+    ])
+    .expect("out-of-order v1 arrivals");
+
+    // In evicted_v (MAX_GROUPS 2, no WHERE): bucket 0 (A, B) was evicted by D in bucket 2,
+    // and bucket 1 (C) was evicted by E (m2, 50.0) in bucket 2, leaving D (6.0) and E (50.0).
+    // None of the out-of-order v1 arrivals (A, B, E) may be counted.
+    let qr = db
+        .query("SELECT sum(count), sum(sum_cost_usd) FROM rollup('evicted_v')")
+        .expect("query evicted_v");
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(2), "evicted_v rows: {:?}", qr.rows);
+    assert!(
+        (qr.rows[0][1].as_f64().unwrap() - 56.0).abs() < 1e-6,
+        "evicted_v rows: {:?}",
+        qr.rows
+    );
+
+    // In filtered_v (WHERE model = 'm1', all buckets): A (1.0), C (4.0), D (6.0) = (3, 11.0);
+    // neither tombstoned B nor filtered-out E may be counted!
+    let qr_f = db
+        .query("SELECT sum(count), sum(sum_cost_usd) FROM rollup('filtered_v')")
+        .expect("query filtered_v");
+    assert_eq!(qr_f.rows.len(), 1);
+    assert_eq!(qr_f.rows[0][0].as_i64(), Some(3), "filtered_v rows: {:?}", qr_f.rows);
+    assert!((qr_f.rows[0][1].as_f64().unwrap() - 11.0).abs() < 1e-6);
+    assert_eq!(query_base_count_sum(&db), (3, 11.0));
+}
