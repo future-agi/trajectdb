@@ -635,6 +635,35 @@ type HaltReasonsByDb = HashMap<usize, BTreeMap<u32, &'static str>>;
 static HALTED_SHARD_REASONS_BY_DB: std::sync::LazyLock<Mutex<HaltReasonsByDb>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+type ShardApplyLevelsByDb = HashMap<usize, BTreeMap<u32, u32>>;
+static SHARD_APPLY_LEVELS_BY_DB: std::sync::LazyLock<Mutex<ShardApplyLevelsByDb>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn set_db_shard_active_apply_level(db: &TrajectDb, shard_id: u32, level: Option<u32>) {
+    let key = halt_reasons_key(db);
+    let min_level = if let Ok(mut map) = SHARD_APPLY_LEVELS_BY_DB.lock() {
+        match level {
+            Some(lvl) => {
+                map.entry(key).or_default().insert(shard_id, lvl);
+            }
+            None => {
+                if let Some(shards) = map.get_mut(&key) {
+                    shards.remove(&shard_id);
+                    if shards.is_empty() {
+                        map.remove(&key);
+                    }
+                }
+            }
+        }
+        map.get(&key)
+            .and_then(|shards| shards.values().copied().min())
+            .unwrap_or(0)
+    } else {
+        level.unwrap_or(0)
+    };
+    db.set_multi_raft_active_apply_level(min_level);
+}
+
 fn halt_reasons_key(db: &TrajectDb) -> usize {
     Arc::as_ptr(&db.multi_raft_apply_halted_flag()) as usize
 }
@@ -6088,6 +6117,10 @@ impl AppliedEntryError {
             || low.contains("without exposing row-level security column")
             || low.contains("cross-tenant ")
             || low.contains("belongs to another tenant")
+            || low.contains("lacks span ownership scope for purge trace")
+            || low.contains("is not filtered by row-level security")
+            || low.contains("are not filtered by row-level security")
+            || low.contains("requires a superuser or an unscoped admin role")
     }
 
     /// Return `true` when `err` can depend on local replica state (missing custom table/view/object,
@@ -7207,6 +7240,14 @@ fn classify_local_http_write_response(
                             || low.contains("requires admin")
                             || low.contains("only an admin")
                             || low.contains("tenant-scoped roles must query")))
+                    || (!principal_is_superuser
+                        && crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+                        )
+                        && (low.contains("without row-level security policies")
+                            || low.contains("requires admin role or tenant-scoped rls ownership")
+                            || low.contains("lacks span ownership scope")
+                            || low.contains("not filtered by row-level security")))
                     || low.contains("read-only request: mutating http endpoints are not permitted")
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
@@ -7733,6 +7774,7 @@ pub type MultiRaftGroup = ShardRaftGroup;
 impl Drop for ShardRaftGroup {
     fn drop(&mut self) {
         set_db_shard_apply_halted(&self.db, self.shard_id, false);
+        set_db_shard_active_apply_level(&self.db, self.shard_id, None);
     }
 }
 
@@ -8006,6 +8048,7 @@ impl ShardRaftGroup {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
             .eval_lsm
             .retain_raft_tombstones = true;
+        set_db_shard_active_apply_level(&cfg.db, cfg.shard_id, Some(active_apply_level));
 
         Ok(Arc::new(Self {
             shard_id: cfg.shard_id,
@@ -9570,6 +9613,11 @@ impl ShardRaftGroup {
                         &rt.active_features,
                         rt.active_apply_level,
                     );
+                    set_db_shard_active_apply_level(
+                        &self.db,
+                        self.shard_id,
+                        Some(rt.active_apply_level),
+                    );
                     rt.persisted_applied_index =
                         rt.persisted_applied_index.max(req.last_included_index);
                     rt.applied_terms
@@ -10060,6 +10108,11 @@ impl ShardRaftGroup {
             if ok {
                 rt.active_apply_level = rt.active_apply_level.max(session.apply_level);
                 installed_apply_level = Some(rt.active_apply_level);
+                set_db_shard_active_apply_level(
+                    &self.db,
+                    self.shard_id,
+                    Some(rt.active_apply_level),
+                );
                 rt.persisted_applied_index =
                     rt.persisted_applied_index.max(req.last_included_index);
                 rt.applied_terms
@@ -11525,6 +11578,7 @@ impl ShardRaftGroup {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if level > rt.active_apply_level {
                 rt.active_apply_level = level;
+                set_db_shard_active_apply_level(&self.db, self.shard_id, Some(level));
             }
             Self::sync_mv_canonical_non_finite_mode(
                 &self.db,
@@ -11827,15 +11881,21 @@ impl ShardRaftGroup {
             ));
         }
 
-        if (path.starts_with("/api/v1/admin/")
+        if path.starts_with("/api/v1/admin/")
             || path == "/api/v1/replication/wal"
             || path.starts_with("/api/v1/audit/")
-            || path.starts_with("/api/v1/internal/shard/"))
-            && !principal.is_admin
+            || path.starts_with("/api/v1/internal/shard/")
         {
-            return Err(DbError::PermissionDenied(
-                "forbidden: admin/superuser privilege required".into(),
-            ));
+            if !principal.is_admin {
+                return Err(DbError::PermissionDenied(
+                    "forbidden: admin/superuser privilege required".into(),
+                ));
+            }
+            if !crate::server::routes::principal_is_unscoped_admin(&self.db, principal)? {
+                return Err(DbError::PermissionDenied(
+                    "forbidden: whole-store admin, audit, and replication endpoints require a superuser or an admin role without row-level security policies".into(),
+                ));
+            }
         }
 
         // Replicas run a migration's `down` statements only from an entry recorded at the
@@ -11931,7 +11991,7 @@ impl ShardRaftGroup {
             if tid.is_zero() {
                 return Err(DbError::InvalidArgument("invalid trace_id".into()));
             }
-            if !principal.is_admin {
+            if !crate::server::routes::principal_is_unscoped_admin(&self.db, principal)? {
                 // The route handler also requires read scope and WRITE on `spans` from a caller
                 // that is not an administrator, checked by the same function; refuse here what it
                 // would refuse at apply.

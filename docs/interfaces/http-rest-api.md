@@ -268,21 +268,21 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `GET` | `/` | Open UI |
 | `POST` | `/` | SQL grants |
 | `GET` | `/?query=…` | SQL grants |
-| `POST` | `/api/v1/admin/backup` | Admin |
-| `POST` | `/api/v1/admin/compact` | Admin |
-| `GET` | `/api/v1/admin/doctor` | Admin |
-| `POST` | `/api/v1/admin/flush` | Admin |
-| `GET` | `/api/v1/admin/migrations` | Admin |
-| `POST` | `/api/v1/admin/migrations/record` | Admin |
-| `POST` | `/api/v1/admin/migrations/rollback` | Admin |
-| `GET` | `/api/v1/admin/queries` | Admin |
-| `POST` | `/api/v1/admin/retention` | Admin |
-| `GET` | `/api/v1/admin/retention/policy` | Admin |
-| `POST` | `/api/v1/admin/retention/policy` | Admin |
-| `GET` | `/api/v1/admin/scrub` | Admin |
-| `POST` | `/api/v1/admin/scrub` | Admin |
-| `GET` | `/api/v1/admin/tiers` | Admin |
-| `POST` | `/api/v1/admin/vacuum` | Admin |
+| `POST` | `/api/v1/admin/backup` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/admin/compact` | Superuser, or Admin without row-level security policies |
+| `GET` | `/api/v1/admin/doctor` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/admin/flush` | Superuser, or Admin without row-level security policies |
+| `GET` | `/api/v1/admin/migrations` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/admin/migrations/record` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/admin/migrations/rollback` | Superuser, or Admin without row-level security policies |
+| `GET` | `/api/v1/admin/queries` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/admin/retention` | Superuser, or Admin without row-level security policies |
+| `GET` | `/api/v1/admin/retention/policy` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/admin/retention/policy` | Superuser, or Admin without row-level security policies |
+| `GET` | `/api/v1/admin/scrub` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/admin/scrub` | Superuser, or Admin without row-level security policies |
+| `GET` | `/api/v1/admin/tiers` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/admin/vacuum` | Superuser, or Admin without row-level security policies |
 | `GET` | `/api/v1/alerts` | Read |
 | `POST` | `/api/v1/alerts` | Admin |
 | `POST` | `/api/v1/alerts/drop` | Admin |
@@ -300,8 +300,8 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/arrow/query` | Admin |
 | `POST` | `/api/v1/arrow/rl` | Admin |
 | `GET` | `/api/v1/attributes/values` | Read |
-| `GET` | `/api/v1/audit/logs` | Admin |
-| `GET` | `/api/v1/audit/verify` | Admin |
+| `GET` | `/api/v1/audit/logs` | Superuser, or Admin without row-level security policies |
+| `GET` | `/api/v1/audit/verify` | Superuser, or Admin without row-level security policies |
 | `GET` | `/api/v1/autocomplete` | Read |
 | `POST` | `/api/v1/blobs` | Write |
 | `GET` | `/api/v1/blobs/{id}` | Read |
@@ -344,10 +344,10 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs/{name}` | Write |
 | `POST` | `/api/v1/internal/dremel/query` | Read |
-| `GET` | `/api/v1/internal/shard/export` | Admin |
+| `GET` | `/api/v1/internal/shard/export` | Superuser, or Admin without row-level security policies |
 | `GET` | `/api/v1/internal/shard/export_scores` | Superuser, or Admin without row-level security policies |
-| `POST` | `/api/v1/internal/shard/import` | Admin |
-| `POST` | `/api/v1/internal/shard/prune_traces` | Admin |
+| `POST` | `/api/v1/internal/shard/import` | Superuser, or Admin without row-level security policies |
+| `POST` | `/api/v1/internal/shard/prune_traces` | Superuser, or Admin without row-level security policies |
 | `POST` | `/api/v1/internal/shard/route_fence` | Admin |
 | `POST` | `/api/v1/internal/shuffle` | Read |
 | `GET` | `/api/v1/lake/external-tables` | Read |
@@ -373,7 +373,7 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `GET` | `/api/v1/query` | SQL grants |
 | `POST` | `/api/v1/query` | SQL grants |
 | `POST` | `/api/v1/replay/{id}/{step}` | Admin |
-| `GET` | `/api/v1/replication/wal` | Admin |
+| `GET` | `/api/v1/replication/wal` | Superuser, or Admin without row-level security policies |
 | `POST` | `/api/v1/rl/generations` | Admin |
 | `GET` | `/api/v1/rl/lineage` | Admin |
 | `POST` | `/api/v1/rl/mine/dpo` | Admin |
@@ -405,7 +405,7 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/spans` | Write |
 | `POST` | `/api/v1/spans/batch` | Write |
 | `GET` | `/api/v1/stats` | Admin |
-| `GET` | `/api/v1/stream` | Admin |
+| `GET` | `/api/v1/stream` | Superuser, or Admin without row-level security policies |
 | `GET` | `/api/v1/streaming/cdc-sinks` | Superuser |
 | `POST` | `/api/v1/streaming/cdc-sinks` | Superuser |
 | `GET` | `/api/v1/streaming/cdc-sinks/stats` | Superuser |
@@ -513,7 +513,7 @@ The Auth / Role column summarizes the [route index](#route-index), which is gene
 | `POST` | `/api/v1/search/hybrid` | Admin | Lexical BM25 full-text search combined with a hash-sketch vector of the query text (no language model). See the [search limits](../guides/vector-and-hybrid-search.md#limits). |
 | `POST` | `/api/v1/cluster` | Any valid role (RLS) | General semantic entity clustering (RLS-safe). |
 | `POST` | `/api/v1/failures/cluster` | Any valid role (RLS) | Cluster failing traces/spans into root-cause failure modes (RLS-safe). |
-| `GET` | `/api/v1/stream` | Admin | CDC Server-Sent Events poll (`?channel=...&since_seq=0&limit=...`): [returns one buffered batch](#polling-cdc) as SSE or JSON per request. |
+| `GET` | `/api/v1/stream` | Superuser, or Admin without row-level security policies | CDC Server-Sent Events poll (`?channel=...&since_seq=0&limit=...`): [returns one buffered batch](#polling-cdc) as SSE or JSON per request. |
 
 #### Polling CDC
 
@@ -582,19 +582,19 @@ Experiment diff and Pareto read the scores tagged with experiments. Score files 
 | `GET` | `/`, `/ui`, `/index.html` | Open | Embedded single-page TrajectDB Observatory Web Console. |
 | `GET` | `/api/v1/stats` | Admin | Detailed storage, Merkle-DAG, Eval LSM, and index statistics JSON. |
 | `GET` | `/api/v1/system/capabilities` | Admin | Runtime hardware/kernel capabilities (`hw_crc32c`, `simd_isa`, `mmap_zero_copy`, `io_uring_available`, `direct_io_supported`, `so_reuseport`, `tcp_quickack`, group commit stats). |
-| `GET` | `/api/v1/admin/doctor` | Admin | Comprehensive node health, storage, table parts, `CHECK TABLE`, applied migrations, auth/KMS, and disk diagnostic report. |
-| `GET` | `/api/v1/admin/migrations` | Admin | List applied schema migrations (`version`, `checksum`, `applied_at`, `statements`). |
-| `POST` | `/api/v1/admin/migrations/record` | Admin | Execute/record a validated migration batch over HTTP (used by `trajectdb migrate up --url`). Statements run in autocommit. If a statement fails, the node tries to drop the tables, views, materialized views and dictionaries that the batch created on it and records nothing; other statements that already ran, such as `INSERT`, `ALTER`, `DELETE`, `DROP`, `RENAME` or `CREATE OR REPLACE`, stay applied. Through the coordinator, a shard where the batch succeeded is rolled back only when the batch holds nothing but `CREATE` statements without `OR REPLACE` and read-only statements; otherwise that shard keeps the batch's effects and its record. With Multi-Raft the coordinator answers `503` while the replicas of a shard report different server versions ([upgrades](../operations/upgrades.md)). A single-action `ALTER TABLE ... ADD COLUMN` or `ALTER TABLE ... RENAME COLUMN` on a custom table, and an unqualified `RENAME TABLE`, are also undone, with `DROP COLUMN IF EXISTS` or the reverse rename, except when a Multi-Raft replica applies the migration (see [schema migrations](../operations/schema-migrations.md)). Other statements are irreversible unless the migration supplies `down` statements: an optional `down` array with one SQL string per statement, in statement order, where an empty string means none. When a statement fails, the node runs the `down` statements of the statements that completed, together with the drops for the objects they created, in reverse order, and reports them in `created_inverses` and `rolled_back_inverses`. A statement with a `down` statement counts as reversible, so through a coordinator without Multi-Raft a shard where the batch succeeded is also rolled back with them. A `down` field whose length differs from the statements, or whose entries do not parse, is answered `400` before any statement runs. Multi-Raft shards and coordinators answer `400` to a migration with `down` statements in this release. |
-| `POST` | `/api/v1/admin/flush` | Admin | Synchronously flush memtable, WAL, Merkle-DAG, Eval LSM, and S3 manifests (`200 {"status":"flushed"}`). |
-| `POST` | `/api/v1/admin/compact` | Admin | Trigger compaction (`200 {"status":"compacted","segments_compacted":N,"eval_ssts_compacted":M}`). With a body `{"table":"<custom table>"}` naming a table other than `spans`, it compacts that custom table instead and returns `200 {"status":"compacted","table":"<name>","ttl_skipped":<bool>,"details":"<report>"}`, where `details` is a text summary of the compaction counts. This form keeps `ReplacingMergeTree` delete rows. On a running Multi-Raft replica it acts on that node only and applies no TTL (`ttl_skipped` is `true` when the table has a TTL); on other nodes it applies TTL at the node's clock. See [Table Engines](../reference/table-engines.md). |
-| `POST` | `/api/v1/admin/backup` | Admin | Send `{"out":"snap-01"}` to an authenticated storage node with an admin credential. Verify the returned `backup_dir` on the server or a shared mount. See [server-side paths](../operations/backup-restore-pitr.md). |
-| `POST` / `GET` | `/api/v1/admin/scrub` | Admin | Run deep CRC32C + BLAKE3 bit-rot integrity verification: local segments, chunks, Eval SSTs and indexes, plus remote metadata in object-store-primary mode. In stateless mode verify the active manifest and full referenced segments and index sidecars (CRC32C and configured AEAD). |
-| `POST` | `/api/v1/admin/vacuum` | Admin | Compact segments, reclaim deletion vectors (`.tdv`), and run orphan GC. |
-| `POST` | `/api/v1/admin/retention` | Admin | Trigger retention / cold-tiering lifecycle policy evaluation. |
-| `GET` | `/api/v1/admin/tiers` | Admin | List cold/archive tiering segment records. |
-| `GET` | `/api/v1/admin/queries` | Admin | Return the 50 most recent recorded SQL queries. |
-| `GET` | `/api/v1/audit/logs` | Admin | Query recent matching entries from the HMAC-SHA256 hash-chained SIEM [audit ledger](../operations/enterprise-security.md#audit-export-pages), which detects edits made without its MAC key. The page does not verify ledger integrity. |
-| `GET` | `/api/v1/audit/verify` | Admin | Cryptographically verify the SIEM audit hash chain (read-only) for a local ledger snapshot and checkpoint. Inspect [`valid` and `append_failures_total`](../operations/enterprise-security.md#audit-verification) even on HTTP 200. |
+| `GET` | `/api/v1/admin/doctor` | Superuser, or Admin without row-level security policies | Comprehensive node health, storage, table parts, `CHECK TABLE`, applied migrations, auth/KMS, and disk diagnostic report. |
+| `GET` | `/api/v1/admin/migrations` | Superuser, or Admin without row-level security policies | List applied schema migrations (`version`, `checksum`, `applied_at`, `statements`). |
+| `POST` | `/api/v1/admin/migrations/record` | Superuser, or Admin without row-level security policies | Execute/record a validated migration batch over HTTP (used by `trajectdb migrate up --url`). Statements run in autocommit. If a statement fails, the node tries to drop the tables, views, materialized views and dictionaries that the batch created on it and records nothing; other statements that already ran, such as `INSERT`, `ALTER`, `DELETE`, `DROP`, `RENAME` or `CREATE OR REPLACE`, stay applied. Through the coordinator, a shard where the batch succeeded is rolled back only when the batch holds nothing but `CREATE` statements without `OR REPLACE` and read-only statements; otherwise that shard keeps the batch's effects and its record. With Multi-Raft the coordinator answers `503` while the replicas of a shard report different server versions ([upgrades](../operations/upgrades.md)). A single-action `ALTER TABLE ... ADD COLUMN` or `ALTER TABLE ... RENAME COLUMN` on a custom table, and an unqualified `RENAME TABLE`, are also undone, with `DROP COLUMN IF EXISTS` or the reverse rename, except when a Multi-Raft replica applies the migration (see [schema migrations](../operations/schema-migrations.md)). Other statements are irreversible unless the migration supplies `down` statements: an optional `down` array with one SQL string per statement, in statement order, where an empty string means none. When a statement fails, the node runs the `down` statements of the statements that completed, together with the drops for the objects they created, in reverse order, and reports them in `created_inverses` and `rolled_back_inverses`. A statement with a `down` statement counts as reversible, so through a coordinator without Multi-Raft a shard where the batch succeeded is also rolled back with them. A `down` field whose length differs from the statements, or whose entries do not parse, is answered `400` before any statement runs. Multi-Raft shards and coordinators answer `400` to a migration with `down` statements in this release. |
+| `POST` | `/api/v1/admin/flush` | Superuser, or Admin without row-level security policies | Synchronously flush memtable, WAL, Merkle-DAG, Eval LSM, and S3 manifests (`200 {"status":"flushed"}`). |
+| `POST` | `/api/v1/admin/compact` | Superuser, or Admin without row-level security policies | Trigger compaction (`200 {"status":"compacted","segments_compacted":N,"eval_ssts_compacted":M}`). With a body `{"table":"<custom table>"}` naming a table other than `spans`, it compacts that custom table instead and returns `200 {"status":"compacted","table":"<name>","ttl_skipped":<bool>,"details":"<report>"}`, where `details` is a text summary of the compaction counts. This form keeps `ReplacingMergeTree` delete rows. On a running Multi-Raft replica it acts on that node only and applies no TTL (`ttl_skipped` is `true` when the table has a TTL); on other nodes it applies TTL at the node's clock. See [Table Engines](../reference/table-engines.md). |
+| `POST` | `/api/v1/admin/backup` | Superuser, or Admin without row-level security policies | Send `{"out":"snap-01"}` to an authenticated storage node with an admin credential. Verify the returned `backup_dir` on the server or a shared mount. See [server-side paths](../operations/backup-restore-pitr.md). |
+| `POST` / `GET` | `/api/v1/admin/scrub` | Superuser, or Admin without row-level security policies | Run deep CRC32C + BLAKE3 bit-rot integrity verification: local segments, chunks, Eval SSTs and indexes, plus remote metadata in object-store-primary mode. In stateless mode verify the active manifest and full referenced segments and index sidecars (CRC32C and configured AEAD). |
+| `POST` | `/api/v1/admin/vacuum` | Superuser, or Admin without row-level security policies | Compact segments, reclaim deletion vectors (`.tdv`), and run orphan GC. |
+| `POST` | `/api/v1/admin/retention` | Superuser, or Admin without row-level security policies | Trigger retention / cold-tiering lifecycle policy evaluation. |
+| `GET` | `/api/v1/admin/tiers` | Superuser, or Admin without row-level security policies | List cold/archive tiering segment records. |
+| `GET` | `/api/v1/admin/queries` | Superuser, or Admin without row-level security policies | Return the 50 most recent recorded SQL queries. |
+| `GET` | `/api/v1/audit/logs` | Superuser, or Admin without row-level security policies | Query recent matching entries from the HMAC-SHA256 hash-chained SIEM [audit ledger](../operations/enterprise-security.md#audit-export-pages), which detects edits made without its MAC key. The page does not verify ledger integrity. |
+| `GET` | `/api/v1/audit/verify` | Superuser, or Admin without row-level security policies | Cryptographically verify the SIEM audit hash chain (read-only) for a local ledger snapshot and checkpoint. Inspect [`valid` and `append_failures_total`](../operations/enterprise-security.md#audit-verification) even on HTTP 200. |
 | `GET` / `POST` | `/api/v1/security/oidc` | Superuser | Inspect or hot-update the OIDC SSO JWT verifier configuration: inspect the redacted configuration and source, replace the complete saved override or POST `{"reset_to_startup":true}` alone. A coordinator without `--state-dir` or `--raft-dir` refuses the POST with `400` and changes no shard. See [persistence and precedence](../operations/enterprise-security.md#live-oidc-configuration). |
 | `POST` | `/api/v1/security/kms/rotate` | Superuser | Rotate envelope data encryption keys (DEKs) via the configured KMS provider. |
 | `GET` | `/api/v1/security/attestation-key` | Any valid role | Retrieve the public `ML-DSA-65 + Ed25519` attestation verifying keys (zero server secrets) for offline verification of compliance reports and proofs. A missing `tee_attestation` means no quote is attached. Its presence does not establish verification. |
@@ -607,8 +607,8 @@ Experiment diff and Pareto read the scores tagged with experiments. Score files 
 | `GET` / `POST` | `/api/v1/streaming/cdc-sinks` | Superuser | List, register, inspect stats (`/api/v1/streaming/cdc-sinks/stats`), replay DLQ (`POST /api/v1/streaming/cdc-sinks/<id>/replay-dlq`, polling the per-sink lock in 10 ms slices with shutdown cancellation and a `max_query_ms` budget clamped to 1 s..=60 s, default 60 s: across Webhook, Kafka, and NATS sinks, each attempt enforces the remaining overall wall-clock deadline across TCP connect, TLS handshake, auth/handshake, writes, and reads, and polls shutdown cancellation before/after connect, between retries/entries, and in 50 ms I/O slices during TLS handshake, writes, and reads; unattempted DLQ entries stay intact on disk), or remove SSRF-hardened outbound CDC sinks (Webhook + DLQ, Kafka, NATS). On standalone `serve` and `quickstart` nodes (not `--multi-raft-shards` replicas), committed spans across local WAL and stateless S3 append/LWW/dedup/stream-source ingest are enqueued post-commit into per-sink bounded in-memory outboxes (65,536 records per sink; overflow evictions increment `outbox_dropped_records` and are not placed in the DLQ). Each enabled sink runs on its own independent worker thread and serialization lock so a slow or unreachable target never stalls healthy sinks or another sink's DLQ replay, delivering `batch_size` envelopes off-lock (waking immediately on commit, or within 200 ms) with bounded retries, durable DLQ persistence (capped at 10,000 shared entries and 48 MiB serialized payload so `cdc_sinks.tcdc` stays strictly below the 64 MiB state-file limit; oldest DLQ entries evicted above either cap are counted in `dlq_evicted_entries` and `dlq_evicted_records`), and automatic periodic DLQ retry (2 s–15 s backoff) after downstream recovery. Graceful shutdown cancels in-flight HTTP DLQ replays, stops ingest listeners first, and persists remaining queued outbox records to the durable DLQ (subject to the DLQ entry/byte caps) for post-restart replay; an abrupt process crash (`SIGKILL`) can lose undelivered in-memory outbox records. |
 | `GET` / `POST` | `/api/v1/cluster/geo/{policies,status}` | Superuser | Manage tenant geo-residency policies (`DELETE /api/v1/cluster/geo/policies/<tenant>`). Use `GET /api/v1/cluster/geo/status` to inspect counters and, with [WAN span replication](../operations/enterprise-security.md#configure-wan-span-replication) enabled, cross-region peer queues and RPO lag. |
 | `GET` / `POST` | `/api/v1/lake/{external-tables,query}` | Read (list, registered-table queries) / Superuser (register, drop, raw URIs) | Register, list, drop, and query Zero-ETL external Parquet and Apache Iceberg v2 lakehouse tables with partition/row-group pruning. Use `POST /api/v1/lake/query` for reads. |
-| `GET` | `/api/v1/replication/wal` | Admin | Async WAL shipping stream (`?from_lsn=0`) for follower nodes. |
-| `GET` / `POST` | `/api/v1/internal/shard/{export,export_scores,import,prune_traces}` | Admin (`export_scores`: superuser, or an admin role that no row-level security policy binds) | Internal live shard rebalancing endpoints used by the Coordinator. `export_scores` returns every live score in its lossless replication form and is not filtered by row-level security. |
+| `GET` | `/api/v1/replication/wal` | Superuser, or Admin without row-level security policies | Async WAL shipping stream (`?from_lsn=0`) for follower nodes. |
+| `GET` / `POST` | `/api/v1/internal/shard/{export,export_scores,import,prune_traces}` | Superuser, or Admin without row-level security policies | Internal live shard rebalancing endpoints used by the Coordinator. None of these routes are filtered by row-level security; `export_scores` returns every live score in its lossless replication form. |
 | `POST` | `/api/v1/internal/shard/route_fence` | Admin | Raise the shard's [routing fence](../operations/scale-out.md#rebalance) to `{"min_route_epoch": E, "wait_ms": W}`. Requests stamped with an older `x-trajectdb-topology-epoch`, other than known reads, are then refused with HTTP 409 and error class `stale_route`. Returns `min_route_epoch` and `drained`. Not supported on Multi-Raft replicas or on stateless or read-only stores (HTTP 501). |
 | `POST` | `/api/v1/internal/shuffle` | Any valid role (RLS) | Internal distributed Arrow IPC shuffle endpoint (`table_scan`, `entity_accumulators`, `trace_entity_lookup`). |
 | `POST` | `/api/v1/internal/dremel/query` | Cluster peer (`--raft-peer-token`) or loopback/mTLS Admin, with caller RLS | Internal read-only Coordinator-to-Shard Dremel leaf SQL endpoint used for cross-shard `*Merge` partial state reduction (`__MV_STATE_MERGE__`). Multi-host clusters must configure `--raft-peer-token` (`TRAJECTDB_RAFT_PEER_TOKEN`) on coordinators, shards, and readers; without a token, non-admin callers and unauthenticated non-loopback peers are refused with HTTP 403. Refused on external coordinator listeners. |

@@ -834,8 +834,8 @@ PYTHON
 | `SHOW CREATE [MATERIALIZED] VIEW <name>;` | Returns runnable `CREATE MATERIALIZED VIEW ...` DDL. |
 | `SHOW CREATE DICTIONARY <name>;` | Returns runnable `CREATE DICTIONARY ...` DDL. |
 | `DESCRIBE [TABLE] <name>;` (alias `DESC`) | Lists column name, ClickHouse type, nullability, default, codec, and comment — including online `BuiltinColumnExtension` columns on `spans` and `scores`. |
-| `SHOW PROCESSES;` (alias `SHOW PROCESSLIST;`) | Lists currently executing queries (`query_id`, user, elapsed time, SQL). |
-| `SHOW QUERIES [LIMIT N];` | Lists recent completed queries from the query log (default `LIMIT 25`, max `256`). |
+| `SHOW PROCESSES;` (alias `SHOW PROCESSLIST;`) | Lists currently executing queries (`query_id`, user, elapsed time, SQL). Requires a superuser or an unscoped admin role (not filtered by row-level security). |
+| `SHOW QUERIES [LIMIT N];` | Lists recent completed queries from the query log (default `LIMIT 25`, max `256`). Requires a superuser, an unscoped admin role, or an explicit `query_log` grant. |
 
 <!-- test -->
 ```sql

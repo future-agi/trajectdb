@@ -69,7 +69,17 @@ def privilege(method, path):
         return "SQL grants"
     if not path.startswith(("/api/", "/v1/")):
         return "Open"
-    if path == "/api/v1/internal/shard/export_scores":  # Unfiltered by row-level security.
+    if (
+        path.startswith(("/api/v1/admin/", "/api/v1/audit/"))
+        or path in (
+            "/api/v1/internal/shard/export",
+            "/api/v1/internal/shard/export_scores",
+            "/api/v1/internal/shard/import",
+            "/api/v1/internal/shard/prune_traces",
+            "/api/v1/replication/wal",
+            "/api/v1/stream",
+        )
+    ):  # Whole-store endpoints unfiltered by row-level security.
         return "Superuser, or Admin without row-level security policies"
     if path.startswith(SUPERUSER):
         return "Superuser"

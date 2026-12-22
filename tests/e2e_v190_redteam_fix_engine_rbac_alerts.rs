@@ -2594,8 +2594,10 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
     let (st, _) = http_json(&srv.addr, "GET", "/api/v1/branches", Some("key_mixed_admin"), None);
     assert_eq!(st, 200, "mixed_admin reading own ACC_A branches must succeed");
 
-    // `admin_two_custom` keeps existing non-alert Merkle/branch compatibility (`can_admin` with
-    // unresolvable `*`/`spans` policies falls through on non-alert callers).
+    // `admin_two_custom` (`bar='X'` and `foo='A'` on `spans`) is scoped to `bar=X;foo=A` on
+    // branch endpoints (refusing out-of-scope `PROJ_A`), while keeping existing non-alert Merkle
+    // compatibility (`can_admin` with unresolvable `*`/`spans` policies falls through on Merkle
+    // callers).
     let (st, _) = http_json(
         &srv.addr,
         "GET",
@@ -2607,13 +2609,24 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
     let (st, _) = http_json(
         &srv.addr,
         "GET",
-        "/api/v1/branches?tenant=PROJ_A",
+        "/api/v1/branches?tenant=X",
         Some("key_admin_two_custom"),
         None,
     );
     assert_eq!(
         st, 200,
-        "admin_two_custom GET /api/v1/branches?tenant=PROJ_A must preserve non-alert compat"
+        "admin_two_custom GET /api/v1/branches?tenant=X within its own policy scope must succeed"
+    );
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches?tenant=PROJ_A",
+        Some("key_admin_two_custom"),
+        None,
+    );
+    assert_eq!(
+        st, 403,
+        "admin_two_custom GET /api/v1/branches?tenant=PROJ_A outside bar=X;foo=A scope must return 403"
     );
     let (st, _) = http_json(
         &srv.addr,
@@ -2623,8 +2636,30 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
         Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
     );
     assert_eq!(
+        st, 403,
+        "admin_two_custom SHOW BRANCHES TENANT 'PROJ_A' outside bar=X;foo=A scope must return 403"
+    );
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/merkle/scan-pii",
+        Some("key_admin_two_custom"),
+        Some(r#"{"tenant_id":"PROJ_A","limit":5}"#),
+    );
+    assert_eq!(
         st, 200,
-        "admin_two_custom SHOW BRANCHES TENANT 'PROJ_A' must preserve non-alert compat"
+        "admin_two_custom POST /api/v1/merkle/scan-pii must preserve non-alert Merkle compat"
+    );
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_admin_two_custom"),
+        Some(r#"{"query":"SCAN MERKLE_PII TENANT 'PROJ_A' LIMIT 5"}"#),
+    );
+    assert_eq!(
+        st, 200,
+        "admin_two_custom SQL SCAN MERKLE_PII TENANT 'PROJ_A' must preserve non-alert Merkle compat"
     );
 
     let (st, _) = http_json(
