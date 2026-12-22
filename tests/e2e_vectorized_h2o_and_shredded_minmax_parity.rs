@@ -13,14 +13,16 @@
 //!    multi-column/payload/residual path, deterministic tie-breaking across repeated runs, and clean
 //!    generic fallback when outer `WHERE` contains a subquery).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trajectdb::codec::json::JsonValue;
-use trajectdb::engine::{DbConfig, TrajectDb};
-use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::engine::{AuthenticatedPrincipal, DbConfig, TrajectDb};
+use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::query::executor::{vectorized_perf_path_hits, with_replicated_apply_legacy_for_test};
+use trajectdb::security::RoleDef;
 
 static TEST_CTR: AtomicU64 = AtomicU64::new(1);
 
@@ -103,9 +105,10 @@ fn test_shredded_numeric_attr_minmax_fast_and_mixed_parity() {
     let models = ["gpt-4o", "claude-3", "gemini-2", "empty-attr"];
     let big_base: i64 = 9_007_199_254_740_993; // 2^53 + 1
 
-    // Segment 0: strictly numeric Floats & Ints + mixed attribute (Ints here).
+    // Segment 0: 800 rows (600 non-null >= 512 shredding threshold) of strictly numeric Floats &
+    // Ints + mixed attribute (Ints here).
     let mut seg0 = Vec::new();
-    for i in 0..400usize {
+    for i in 0..800usize {
         let m = models[i % models.len()];
         let ts = 1_700_000_000_000_000_000u64 + (i as u64) * 1_000_000;
         let mut sp = Span {
@@ -138,9 +141,10 @@ fn test_shredded_numeric_attr_minmax_fast_and_mixed_parity() {
     db.ingest_spans(seg0).unwrap();
     db.flush().unwrap();
 
-    // Segment 1: strictly numeric Floats (including NaN in `nan_f`) & Ints + String in `mixed_v`.
+    // Segment 1: 800 rows (600 non-null >= 512) of strictly numeric Floats (including NaN in
+    // `nan_f`) & Ints + String in `mixed_v`.
     let mut seg1 = Vec::new();
-    for i in 400..800usize {
+    for i in 800..1600usize {
         let m = models[i % models.len()];
         let ts = 1_700_000_000_000_000_000u64 + (i as u64) * 1_000_000;
         let mut sp = Span {
@@ -165,14 +169,14 @@ fn test_shredded_numeric_attr_minmax_fast_and_mixed_parity() {
                 .insert("score_f".into(), JsonValue::Float(fval));
             sp.attributes
                 .insert("score_i".into(), JsonValue::Int(big_base + (i as i64) * 5));
-            if i == 401 {
+            if i == 801 {
                 sp.attributes
                     .insert("mixed_v".into(), JsonValue::String("zzz".into()));
             } else {
                 sp.attributes
                     .insert("mixed_v".into(), JsonValue::Float((i % 30) as f64 + 0.5));
             }
-            let nv = if i == 404 { f64::NAN } else { (i as f64) - 400.0 };
+            let nv = if i == 804 { f64::NAN } else { (i as f64) - 800.0 };
             sp.attributes.insert("nan_f".into(), JsonValue::Float(nv));
         }
         seg1.push(sp);
@@ -180,9 +184,10 @@ fn test_shredded_numeric_attr_minmax_fast_and_mixed_parity() {
     db.ingest_spans(seg1).unwrap();
     db.flush().unwrap();
 
-    // Memtable rows to verify segment + memtable merge parity.
+    // Memtable rows to verify segment + memtable merge parity (including live in-memory `NaN`
+    // that is never JSON-stringified, so CTE and vectorized paths both observe exact `NaN`).
     let mut mem = Vec::new();
-    for i in 800..820usize {
+    for i in 1600..1620usize {
         let m = models[i % models.len()];
         let ts = 1_700_000_000_000_000_000u64 + (i as u64) * 1_000_000;
         let mut sp = Span {
@@ -204,45 +209,58 @@ fn test_shredded_numeric_attr_minmax_fast_and_mixed_parity() {
                 .insert("score_i".into(), JsonValue::Int(-(i as i64)));
             sp.attributes
                 .insert("mixed_v".into(), JsonValue::Int(-10));
+            let mem_nv = if i == 1604 { f64::NAN } else { (i as f64) - 1600.0 };
+            sp.attributes
+                .insert("mem_nan_f".into(), JsonValue::Float(mem_nv));
         }
         mem.push(sp);
     }
     db.ingest_spans(mem).unwrap();
 
+    // Note: generic CTE queries over flushed segments read JSON-decoded attributes (RFC 8259
+    // encodes non-finite floats as `null`), whereas `nan_f` in flushed `SA02` preserves IEEE-754
+    // `NaN` (verified below directly against the canonical row-by-row vectorized legacy path!).
     let queries = [
         (
-            "ungrouped_all_attrs",
+            "ungrouped_strict_numeric_attrs",
             "SELECT COUNT(*), SUM(cost_usd), MIN(attributes.score_f), MAX(attributes.score_f), \
              SUM(attributes.score_f), AVG(attributes.score_f), \
              MIN(attributes.score_i), MAX(attributes.score_i), \
-             MIN(attributes.mixed_v), MAX(attributes.mixed_v), \
-             MIN(attributes.nan_f), MAX(attributes.nan_f) FROM spans",
-            "WITH s AS (SELECT * FROM spans) \
-             SELECT COUNT(*), SUM(cost_usd), MIN(attributes.score_f), MAX(attributes.score_f), \
-             SUM(attributes.score_f), AVG(attributes.score_f), \
-             MIN(attributes.score_i), MAX(attributes.score_i), \
-             MIN(attributes.mixed_v), MAX(attributes.mixed_v), \
-             MIN(attributes.nan_f), MAX(attributes.nan_f) FROM s",
+             MIN(attributes.mem_nan_f), MAX(attributes.mem_nan_f) FROM spans",
+            "WITH s AS (SELECT cost_usd, attributes.score_f AS score_f, \
+             attributes.score_i AS score_i, attributes.mem_nan_f AS mem_nan_f FROM spans) \
+             SELECT COUNT(*), SUM(cost_usd), MIN(score_f), MAX(score_f), \
+             SUM(score_f), AVG(score_f), \
+             MIN(score_i), MAX(score_i), \
+             MIN(mem_nan_f), MAX(mem_nan_f) FROM s",
+        ),
+        (
+            "ungrouped_mixed_type_attrs",
+            "SELECT COUNT(*), MIN(attributes.mixed_v), MAX(attributes.mixed_v) FROM spans",
+            "WITH s AS (SELECT attributes.mixed_v AS mixed_v FROM spans) \
+             SELECT COUNT(*), MIN(mixed_v), MAX(mixed_v) FROM s",
         ),
         (
             "ungrouped_filtered",
             "SELECT COUNT(*), MIN(attributes.score_f), MAX(attributes.score_f), \
              MIN(attributes.score_i), MAX(attributes.score_i) \
              FROM spans WHERE status = 'ERROR'",
-            "WITH s AS (SELECT * FROM spans WHERE status = 'ERROR') \
-             SELECT COUNT(*), MIN(attributes.score_f), MAX(attributes.score_f), \
-             MIN(attributes.score_i), MAX(attributes.score_i) FROM s",
+            "WITH s AS (SELECT attributes.score_f AS score_f, attributes.score_i AS score_i \
+             FROM spans WHERE status = 'ERROR') \
+             SELECT COUNT(*), MIN(score_f), MAX(score_f), \
+             MIN(score_i), MAX(score_i) FROM s",
         ),
         (
             "grouped_model_strict_numeric_soa",
             "SELECT model, COUNT(*), SUM(cost_usd), MIN(attributes.score_f), MAX(attributes.score_f), \
              MIN(attributes.score_i), MAX(attributes.score_i), \
-             MIN(attributes.nan_f), MAX(attributes.nan_f) \
+             MIN(attributes.mem_nan_f), MAX(attributes.mem_nan_f) \
              FROM spans GROUP BY model ORDER BY model",
-            "WITH s AS (SELECT * FROM spans) \
-             SELECT model, COUNT(*), SUM(cost_usd), MIN(attributes.score_f), MAX(attributes.score_f), \
-             MIN(attributes.score_i), MAX(attributes.score_i), \
-             MIN(attributes.nan_f), MAX(attributes.nan_f) \
+            "WITH s AS (SELECT model, cost_usd, attributes.score_f AS score_f, \
+             attributes.score_i AS score_i, attributes.mem_nan_f AS mem_nan_f FROM spans) \
+             SELECT model, COUNT(*), SUM(cost_usd), MIN(score_f), MAX(score_f), \
+             MIN(score_i), MAX(score_i), \
+             MIN(mem_nan_f), MAX(mem_nan_f) \
              FROM s GROUP BY model ORDER BY model",
         ),
         (
@@ -250,30 +268,109 @@ fn test_shredded_numeric_attr_minmax_fast_and_mixed_parity() {
             "SELECT model, COUNT(*), MIN(attributes.score_f), MAX(attributes.score_f), \
              MIN(attributes.score_i), MAX(attributes.score_i) \
              FROM spans WHERE status = 'OK' GROUP BY model ORDER BY model",
-            "WITH s AS (SELECT * FROM spans WHERE status = 'OK') \
-             SELECT model, COUNT(*), MIN(attributes.score_f), MAX(attributes.score_f), \
-             MIN(attributes.score_i), MAX(attributes.score_i) \
+            "WITH s AS (SELECT model, attributes.score_f AS score_f, \
+             attributes.score_i AS score_i FROM spans WHERE status = 'OK') \
+             SELECT model, COUNT(*), MIN(score_f), MAX(score_f), \
+             MIN(score_i), MAX(score_i) \
              FROM s GROUP BY model ORDER BY model",
         ),
         (
             "grouped_model_mixed_type",
             "SELECT model, MIN(attributes.mixed_v), MAX(attributes.mixed_v) \
              FROM spans GROUP BY model ORDER BY model",
-            "WITH s AS (SELECT * FROM spans) \
-             SELECT model, MIN(attributes.mixed_v), MAX(attributes.mixed_v) \
+            "WITH s AS (SELECT model, attributes.mixed_v AS mixed_v FROM spans) \
+             SELECT model, MIN(mixed_v), MAX(mixed_v) \
              FROM s GROUP BY model ORDER BY model",
         ),
     ];
 
     for (label, fast_sql, generic_sql) in queries {
+        let before = vectorized_perf_path_hits();
         let fast_res = db.query(fast_sql).unwrap();
+        let after = vectorized_perf_path_hits();
         let gen_res = db.query(generic_sql).unwrap();
         assert!(
             fast_res.segments_scanned >= 2,
             "{label}: expected vectorized span scan across flushed segments, got {}",
             fast_res.segments_scanned
         );
+        if label.starts_with("ungrouped_") && !label.contains("mixed") {
+            assert!(
+                after.span_attr_simd_hits > before.span_attr_simd_hits,
+                "{label}: expected ungrouped shredded attribute SIMD path to engage"
+            );
+        } else if label.starts_with("grouped_model_") && !label.contains("mixed") {
+            assert!(
+                after.span_attr_soa_hits > before.span_attr_soa_hits,
+                "{label}: expected grouped strictly numeric shredded attribute SoA path to engage"
+            );
+        }
         assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
+    }
+
+    // Flushed `SA02` IEEE-754 `NaN` parity (both ungrouped SIMD and grouped Dict SoA) AND
+    // replicated-apply legacy gate: fast path MUST match canonical row-by-row vectorized legacy
+    // path bit-for-bit on `nan_f`, and replicated-apply mode MUST stand down SIMD/SoA!
+    let sa02_nan_queries = [
+        (
+            "ungrouped_sa02_nan_simd_vs_legacy",
+            "SELECT COUNT(*), MIN(attributes.nan_f), MAX(attributes.nan_f), \
+             MIN(attributes.score_f), MAX(attributes.score_f) FROM spans",
+            true,
+        ),
+        (
+            "grouped_sa02_nan_soa_vs_legacy",
+            "SELECT model, COUNT(*), MIN(attributes.nan_f), MAX(attributes.nan_f), \
+             MIN(attributes.score_f), MAX(attributes.score_f) \
+             FROM spans GROUP BY model ORDER BY model",
+            false,
+        ),
+    ];
+    for (label, sql, expect_simd) in sa02_nan_queries {
+        let b_fast = vectorized_perf_path_hits();
+        let fast_res = db.query(sql).unwrap();
+        let a_fast = vectorized_perf_path_hits();
+        if expect_simd {
+            assert!(a_fast.span_attr_simd_hits > b_fast.span_attr_simd_hits, "{label}");
+        } else {
+            assert!(a_fast.span_attr_soa_hits > b_fast.span_attr_soa_hits, "{label}");
+        }
+
+        let b_leg = vectorized_perf_path_hits();
+        let legacy_res = with_replicated_apply_legacy_for_test(true, || db.query(sql).unwrap());
+        let a_leg = vectorized_perf_path_hits();
+        assert_eq!(
+            a_leg.span_attr_simd_hits, b_leg.span_attr_simd_hits,
+            "{label}: shredded attribute SIMD path must not engage in replicated-apply mode"
+        );
+        assert_eq!(
+            a_leg.span_attr_soa_hits, b_leg.span_attr_soa_hits,
+            "{label}: shredded attribute SoA path must not engage in replicated-apply mode"
+        );
+        assert_rows_parity(&fast_res.rows, &legacy_res.rows, 1e-9, label);
+    }
+
+    // Replicated-apply legacy gate parity against generic CTE for finite/memtable queries.
+    for (label, fast_sql, generic_sql) in [queries[0], queries[3]] {
+        let before = vectorized_perf_path_hits();
+        let legacy_res =
+            with_replicated_apply_legacy_for_test(true, || db.query(fast_sql).unwrap());
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.span_attr_simd_hits, before.span_attr_simd_hits,
+            "{label}: shredded attribute SIMD path must not engage in replicated-apply mode"
+        );
+        assert_eq!(
+            after.span_attr_soa_hits, before.span_attr_soa_hits,
+            "{label}: shredded attribute SoA path must not engage in replicated-apply mode"
+        );
+        let gen_res = db.query(generic_sql).unwrap();
+        assert_rows_parity(
+            &legacy_res.rows,
+            &gen_res.rows,
+            1e-9,
+            &format!("{label}_replicated_apply_fallback"),
+        );
     }
 }
 
@@ -369,13 +466,20 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
     ];
 
     for (label, fast_sql, gen_sql) in queries {
+        let before = vectorized_perf_path_hits();
         let fast_res = db.query(fast_sql).unwrap();
+        let after = vectorized_perf_path_hits();
         let gen_res = db.query(gen_sql).unwrap();
-        // Fast path (`try_custom_table_fast_agg`) returns `segments_scanned == 1`, whereas the
-        // generic row path reports `segments_scanned == 0` (confirming the vectorized path ran).
+        // Fast path (`try_custom_table_fast_agg`) returns `segments_scanned == 1` and increments
+        // `ct_fast_stats_hits`, whereas the CTE query runs on the generic row path.
         assert_eq!(
             fast_res.segments_scanned, 1,
             "{label}: expected try_custom_table_fast_agg to engage"
+        );
+        assert_eq!(
+            after.ct_fast_stats_hits,
+            before.ct_fast_stats_hits + 1,
+            "{label}: expected vectorized MEDIAN/STDDEV/CORR fast-agg path to engage"
         );
         assert_eq!(
             gen_res.segments_scanned, 0,
@@ -383,6 +487,18 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
         );
         assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
     }
+
+    // Replicated-apply legacy gate: MEDIAN/STDDEV/CORR fast-agg must fall back cleanly.
+    let before = vectorized_perf_path_hits();
+    let legacy_res =
+        with_replicated_apply_legacy_for_test(true, || db.query(queries[0].1).unwrap());
+    let after = vectorized_perf_path_hits();
+    assert_eq!(
+        after.ct_fast_stats_hits, before.ct_fast_stats_hits,
+        "ct_fast_stats must not engage during replicated apply"
+    );
+    let gen_res = db.query(queries[0].2).unwrap();
+    assert_rows_parity(&legacy_res.rows, &gen_res.rows, 1e-9, "g6_legacy_fallback");
 }
 
 #[test]
@@ -393,8 +509,10 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
     let db = TrajectDb::open(cfg).unwrap();
 
     db.query(
-        "CREATE TABLE jx (id2 Int64, id5 String, grp String, v1 Float64, iv1 Int64, big_i Int64) \
-         ENGINE = MergeTree() ORDER BY tuple()",
+        "CREATE TABLE jx (\
+            id2 Int64, id5 String, grp String, v1 Float64, iv1 Int64, big_i Int64, \
+            t0 Int64, t1 Int64, ovf Int64\
+         ) ENGINE = MergeTree() ORDER BY tuple()",
     )
     .unwrap();
     db.query(
@@ -412,8 +530,10 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
     .unwrap();
 
     // Populate `jx` across 4 flushed `.ctseg` segments + live memtable, including unmatched keys,
-    // NULL keys, and >2^53 integers for exact Int64 arithmetic parity.
+    // NULL keys, >2^53 integers, nanosecond timestamps, and i64::MAX values for exact per-node
+    // wrapping Int64-before-Float promotion parity.
     let big_base: i64 = 9_007_199_254_740_993; // 2^53 + 1
+    let ts_base: i64 = 1_700_000_000_000_000_000;
     for seg in 0..5usize {
         let mut vals = Vec::new();
         for i in 0..120usize {
@@ -422,16 +542,23 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
             let v1 = (r as f64) * 0.5 + 1.0;
             let iv1 = (r as i64) * 3;
             let big_i = if r < 4 { big_base + (r as i64) } else { r as i64 };
+            let t0 = ts_base + (r as i64) * 10_000;
+            let t1 = t0 + 1_234 + (r as i64 % 7);
+            let ovf = if r % 11 == 0 { i64::MAX } else { (r % 5) as i64 + 1 };
             if r % 19 == 0 {
-                vals.push(format!("(NULL, NULL, '{grp}', {v1}, {iv1}, {big_i})"));
+                vals.push(format!(
+                    "(NULL, NULL, '{grp}', {v1}, {iv1}, {big_i}, {t0}, {t1}, {ovf})"
+                ));
             } else {
                 // Keys 1..=60 where jmedium only has 1..=40 -> 1/3 unmatched!
                 let k = (r % 60) as i64 + 1;
-                vals.push(format!("({k}, 'k{k}', '{grp}', {v1}, {iv1}, {big_i})"));
+                vals.push(format!(
+                    "({k}, 'k{k}', '{grp}', {v1}, {iv1}, {big_i}, {t0}, {t1}, {ovf})"
+                ));
             }
         }
         db.query(&format!(
-            "INSERT INTO jx (id2, id5, grp, v1, iv1, big_i) VALUES {}",
+            "INSERT INTO jx (id2, id5, grp, v1, iv1, big_i, t0, t1, ovf) VALUES {}",
             vals.join(",")
         ))
         .unwrap();
@@ -545,21 +672,56 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
              SELECT COUNT(*) AS cnt, COUNT(r.v2) AS rcnt, SUM(x.v1) AS sv1, SUM(r.v2) AS sv2 \
              FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 AND r.v2 > 50.0",
         ),
+        (
+            "left_join_mixed_int_float_exact_subtrees",
+            "SELECT SUM((x.big_i + 1) / 1) AS s_big, \
+                    SUM((x.t1 - x.t0) / 1000.0) AS s_ts_us, \
+                    SUM(x.v1 + x.ovf * x.ovf) AS s_ovf \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT SUM((x.big_i + 1) / 1) AS s_big, \
+                    SUM((x.t1 - x.t0) / 1000.0) AS s_ts_us, \
+                    SUM(x.v1 + x.ovf * x.ovf) AS s_ovf \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2",
+        ),
+        (
+            "left_join_same_named_cols_order_by_right_qualified",
+            "SELECT x.id5, r.id5, COUNT(*) AS cnt \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+             GROUP BY x.id5, r.id5 ORDER BY r.id5 DESC, x.id5 ASC",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT x.id5, r.id5, COUNT(*) AS cnt \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
+             GROUP BY x.id5, r.id5 ORDER BY r.id5 DESC, x.id5 ASC",
+        ),
     ];
 
     for (label, fast_sql, gen_sql) in fast_queries {
+        let before = vectorized_perf_path_hits();
         let fast_res = db.query(fast_sql).unwrap();
+        let after = vectorized_perf_path_hits();
         let gen_res = db.query(gen_sql).unwrap();
         assert_eq!(
             fast_res.segments_scanned, 2,
             "{label}: expected try_execute_vectorized_ctseg_left_join_agg to engage"
         );
-        assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
+        assert_eq!(
+            after.ct_left_join_agg_hits,
+            before.ct_left_join_agg_hits + 1,
+            "{label}: expected try_execute_vectorized_ctseg_left_join_agg counter to increment"
+        );
+        // Use exact bit/ULP tolerance for `s_big` / `s_ts_us` / `s_ovf` mixed Int/Float parity.
+        let tol = if label == "left_join_mixed_int_float_exact_subtrees" {
+            1e-12
+        } else {
+            1e-9
+        };
+        assert_rows_parity(&fast_res.rows, &gen_res.rows, tol, label);
     }
 
-    // Pure integer expressions inside `SUM(...)` must preserve exact `JsonValue::Int` type and
-    // low-bit precision above 2^53 (routing cleanly to the generic `eval_arithmetic` path).
-    let int_expr_queries = [
+    // Pure integer expressions inside `SUM(...)` and unprojected qualified `ORDER BY r.id5` must
+    // bail cleanly out of the fast path to generic SQL with exact type/order parity.
+    let fallback_queries = [
         (
             "left_join_sum_int_add_expr_exact_int",
             "SELECT SUM(x.iv1 + r.iv2), SUM(x.big_i + r.iv2), SUM(x.iv1 * 2) \
@@ -574,9 +736,25 @@ fn test_custom_table_vectorized_left_join_agg_parity() {
             "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
              SELECT AVG(x.iv1 + r.iv2) FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2",
         ),
+        (
+            "left_join_order_by_unprojected_right_col_same_name",
+            "SELECT x.id5, COUNT(*) AS cnt \
+             FROM jx AS x LEFT JOIN jmedium AS r ON x.id2 = r.id2 \
+             GROUP BY x.id5, r.id5 ORDER BY r.id5 DESC, x.id5 ASC",
+            "WITH lx AS (SELECT * FROM jx), lr AS (SELECT * FROM jmedium) \
+             SELECT x.id5, COUNT(*) AS cnt \
+             FROM lx AS x LEFT JOIN lr AS r ON x.id2 = r.id2 \
+             GROUP BY x.id5, r.id5 ORDER BY r.id5 DESC, x.id5 ASC",
+        ),
     ];
-    for (label, sql, gen_sql) in int_expr_queries {
+    for (label, sql, gen_sql) in fallback_queries {
+        let before = vectorized_perf_path_hits();
         let res = db.query(sql).unwrap();
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_left_join_agg_hits, before.ct_left_join_agg_hits,
+            "{label}: expected fallback to generic path"
+        );
         let gen_res = db.query(gen_sql).unwrap();
         assert_rows_parity(&res.rows, &gen_res.rows, 1e-9, label);
         if label.contains("sum_int") {
@@ -628,7 +806,9 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
                 // Deliberate ties across segments with distinct `tag` payload values
                 format!("{:.3}", ((r * 23) % 25) as f64 * 0.5 - 5.0)
             };
-            let tag = format!("seg{seg}_r{r:04}");
+            // Deliberately reverse-sorted payload tags (`z9999` down to `z9000`) so any
+            // lexicographical payload tie-break disagrees with generic stable scan-order `sort_by`!
+            let tag = format!("z{:04}_seg{seg}_r{r:04}", 9999 - r);
             vals.push(format!("('{id1}', {id4}, {id6_s}, {v1}, {v3_s}, '{tag}')"));
         }
         if seg == 0 {
@@ -726,11 +906,18 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
     ];
 
     for (label, fast_sql, gen_sql, max_per_part) in fast_queries {
+        let before = vectorized_perf_path_hits();
         let fast_res = db.query(fast_sql).unwrap();
+        let after = vectorized_perf_path_hits();
         let gen_res = db.query(gen_sql).unwrap();
         assert_eq!(
             fast_res.segments_scanned, 1,
             "{label}: expected try_execute_vectorized_ctseg_row_number_topk to engage"
+        );
+        assert_eq!(
+            after.ct_row_number_topk_hits,
+            before.ct_row_number_topk_hits + 1,
+            "{label}: expected ct_row_number_topk_hits to increment"
         );
         assert_rows_parity(&fast_res.rows, &gen_res.rows, 1e-9, label);
         // Verify no partition key was ever duplicated across tiles (> max_per_part rows).
@@ -748,22 +935,29 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
         }
     }
 
-    // Tier 2 deterministic tie-breaking with tied `ORDER BY v3 DESC` keys and distinct `tag`
-    // payloads: repeated runs must return identical rows and payload tags!
-    let tied_sql = "SELECT id6, v3, tag, rn FROM \
+    // Tier 2 scan-order tie-breaking with tied `ORDER BY v3 DESC` keys and reverse-sorted `tag`
+    // payloads: MUST match the generic CTE stable `sort_by` path identically across repeated runs!
+    let tied_fast_sql = "SELECT id6, v3, tag, rn FROM \
         (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
          FROM h2o_rn WHERE v3 IS NOT NULL) t \
         WHERE rn <= 2 ORDER BY id6, rn";
-    let baseline = db.query(tied_sql).unwrap();
-    assert_eq!(baseline.segments_scanned, 1);
+    let tied_gen_sql = "WITH base AS (SELECT * FROM h2o_rn) \
+        SELECT id6, v3, tag, rn FROM \
+        (SELECT id6, v3, tag, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+         FROM base WHERE v3 IS NOT NULL) t \
+        WHERE rn <= 2 ORDER BY id6, rn";
+    let tied_gen = db.query(tied_gen_sql).unwrap();
     for run in 0..5 {
-        let cur = db.query(tied_sql).unwrap();
+        let before = vectorized_perf_path_hits();
+        let cur = db.query(tied_fast_sql).unwrap();
+        let after = vectorized_perf_path_hits();
         assert_eq!(cur.segments_scanned, 1);
+        assert_eq!(after.ct_row_number_topk_hits, before.ct_row_number_topk_hits + 1);
         assert_rows_parity(
             &cur.rows,
-            &baseline.rows,
+            &tied_gen.rows,
             1e-9,
-            &format!("tier2_tied_deterministic_run_{run}"),
+            &format!("tier2_tied_scan_order_parity_run_{run}"),
         );
     }
 
@@ -800,8 +994,116 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
         ),
     ];
     for (label, sql, gen_sql) in subq_queries {
+        let before = vectorized_perf_path_hits();
         let res = db.query(sql).unwrap();
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_row_number_topk_hits, before.ct_row_number_topk_hits,
+            "{label}: subquery residual must bail to generic path"
+        );
         let gen_res = db.query(gen_sql).unwrap();
+        assert_rows_parity(&res.rows, &gen_res.rows, 1e-9, label);
+    }
+
+    // Outer `WHERE` with session/server metadata functions (`currentUser()`, `currentDatabase()`,
+    // `version()`) under non-default database & actor context must bail cleanly to generic SQL
+    // so session `EvalContext` values are honored!
+    db.query("CREATE DATABASE IF NOT EXISTS analytics_db")
+        .unwrap();
+    db.query(
+        "CREATE TABLE analytics_db.rn_ctx (id6 Int64, v3 Float64) \
+         ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query("INSERT INTO analytics_db.rn_ctx (id6, v3) VALUES (1, 10.0), (1, 20.0), (1, 5.0), (2, 8.0)")
+        .unwrap();
+    db.custom_tables().flush_all().unwrap();
+    db.create_role(RoleDef {
+        role_name: "rn_analyst".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from([
+            "h2o_rn".to_string(),
+            "rn_ctx".to_string(),
+            "analytics_db.rn_ctx".to_string(),
+        ]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    let principal = AuthenticatedPrincipal {
+        actor: "alice@example.com".into(),
+        resolved_role: Some("rn_analyst".into()),
+        is_admin: false,
+        is_superuser: false,
+        can_write: false,
+        tenant_scopes: vec!["acme".into()],
+        unscoped_single_tenant: false,
+        auth_method: "api_key",
+        forwarding_credential: None,
+    };
+    let meta_queries = [
+        (
+            "topk_residual_currentUser",
+            "SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM rn_ctx) t \
+             WHERE rn <= 2 AND currentUser() = 'alice@example.com' \
+             ORDER BY id6, v3 DESC",
+            "WITH base AS (SELECT * FROM rn_ctx) \
+             SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base) t \
+             WHERE rn <= 2 AND currentUser() = 'alice@example.com' \
+             ORDER BY id6, v3 DESC",
+        ),
+        (
+            "topk_residual_currentDatabase",
+            "SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM rn_ctx) t \
+             WHERE rn <= 2 AND currentDatabase() = 'analytics_db' \
+             ORDER BY id6, v3 DESC",
+            "WITH base AS (SELECT * FROM rn_ctx) \
+             SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base) t \
+             WHERE rn <= 2 AND currentDatabase() = 'analytics_db' \
+             ORDER BY id6, v3 DESC",
+        ),
+        (
+            "topk_residual_version",
+            "SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM rn_ctx) t \
+             WHERE rn <= 2 AND version() = '24.8.1.1' \
+             ORDER BY id6, v3 DESC",
+            "WITH base AS (SELECT * FROM rn_ctx) \
+             SELECT id6, v3 FROM \
+             (SELECT id6, v3, ROW_NUMBER() OVER (PARTITION BY id6 ORDER BY v3 DESC) AS rn \
+              FROM base) t \
+             WHERE rn <= 2 AND version() = '24.8.1.1' \
+             ORDER BY id6, v3 DESC",
+        ),
+    ];
+    for (label, sql, gen_sql) in meta_queries {
+        let before = vectorized_perf_path_hits();
+        let res = db
+            .execute_sql_with_database_and_role(sql, Some("analytics_db"), &principal)
+            .unwrap();
+        let after = vectorized_perf_path_hits();
+        assert_eq!(
+            after.ct_row_number_topk_hits, before.ct_row_number_topk_hits,
+            "{label}: session/meta residual must bail cleanly to generic path"
+        );
+        assert!(
+            !res.rows.is_empty(),
+            "{label}: expected non-empty rows honoring active session context"
+        );
+        let gen_res = db
+            .execute_sql_with_database_and_role(gen_sql, Some("analytics_db"), &principal)
+            .unwrap();
         assert_rows_parity(&res.rows, &gen_res.rows, 1e-9, label);
     }
 }

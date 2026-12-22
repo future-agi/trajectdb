@@ -61901,6 +61901,17 @@ fn try_custom_table_fast_agg(
         rows.truncate(lim);
     }
 
+    if fast_aggs.iter().any(|a| {
+        matches!(
+            a,
+            CustomFastAgg::MedianCol(_)
+                | CustomFastAgg::StddevCol { .. }
+                | CustomFastAgg::CorrCol { .. }
+        )
+    }) {
+        TL_CT_FAST_STATS_HITS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
     Ok(Some(QueryResult {
         columns: out_names,
         rows,
@@ -78084,6 +78095,52 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
 /// - Unmatched left rows (no matching right key, `NULL` left key, empty right table, or failed
 ///   `ON` residuals) emit one NULL-padded row (`right = None`).
 /// - Post-join `WHERE` predicates apply after NULL-padding, matching SQL `LEFT JOIN` semantics.
+/// Thread-local engagement counters for vectorized execution paths (used by integration parity
+/// tests to verify non-vacuous execution and replicated-apply fallback without cross-test races).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VectorizedPerfPathHits {
+    pub span_attr_simd_hits: u64,
+    pub span_attr_soa_hits: u64,
+    pub ct_fast_stats_hits: u64,
+    pub ct_left_join_agg_hits: u64,
+    pub ct_row_number_topk_hits: u64,
+}
+
+thread_local! {
+    static TL_SPAN_ATTR_SIMD_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TL_SPAN_ATTR_SOA_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TL_CT_FAST_STATS_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TL_CT_LEFT_JOIN_AGG_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TL_CT_ROW_NUMBER_TOPK_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn record_span_attr_perf_hits(simd_hits: u64, soa_hits: u64) {
+    if simd_hits > 0 {
+        TL_SPAN_ATTR_SIMD_HITS.with(|c| c.set(c.get().saturating_add(simd_hits)));
+    }
+    if soa_hits > 0 {
+        TL_SPAN_ATTR_SOA_HITS.with(|c| c.set(c.get().saturating_add(soa_hits)));
+    }
+}
+
+#[doc(hidden)]
+pub fn vectorized_perf_path_hits() -> VectorizedPerfPathHits {
+    VectorizedPerfPathHits {
+        span_attr_simd_hits: TL_SPAN_ATTR_SIMD_HITS.with(std::cell::Cell::get),
+        span_attr_soa_hits: TL_SPAN_ATTR_SOA_HITS.with(std::cell::Cell::get),
+        ct_fast_stats_hits: TL_CT_FAST_STATS_HITS.with(std::cell::Cell::get),
+        ct_left_join_agg_hits: TL_CT_LEFT_JOIN_AGG_HITS.with(std::cell::Cell::get),
+        ct_row_number_topk_hits: TL_CT_ROW_NUMBER_TOPK_HITS.with(std::cell::Cell::get),
+    }
+}
+
+#[doc(hidden)]
+pub fn with_replicated_apply_legacy_for_test<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, f)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_execute_vectorized_ctseg_left_join_agg(
     db: &TrajectDb,
@@ -78404,12 +78461,29 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         walk(expr, &resolve_col, &mut m).then_some(m)
     };
 
-    // Minimal 2-table expression compiler supporting `right_row: Option<usize>` (NULL-padding!).
+    // Minimal 2-table expression compiler supporting `right_row: Option<usize>` (NULL-padding!)
+    // with exact per-node Int64/Float64 typing matching `eval_expr` + `eval_arithmetic` bit-for-bit.
+    #[derive(Clone, Copy)]
+    enum LjVal {
+        Int(i64),
+        Float(f64),
+    }
+    impl LjVal {
+        #[inline(always)]
+        fn as_f64(self) -> f64 {
+            match self {
+                Self::Int(i) => i as f64,
+                Self::Float(f) => f,
+            }
+        }
+    }
     #[derive(Clone)]
     enum LjNumExpr {
-        Const(f64),
+        ConstInt(i64),
+        ConstFloat(f64),
         Null,
-        Col(VjColRef),
+        ColInt(VjColRef),
+        ColFloat(VjColRef),
         Neg(Box<LjNumExpr>),
         Add(Box<LjNumExpr>, Box<LjNumExpr>),
         Sub(Box<LjNumExpr>, Box<LjNumExpr>),
@@ -78441,6 +78515,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     /// Compile a numeric arithmetic expression, returning `(expr, is_float_expr)`.
     /// Pure integer expressions (`is_float_expr == false`) route back to the generic row path so
     /// `SUM`/`AVG` preserve exact wrapping Int64 arithmetic and `JsonValue::Int` output types.
+    /// Mixed integer/float expressions evaluate every integer subtree in wrapping `i64` before
+    /// promoting at float or division operations, matching `eval_arithmetic` bit-for-bit.
     fn compile_lj_num(
         e: &Expr,
         resolve_col: LjResolveColFn<'_>,
@@ -78448,14 +78524,18 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     ) -> Option<(LjNumExpr, bool)> {
         match e {
             Expr::Literal(Literal::Null) => Some((LjNumExpr::Null, false)),
-            Expr::Literal(Literal::Int(i)) => Some((LjNumExpr::Const(*i as f64), false)),
-            Expr::Literal(Literal::Float(f)) => Some((LjNumExpr::Const(*f), true)),
+            Expr::Literal(Literal::Int(i)) => Some((LjNumExpr::ConstInt(*i), false)),
+            Expr::Literal(Literal::Float(f)) => Some((LjNumExpr::ConstFloat(*f), true)),
             Expr::Column(c) => {
                 let (ri, cn, kind) = resolve_col(c)?;
-                if kind != 1 && kind != 2 {
-                    return None;
+                let col_ref = add_col(ri, &cn, kind);
+                if kind == 1 {
+                    Some((LjNumExpr::ColInt(col_ref), false))
+                } else if kind == 2 {
+                    Some((LjNumExpr::ColFloat(col_ref), true))
+                } else {
+                    None
                 }
-                Some((LjNumExpr::Col(add_col(ri, &cn, kind)), kind == 2))
             }
             Expr::UnaryNeg(inner) => {
                 let (ne, is_f) = compile_lj_num(inner, resolve_col, add_col)?;
@@ -78581,6 +78661,93 @@ fn try_execute_vectorized_ctseg_left_join_agg(
 
     impl LjNumExpr {
         #[inline(always)]
+        fn eval_val(
+            &self,
+            tile: &CtJoinTileBatch<'_>,
+            lr: usize,
+            rtbl: &CtTypedColumnarTable,
+            rr: Option<usize>,
+        ) -> Option<LjVal> {
+            match self {
+                Self::ConstInt(i) => Some(LjVal::Int(*i)),
+                Self::ConstFloat(c) => Some(LjVal::Float(*c)),
+                Self::Null => None,
+                Self::ColInt(cr) => {
+                    let v = if cr.rel == 0 {
+                        tile.cols[cr.col].i64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[cr.col].int_at(dr))
+                    };
+                    v.map(LjVal::Int)
+                }
+                Self::ColFloat(cr) => {
+                    let v = if cr.rel == 0 {
+                        tile.cols[cr.col].f64_at(lr)
+                    } else {
+                        rr.and_then(|dr| rtbl.cols[cr.col].f64_at(dr))
+                    };
+                    v.map(LjVal::Float)
+                }
+                Self::Neg(a) => match a.eval_val(tile, lr, rtbl, rr)? {
+                    LjVal::Int(i) => Some(LjVal::Int(i.wrapping_neg())),
+                    LjVal::Float(f) => Some(LjVal::Float(-f)),
+                },
+                Self::Add(a, b) => match (
+                    a.eval_val(tile, lr, rtbl, rr)?,
+                    b.eval_val(tile, lr, rtbl, rr)?,
+                ) {
+                    (LjVal::Int(x), LjVal::Int(y)) => Some(LjVal::Int(x.wrapping_add(y))),
+                    (x, y) => {
+                        let r = x.as_f64() + y.as_f64();
+                        r.is_finite().then_some(LjVal::Float(r))
+                    }
+                },
+                Self::Sub(a, b) => match (
+                    a.eval_val(tile, lr, rtbl, rr)?,
+                    b.eval_val(tile, lr, rtbl, rr)?,
+                ) {
+                    (LjVal::Int(x), LjVal::Int(y)) => Some(LjVal::Int(x.wrapping_sub(y))),
+                    (x, y) => {
+                        let r = x.as_f64() - y.as_f64();
+                        r.is_finite().then_some(LjVal::Float(r))
+                    }
+                },
+                Self::Mul(a, b) => match (
+                    a.eval_val(tile, lr, rtbl, rr)?,
+                    b.eval_val(tile, lr, rtbl, rr)?,
+                ) {
+                    (LjVal::Int(x), LjVal::Int(y)) => Some(LjVal::Int(x.wrapping_mul(y))),
+                    (x, y) => {
+                        let r = x.as_f64() * y.as_f64();
+                        r.is_finite().then_some(LjVal::Float(r))
+                    }
+                },
+                Self::Div(a, b) => match (
+                    a.eval_val(tile, lr, rtbl, rr)?,
+                    b.eval_val(tile, lr, rtbl, rr)?,
+                ) {
+                    (LjVal::Int(x), LjVal::Int(y)) => {
+                        if y == 0 {
+                            None
+                        } else {
+                            let r = x as f64 / y as f64;
+                            r.is_finite().then_some(LjVal::Float(r))
+                        }
+                    }
+                    (x, y) => {
+                        let yf = y.as_f64();
+                        if yf == 0.0 {
+                            None
+                        } else {
+                            let r = x.as_f64() / yf;
+                            r.is_finite().then_some(LjVal::Float(r))
+                        }
+                    }
+                },
+            }
+        }
+
+        #[inline(always)]
         fn eval(
             &self,
             tile: &CtJoinTileBatch<'_>,
@@ -78588,40 +78755,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             rtbl: &CtTypedColumnarTable,
             rr: Option<usize>,
         ) -> Option<f64> {
-            match self {
-                Self::Const(c) => Some(*c),
-                Self::Null => None,
-                Self::Col(cr) => {
-                    if cr.rel == 0 {
-                        tile.cols[cr.col].f64_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[cr.col].f64_at(dr))
-                    }
-                }
-                Self::Neg(a) => a.eval(tile, lr, rtbl, rr).map(|x| -x),
-                Self::Add(a, b) => {
-                    let r = a.eval(tile, lr, rtbl, rr)? + b.eval(tile, lr, rtbl, rr)?;
-                    r.is_finite().then_some(r)
-                }
-                Self::Sub(a, b) => {
-                    let r = a.eval(tile, lr, rtbl, rr)? - b.eval(tile, lr, rtbl, rr)?;
-                    r.is_finite().then_some(r)
-                }
-                Self::Mul(a, b) => {
-                    let r = a.eval(tile, lr, rtbl, rr)? * b.eval(tile, lr, rtbl, rr)?;
-                    r.is_finite().then_some(r)
-                }
-                Self::Div(a, b) => {
-                    let x = a.eval(tile, lr, rtbl, rr)?;
-                    let y = b.eval(tile, lr, rtbl, rr)?;
-                    if y == 0.0 {
-                        None
-                    } else {
-                        let r = x / y;
-                        r.is_finite().then_some(r)
-                    }
-                }
-            }
+            self.eval_val(tile, lr, rtbl, rr).map(LjVal::as_f64)
         }
     }
 
@@ -79348,7 +79482,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             if kind == 1 {
                                 LjAggSpec::SumIntCol(add_col(ri, &cn, kind))
                             } else if kind == 2 {
-                                LjAggSpec::SumNumExpr(LjNumExpr::Col(add_col(ri, &cn, kind)))
+                                LjAggSpec::SumNumExpr(LjNumExpr::ColFloat(add_col(ri, &cn, kind)))
                             } else {
                                 return None;
                             }
@@ -79366,7 +79500,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             if kind == 1 {
                                 LjAggSpec::AvgIntCol(add_col(ri, &cn, kind))
                             } else if kind == 2 {
-                                LjAggSpec::AvgNumExpr(LjNumExpr::Col(add_col(ri, &cn, kind)))
+                                LjAggSpec::AvgNumExpr(LjNumExpr::ColFloat(add_col(ri, &cn, kind)))
                             } else {
                                 return None;
                             }
@@ -79409,6 +79543,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         }
     }
 
+    let mut out_aliases: Vec<Option<String>> = Vec::with_capacity(stmt.projections.len());
+    let mut out_col_src: Vec<Option<(usize, String)>> = Vec::with_capacity(stmt.projections.len());
     for p in &stmt.projections {
         let SelectItem::Expr { expr, alias } = p else {
             return Ok(None);
@@ -79424,6 +79560,13 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         ) else {
             return Ok(None);
         };
+        let col_src = if let Expr::Column(c) = expr {
+            resolve_col(c).map(|(ri, cn, _)| (ri, cn))
+        } else {
+            None
+        };
+        out_aliases.push(alias.clone());
+        out_col_src.push(col_src);
         out_names.push(alias.clone().unwrap_or_else(|| default_expr_name(expr)));
         out_exprs.push(pe);
     }
@@ -79436,26 +79579,99 @@ fn try_execute_vectorized_ctseg_left_join_agg(
 
     let mut order_specs: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        let key_name = if let Some(ref e) = ob.expr {
-            match e {
-                Expr::Column(c) => c.clone(),
-                other => default_expr_name(other),
+        let pos: Option<usize> = match ob.expr.as_ref() {
+            None | Some(Expr::Column(_)) => {
+                let raw = match ob.expr.as_ref() {
+                    Some(Expr::Column(c)) => c.as_str(),
+                    _ => ob.column.as_str(),
+                };
+                if raw.contains('.') {
+                    // Qualified `alias.col` MUST match a projected column from that exact table
+                    // side and column name — never match another table's same-named bare column.
+                    let Some((ri, cn, _)) = resolve_col(raw) else {
+                        return Ok(None);
+                    };
+                    let mut hit: Option<usize> = None;
+                    for (i, src) in out_col_src.iter().enumerate() {
+                        if src
+                            .as_ref()
+                            .is_some_and(|(ori, ocn)| *ori == ri && ocn.eq_ignore_ascii_case(&cn))
+                        {
+                            if hit.is_some() {
+                                return Ok(None);
+                            }
+                            hit = Some(i);
+                        }
+                    }
+                    hit
+                } else {
+                    // Unqualified: explicit projection aliases first, then unique bare column
+                    // source, then unique exact display name; bail if ambiguous across sides.
+                    let mut alias_hit: Option<usize> = None;
+                    let mut alias_ambig = false;
+                    for (i, al) in out_aliases.iter().enumerate() {
+                        if al.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(raw)) {
+                            if alias_hit.is_some() {
+                                alias_ambig = true;
+                                break;
+                            }
+                            alias_hit = Some(i);
+                        }
+                    }
+                    if alias_ambig {
+                        return Ok(None);
+                    }
+                    if alias_hit.is_some() {
+                        alias_hit
+                    } else {
+                        let mut src_hit: Option<usize> = None;
+                        let mut src_ambig = false;
+                        for (i, src) in out_col_src.iter().enumerate() {
+                            if src
+                                .as_ref()
+                                .is_some_and(|(_, ocn)| ocn.eq_ignore_ascii_case(raw))
+                            {
+                                if src_hit.is_some() {
+                                    src_ambig = true;
+                                    break;
+                                }
+                                src_hit = Some(i);
+                            }
+                        }
+                        if src_ambig {
+                            return Ok(None);
+                        }
+                        if src_hit.is_some() {
+                            src_hit
+                        } else {
+                            let mut name_hit: Option<usize> = None;
+                            for (i, n) in out_names.iter().enumerate() {
+                                if n.eq_ignore_ascii_case(raw) {
+                                    if name_hit.is_some() {
+                                        return Ok(None);
+                                    }
+                                    name_hit = Some(i);
+                                }
+                            }
+                            name_hit
+                        }
+                    }
+                }
             }
-        } else {
-            ob.column.clone()
+            Some(other) => {
+                let expr_name = default_expr_name(other);
+                let mut hit: Option<usize> = None;
+                for (i, n) in out_names.iter().enumerate() {
+                    if n.eq_ignore_ascii_case(&expr_name) {
+                        if hit.is_some() {
+                            return Ok(None);
+                        }
+                        hit = Some(i);
+                    }
+                }
+                hit
+            }
         };
-        let key_bare = key_name.rsplit_once('.').map_or(key_name.as_str(), |(_, b)| b);
-        let col_bare = ob
-            .column
-            .rsplit_once('.')
-            .map_or(ob.column.as_str(), |(_, b)| b);
-        let pos = out_names.iter().position(|n| {
-            let n_bare = n.rsplit_once('.').map_or(n.as_str(), |(_, b)| b);
-            n.eq_ignore_ascii_case(&key_name)
-                || n.eq_ignore_ascii_case(&ob.column)
-                || n_bare.eq_ignore_ascii_case(key_bare)
-                || n_bare.eq_ignore_ascii_case(col_bare)
-        });
         let Some(pos) = pos else {
             return Ok(None);
         };
@@ -79487,6 +79703,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             let dummy_tile = CtJoinTileBatch {
                 row_count: 1,
                 cols: &[],
+                seg_order: 0,
+                tile_idx: 0,
             };
             for r in 0..right_tbl.row_count {
                 if on_right_residuals
@@ -79751,6 +79969,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         rows.truncate(lim);
     }
 
+    TL_CT_LEFT_JOIN_AGG_HITS.with(|c| c.set(c.get().saturating_add(1)));
     Ok(Some(QueryResult {
         columns: out_names,
         rows,
@@ -80245,6 +80464,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
 
     // Short-circuit impossible `rn <= 0` / `rn < 1` after RBAC/RLS checks.
     if max_k_raw <= 0 {
+        TL_CT_ROW_NUMBER_TOPK_HITS.with(|c| c.set(c.get().saturating_add(1)));
         return Ok(Some(QueryResult {
             columns: out_names,
             rows: Vec::new(),
@@ -80316,11 +80536,39 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                     || up.starts_with("DICTGET")
                     || matches!(
                         up.as_str(),
-                        "CURRENT_USER"
+                        "VERSION"
+                            | "CURRENT_DATABASE"
+                            | "CURRENTDATABASE"
+                            | "CURRENT_SCHEMA"
+                            | "CURRENT_SCHEMAS"
+                            | "TIMEZONE"
+                            | "SERVERTIMEZONE"
+                            | "SERVER_TIMEZONE"
+                            | "DISPLAYNAME"
+                            | "DISPLAY_NAME"
+                            | "REVISION"
+                            | "UPTIME"
+                            | "CURRENTUSER"
+                            | "CURRENT_USER"
                             | "SESSION_USER"
+                            | "USER"
                             | "CURRENT_ROLE"
                             | "GETSETTING"
-                            | "CURRENT_DATABASE"
+                            | "INET_CLIENT_ADDR"
+                            | "BM25"
+                            | "HYBRID_SCORE"
+                            | "MERKLE_LCA"
+                            | "DIVERGENCE_POINT"
+                            | "MERKLE_PREFIX_SHARE"
+                            | "DATE_TRUNC"
+                            | "DATETRUNC"
+                            | "TOSTARTOFMINUTE"
+                            | "TOSTARTOFHOUR"
+                            | "TOSTARTOFDAY"
+                            | "TOSTARTOFWEEK"
+                            | "TOSTARTOFMONTH"
+                            | "TOSTARTOFYEAR"
+                            | "TOSTARTOFINTERVAL"
                     )
                     || args.iter().any(expr_needs_outer_eval_ctx)
             }
@@ -80404,37 +80652,55 @@ fn try_execute_vectorized_ctseg_row_number_topk(
     {
         #[derive(Clone, Copy)]
         struct Top2F64 {
-            vals: [Option<f64>; 2],
+            vals: [(Option<f64>, (u32, u32, u32)); 2],
             len: u8,
         }
         impl Top2F64 {
             #[inline(always)]
-            fn insert(&mut self, v: Option<f64>, max_k: usize, desc: bool, nf: Option<bool>) {
+            fn cmp_item(
+                a: (Option<f64>, (u32, u32, u32)),
+                b: (Option<f64>, (u32, u32, u32)),
+                desc: bool,
+                nf: Option<bool>,
+            ) -> Ordering {
+                cmp_opt_f64_ordered(a.0, b.0, desc, nf).then_with(|| a.1.cmp(&b.1))
+            }
+
+            #[inline(always)]
+            fn insert(
+                &mut self,
+                v: Option<f64>,
+                seq: (u32, u32, u32),
+                max_k: usize,
+                desc: bool,
+                nf: Option<bool>,
+            ) {
+                let item = (v, seq);
                 if self.len == 0 {
-                    self.vals[0] = v;
+                    self.vals[0] = item;
                     self.len = 1;
                     return;
                 }
                 if max_k == 1 {
-                    if cmp_opt_f64_ordered(v, self.vals[0], desc, nf) == Ordering::Less {
-                        self.vals[0] = v;
+                    if Self::cmp_item(item, self.vals[0], desc, nf) == Ordering::Less {
+                        self.vals[0] = item;
                     }
                     return;
                 }
                 if self.len == 1 {
-                    if cmp_opt_f64_ordered(v, self.vals[0], desc, nf) == Ordering::Less {
+                    if Self::cmp_item(item, self.vals[0], desc, nf) == Ordering::Less {
                         self.vals[1] = self.vals[0];
-                        self.vals[0] = v;
+                        self.vals[0] = item;
                     } else {
-                        self.vals[1] = v;
+                        self.vals[1] = item;
                     }
                     self.len = 2;
-                } else if cmp_opt_f64_ordered(v, self.vals[1], desc, nf) == Ordering::Less {
-                    if cmp_opt_f64_ordered(v, self.vals[0], desc, nf) == Ordering::Less {
+                } else if Self::cmp_item(item, self.vals[1], desc, nf) == Ordering::Less {
+                    if Self::cmp_item(item, self.vals[0], desc, nf) == Ordering::Less {
                         self.vals[1] = self.vals[0];
-                        self.vals[0] = v;
+                        self.vals[0] = item;
                     } else {
-                        self.vals[1] = v;
+                        self.vals[1] = item;
                     }
                 }
             }
@@ -80462,14 +80728,16 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                 if tile.row_count == 0 {
                     return Ok(());
                 }
-                let mut buckets: Vec<Vec<(Option<i64>, Option<f64>)>> =
+                type Tier1Row = (Option<i64>, Option<f64>, (u32, u32, u32));
+                let mut buckets: Vec<Vec<Tier1Row>> =
                     (0..RN_SHARDS).map(|_| Vec::new()).collect();
                 for r in 0..tile.row_count {
                     let pk = tile.cols[pcol].i64_at(r);
                     let ov = tile.cols[ocol].f64_at(r);
+                    let seq = (tile.seg_order, tile.tile_idx, r as u32);
                     let h = bh_ref.hash_one(pk);
                     let b = ((h >> 56) as usize) & RN_SHARD_MASK;
-                    buckets[b].push((pk, ov));
+                    buckets[b].push((pk, ov, seq));
                 }
                 let rot = tc_ref.fetch_add(1, AO::Relaxed) & RN_SHARD_MASK;
                 for step in 0..RN_SHARDS {
@@ -80480,11 +80748,11 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                     let mut map = shards_ref[b]
                         .lock()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    for &(pk, ov) in &buckets[b] {
+                    for &(pk, ov, seq) in &buckets[b] {
                         map.entry(pk)
-                            .and_modify(|top| top.insert(ov, max_k, odesc, onf))
+                            .and_modify(|top| top.insert(ov, seq, max_k, odesc, onf))
                             .or_insert_with(|| Top2F64 {
-                                vals: [ov, None],
+                                vals: [(ov, seq), (None, (u32::MAX, u32::MAX, u32::MAX))],
                                 len: 1,
                             });
                     }
@@ -80507,7 +80775,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             for (pk_opt, top) in map {
                 let pk_json = pk_opt.map_or(JsonValue::Null, JsonValue::Int);
-                for (rank_idx, &ov_opt) in top.vals.iter().enumerate().take(top.len as usize) {
+                for (rank_idx, &(ov_opt, _)) in top.vals.iter().enumerate().take(top.len as usize) {
                     let ov_json = ov_opt.map_or(JsonValue::Null, JsonValue::Float);
                     let rn_json = JsonValue::Int((rank_idx + 1) as i64);
                     let mut row = Vec::with_capacity(out_inner_idxs.len());
@@ -80530,10 +80798,11 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         let part_cols_ref = part_tile_cols.as_slice();
         let ord_specs_ref = ord_specs.as_slice();
         let inner_proj_ref = inner_proj_to_tile.as_slice();
-        type TopKEntry = (Vec<JsonValue>, Vec<JsonValue>);
-        // Deterministic total ordering: primary comparison on `ORDER BY` keys via
-        // `compare_json_ordered`, with deterministic tie-breaking on payload column values via
-        // `compare_json_total` so parallel tile execution never depends on thread scheduling.
+        // `(order_keys, canonical_scan_order (seg_order, tile_idx, row_in_tile), payload_cols)`.
+        type TopKEntry = (Vec<JsonValue>, (u32, u32, u32), Vec<JsonValue>);
+        // Exact scan-order tie-breaking matching generic stable `sort_by`: compare `ORDER BY`
+        // keys via `compare_json_ordered`, breaking ties strictly by canonical table scan order
+        // `(seg_order, tile_idx, row_in_tile)` — never by payload values or thread scheduling.
         let cmp_entry = |a: &TopKEntry, b: &TopKEntry| -> Ordering {
             for ((va, vb), &(_, desc, nf)) in a.0.iter().zip(b.0.iter()).zip(ord_specs_ref.iter()) {
                 let o = compare_json_ordered(va, vb, desc, nf);
@@ -80541,13 +80810,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                     return o;
                 }
             }
-            for (pa, pb) in a.1.iter().zip(b.1.iter()) {
-                let o = compare_json_total(pa, pb);
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            Ordering::Equal
+            a.1.cmp(&b.1)
         };
         let insert_topk = |list: &mut Vec<TopKEntry>, entry: TopKEntry| {
             if list.len() < max_k {
@@ -80611,9 +80874,10 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                             None => JsonValue::Null,
                         })
                         .collect();
+                    let seq = (tile.seg_order, tile.tile_idx, r as u32);
                     let h = bh_ref.hash_one(&pkey);
                     let b = ((h >> 56) as usize) & RN_SHARD_MASK;
-                    buckets[b].push((pkey, (okeys, payload)));
+                    buckets[b].push((pkey, (okeys, seq, payload)));
                 }
                 let rot = tc_ref.fetch_add(1, AO::Relaxed) & RN_SHARD_MASK;
                 for step in 0..RN_SHARDS {
@@ -80645,7 +80909,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                 .into_inner()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             for (_, entries) in map {
-                for (rank_idx, (_okeys, mut payload)) in entries.into_iter().enumerate() {
+                for (rank_idx, (_okeys, _seq, mut payload)) in entries.into_iter().enumerate() {
                     payload[rn_idx] = JsonValue::Int((rank_idx + 1) as i64);
                     if let Some(ref pred) = residual_outer_expr {
                         let mut rmap: RowMap = BTreeMap::new();
@@ -80709,6 +80973,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         rows.truncate(lim);
     }
 
+    TL_CT_ROW_NUMBER_TOPK_HITS.with(|c| c.set(c.get().saturating_add(1)));
     Ok(Some(QueryResult {
         columns: out_names,
         rows,
@@ -87490,6 +87755,14 @@ fn try_vectorized_span_aggregation(
             .collect()
     };
 
+    // Capture apply-mode flag once on the calling thread so `run_scoped_map` workers inherit
+    // thread-local replicated-apply / legacy flags identically.
+    let allow_attr_simd = !crate::storage::custom_tables::ct_int_expr_legacy();
+    let seg_attr_simd_hits = std::sync::atomic::AtomicU64::new(0);
+    let seg_attr_soa_hits = std::sync::atomic::AtomicU64::new(0);
+    let seg_attr_simd_hits_ref = &seg_attr_simd_hits;
+    let seg_attr_soa_hits_ref = &seg_attr_soa_hits;
+
     let accum_segment = |seg_idx: usize,
                          seg: &ColumnarSegment,
                          local: &mut HashMap<Vec<TypedGroupKey>, Vec<Acc>>,
@@ -88984,18 +89257,31 @@ fn try_vectorized_span_aggregation(
             {
                 return append_integer_column(samples, column, qctx);
             }
-            let all_fast_simd = leaves.iter().all(|lf| {
-                matches!(
-                    lf,
-                    LeafAggSpec::CountStar
-                        | LeafAggSpec::CountIf(_)
-                        | LeafAggSpec::Sum(NumSrc::Core(_) | NumSrc::Attr(_))
-                        | LeafAggSpec::Avg(NumSrc::Core(_) | NumSrc::Attr(_))
-                        | LeafAggSpec::Min(NumSrc::Core(_) | NumSrc::Attr(_))
-                        | LeafAggSpec::Max(NumSrc::Core(_) | NumSrc::Attr(_))
-                )
+            let all_fast_simd = leaves.iter().all(|lf| match lf {
+                LeafAggSpec::CountStar
+                | LeafAggSpec::CountIf(_)
+                | LeafAggSpec::Sum(NumSrc::Core(_))
+                | LeafAggSpec::Avg(NumSrc::Core(_))
+                | LeafAggSpec::Min(NumSrc::Core(_))
+                | LeafAggSpec::Max(NumSrc::Core(_)) => true,
+                LeafAggSpec::Sum(NumSrc::Attr(_))
+                | LeafAggSpec::Avg(NumSrc::Attr(_))
+                | LeafAggSpec::Min(NumSrc::Attr(_))
+                | LeafAggSpec::Max(NumSrc::Attr(_)) => allow_attr_simd,
+                _ => false,
             });
             if all_fast_simd {
+                if leaves.iter().any(|lf| {
+                    matches!(
+                        lf,
+                        LeafAggSpec::Sum(NumSrc::Attr(_))
+                            | LeafAggSpec::Avg(NumSrc::Attr(_))
+                            | LeafAggSpec::Min(NumSrc::Attr(_))
+                            | LeafAggSpec::Max(NumSrc::Attr(_))
+                    )
+                }) {
+                    seg_attr_simd_hits_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 for ((acc, spec), cmask) in accs.iter_mut().zip(&leaves).zip(&cond_masks) {
                     match (acc, spec) {
                         (Acc::Count(c), LeafAggSpec::CountStar) => *c += selected_cnt,
@@ -89931,7 +90217,7 @@ fn try_vectorized_span_aggregation(
                 | LeafAggSpec::Min(NumSrc::Core(_))
                 | LeafAggSpec::Max(NumSrc::Core(_)) => true,
                 LeafAggSpec::Min(NumSrc::Attr(k)) | LeafAggSpec::Max(NumSrc::Attr(k)) => {
-                    attr_is_strictly_numeric_in_seg(k)
+                    allow_attr_simd && attr_is_strictly_numeric_in_seg(k)
                 }
                 _ => false,
             });
@@ -89951,6 +90237,14 @@ fn try_vectorized_span_aggregation(
             {
                 let dlen = dict.len();
                 if all_simple_core {
+                    if leaves.iter().any(|lf| {
+                        matches!(
+                            lf,
+                            LeafAggSpec::Min(NumSrc::Attr(_)) | LeafAggSpec::Max(NumSrc::Attr(_))
+                        )
+                    }) {
+                        seg_attr_soa_hits_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Tight L1-resident column-of-arrays (SoA) fast path (zero per-row enum dispatch
                     // or heap chasing -> 5-8x faster C7/C8!).
                     let num_f64_cols = leaves
@@ -90645,6 +90939,14 @@ fn try_vectorized_span_aggregation(
             {
                 let dlen = dict.len();
                 if all_simple_core {
+                    if leaves.iter().any(|lf| {
+                        matches!(
+                            lf,
+                            LeafAggSpec::Min(NumSrc::Attr(_)) | LeafAggSpec::Max(NumSrc::Attr(_))
+                        )
+                    }) {
+                        seg_attr_soa_hits_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Tight L1-resident column-of-arrays (SoA) run-level fast path for `DictRle`!
                     let num_f64_cols = leaves
                         .iter()
@@ -94660,6 +94962,11 @@ fn try_vectorized_span_aggregation(
             }
         }
     }
+
+    record_span_attr_perf_hits(
+        seg_attr_simd_hits.load(AtomicOrdering::Relaxed),
+        seg_attr_soa_hits.load(AtomicOrdering::Relaxed),
+    );
 
     // Also include un-flushed span memtable rows
     let get_span_str = |sp: &Span, col: &str| -> String {
@@ -114172,6 +114479,8 @@ mod tests {
         let tile = CtJoinTileBatch {
             row_count: 1,
             cols: &tile_cols,
+            seg_order: 0,
+            tile_idx: 0,
         };
 
         // Direct queries and adopted replicated apply (>= LEVEL_TUPLE_IN_3VL): exact 3VL on NULL.

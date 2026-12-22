@@ -24639,6 +24639,7 @@ impl CustomTableStore {
 
         #[allow(clippy::too_many_arguments)]
         fn stream_one_join_tile<'a, F>(
+            seg_order: u32,
             t: usize,
             row_count: usize,
             pgm_row_window: Option<(usize, usize)>,
@@ -25119,6 +25120,8 @@ impl CustomTableStore {
             probe_ref(CtJoinTileBatch {
                 row_count: batch_rows,
                 cols: &batch_cols,
+                seg_order,
+                tile_idx: t as u32,
             })
         }
 
@@ -25459,6 +25462,7 @@ impl CustomTableStore {
                         .collect();
                     for t in tile_start..tile_end {
                         stream_one_join_tile(
+                            idx as u32,
                             t,
                             row_count,
                             pgm_row_window,
@@ -25516,7 +25520,9 @@ impl CustomTableStore {
                 AtomicOrdering::Relaxed,
             );
 
-            for wave in active_segs.chunks(max_workers.max(8)) {
+            let wave_chunk = max_workers.max(8);
+            for (wave_idx, wave) in active_segs.chunks(wave_chunk).enumerate() {
+                let wave_base = wave_idx * wave_chunk;
                 let mut wave_segs: Vec<(usize, WaveSegRaw)> = Vec::with_capacity(wave.len());
                 if use_late_mat {
                     let p1_io: Vec<(u64, Option<WaveSegRaw>)> =
@@ -25817,6 +25823,7 @@ impl CustomTableStore {
 
                 // Parse views for every segment in this wave BEFORE calling `probe_fn`.
                 struct WaveParsedSeg<'a> {
+                    seg_order: u32,
                     row_count: usize,
                     pgm_row_window: Option<(usize, usize)>,
                     views: Vec<CtBlockView<'a>>,
@@ -25873,6 +25880,7 @@ impl CustomTableStore {
                         let out_view_indices: Vec<usize> =
                             out_cols_ref.iter().map(|ci| col_idx_to_view[ci]).collect();
                         Ok(Some(WaveParsedSeg {
+                            seg_order: (wave_base + si) as u32,
                             row_count: ws.row_count,
                             pgm_row_window: ws.pgm_row_window,
                             views,
@@ -25955,6 +25963,7 @@ impl CustomTableStore {
                                 .collect();
                         }
                         stream_one_join_tile(
+                            ps.seg_order,
                             t,
                             ps.row_count,
                             ps.pgm_row_window,
@@ -26281,6 +26290,7 @@ impl CustomTableStore {
                             break;
                         }
                         stream_one_join_tile(
+                            seg_pos as u32,
                             t,
                             row_count,
                             pgm_row_window,
@@ -26363,6 +26373,8 @@ impl CustomTableStore {
             probe_fn(CtJoinTileBatch {
                 row_count: mem_tbl.row_count,
                 cols: &batch_cols,
+                seg_order: u32::MAX,
+                tile_idx: 0,
             })?;
         }
 
@@ -96588,6 +96600,12 @@ impl<'a> CtJoinTileCol<'a> {
 pub struct CtJoinTileBatch<'a> {
     pub row_count: usize,
     pub cols: &'a [CtJoinTileCol<'a>],
+    /// Monotonic segment index in canonical table scan order (`u32::MAX` for the trailing memtable
+    /// batch). Combined with `(tile_idx, row_in_tile)` this reproduces exact single-threaded scan
+    /// order across parallel workers.
+    pub seg_order: u32,
+    /// Zero-based tile index within the segment (`0` for the memtable batch).
+    pub tile_idx: u32,
 }
 
 /// Zero-`RowMap` typed columnar table materialized from `.ctseg` + memtable for pipelined
