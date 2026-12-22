@@ -153,7 +153,7 @@ use crate::storage::iceberg_catalog::{
 };
 use crate::storage::spatial_4d::{st_distance_meters, BBox3D, Spatial4DEntry, Spatial4DIndex};
 use crate::storage::dictionaries::{DictValue, DictionaryAttrType, DictionaryStore};
-use crate::storage::eval_lsm::{EvalLsmStore, PurgeTarget, PurgeVersion};
+use crate::storage::eval_lsm::{EvalLsmStore, EvalReplayPositions, LsmNamespace, PurgePlan, PurgeTarget, PurgeVersion};
 use crate::storage::fulltext::{FullTextIndex, SearchHit};
 use crate::storage::materialized_views::{MaterializedViewCatalog, MvSourceTable};
 use crate::storage::memtable::{FlushingSpanMemTable, StripedSpanMemTable};
@@ -1525,10 +1525,17 @@ fn apply_index_work_items(idx: &mut SecondaryIndexes, items: Vec<IndexWorkItem>)
     }
 }
 
+struct PendingStatelessPurge {
+    record_type: WalRecordType,
+    dataset_payloads: Vec<Vec<u8>>,
+    wal_payload: Vec<u8>,
+}
+
 pub(crate) struct DbInner {
     pub config: DbConfig,
     pub wal: WriteAheadLog,
     wal_purges: Mutex<merkle_purge::WalPurges>,
+    pending_stateless_purges: Vec<PendingStatelessPurge>,
     pub merkle: MerkleDagStore,
     pub columnar: ColumnarStore,
     pub eval_lsm: EvalLsmStore,
@@ -5083,16 +5090,11 @@ impl TrajectDb {
         let mut replayed_ivf_excluded_traces: HashSet<TraceId> = HashSet::new();
 
         // An independently flushed Eval SST can be ahead of the replay cursor.
-        // Protect only the exact media puts still to come, not future event times.
-        let mut media_puts = HashMap::new();
-        for entry in wal_entries.iter().skip_while(|e| !matches!(
-            e.record_type, WalRecordType::GdprPurgeUser | WalRecordType::GdprPurgeTrace
-        )) {
-            if entry.record_type == WalRecordType::MediaAsset {
-                let asset = MediaAsset::decode_bin(&entry.payload)?;
-                media_puts.insert(MediaAclStore::asset_key(&asset), entry.lsn);
-            }
-        }
+        // Record the latest WAL LSN of each post-purge Eval LSM write so replay uses
+        // write positions (not row versions) to distinguish pre-purge rows from later writes.
+        let post_purge_writes = collect_post_purge_eval_writes(&wal_entries)?;
+        let media_puts = post_purge_writes.media_puts;
+        let eval_latest_writes = post_purge_writes.eval_latest;
         // Seed pre-upgrade tapes from retained WAL history once, and backfill existing ledgers
         // that predate SQL SpanDelete ledgering or end in a damaged final frame.
         let mut tape_purges_dirty = !read_only && !is_stateless && columnar.init_tape_purges();
@@ -5389,7 +5391,7 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::GdprPurgeUser => {
-                    let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? else {
+                    let Some(mut purge) = decode_gdpr_wal_payload(&entry.payload)? else {
                         continue;
                     };
                     let uid = purge.target;
@@ -5399,6 +5401,27 @@ impl TrajectDb {
                         columnar.verify_pending_legacy_segments_before_replay()?;
                     }
                     let ver = purge.floor.unwrap_or_else(now_unix_nanos);
+                    // Legacy V1/V2 records and `dev`/level-1 V3 records (containing only legacy
+                    // namespaces) preserve exact `dev` semantics. A V3 record carrying extended
+                    // tombstones (`3:`, `4:`, `6:`, `8:`, `9:`) enables level-2 semantics.
+                    let purge_target = PurgeTarget::legacy_user(uid);
+                    let include_trace_linked =
+                        purge.include_trace_linked && purge.plan.is_some() && !uid.is_empty();
+                    let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
+                    let mut ext_to_apply = Vec::new();
+                    if !ext_tombstones.is_empty() {
+                        merkle_purge::queue_extended_blobs_for_keys(
+                            &eval_lsm,
+                            &mut merkle,
+                            &ext_tombstones,
+                            Some((&eval_latest_writes, entry.lsn)),
+                        )?;
+                        for (k, v) in ext_tombstones {
+                            if !eval_latest_writes.get(&k).is_some_and(|&lsn| lsn > entry.lsn) {
+                                ext_to_apply.push((k, v));
+                            }
+                        }
+                    }
                     tape_purges_dirty |= columnar.note_tape_user_purge(uid, entry.lsn);
                     if entry.lsn > erasure_watermark {
                         mv_replay_invalidated_spans = true;
@@ -5409,7 +5432,13 @@ impl TrajectDb {
                         &mut merkle,
                         &media_acl,
                         ver,
-                        Some((&media_puts, entry.lsn)),
+                        Some(merkle_purge::MerkleReplayPositions {
+                            media_puts: &media_puts,
+                            eval_latest: &eval_latest_writes,
+                            cursor: entry.lsn,
+                        }),
+                        None,
+                        include_trace_linked,
                         None,
                     )?;
                     // Replaying an older purge against segments flushed after the purge
@@ -5435,7 +5464,19 @@ impl TrajectDb {
                         }
                         gdpr_replayed = true;
                     }
-                    let purged_scores = purge.replay(&mut eval_lsm, PurgeTarget::User(uid))?;
+                    let positions = EvalReplayPositions {
+                        latest_write_lsn: &eval_latest_writes,
+                        purge_lsn: entry.lsn,
+                    };
+                    let had_ext = !ext_to_apply.is_empty();
+                    if had_ext {
+                        eval_lsm.apply_purge(ext_to_apply)?;
+                    }
+                    let purged_scores =
+                        purge.replay(&mut eval_lsm, &purge_target, Some(&positions), false)?;
+                    if !read_only && had_ext {
+                        eval_lsm.flush()?;
+                    }
                     // The user purge record carries the linked score keys. Retract them from
                     // score MVs, gated like `EvalDelete` replay, to close the crash window
                     // before the live retraction.
@@ -5444,7 +5485,7 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::GdprPurgeTrace => {
-                    let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? else {
+                    let Some(mut purge) = decode_gdpr_wal_payload(&entry.payload)? else {
                         continue;
                     };
                     let ver = purge.floor.unwrap_or_else(now_unix_nanos);
@@ -5453,6 +5494,29 @@ impl TrajectDb {
                     }
                     let (tid, _) = TraceId::parse_lossless(purge.target);
                     if !tid.is_zero() {
+                        let include_trace_linked = purge.include_trace_linked
+                            && purge.plan.is_some()
+                            && purge.floor != Some(0);
+                        let purge_target = if include_trace_linked {
+                            PurgeTarget::trace(tid)?
+                        } else {
+                            PurgeTarget::legacy_trace(tid)
+                        };
+                        let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
+                        let mut ext_to_apply = Vec::new();
+                        if !ext_tombstones.is_empty() {
+                            merkle_purge::queue_extended_blobs_for_keys(
+                                &eval_lsm,
+                                &mut merkle,
+                                &ext_tombstones,
+                                Some((&eval_latest_writes, entry.lsn)),
+                            )?;
+                            for (k, v) in ext_tombstones {
+                                if !eval_latest_writes.get(&k).is_some_and(|&lsn| lsn > entry.lsn) {
+                                    ext_to_apply.push((k, v));
+                                }
+                            }
+                        }
                         // TRA-80: check every legacy segment before this purge trusts a zonemap
                         // or Bloom, captures Merkle state or purges a segment.
                         if entry.lsn > flushed_lsn {
@@ -5465,7 +5529,13 @@ impl TrajectDb {
                             &mut merkle,
                             &media_acl,
                             ver,
-                            Some((&media_puts, entry.lsn)),
+                            Some(merkle_purge::MerkleReplayPositions {
+                                media_puts: &media_puts,
+                                eval_latest: &eval_latest_writes,
+                                cursor: entry.lsn,
+                            }),
+                            None,
+                            include_trace_linked,
                             None,
                         )?;
                         if entry.lsn > flushed_lsn {
@@ -5480,7 +5550,19 @@ impl TrajectDb {
                             columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
                             gdpr_replayed = true;
                         }
-                        let purged_scores = purge.replay(&mut eval_lsm, PurgeTarget::Trace(tid))?;
+                        let positions = EvalReplayPositions {
+                            latest_write_lsn: &eval_latest_writes,
+                            purge_lsn: entry.lsn,
+                        };
+                        let had_ext = !ext_to_apply.is_empty();
+                        if had_ext {
+                            eval_lsm.apply_purge(ext_to_apply)?;
+                        }
+                        let purged_scores =
+                            purge.replay(&mut eval_lsm, &purge_target, Some(&positions), false)?;
+                        if !read_only && had_ext {
+                            eval_lsm.flush()?;
+                        }
                         // Close the crash window between the purge WAL record and the live
                         // score-MV retraction, gated like `EvalDelete` replay (`TRA-310`).
                         if has_mvs_at_open && entry.lsn > mv_watermark_lsn {
@@ -5497,6 +5579,27 @@ impl TrajectDb {
                         let mut one = HashSet::with_capacity(1);
                         one.insert(tid);
                         let _ = purge_trace_aux_in_eval_lsm(&mut eval_lsm, &one, ver, false)?;
+                    } else if let Some(keys) = decode_eval_key_deletes_wal(&entry.payload)? {
+                        merkle_purge::queue_extended_blobs_for_keys(
+                            &eval_lsm,
+                            &mut merkle,
+                            &keys,
+                            Some((&eval_latest_writes, entry.lsn)),
+                        )?;
+                        let mut filtered = Vec::new();
+                        let mut has_checkpoint_ext = false;
+                        for (k, v) in keys {
+                            if !eval_latest_writes.get(&k).is_some_and(|&lsn| lsn > entry.lsn) {
+                                has_checkpoint_ext |= k.starts_with("4:");
+                                filtered.push((k, v));
+                            }
+                        }
+                        if !filtered.is_empty() {
+                            eval_lsm.apply_purge(filtered)?;
+                            if !read_only && has_checkpoint_ext {
+                                eval_lsm.flush()?;
+                            }
+                        }
                     }
                 }
                 WalRecordType::RebalancePruneSpans => {
@@ -6136,6 +6239,7 @@ impl TrajectDb {
         let primary_prefix_label = config.object_store_prefix.clone();
         let inner_arc = Arc::new(RwLock::new(DbInner {
             wal_purges: Mutex::default(),
+            pending_stateless_purges: Vec::new(),
             cold_store: effective_cold_store,
             block_cache,
             nvme_cache,
@@ -7094,6 +7198,9 @@ impl TrajectDb {
                     );
                     // File removal can fail after the table catalog was updated.
                     self.bump_data_generation();
+                    if matches!(dropped, Ok(true)) {
+                        self.dictionaries.invalidate_table_source(&schema.name);
+                    }
                     dropped?;
                 }
             }
@@ -9865,6 +9972,11 @@ impl TrajectDb {
         self.read_only
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_forced_read_only_for_test(&self, ro: bool) {
+        self.forced_read_only.store(ro, Ordering::Release);
+    }
+
     /// Why this writer refuses every append to its main write-ahead log, span ingest included:
     /// its database key ring is vault-only, so it has no master key to seal WAL records with.
     /// `None` when no such refusal applies, including after a TDE upgrade restored a master key
@@ -9953,7 +10065,7 @@ impl TrajectDb {
     }
 
     #[inline]
-    fn ensure_writable(&self) -> Result<()> {
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.read_only {
             return Err(DbError::PermissionDenied(
                 "read-only replica: writes are not permitted".into(),
@@ -17290,10 +17402,103 @@ impl TrajectDb {
         self.delete_user_data_with_ctx(user_id, None)
     }
 
+    /// Re-drive any stateless purge whose WAL frames and remote span rewrite already committed
+    /// before a post-commit failure (even if remote spans are now absent).
+    fn redrive_pending_stateless_purges(&self, db: &mut DbInner) -> Result<()> {
+        if db.pending_stateless_purges.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut db.pending_stateless_purges);
+        for (idx, item) in pending.iter().enumerate() {
+            let res: Result<()> = (|| {
+                for payload in &item.dataset_payloads {
+                    let ds = DatasetSnapshot::decode_bin(payload)?;
+                    db.eval_lsm.put_dataset(&ds)?;
+                }
+                let Some(mut purge) = decode_gdpr_wal_payload(&item.wal_payload)? else {
+                    return Ok(());
+                };
+                let ver = purge.floor.unwrap_or_else(now_unix_nanos);
+                let include_trace_linked = purge.include_trace_linked && purge.plan.is_some();
+                let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
+                if !ext_tombstones.is_empty() {
+                    merkle_purge::queue_extended_blobs_for_keys(
+                        &db.eval_lsm,
+                        &mut db.merkle,
+                        &ext_tombstones,
+                        None,
+                    )?;
+                }
+                match item.record_type {
+                    WalRecordType::GdprPurgeUser => {
+                        let uid = purge.target;
+                        let target = PurgeTarget::legacy_user(uid);
+                        self.purge_payloads(
+                            db,
+                            MerklePurgeTarget::User(uid),
+                            ver,
+                            include_trace_linked,
+                            None,
+                        )?;
+                        if !ext_tombstones.is_empty() {
+                            db.eval_lsm.apply_purge(ext_tombstones)?;
+                        }
+                        purge.replay(&mut db.eval_lsm, &target, None, false)?;
+                    }
+                    WalRecordType::GdprPurgeTrace => {
+                        let tid = TraceId::parse_flexible(purge.target)?;
+                        let target = if include_trace_linked && !tid.is_zero() {
+                            PurgeTarget::trace(tid)?
+                        } else {
+                            PurgeTarget::legacy_trace(tid)
+                        };
+                        self.purge_payloads(
+                            db,
+                            MerklePurgeTarget::Trace(tid),
+                            ver,
+                            include_trace_linked && !tid.is_zero(),
+                            None,
+                        )?;
+                        if !ext_tombstones.is_empty() {
+                            db.eval_lsm.apply_purge(ext_tombstones)?;
+                        }
+                        purge.replay(&mut db.eval_lsm, &target, None, false)?;
+                    }
+                    _ => {}
+                }
+                db.eval_lsm.flush()?;
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })();
+            if let Err(e) = res {
+                db.pending_stateless_purges = pending.into_iter().skip(idx).collect();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Legacy compatibility entry point for replaying an erasure-ledger record whose archived
+    /// target was the empty string `""` (written by pre-validation builds). Preserves legacy
+    /// span + legacy Eval LSM (`user_id == ""`) semantics without touching trace-linked
+    /// datasets, plans, sensor frames, RL signals, or experiments.
+    pub(crate) fn delete_user_data_legacy_empty(&self) -> Result<JsonValue> {
+        self.delete_user_data_inner("", None, true)
+    }
+
     pub(crate) fn delete_user_data_with_ctx(
         &self,
         user_id: &str,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<JsonValue> {
+        self.delete_user_data_inner(user_id, qctx, false)
+    }
+
+    fn delete_user_data_inner(
+        &self,
+        user_id: &str,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        force_legacy_empty: bool,
     ) -> Result<JsonValue> {
         self.ensure_writable()?;
         if let Some(qc) = qctx {
@@ -17314,6 +17519,15 @@ impl TrajectDb {
         }
         let is_replicated =
             in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let include_trace_linked = !force_legacy_empty
+            && !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE,
+            );
+        if user_id.is_empty() && include_trace_linked {
+            return Err(DbError::InvalidArgument(
+                "DELETE USER requires a non-empty user_id".into(),
+            ));
+        }
         if db.columnar.has_pending_cold() {
             let msg = "cannot complete GDPR purge while cold segment(s) are detached; attach cold object store first".to_string();
             return Err(if is_replicated {
@@ -17327,11 +17541,11 @@ impl TrajectDb {
         if !is_replicated {
             db.columnar.ensure_tape_purges_ready()?;
         }
+        // Re-drive any stateless purge whose WAL record and remote span rewrite already committed
+        // before a post-commit failure (even if remote spans are now absent).
+        self.redrive_pending_stateless_purges(&mut db)?;
         let ver = purge_floor_ns();
-        let keys = db
-            .eval_lsm
-            .plan_purge(PurgeTarget::User(user_id), PurgeVersion::Erase(ver))?;
-        let wal_payload = encode_gdpr_wal_payload(ver, user_id, &keys)?;
+        db.eval_lsm.ensure_purge_ready()?;
         let score_bound = db.eval_lsm.score_count_bound_for_purge().map_err(|e| match e {
             DbError::InvalidArgument(msg) if is_replicated => DbError::Storage(msg),
             other => other,
@@ -17352,89 +17566,229 @@ impl TrajectDb {
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = self.wan_feed_enabled();
         let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
-        let remote_removed =
-            self.begin_user_erasure(&mut db, user_id, wan_feed_on.then_some(&mut wan_targets))?;
-        if score_bound == 0 {
-            // Preserve deferred cold purge on read failure when no score links are needed.
-            let purge_lsn = db.wal.append(WalRecordType::GdprPurgeUser, &wal_payload)?;
-            // A torn ledger append is cut on reopen only while retained WAL holds its record.
-            db.wal.sync_pending()?;
-            db.columnar.record_tape_user_purge(user_id, purge_lsn)?;
-        }
-
         let target = SpanUserMatch::purge(user_id);
         let mut ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
-        let mem_spans = db.span_memtable.snapshot_all();
-        for sp in &mem_spans {
-            if target.matches(sp) {
-                ivf_excluded_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
-                if wan_feed_on
-                    && let Some(t) = WanSpanDeleteTarget::from_span(sp)
-                {
-                    wan_targets.push(t);
-                }
-            }
-        }
-        let plan = plan_user_segment_deletes(
-            &db.columnar,
-            target,
-            &mut ivf_excluded_ids,
-            wan_feed_on.then_some(&mut wan_targets),
-        )?;
         let mut lsm_deleted = 0usize;
         // Raw score keys erased below, retracted from score MVs after the inner lock is
         // released (`TRA-310`).
         let mut mv_score_deletes: Vec<(String, u64)> = Vec::new();
-        if score_bound != 0 {
-            // Resolve the exact score keys before anything is erased and log them inside the
-            // one `GdprPurgeUser` record, next to the other purge keys. The purge is then a
-            // single WAL append: if it fails, nothing is erased, and replay or a follower
-            // erases spans and scores together. Logging the keys matters because replay and
-            // followers may no longer have the spans, and a failed lookup must leave the
-            // links available for retry. Rows under a linked score's older unscoped keys are
-            // erased too. While applying a Multi-Raft entry, this happens only when the entry
-            // is recorded at `LEGACY_SCORE_KEY_ERASURE_SEMANTICS_LEVEL` or higher: every replica
-            // that applies such an entry implements the rule, and the lookup reads only
-            // replicated state. Below that level every replica keeps the earlier key set. The
-            // Multi-Raft entry is the only path that runs this statement again on other
-            // replicas; WAL followers apply the logged keys. A `DELETE USER` that runs as a
-            // replicated apply without one, such as in a migration on a single node, erases
-            // these rows too.
-            let legacy_keys = crate::cluster::multi_raft::current_raft_apply_entry().is_none()
-                || crate::cluster::multi_raft::raft_apply_semantics_at_least(
-                    LEGACY_SCORE_KEY_ERASURE_SEMANTICS_LEVEL,
-                );
-            let score_keys = user_score_deletes(
-                &db,
-                target,
-                &ivf_excluded_ids,
-                &mem_spans,
-                score_bound,
-                ver,
-                legacy_keys,
+        let needs_trace_links =
+            include_trace_linked && db.eval_lsm.has_trace_linked_purge_candidates()?;
+        let (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext) = if !needs_trace_links
+            && score_bound == 0
+        {
+            // Fast path when no span-link lookup is required before WAL commit (below
+            // `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`, legacy empty-user erasure replay, or when no
+            // live score/trace-linked Eval LSM candidate exists). Committing `GdprPurgeUser`
+            // before scanning cold columnar segments preserves deferred cold purge on transient
+            // cold-store read failures while emitting identical V3 WAL bytes.
+            let purge_target = PurgeTarget::legacy_user(user_id);
+            let eval_plan = db.eval_lsm.plan_purge_with_scope(
+                &purge_target,
+                PurgeVersion::Erase(ver),
+                false,
             )?;
-            let score_tombstones: Vec<(String, u64)> = score_keys
-                .iter()
-                .map(|(key, version)| {
-                    (format!("{}{key}", crate::storage::eval_lsm::SCORE_NS_PREFIX), *version)
-                })
-                .collect();
-            let mut logged_keys = keys.clone();
-            logged_keys.extend(score_tombstones.iter().cloned());
-            let wal_payload = encode_gdpr_wal_payload(ver, user_id, &logged_keys)?;
-            let purge_lsn = db.wal.append(WalRecordType::GdprPurgeUser, &wal_payload)?;
-            db.wal.sync_pending()?;
-            db.columnar.record_tape_user_purge(user_id, purge_lsn)?;
-            // The record above already holds these tombstones; apply them without another
-            // WAL write. Invalidate cached results even if a later tombstone flush fails.
-            db.data_generation.fetch_add(1, Ordering::Relaxed);
-            lsm_deleted = db.eval_lsm.apply_purge(score_tombstones)?;
-            mv_score_deletes = score_keys;
-            if lsm_deleted != 0 && db.config.wal_sync_mode != SyncMode::Always {
-                db.wal.sync()?;
+            let wal_payload = encode_gdpr_wal_payload(ver, user_id, &eval_plan.tombstones)?;
+            self.begin_span_view_rebuild(&db)?;
+            // Preserve deferred cold purge on read failure when no span-link lookup is needed.
+            // Commit WAL atomically BEFORE mutating remote S3 segments or local spans.
+            let (_, purge_lsn) = db
+                .wal
+                .append_records_atomic(&[(WalRecordType::GdprPurgeUser, &wal_payload)], true)?;
+            if self.is_stateless_s3() && include_trace_linked {
+                db.pending_stateless_purges.push(PendingStatelessPurge {
+                    record_type: WalRecordType::GdprPurgeUser,
+                    dataset_payloads: Vec::new(),
+                    wal_payload,
+                });
             }
-        }
-        drop(mem_spans);
+            db.columnar.record_tape_user_purge(user_id, purge_lsn)?;
+            let remote_removed = if self.is_stateless_s3() {
+                self.begin_user_erasure(&mut db, user_id, wan_feed_on.then_some(&mut wan_targets))?
+            } else {
+                0
+            };
+            #[cfg(test)]
+            check_stateless_post_commit_fault()?;
+            let mem_spans = db.span_memtable.snapshot_all();
+            for sp in &mem_spans {
+                if target.matches(sp) {
+                    ivf_excluded_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                    if wan_feed_on
+                        && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                    {
+                        wan_targets.push(t);
+                    }
+                }
+            }
+            let plan = plan_user_segment_deletes(&db.columnar, target, &mut ivf_excluded_ids, wan_feed_on.then_some(&mut wan_targets))?;
+            (remote_removed, plan, eval_plan, None, false)
+        } else {
+            let mem_spans = db.span_memtable.snapshot_all();
+            for sp in &mem_spans {
+                if target.matches(sp) {
+                    ivf_excluded_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                    if wan_feed_on
+                        && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                    {
+                        wan_targets.push(t);
+                    }
+                }
+            }
+            let plan = plan_user_segment_deletes(&db.columnar, target, &mut ivf_excluded_ids, wan_feed_on.then_some(&mut wan_targets))?;
+            let (merkle_links, purge_target) = if include_trace_linked {
+                // Level >= 2 / direct execution ALWAYS resolves the exact same logical link set
+                // independent of `score_bound` or physical SST compaction layout.
+                let mut links = resolve_user_trace_links_from_stores(
+                    &db.columnar,
+                    target,
+                    &ivf_excluded_ids,
+                    &mem_spans,
+                    db.lww_read_dedup_needed.load(Ordering::Acquire),
+                    Some(&db.lww_tombstones),
+                )?;
+                // In stateless S3 mode spans live in remote object storage rather than local
+                // columnar segments; scan them READ-ONLY before planning and WAL commit so any
+                // planning or WAL failure never mutates remote S3 segments!
+                if self.is_stateless_s3() {
+                    let remote = self.scan_remote_user_links(user_id)?;
+                    links
+                        .exclusive_traces
+                        .extend(remote.exclusive_traces.iter().copied());
+                    links
+                        .exclusive_traces
+                        .retain(|tid| !remote.other_user_traces.contains(tid));
+                    links
+                        .erased_spans
+                        .extend(remote.erased_spans.iter().copied());
+                    links
+                        .erased_spans
+                        .retain(|sid| !remote.other_user_spans.contains(sid));
+                }
+                let purge_target = PurgeTarget::user_with_links(
+                    user_id,
+                    links.exclusive_traces.clone(),
+                    links.erased_spans.clone(),
+                )?;
+                (Some(links), purge_target)
+            } else {
+                // Below `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`, match legacy namespaces strictly
+                // by `user_id == uid` without trace-link expansion (even when `score_bound != 0`).
+                (None, PurgeTarget::legacy_user(user_id))
+            };
+            let eval_plan = db.eval_lsm.plan_purge_with_scope(
+                &purge_target,
+                PurgeVersion::Erase(ver),
+                include_trace_linked,
+            )?;
+            let (score_keys, score_tombstones) = if score_bound != 0 {
+                // Resolve the exact score keys before anything is erased and log them inside the
+                // one `GdprPurgeUser` record, next to the other purge keys. The purge is then a
+                // single WAL append: if it fails, nothing is erased, and replay or a follower
+                // erases spans and scores together. Logging the keys matters because replay and
+                // followers may no longer have the spans, and a failed lookup must leave the
+                // links available for retry. Rows under a linked score's older unscoped keys are
+                // erased too. While applying a Multi-Raft entry, this happens only when the entry
+                // is recorded at `LEGACY_SCORE_KEY_ERASURE_SEMANTICS_LEVEL` or higher: every replica
+                // that applies such an entry implements the rule, and the lookup reads only
+                // replicated state. Below that level every replica keeps the earlier key set. The
+                // Multi-Raft entry is the only path that runs this statement again on other
+                // replicas; WAL followers apply the logged keys. A `DELETE USER` that runs as a
+                // replicated apply without one, such as in a migration on a single node, erases
+                // these rows too.
+                let legacy_keys = crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+                    || crate::cluster::multi_raft::raft_apply_semantics_at_least(
+                        LEGACY_SCORE_KEY_ERASURE_SEMANTICS_LEVEL,
+                    );
+                let score_keys = user_score_deletes(
+                    &db,
+                    target,
+                    &ivf_excluded_ids,
+                    &mem_spans,
+                    score_bound,
+                    ver,
+                    legacy_keys,
+                )?;
+                let score_tombstones: Vec<(String, u64)> = score_keys
+                    .iter()
+                    .map(|(key, version)| {
+                        (
+                            format!("{}{key}", crate::storage::eval_lsm::SCORE_NS_PREFIX),
+                            *version,
+                        )
+                    })
+                    .collect();
+                (score_keys, score_tombstones)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let mut logged_tombstones = eval_plan.tombstones.clone();
+            logged_tombstones.extend(score_tombstones.iter().cloned());
+            let mut has_checkpoint_ext = false;
+            if include_trace_linked {
+                let extra_links = merkle_links
+                    .as_ref()
+                    .map(|l| merkle_purge::MerkleExtraLinks {
+                        exclusive_traces: &l.exclusive_traces,
+                        erased_spans: &l.erased_spans,
+                    });
+                let cp_tombstones = merkle_purge::plan_checkpoint_tombstones(
+                    &db.eval_lsm,
+                    MerklePurgeTarget::User(user_id),
+                    ver,
+                    None,
+                    true,
+                    extra_links,
+                )?;
+                has_checkpoint_ext = !cp_tombstones.is_empty();
+                logged_tombstones.extend(cp_tombstones);
+            }
+            let rewritten_datasets = db
+                .eval_lsm
+                .build_rewritten_datasets(&eval_plan.dataset_rewrites)?;
+            let dataset_payloads: Vec<Vec<u8>> = rewritten_datasets
+                .iter()
+                .map(DatasetSnapshot::encode_bin)
+                .collect();
+            let wal_payload = encode_gdpr_wal_payload(ver, user_id, &logged_tombstones)?;
+            self.begin_span_view_rebuild(&db)?;
+            // Commit all WAL frames in ONE atomic write+sync ordered
+            // `[DatasetSnapshot*?, GdprPurgeUser(V3)]` BEFORE any destructive remote S3 rewrite
+            // or local mutation. When `include_trace_linked` is false (level 1), `logged_tombstones`
+            // holds only legacy V3 namespaces (`dev`-identical bytes). When extended tombstones are
+            // present, carrying them in the single `V3\0` record avoids unknown record types on
+            // v1.12.0 while failing closed on `dev` WAL followers rather than silently dropping them.
+            let mut wal_records: Vec<(WalRecordType, &[u8])> =
+                Vec::with_capacity(1 + dataset_payloads.len());
+            for payload in &dataset_payloads {
+                wal_records.push((WalRecordType::DatasetSnapshot, payload.as_slice()));
+            }
+            wal_records.push((WalRecordType::GdprPurgeUser, wal_payload.as_slice()));
+            let (_, purge_lsn) = db.wal.append_records_atomic(&wal_records, true)?;
+            if self.is_stateless_s3() && include_trace_linked {
+                db.pending_stateless_purges.push(PendingStatelessPurge {
+                    record_type: WalRecordType::GdprPurgeUser,
+                    dataset_payloads: dataset_payloads.clone(),
+                    wal_payload,
+                });
+            }
+            db.columnar.record_tape_user_purge(user_id, purge_lsn)?;
+            let remote_removed = if self.is_stateless_s3() {
+                self.begin_user_erasure(&mut db, user_id, wan_feed_on.then_some(&mut wan_targets))?
+            } else {
+                0
+            };
+            #[cfg(test)]
+            check_stateless_post_commit_fault()?;
+            if !score_tombstones.is_empty() {
+                // The record above already holds these tombstones; apply them without another
+                // WAL write. Invalidate cached results even if a later tombstone flush fails.
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                lsm_deleted = db.eval_lsm.apply_purge(score_tombstones)?;
+                mv_score_deletes = score_keys;
+            }
+            (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext)
+        };
         // Persist `.tivf` purge exclusions durably BEFORE mutating segments/memtable so a crash
         // before `.tivf` compaction finishes can never resurrect deleted vectors (`TRA-22`).
         record_ivf_exclusions_durable(
@@ -17443,7 +17797,19 @@ impl TrajectDb {
             &HashSet::new(),
             db.config.resolved_key_ring().as_ref(),
         )?;
-        lsm_deleted += self.purge_payloads(&mut db, MerklePurgeTarget::User(user_id), ver)?;
+        let extra_links = merkle_links
+            .as_ref()
+            .map(|l| merkle_purge::MerkleExtraLinks {
+                exclusive_traces: &l.exclusive_traces,
+                erased_spans: &l.erased_spans,
+            });
+        lsm_deleted += self.purge_payloads(
+            &mut db,
+            MerklePurgeTarget::User(user_id),
+            ver,
+            include_trace_linked,
+            extra_links,
+        )?;
         let mem_removed = db.span_memtable.retain_active(|s| !target.matches(s));
         let (segs_rewritten, seg_removed) =
             soft_delete_user_segments_inner(&mut db, plan, |sid| {
@@ -17451,7 +17817,14 @@ impl TrajectDb {
             })?;
         let seg_removed = seg_removed + remote_removed;
 
-        lsm_deleted += db.eval_lsm.apply_purge(keys)?;
+        let has_dataset_rewrites = !eval_plan.dataset_rewrites.is_empty();
+        lsm_deleted += db.eval_lsm.apply_purge_plan(eval_plan)?;
+        if include_trace_linked && (lsm_deleted > 0 || has_checkpoint_ext || has_dataset_rewrites) {
+            db.eval_lsm.flush()?;
+        }
+        if self.is_stateless_s3() {
+            db.pending_stateless_purges.clear();
+        }
 
         let rebuild_res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
             &mut db,
@@ -18178,11 +18551,28 @@ impl TrajectDb {
         result
     }
 
+    /// Legacy compatibility entry point for replaying an erasure-ledger record whose archived
+    /// target was the zero trace ID (`0000...0000`, written by pre-validation builds). Preserves
+    /// legacy span + legacy Eval LSM semantics without touching trace-linked namespaces.
+    pub(crate) fn purge_trace_legacy_zero(&self) -> Result<JsonValue> {
+        self.purge_trace_except_inner(&TraceId::ZERO, None, None, true)
+    }
+
     fn purge_trace_except_with_ctx(
         &self,
         trace_id: &TraceId,
         snapshot_keys: Option<&HashSet<String>>,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<JsonValue> {
+        self.purge_trace_except_inner(trace_id, snapshot_keys, qctx, false)
+    }
+
+    fn purge_trace_except_inner(
+        &self,
+        trace_id: &TraceId,
+        snapshot_keys: Option<&HashSet<String>>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        force_legacy_zero: bool,
     ) -> Result<JsonValue> {
         self.ensure_writable()?;
         if let Some(qc) = qctx {
@@ -18202,6 +18592,16 @@ impl TrajectDb {
         }
         let is_replicated =
             in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let force_legacy_zero = force_legacy_zero || (trace_id.is_zero() && snapshot_keys.is_some());
+        let include_trace_linked = !force_legacy_zero
+            && !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE,
+            );
+        if trace_id.is_zero() && include_trace_linked {
+            return Err(DbError::InvalidArgument(
+                "PURGE TRACE requires a non-zero trace_id".into(),
+            ));
+        }
         if db.columnar.has_pending_cold() {
             let msg = "cannot complete trace purge while cold segment(s) are detached; attach cold object store first".to_string();
             return Err(if is_replicated {
@@ -18215,6 +18615,7 @@ impl TrajectDb {
         if !is_replicated {
             db.columnar.ensure_tape_purges_ready()?;
         }
+        self.redrive_pending_stateless_purges(&mut db)?;
         // TRA-80: a live erasure must not skip a legacy segment on an unverified zonemap or
         // Bloom. Check before anything is logged.
         if snapshot_keys.is_none() {
@@ -18222,30 +18623,86 @@ impl TrajectDb {
         }
         let hex = trace_id.to_hex();
         let ver = if snapshot_keys.is_some() { 0 } else { purge_floor_ns() };
-        let mut keys = db.eval_lsm.plan_purge(PurgeTarget::Trace(*trace_id), PurgeVersion::Erase(ver))?;
+        let purge_target = if include_trace_linked {
+            PurgeTarget::trace(*trace_id)?
+        } else {
+            PurgeTarget::legacy_trace(*trace_id)
+        };
+        let mut eval_plan = db.eval_lsm.plan_purge_with_scope(
+            &purge_target,
+            PurgeVersion::Erase(ver),
+            include_trace_linked,
+        )?;
         if let Some(keep) = snapshot_keys {
-            keys.retain(|(key, _)| !keep.contains(key));
+            eval_plan.tombstones.retain(|(key, _)| !keep.contains(key));
+            eval_plan
+                .dataset_rewrites
+                .retain(|rw| !keep.contains(&rw.key));
         }
         let scores_changed = self.stateless_s3.is_some()
-            && keys.iter().any(|(key, _)| key.starts_with(crate::storage::eval_lsm::SCORE_NS_PREFIX));
-        let wal_payload = encode_gdpr_wal_payload(ver, &hex, &keys)?;
+            && eval_plan
+                .tombstones
+                .iter()
+                .any(|(key, _)| key.starts_with(crate::storage::eval_lsm::SCORE_NS_PREFIX));
+        let mut logged_tombstones = eval_plan.tombstones.clone();
+        let mut has_checkpoint_ext = false;
+        if include_trace_linked {
+            let cp_tombstones = merkle_purge::plan_checkpoint_tombstones(
+                &db.eval_lsm,
+                MerklePurgeTarget::Trace(*trace_id),
+                ver,
+                snapshot_keys,
+                true,
+                None,
+            )?;
+            has_checkpoint_ext = !cp_tombstones.is_empty();
+            logged_tombstones.extend(cp_tombstones);
+        }
+        let rewritten_datasets = db
+            .eval_lsm
+            .build_rewritten_datasets(&eval_plan.dataset_rewrites)?;
+        let dataset_payloads: Vec<Vec<u8>> = rewritten_datasets
+            .iter()
+            .map(DatasetSnapshot::encode_bin)
+            .collect();
+        let wal_payload = encode_gdpr_wal_payload(ver, &hex, &logged_tombstones)?;
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = snapshot_keys.is_none() && self.wan_feed_enabled();
         let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
-        let remote_removed = self.begin_span_erasure(&db, |sp| {
-            let matched = sp.trace_id == *trace_id;
-            if matched
-                && wan_feed_on
-                && let Some(t) = WanSpanDeleteTarget::from_span(sp)
-            {
-                wan_targets.push(t);
-            }
-            Ok(matched)
-        })?;
-        let purge_lsn = db.wal.append(WalRecordType::GdprPurgeTrace, &wal_payload)?;
-        // A torn ledger append is cut on reopen only while retained WAL holds its record.
-        db.wal.sync_pending()?;
+        self.begin_span_view_rebuild(&db)?;
+        let mut wal_records: Vec<(WalRecordType, &[u8])> =
+            Vec::with_capacity(1 + dataset_payloads.len());
+        for payload in &dataset_payloads {
+            wal_records.push((WalRecordType::DatasetSnapshot, payload.as_slice()));
+        }
+        wal_records.push((WalRecordType::GdprPurgeTrace, wal_payload.as_slice()));
+        // Single atomic write+sync BEFORE destructive remote S3 segment rewrites so `GdprPurgeTrace`
+        // (V3) is the final commit frame and a torn ledger append can be cut on reopen against retained WAL.
+        let (_, purge_lsn) = db.wal.append_records_atomic(&wal_records, true)?;
+        if self.is_stateless_s3() && include_trace_linked {
+            db.pending_stateless_purges.push(PendingStatelessPurge {
+                record_type: WalRecordType::GdprPurgeTrace,
+                dataset_payloads: dataset_payloads.clone(),
+                wal_payload,
+            });
+        }
         db.columnar.record_tape_trace_purge(*trace_id, purge_lsn)?;
+        let remote_removed = if self.is_stateless_s3() {
+            self.begin_span_erasure(&db, |sp| {
+                let matched = sp.trace_id == *trace_id;
+                if matched
+                    && wan_feed_on
+                    && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                {
+                    wan_targets.push(t);
+                }
+                Ok(matched)
+            })?
+        } else {
+            0
+        };
+        #[cfg(test)]
+        check_stateless_post_commit_fault()?;
 
         let mut tset = HashSet::new();
         tset.insert(*trace_id);
@@ -18268,6 +18725,8 @@ impl TrajectDb {
             MerklePurgeTarget::Trace(*trace_id),
             ver,
             snapshot_keys,
+            include_trace_linked,
+            None,
         )?;
         let mem_removed = db
             .span_memtable
@@ -18278,7 +18737,9 @@ impl TrajectDb {
             })?;
 
         let purged_score_deletes: Vec<(String, u64)> = if self.mv_catalog.has_mvs() {
-            keys.iter()
+            eval_plan
+                .tombstones
+                .iter()
                 .filter_map(|(k, v)| {
                     k.strip_prefix(crate::storage::eval_lsm::SCORE_NS_PREFIX)
                         .map(|raw| (raw.to_string(), *v))
@@ -18287,7 +18748,14 @@ impl TrajectDb {
         } else {
             Vec::new()
         };
-        lsm_deleted += db.eval_lsm.apply_purge(keys)?;
+        let has_dataset_rewrites = !eval_plan.dataset_rewrites.is_empty();
+        lsm_deleted += db.eval_lsm.apply_purge_plan(eval_plan)?;
+        if include_trace_linked && (lsm_deleted > 0 || has_checkpoint_ext || has_dataset_rewrites) {
+            db.eval_lsm.flush()?;
+        }
+        if self.is_stateless_s3() {
+            db.pending_stateless_purges.clear();
+        }
 
         let rebuild_res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
             &mut db,
@@ -20244,6 +20712,42 @@ impl TrajectDb {
             .map(|r| (r.is_superuser || r.can_admin, r.grants.allowed_tables.clone())))
     }
 
+    /// Capture a lock-free RBAC + RLS authorization snapshot for dictionary reads (`dictGet*`,
+    /// `dictHas`). Returns `Ok(None)` for unauthenticated or superuser callers and fails closed
+    /// with `DbError::PermissionDenied` if `active_role` does not exist.
+    ///
+    /// Source-table metadata is loaded lazily on the first dictionary lookup so queries that do
+    /// not touch dictionaries incur zero custom-table catalog reads; callers about to hold a
+    /// custom-table write lock should call `warm_source_table_meta()` when dictionaries exist.
+    pub(crate) fn dict_read_scope(
+        &self,
+        active_role: Option<&str>,
+        caller_tenant: Option<String>,
+    ) -> Result<Option<Arc<crate::storage::dictionaries::DictReadScope>>> {
+        let Some(role_name) = active_role else {
+            return Ok(None);
+        };
+        let Some(info) = self.lookup_cached_role_by_name(role_name)? else {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied: unknown role '{role_name}'"
+            )));
+        };
+        if info.is_superuser {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(
+            crate::storage::dictionaries::DictReadScope::new(
+                info.role_name,
+                false,
+                info.can_admin,
+                caller_tenant,
+                info.grants,
+                info.rls_policies,
+                Some(Arc::clone(&self.custom_tables)),
+            ),
+        )))
+    }
+
     /// Check every affected table against one live ACL snapshot. An operation without
     /// a table target requires the role-wide privilege, not just any table grant.
     pub(crate) fn role_can_write(&self, role: Option<&str>, tables: &[&str]) -> bool {
@@ -20581,6 +21085,19 @@ impl TrajectDb {
         let key = Self::prepared_stmt_key(role, name);
         db.prepared_stmts.insert(key, sql_template.to_string());
         Ok(())
+    }
+
+    pub(crate) fn get_prepared_statement(
+        &self,
+        role: Option<&str>,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = Self::prepared_stmt_key(role, name);
+        Ok(db.prepared_stmts.get(&key).cloned())
     }
 
     pub fn execute_prepared(&self, name: &str, params: &[String]) -> Result<QueryResult> {
@@ -21310,7 +21827,6 @@ impl TrajectDb {
                 WalRecordType::GdprPurgeUser => {
                     if let Some(mut purge) = decode_gdpr_wal_payload(&entry.payload)? {
                         let uid = purge.target;
-                        let target = PurgeTarget::User(uid);
                         let span_target = SpanUserMatch::purge(uid);
                         // Read every segment the physical purge below may touch, and fail the
                         // apply before any mutation if one cannot be read. Skipping it would
@@ -21328,12 +21844,19 @@ impl TrajectDb {
                                 }
                             }
                         }
-                        for sp in db.span_memtable.snapshot_active() {
-                            if span_target.matches(&sp) {
+                        for sp in &db.span_memtable.snapshot_active() {
+                            if span_target.matches(sp) {
                                 replicated_ivf_excluded_ids
                                     .insert(pack_ivf_id(sp.trace_id, sp.span_id));
                             }
                         }
+                        // Legacy V1/V2 leader records and `dev`/level-1 V3 records (no extended
+                        // keys) keep exact `dev` semantics on the follower. A V3 record carrying
+                        // extended/checkpoint tombstones enables level-2 semantics self-contained.
+                        let target = PurgeTarget::legacy_user(uid);
+                        let include_trace_linked =
+                            purge.include_trace_linked && purge.plan.is_some() && !uid.is_empty();
+                        let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
                         record_ivf_exclusions_durable(
                             &db.config.data_dir,
                             &replicated_ivf_excluded_ids,
@@ -21341,7 +21864,7 @@ impl TrajectDb {
                             db.config.resolved_key_ring().as_ref(),
                         )?;
                         self.begin_user_erasure(&mut db, uid, None)?;
-                        let wal_lsn = purge.append_on_follower(&mut db, &entry, target)?;
+                        let wal_lsn = purge.append_on_follower(&mut db, &entry, &target)?;
                         if pending_score_deletes {
                             // Make the score keys durable before erasing their span links.
                             db.wal.sync()?;
@@ -21349,14 +21872,36 @@ impl TrajectDb {
                         }
                         db.wal.sync_pending()?;
                         db.columnar.record_tape_user_purge(uid, wal_lsn)?;
+                        if !ext_tombstones.is_empty() {
+                            let inner = &mut *db;
+                            merkle_purge::queue_extended_blobs_for_keys(
+                                &inner.eval_lsm,
+                                &mut inner.merkle,
+                                &ext_tombstones,
+                                None,
+                            )?;
+                        }
                         let ver = purge.floor.unwrap_or_else(now_unix_nanos);
-                        self.purge_payloads(&mut db, MerklePurgeTarget::User(uid), ver)?;
+                        self.purge_payloads(
+                            &mut db,
+                            MerklePurgeTarget::User(uid),
+                            ver,
+                            include_trace_linked,
+                            None,
+                        )?;
                         db.span_memtable.retain_active(|s| !span_target.matches(s));
                         db.columnar.purge_user_during_replay_at_lsn(uid, wal_lsn)?;
+                        let had_ext = !ext_tombstones.is_empty();
+                        if had_ext {
+                            db.eval_lsm.apply_purge(ext_tombstones)?;
+                        }
                         // A leader logs linked score keys inside this record instead of
                         // separate `EvalDelete` records.
-                        if !purge.replay(&mut db.eval_lsm, target)?.is_empty() {
+                        if !purge.replay(&mut db.eval_lsm, &target, None, false)?.is_empty() {
                             deleted_scores = true;
+                        }
+                        if had_ext {
+                            db.eval_lsm.flush()?;
                         }
                         applied += 1;
                     }
@@ -21365,6 +21910,16 @@ impl TrajectDb {
                     if let Some(mut purge) = decode_gdpr_wal_payload(&entry.payload)?
                         && let Ok(tid) = TraceId::parse_flexible(purge.target)
                     {
+                        let include_trace_linked = purge.include_trace_linked
+                            && purge.plan.is_some()
+                            && purge.floor != Some(0)
+                            && !tid.is_zero();
+                        let target = if include_trace_linked {
+                            PurgeTarget::trace(tid)?
+                        } else {
+                            PurgeTarget::legacy_trace(tid)
+                        };
+                        let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
                         replicated_ivf_excluded_traces.insert(tid);
                         record_ivf_exclusions_durable(
                             &db.config.data_dir,
@@ -21373,18 +21928,39 @@ impl TrajectDb {
                             db.config.resolved_key_ring().as_ref(),
                         )?;
                         self.begin_span_erasure(&db, |sp| Ok(sp.trace_id == tid))?;
-                        let wal_lsn =
-                            purge.append_on_follower(&mut db, &entry, PurgeTarget::Trace(tid))?;
+                        let wal_lsn = purge.append_on_follower(&mut db, &entry, &target)?;
                         db.wal.sync_pending()?;
                         db.columnar.record_tape_trace_purge(tid, wal_lsn)?;
+                        if !ext_tombstones.is_empty() {
+                            let inner = &mut *db;
+                            merkle_purge::queue_extended_blobs_for_keys(
+                                &inner.eval_lsm,
+                                &mut inner.merkle,
+                                &ext_tombstones,
+                                None,
+                            )?;
+                        }
                         let ver = purge.floor.unwrap_or_else(now_unix_nanos);
-                        self.purge_payloads(&mut db, MerklePurgeTarget::Trace(tid), ver)?;
+                        self.purge_payloads(
+                            &mut db,
+                            MerklePurgeTarget::Trace(tid),
+                            ver,
+                            include_trace_linked,
+                            None,
+                        )?;
                         let mut tset = HashSet::new();
                         tset.insert(tid);
                         db.span_memtable
                             .retain_active_for_traces(&tset, |s| s.trace_id != tid);
                         db.columnar.purge_trace_during_replay_at_lsn(tid, wal_lsn)?;
-                        purge.replay(&mut db.eval_lsm, PurgeTarget::Trace(tid))?;
+                        let had_ext = !ext_tombstones.is_empty();
+                        if had_ext {
+                            db.eval_lsm.apply_purge(ext_tombstones)?;
+                        }
+                        purge.replay(&mut db.eval_lsm, &target, None, false)?;
+                        if had_ext {
+                            db.eval_lsm.flush()?;
+                        }
                         deleted_scores = true;
                         applied += 1;
                     }
@@ -21462,6 +22038,22 @@ impl TrajectDb {
                         let mut one = HashSet::with_capacity(1);
                         one.insert(tid);
                         let _ = purge_trace_aux_in_eval_lsm(&mut db.eval_lsm, &one, ver, false)?;
+                        applied += 1;
+                    } else if let Some(keys) = decode_eval_key_deletes_wal(&entry.payload)? {
+                        db.wal
+                            .append(WalRecordType::RebalancePruneAux, &entry.payload)?;
+                        let inner = &mut *db;
+                        merkle_purge::queue_extended_blobs_for_keys(
+                            &inner.eval_lsm,
+                            &mut inner.merkle,
+                            &keys,
+                            None,
+                        )?;
+                        let has_checkpoint_ext = keys.iter().any(|(k, _)| k.starts_with("4:"));
+                        db.eval_lsm.apply_purge(keys)?;
+                        if has_checkpoint_ext {
+                            db.eval_lsm.flush()?;
+                        }
                         applied += 1;
                     }
                 }
@@ -27577,17 +28169,27 @@ impl TrajectDb {
     }
 
     pub(crate) fn import_snapshot_keys(&self, raw: &str, seen: Option<&mut HashSet<String>>) -> Result<()> {
+        let parsed = crate::storage::eval_lsm::EvalLsmStore::parse_snapshot_keys(raw)?;
         let mut db = self
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        // Keyed snapshot entries include roles and RLS policies (`TRA-199`). Send auth readers
-        // to the store until the cache is rebuilt, so a failed import never leaves stale grants.
+        // Keyed snapshot entries include roles and RLS policies. Send auth readers to the store
+        // until the cache is rebuilt, so a failed import never leaves stale grants.
         self.auth_cache
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
             .valid = false;
-        db.eval_lsm.import_snapshot_keys(raw, seen)?;
+        {
+            let inner = &mut *db;
+            merkle_purge::queue_snapshot_delete_blobs(
+                &inner.eval_lsm,
+                &mut inner.merkle,
+                &self.media_acl,
+                parsed.deleted_keys(),
+            )?;
+        }
+        db.eval_lsm.apply_snapshot_keys(parsed, seen)?;
         db.merkle.invalidate_visibility();
         db.data_generation.fetch_add(1, Ordering::Release);
         self.rebuild_auth_cache_locked(&db);
@@ -31412,8 +32014,168 @@ fn purge_trace_aux_in_eval_lsm(
     Ok(deleted)
 }
 
+struct PostPurgeWalWrites {
+    media_puts: HashMap<String, u64>,
+    eval_latest: HashMap<String, u64>,
+}
+
+fn collect_post_purge_eval_writes(wal_entries: &[WalEntry]) -> Result<PostPurgeWalWrites> {
+    let mut media_puts = HashMap::new();
+    let mut eval_latest: HashMap<String, u64> = HashMap::new();
+    let mut record = |ns: LsmNamespace, raw_key: &str, lsn: u64| {
+        let ck = EvalLsmStore::composite_key(ns, raw_key);
+        eval_latest
+            .entry(ck)
+            .and_modify(|prev| *prev = (*prev).max(lsn))
+            .or_insert(lsn);
+    };
+    for entry in wal_entries.iter().skip_while(|e| {
+        !(matches!(
+            e.record_type,
+            WalRecordType::GdprPurgeUser | WalRecordType::GdprPurgeTrace
+        ) || (e.record_type == WalRecordType::RebalancePruneAux
+            && e.payload.starts_with(EVAL_KEY_DELETES_WAL_MAGIC)))
+    }) {
+        match entry.record_type {
+            WalRecordType::EvalPut => {
+                if let Ok(sc) = EvalScore::decode_bin(&entry.payload) {
+                    record(LsmNamespace::Score, &sc.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::DatasetSnapshot => {
+                if let Ok(ds) = DatasetSnapshot::decode_bin(&entry.payload) {
+                    record(LsmNamespace::Dataset, &ds.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::Experiment => {
+                if let Ok(exp) = Experiment::decode_bin(&entry.payload) {
+                    record(LsmNamespace::Experiment, &exp.experiment_id, entry.lsn);
+                }
+            }
+            WalRecordType::Checkpoint => {
+                if let Ok(cp) = crate::model::eval::ReplayCheckpoint::decode_bin(&entry.payload) {
+                    record(LsmNamespace::Checkpoint, &cp.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::RlSignal => {
+                if let Ok(s) = RlSignal::decode_bin(&entry.payload) {
+                    record(LsmNamespace::RlSignal, &s.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::Memory => {
+                if let Ok(m) = MemoryRecord::decode_bin(&entry.payload) {
+                    record(LsmNamespace::Memory, &m.memory_id, entry.lsn);
+                }
+            }
+            WalRecordType::SensorFrame => {
+                if let Ok(f) = SensorFrame::decode_bin(&entry.payload) {
+                    record(LsmNamespace::SensorFrame, &f.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::PlanGraph => {
+                if let Ok(p) = PlanGraph::decode_bin(&entry.payload) {
+                    record(LsmNamespace::PlanGraph, &p.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::MediaAsset => {
+                let asset = MediaAsset::decode_bin(&entry.payload)?;
+                media_puts.insert(MediaAclStore::asset_key(&asset), entry.lsn);
+                record(LsmNamespace::MediaAsset, &asset.lsm_key(), entry.lsn);
+            }
+            WalRecordType::ComputerAction => {
+                if let Ok(c) = ComputerAction::decode_bin(&entry.payload) {
+                    record(LsmNamespace::ComputerAction, &c.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::VoiceSession => {
+                if let Ok(vs) = VoiceSession::decode_bin(&entry.payload) {
+                    record(LsmNamespace::VoiceSession, &vs.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::VoiceTurn => {
+                if let Ok(vt) = VoiceTurn::decode_bin(&entry.payload) {
+                    record(LsmNamespace::VoiceTurn, &vt.lsm_key(), entry.lsn);
+                }
+            }
+            WalRecordType::MediaTrack => {
+                if let Ok(mt) = MediaTrack::decode_bin(&entry.payload) {
+                    record(LsmNamespace::MediaTrack, &mt.track_id, entry.lsn);
+                    for c in &mt.chunks {
+                        let ck = format!("{}:{:010}", mt.track_id, c.chunk_index);
+                        record(LsmNamespace::MediaChunk, &ck, entry.lsn);
+                    }
+                }
+            }
+            WalRecordType::MediaChunk => {
+                if let Some((tid, chunk)) = decode_media_chunk_wal(&entry.payload) {
+                    let ck = format!("{tid}:{:010}", chunk.chunk_index);
+                    record(LsmNamespace::MediaChunk, &ck, entry.lsn);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(PostPurgeWalWrites {
+        media_puts,
+        eval_latest,
+    })
+}
+
+const EVAL_KEY_DELETES_WAL_MAGIC: &[u8; 16] = b"TDB_EVAL_DEL_V1\0";
+
+fn is_v3_tombstone_key(key: &str) -> bool {
+    matches!(
+        key.split_once(':'),
+        Some(("1" | "7" | "10" | "11" | "18" | "19" | "20" | "21", _))
+    )
+}
+
+fn is_extended_tombstone_key(key: &str) -> bool {
+    matches!(key.split_once(':'), Some(("3" | "4" | "6" | "8" | "9", _)))
+}
+
+fn decode_eval_key_deletes_wal(payload: &[u8]) -> Result<Option<Vec<(String, u64)>>> {
+    fn invalid() -> DbError {
+        DbError::Corruption("invalid extended Eval LSM delete WAL payload".into())
+    }
+    fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64> {
+        crate::codec::varint::decode_u64(data, pos).map_err(|_| invalid())
+    }
+    let Some(rest) = payload.strip_prefix(EVAL_KEY_DELETES_WAL_MAGIC) else {
+        return Ok(None);
+    };
+    let Some((floor_bytes, data)) = rest.split_first_chunk::<8>() else {
+        return Err(invalid());
+    };
+    let floor = u64::from_le_bytes(*floor_bytes);
+    let mut pos = 0;
+    let count = usize::try_from(read_u64(data, &mut pos)?).map_err(|_| invalid())?;
+    let mut keys = Vec::with_capacity(count.min(data.len().saturating_sub(pos)));
+    for _ in 0..count {
+        let version = floor
+            .checked_add(read_u64(data, &mut pos)?)
+            .ok_or_else(invalid)?;
+        let len = usize::try_from(read_u64(data, &mut pos)?).map_err(|_| invalid())?;
+        let end = pos.checked_add(len).ok_or_else(invalid)?;
+        let bytes = data.get(pos..end).ok_or_else(invalid)?;
+        pos = end;
+        let key = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        if !is_extended_tombstone_key(key) {
+            return Err(invalid());
+        }
+        keys.push((key.to_owned(), version));
+    }
+    if pos != data.len() {
+        return Err(invalid());
+    }
+    Ok(Some(keys))
+}
+
 // A replay can already see SSTs containing writes *after* this purge. Persist the
 // winning key/version pairs rather than raising tombstones over those later writes.
+// Uses the single `V3\0` wire format: level-1 purges carry only legacy namespaces (`dev`-identical),
+// while direct and level-2 purges append extended namespaces (`3:`, `4:`, `6:`, `8:`, `9:`) so
+// earlier builds that validate the legacy `V3\0` key whitelist fail closed instead of dropping them.
 fn encode_gdpr_wal_payload(ver: u64, target: &str, keys: &[(String, u64)]) -> Result<Vec<u8>> {
     use crate::codec::varint::encode_u64;
     let mut out = Vec::new();
@@ -31422,7 +32184,13 @@ fn encode_gdpr_wal_payload(ver: u64, target: &str, keys: &[(String, u64)]) -> Re
     encode_u64(target.len() as u64, &mut out);
     out.extend_from_slice(target.as_bytes());
     for (key, version) in keys {
-        let delta = version.checked_sub(ver)
+        if !is_v3_tombstone_key(key) && !is_extended_tombstone_key(key) {
+            return Err(DbError::Corruption(
+                "invalid GDPR V3 tombstone namespace".into(),
+            ));
+        }
+        let delta = version
+            .checked_sub(ver)
             .ok_or_else(|| DbError::Corruption("purge version below WAL floor".into()))?;
         encode_u64(delta, &mut out);
         encode_u64(key.len() as u64, &mut out);
@@ -31434,7 +32202,9 @@ fn encode_gdpr_wal_payload(ver: u64, target: &str, keys: &[(String, u64)]) -> Re
 struct GdprWal<'a> {
     target: &'a str,
     floor: Option<u64>,
-    keys: Option<Vec<(String, u64)>>,
+    plan: Option<PurgePlan>,
+    ext_tombstones: Vec<(String, u64)>,
+    include_trace_linked: bool,
 }
 
 impl GdprWal<'_> {
@@ -31442,38 +32212,52 @@ impl GdprWal<'_> {
         &mut self,
         db: &mut DbInner,
         entry: &WalEntry,
-        target: PurgeTarget<'_>,
+        target: &PurgeTarget<'_>,
     ) -> Result<u64> {
-        if self.keys.is_some() {
+        if self.plan.is_some() {
             return db.wal.append(entry.record_type, &entry.payload);
         }
-        // Only in-order apply can safely derive successors for a legacy leader.
-        // Persist that exact plan locally, before changing either spans or overlays.
+        // Only in-order apply can safely derive successors for a legacy V1/V2 leader.
+        // Legacy leaders erased legacy namespaces only, so derive strictly with
+        // `include_trace_linked = false` and persist as a single V3 record.
         let floor = self.floor.unwrap_or(0);
-        let keys = db.eval_lsm.plan_purge(target, PurgeVersion::Erase(floor))?;
-        let payload = encode_gdpr_wal_payload(floor, self.target, &keys)?;
-        self.keys = Some(keys);
-        db.wal.append(entry.record_type, &payload)
+        let plan =
+            db.eval_lsm
+                .plan_purge_with_scope(target, PurgeVersion::Erase(floor), false)?;
+        let payload = encode_gdpr_wal_payload(floor, self.target, &plan.tombstones)?;
+        let purge_lsn = db.wal.append(entry.record_type, &payload)?;
+        self.plan = Some(plan);
+        Ok(purge_lsn)
     }
 
     /// Apply the purge to the Eval LSM and return the raw score keys and versions it erased,
-    /// so open-time replay can retract them from score MVs (`TRA-310`).
+    /// so open-time replay can retract them from score MVs.
     fn replay(
         self,
         store: &mut EvalLsmStore,
-        target: PurgeTarget<'_>,
+        target: &PurgeTarget<'_>,
+        positions: Option<&EvalReplayPositions<'_>>,
+        include_trace_linked: bool,
     ) -> Result<Vec<(String, u64)>> {
-        if let Some(keys) = self.keys {
-            let scores = purged_score_keys(&keys);
-            store.replay_purge(target, keys)?;
+        if let Some(plan) = self.plan {
+            let scores = purged_score_keys(&plan.tombstones);
+            store.replay_purge_plan(target, plan, positions)?;
             return Ok(scores);
         }
-        // V2 has a fixed purge time. V1 has only an ID; retain its original
-        // clock fallback rather than raising either format above visible SSTs.
+        // V2 has a fixed purge time. V1 has only an ID; retain its original clock fallback.
+        // When startup WAL positions are available, `PurgeVersion::LegacyReplay` distinguishes
+        // pre-purge rows (even with versions above the floor) from writes made after `purge_lsn`.
         let ver = self.floor.unwrap_or_else(now_unix_nanos);
-        let keys = store.plan_purge(target, PurgeVersion::LegacyReplay(ver))?;
-        let scores = purged_score_keys(&keys);
-        store.apply_purge(keys)?;
+        let plan = store.plan_purge_with_scope(
+            target,
+            PurgeVersion::LegacyReplay {
+                floor: ver,
+                positions,
+            },
+            include_trace_linked,
+        )?;
+        let scores = purged_score_keys(&plan.tombstones);
+        store.apply_purge_plan(plan)?;
         Ok(scores)
     }
 }
@@ -31490,12 +32274,14 @@ fn purged_score_keys(keys: &[(String, u64)]) -> Vec<(String, u64)> {
 }
 
 fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
-    use crate::codec::varint::decode_u64;
     fn invalid() -> DbError {
         DbError::Corruption("invalid GDPR WAL payload".into())
     }
+    fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64> {
+        crate::codec::varint::decode_u64(data, pos).map_err(|_| invalid())
+    }
     fn read_str<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a str> {
-        let len = usize::try_from(decode_u64(data, pos)?).map_err(|_| invalid())?;
+        let len = usize::try_from(read_u64(data, pos)?).map_err(|_| invalid())?;
         let end = pos.checked_add(len).ok_or_else(invalid)?;
         let bytes = data.get(*pos..end).ok_or_else(invalid)?;
         *pos = end;
@@ -31503,21 +32289,34 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
     }
     if let Some(data) = payload.strip_prefix(b"V3\0") {
         let mut pos = 0;
-        let floor = decode_u64(data, &mut pos)?;
+        let floor = read_u64(data, &mut pos)?;
         let target = read_str(data, &mut pos)?;
-        let mut keys = Vec::new();
+        let mut tombstones = Vec::new();
+        let mut ext_tombstones = Vec::new();
         while pos < data.len() {
-            let version = floor.checked_add(decode_u64(data, &mut pos)?).ok_or_else(invalid)?;
+            let version = floor
+                .checked_add(read_u64(data, &mut pos)?)
+                .ok_or_else(invalid)?;
             let key = read_str(data, &mut pos)?;
-            if !matches!(
-                key.split_once(':'),
-                Some(("1" | "7" | "10" | "11" | "18" | "19" | "20" | "21", _))
-            ) {
+            if is_v3_tombstone_key(key) {
+                tombstones.push((key.to_owned(), version));
+            } else if is_extended_tombstone_key(key) {
+                ext_tombstones.push((key.to_owned(), version));
+            } else {
                 return Err(invalid());
             }
-            keys.push((key.to_owned(), version));
         }
-        return Ok(Some(GdprWal { target, floor: Some(floor), keys: Some(keys) }));
+        let include_trace_linked = !ext_tombstones.is_empty();
+        return Ok(Some(GdprWal {
+            target,
+            floor: Some(floor),
+            plan: Some(PurgePlan {
+                tombstones,
+                dataset_rewrites: Vec::new(),
+            }),
+            ext_tombstones,
+            include_trace_linked,
+        }));
     }
     // Keep skipping undecodable legacy records. A malformed V3 key list above
     // must instead fail as a unit; silently skipping it could resurrect data.
@@ -31529,7 +32328,13 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
     } else {
         (None, payload)
     };
-    Ok(std::str::from_utf8(raw).ok().map(|target| GdprWal { target, floor, keys: None }))
+    Ok(std::str::from_utf8(raw).ok().map(|target| GdprWal {
+        target,
+        floor,
+        plan: None,
+        ext_tombstones: Vec::new(),
+        include_trace_linked: false,
+    }))
 }
 
 pub(crate) fn load_effective_table_in(
@@ -31894,9 +32699,136 @@ fn user_score_links(
     Ok(keys)
 }
 
+#[inline]
+fn unpack_ivf_id(id: &[u8; 24]) -> (TraceId, SpanId) {
+    let mut tid = TraceId::ZERO;
+    tid.0.copy_from_slice(&id[..16]);
+    let mut sid = SpanId::ZERO;
+    sid.0.copy_from_slice(&id[16..24]);
+    (tid, sid)
+}
+
+fn load_trace_spans_from_stores(
+    columnar: &ColumnarStore,
+    mem_spans: &[Arc<Span>],
+    trace_id: &TraceId,
+    lww_tombstones: Option<&HashMap<SpanLwwKey, u64>>,
+) -> Result<Vec<Span>> {
+    let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+    let mut rank = 0usize;
+    let mut consider = |sp: Span| {
+        rank += 1;
+        let key = sp.lww_key();
+        let in_ver = span_lww_version(&sp);
+        let in_del = span_is_deleted(&sp);
+        match map.get(&key) {
+            Some(&(ex_ver, ex_del, ex_rank, _)) => {
+                if crate::model::span::lww_winner_replaces(
+                    ex_ver, ex_del, ex_rank, in_ver, in_del, rank,
+                ) {
+                    map.insert(key, (in_ver, in_del, rank, sp));
+                }
+            }
+            None => {
+                map.insert(key, (in_ver, in_del, rank, sp));
+            }
+        }
+    };
+    for seg in &columnar.segments {
+        for sp in seg.read_trace_spans(trace_id)? {
+            consider(sp);
+        }
+    }
+    for sp in mem_spans {
+        if sp.trace_id == *trace_id {
+            consider((**sp).clone());
+        }
+    }
+    Ok(map
+        .into_iter()
+        .filter(|(k, (ver, del, _, _))| {
+            !*del
+                && lww_tombstones
+                    .and_then(|t| t.get(k))
+                    .is_none_or(|&tv| *ver > tv)
+        })
+        .map(|(_, (_, _, _, sp))| sp)
+        .collect())
+}
+
+struct UserTraceLinks {
+    exclusive_traces: HashSet<TraceId>,
+    erased_spans: HashSet<(TraceId, SpanId)>,
+}
+
+/// Resolve exclusive traces and erased `(trace_id, span_id)` pairs belonging to `target`
+/// before spans are removed. A trace is treated as exclusive whenever `target` holds at least
+/// one live/erased span on it and no other user holds a live span on that trace (span-less
+/// traces never become exclusive, and another user's Eval row that merely mentions a trace ID
+/// does not block erasing the sole span owner's trace-linked rows).
+fn resolve_user_trace_links_from_stores(
+    columnar: &ColumnarStore,
+    target: SpanUserMatch<'_>,
+    erased_ids: &HashSet<[u8; 24]>,
+    mem_spans: &[Arc<Span>],
+    lww_dedup: bool,
+    lww_tombstones: Option<&HashMap<SpanLwwKey, u64>>,
+) -> Result<UserTraceLinks> {
+    let mut candidate_traces: HashSet<TraceId> = HashSet::new();
+    let mut erased_spans = HashSet::with_capacity(erased_ids.len());
+    for packed in erased_ids {
+        let (tid, sid) = unpack_ivf_id(packed);
+        if !tid.is_zero() {
+            candidate_traces.insert(tid);
+            if !sid.is_zero() {
+                erased_spans.insert((tid, sid));
+            }
+        }
+    }
+    if candidate_traces.is_empty() {
+        return Ok(UserTraceLinks {
+            exclusive_traces: candidate_traces,
+            erased_spans,
+        });
+    }
+    let mut exclusive_traces = candidate_traces.clone();
+    retain_exclusive_user_traces_in_stores(columnar, target, mem_spans, &mut exclusive_traces)?;
+    if exclusive_traces.len() < candidate_traces.len() {
+        let non_exclusive: Vec<TraceId> = candidate_traces
+            .difference(&exclusive_traces)
+            .copied()
+            .collect();
+        for tid in non_exclusive {
+            let live = load_trace_spans_from_stores(columnar, mem_spans, &tid, lww_tombstones)?;
+            if lww_dedup && !live.is_empty() && live.iter().all(|sp| target.matches(sp)) {
+                exclusive_traces.insert(tid);
+                continue;
+            }
+            for sp in &live {
+                if !target.matches(sp) {
+                    erased_spans.remove(&(sp.trace_id, sp.span_id));
+                }
+            }
+        }
+    }
+    Ok(UserTraceLinks {
+        exclusive_traces,
+        erased_spans,
+    })
+}
+
 /// Never prune by user here: the only surviving owner may be in a different segment.
 fn retain_exclusive_user_traces(
     db: &DbInner,
+    target: SpanUserMatch<'_>,
+    mem_spans: &[Arc<Span>],
+    traces: &mut HashSet<TraceId>,
+) -> Result<()> {
+    retain_exclusive_user_traces_in_stores(&db.columnar, target, mem_spans, traces)
+}
+
+fn retain_exclusive_user_traces_in_stores(
+    columnar: &ColumnarStore,
     target: SpanUserMatch<'_>,
     mem_spans: &[Arc<Span>],
     traces: &mut HashSet<TraceId>,
@@ -31909,7 +32841,7 @@ fn retain_exclusive_user_traces(
         }
     }
     let mask = ColMask(ColMask::TRACE_ID | ColMask::USER);
-    for seg in &db.columnar.segments {
+    for seg in &columnar.segments {
         if traces.is_empty() {
             break;
         }
@@ -32447,6 +33379,24 @@ fn record_ivf_exclusions_durable(
     record_ivf_exclusions_durable_ex(data_dir, add_ids, add_traces, key_ring, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_STATELESS_POST_COMMIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_IVF_EXCLUSIONS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn check_stateless_post_commit_fault() -> Result<()> {
+    if FAIL_NEXT_STATELESS_POST_COMMIT.replace(false) {
+        return Err(DbError::Storage(
+            "injected stateless post-commit failure after remote rewrite".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn record_ivf_exclusions_durable_ex(
     data_dir: &Path,
     add_ids: &HashSet<[u8; 24]>,
@@ -32454,6 +33404,12 @@ fn record_ivf_exclusions_durable_ex(
     key_ring: Option<&KeyRing>,
     force_write_for_remote_ivf: bool,
 ) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_IVF_EXCLUSIONS.replace(false) {
+        return Err(DbError::Storage(
+            "injected record_ivf_exclusions_durable failure".into(),
+        ));
+    }
     if add_ids.is_empty() && add_traces.is_empty() {
         return Ok(());
     }
@@ -46711,6 +47667,1173 @@ mod tests {
         drop(db);
         let db = TrajectDb::open(DbConfig::new(&dir))?;
         assert_eq!(counts(&db)?, (0, 0), "replay of the one purge record keeps both erased");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Multi-Raft apply erases trace-linked Eval LSM namespaces (`PlanGraph`, per-item `Dataset`,
+    /// trace-linked `Experiment`, `SensorFrame`, `RlSignal`, future-dated `ReplayCheckpoint`),
+    /// trace-linked legacy namespaces (even when `score_bound != 0`), and enforces `DELETE USER ''`
+    /// refusal ONLY at `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE` or higher, while direct execution
+    /// always enforces the new semantics.
+    #[test]
+    fn gdpr_trace_linked_lsm_erasure_follows_entry_apply_level() -> Result<()> {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE,
+        };
+        use crate::model::eval::{DatasetItem, ReplayCheckpoint};
+        use crate::robotics::PlanStep;
+
+        const FUTURE_NS: u64 = 4_102_444_800_000_000_000;
+
+        for by_trace in [false, true] {
+            for (tag, raft_level, expect_trace_linked_erased) in [
+                ("unstamped", Some(None), false),
+                ("below", Some(Some(LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE - 1)), false),
+                ("adopted", Some(Some(LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE)), true),
+                ("direct", None, true),
+            ] {
+                let dir = std::env::temp_dir().join(format!(
+                    "gdpr_apply_level_{by_trace}_{tag}_{}",
+                    SpanId::new_random().to_hex()
+                ));
+                let db = TrajectDb::open(DbConfig::new(&dir))?;
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                let now = now_unix_nanos();
+                db.ingest_span(Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    user_id: "alice".into(),
+                    name: "op".into(),
+                    ..Span::default()
+                })?;
+                // Seed a score so `score_bound != 0` exercises the full `DELETE USER` branch.
+                db.put_score(EvalScore {
+                    score_id: "s-apply".into(),
+                    trace_id: tid,
+                    span_id: Some(sid),
+                    name: "accuracy".into(),
+                    value_num: Some(0.9),
+                    value_bool: None,
+                    value_cat: None,
+                    source: ScoreSource::Human,
+                    evaluator_version: String::new(),
+                    rationale: "ok".into(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: now,
+                    version_ns: now,
+                })?;
+                // Seed an empty-user MemoryRecord linked only by `source_trace_id = Some(tid)`.
+                // Below level 2, `DELETE USER 'alice'` must NOT expand `exclusive_traces` onto
+                // legacy namespaces (matching `dev`), whereas `PURGE TRACE` always erases it.
+                let mut trace_linked_mem = MemoryRecord::from_json(&crate::codec::json::parse(
+                    &format!(
+                        r#"{{"memory_id":"mem-trace-only","user_id":"","source_trace_id":"{}","content":"secret"}}"#,
+                        tid.to_hex()
+                    ),
+                )?)?;
+                trace_linked_mem.recorded_ns = now;
+                db.put_memory(trace_linked_mem)?;
+                db.put_plan(PlanGraph {
+                    plan_id: "p1".into(),
+                    trace_id: tid,
+                    agent_name: "a".into(),
+                    version: 1,
+                    goal: "g".into(),
+                    steps: vec![PlanStep {
+                        node_id: "n1".into(),
+                        parent_id: None,
+                        description: "d".into(),
+                        status: "DONE".into(),
+                        predicted_outcome: "ok".into(),
+                        actual_outcome: "ok".into(),
+                        prediction_error: 0.0,
+                    }],
+                    created_ns: now,
+                })?;
+                db.put_dataset(DatasetSnapshot {
+                    name: "ds".into(),
+                    version: 1,
+                    parent_version: None,
+                    description: String::new(),
+                    created_ns: now,
+                    items: vec![DatasetItem {
+                        item_id: "i1".into(),
+                        input: Some(JsonValue::String("secret".into())),
+                        expected: None,
+                        source_trace_id: Some(tid),
+                        source_span_id: None,
+                        metadata: BTreeMap::new(),
+                        tags: Vec::new(),
+                    }],
+                })?;
+                db.put_rl_signal(RlSignal {
+                    signal_id: "rl1".into(),
+                    trace_id: tid,
+                    created_ns: now,
+                    ..RlSignal::default()
+                })?;
+                // Seed a future-dated ReplayCheckpoint: below level 2 `cp.created_ns <= ver`
+                // leaves it intact; at level 2 & direct it is erased causally.
+                {
+                    let cp = ReplayCheckpoint {
+                        checkpoint_id: "cp-future".into(),
+                        trace_id: tid,
+                        span_id: sid,
+                        step_index: 0,
+                        context_dag_head: None,
+                        env_state_ref: None,
+                        scratchpad_ref: None,
+                        cassettes: Vec::new(),
+                        created_ns: FUTURE_NS,
+                    };
+                    let mut inner = db.inner.write().unwrap();
+                    inner.wal.append(WalRecordType::Checkpoint, &cp.encode_bin())?;
+                    inner.eval_lsm.put_checkpoint(&cp)?;
+                }
+                db.flush()?;
+                db.compact_eval_lsm()?;
+
+                let run = || -> Result<()> {
+                    if by_trace {
+                        db.purge_trace(&tid)?;
+                    } else {
+                        db.delete_user_data("alice")?;
+                    }
+                    Ok(())
+                };
+                match raft_level {
+                    None => run()?,
+                    Some(None) => crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0, 1, run,
+                    )?,
+                    Some(Some(lvl)) => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                            let _scope = ApplyLevelScope::enter(lvl);
+                            run()
+                        })?
+                    }
+                }
+
+                assert!(
+                    db.get_trace_spans(&tid)?.is_empty(),
+                    "{tag} (by_trace={by_trace}): span erased"
+                );
+                let expected_rows = usize::from(!expect_trace_linked_erased);
+                assert_eq!(
+                    db.query("SELECT plan_id FROM plans")?.rows.len(),
+                    expected_rows,
+                    "{tag} (by_trace={by_trace}): plans"
+                );
+                assert_eq!(
+                    db.query("SELECT item_id FROM dataset('ds')")?.rows.len(),
+                    expected_rows,
+                    "{tag} (by_trace={by_trace}): dataset items"
+                );
+                assert_eq!(
+                    db.query("SELECT signal_id FROM rl_signals")?.rows.len(),
+                    expected_rows,
+                    "{tag} (by_trace={by_trace}): rl_signals"
+                );
+                assert_eq!(
+                    db.query("SELECT checkpoint_id FROM checkpoints")?.rows.len(),
+                    expected_rows,
+                    "{tag} (by_trace={by_trace}): future checkpoints"
+                );
+                let expected_mem_rows = if by_trace {
+                    0
+                } else {
+                    expected_rows
+                };
+                assert_eq!(
+                    db.query("SELECT memory_id FROM memories")?.rows.len(),
+                    expected_mem_rows,
+                    "{tag} (by_trace={by_trace}): empty-user trace-linked memory"
+                );
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+
+        // Verify `DELETE USER ''` refusal is also gated by `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`:
+        // direct & level >= 2 fail with `InvalidArgument`, while below level 2 matches legacy
+        // `user_id == ""` spans/memories without touching unattributed dataset items.
+        for (tag, raft_level, expect_refused) in [
+            ("unstamped", Some(None), false),
+            ("below", Some(Some(LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE - 1)), false),
+            ("adopted", Some(Some(LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE)), true),
+            ("direct", None, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "gdpr_apply_level_empty_{tag}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let db = TrajectDb::open(DbConfig::new(&dir))?;
+            let tid_empty = TraceId::new_random();
+            let now = now_unix_nanos();
+            let mut empty_mem = MemoryRecord::from_json(&crate::codec::json::parse(
+                r#"{"memory_id":"mem-empty","user_id":"","content":"legacy"}"#,
+            )?)?;
+            empty_mem.recorded_ns = now;
+            db.put_memory(empty_mem)?;
+            db.put_dataset(DatasetSnapshot {
+                name: "unattr_ds".into(),
+                version: 1,
+                parent_version: None,
+                description: String::new(),
+                created_ns: now,
+                items: vec![DatasetItem {
+                    item_id: "unattr-1".into(),
+                    input: Some(JsonValue::String("keep".into())),
+                    expected: None,
+                    source_trace_id: None,
+                    source_span_id: None,
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                }],
+            })?;
+            db.flush()?;
+            db.compact_eval_lsm()?;
+            // Ingest empty-user span after flush (legacy `user_bloom` skips empty user_id in
+            // flushed segments; `dev` erases memtable empty-user spans and SST empty-user memories).
+            db.ingest_span(Span {
+                trace_id: tid_empty,
+                span_id: SpanId::new_random(),
+                user_id: String::new(),
+                name: "legacy-empty".into(),
+                ..Span::default()
+            })?;
+
+            let res = match raft_level {
+                None => db.delete_user_data(""),
+                Some(None) => crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    1,
+                    || db.delete_user_data(""),
+                ),
+                Some(Some(lvl)) => {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                        let _scope = ApplyLevelScope::enter(lvl);
+                        db.delete_user_data("")
+                    })
+                }
+            };
+            if expect_refused {
+                assert!(
+                    matches!(res, Err(DbError::InvalidArgument(_))),
+                    "{tag}: expected InvalidArgument for DELETE USER '', got {res:?}"
+                );
+                assert_eq!(db.get_trace_spans(&tid_empty)?.len(), 1);
+                assert_eq!(db.query("SELECT memory_id FROM memories")?.rows.len(), 1);
+            } else {
+                res?;
+                assert!(
+                    db.get_trace_spans(&tid_empty)?.is_empty(),
+                    "{tag}: legacy level < 2 must erase user_id == '' span like dev"
+                );
+                assert!(
+                    db.query("SELECT memory_id FROM memories")?.rows.is_empty(),
+                    "{tag}: legacy level < 2 must erase user_id == '' memory like dev"
+                );
+            }
+            assert_eq!(
+                db.query("SELECT item_id FROM dataset('unattr_ds')")?.rows.len(),
+                1,
+                "{tag}: unattributed dataset item must never be erased"
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Verify `PURGE TRACE '0000...0000'` is refused at level >= 2 & direct, while below level 2
+        // it matches `dev` by actually purging zero-trace spans & scores (NOT a silent no-op)
+        // without touching unattributed dataset items.
+        for (tag, raft_level, expect_refused) in [
+            ("unstamped", Some(None), false),
+            ("below", Some(Some(LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE - 1)), false),
+            ("adopted", Some(Some(LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE)), true),
+            ("direct", None, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "gdpr_apply_level_zero_trace_{tag}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let db = TrajectDb::open(DbConfig::new(&dir))?;
+            let now = now_unix_nanos();
+            db.ingest_span(Span {
+                trace_id: TraceId::ZERO,
+                span_id: SpanId::new_random(),
+                user_id: "alice".into(),
+                name: "zero-trace-span".into(),
+                ..Span::default()
+            })?;
+            db.put_score(EvalScore {
+                score_id: "sc-zero".into(),
+                trace_id: TraceId::ZERO,
+                span_id: None,
+                name: "q".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Human,
+                evaluator_version: String::new(),
+                rationale: "ok".into(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: now,
+                version_ns: now,
+            })?;
+            db.put_dataset(DatasetSnapshot {
+                name: "zero_ds".into(),
+                version: 1,
+                parent_version: None,
+                description: String::new(),
+                created_ns: now,
+                items: vec![DatasetItem {
+                    item_id: "zero-item".into(),
+                    input: Some(JsonValue::String("keep".into())),
+                    expected: None,
+                    source_trace_id: Some(TraceId::ZERO),
+                    source_span_id: None,
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                }],
+            })?;
+            db.flush()?;
+            db.compact_eval_lsm()?;
+
+            let res = match raft_level {
+                None => db.purge_trace(&TraceId::ZERO),
+                Some(None) => crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    1,
+                    || db.purge_trace(&TraceId::ZERO),
+                ),
+                Some(Some(lvl)) => {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                        let _scope = ApplyLevelScope::enter(lvl);
+                        db.purge_trace(&TraceId::ZERO)
+                    })
+                }
+            };
+            if expect_refused {
+                assert!(
+                    matches!(res, Err(DbError::InvalidArgument(_))),
+                    "{tag}: expected InvalidArgument for zero PURGE TRACE, got {res:?}"
+                );
+                assert_eq!(db.query("SELECT score_id FROM scores")?.rows.len(), 1);
+            } else {
+                res?;
+                assert!(
+                    db.query("SELECT score_id FROM scores")?.rows.is_empty(),
+                    "{tag}: legacy level < 2 must actually purge zero-trace score like dev"
+                );
+            }
+            assert_eq!(
+                db.query("SELECT name FROM spans")?.rows.len(),
+                1,
+                "{tag}: non-zero-assigned span must remain untouched"
+            );
+            assert_eq!(
+                db.query("SELECT item_id FROM dataset('zero_ds')")?.rows.len(),
+                1,
+                "{tag}: zero-trace dataset item must stay untouched"
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Verify level-2 `DELETE USER` produces the exact same logical erasure set regardless of
+        // whether `score_bound == 0` (compacted/no scores) or `score_bound > 0` (tombstoned score SST).
+        for with_tombstoned_score in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "gdpr_level2_sst_layout_indep_{with_tombstoned_score}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let db = TrajectDb::open(DbConfig::new(&dir))?;
+            let tid = TraceId::new_random();
+            let now = now_unix_nanos();
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                user_id: "alice".into(),
+                name: "op".into(),
+                ..Span::default()
+            })?;
+            let mut trace_only_mem = MemoryRecord::from_json(&crate::codec::json::parse(
+                &format!(
+                    r#"{{"memory_id":"mem-layout","user_id":"","source_trace_id":"{}","content":"secret"}}"#,
+                    tid.to_hex()
+                ),
+            )?)?;
+            trace_only_mem.recorded_ns = now;
+            db.put_memory(trace_only_mem)?;
+            if with_tombstoned_score {
+                let sc = EvalScore {
+                    score_id: "sc-tomb".into(),
+                    trace_id: TraceId::new_random(),
+                    span_id: None,
+                    name: "q".into(),
+                    value_num: Some(1.0),
+                    value_bool: None,
+                    value_cat: None,
+                    source: ScoreSource::Human,
+                    evaluator_version: String::new(),
+                    rationale: "ok".into(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: now,
+                    version_ns: now,
+                };
+                let sc_key = sc.lsm_key();
+                db.put_score(sc)?;
+                db.delete_score(&sc_key)?;
+            }
+            db.flush()?;
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                let _scope = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE);
+                db.delete_user_data("alice").map(|_| ())
+            })?;
+            assert!(db.get_trace_spans(&tid)?.is_empty());
+            assert!(
+                db.query("SELECT memory_id FROM memories")?.rows.is_empty(),
+                "with_tombstoned_score={with_tombstoned_score}: level-2 erasure set must not depend on score_bound/SST layout"
+            );
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Stateless S3 `DELETE USER` must commit the atomic WAL batch BEFORE mutating remote S3
+    /// segments (so WAL failure on any frame leaves remote spans & all Eval LSM records intact),
+    /// and on success must purge linked-trace `SensorFrame` Merkle blobs and future-dated
+    /// `ReplayCheckpoint`s while preserving Bob's shared-trace blobs & checkpoints.
+    #[test]
+    fn stateless_s3_delete_user_wal_failure_preserves_remote_spans_and_purges_linked_merkle_blobs()
+    -> Result<()> {
+        use crate::model::eval::{DatasetItem, ReplayCheckpoint};
+        use crate::robotics::{PlanStep, SensorFrame};
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::stateless_ingest::StatelessS3Config;
+
+        const FUTURE_NS: u64 = 4_102_444_800_000_000_000;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gdpr_stateless_atomic_merkle_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let cfg = DbConfig::new(&dir).with_stateless_s3(store.clone(), StatelessS3Config::default());
+        let db = TrajectDb::open(cfg)?;
+
+        let alice_tid = TraceId::new_random();
+        let alice_sid = SpanId::new_random();
+        let shared_tid = TraceId::new_random();
+        let alice_shared_sid = SpanId::new_random();
+        let bob_shared_sid = SpanId::new_random();
+        let now = now_unix_nanos();
+
+        db.ingest_span(Span {
+            trace_id: alice_tid,
+            span_id: alice_sid,
+            user_id: "alice".into(),
+            name: "alice-remote".into(),
+            ..Span::default()
+        })?;
+        db.ingest_span(Span {
+            trace_id: shared_tid,
+            span_id: alice_shared_sid,
+            user_id: "alice".into(),
+            name: "alice-shared".into(),
+            ..Span::default()
+        })?;
+        db.ingest_span(Span {
+            trace_id: shared_tid,
+            span_id: bob_shared_sid,
+            user_id: "bob".into(),
+            name: "bob-shared".into(),
+            ..Span::default()
+        })?;
+
+        // Intern non-standalone Merkle blobs referenced ONLY by SensorFrames (no `user_id` attr).
+        let (alice_blob, bob_blob) = {
+            let mut inner = db.inner.write().unwrap();
+            let a = inner.merkle.intern_blob(b"ALICE_STATELESS_SENSOR_BLOB")?;
+            let b = inner.merkle.intern_blob(b"BOB_STATELESS_SHARED_BLOB")?;
+            (a, b)
+        };
+        let mut alice_frame = SensorFrame::from_json(&crate::codec::json::parse(&format!(
+            r#"{{"frame_id":"f-alice","embodiment_id":"arm-1","episode_id":"ep-alice",
+                "trace_id":"{}","step_index":0,"timestamp_ns":{now},"task_instruction":"alice"}}"#,
+            alice_tid.to_hex()
+        ))?)?;
+        alice_frame.modal_blob_refs.insert("rgb".into(), alice_blob);
+        db.put_sensor_frame(alice_frame)?;
+
+        let mut bob_frame = SensorFrame::from_json(&crate::codec::json::parse(&format!(
+            r#"{{"frame_id":"f-bob","embodiment_id":"arm-1","episode_id":"ep-bob",
+                "trace_id":"{}","step_index":0,"timestamp_ns":{now},"task_instruction":"bob"}}"#,
+            shared_tid.to_hex()
+        ))?)?;
+        bob_frame.modal_blob_refs.insert("rgb".into(), bob_blob);
+        db.put_sensor_frame(bob_frame)?;
+
+        db.put_plan(PlanGraph {
+            plan_id: "p-alice".into(),
+            trace_id: alice_tid,
+            agent_name: "a".into(),
+            version: 1,
+            goal: "g".into(),
+            steps: vec![PlanStep {
+                node_id: "n1".into(),
+                parent_id: None,
+                description: "d".into(),
+                status: "DONE".into(),
+                predicted_outcome: "ok".into(),
+                actual_outcome: "ok".into(),
+                prediction_error: 0.0,
+            }],
+            created_ns: now,
+        })?;
+        db.put_dataset(DatasetSnapshot {
+            name: "s3_atomic_ds".into(),
+            version: 1,
+            parent_version: None,
+            description: String::new(),
+            created_ns: now,
+            items: vec![
+                DatasetItem {
+                    item_id: "i-alice".into(),
+                    input: Some(JsonValue::String("alice".into())),
+                    expected: None,
+                    source_trace_id: Some(alice_tid),
+                    source_span_id: None,
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                },
+                DatasetItem {
+                    item_id: "i-bob".into(),
+                    input: Some(JsonValue::String("bob".into())),
+                    expected: None,
+                    source_trace_id: Some(shared_tid),
+                    source_span_id: Some(bob_shared_sid),
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                },
+            ],
+        })?;
+        // Future-dated ReplayCheckpoints on Alice's remote span and Bob's shared remote span.
+        {
+            let cp_alice = ReplayCheckpoint {
+                checkpoint_id: "cp-alice-remote".into(),
+                trace_id: alice_tid,
+                span_id: alice_sid,
+                step_index: 0,
+                context_dag_head: None,
+                env_state_ref: None,
+                scratchpad_ref: None,
+                cassettes: Vec::new(),
+                created_ns: FUTURE_NS,
+            };
+            let cp_bob = ReplayCheckpoint {
+                checkpoint_id: "cp-bob-remote".into(),
+                trace_id: shared_tid,
+                span_id: bob_shared_sid,
+                step_index: 0,
+                context_dag_head: None,
+                env_state_ref: None,
+                scratchpad_ref: None,
+                cassettes: Vec::new(),
+                created_ns: FUTURE_NS,
+            };
+            let mut inner = db.inner.write().unwrap();
+            inner.wal.append(WalRecordType::Checkpoint, &cp_alice.encode_bin())?;
+            inner.eval_lsm.put_checkpoint(&cp_alice)?;
+            inner.wal.append(WalRecordType::Checkpoint, &cp_bob.encode_bin())?;
+            inner.eval_lsm.put_checkpoint(&cp_bob)?;
+        }
+        db.flush()?;
+        db.compact_eval_lsm()?;
+
+        assert_eq!(db.read_multimodal_blob(alice_blob)?, b"ALICE_STATELESS_SENSOR_BLOB");
+        assert_eq!(db.read_multimodal_blob(bob_blob)?, b"BOB_STATELESS_SHARED_BLOB");
+
+        // Seed a fresh follower from leader's pre-purge WAL entries to verify remote-span
+        // checkpoint erasure replicates identically through `wal_entries_since(before)`.
+        let follower_dir = std::env::temp_dir().join(format!(
+            "gdpr_stateless_follower_cp_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let follower = TrajectDb::open(DbConfig::new(&follower_dir))?;
+        follower.apply_replicated_wal_entries(db.wal_entries_since(0, 1000)?)?;
+
+        // Inject WAL failure on EVERY frame of the atomic batch: remote S3 spans AND all linked
+        // Eval LSM records & Merkle blobs MUST remain 100% untouched!
+        let before = db.wal_last_lsn();
+        for fail_rt in [
+            WalRecordType::DatasetSnapshot,
+            WalRecordType::GdprPurgeUser,
+        ] {
+            crate::storage::wal::fail_next_append_of(fail_rt);
+            assert!(
+                db.delete_user_data("alice").is_err(),
+                "injected {fail_rt:?} failure must abort stateless DELETE USER"
+            );
+            assert_eq!(db.wal_last_lsn(), before);
+            assert_eq!(
+                db.get_trace_spans(&alice_tid)?.len(),
+                1,
+                "failed {fail_rt:?} must NOT mutate remote S3 spans"
+            );
+            assert_eq!(db.get_trace_spans(&shared_tid)?.len(), 2);
+            assert_eq!(db.query("SELECT plan_id FROM plans")?.rows.len(), 1);
+            assert_eq!(
+                db.query("SELECT item_id FROM dataset('s3_atomic_ds')")?.rows.len(),
+                2
+            );
+            assert_eq!(db.query("SELECT frame_id FROM sensor_frames")?.rows.len(), 2);
+            assert_eq!(db.query("SELECT checkpoint_id FROM checkpoints")?.rows.len(), 2);
+            assert_eq!(db.read_multimodal_blob(alice_blob)?, b"ALICE_STATELESS_SENSOR_BLOB");
+        }
+
+        // Retry with no fault: remote S3 spans, linked Eval LSM records, linked-trace SensorFrame
+        // Merkle blob, AND remote-span future-dated ReplayCheckpoint are all erased; Bob survives!
+        db.delete_user_data("alice")?;
+        assert!(db.get_trace_spans(&alice_tid)?.is_empty());
+        let shared_spans = db.get_trace_spans(&shared_tid)?;
+        assert_eq!(shared_spans.len(), 1);
+        assert_eq!(shared_spans[0].span_id, bob_shared_sid);
+        assert!(db.query("SELECT plan_id FROM plans")?.rows.is_empty());
+        let ds_rows = db.query("SELECT item_id FROM dataset('s3_atomic_ds')")?;
+        assert_eq!(ds_rows.rows.len(), 1);
+        assert_eq!(ds_rows.rows[0][0].as_str(), Some("i-bob"));
+        let frames = db.query("SELECT frame_id FROM sensor_frames")?;
+        assert_eq!(frames.rows.len(), 1);
+        assert_eq!(frames.rows[0][0].as_str(), Some("f-bob"));
+        let cps = db.query("SELECT checkpoint_id FROM checkpoints")?;
+        assert_eq!(cps.rows.len(), 1);
+        assert_eq!(cps.rows[0][0].as_str(), Some("cp-bob-remote"));
+        assert!(
+            db.read_multimodal_blob(alice_blob).is_err(),
+            "linked-trace SensorFrame Merkle blob must be purged in stateless S3 mode"
+        );
+        assert_eq!(
+            db.read_multimodal_blob(bob_blob)?,
+            b"BOB_STATELESS_SHARED_BLOB",
+            "Bob's shared-trace SensorFrame Merkle blob must survive"
+        );
+
+        // (a) Follower applying `wal_entries_since(before)` must erase remote-span checkpoint too.
+        let purge_entries = db.wal_entries_since(before, 100)?;
+        assert!(
+            !purge_entries.iter().any(|e| e.record_type == WalRecordType::RebalancePruneAux),
+            "GDPR purge must not emit RebalancePruneAux (record type 36)"
+        );
+        follower.apply_replicated_wal_entries(purge_entries)?;
+        let f_cps = follower.query("SELECT checkpoint_id FROM checkpoints")?;
+        assert_eq!(f_cps.rows.len(), 1);
+        assert_eq!(f_cps.rows[0][0].as_str(), Some("cp-bob-remote"));
+        drop(follower);
+        let _ = fs::remove_dir_all(&follower_dir);
+
+        // (b) Reopening a fresh stateless S3 instance keeps Alice's remote spans erased and Bob's
+        // remote span intact (stateless_s3 uses a per-process ephemeral scratch dir for local WAL/Eval).
+        drop(db);
+        let reopened = TrajectDb::open(
+            DbConfig::new(&dir).with_stateless_s3(store, StatelessS3Config::default()),
+        )?;
+        assert!(reopened.get_trace_spans(&alice_tid)?.is_empty());
+        let r_shared = reopened.get_trace_spans(&shared_tid)?;
+        assert_eq!(r_shared.len(), 1);
+        assert_eq!(r_shared[0].span_id, bob_shared_sid);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Stateless post-commit failure recovery: injecting a failure AFTER the remote S3 span
+    /// rewrite and WAL commit must still erase plans, dataset items, sensor frames, remote-span
+    /// checkpoints, and Merkle blobs on in-process retry (leaving Bob intact), while reopening a
+    /// fresh stateless S3 instance (which allocates a fresh ephemeral local scratch directory)
+    /// preserves the committed remote S3 span erasure with Bob's remote spans intact.
+    #[test]
+    fn stateless_s3_post_remote_rewrite_failure_recovers_on_reopen_and_retry() -> Result<()> {
+        use crate::model::eval::{DatasetItem, ReplayCheckpoint};
+        use crate::robotics::{PlanStep, SensorFrame};
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::stateless_ingest::StatelessS3Config;
+
+        const FUTURE_NS: u64 = 4_102_444_800_000_000_000;
+
+        for use_reopen in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "gdpr_stateless_post_commit_{use_reopen}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let db = TrajectDb::open(
+                DbConfig::new(&dir)
+                    .with_stateless_s3(store.clone(), StatelessS3Config::default()),
+            )?;
+            let alice_tid = TraceId::new_random();
+            let alice_sid = SpanId::new_random();
+            let bob_tid = TraceId::new_random();
+            let bob_sid = SpanId::new_random();
+            let now = now_unix_nanos();
+
+            db.ingest_span(Span {
+                trace_id: alice_tid,
+                span_id: alice_sid,
+                user_id: "alice".into(),
+                name: "alice-remote".into(),
+                ..Span::default()
+            })?;
+            db.ingest_span(Span {
+                trace_id: bob_tid,
+                span_id: bob_sid,
+                user_id: "bob".into(),
+                name: "bob-remote".into(),
+                ..Span::default()
+            })?;
+            let alice_blob = db.inner.write().unwrap().merkle.intern_blob(b"ALICE_PC_BLOB")?;
+            let mut alice_frame = SensorFrame::from_json(&crate::codec::json::parse(&format!(
+                r#"{{"frame_id":"f-alice","embodiment_id":"arm-1","episode_id":"ep-a",
+                    "trace_id":"{}","step_index":0,"timestamp_ns":{now},"task_instruction":"a"}}"#,
+                alice_tid.to_hex()
+            ))?)?;
+            alice_frame.modal_blob_refs.insert("rgb".into(), alice_blob);
+            db.put_sensor_frame(alice_frame)?;
+            db.put_plan(PlanGraph {
+                plan_id: "plan-alice".into(),
+                trace_id: alice_tid,
+                agent_name: "a".into(),
+                version: 1,
+                goal: "g".into(),
+                steps: vec![PlanStep {
+                    node_id: "n1".into(),
+                    parent_id: None,
+                    description: "d".into(),
+                    status: "DONE".into(),
+                    predicted_outcome: "ok".into(),
+                    actual_outcome: "ok".into(),
+                    prediction_error: 0.0,
+                }],
+                created_ns: FUTURE_NS,
+            })?;
+            db.put_dataset(DatasetSnapshot {
+                name: "pc_ds".into(),
+                version: 1,
+                parent_version: None,
+                description: String::new(),
+                created_ns: now,
+                items: vec![
+                    DatasetItem {
+                        item_id: "i-alice".into(),
+                        input: Some(JsonValue::String("a".into())),
+                        expected: None,
+                        source_trace_id: Some(alice_tid),
+                        source_span_id: Some(alice_sid),
+                        metadata: BTreeMap::new(),
+                        tags: Vec::new(),
+                    },
+                    DatasetItem {
+                        item_id: "i-bob".into(),
+                        input: Some(JsonValue::String("b".into())),
+                        expected: None,
+                        source_trace_id: Some(bob_tid),
+                        source_span_id: Some(bob_sid),
+                        metadata: BTreeMap::new(),
+                        tags: Vec::new(),
+                    },
+                ],
+            })?;
+            {
+                let cp_alice = ReplayCheckpoint {
+                    checkpoint_id: "cp-alice-remote".into(),
+                    trace_id: alice_tid,
+                    span_id: alice_sid,
+                    step_index: 0,
+                    context_dag_head: None,
+                    env_state_ref: None,
+                    scratchpad_ref: None,
+                    cassettes: Vec::new(),
+                    created_ns: FUTURE_NS,
+                };
+                let cp_bob = ReplayCheckpoint {
+                    checkpoint_id: "cp-bob-remote".into(),
+                    trace_id: bob_tid,
+                    span_id: bob_sid,
+                    step_index: 0,
+                    context_dag_head: None,
+                    env_state_ref: None,
+                    scratchpad_ref: None,
+                    cassettes: Vec::new(),
+                    created_ns: FUTURE_NS,
+                };
+                let mut inner = db.inner.write().unwrap();
+                inner.wal.append(WalRecordType::Checkpoint, &cp_alice.encode_bin())?;
+                inner.eval_lsm.put_checkpoint(&cp_alice)?;
+                inner.wal.append(WalRecordType::Checkpoint, &cp_bob.encode_bin())?;
+                inner.eval_lsm.put_checkpoint(&cp_bob)?;
+            }
+            db.flush()?;
+            db.compact_eval_lsm()?;
+
+            FAIL_NEXT_STATELESS_POST_COMMIT.set(true);
+            assert!(
+                db.delete_user_data("alice").is_err(),
+                "injected post-remote-rewrite failure must return Err"
+            );
+            // Remote spans are ALREADY gone at this point.
+            assert!(db.get_trace_spans(&alice_tid)?.is_empty());
+
+            let db = if use_reopen {
+                drop(db);
+                TrajectDb::open(
+                    DbConfig::new(&dir).with_stateless_s3(store, StatelessS3Config::default()),
+                )?
+            } else {
+                db.delete_user_data("alice")?;
+                db
+            };
+
+            if use_reopen {
+                // Reopening in stateless S3 mode allocates a fresh ephemeral scratch directory,
+                // so local Eval LSM / Merkle scratch state is reset while remote S3 spans reflect
+                // the committed erasure (Alice gone, Bob intact).
+                assert!(db.query("SELECT plan_id FROM plans")?.rows.is_empty());
+                assert!(db.query("SELECT frame_id FROM sensor_frames")?.rows.is_empty());
+                assert!(db.query("SELECT checkpoint_id FROM checkpoints")?.rows.is_empty());
+                assert!(db.read_multimodal_blob(alice_blob).is_err());
+            } else {
+                assert!(db.query("SELECT plan_id FROM plans")?.rows.is_empty());
+                let ds = db.query("SELECT item_id FROM dataset('pc_ds')")?;
+                assert_eq!(ds.rows.len(), 1);
+                assert_eq!(ds.rows[0][0].as_str(), Some("i-bob"));
+                assert!(db.query("SELECT frame_id FROM sensor_frames")?.rows.is_empty());
+                let cps = db.query("SELECT checkpoint_id FROM checkpoints")?;
+                assert_eq!(cps.rows.len(), 1);
+                assert_eq!(cps.rows[0][0].as_str(), Some("cp-bob-remote"));
+                assert!(
+                    db.read_multimodal_blob(alice_blob).is_err(),
+                    "alice sensor-frame blob must be purged after recovery"
+                );
+            }
+            assert!(db.get_trace_spans(&alice_tid)?.is_empty());
+            assert_eq!(db.get_trace_spans(&bob_tid)?.len(), 1);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Follower durability for self-contained extended `V3\0` GDPR purges:
+    /// (1) failing once at `record_ivf_exclusions_durable` and retrying applies the exact same
+    /// level-2 semantics (future-dated checkpoint erased, Alice's sensor-frame Merkle blob
+    /// unreadable), and (2) dropping/reopening the follower between the `DatasetSnapshot` page
+    /// and the `GdprPurgeUser` page preserves the exact same state.
+    #[test]
+    fn follower_extended_v3_purge_survives_fault_retry_and_restart_between_pages() -> Result<()> {
+        use crate::model::eval::{DatasetItem, ReplayCheckpoint};
+        use crate::robotics::SensorFrame;
+
+        const FUTURE_NS: u64 = 4_102_444_800_000_000_000;
+
+        for restart_between_pages in [false, true] {
+            let leader_dir = std::env::temp_dir().join(format!(
+                "gdpr_ext_v3_leader_{restart_between_pages}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let follower_dir = std::env::temp_dir().join(format!(
+                "gdpr_ext_v3_follower_{restart_between_pages}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let leader = TrajectDb::open(DbConfig::new(&leader_dir))?;
+            let follower = TrajectDb::open(DbConfig::new(&follower_dir))?;
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let now = now_unix_nanos();
+
+            leader.ingest_span(Span {
+                trace_id: tid,
+                span_id: sid,
+                user_id: "alice".into(),
+                name: "op".into(),
+                ..Span::default()
+            })?;
+            leader.put_dataset(DatasetSnapshot {
+                name: "ds_page_split".into(),
+                version: 1,
+                parent_version: None,
+                description: String::new(),
+                created_ns: now,
+                items: vec![DatasetItem {
+                    item_id: "i-alice-page".into(),
+                    input: Some(JsonValue::String("secret".into())),
+                    expected: None,
+                    source_trace_id: Some(tid),
+                    source_span_id: Some(sid),
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                }],
+            })?;
+            let blob = leader
+                .inner
+                .write()
+                .unwrap()
+                .merkle
+                .intern_blob(b"ALICE_EXT_V3_FOLLOWER_BLOB")?;
+            let mut frame = SensorFrame::from_json(&crate::codec::json::parse(&format!(
+                r#"{{"frame_id":"f-ext-v3","embodiment_id":"arm-1","episode_id":"ep-ext-v3",
+                    "trace_id":"{}","step_index":0,"timestamp_ns":{now},"task_instruction":"ext-v3"}}"#,
+                tid.to_hex()
+            ))?)?;
+            frame.modal_blob_refs.insert("rgb".into(), blob);
+            leader.put_sensor_frame(frame)?;
+            let cp = ReplayCheckpoint {
+                checkpoint_id: "cp-ext-v3-future".into(),
+                trace_id: tid,
+                span_id: sid,
+                step_index: 0,
+                context_dag_head: None,
+                env_state_ref: None,
+                scratchpad_ref: None,
+                cassettes: Vec::new(),
+                created_ns: FUTURE_NS,
+            };
+            {
+                let mut inner = leader.inner.write().unwrap();
+                inner.wal.append(WalRecordType::Checkpoint, &cp.encode_bin())?;
+                inner.eval_lsm.put_checkpoint(&cp)?;
+            }
+            follower.apply_replicated_wal_entries(leader.wal_entries_since(0, 1000)?)?;
+            let f_blob = follower
+                .inner
+                .write()
+                .unwrap()
+                .merkle
+                .intern_blob(b"ALICE_EXT_V3_FOLLOWER_BLOB")?;
+            assert_eq!(follower.read_multimodal_blob(f_blob)?, b"ALICE_EXT_V3_FOLLOWER_BLOB");
+
+            let before = leader.wal_last_lsn();
+            leader.delete_user_data("alice")?;
+            let purge_entries = leader.wal_entries_since(before, 100)?;
+            assert_eq!(
+                purge_entries.len(),
+                2,
+                "level-2 DELETE USER with dataset rewrite must emit [DatasetSnapshot, GdprPurgeUser(V3)]"
+            );
+            assert_eq!(purge_entries[0].record_type, WalRecordType::DatasetSnapshot);
+            assert_eq!(purge_entries[1].record_type, WalRecordType::GdprPurgeUser);
+            assert!(purge_entries[1].payload.starts_with(b"V3\0"));
+            assert!(
+                !purge_entries.iter().any(|e| e.record_type == WalRecordType::RebalancePruneAux),
+                "must not emit RebalancePruneAux"
+            );
+            let _ = blob;
+
+            let follower = if restart_between_pages {
+                let (first, rest) = purge_entries.split_at(1);
+                follower.apply_replicated_wal_entries(first.to_vec())?;
+                drop(follower);
+                let reopened = TrajectDb::open(DbConfig::new(&follower_dir))?;
+                reopened.apply_replicated_wal_entries(rest.to_vec())?;
+                reopened
+            } else {
+                FAIL_NEXT_IVF_EXCLUSIONS.set(true);
+                assert!(
+                    follower
+                        .apply_replicated_wal_entries(purge_entries.clone())
+                        .is_err(),
+                    "injected record_ivf_exclusions_durable fault must fail apply"
+                );
+                follower.apply_replicated_wal_entries(purge_entries)?;
+                follower
+            };
+
+            assert!(
+                follower.query("SELECT checkpoint_id FROM checkpoints")?.rows.is_empty(),
+                "future checkpoint must be erased on follower"
+            );
+            assert!(
+                follower.read_multimodal_blob(f_blob).is_err(),
+                "alice sensor-frame blob must be unreadable on follower"
+            );
+            drop(follower);
+            drop(leader);
+            let _ = fs::remove_dir_all(&leader_dir);
+            let _ = fs::remove_dir_all(&follower_dir);
+        }
+        Ok(())
+    }
+
+    /// Atomic GDPR WAL batch (`[DatasetSnapshot*?, GdprPurgeUser/Trace(V3)]`):
+    /// injecting a WAL failure on ANY frame in the batch must leave WAL LSN, spans, plans,
+    /// shared dataset snapshots, sensor frames, and RL signals completely untouched, and a
+    /// subsequent retry must erase all of them cleanly and survive reopen.
+    #[test]
+    fn gdpr_delete_user_atomic_wal_batch_rolls_back_on_any_frame_failure() -> Result<()> {
+        use crate::model::eval::DatasetItem;
+        use crate::robotics::PlanStep;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gdpr_atomic_wal_batch_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir))?;
+        let tid_alice = TraceId::new_random();
+        let tid_trace = TraceId::new_random();
+        let tid_bob = TraceId::new_random();
+        let now = now_unix_nanos();
+
+        for (tid, uid) in [(tid_alice, "alice"), (tid_trace, "carol"), (tid_bob, "bob")] {
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                user_id: uid.into(),
+                name: format!("op-{uid}"),
+                ..Span::default()
+            })?;
+            db.put_plan(PlanGraph {
+                plan_id: format!("plan-{uid}"),
+                trace_id: tid,
+                agent_name: "a".into(),
+                version: 1,
+                goal: "g".into(),
+                steps: vec![PlanStep {
+                    node_id: "n1".into(),
+                    parent_id: None,
+                    description: "d".into(),
+                    status: "DONE".into(),
+                    predicted_outcome: "ok".into(),
+                    actual_outcome: "ok".into(),
+                    prediction_error: 0.0,
+                }],
+                created_ns: now,
+            })?;
+            db.put_rl_signal(RlSignal {
+                signal_id: format!("rl-{uid}"),
+                trace_id: tid,
+                created_ns: now,
+                ..RlSignal::default()
+            })?;
+        }
+        db.put_dataset(DatasetSnapshot {
+            name: "shared".into(),
+            version: 1,
+            parent_version: None,
+            description: String::new(),
+            created_ns: now,
+            items: vec![
+                DatasetItem {
+                    item_id: "i-alice".into(),
+                    input: Some(JsonValue::String("alice".into())),
+                    expected: None,
+                    source_trace_id: Some(tid_alice),
+                    source_span_id: None,
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                },
+                DatasetItem {
+                    item_id: "i-carol".into(),
+                    input: Some(JsonValue::String("carol".into())),
+                    expected: None,
+                    source_trace_id: Some(tid_trace),
+                    source_span_id: None,
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                },
+                DatasetItem {
+                    item_id: "i-bob".into(),
+                    input: Some(JsonValue::String("bob".into())),
+                    expected: None,
+                    source_trace_id: Some(tid_bob),
+                    source_span_id: None,
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                },
+            ],
+        })?;
+        db.flush()?;
+        db.compact_eval_lsm()?;
+
+        let before = db.wal_last_lsn();
+        for fail_rt in [
+            WalRecordType::DatasetSnapshot,
+            WalRecordType::GdprPurgeUser,
+        ] {
+            crate::storage::wal::fail_next_append_of(fail_rt);
+            assert!(
+                db.delete_user_data("alice").is_err(),
+                "injected {fail_rt:?} failure must fail DELETE USER"
+            );
+            assert_eq!(
+                db.wal_last_lsn(),
+                before,
+                "failed {fail_rt:?} must not advance WAL LSN"
+            );
+            assert_eq!(db.get_trace_spans(&tid_alice)?.len(), 1);
+            assert_eq!(db.query("SELECT plan_id FROM plans")?.rows.len(), 3);
+            assert_eq!(
+                db.query("SELECT item_id FROM dataset('shared')")?.rows.len(),
+                3
+            );
+            assert_eq!(db.query("SELECT signal_id FROM rl_signals")?.rows.len(), 3);
+        }
+
+        // Retry succeeds atomically for Alice while keeping Carol & Bob intact.
+        db.delete_user_data("alice")?;
+        assert!(db.get_trace_spans(&tid_alice)?.is_empty());
+        assert_eq!(db.query("SELECT plan_id FROM plans")?.rows.len(), 2);
+        assert_eq!(
+            db.query("SELECT item_id FROM dataset('shared')")?.rows.len(),
+            2
+        );
+        assert_eq!(db.query("SELECT signal_id FROM rl_signals")?.rows.len(), 2);
+
+        // Same atomic WAL batch rollback guarantee for PURGE TRACE across all frame types.
+        let before_trace = db.wal_last_lsn();
+        for fail_rt in [
+            WalRecordType::DatasetSnapshot,
+            WalRecordType::GdprPurgeTrace,
+        ] {
+            crate::storage::wal::fail_next_append_of(fail_rt);
+            assert!(
+                db.purge_trace(&tid_trace).is_err(),
+                "injected {fail_rt:?} failure must fail PURGE TRACE"
+            );
+            assert_eq!(
+                db.wal_last_lsn(),
+                before_trace,
+                "failed {fail_rt:?} must not advance WAL LSN"
+            );
+            assert_eq!(db.get_trace_spans(&tid_trace)?.len(), 1);
+            assert_eq!(db.query("SELECT plan_id FROM plans")?.rows.len(), 2);
+            assert_eq!(
+                db.query("SELECT item_id FROM dataset('shared')")?.rows.len(),
+                2
+            );
+            assert_eq!(db.query("SELECT signal_id FROM rl_signals")?.rows.len(), 2);
+        }
+
+        db.purge_trace(&tid_trace)?;
+        drop(db);
+
+        let db = TrajectDb::open(DbConfig::new(&dir))?;
+        assert!(db.get_trace_spans(&tid_alice)?.is_empty());
+        assert!(db.get_trace_spans(&tid_trace)?.is_empty());
+        assert_eq!(db.get_trace_spans(&tid_bob)?.len(), 1);
+        assert_eq!(db.query("SELECT plan_id FROM plans")?.rows.len(), 1);
+        assert_eq!(
+            db.query("SELECT item_id FROM dataset('shared')")?.rows.len(),
+            1
+        );
+        assert_eq!(db.query("SELECT signal_id FROM rl_signals")?.rows.len(), 1);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
