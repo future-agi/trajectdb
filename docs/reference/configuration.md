@@ -41,7 +41,7 @@ For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are chec
 | Setting | `serve` | Embedded `DbConfig::new` |
 | --- | --- | --- |
 | WAL sync | `--wal-fsync-every 1`, each append or group | `EveryN(64)`, measured in [WAL records](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs) |
-| Query timeout | `--max-query-ms 30000` | 30 s |
+| Query timeout | `--max-query-ms 30000` (`0` disables) | 30 s |
 | Query memory | `--max-query-memory-mb 256` | 256 MiB |
 | Block cache | `--block-cache-mb 64` | 64 MiB |
 | HTTP | `--bind 127.0.0.1:4318` | No listener |
@@ -162,7 +162,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
 | `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
-| `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
+| `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms (0 disables) |
 | `--multi-raft-allowed-peers` | value | `TRAJECTDB_RAFT_ALLOWED_PEERS` | Unset |
 | `--multi-raft-bind` | value | `TRAJECTDB_MULTI_RAFT_BIND` | Unset |
 | `--multi-raft-ca` | value | `TRAJECTDB_MULTI_RAFT_CA` | Unset |
@@ -282,7 +282,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--manifest-poll-ms` | value | `TRAJECTDB_MANIFEST_POLL_MS` | 500 ms |
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
-| `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
+| `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms (0 disables) |
 | `--node-id` | value | `TRAJECTDB_NODE_ID` | POD_NAME, HOSTNAME, then reader-0 |
 | `--nvme-cache-dir` | value | `TRAJECTDB_NVME_CACHE_DIR` | Unset |
 | `--nvme-cache-gb` | value | `TRAJECTDB_NVME_CACHE_GB` | Unset (MiB options apply) |
@@ -772,6 +772,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--help` | switch | — | Off |
 | `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
 | `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
+| `--sql-stdin` | switch | — | Off |
 | `--timeout-secs` | value | — | 60 s |
 | `--url` | value | `TRAJECTDB_URL` | Unset |
 | `-f` | value | — | Unset |

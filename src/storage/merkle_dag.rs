@@ -5444,8 +5444,14 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let Some(bytes) = self.read_blob_optional(hash)? else {
-            return Ok(false);
+        let bytes = if crate::cluster::apply_level::replicated_node_local_halt_active() {
+            self.read_blob(hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        } else {
+            let Some(bytes) = self.read_blob_optional(hash)? else {
+                return Ok(false);
+            };
+            bytes
         };
         Ok(contains_ascii_ci(&bytes, needle_lower))
     }
@@ -5461,15 +5467,32 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
-            return Ok(false);
+        let replicated = crate::cluster::apply_level::replicated_node_local_halt_active();
+        let manifest = if replicated {
+            self.read_blob(*blob_hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        } else {
+            let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
+                return Ok(false);
+            };
+            manifest
         };
         if manifest.len() < 16 || &manifest[0..4] != FASTCDC_MANIFEST_MAGIC {
+            if replicated {
+                return Err(crate::engine::map_replicated_hydration_error(
+                    DbError::Corruption("invalid FM01 manifest header".into()),
+                ));
+            }
             return Ok(false);
         }
         let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
         let expected_len = chunk_count.saturating_mul(32).saturating_add(16);
         if manifest.len() != expected_len {
+            if replicated {
+                return Err(crate::engine::map_replicated_hydration_error(
+                    DbError::Corruption("invalid FM01 manifest length".into()),
+                ));
+            }
             return Ok(false);
         }
         let overlap = needle_lower.len().saturating_mul(4);
@@ -5480,8 +5503,14 @@ impl MerkleReadHandle {
             let base = 16 + i * 32;
             let mut ch = [0u8; 32];
             ch.copy_from_slice(&manifest[base..base + 32]);
-            let Some(chunk) = self.read_blob_optional(Hash256(ch))? else {
-                continue;
+            let chunk = if replicated {
+                self.read_blob(Hash256(ch))
+                    .map_err(crate::engine::map_replicated_hydration_error)?
+            } else {
+                let Some(chunk) = self.read_blob_optional(Hash256(ch))? else {
+                    continue;
+                };
+                chunk
             };
             if !tail.is_empty() && overlap > 0 {
                 boundary_buf.clear();
@@ -5509,7 +5538,9 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let chain = self.node_chain(head)?;
+        let chain = self
+            .node_chain(head)
+            .map_err(crate::engine::map_replicated_hydration_error)?;
         for node in chain {
             if self.blob_contains_ascii_ci(node.chunk_hash, needle_lower)? {
                 return Ok(true);
@@ -5530,8 +5561,14 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let Some(bytes) = self.read_blob_optional(chunk_hash)? else {
-            return Ok(false);
+        let bytes = if crate::cluster::apply_level::replicated_node_local_halt_active() {
+            self.read_blob(chunk_hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        } else {
+            let Some(bytes) = self.read_blob_optional(chunk_hash)? else {
+                return Ok(false);
+            };
+            bytes
         };
         Ok(message_chunk_values_contain_ascii_ci(&bytes, needle_lower))
     }
@@ -5548,7 +5585,9 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let chain = self.node_chain(head)?;
+        let chain = self
+            .node_chain(head)
+            .map_err(crate::engine::map_replicated_hydration_error)?;
         for node in chain {
             if self.message_chunk_values_contain_ascii_ci(node.chunk_hash, needle_lower)? {
                 return Ok(true);
@@ -5645,8 +5684,13 @@ impl MerkleReadHandle {
                 if guard > 100_000 {
                     return Err(DbError::Corruption("cycle detected in Merkle-DAG".into()));
                 }
-                let Some(node) = self.resolve_dag_node(h)? else {
-                    return Err(DbError::NotFound(format!("DAG node {}", h.to_hex())));
+                let Some(node) = self
+                    .resolve_dag_node(h)
+                    .map_err(crate::engine::map_replicated_hydration_error)?
+                else {
+                    return Err(crate::engine::map_replicated_hydration_error(
+                        DbError::NotFound(format!("DAG node {}", h.to_hex())),
+                    ));
                 };
                 curr = node.parent_hash;
                 path.push(node);

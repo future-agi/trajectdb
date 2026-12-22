@@ -158,6 +158,55 @@ pub struct LinearRegex {
     num_captures: usize,
 }
 
+/// Parse optional leading inline flag groups (`(?i)`, `(?s)`, `(?-s)`, `(?-i)`, `(?is)`,
+/// `(?i-s)`, etc.). Leaves non-capturing `(?:...)` groups and unsupported/malformed `(?...)`
+/// prefixes untouched for the regex parser.
+fn strip_leading_inline_flags(
+    pattern: &str,
+    mut case_insensitive: bool,
+    mut dot_nl: bool,
+) -> (&str, bool, bool) {
+    let mut pat = pattern;
+    while let Some(after_open) = pat.strip_prefix("(?") {
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let flags = &after_open[..close];
+        if flags.is_empty() {
+            break;
+        }
+        let mut neg = false;
+        let mut seen_flag = false;
+        let mut valid = true;
+        let mut next_ci = case_insensitive;
+        let mut next_dot_nl = dot_nl;
+        for b in flags.bytes() {
+            match b {
+                b'-' if !neg => neg = true,
+                b'i' => {
+                    next_ci = !neg;
+                    seen_flag = true;
+                }
+                b's' => {
+                    next_dot_nl = !neg;
+                    seen_flag = true;
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid || !seen_flag {
+            break;
+        }
+        case_insensitive = next_ci;
+        dot_nl = next_dot_nl;
+        pat = &after_open[close + 1..];
+    }
+    (pat, case_insensitive, dot_nl)
+}
+
 impl LinearRegex {
     pub fn compile(pattern: &str, case_insensitive: bool) -> Result<Self> {
         Self::compile_with_options(pattern, case_insensitive, false)
@@ -170,12 +219,7 @@ impl LinearRegex {
         case_insensitive: bool,
         dot_nl: bool,
     ) -> Result<Self> {
-        let mut pat = pattern;
-        let mut ci = case_insensitive;
-        if let Some(rest) = pat.strip_prefix("(?i)") {
-            ci = true;
-            pat = rest;
-        }
+        let (pat, ci, eff_dot_nl) = strip_leading_inline_flags(pattern, case_insensitive, dot_nl);
         let chars: Vec<char> = pat.chars().collect();
         if chars.len() > MAX_PATTERN_CHARS {
             return Err(DbError::InvalidArgument(format!(
@@ -207,7 +251,7 @@ impl LinearRegex {
         Ok(Self {
             insts,
             case_insensitive: ci,
-            dot_nl,
+            dot_nl: eff_dot_nl,
             anchored_start,
             num_captures,
         })
@@ -525,6 +569,161 @@ impl LinearRegex {
             }
             out.push(rb[i]);
             i += 1;
+        }
+    }
+
+    /// Compute the exact output byte length of expanding `repl` with `caps` without allocating.
+    pub fn expanded_replacement_len(repl: &str, caps: &[Option<(usize, usize)>]) -> usize {
+        let rb = repl.as_bytes();
+        let mut total = 0usize;
+        let mut i = 0usize;
+        while i < rb.len() {
+            if rb[i] == b'\\' && i + 1 < rb.len() {
+                match rb[i + 1] {
+                    b'\\' => {
+                        total = total.saturating_add(1);
+                        i += 2;
+                        continue;
+                    }
+                    d @ b'0'..=b'9' => {
+                        let idx = (d - b'0') as usize;
+                        if let Some(Some((s, e))) = caps.get(idx) {
+                            total = total.saturating_add(e.saturating_sub(*s));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else if rb[i] == b'$' && i + 1 < rb.len() {
+                match rb[i + 1] {
+                    b'$' => {
+                        total = total.saturating_add(1);
+                        i += 2;
+                        continue;
+                    }
+                    b'{' => {
+                        let mut j = i + 2;
+                        let mut idx: usize = 0;
+                        let mut has_digit = false;
+                        while j < rb.len() && rb[j].is_ascii_digit() {
+                            has_digit = true;
+                            idx = idx
+                                .saturating_mul(10)
+                                .saturating_add((rb[j] - b'0') as usize);
+                            j += 1;
+                        }
+                        if has_digit && j < rb.len() && rb[j] == b'}' {
+                            if let Some(Some((s, e))) = caps.get(idx) {
+                                total = total.saturating_add(e.saturating_sub(*s));
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                    d @ b'0'..=b'9' => {
+                        let idx = (d - b'0') as usize;
+                        if let Some(Some((s, e))) = caps.get(idx) {
+                            total = total.saturating_add(e.saturating_sub(*s));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            total = total.saturating_add(1);
+            i += 1;
+        }
+        total
+    }
+
+    /// Bounded variant of [`Self::replace_into`] that invokes `reserve(add_bytes)` BEFORE every
+    /// output extension. Returns `None` if `reserve` rejects (e.g., query memory budget or
+    /// cancellation/deadline hit), `Some(true)` if at least one match was replaced, or
+    /// `Some(false)` if `text` did not match.
+    pub fn replace_into_checked<F: FnMut(usize) -> bool>(
+        &self,
+        text: &str,
+        replacement: &str,
+        replace_all: bool,
+        out: &mut Vec<u8>,
+        mut reserve: F,
+    ) -> Option<bool> {
+        if !replace_all {
+            let mut preferred = [None; MAX_CAPTURE_GROUPS + 1];
+            let full;
+            let caps = if self.anchored_start && self.preferred_captures(text, &mut preferred) {
+                &preferred[..=self.num_captures]
+            } else {
+                let Some(found) = self.find_captures_from(text, 0) else {
+                    return Some(false);
+                };
+                full = found;
+                full.as_slice()
+            };
+            let Some((m_start, m_end)) = caps.first().copied().flatten() else {
+                return Some(false);
+            };
+            let need = m_start
+                .saturating_add(Self::expanded_replacement_len(replacement, caps))
+                .saturating_add(text.len().saturating_sub(m_end));
+            if !reserve(need) {
+                return None;
+            }
+            out.clear();
+            out.reserve(need);
+            out.extend_from_slice(&text.as_bytes()[..m_start]);
+            Self::expand_replacement(replacement, text, caps, out);
+            out.extend_from_slice(&text.as_bytes()[m_end..]);
+            return Some(true);
+        }
+
+        let mut start_b = 0usize;
+        let mut last_emitted = 0usize;
+        let mut replaced_any = false;
+        while start_b <= text.len() {
+            let Some(caps) = self.find_captures_from(text, start_b) else {
+                break;
+            };
+            let Some((m_start, m_end)) = caps.first().copied().flatten() else {
+                break;
+            };
+            let need = m_start
+                .saturating_sub(last_emitted)
+                .saturating_add(Self::expanded_replacement_len(replacement, &caps));
+            if !reserve(need) {
+                return None;
+            }
+            if !replaced_any {
+                out.clear();
+                replaced_any = true;
+            }
+            out.extend_from_slice(&text.as_bytes()[last_emitted..m_start]);
+            Self::expand_replacement(replacement, text, &caps, out);
+            last_emitted = m_end;
+            if m_end > m_start {
+                start_b = m_end;
+            } else if m_end < text.len() {
+                let ch_len = text[m_end..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+                start_b = m_end + ch_len;
+            } else {
+                break;
+            }
+        }
+        if replaced_any {
+            let tail = text.len().saturating_sub(last_emitted);
+            if tail > 0 && !reserve(tail) {
+                return None;
+            }
+            out.extend_from_slice(&text.as_bytes()[last_emitted..]);
+            Some(true)
+        } else {
+            Some(false)
         }
     }
 
@@ -1031,7 +1230,7 @@ pub fn extract_url_domain_bytes_with_dot_nl(b: &[u8], dot_nl: bool) -> Option<&[
 ///   `ZeroOrOne`), around `OneOrMore`, and at non-ASCII / ASCII control characters (e.g. `\n`).
 /// - Returns empty on unparseable/oversized patterns so invalid regexes are never silently pruned.
 pub fn extract_regex_literal_needles(pattern: &str) -> Vec<String> {
-    let pat = pattern.strip_prefix("(?i)").unwrap_or(pattern);
+    let (pat, _, _) = strip_leading_inline_flags(pattern, false, false);
     let chars: Vec<char> = pat.chars().collect();
     if chars.len() > MAX_PATTERN_CHARS {
         return Vec::new();
@@ -2135,5 +2334,18 @@ mod tests {
             extract_url_domain_bytes_with_dot_nl(b"http://svpressa.ru/path\nmore", false),
             None
         );
+
+        // Leading inline (?s) / (?-s) / (?i-s) flags override the default dot_nl option.
+        let re_opt_out = LinearRegex::compile_with_options("(?-s)a.b", false, true).unwrap();
+        assert!(!re_opt_out.is_match("a\nb"));
+        assert!(re_opt_out.is_match("axb"));
+
+        let re_opt_in = LinearRegex::compile_with_options("(?s)a.b", false, false).unwrap();
+        assert!(re_opt_in.is_match("a\nb"));
+
+        let re_combo = LinearRegex::compile_with_options("(?i-s)a.b", false, true).unwrap();
+        assert!(re_combo.is_match("AxB"));
+        assert!(!re_combo.is_match("A\nB"));
+        assert_eq!(extract_regex_literal_needles("(?-s)foo.bar"), vec!["foo", "bar"]);
     }
 }

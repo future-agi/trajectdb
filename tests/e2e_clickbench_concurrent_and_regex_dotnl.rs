@@ -4,15 +4,19 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_CLICKHOUSE_REGEX_DOT_NL};
 use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::model::ids::TraceId;
+use trajectdb::model::span::Span;
 use trajectdb::query::morsel::ScopedWorkerPool;
 use trajectdb::server::http::{spawn_server_with_config, HttpServerConfig};
-use trajectdb::storage::custom_tables::q28_radix_execution_count;
+use trajectdb::storage::custom_tables::{
+    ct_heavy_scan_gate_acquisitions, q28_radix_execution_count,
+};
 use trajectdb::{DbConfig, SpanId, TrajectDb};
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -314,6 +318,27 @@ fn clickbench_q28_dot_nl_parity_clickhouse_vs_standard_memtable_and_ctseg() {
         "Standard SQL scalar regex functions must keep dot_nl=false"
     );
 
+    // Inline (?-s) opt-out in ClickHouse dialect and (?s) opt-in in Standard SQL.
+    let ch_opt_out = post_ch_sql(
+        &srv.addr,
+        "SELECT match('a\\nb', '(?-s)a.b'), \
+         REGEXP_REPLACE('http://svpressa.ru/p\\nq', '(?-s)^https?://(?:www\\\\.)?([^/]+)/.*$', '\\\\1') \
+         FORMAT TabSeparated",
+    );
+    assert_eq!(ch_opt_out.status, 200, "CH (?-s) opt-out failed: {}", ch_opt_out.body);
+    assert_eq!(
+        ch_opt_out.body, "0\thttp://svpressa.ru/p\\nq\n",
+        "ClickHouse inline (?-s) must disable dot_nl per pattern"
+    );
+    let std_opt_in = db
+        .query("SELECT match('a\nb', '(?s)a.b')")
+        .expect("Standard (?s) opt-in");
+    assert_eq!(
+        std_opt_in.rows[0][0],
+        JsonValue::Bool(true),
+        "Standard SQL inline (?s) must enable dot_nl per pattern"
+    );
+
     // Multi-Raft apply-level gating: level 1 preserves dot_nl=false, level 2 adopts dot_nl=true.
     let apply_sql = "SELECT REGEXP_REPLACE('http://svpressa.ru/p\\nq', '^https?://(?:www\\\\.)?([^/]+)/.*$', '\\\\1')";
     let lvl1_res = {
@@ -335,6 +360,51 @@ fn clickbench_q28_dot_nl_parity_clickhouse_vs_standard_memtable_and_ctseg() {
         lvl2_res.rows[0][0],
         JsonValue::String("svpressa.ru".into()),
         "apply level 2 must enable ClickHouse dot_nl=true"
+    );
+
+    // Multi-segment spans evaluation on ScopedWorkerPool helper threads: flush 4 distinct .tseg
+    // segments so parallel_decode_segments_fast_rows dispatches row predicates onto pool workers,
+    // and verify level-1 apply forwards dot_nl=false to every helper thread.
+    for seg in 0..4 {
+        for i in 0..6 {
+            let name = if i % 2 == 0 {
+                format!("alpha\\nbeta_{seg}_{i}")
+            } else {
+                format!("alphaXbeta_{seg}_{i}")
+            };
+            let raw = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{}}}"#,
+                TraceId::new_random().to_hex(),
+                SpanId::new_random().to_hex(),
+                1_710_000_000_000_000_000i64 + (seg * 10 + i) as i64 * 1_000_000,
+                1_710_000_000_500_000_000i64 + (seg * 10 + i) as i64 * 1_000_000,
+            );
+            let span = Span::from_json(&json::parse(&raw).expect("parse span json"))
+                .expect("build span");
+            db.ingest_span(span).expect("ingest span");
+        }
+        db.flush().expect("flush span segment");
+    }
+    let span_sql = "SELECT COUNT(*) FROM spans WHERE match(name, 'alpha.beta')";
+    let span_lvl1 = {
+        let _lvl = ApplyLevelScope::enter(LEVEL_CLICKHOUSE_REGEX_DOT_NL - 1);
+        db.query_as_role_clickhouse_dialect(span_sql, None)
+            .expect("level-1 multi-segment span regex query")
+    };
+    assert_eq!(
+        span_lvl1.rows[0][0].as_i64(),
+        Some(12),
+        "level-1 multi-segment span scan on pool helpers must match only the 12 clean rows (dot_nl=false)"
+    );
+    let span_lvl2 = {
+        let _lvl = ApplyLevelScope::enter(LEVEL_CLICKHOUSE_REGEX_DOT_NL);
+        db.query_as_role_clickhouse_dialect(span_sql, None)
+            .expect("level-2 multi-segment span regex query")
+    };
+    assert_eq!(
+        span_lvl2.rows[0][0].as_i64(),
+        Some(24),
+        "level-2 multi-segment span scan on pool helpers must match all 24 rows (dot_nl=true)"
     );
 
     srv.stop();
@@ -405,6 +475,10 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
         db.custom_tables().flush_table("hits").expect("flush segment");
     }
 
+    // Lower the per-store heavy-scan threshold to 1,000 rows so the 2,400-row 6-segment table
+    // exercises CtHeavyScanGate on every non-metadata multi-segment analytical scan.
+    db.custom_tables().set_heavy_scan_min_rows(1_000);
+
     let mut http_cfg = HttpServerConfig::new("127.0.0.1:0");
     http_cfg.workers = 16;
     let srv = spawn_server_with_config(db.clone(), http_cfg).expect("spawn server");
@@ -419,15 +493,28 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
         "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\\\.)?([^/]+)/.*$', '\\\\1') AS k, COUNT(*) AS c FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 5 ORDER BY c DESC, k ASC LIMIT 5 FORMAT TabSeparated",
     ];
 
-    // Establish single-stream ground-truth responses first.
-    let expected_ch: Vec<String> = ch_queries
-        .iter()
-        .map(|q| {
-            let r = post_ch_sql(&srv.addr, q);
-            assert_eq!(r.status, 200, "baseline query failed: {q} -> {}", r.body);
-            r.body
-        })
-        .collect();
+    // Establish single-stream ground-truth responses first, verifying metadata-only COUNT(*)
+    // bypasses CtHeavyScanGate while full multi-segment analytical scans acquire it.
+    let acq_before_meta = ct_heavy_scan_gate_acquisitions();
+    let meta_resp = post_ch_sql(&srv.addr, ch_queries[0]);
+    assert_eq!(meta_resp.status, 200, "metadata COUNT(*) failed: {}", meta_resp.body);
+    let acq_after_meta = ct_heavy_scan_gate_acquisitions();
+    assert_eq!(
+        acq_after_meta, acq_before_meta,
+        "metadata-only COUNT(*) must bypass CtHeavyScanGate"
+    );
+
+    let mut expected_ch = vec![meta_resp.body];
+    for q in &ch_queries[1..] {
+        let before = ct_heavy_scan_gate_acquisitions();
+        let r = post_ch_sql(&srv.addr, q);
+        assert_eq!(r.status, 200, "baseline query failed: {q} -> {}", r.body);
+        assert!(
+            ct_heavy_scan_gate_acquisitions() > before,
+            "heavy multi-segment query must engage CtHeavyScanGate: {q}"
+        );
+        expected_ch.push(r.body);
+    }
 
     // Verify Q28 ground truth includes all embedded-newline svpressa.ru rows
     // (`i % 10 == 5` is empty = 240 rows; remaining 9/10 of 2400 = 2160 rows, incl. 240 with `\n`).
@@ -451,9 +538,11 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
     };
 
     // Launch 12 concurrent connections executing 18 queries each (216 total requests) over
-    // persistent keep-alive and fresh connections, verifying 0 errors and exact parity.
+    // persistent keep-alive and fresh connections, verifying 0 errors, exact parity, and that
+    // CtHeavyScanGate actively gated the concurrent scans.
     const CONNS: usize = 12;
     const ITERS_PER_CONN: usize = 18;
+    let gate_acq_before_conc = ct_heavy_scan_gate_acquisitions();
     let barrier = Arc::new(Barrier::new(CONNS));
     let expected_ch = Arc::new(expected_ch);
     let expected_rest = Arc::new(expected_rest);
@@ -526,6 +615,12 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
         h.join().expect("concurrent client thread panicked");
     }
 
+    let gate_acq_delta = ct_heavy_scan_gate_acquisitions().saturating_sub(gate_acq_before_conc);
+    assert!(
+        gate_acq_delta >= 150,
+        "concurrent workload must actively execute through CtHeavyScanGate (expected >=150 acquisitions, got {gate_acq_delta})"
+    );
+
     srv.stop();
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -533,50 +628,222 @@ fn clickbench_twelve_concurrent_connections_zero_error_rate_http_and_ch_http() {
 
 #[test]
 fn scoped_worker_pool_shares_helpers_fairly_across_concurrent_jobs() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let pool = Arc::new(ScopedWorkerPool::new(4));
-    let job1_running = Arc::new(AtomicUsize::new(0));
+    // Two-worker pool creates an exact contention state where head-of-queue picking fails:
+    //   1. Job 0 occupies 1 pool helper (`max_helpers = 1`), leaving 1 helper free.
+    //   2. Job 1 requests `max_helpers = 2` (`run_scoped_limited(3, 6)`), so the 1 free helper
+    //      attaches to Job 1 (`active_workers = 1 < max_helpers = 2`), leaving Job 1 unsaturated
+    //      at the head of the queue with remaining tasks (`num_tasks = 6`).
+    //   3. Job 2 is queued behind Job 1 with `max_helpers = 2` (`active_workers = 0 < 2`).
+    //   4. Job 0 finishes and releases its helper. A head-of-queue picker gives that helper to
+    //      unsaturated Job 1 (0 helpers for Job 2); least-active-helpers gives it to Job 2.
+    let pool = Arc::new(ScopedWorkerPool::new(2));
+
+    let job0_helper_ready = Arc::new(Barrier::new(2));
+    let job0_release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let job1_helper_ready = Arc::new(Barrier::new(2));
+    let job1_caller_ready = Arc::new(Barrier::new(2));
+    let job1_release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let job2_queued = Arc::new(Barrier::new(2));
     let job2_helped = Arc::new(AtomicUsize::new(0));
-    let release_job1 = Arc::new(Barrier::new(2));
-    let job2_started = Arc::new(Barrier::new(2));
+    let job2_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let job1_second_helper = Arc::new(AtomicBool::new(false));
 
-    let p1 = Arc::clone(&pool);
-    let j1_run = Arc::clone(&job1_running);
-    let rel1 = Arc::clone(&release_job1);
-    let j2_go = Arc::clone(&job2_started);
-    let h1 = thread::spawn(move || {
-        // Submit a long-running job that requests up to 3 helpers (4 total), leaving at least 1
-        // pool worker free to pick up a concurrent second job without starvation.
-        p1.run_scoped_limited(3, 6, |idx| {
-            let prev = j1_run.fetch_add(1, Ordering::AcqRel);
-            if prev == 0 {
-                j2_go.wait();
-                rel1.wait();
-            } else if idx < 3 {
-                thread::sleep(Duration::from_millis(20));
+    // Start Job 0: pins 1 pool helper thread until `job0_release`.
+    // The caller thread also waits on `job0_release` while holding task 0 so it cannot finish
+    // task 1 before a pool helper attaches.
+    let p0 = Arc::clone(&pool);
+    let j0_ready = Arc::clone(&job0_helper_ready);
+    let j0_rel = Arc::clone(&job0_release);
+    let h0 = thread::spawn(move || {
+        let caller = thread::current().id();
+        p0.run_scoped_limited(2, 2, |_| {
+            if thread::current().id() != caller {
+                j0_ready.wait();
+            }
+            let (lock, cv) = &*j0_rel;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
             }
         });
     });
+    job0_helper_ready.wait();
 
-    job2_started.wait();
+    // Start Job 1: unsaturated head-of-queue job (`max_helpers = 2`, 1 helper attached, 6 tasks).
+    let p1 = Arc::clone(&pool);
+    let j1_h_ready = Arc::clone(&job1_helper_ready);
+    let j1_c_ready = Arc::clone(&job1_caller_ready);
+    let j1_rel = Arc::clone(&job1_release);
+    let j1_second = Arc::clone(&job1_second_helper);
+    let j1_helpers_entered = Arc::new(AtomicUsize::new(0));
+    let j1_he = Arc::clone(&j1_helpers_entered);
+    let h1 = thread::spawn(move || {
+        let caller = thread::current().id();
+        let caller_signaled = AtomicBool::new(false);
+        p1.run_scoped_limited(3, 6, |_| {
+            if thread::current().id() == caller {
+                if !caller_signaled.swap(true, Ordering::AcqRel) {
+                    j1_c_ready.wait();
+                    let (lock, cv) = &*j1_rel;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                }
+            } else {
+                let prev = j1_he.fetch_add(1, Ordering::AcqRel);
+                if prev == 0 {
+                    j1_h_ready.wait();
+                    let (lock, cv) = &*j1_rel;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                } else {
+                    j1_second.store(true, Ordering::Release);
+                    let (lock, cv) = &*j1_rel;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                }
+            }
+        });
+    });
+    job1_caller_ready.wait();
+    job1_helper_ready.wait();
+
+    // Queue Job 2 behind unsaturated Job 1 (`active_workers = 0 < max_helpers = 2`).
     let p2 = Arc::clone(&pool);
+    let j2_q = Arc::clone(&job2_queued);
     let j2_h = Arc::clone(&job2_helped);
+    let j2_d = Arc::clone(&job2_done);
+    let j1_second_at_j2 = Arc::new(AtomicBool::new(false));
+    let j1_second_obs = Arc::clone(&j1_second_at_j2);
+    let j1_second_chk = Arc::clone(&job1_second_helper);
     let h2 = thread::spawn(move || {
         let caller = thread::current().id();
-        p2.run_scoped_limited(4, 8, |_| {
-            if thread::current().id() != caller {
+        let caller_waited = AtomicBool::new(false);
+        p2.run_scoped_limited(3, 4, |_| {
+            if thread::current().id() == caller {
+                if !caller_waited.swap(true, Ordering::AcqRel) {
+                    j2_q.wait();
+                    let (lock, cv) = &*j2_d;
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    let mut got = lock.lock().unwrap();
+                    while !*got {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cv.wait_timeout(got, rem).unwrap();
+                        got = next;
+                    }
+                }
+            } else {
+                if j1_second_chk.load(Ordering::Acquire) {
+                    j1_second_obs.store(true, Ordering::Release);
+                }
                 j2_h.fetch_add(1, Ordering::AcqRel);
+                let (lock, cv) = &*j2_d;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
             }
-            thread::sleep(Duration::from_millis(10));
         });
     });
+    job2_queued.wait();
+
+    // Release Job 0 so the 2nd pool worker chooses between unsaturated Job 1 (active=1)
+    // and queued Job 2 (active=0).
+    {
+        let (lock, cv) = &*job0_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    h0.join().expect("job 0 finished");
 
     h2.join().expect("job 2 finished");
-    release_job1.wait();
+
+    {
+        let (lock, cv) = &*job1_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
     h1.join().expect("job 1 finished");
+
     assert!(
         job2_helped.load(Ordering::Acquire) > 0,
-        "concurrent second job must receive pool helper workers rather than starving"
+        "freed pool helper must pick queued Job 2 (active=0) over unsaturated head Job 1 (active=1)"
     );
+    assert!(
+        !j1_second_at_j2.load(Ordering::Acquire),
+        "unsaturated head Job 1 (active=1) must not steal the helper before Job 2 (active=0) gets its first helper"
+    );
+}
+
+#[test]
+fn cli_serve_max_query_ms_zero_disables_deadline() {
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    let dir = make_temp_dir("max_query_ms_zero");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind free port")
+        .local_addr()
+        .unwrap()
+        .port();
+    let bind = format!("127.0.0.1:{port}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .args([
+            "serve",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--bind",
+            &bind,
+            "--max-query-ms",
+            "0",
+            "--disable-query-cache",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn trajectdb serve --max-query-ms 0");
+
+    // Wait for /health readiness.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(stream) = TcpStream::connect(&bind) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut r = BufReader::new(stream);
+            let resp = send_http(&mut r, "GET", "/health", &bind, "text/plain", "", false);
+            if resp.status == 200 {
+                ready = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "trajectdb serve --max-query-ms 0 did not become ready");
+
+    // On base, --max-query-ms 0 set Some(0) so queries failed immediately with timeout;
+    // with 0 disabling the deadline (None), analytical queries succeed cleanly.
+    let resp = post_ch_sql(
+        &bind,
+        "SELECT length(range(20000)) FORMAT TabSeparated",
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        resp.status, 200,
+        "--max-query-ms 0 must disable the per-query deadline instead of timing out: {}",
+        resp.body
+    );
+    assert_eq!(resp.body, "20000\n");
 }

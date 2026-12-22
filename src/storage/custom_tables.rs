@@ -2883,9 +2883,8 @@ fn ct_heavy_scan_min_rows() -> u64 {
 #[derive(Default)]
 struct HeavyScanGateState {
     active: usize,
-    waiting: usize,
     next_ticket: u64,
-    serving_ticket: u64,
+    waiting_tickets: std::collections::VecDeque<u64>,
 }
 
 /// Strict-FIFO concurrency gate for heavy multi-segment analytical scans.
@@ -2893,18 +2892,41 @@ struct HeavyScanGateState {
 /// Under high concurrent analytical load (e.g. 10+ simultaneous multi-segment full scans on a
 /// 16-vCPU host), running every full scan simultaneously oversubscribes CPU cores, multiplies
 /// transient aggregation/radix memory by the connection count, and thrashes L3 cache. Bounding
-/// active heavy scans to `max_scans` (waiting cleanly in FIFO order rather than rejecting) and
-/// scaling each active scan's worker budget to `base_workers / active_demand` preserves full
-/// single-stream parallelism (`demand == 1 -> no cap`) while keeping concurrent scans L3-hot
-/// and within memory and latency budgets.
+/// active heavy scans to `max_scans` (waiting cleanly in cancel/deadline-aware FIFO order rather
+/// than rejecting) and scaling each active scan's worker budget to `base_workers / active_demand`
+/// preserves full single-stream parallelism (`demand == 1 -> no cap`) while keeping concurrent
+/// scans L3-hot and within memory and latency budgets.
 struct CtHeavyScanGate {
     max_scans: usize,
     state: Mutex<HeavyScanGateState>,
     cv: std::sync::Condvar,
+    acquisitions: AtomicU64,
+    waits: AtomicU64,
+    cancelled_waits: AtomicU64,
+}
+
+struct HeavyScanDepthGuard;
+
+impl HeavyScanDepthGuard {
+    fn enter() -> (Self, usize) {
+        let prev = IN_HEAVY_SCAN_GATE.with(|c| {
+            let cur = c.get();
+            c.set(cur.saturating_add(1));
+            cur
+        });
+        (Self, prev)
+    }
+}
+
+impl Drop for HeavyScanDepthGuard {
+    fn drop(&mut self) {
+        IN_HEAVY_SCAN_GATE.with(|c| c.set(c.get().saturating_sub(1)));
+    }
 }
 
 struct CtHeavyScanGuard<'a> {
     gate: &'a CtHeavyScanGate,
+    _depth: HeavyScanDepthGuard,
     active_slot: bool,
     worker_cap: Option<usize>,
 }
@@ -2926,74 +2948,98 @@ fn in_heavy_scan_gate() -> bool {
 }
 
 impl CtHeavyScanGate {
+    fn new(max_scans: usize) -> Self {
+        Self {
+            max_scans,
+            state: Mutex::new(HeavyScanGateState::default()),
+            cv: std::sync::Condvar::new(),
+            acquisitions: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            cancelled_waits: AtomicU64::new(0),
+        }
+    }
+
     fn from_env() -> Self {
         let max_scans = std::env::var(CT_MAX_CONCURRENT_SCANS_ENV)
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or_else(ct_default_max_concurrent_heavy_scans);
-        Self {
-            max_scans,
-            state: Mutex::new(HeavyScanGateState::default()),
-            cv: std::sync::Condvar::new(),
-        }
+        Self::new(max_scans)
     }
 
-    fn acquire(&self, base_workers: usize) -> CtHeavyScanGuard<'_> {
-        let depth = IN_HEAVY_SCAN_GATE.with(|c| {
-            let cur = c.get();
-            c.set(cur.saturating_add(1));
-            cur
-        });
+    fn acquire(&self, base_workers: usize) -> Result<CtHeavyScanGuard<'_>> {
+        let (depth_guard, depth) = HeavyScanDepthGuard::enter();
         if depth > 0
             || self.max_scans == 0
             || crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
         {
-            return CtHeavyScanGuard {
+            return Ok(CtHeavyScanGuard {
                 gate: self,
+                _depth: depth_guard,
                 active_slot: false,
                 worker_cap: None,
-            };
+            });
         }
+        crate::query::executor::check_active_query_limits()?;
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.active >= self.max_scans || st.waiting > 0 {
+        if st.active >= self.max_scans || !st.waiting_tickets.is_empty() {
             let my_ticket = st.next_ticket;
             st.next_ticket = st.next_ticket.wrapping_add(1);
-            st.waiting += 1;
-            while st.active >= self.max_scans || my_ticket != st.serving_ticket {
-                st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            st.waiting_tickets.push_back(my_ticket);
+            self.waits.fetch_add(1, AtomicOrdering::Relaxed);
+            while st.active >= self.max_scans || st.waiting_tickets.front() != Some(&my_ticket) {
+                let (next_st, _) = self
+                    .cv
+                    .wait_timeout(st, std::time::Duration::from_millis(25))
+                    .unwrap_or_else(|p| p.into_inner());
+                st = next_st;
+                if let Err(err) = crate::query::executor::check_active_query_limits() {
+                    if let Some(pos) = st.waiting_tickets.iter().position(|&t| t == my_ticket) {
+                        st.waiting_tickets.remove(pos);
+                        if pos == 0 && st.active < self.max_scans && !st.waiting_tickets.is_empty()
+                        {
+                            self.cv.notify_all();
+                        }
+                    }
+                    self.cancelled_waits.fetch_add(1, AtomicOrdering::Relaxed);
+                    return Err(err);
+                }
             }
-            st.waiting = st.waiting.saturating_sub(1);
-            st.serving_ticket = st.serving_ticket.wrapping_add(1);
-            if st.waiting > 0 && st.active.saturating_add(1) < self.max_scans {
+            st.waiting_tickets.pop_front();
+            if !st.waiting_tickets.is_empty() && st.active.saturating_add(1) < self.max_scans {
                 self.cv.notify_all();
             }
         }
         st.active += 1;
-        let demand = st.active.saturating_add(st.waiting).min(self.max_scans);
+        let demand = st
+            .active
+            .saturating_add(st.waiting_tickets.len())
+            .min(self.max_scans);
         drop(st);
+        self.acquisitions.fetch_add(1, AtomicOrdering::Relaxed);
         let worker_cap = if demand <= 1 || base_workers <= 2 {
             None
         } else {
             Some((base_workers / demand).max(2).min(base_workers))
         };
-        CtHeavyScanGuard {
+        Ok(CtHeavyScanGuard {
             gate: self,
+            _depth: depth_guard,
             active_slot: true,
             worker_cap,
-        }
+        })
     }
 }
 
 impl Drop for CtHeavyScanGuard<'_> {
     fn drop(&mut self) {
-        IN_HEAVY_SCAN_GATE.with(|c| c.set(c.get().saturating_sub(1)));
         if !self.active_slot {
             return;
         }
         let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
         st.active = st.active.saturating_sub(1);
-        if st.waiting > 0 {
+        if !st.waiting_tickets.is_empty() {
             self.gate.cv.notify_all();
         }
     }
@@ -3002,6 +3048,27 @@ impl Drop for CtHeavyScanGuard<'_> {
 fn global_ct_heavy_scan_gate() -> &'static CtHeavyScanGate {
     static GATE: std::sync::OnceLock<CtHeavyScanGate> = std::sync::OnceLock::new();
     GATE.get_or_init(CtHeavyScanGate::from_env)
+}
+
+/// Cumulative count of heavy multi-segment custom-table scans admitted through [`CtHeavyScanGate`].
+pub fn ct_heavy_scan_gate_acquisitions() -> u64 {
+    global_ct_heavy_scan_gate()
+        .acquisitions
+        .load(AtomicOrdering::Relaxed)
+}
+
+/// Cumulative count of heavy multi-segment custom-table scans that queued in [`CtHeavyScanGate`].
+pub fn ct_heavy_scan_gate_waits() -> u64 {
+    global_ct_heavy_scan_gate()
+        .waits
+        .load(AtomicOrdering::Relaxed)
+}
+
+/// Cumulative count of queued heavy scans that exited [`CtHeavyScanGate`] due to cancel or deadline.
+pub fn ct_heavy_scan_gate_cancelled_waits() -> u64 {
+    global_ct_heavy_scan_gate()
+        .cancelled_waits
+        .load(AtomicOrdering::Relaxed)
 }
 
 /// Pack a join-tile scan's fan-out into one `u64` (bits 0..8 mode, 8..24 `max_workers`,
@@ -5668,6 +5735,76 @@ impl CustomColType {
             CustomColType::Nullable(_) | CustomColType::Dynamic | CustomColType::Variant(_) => true,
             CustomColType::LowCardinality(inner) => inner.is_nullable(),
             _ => false,
+        }
+    }
+
+    /// ClickHouse zero/type default value used when an `INSERT` omits a non-`Nullable` column
+    /// that declares no `DEFAULT` expression or literal.
+    pub fn type_default_value(&self) -> JsonValue {
+        match self {
+            CustomColType::Nullable(_) | CustomColType::Dynamic | CustomColType::Variant(_) => {
+                JsonValue::Null
+            }
+            CustomColType::LowCardinality(inner) => inner.type_default_value(),
+            CustomColType::Int8
+            | CustomColType::Int16
+            | CustomColType::Int32
+            | CustomColType::Int64
+            | CustomColType::Int128
+            | CustomColType::UInt8
+            | CustomColType::UInt16
+            | CustomColType::UInt32
+            | CustomColType::UInt64
+            | CustomColType::UInt128 => JsonValue::Int(0),
+            CustomColType::Float32
+            | CustomColType::Float64
+            | CustomColType::Decimal { .. } => JsonValue::Float(0.0),
+            CustomColType::Bool => JsonValue::Bool(false),
+            CustomColType::String
+            | CustomColType::FixedString(_)
+            | CustomColType::AggregateFunction(_) => JsonValue::String(String::new()),
+            CustomColType::Uuid => {
+                JsonValue::String("00000000-0000-0000-0000-000000000000".to_string())
+            }
+            CustomColType::Date | CustomColType::Date32 => {
+                JsonValue::String("1970-01-01".to_string())
+            }
+            CustomColType::DateTime(_) => {
+                JsonValue::String("1970-01-01 00:00:00".to_string())
+            }
+            CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
+                let p = (*p).min(9) as usize;
+                if p == 0 {
+                    JsonValue::String("1970-01-01 00:00:00".to_string())
+                } else {
+                    JsonValue::String(format!("1970-01-01 00:00:00.{}", "0".repeat(p)))
+                }
+            }
+            CustomColType::IPv4 => JsonValue::String("0.0.0.0".to_string()),
+            CustomColType::IPv6 => JsonValue::String("::".to_string()),
+            CustomColType::Enum8(entries) => entries
+                .iter()
+                .min_by_key(|(_, code)| *code)
+                .map(|(k, _)| JsonValue::String(k.clone()))
+                .unwrap_or_else(|| JsonValue::String(String::new())),
+            CustomColType::Enum16(entries) => entries
+                .iter()
+                .min_by_key(|(_, code)| *code)
+                .map(|(k, _)| JsonValue::String(k.clone()))
+                .unwrap_or_else(|| JsonValue::String(String::new())),
+            CustomColType::Array(_) => JsonValue::Array(Vec::new()),
+            CustomColType::Map(_, _) | CustomColType::Json => JsonValue::Object(BTreeMap::new()),
+            CustomColType::Tuple(elems) => {
+                JsonValue::Array(elems.iter().map(Self::type_default_value).collect())
+            }
+            CustomColType::Vector(dim) => {
+                JsonValue::Array(vec![JsonValue::Float(0.0); *dim])
+            }
+            CustomColType::SimpleAggregateFunction(spec) => split_top_level_comma(spec)
+                .get(1)
+                .and_then(|ty| Self::parse_ch_type(ty.trim()).ok())
+                .map(|inner| inner.type_default_value())
+                .unwrap_or_else(|| JsonValue::String(String::new())),
         }
     }
 
@@ -11212,6 +11349,9 @@ pub struct CustomTableStore {
     /// these paths, so `CREATE TABLE` and `RENAME TABLE` onto such a name are refused until the
     /// paths are resolved and the server restarts. Never written to the catalog.
     held_rename_sources: RwLock<HashMap<String, String>>,
+    /// Per-store override for the minimum total row count across `>= 4` segments before a scan
+    /// enters [`CtHeavyScanGate`] (`0` uses the process default `ct_heavy_scan_min_rows()`).
+    heavy_scan_min_rows_override: AtomicU64,
 }
 
 /// Calendar-aware custom-table TTL interval (`TRA-9`): fixed-duration units (`SECOND`..`WEEK`)
@@ -12149,6 +12289,7 @@ impl CustomTableStore {
             published_writes: AtomicU64::new(0),
             corrupt_unavailable_tables: RwLock::new(unavailable_entries),
             held_rename_sources: RwLock::new(held_rename_sources),
+            heavy_scan_min_rows_override: AtomicU64::new(0),
         })
     }
 
@@ -12771,6 +12912,7 @@ impl CustomTableStore {
             published_writes: AtomicU64::new(0),
             corrupt_unavailable_tables: RwLock::new(HashMap::new()),
             held_rename_sources: RwLock::new(HashMap::new()),
+            heavy_scan_min_rows_override: AtomicU64::new(0),
         })
     }
 
@@ -15376,8 +15518,15 @@ impl CustomTableStore {
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
         let mut pruned_segs = 0u64;
         let mut combined: Vec<StoredRow> = Vec::new();
+        let mut mem = CtMemGuard::current();
+        let est_cols = required_names
+            .as_ref()
+            .map_or(state.schema.columns.len(), HashSet::len)
+            .max(1);
+        let est_row_base = 64usize.saturating_add(est_cols.saturating_mul(24));
 
         for seg in &state.segments {
+            mem.check()?;
             if !segment_may_match_predicates(
                 seg,
                 &state.schema,
@@ -15388,6 +15537,8 @@ impl CustomTableStore {
                 pruned_segs += 1;
                 continue;
             }
+            let seg_est = (seg.row_count as usize).saturating_mul(est_row_base);
+            mem.reserve(seg_est)?;
             let seg_rows = read_segment_rows_evolved(
                 seg,
                 &state.schema,
@@ -15395,7 +15546,21 @@ impl CustomTableStore {
                 is_final_merge,
                 kr.as_ref(),
             )?;
-            combined.extend(seg_rows);
+            let mut extra_batch = 0usize;
+            for (idx, row) in seg_rows.into_iter().enumerate() {
+                let actual = estimate_custom_row_bytes(&row.data);
+                if actual > est_row_base {
+                    extra_batch = extra_batch.saturating_add(actual - est_row_base);
+                }
+                combined.push(row);
+                if (idx & 255) == 255 {
+                    mem.reserve(extra_batch)?;
+                    extra_batch = 0;
+                }
+            }
+            if extra_batch > 0 {
+                mem.reserve(extra_batch)?;
+            }
         }
 
         state
@@ -15411,22 +15576,38 @@ impl CustomTableStore {
         }
 
         // Merge memtable rows (also applying schema-on-read normalization if needed).
-        for mr in &state.memtable {
-            combined.push(materialize_memtable_row(
-                mr,
-                &state.schema,
-                required_names.as_ref(),
-            ));
+        let mut mem_batch = 0usize;
+        for (idx, mr) in state.memtable.iter().enumerate() {
+            let row = materialize_memtable_row(mr, &state.schema, required_names.as_ref());
+            mem_batch = mem_batch.saturating_add(estimate_custom_row_bytes(&row.data));
+            combined.push(row);
+            if (idx & 255) == 255 {
+                mem.reserve(mem_batch)?;
+                mem_batch = 0;
+            }
+        }
+        if mem_batch > 0 {
+            mem.reserve(mem_batch)?;
         }
 
         let resolved: Vec<StoredRow> = if is_final_merge {
-            resolve_engine_final(&combined, &state.schema, &state.col_types).0
+            let before_len = combined.len();
+            let res = resolve_engine_final_checked(&combined, &state.schema, &state.col_types)?.0;
+            let dropped = before_len.saturating_sub(res.len());
+            drop(combined);
+            if dropped > 0 {
+                mem.release(dropped.saturating_mul(est_row_base));
+            }
+            res
         } else {
             combined
         };
 
         let mut out = Vec::with_capacity(resolved.len());
-        for row in resolved {
+        for (idx, row) in resolved.into_iter().enumerate() {
+            if (idx & 255) == 0 {
+                mem.check()?;
+            }
             if !predicates.is_empty()
                 && !predicates.iter().all(|p| {
                     row_matches_predicate(&row.data, p, state.col_types.get(&p.col))
@@ -15488,11 +15669,19 @@ impl CustomTableStore {
         check_state_healthy(state)
     }
 
+    /// Override the minimum row count (across `>= 4` segments) required to engage
+    /// [`CtHeavyScanGate`] for this store instance (`0` restores the process default).
+    pub fn set_heavy_scan_min_rows(&self, min_rows: u64) {
+        self.heavy_scan_min_rows_override
+            .store(min_rows, AtomicOrdering::Release);
+    }
+
     fn is_heavy_multi_seg_table(&self, table: &str) -> bool {
         if in_heavy_scan_gate() {
             return false;
         }
-        let min_rows = ct_heavy_scan_min_rows();
+        let ov = self.heavy_scan_min_rows_override.load(AtomicOrdering::Acquire);
+        let min_rows = if ov > 0 { ov } else { ct_heavy_scan_min_rows() };
         let Ok(guard) = self.tables.get(table) else {
             return false;
         };
@@ -15503,11 +15692,15 @@ impl CustomTableStore {
         total_rows >= min_rows
     }
 
-    fn run_with_heavy_scan_gate<R>(&self, table: &str, f: impl FnOnce() -> R) -> R {
+    fn run_with_heavy_scan_gate<R>(
+        &self,
+        table: &str,
+        f: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
         if !self.is_heavy_multi_seg_table(table) {
             return f();
         }
-        let gate_guard = global_ct_heavy_scan_gate().acquire(ct_worker_count());
+        let gate_guard = global_ct_heavy_scan_gate().acquire(ct_worker_count())?;
         with_ct_worker_cap_pin(gate_guard.worker_cap(), f)
     }
 
@@ -15600,6 +15793,12 @@ impl CustomTableStore {
             let empty_order_by: HashSet<String> = HashSet::new();
             let mut out: Vec<CustomRow> = Vec::new();
             let mut pgm_tiles_skipped = 0u64;
+            let scan_mem = CtAtomicMemGuard::current();
+            let est_cols = proj_set
+                .as_ref()
+                .map_or(state.schema.columns.len(), HashSet::len)
+                .max(1);
+            let est_row_base = 64usize.saturating_add(est_cols.saturating_mul(24));
 
             if limit.is_none() {
                 let mut active_segs: Vec<&CtsegMeta> = Vec::with_capacity(state.segments.len());
@@ -15628,8 +15827,11 @@ impl CustomTableStore {
                     let proj_ref = proj_set.as_ref();
                     let kr_ref = kr.as_ref();
                     let bc_ref = Some(self.block_cache.as_ref());
+                    let scan_mem_ref = &scan_mem;
                     let per_seg: Vec<Result<(Vec<CustomRow>, u64)>> =
                         run_scoped_map(workers, segs_ref.len(), |i| {
+                            scan_mem_ref.check()?;
+                            crate::query::executor::check_active_query_limits()?;
                             let seg = segs_ref[i];
                             let mut file = seg.open_reader()?;
                             let mut raw_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
@@ -15650,6 +15852,8 @@ impl CustomTableStore {
                             if surviving.is_empty() {
                                 return Ok((Vec::new(), local_sk));
                             }
+                            scan_mem_ref.reserve(surviving.len().saturating_mul(est_row_base))?;
+                            crate::query::executor::check_active_query_limits()?;
                             let seg_rows = read_segment_rows_selected(
                                 &mut file,
                                 seg,
@@ -15661,7 +15865,23 @@ impl CustomTableStore {
                                 kr_ref,
                                 bc_ref,
                             )?;
-                            Ok((seg_rows.into_iter().map(|(_, r)| r).collect(), local_sk))
+                            let mut extra_batch = 0usize;
+                            let mut out_seg = Vec::with_capacity(seg_rows.len());
+                            for (idx, (_, r)) in seg_rows.into_iter().enumerate() {
+                                let actual = estimate_custom_row_bytes(&r);
+                                if actual > est_row_base {
+                                    extra_batch = extra_batch.saturating_add(actual - est_row_base);
+                                }
+                                out_seg.push(r);
+                                if (idx & 255) == 255 {
+                                    scan_mem_ref.reserve(extra_batch)?;
+                                    extra_batch = 0;
+                                }
+                            }
+                            if extra_batch > 0 {
+                                scan_mem_ref.reserve(extra_batch)?;
+                            }
+                            Ok((out_seg, local_sk))
                         });
                     for res in per_seg {
                         let (seg_rows, sk) = res?;
@@ -15670,6 +15890,8 @@ impl CustomTableStore {
                     }
                 } else {
                     for seg in active_segs {
+                        scan_mem.check()?;
+                        crate::query::executor::check_active_query_limits()?;
                         let mut file = seg.open_reader()?;
                         let mut raw_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
                         let surviving = filter_segment_surviving_rows_plan(
@@ -15688,6 +15910,7 @@ impl CustomTableStore {
                         if surviving.is_empty() {
                             continue;
                         }
+                        scan_mem.reserve(surviving.len().saturating_mul(est_row_base))?;
                         let seg_rows = read_segment_rows_selected(
                             &mut file,
                             seg,
@@ -15700,13 +15923,27 @@ impl CustomTableStore {
                             Some(self.block_cache.as_ref()),
                         )?;
                         out.reserve(seg_rows.len());
-                        for (_, row) in seg_rows {
+                        let mut extra_batch = 0usize;
+                        for (idx, (_, row)) in seg_rows.into_iter().enumerate() {
+                            let actual = estimate_custom_row_bytes(&row);
+                            if actual > est_row_base {
+                                extra_batch = extra_batch.saturating_add(actual - est_row_base);
+                            }
                             out.push(row);
+                            if (idx & 255) == 255 {
+                                scan_mem.reserve(extra_batch)?;
+                                extra_batch = 0;
+                            }
+                        }
+                        if extra_batch > 0 {
+                            scan_mem.reserve(extra_batch)?;
                         }
                     }
                 }
             } else {
                 for seg in &state.segments {
+                    scan_mem.check()?;
+                    crate::query::executor::check_active_query_limits()?;
                     if let Some(lim) = limit
                         && out.len() >= lim
                     {
@@ -15749,6 +15986,7 @@ impl CustomTableStore {
                     {
                         surviving.truncate(rem);
                     }
+                    scan_mem.reserve(surviving.len().saturating_mul(est_row_base))?;
                     let seg_rows = read_segment_rows_selected(
                         &mut file,
                         seg,
@@ -15761,8 +15999,20 @@ impl CustomTableStore {
                         Some(self.block_cache.as_ref()),
                     )?;
                     out.reserve(seg_rows.len());
-                    for (_, row) in seg_rows {
+                    let mut extra_batch = 0usize;
+                    for (idx, (_, row)) in seg_rows.into_iter().enumerate() {
+                        let actual = estimate_custom_row_bytes(&row);
+                        if actual > est_row_base {
+                            extra_batch = extra_batch.saturating_add(actual - est_row_base);
+                        }
                         out.push(row);
+                        if (idx & 255) == 255 {
+                            scan_mem.reserve(extra_batch)?;
+                            extra_batch = 0;
+                        }
+                    }
+                    if extra_batch > 0 {
+                        scan_mem.reserve(extra_batch)?;
                     }
                 }
             }
@@ -15787,7 +16037,13 @@ impl CustomTableStore {
                     .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
             }
 
-            for mr in &state.memtable {
+            let mut mem_batch = 0usize;
+            for (ri, mr) in state.memtable.iter().enumerate() {
+                if (ri & 255) == 0 {
+                    scan_mem.reserve(mem_batch)?;
+                    mem_batch = 0;
+                    crate::query::executor::check_active_query_limits()?;
+                }
                 if let Some(lim) = limit
                     && out.len() >= lim
                 {
@@ -15798,11 +16054,12 @@ impl CustomTableStore {
                 {
                     continue;
                 }
-                out.push(materialize_memtable_row_owned(
-                    mr,
-                    &state.schema,
-                    proj_set.as_ref(),
-                ));
+                let row = materialize_memtable_row_owned(mr, &state.schema, proj_set.as_ref());
+                mem_batch = mem_batch.saturating_add(estimate_custom_row_bytes(&row));
+                out.push(row);
+            }
+            if mem_batch > 0 {
+                scan_mem.reserve(mem_batch)?;
             }
             return Ok(out);
         }
@@ -15891,7 +16148,15 @@ impl CustomTableStore {
 
         let mut combined: Vec<StoredRow> = Vec::new();
         let mut pgm_tiles_skipped = 0u64;
+        let mut mem = CtMemGuard::current();
+        let est_lww_cols = lww_materialize_set
+            .as_ref()
+            .map_or(state.schema.columns.len(), HashSet::len)
+            .max(1);
+        let est_lww_row_base = 64usize.saturating_add(est_lww_cols.saturating_mul(24));
         for seg in &state.segments {
+            mem.check()?;
+            crate::query::executor::check_active_query_limits()?;
             if seg.row_count == 0 {
                 continue;
             }
@@ -15917,6 +16182,7 @@ impl CustomTableStore {
             if surviving.is_empty() {
                 continue;
             }
+            mem.reserve(surviving.len().saturating_mul(est_lww_row_base))?;
             let seg_rows = read_segment_rows_selected(
                 &mut file,
                 seg,
@@ -15929,11 +16195,23 @@ impl CustomTableStore {
                 Some(self.block_cache.as_ref()),
             )?;
             combined.reserve(seg_rows.len());
-            for (wseq, row) in seg_rows {
+            let mut extra_batch = 0usize;
+            for (idx, (wseq, row)) in seg_rows.into_iter().enumerate() {
+                let actual = estimate_custom_row_bytes(&row);
+                if actual > est_lww_row_base {
+                    extra_batch = extra_batch.saturating_add(actual - est_lww_row_base);
+                }
                 combined.push(StoredRow {
                     write_seq: wseq,
                     data: Arc::new(row),
                 });
+                if (idx & 255) == 255 {
+                    mem.reserve(extra_batch)?;
+                    extra_batch = 0;
+                }
+            }
+            if extra_batch > 0 {
+                mem.reserve(extra_batch)?;
             }
         }
 
@@ -15957,21 +16235,40 @@ impl CustomTableStore {
                 .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
         }
 
-        for mr in &state.memtable {
+        let mut mem_batch = 0usize;
+        for (ri, mr) in state.memtable.iter().enumerate() {
+            if (ri & 255) == 0 {
+                mem.reserve(mem_batch)?;
+                mem_batch = 0;
+                crate::query::executor::check_active_query_limits()?;
+            }
             if !pre_plan.is_empty() && !memtable_row_matches_plan(mr, &state.schema, &pre_plan) {
                 continue;
             }
-            combined.push(materialize_memtable_row(
-                mr,
-                &state.schema,
-                lww_materialize_set.as_ref(),
-            ));
+            let row = materialize_memtable_row(mr, &state.schema, lww_materialize_set.as_ref());
+            mem_batch = mem_batch.saturating_add(estimate_custom_row_bytes(&row.data));
+            combined.push(row);
+        }
+        if mem_batch > 0 {
+            mem.reserve(mem_batch)?;
         }
 
-        let resolved = resolve_engine_final(&combined, &state.schema, &state.col_types).0;
+        let before_len = combined.len();
+        let resolved =
+            resolve_engine_final_checked(&combined, &state.schema, &state.col_types)?.0;
+        let dropped_rows = before_len.saturating_sub(resolved.len());
+        drop(combined);
+        if dropped_rows > 0 {
+            mem.release(dropped_rows.saturating_mul(est_lww_row_base));
+        }
+
         let out_cap = limit.map_or(resolved.len(), |lim| resolved.len().min(lim));
         let mut out = Vec::with_capacity(out_cap);
-        for row in resolved {
+        for (ri, row) in resolved.into_iter().enumerate() {
+            if (ri & 255) == 0 {
+                mem.check()?;
+                crate::query::executor::check_active_query_limits()?;
+            }
             if let Some(lim) = limit
                 && out.len() >= lim
             {
@@ -16085,16 +16382,23 @@ impl CustomTableStore {
                 ext_needed.as_deref(),
                 None,
             )?;
-            let mut keyed: Vec<(TopKKey, usize)> = rows
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| {
-                    let v = r
-                        .get(&order_canonical_name)
-                        .unwrap_or(&JsonValue::Null);
-                    (TopKKey::from_json(v, order_is_temporal), idx)
-                })
-                .collect();
+            let mut key_mem = CtMemGuard::current();
+            let mut keyed: Vec<(TopKKey, usize)> = Vec::with_capacity(rows.len());
+            let mut key_batch = 0usize;
+            for (idx, r) in rows.iter().enumerate() {
+                if (idx & 255) == 0 {
+                    key_mem.reserve(key_batch)?;
+                    key_batch = 0;
+                }
+                let v = r
+                    .get(&order_canonical_name)
+                    .unwrap_or(&JsonValue::Null);
+                key_batch = key_batch.saturating_add(48 + estimate_json_val_bytes_depth(v, 0));
+                keyed.push((TopKKey::from_json(v, order_is_temporal), idx));
+            }
+            if key_batch > 0 {
+                key_mem.reserve(key_batch)?;
+            }
             let cmp = |a: &(TopKKey, usize), b: &(TopKKey, usize)| {
                 let c = if desc {
                     b.0.cmp(&a.0)
@@ -17932,21 +18236,31 @@ impl CustomTableStore {
                 ext_needed.as_deref(),
                 None,
             )?;
-            let mut keyed: Vec<(Vec<TopKKey>, usize)> = rows
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| {
-                    let ks: Vec<TopKKey> = ord_canonical_names
-                        .iter()
-                        .zip(ord_is_temporal.iter())
-                        .map(|(cname, &is_temp)| {
-                            let v = r.get(cname).unwrap_or(&JsonValue::Null);
-                            TopKKey::from_json(v, is_temp)
-                        })
-                        .collect();
-                    (ks, idx)
-                })
-                .collect();
+            let mut key_mem = CtMemGuard::current();
+            let mut keyed: Vec<(Vec<TopKKey>, usize)> = Vec::with_capacity(rows.len());
+            let mut key_batch = 0usize;
+            for (idx, r) in rows.iter().enumerate() {
+                if (idx & 255) == 0 {
+                    key_mem.reserve(key_batch)?;
+                    key_batch = 0;
+                }
+                let mut row_bytes =
+                    32usize.saturating_add(ord_canonical_names.len().saturating_mul(32));
+                let ks: Vec<TopKKey> = ord_canonical_names
+                    .iter()
+                    .zip(ord_is_temporal.iter())
+                    .map(|(cname, &is_temp)| {
+                        let v = r.get(cname).unwrap_or(&JsonValue::Null);
+                        row_bytes = row_bytes.saturating_add(estimate_json_val_bytes_depth(v, 0));
+                        TopKKey::from_json(v, is_temp)
+                    })
+                    .collect();
+                key_batch = key_batch.saturating_add(row_bytes);
+                keyed.push((ks, idx));
+            }
+            if key_batch > 0 {
+                key_mem.reserve(key_batch)?;
+            }
             let specs_ref = &specs;
             let cmp = |a: &(Vec<TopKKey>, usize), b: &(Vec<TopKKey>, usize)| {
                 for (i, &(desc, nf)) in specs_ref.iter().enumerate() {
@@ -20693,10 +21007,13 @@ impl CustomTableStore {
             let next_ref = &next_seg;
             let pgm_ref = &pgm_skipped_atomic;
             let fb_ref = &fallback_needed;
+            let shard_mem = CtAtomicMemGuard::current();
+            let shard_mem_ref = &shard_mem;
 
             let _ = run_ct_workers(seg_workers, |wid| {
                 let mut local_skipped = 0u64;
                 loop {
+                    shard_mem_ref.check()?;
                     if fb_ref.load(AtomicOrdering::Relaxed) {
                         return Ok(());
                     }
@@ -20724,7 +21041,7 @@ impl CustomTableStore {
                         fb_ref.store(true, AtomicOrdering::Relaxed);
                         return Ok(());
                     };
-                    drain_mergeable_into_32_shards(seg_groups, shards_ref, wid);
+                    drain_mergeable_into_32_shards(seg_groups, shards_ref, wid, shard_mem_ref)?;
                 }
                 if local_skipped > 0 {
                     pgm_ref.fetch_add(local_skipped, AtomicOrdering::Relaxed);
@@ -20753,7 +21070,13 @@ impl CustomTableStore {
                         })
                     })
                     .collect();
-                for row in &state.memtable {
+                let acc_base = aggs.len().saturating_mul(32);
+                let mut mem_batch = 0usize;
+                for (row_idx, row) in state.memtable.iter().enumerate() {
+                    if (row_idx & 255) == 0 {
+                        shard_mem.reserve(mem_batch)?;
+                        mem_batch = 0;
+                    }
                     if !pred_plan.is_empty()
                         && !memtable_row_matches_plan(row, &state.schema, &pred_plan)
                     {
@@ -20771,6 +21094,11 @@ impl CustomTableStore {
                     }
                     let p = ((bh.hash_one(&gkey) >> 56) as usize) & MULTI_SEG_SHARD_MASK;
                     let mut guard_s = shards[p].lock().unwrap();
+                    if !guard_s.contains_key(&gkey) {
+                        mem_batch = mem_batch
+                            .saturating_add(estimate_canonical_keys_bytes(&gkey))
+                            .saturating_add(acc_base);
+                    }
                     let accs = guard_s
                         .entry(gkey)
                         .or_insert_with(|| aggs.iter().map(CtGlobalAcc::new_for).collect());
@@ -20782,6 +21110,9 @@ impl CustomTableStore {
                         &col_idx_by_low,
                         accs,
                     );
+                }
+                if mem_batch > 0 {
+                    shard_mem.reserve(mem_batch)?;
                 }
             }
 
@@ -20804,13 +21135,15 @@ impl CustomTableStore {
                     .total_pgm_tiles_skipped
                     .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
             }
-            let out = finalize_general_32_shards(shards, top_k);
+            let out = finalize_general_32_shards(shards, top_k)?;
             return Ok(Some(out));
         }
 
         // Single-segment + memtable OR distinct-early-stop sequential fallback path.
         let mut global_groups: CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>> =
             HashMap::with_hasher(CtBuildHasher::default());
+        let mut grp_mem = CtMemGuard::current();
+        let acc_base = aggs.len().saturating_mul(32);
         if group_cols.is_empty() {
             global_groups.insert(
                 Vec::new(),
@@ -20820,6 +21153,7 @@ impl CustomTableStore {
         let mut pgm_tiles_skipped = 0u64;
         {
             for seg in &active_segs {
+                grp_mem.check()?;
                 let res_opt = execute_segment_vectorized_agg(
                     seg,
                     eff_schema,
@@ -20843,12 +21177,20 @@ impl CustomTableStore {
                 let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                     return Ok(None);
                 };
-                for (gkey, seg_accs) in seg_groups {
+                let mut seg_batch = 0usize;
+                for (gidx, (gkey, seg_accs)) in seg_groups.into_iter().enumerate() {
+                    if (gidx & 255) == 0 {
+                        grp_mem.reserve(seg_batch)?;
+                        seg_batch = 0;
+                    }
                     if let Some(existing) = global_groups.get_mut(&gkey) {
                         for (dst, src) in existing.iter_mut().zip(seg_accs) {
                             dst.merge(src);
                         }
                     } else {
+                        seg_batch = seg_batch
+                            .saturating_add(estimate_canonical_keys_bytes(&gkey))
+                            .saturating_add(acc_base);
                         global_groups.insert(gkey, seg_accs);
                     }
                     if let Some(lim) = distinct_early_limit
@@ -20856,6 +21198,9 @@ impl CustomTableStore {
                     {
                         break;
                     }
+                }
+                if seg_batch > 0 {
+                    grp_mem.reserve(seg_batch)?;
                 }
                 if let Some(lim) = distinct_early_limit
                     && global_groups.len() >= lim
@@ -21041,7 +21386,10 @@ impl CustomTableStore {
         }
 
         let mut out = Vec::with_capacity(global_groups.len());
-        for (gkey, accs) in global_groups {
+        for (idx, (gkey, accs)) in global_groups.into_iter().enumerate() {
+            if (idx & 255) == 0 {
+                grp_mem.check()?;
+            }
             let key_vals: Vec<JsonValue> = gkey.into_iter().map(CtCanonicalKey::into_json).collect();
             let agg_vals: Vec<JsonValue> = accs.iter().map(CtGlobalAcc::finalize).collect();
             out.push((key_vals, agg_vals));
@@ -21866,9 +22214,12 @@ impl CustomTableStore {
             let pgm_ref = &pgm_skipped_atomic;
             let fb_ref = &fallback_needed;
             let eval_ref = &eval_seg_time_bucket;
+            let shard_mem = CtAtomicMemGuard::current();
+            let shard_mem_ref = &shard_mem;
             let _ = run_ct_workers(seg_workers, |wid| {
                 let mut local_sk = 0u64;
                 loop {
+                    shard_mem_ref.check()?;
                     if fb_ref.load(AtomicOrdering::Relaxed) {
                         return Ok(());
                     }
@@ -21883,7 +22234,7 @@ impl CustomTableStore {
                         return Ok(());
                     };
                     local_sk = local_sk.saturating_add(sk);
-                    drain_mergeable_into_32_shards(seg_groups, shards_ref, wid);
+                    drain_mergeable_into_32_shards(seg_groups, shards_ref, wid, shard_mem_ref)?;
                 }
                 if local_sk > 0 {
                     pgm_ref.fetch_add(local_sk, AtomicOrdering::Relaxed);
@@ -21913,12 +22264,14 @@ impl CustomTableStore {
                     .total_pgm_tiles_skipped
                     .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
             }
-            let out = finalize_general_32_shards(shards, top_k);
+            let out = finalize_general_32_shards(shards, top_k)?;
             return Ok(Some(out));
         }
 
         let mut global_groups: CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>> =
             HashMap::with_hasher(CtBuildHasher::default());
+        let mut keys_mem = CtMemGuard::current();
+        let keys_acc_base = aggs.len().saturating_mul(32);
         let mut pgm_tiles_skipped = 0u64;
 
         let total_workers = ct_worker_count();
@@ -21931,6 +22284,7 @@ impl CustomTableStore {
             let per_seg = (total_workers / seg_workers).max(1);
             let segs_ref = active_segs.as_slice();
             let results = run_scoped_map(seg_workers, segs_ref.len(), |i| {
+                ct_query_check()?;
                 eval_seg_time_bucket(segs_ref[i], Some(per_seg), false, None)
             });
             for res in results {
@@ -21938,32 +22292,55 @@ impl CustomTableStore {
                     return Ok(None);
                 };
                 pgm_tiles_skipped = pgm_tiles_skipped.saturating_add(sk);
-                for (gkey, seg_accs) in seg_groups {
+                let mut seg_batch = 0usize;
+                for (gidx, (gkey, seg_accs)) in seg_groups.into_iter().enumerate() {
+                    if (gidx & 255) == 0 {
+                        keys_mem.reserve(seg_batch)?;
+                        seg_batch = 0;
+                    }
                     if let Some(existing) = global_groups.get_mut(&gkey) {
                         for (dst, src) in existing.iter_mut().zip(seg_accs) {
                             dst.merge(src);
                         }
                     } else {
+                        seg_batch = seg_batch
+                            .saturating_add(estimate_canonical_keys_bytes(&gkey))
+                            .saturating_add(keys_acc_base);
                         global_groups.insert(gkey, seg_accs);
                     }
+                }
+                if seg_batch > 0 {
+                    keys_mem.reserve(seg_batch)?;
                 }
             }
         } else {
             for seg in &active_segs {
+                keys_mem.check()?;
                 let Some((SegmentAggOut::Mergeable(seg_groups), sk)) =
                     eval_seg_time_bucket(seg, None, false, None)?
                 else {
                     return Ok(None);
                 };
                 pgm_tiles_skipped = pgm_tiles_skipped.saturating_add(sk);
-                for (gkey, seg_accs) in seg_groups {
+                let mut seg_batch = 0usize;
+                for (gidx, (gkey, seg_accs)) in seg_groups.into_iter().enumerate() {
+                    if (gidx & 255) == 0 {
+                        keys_mem.reserve(seg_batch)?;
+                        seg_batch = 0;
+                    }
                     if let Some(existing) = global_groups.get_mut(&gkey) {
                         for (dst, src) in existing.iter_mut().zip(seg_accs) {
                             dst.merge(src);
                         }
                     } else {
+                        seg_batch = seg_batch
+                            .saturating_add(estimate_canonical_keys_bytes(&gkey))
+                            .saturating_add(keys_acc_base);
                         global_groups.insert(gkey, seg_accs);
                     }
+                }
+                if seg_batch > 0 {
+                    keys_mem.reserve(seg_batch)?;
                 }
             }
         }
@@ -22360,7 +22737,10 @@ impl CustomTableStore {
         }
 
         let mut out = Vec::with_capacity(global_groups.len());
-        for (gkey, accs) in global_groups {
+        for (idx, (gkey, accs)) in global_groups.into_iter().enumerate() {
+            if (idx & 255) == 0 {
+                keys_mem.check()?;
+            }
             let key_vals: Vec<JsonValue> = gkey.into_iter().map(CtCanonicalKey::into_json).collect();
             let agg_vals: Vec<JsonValue> = accs.iter().map(CtGlobalAcc::finalize).collect();
             out.push((key_vals, agg_vals));
@@ -42971,11 +43351,16 @@ struct CtJsonColPlan {
 
 impl CtJsonColPlan {
     fn build(schema: &CustomTableSchema) -> Option<Self> {
+        let fill_omitted_type_defaults = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS,
+        );
         let mut kinds = Vec::with_capacity(schema.columns.len());
         let mut defaults = Vec::with_capacity(schema.columns.len());
         let mut col_names = Vec::with_capacity(schema.columns.len());
         for col in &schema.columns {
             if col.default_expr.is_some()
+                || col.materialized_expr.is_some()
+                || col.alias_expr.is_some()
                 || crate::model::ids::is_internal_raw_id_attr(&col.name)
             {
                 return None;
@@ -43025,7 +43410,18 @@ impl CtJsonColPlan {
                 _ => return None,
             };
             let def = match &col.default_value {
-                None => CtTypedDefault::OmittedNull,
+                None => {
+                    if fill_omitted_type_defaults && !col.col_type.is_nullable() {
+                        match kind {
+                            CtColParseKind::Int { .. } => CtTypedDefault::Int(0),
+                            CtColParseKind::Float { .. } => CtTypedDefault::Float(0.0),
+                            CtColParseKind::Bool => CtTypedDefault::Bool(false),
+                            CtColParseKind::Str => CtTypedDefault::Str(Vec::new()),
+                        }
+                    } else {
+                        CtTypedDefault::OmittedNull
+                    }
+                }
                 Some(dv) => {
                     let coerced = col.col_type.coerce_value(dv);
                     match (kind, coerced) {
@@ -49088,22 +49484,84 @@ pub(crate) fn damerau_levenshtein_unrestricted_ascii(a: &[u8], b: &[u8]) -> usiz
 
 /// Exact unrestricted Lowrance-Wagner Damerau-Levenshtein distance for arbitrary UTF-8 strings
 /// (`damerauLevenshteinDistance('ca', 'abc') == 2`).
+#[cfg(test)]
 pub(crate) fn damerau_levenshtein_unrestricted(a: &str, b: &str) -> usize {
+    damerau_levenshtein_unrestricted_checked(a, b, || true).unwrap_or(0)
+}
+
+/// Cooperative cancel/deadline-aware Lowrance-Wagner Damerau-Levenshtein distance.
+/// Returns `None` as soon as `check_limits()` returns `false`.
+pub(crate) fn damerau_levenshtein_unrestricted_checked<F: FnMut() -> bool>(
+    a: &str,
+    b: &str,
+    mut check_limits: F,
+) -> Option<usize> {
     if a == b {
-        return 0;
+        return Some(0);
     }
     if a.is_ascii() && b.is_ascii() {
-        return damerau_levenshtein_unrestricted_ascii(a.as_bytes(), b.as_bytes());
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let la = ab.len();
+        let lb = bb.len();
+        if la == 0 {
+            return Some(lb);
+        }
+        if lb == 0 {
+            return Some(la);
+        }
+        let cols = lb + 2;
+        let total = (la + 2) * cols;
+        if total <= 512 {
+            return Some(damerau_levenshtein_unrestricted_ascii(ab, bb));
+        }
+        let maxdist = la + lb;
+        let mut da = [0usize; 128];
+        let mut d = vec![0usize; total];
+        d[0] = maxdist;
+        for i in 0..=la {
+            d[(i + 1) * cols] = maxdist;
+            d[(i + 1) * cols + 1] = i;
+        }
+        for j in 0..=lb {
+            d[j + 1] = maxdist;
+            d[cols + j + 1] = j;
+        }
+        for i in 1..=la {
+            if (lb >= 64 || (i & 15) == 0) && !check_limits() {
+                return None;
+            }
+            let mut db = 0usize;
+            let ai = (ab[i - 1] & 0x7F) as usize;
+            for j in 1..=lb {
+                let bj = (bb[j - 1] & 0x7F) as usize;
+                let i1 = da[bj];
+                let j1 = db;
+                let cost = if ai == bj {
+                    db = j;
+                    0usize
+                } else {
+                    1usize
+                };
+                let sub = d[i * cols + j] + cost;
+                let ins = d[(i + 1) * cols + j] + 1;
+                let del = d[i * cols + j + 1] + 1;
+                let trans = d[i1 * cols + j1] + (i - i1 - 1) + 1 + (j - j1 - 1);
+                d[(i + 1) * cols + j + 1] = sub.min(ins).min(del).min(trans);
+            }
+            da[ai] = i;
+        }
+        return Some(d[(la + 1) * cols + (lb + 1)]);
     }
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
     let la = ac.len();
     let lb = bc.len();
     if la == 0 {
-        return lb;
+        return Some(lb);
     }
     if lb == 0 {
-        return la;
+        return Some(la);
     }
     let cols = lb + 2;
     let maxdist = la + lb;
@@ -49119,6 +49577,9 @@ pub(crate) fn damerau_levenshtein_unrestricted(a: &str, b: &str) -> usize {
         d[cols + j + 1] = j;
     }
     for i in 1..=la {
+        if (lb >= 64 || (i & 15) == 0) && !check_limits() {
+            return None;
+        }
         let mut db = 0usize;
         let ai = ac[i - 1];
         for j in 1..=lb {
@@ -49139,7 +49600,7 @@ pub(crate) fn damerau_levenshtein_unrestricted(a: &str, b: &str) -> usize {
         }
         da.insert(ai, i);
     }
-    d[(la + 1) * cols + (lb + 1)]
+    Some(d[(la + 1) * cols + (lb + 1)])
 }
 
 /// Case-folded unrestricted Lowrance-Wagner check `DL(run_lower, target_lower) <= max_edits`
@@ -51934,6 +52395,7 @@ fn read_ctseg_raw_blocks_selective(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<()> {
+    crate::query::executor::check_active_query_limits()?;
     let cache_allowed_for_seg =
         !meta.tde_encrypted || key_ring.is_some_and(|kr| kr.has_master_key());
     let has_inactive_tiles = active_tiles.is_some_and(|at| at.iter().any(|&a| !a));
@@ -57494,6 +57956,7 @@ fn filter_segment_surviving_rows_plan(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Vec<usize>> {
+    crate::query::executor::check_active_query_limits()?;
     let row_count = seg.row_count as usize;
     if row_count == 0 || early_limit == Some(0) {
         return Ok(Vec::new());
@@ -57968,6 +58431,7 @@ fn filter_segment_surviving_rows_plan(
                 mask: &mut Vec<u64>,
                 str_cursors: &mut Vec<CtTileStrCursor<'a>>,
             ) -> Result<Vec<usize>> {
+                crate::query::executor::check_active_query_limits()?;
                 let start = tile_idx * tile_rows;
                 let len = (row_count - start).min(tile_rows);
                 let words = init_tile_mask(mask, start, len, row_window);
@@ -58197,6 +58661,7 @@ fn read_segment_rows_selected(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Vec<(u64, CustomRow)>> {
+    crate::query::executor::check_active_query_limits()?;
     let row_count = seg.row_count as usize;
     if row_count == 0 || surviving.is_empty() {
         return Ok(Vec::new());
@@ -58418,6 +58883,9 @@ fn read_segment_rows_selected(
 
     let mut out = Vec::with_capacity(surviving.len());
     for (k, &row_idx) in surviving.iter().enumerate() {
+        if (k & 255) == 0 {
+            crate::query::executor::check_active_query_limits()?;
+        }
         let wseq = write_seqs
             .as_ref()
             .and_then(|v| v.get(k).copied())
@@ -59236,6 +59704,458 @@ pub(crate) fn with_ct_int_expr_legacy<R>(legacy: bool, f: impl FnOnce() -> R) ->
     }
     let _restore = Restore(CT_INT_EXPR_LEGACY.with(|c| c.replace(legacy)));
     f()
+}
+
+/// Lightweight, `Send + Sync + Clone` handle to the active query's memory budget, deadline, and
+/// cooperative cancellation flag. Propagated across `ScopedWorkerPool` tasks and automatically
+/// disabled inside `in_replicated_apply` / Multi-Raft log apply.
+#[derive(Clone)]
+pub(crate) struct CtQueryBudget {
+    deadline: Option<std::time::Instant>,
+    cancel: Arc<AtomicBool>,
+    max_memory_bytes: usize,
+    used_bytes: Arc<AtomicUsize>,
+    latched: Arc<AtomicBool>,
+    latched_err: Arc<Mutex<Option<CtLimitErr>>>,
+}
+
+impl CtQueryBudget {
+    pub(crate) fn new(
+        deadline: Option<std::time::Instant>,
+        cancel: Arc<AtomicBool>,
+        max_memory_bytes: usize,
+        used_bytes: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            deadline,
+            cancel,
+            max_memory_bytes,
+            used_bytes,
+            latched: Arc::new(AtomicBool::new(false)),
+            latched_err: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn latch_error(&self, err: &DbError) {
+        let mut slot = self.latched_err.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(CtLimitErr::from_db_error(err));
+        }
+        self.latched.store(true, AtomicOrdering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.latched.load(AtomicOrdering::Acquire) {
+            let slot = self.latched_err.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref e) = *slot {
+                return Err(e.to_db_error());
+            }
+            return Err(DbError::QueryCancelled(
+                "query cancelled by client request".into(),
+            ));
+        }
+        if self.cancel.load(AtomicOrdering::Relaxed) {
+            return Err(DbError::QueryCancelled(
+                "query cancelled by client request".into(),
+            ));
+        }
+        if let Some(dl) = self.deadline
+            && std::time::Instant::now() >= dl
+        {
+            return Err(DbError::Timeout(
+                "query exceeded max_query_ms deadline during execution".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn reserve_memory(&self, bytes: usize) -> Result<()> {
+        self.check()?;
+        if self.max_memory_bytes > 0 && bytes > 0 {
+            let mut current = self.used_bytes.load(AtomicOrdering::Relaxed);
+            loop {
+                let total = current.saturating_add(bytes);
+                if total > self.max_memory_bytes {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "query exceeded max_query_memory_bytes budget ({total} > {} bytes)",
+                        self.max_memory_bytes
+                    )));
+                }
+                match self.used_bytes.compare_exchange_weak(
+                    current,
+                    total,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn release_memory(&self, bytes: usize) {
+        if self.max_memory_bytes > 0 && bytes > 0 {
+            let mut cur = self.used_bytes.load(AtomicOrdering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(bytes);
+                match self.used_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CT_QUERY_BUDGET: std::cell::RefCell<Option<CtQueryBudget>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII scope installing a [`CtQueryBudget`] on the current thread and restoring the previous one
+/// on drop (including early returns and unwinds).
+#[must_use]
+pub(crate) struct CtQueryBudgetScope {
+    prev: Option<CtQueryBudget>,
+}
+
+impl Drop for CtQueryBudgetScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CT_QUERY_BUDGET.with(|c| {
+            *c.borrow_mut() = prev;
+        });
+    }
+}
+
+#[inline]
+fn ct_in_replicated_apply() -> bool {
+    ct_int_expr_legacy()
+}
+
+/// Install `budget` for custom-table scans, `FINAL`, and aggregations on this thread. Always
+/// installs `None` during replicated or Multi-Raft log apply so apply never fails on query limits.
+pub(crate) fn enter_ct_query_budget(budget: Option<CtQueryBudget>) -> CtQueryBudgetScope {
+    let effective = if ct_in_replicated_apply() {
+        None
+    } else {
+        budget
+    };
+    let prev = CT_QUERY_BUDGET.with(|c| std::mem::replace(&mut *c.borrow_mut(), effective));
+    CtQueryBudgetScope { prev }
+}
+
+/// Clone the active query budget on this thread, or `None` outside a query / inside replicated apply.
+#[inline]
+pub(crate) fn current_ct_query_budget() -> Option<CtQueryBudget> {
+    if ct_in_replicated_apply() {
+        return None;
+    }
+    CT_QUERY_BUDGET.with(|c| c.borrow().clone())
+}
+
+/// Zero-alloc check of the active query's cancellation flag and deadline on this thread.
+#[inline]
+pub(crate) fn ct_query_check() -> Result<()> {
+    if ct_in_replicated_apply() {
+        return Ok(());
+    }
+    CT_QUERY_BUDGET.with(|c| match c.borrow().as_ref() {
+        Some(b) => b.check(),
+        None => Ok(()),
+    })
+}
+
+/// Single-threaded RAII memory reservation guard for custom-table scans/reconciliation. Releases
+/// every reserved byte back to the query budget on drop (including errors and panics).
+pub(crate) struct CtMemGuard {
+    budget: Option<CtQueryBudget>,
+    reserved: usize,
+}
+
+impl CtMemGuard {
+    #[inline]
+    pub(crate) fn current() -> Self {
+        Self {
+            budget: current_ct_query_budget(),
+            reserved: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        if let Some(ref b) = self.budget {
+            b.check()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if let Some(ref b) = self.budget {
+            b.reserve_memory(bytes)?;
+            if b.max_memory_bytes > 0 && bytes > 0 {
+                self.reserved = self.reserved.saturating_add(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn release(&mut self, bytes: usize) {
+        let rel = bytes.min(self.reserved);
+        if rel > 0 {
+            if let Some(ref b) = self.budget {
+                b.release_memory(rel);
+            }
+            self.reserved -= rel;
+        }
+    }
+}
+
+impl Drop for CtMemGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0
+            && let Some(ref b) = self.budget
+        {
+            b.release_memory(self.reserved);
+            self.reserved = 0;
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CtLimitErr {
+    Cancelled,
+    Timeout,
+    Memory(String),
+}
+
+impl CtLimitErr {
+    fn from_db_error(e: &DbError) -> Self {
+        match e {
+            DbError::Timeout(_) => Self::Timeout,
+            DbError::ResourceExhausted(msg) => Self::Memory(msg.clone()),
+            _ => Self::Cancelled,
+        }
+    }
+
+    fn to_db_error(&self) -> DbError {
+        match self {
+            Self::Cancelled => DbError::QueryCancelled("query cancelled by client request".into()),
+            Self::Timeout => {
+                DbError::Timeout("query exceeded max_query_ms deadline during execution".into())
+            }
+            Self::Memory(msg) => DbError::ResourceExhausted(msg.clone()),
+        }
+    }
+}
+
+/// Thread-safe RAII memory reservation guard shared across `ScopedWorkerPool` tasks and radix
+/// partition collectors. Releases every remaining reserved byte on drop.
+pub(crate) struct CtAtomicMemGuard {
+    budget: Option<CtQueryBudget>,
+    reserved: AtomicUsize,
+    failed: AtomicBool,
+    first_err: Mutex<Option<CtLimitErr>>,
+}
+
+impl CtAtomicMemGuard {
+    #[inline]
+    pub(crate) fn current() -> Self {
+        Self {
+            budget: current_ct_query_budget(),
+            reserved: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            first_err: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed.load(AtomicOrdering::Relaxed)
+    }
+
+    fn latch_err(&self, err: &DbError) {
+        if let Some(ref b) = self.budget {
+            b.latch_error(err);
+        }
+        let mut slot = self.first_err.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(CtLimitErr::from_db_error(err));
+        }
+        self.failed.store(true, AtomicOrdering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.failed.load(AtomicOrdering::Acquire) {
+            let slot = self.first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref e) = *slot {
+                return Err(e.to_db_error());
+            }
+            return Err(DbError::QueryCancelled(
+                "query cancelled by client request".into(),
+            ));
+        }
+        if let Some(ref b) = self.budget
+            && let Err(e) = b.check()
+        {
+            self.latch_err(&e);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn reserve_ok(&self, bytes: usize) -> bool {
+        if self.failed.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        if let Some(ref b) = self.budget {
+            if let Err(e) = b.reserve_memory(bytes) {
+                self.latch_err(&e);
+                return false;
+            }
+            if b.max_memory_bytes > 0 && bytes > 0 {
+                self.reserved.fetch_add(bytes, AtomicOrdering::Relaxed);
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn reserve(&self, bytes: usize) -> Result<()> {
+        if self.failed.load(AtomicOrdering::Acquire) {
+            return self.check();
+        }
+        if let Some(ref b) = self.budget {
+            if let Err(e) = b.reserve_memory(bytes) {
+                self.latch_err(&e);
+                return Err(e);
+            }
+            if b.max_memory_bytes > 0 && bytes > 0 {
+                self.reserved.fetch_add(bytes, AtomicOrdering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let Some(ref b) = self.budget else {
+            return;
+        };
+        if b.max_memory_bytes == 0 {
+            return;
+        }
+        let mut cur = self.reserved.load(AtomicOrdering::Relaxed);
+        loop {
+            let rel = bytes.min(cur);
+            if rel == 0 {
+                return;
+            }
+            match self.reserved.compare_exchange_weak(
+                cur,
+                cur - rel,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    b.release_memory(rel);
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for CtAtomicMemGuard {
+    fn drop(&mut self) {
+        let rem = self.reserved.swap(0, AtomicOrdering::AcqRel);
+        if rem > 0
+            && let Some(ref b) = self.budget
+        {
+            b.release_memory(rem);
+        }
+    }
+}
+
+#[inline]
+fn estimate_json_val_bytes_depth(v: &JsonValue, depth: u8) -> usize {
+    if depth >= 3 {
+        return 32;
+    }
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+        JsonValue::String(s) => s.len(),
+        JsonValue::Array(a) => {
+            let mut total = a.len().saturating_mul(32);
+            for elem in a.iter().take(64) {
+                total = total.saturating_add(estimate_json_val_bytes_depth(elem, depth + 1));
+            }
+            total
+        }
+        JsonValue::Object(m) => {
+            let mut total = m.len().saturating_mul(64);
+            for (k, val) in m.iter().take(64) {
+                total = total
+                    .saturating_add(k.len())
+                    .saturating_add(estimate_json_val_bytes_depth(val, depth + 1));
+            }
+            total
+        }
+    }
+}
+
+#[inline]
+fn estimate_custom_row_bytes(row: &CustomRow) -> usize {
+    let mut total = 64usize.saturating_add(row.len().saturating_mul(24));
+    for (k, v) in row {
+        total = total
+            .saturating_add(k.len())
+            .saturating_add(estimate_json_val_bytes_depth(v, 0));
+    }
+    total
+}
+
+#[inline]
+fn estimate_canonical_keys_bytes(keys: &[CtCanonicalKey]) -> usize {
+    let mut total = 64usize.saturating_add(keys.len().saturating_mul(32));
+    for k in keys {
+        if let CtCanonicalKey::Str(s) = k {
+            total = total.saturating_add(s.len());
+        }
+    }
+    total
+}
+
+#[inline]
+fn estimate_agg_row_bytes(keys: &[JsonValue], vals: &[JsonValue]) -> usize {
+    let mut total = 64usize
+        .saturating_add(keys.len().saturating_mul(32))
+        .saturating_add(vals.len().saturating_mul(32));
+    for k in keys {
+        total = total.saturating_add(estimate_json_val_bytes_depth(k, 0));
+    }
+    for v in vals {
+        total = total.saturating_add(estimate_json_val_bytes_depth(v, 0));
+    }
+    total
 }
 
 #[derive(Clone, Copy)]
@@ -61794,6 +62714,7 @@ fn run_tile_rows_sels_or_window<'a, F>(
 where
     F: FnMut(usize, &mut [CtTileStrCursor<'a>]) -> Result<()>,
 {
+    ct_query_check()?;
     if let Some(sels) = phase1_sels {
         let s = &sels[tile_idx];
         if s.is_empty() {
@@ -61803,7 +62724,10 @@ where
         for (c, v) in str_cursors.iter_mut().zip(views.iter()) {
             c.reset_for_tile(v, tile_idx, start);
         }
-        for &off in s {
+        for (idx, &off) in s.iter().enumerate() {
+            if (idx & 255) == 0 {
+                ct_query_check()?;
+            }
             on_row(start + (off as usize), str_cursors)?;
         }
         return Ok(());
@@ -61870,6 +62794,7 @@ fn run_tile_rows_window<'a, F>(
 where
     F: FnMut(usize, &mut [CtTileStrCursor<'a>]) -> Result<()>,
 {
+    ct_query_check()?;
     let start = tile_idx * tile_rows;
     let len = (row_count - start).min(tile_rows);
     for (c, v) in str_cursors.iter_mut().zip(views.iter()) {
@@ -61881,7 +62806,10 @@ where
         } else {
             (start, start + len)
         };
-        for row in r_lo..r_hi {
+        for (idx, row) in (r_lo..r_hi).enumerate() {
+            if (idx & 255) == 0 {
+                ct_query_check()?;
+            }
             on_row(row, str_cursors)?;
         }
         return Ok(());
@@ -61902,7 +62830,10 @@ where
         c.rewind();
     }
     compact_mask_to_sel_u16(mask_buf, words, sel_buf);
-    for &off in sel_buf.iter() {
+    for (idx, &off) in sel_buf.iter().enumerate() {
+        if (idx & 255) == 0 {
+            ct_query_check()?;
+        }
         on_row(start + (off as usize), str_cursors)?;
     }
     Ok(())
@@ -65780,6 +66711,7 @@ fn execute_segment_vectorized_agg(
     max_workers: Option<usize>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<SegmentAggOut>> {
+    crate::query::executor::check_active_query_limits()?;
     if !seg.text_indexes.is_empty()
         && !preds.is_empty()
         && let Some(cplan) = extract_seg_ctidx_plan(seg, schema, preds)?
@@ -65976,6 +66908,7 @@ fn execute_segment_vectorized_agg(
             let p1_bound_ref = &p1_bound;
             let tile_results =
                 run_scoped_map(workers, active_tile_count, |rel| -> Result<Vec<u16>> {
+                    crate::query::executor::check_active_query_limits()?;
                     let t = tile_start + rel;
                     let start = t * tile_rows;
                     let len = (row_count - start).min(tile_rows);
@@ -71471,6 +72404,11 @@ fn execute_segment_vectorized_agg(
     };
     let gen_pmask = gen_parts - 1;
     type GenAccMap = CtFastHashMap<Vec<TileGenKey>, Vec<TileAcc>>;
+    let gen_p1_mem = CtAtomicMemGuard::current();
+    let gen_p1_mem_ref = &gen_p1_mem;
+    let gen_entry_base = 64usize
+        .saturating_add(group_view_indices.len().saturating_mul(32))
+        .saturating_add(bound_aggs.len().saturating_mul(32));
     let partials: Vec<Vec<GenAccMap>> = if workers >= 2 {
         run_ct_workers(workers, |_| {
             use std::hash::BuildHasher;
@@ -71484,7 +72422,10 @@ fn execute_segment_vectorized_agg(
                 .collect();
             let mut key_buf: Vec<TileGenKey> = vec![TileGenKey::Null; gvi_ref.len()];
             let bh = CtBuildHasher::default();
+            let mut batch_bytes = 0usize;
+            let mut new_grps = 0usize;
             loop {
+                gen_p1_mem_ref.check()?;
                 let t = next_tile.fetch_add(1, AtomicOrdering::Relaxed);
                 if t >= tile_end {
                     break;
@@ -71549,6 +72490,19 @@ fn execute_segment_vectorized_agg(
                         let accs = if let Some(existing) = maps[p].get_mut(&key_buf) {
                             existing
                         } else {
+                            let mut kb = gen_entry_base;
+                            for k in &key_buf {
+                                if let TileGenKey::Bytes(b) = k {
+                                    kb = kb.saturating_add(b.len());
+                                }
+                            }
+                            batch_bytes = batch_bytes.saturating_add(kb);
+                            new_grps += 1;
+                            if new_grps >= 256 {
+                                gen_p1_mem_ref.reserve(batch_bytes)?;
+                                batch_bytes = 0;
+                                new_grps = 0;
+                            }
                             maps[p].entry(key_buf.clone()).or_insert_with(make_ref)
                         };
                         for (ai, op) in baggs_ref.iter().enumerate() {
@@ -71557,6 +72511,9 @@ fn execute_segment_vectorized_agg(
                         Ok(())
                     },
                 )?;
+            }
+            if batch_bytes > 0 {
+                gen_p1_mem_ref.reserve(batch_bytes)?;
             }
             Ok(maps)
         })?
@@ -71568,7 +72525,10 @@ fn execute_segment_vectorized_agg(
             .map(|_| CtTileStrCursor::new_empty())
             .collect();
         let mut key_buf: Vec<TileGenKey> = vec![TileGenKey::Null; group_view_indices.len()];
+        let mut batch_bytes = 0usize;
+        let mut new_grps = 0usize;
         for t in tile_start..tile_end {
+            gen_p1_mem_ref.check()?;
             run_tile_rows_sels_or_window(
                 t,
                 tile_rows,
@@ -71628,6 +72588,19 @@ fn execute_segment_vectorized_agg(
                     let accs = if let Some(existing) = map.get_mut(&key_buf) {
                         existing
                     } else {
+                        let mut kb = gen_entry_base;
+                        for k in &key_buf {
+                            if let TileGenKey::Bytes(b) = k {
+                                kb = kb.saturating_add(b.len());
+                            }
+                        }
+                        batch_bytes = batch_bytes.saturating_add(kb);
+                        new_grps += 1;
+                        if new_grps >= 256 {
+                            gen_p1_mem_ref.reserve(batch_bytes)?;
+                            batch_bytes = 0;
+                            new_grps = 0;
+                        }
                         map.entry(key_buf.clone()).or_insert_with(&make_tile_accs)
                     };
                     for (ai, op) in bound_aggs.iter().enumerate() {
@@ -71636,6 +72609,9 @@ fn execute_segment_vectorized_agg(
                     Ok(())
                 },
             )?;
+        }
+        if batch_bytes > 0 {
+            gen_p1_mem_ref.reserve(batch_bytes)?;
         }
         vec![vec![map]]
     };
@@ -71704,10 +72680,18 @@ fn execute_segment_vectorized_agg(
     };
 
     let total_groups: usize = merged_maps.iter().map(HashMap::len).sum();
+    let mut gen_out_mem = CtMemGuard::current();
+    let gen_row_base = 64usize
+        .saturating_add(group_view_indices.len().saturating_mul(32))
+        .saturating_add(bound_aggs.len().saturating_mul(32));
+    gen_out_mem.reserve(total_groups.saturating_mul(gen_row_base))?;
     if finalize_direct {
         let mut rows = Vec::with_capacity(total_groups);
         for m in merged_maps {
-            for (k, accs) in m {
+            for (idx, (k, accs)) in m.into_iter().enumerate() {
+                if (idx & 255) == 0 {
+                    gen_out_mem.check()?;
+                }
                 let key: Vec<JsonValue> =
                     to_canon(k).into_iter().map(CtCanonicalKey::into_json).collect();
                 let vals: Vec<JsonValue> = accs
@@ -71723,7 +72707,10 @@ fn execute_segment_vectorized_agg(
     } else {
         let mut rows = Vec::with_capacity(total_groups);
         for m in merged_maps {
-            for (k, accs) in m {
+            for (idx, (k, accs)) in m.into_iter().enumerate() {
+                if (idx & 255) == 0 {
+                    gen_out_mem.check()?;
+                }
                 let key = to_canon(k);
                 let gaccs = accs
                     .into_iter()
@@ -72931,6 +73918,7 @@ fn execute_segment_time_bucket_agg(
             let p1_bound_ref = &p1_bound;
             let tile_results =
                 run_scoped_map(workers, active_tile_count, |rel| -> Result<Vec<u16>> {
+                    crate::query::executor::check_active_query_limits()?;
                     let t = tile_start + rel;
                     let start = t * tile_rows;
                     let len = (row_count - start).min(tile_rows);
@@ -74995,10 +75983,18 @@ fn execute_segment_time_bucket_agg(
     };
 
     let total_groups: usize = merged_maps.iter().map(HashMap::len).sum();
+    let mut gen_out_mem = CtMemGuard::current();
+    let gen_row_base = 64usize
+        .saturating_add(bound_keys.len().saturating_mul(32))
+        .saturating_add(bound_aggs.len().saturating_mul(32));
+    gen_out_mem.reserve(total_groups.saturating_mul(gen_row_base))?;
     if finalize_direct {
         let mut rows = Vec::with_capacity(total_groups);
         for m in merged_maps {
-            for (k, accs) in m {
+            for (idx, (k, accs)) in m.into_iter().enumerate() {
+                if (idx & 255) == 0 {
+                    gen_out_mem.check()?;
+                }
                 let key: Vec<JsonValue> =
                     to_canon(k).into_iter().map(CtCanonicalKey::into_json).collect();
                 let vals: Vec<JsonValue> = accs
@@ -75014,7 +76010,10 @@ fn execute_segment_time_bucket_agg(
     } else {
         let mut rows = Vec::with_capacity(total_groups);
         for m in merged_maps {
-            for (k, accs) in m {
+            for (idx, (k, accs)) in m.into_iter().enumerate() {
+                if (idx & 255) == 0 {
+                    gen_out_mem.check()?;
+                }
                 let key = to_canon(k);
                 let gaccs = accs
                     .into_iter()
@@ -75331,11 +76330,13 @@ fn drain_mergeable_into_32_shards(
     seg_groups: Vec<(Vec<CtCanonicalKey>, Vec<CtGlobalAcc>)>,
     shards: &[Mutex<CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>>>],
     worker_id: usize,
-) {
+    mem: &CtAtomicMemGuard,
+) -> Result<()> {
     use std::hash::BuildHasher;
     if seg_groups.is_empty() {
-        return;
+        return Ok(());
     }
+    mem.check()?;
     let bh = CtBuildHasher::default();
     let mut buckets: Vec<Vec<(Vec<CtCanonicalKey>, Vec<CtGlobalAcc>)>> =
         (0..MULTI_SEG_SHARDS).map(|_| Vec::new()).collect();
@@ -75345,29 +76346,40 @@ fn drain_mergeable_into_32_shards(
     }
     let offset = (worker_id.wrapping_mul(7)) & MULTI_SEG_SHARD_MASK;
     for k in 0..MULTI_SEG_SHARDS {
+        mem.check()?;
         let p = (k + offset) & MULTI_SEG_SHARD_MASK;
         let bucket = std::mem::take(&mut buckets[p]);
         if bucket.is_empty() {
             continue;
         }
-        let mut dst_map = shards[p].lock().unwrap();
-        for (gkey, seg_accs) in bucket {
-            if let Some(existing) = dst_map.get_mut(&gkey) {
-                for (dst, src) in existing.iter_mut().zip(seg_accs) {
-                    dst.merge(src);
+        let mut new_bytes = 0usize;
+        {
+            let mut dst_map = shards[p].lock().unwrap();
+            for (gkey, seg_accs) in bucket {
+                if let Some(existing) = dst_map.get_mut(&gkey) {
+                    for (dst, src) in existing.iter_mut().zip(seg_accs) {
+                        dst.merge(src);
+                    }
+                } else {
+                    new_bytes = new_bytes
+                        .saturating_add(estimate_canonical_keys_bytes(&gkey))
+                        .saturating_add(seg_accs.len().saturating_mul(32));
+                    dst_map.insert(gkey, seg_accs);
                 }
-            } else {
-                dst_map.insert(gkey, seg_accs);
             }
         }
+        if new_bytes > 0 {
+            mem.reserve(new_bytes)?;
+        }
     }
+    Ok(())
 }
 
 #[allow(clippy::type_complexity)]
 fn finalize_general_32_shards(
     shards: Vec<Mutex<CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>>>>,
     top_k: Option<&CtAggTopK>,
-) -> Vec<(Vec<JsonValue>, Vec<JsonValue>)> {
+) -> Result<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> {
     let owned: Vec<CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>>> = shards
         .into_iter()
         .map(|m| m.into_inner().unwrap())
@@ -75375,26 +76387,42 @@ fn finalize_general_32_shards(
     let slots: Vec<Mutex<CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>>>> =
         owned.into_iter().map(Mutex::new).collect();
     let workers = ct_worker_count().min(MULTI_SEG_SHARDS);
-    let per_shard: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> =
+    let out_mem = CtAtomicMemGuard::current();
+    let out_mem_ref = &out_mem;
+    let per_shard: Vec<Result<Vec<(Vec<JsonValue>, Vec<JsonValue>)>>> =
         run_scoped_map(workers, MULTI_SEG_SHARDS, |p| {
+            out_mem_ref.check()?;
             let map = std::mem::take(&mut *slots[p].lock().unwrap());
             let mut rows = Vec::with_capacity(map.len());
-            for (gkey, accs) in map {
+            let mut batch_bytes = 0usize;
+            for (idx, (gkey, accs)) in map.into_iter().enumerate() {
+                if (idx & 255) == 0 {
+                    out_mem_ref.reserve(batch_bytes)?;
+                    batch_bytes = 0;
+                }
                 let key_vals: Vec<JsonValue> =
                     gkey.into_iter().map(CtCanonicalKey::into_json).collect();
                 let agg_vals: Vec<JsonValue> = accs.iter().map(CtGlobalAcc::finalize).collect();
+                batch_bytes = batch_bytes.saturating_add(estimate_agg_row_bytes(&key_vals, &agg_vals));
                 rows.push((key_vals, agg_vals));
             }
+            if batch_bytes > 0 {
+                out_mem_ref.reserve(batch_bytes)?;
+            }
             apply_final_rows_topk(&mut rows, top_k);
-            rows
+            Ok(rows)
         });
-    let total_len: usize = per_shard.iter().map(Vec::len).sum();
+    let mut parts_ok = Vec::with_capacity(per_shard.len());
+    for res in per_shard {
+        parts_ok.push(res?);
+    }
+    let total_len: usize = parts_ok.iter().map(Vec::len).sum();
     let mut out = Vec::with_capacity(total_len);
-    for part in per_shard {
+    for part in parts_ok {
         out.extend(part);
     }
     apply_final_rows_topk(&mut out, top_k);
-    out
+    Ok(out)
 }
 
 enum PreparedSegRaw {
@@ -75569,6 +76597,7 @@ fn prepare_segment_raw_for_multi_agg(
             let p1_bound_ref = &p1_bound;
             let tile_results =
                 run_scoped_map(workers, active_tile_count, |rel| -> Result<Vec<u16>> {
+                    crate::query::executor::check_active_query_limits()?;
                     let t = tile_start + rel;
                     let start = t * tile_rows;
                     let len = (row_count - start).min(tile_rows);
@@ -76278,7 +77307,12 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
                             (start, start + len)
                         };
                         let mut row = r_lo;
+                        let mut batch_i = 0usize;
                         while row < r_hi {
+                            if (batch_i & 1) == 0 {
+                                parts_ref.check()?;
+                            }
+                            batch_i += 1;
                             let take = (r_hi - row).min(128);
                             views_ref[dv].unpack_i64_range(row, take, &mut ibuf[..take]);
                             if let Some(bm) = dv_nbm {
@@ -77009,7 +78043,12 @@ fn execute_multi_seg_1int_count_distinct_int(
                             (start, start + len)
                         };
                         let mut row = r_lo;
+                        let mut batch_i = 0usize;
                         while row < r_hi {
+                            if (batch_i & 1) == 0 {
+                                parts_ref.check()?;
+                            }
+                            batch_i += 1;
                             let take = (r_hi - row).min(128);
                             views_ref[gv].unpack_i64_range(row, take, &mut g_buf[..take]);
                             views_ref[dv].unpack_i64_range(row, take, &mut u_buf[..take]);
@@ -78962,7 +80001,12 @@ fn execute_multi_seg_shape_a_1int(
                             (start, start + len)
                         };
                         let mut row = r_lo;
+                        let mut batch_i = 0usize;
                         while row < r_hi {
+                            if (batch_i & 1) == 0 {
+                                parts_ref.check()?;
+                            }
+                            batch_i += 1;
                             let take = (r_hi - row).min(128);
                             views_ref[gv].unpack_i64_range(row, take, &mut ibuf[..take]);
                             if let Some(bm) = gv_nbm {
@@ -79022,6 +80066,7 @@ fn execute_multi_seg_shape_a_1int(
             }
         }
         worker_scatter.flush_all(parts_ref, wid);
+        parts_ref.check()?;
         if local_null > 0 {
             null_ref.fetch_add(local_null, AtomicOrdering::Relaxed);
         }
@@ -79030,6 +80075,7 @@ fn execute_multi_seg_shape_a_1int(
         }
         Ok(())
     })?;
+    part_chunks.check()?;
 
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
@@ -79119,11 +80165,15 @@ fn execute_multi_seg_shape_a_1int(
     let null_passes = merged_null > 0 && having.is_none_or(|hv| hv.matches_u64(merged_null));
     let emitted = AtomicUsize::new(usize::from(null_passes));
     let emitted_ref = &emitted;
+    let p2_mem = CtAtomicMemGuard::current();
+    let p2_mem_ref = &p2_mem;
     let worker_rows: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> =
         run_ct_workers(p2_workers, |_| {
             let mut map = FlatIntCountMap::with_capacity(2048);
             let mut w_rows = Vec::new();
+            let mut batch_bytes = 0usize;
             loop {
+                p2_mem_ref.check()?;
                 if let Some(lim) = unordered_lim
                     && emitted_ref.load(AtomicOrdering::Relaxed) >= lim
                 {
@@ -79138,11 +80188,18 @@ fn execute_multi_seg_shape_a_1int(
                     continue;
                 }
                 for chunk in chunks {
-                    for v in chunk {
+                    for (ci, v) in chunk.into_iter().enumerate() {
+                        if (ci & 255) == 0 {
+                            p2_mem_ref.check()?;
+                        }
                         map.add(v, 1);
                     }
                 }
-                for (k, c) in map.iter() {
+                for (gi, (k, c)) in map.iter().enumerate() {
+                    if (gi & 255) == 0 {
+                        p2_mem_ref.reserve(batch_bytes)?;
+                        batch_bytes = 0;
+                    }
                     if having.is_some_and(|hv| !hv.matches_u64(c)) {
                         continue;
                     }
@@ -79151,7 +80208,12 @@ fn execute_multi_seg_shape_a_1int(
                     {
                         break;
                     }
+                    batch_bytes = batch_bytes.saturating_add(128);
                     w_rows.push((vec![JsonValue::Int(k)], vec![JsonValue::Int(c as i64)]));
+                }
+                if batch_bytes > 0 {
+                    p2_mem_ref.reserve(batch_bytes)?;
+                    batch_bytes = 0;
                 }
                 map.clear();
             }
@@ -81157,12 +82219,16 @@ fn execute_multi_seg_shape_b_1str(
     let emitted_ref = &emitted;
     let p2_ov = AtomicBool::new(false);
     let p2_ov_ref = &p2_ov;
+    let p2_mem = CtAtomicMemGuard::current();
+    let p2_mem_ref = &p2_mem;
     let worker_rows: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> =
         run_ct_workers(p2_workers, |_| {
             let mut ptr_map = StrPtrCountMap::with_capacity(2048);
             let mut arena_map = FlatArenaStrMap::<u64>::with_capacity(512, 8192);
             let mut w_rows = Vec::new();
+            let mut batch_bytes = 0usize;
             loop {
+                p2_mem_ref.check()?;
                 if p2_ov_ref.load(AtomicOrdering::Relaxed) {
                     return Ok(Vec::new());
                 }
@@ -81182,26 +82248,41 @@ fn execute_multi_seg_shape_b_1str(
                 }
                 if p_wts.is_empty() {
                     for chunk in p_ptrs {
-                        for e in chunk {
+                        for (ci, e) in chunk.into_iter().enumerate() {
+                            if (ci & 255) == 0 {
+                                p2_mem_ref.check()?;
+                            }
                             ptr_map.add_ptr(e, tile_slice);
                         }
                     }
-                    for slot in ptr_map.iter_slots() {
+                    for (gi, slot) in ptr_map.iter_slots().enumerate() {
+                        if (gi & 255) == 0 {
+                            p2_mem_ref.reserve(batch_bytes)?;
+                            batch_bytes = 0;
+                        }
                         if let Some(lim) = unordered_lim
                             && emitted_ref.fetch_add(1, AtomicOrdering::Relaxed) >= lim
                         {
                             break;
                         }
                         let b = StrPtrCountMap::slice_of(&slot, tile_slice);
+                        batch_bytes = batch_bytes.saturating_add(128 + b.len());
                         w_rows.push((
                             vec![JsonValue::String(String::from_utf8_lossy(b).into_owned())],
                             vec![JsonValue::Int(slot.count as i64)],
                         ));
                     }
+                    if batch_bytes > 0 {
+                        p2_mem_ref.reserve(batch_bytes)?;
+                        batch_bytes = 0;
+                    }
                     ptr_map.clear();
                 } else {
                     for chunk in p_ptrs {
-                        for e in chunk {
+                        for (ci, e) in chunk.into_iter().enumerate() {
+                            if (ci & 255) == 0 {
+                                p2_mem_ref.check()?;
+                            }
                             let b = if e.len == 0 {
                                 &[][..]
                             } else {
@@ -81218,7 +82299,10 @@ fn execute_multi_seg_shape_b_1str(
                     }
                     for chunk in p_wts {
                         let bytes = chunk.bytes;
-                        for item in chunk.items {
+                        for (ci, item) in chunk.items.into_iter().enumerate() {
+                            if (ci & 255) == 0 {
+                                p2_mem_ref.check()?;
+                            }
                             let st = item.off as usize;
                             let b = &bytes[st..st + item.len as usize];
                             if let Some(dst) = arena_map.get_or_insert_with(b, item.hash, || 0u64) {
@@ -81229,16 +82313,25 @@ fn execute_multi_seg_shape_b_1str(
                             }
                         }
                     }
-                    for (b, _, &cnt) in arena_map.iter() {
+                    for (gi, (b, _, &cnt)) in arena_map.iter().enumerate() {
+                        if (gi & 255) == 0 {
+                            p2_mem_ref.reserve(batch_bytes)?;
+                            batch_bytes = 0;
+                        }
                         if let Some(lim) = unordered_lim
                             && emitted_ref.fetch_add(1, AtomicOrdering::Relaxed) >= lim
                         {
                             break;
                         }
+                        batch_bytes = batch_bytes.saturating_add(128 + b.len());
                         w_rows.push((
                             vec![JsonValue::String(String::from_utf8_lossy(b).into_owned())],
                             vec![JsonValue::Int(cnt as i64)],
                         ));
+                    }
+                    if batch_bytes > 0 {
+                        p2_mem_ref.reserve(batch_bytes)?;
+                        batch_bytes = 0;
                     }
                     arena_map.clear();
                 }
@@ -83099,7 +84192,12 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                             (start, start + len)
                         };
                         let mut row = r_lo;
+                        let mut batch_i = 0usize;
                         while row < r_hi {
+                            if (batch_i & 1) == 0 {
+                                parts_ref.check()?;
+                            }
+                            batch_i += 1;
                             let take = (r_hi - row).min(128);
                             views_ref[gv].unpack_i64_range(row, take, &mut g_buf[..take]);
                             views_ref[vv].unpack_i64_range(row, take, &mut v_buf[..take]);
@@ -83273,6 +84371,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
             }
         }
         worker_scatter.flush_all(parts_ref, wid);
+        parts_ref.check()?;
         if local_null_seen {
             let mut g = null_ref.lock().unwrap();
             g.0 = true;
@@ -83284,6 +84383,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
         }
         Ok(())
     })?;
+    parts_ref.check()?;
 
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
@@ -83307,12 +84407,16 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
         top_k.and_then(|tk| (tk.order_by.is_empty() && tk.limit >= 1).then_some(tk.limit));
     let emitted = AtomicUsize::new(usize::from(null_passes));
     let emitted_ref = &emitted;
+    let p2_mem = CtAtomicMemGuard::current();
+    let p2_mem_ref = &p2_mem;
 
     let worker_rows: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> =
         run_ct_workers(p2_workers, |_| {
             let mut map = FlatIntI128Map::with_capacity(2048);
             let mut w_rows = Vec::new();
+            let mut batch_bytes = 0usize;
             loop {
+                p2_mem_ref.check()?;
                 if let Some(lim) = unordered_lim
                     && emitted_ref.load(AtomicOrdering::Relaxed) >= lim
                 {
@@ -83327,12 +84431,19 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                     continue;
                 }
                 for chunk in chunks {
-                    for r in chunk {
+                    for (ci, r) in chunk.into_iter().enumerate() {
+                        if (ci & 255) == 0 {
+                            p2_mem_ref.check()?;
+                        }
                         map.add(r.key, r.sum, r.cnt);
                     }
                 }
                 let mut p_rows = Vec::new();
-                for (k, sum, cnt) in map.iter() {
+                for (gi, (k, sum, cnt)) in map.iter().enumerate() {
+                    if (gi & 255) == 0 {
+                        p2_mem_ref.reserve(batch_bytes)?;
+                        batch_bytes = 0;
+                    }
                     if let Some(hv) = having {
                         if cnt == 0 {
                             continue;
@@ -83358,7 +84469,12 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                     } else {
                         finalize_exact_sum_json(sum, 0.0, false, true)
                     };
+                    batch_bytes = batch_bytes.saturating_add(128);
                     p_rows.push((vec![JsonValue::Int(k)], vec![jval]));
+                }
+                if batch_bytes > 0 {
+                    p2_mem_ref.reserve(batch_bytes)?;
+                    batch_bytes = 0;
                 }
                 map.clear();
                 if unordered_lim.is_none() {
@@ -86933,7 +88049,12 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                             (start, start + len)
                         };
                         let mut row = r_lo;
+                        let mut batch_i = 0usize;
                         while row < r_hi {
+                            if (batch_i & 1) == 0 {
+                                ct_query_check()?;
+                            }
+                            batch_i += 1;
                             let take = (r_hi - row).min(128);
                             views_ref[gv0].unpack_i64_range(row, take, &mut k0_buf[..take]);
                             views_ref[gv1].unpack_i64_range(row, take, &mut k1_buf[..take]);
@@ -87246,7 +88367,12 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                             (start, start + len)
                         };
                         let mut row = r_lo;
+                        let mut batch_i = 0usize;
                         while row < r_hi {
+                            if (batch_i & 1) == 0 {
+                                parts_ref.check()?;
+                            }
+                            batch_i += 1;
                             let take = (r_hi - row).min(128);
                             views_ref[gv0].unpack_i64_range(row, take, &mut k0_buf[..take]);
                             views_ref[gv1].unpack_i64_range(row, take, &mut k1_buf[..take]);
@@ -87405,6 +88531,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                     }
                 }
                 scatter.flush_all(parts_ref, wid);
+                parts_ref.check()?;
                 Ok(())
             })?;
         }
@@ -87543,7 +88670,12 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                             (start, start + len)
                         };
                         let mut row = r_lo;
+                        let mut batch_i = 0usize;
                         while row < r_hi {
+                            if (batch_i & 1) == 0 {
+                                parts_ref.check()?;
+                            }
+                            batch_i += 1;
                             let take = (r_hi - row).min(128);
                             views_ref[gv0].unpack_i64_range(row, take, &mut k0_buf[..take]);
                             views_ref[gv1].unpack_i64_range(row, take, &mut k1_buf[..take]);
@@ -87858,14 +88990,20 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
     }
 
     let parts_ref = part_chunks_cell.get_or_init(|| RadixPartChunks::new(num_parts));
+    parts_ref.check()?;
     let unordered_lim = top_k.and_then(|tk| (tk.order_by.is_empty() && tk.limit >= 1).then_some(tk.limit));
     let emitted = AtomicUsize::new(0);
     let emitted_ref = &emitted;
+    let p2_mem = CtAtomicMemGuard::current();
+    let p2_mem_ref = &p2_mem;
+    let row_bytes_est = 128usize.saturating_add(n_aggs.saturating_mul(32));
     let worker_rows: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> =
         run_ct_workers(p2_workers, |_| {
             let mut map = CompactPairMap::with_capacity(2048);
             let mut w_rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)> = Vec::new();
+            let mut batch_bytes = 0usize;
             loop {
+                p2_mem_ref.check()?;
                 if let Some(lim) = unordered_lim
                     && emitted_ref.load(AtomicOrdering::Relaxed) >= lim
                 {
@@ -87880,11 +89018,18 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                     continue;
                 }
                 for chunk in chunks {
-                    for row in chunk {
+                    for (ci, row) in chunk.into_iter().enumerate() {
+                        if (ci & 255) == 0 {
+                            p2_mem_ref.check()?;
+                        }
                         map.add_row(row, &plan);
                     }
                 }
-                for slot in map.iter_slots() {
+                for (gi, slot) in map.iter_slots().enumerate() {
+                    if (gi & 255) == 0 {
+                        p2_mem_ref.reserve(batch_bytes)?;
+                        batch_bytes = 0;
+                    }
                     if let Some(lim) = unordered_lim
                         && emitted_ref.fetch_add(1, AtomicOrdering::Relaxed) >= lim
                     {
@@ -87907,7 +89052,12 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                         .zip(final_inline_kinds.iter())
                         .map(|(&a, &kind)| kind.finalize_json(a))
                         .collect();
+                    batch_bytes = batch_bytes.saturating_add(row_bytes_est);
                     w_rows.push((vec![j0, j1], vals));
+                }
+                if batch_bytes > 0 {
+                    p2_mem_ref.reserve(batch_bytes)?;
+                    batch_bytes = 0;
                 }
                 map.clear();
             }
@@ -99521,6 +100671,9 @@ fn read_segment_rows_evolved(
 
     let mut rows = Vec::with_capacity(row_count);
     for i in 0..row_count {
+        if (i & 255) == 0 {
+            ct_query_check()?;
+        }
         let wseq = write_seqs
             .as_ref()
             .and_then(|v| v.get(i).copied())
@@ -100058,6 +101211,262 @@ fn resolve_engine_final(
             (rows.to_vec(), 0)
         }
     }
+}
+
+/// Query-time `FINAL` merge semantics with cooperative cancellation, deadline, and incremental
+/// memory budget enforcement across Replacing/Summing/Collapsing/VersionedCollapsing engines.
+fn resolve_engine_final_checked(
+    rows: &[StoredRow],
+    schema: &CustomTableSchema,
+    col_types: &HashMap<String, CustomColType>,
+) -> Result<(Vec<StoredRow>, usize)> {
+    match &schema.engine {
+        CustomTableEngine::ReplacingMergeTree {
+            version_col,
+            is_deleted_col,
+        } => resolve_replacing_lww_checked(
+            rows,
+            &schema.order_by,
+            col_types,
+            version_col.as_deref(),
+            is_deleted_col.as_deref(),
+        ),
+        CustomTableEngine::SummingMergeTree { cols } => {
+            resolve_summing_checked(rows, schema, col_types, cols)
+        }
+        CustomTableEngine::CollapsingMergeTree { sign_col } => {
+            resolve_collapsing_checked(rows, &schema.order_by, col_types, sign_col)
+        }
+        CustomTableEngine::VersionedCollapsingMergeTree {
+            sign_col,
+            version_col,
+        } => resolve_versioned_collapsing_checked(
+            rows,
+            &schema.order_by,
+            col_types,
+            sign_col,
+            version_col,
+        ),
+        CustomTableEngine::MergeTree | CustomTableEngine::AggregatingMergeTree => {
+            ct_query_check()?;
+            Ok((rows.to_vec(), 0))
+        }
+    }
+}
+
+fn resolve_replacing_lww_checked(
+    rows: &[StoredRow],
+    order_by: &[String],
+    col_types: &HashMap<String, CustomColType>,
+    version_col: Option<&str>,
+    is_deleted_col: Option<&str>,
+) -> Result<(Vec<StoredRow>, usize)> {
+    let mut mem = CtMemGuard::current();
+    let mut winners: BTreeMap<String, (VersionKey, bool, u64, &StoredRow)> = BTreeMap::new();
+    let mut batch_bytes = 0usize;
+    for (idx, r) in rows.iter().enumerate() {
+        if (idx & 255) == 0 {
+            mem.reserve(batch_bytes)?;
+            batch_bytes = 0;
+        }
+        let key = if order_by.is_empty() {
+            format!("{:020}", r.write_seq)
+        } else {
+            order_by_key_canonical(&r.data, order_by, col_types)
+        };
+        let ver = row_version(&r.data, version_col);
+        let del = is_row_deleted(&r.data, is_deleted_col);
+        let seq = r.write_seq;
+        match winners.get(&key) {
+            Some((cur_ver, cur_del, cur_seq, _)) => {
+                let cmp = ver
+                    .cmp(cur_ver)
+                    .then_with(|| del.cmp(cur_del))
+                    .then_with(|| seq.cmp(cur_seq));
+                if cmp == Ordering::Greater {
+                    winners.insert(key, (ver, del, seq, r));
+                }
+            }
+            None => {
+                batch_bytes = batch_bytes.saturating_add(48 + key.len());
+                winners.insert(key, (ver, del, seq, r));
+            }
+        }
+    }
+    if batch_bytes > 0 {
+        mem.reserve(batch_bytes)?;
+    }
+    let mut live = Vec::with_capacity(winners.len());
+    let mut tombstones = 0usize;
+    for (idx, (_, (_, del, _, r))) in winners.into_iter().enumerate() {
+        if (idx & 255) == 0 {
+            mem.check()?;
+        }
+        if !del {
+            live.push(r.clone());
+        } else {
+            tombstones += 1;
+        }
+    }
+    Ok((live, tombstones))
+}
+
+fn resolve_summing_checked(
+    rows: &[StoredRow],
+    schema: &CustomTableSchema,
+    col_types: &HashMap<String, CustomColType>,
+    sum_cols: &[String],
+) -> Result<(Vec<StoredRow>, usize)> {
+    let mut mem = CtMemGuard::current();
+    let order_set: HashSet<&str> = schema.order_by.iter().map(|s| s.as_str()).collect();
+    let declared_set: HashSet<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    let target_cols: Vec<String> = if !sum_cols.is_empty() {
+        sum_cols
+            .iter()
+            .filter(|c| declared_set.contains(c.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        schema
+            .columns
+            .iter()
+            .filter(|c| !order_set.contains(c.name.as_str()) && is_numeric_col_type(&c.col_type))
+            .map(|c| c.name.clone())
+            .collect()
+    };
+
+    let mut groups: BTreeMap<String, (u64, CustomRow)> = BTreeMap::new();
+    let mut batch_bytes = 0usize;
+    for (idx, r) in rows.iter().enumerate() {
+        if (idx & 255) == 0 {
+            mem.reserve(batch_bytes)?;
+            batch_bytes = 0;
+        }
+        let key = if schema.order_by.is_empty() {
+            format!("{:020}", r.write_seq)
+        } else {
+            order_by_key_canonical(&r.data, &schema.order_by, col_types)
+        };
+        match groups.get_mut(&key) {
+            Some((seq, acc)) => {
+                *seq = (*seq).max(r.write_seq);
+                for col in &target_cols {
+                    let force_float = col_types.get(col).is_some_and(is_float_col_type);
+                    let summed = add_json_numeric(acc.get(col), r.data.get(col), force_float);
+                    let coerced = match col_types.get(col) {
+                        Some(ct) => ct.coerce_value(&summed),
+                        None => summed,
+                    };
+                    acc.insert(col.clone(), coerced);
+                }
+            }
+            None => {
+                batch_bytes = batch_bytes
+                    .saturating_add(96 + key.len())
+                    .saturating_add(estimate_custom_row_bytes(&r.data));
+                groups.insert(key, (r.write_seq, (*r.data).clone()));
+            }
+        }
+    }
+    if batch_bytes > 0 {
+        mem.reserve(batch_bytes)?;
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    let mut dropped = 0usize;
+    for (idx, (_, (seq, row))) in groups.into_iter().enumerate() {
+        if (idx & 255) == 0 {
+            mem.check()?;
+        }
+        if !target_cols.is_empty() && target_cols.iter().all(|c| is_json_zero(row.get(c))) {
+            dropped += 1;
+            continue;
+        }
+        out.push(StoredRow {
+            write_seq: seq,
+            data: Arc::new(row),
+        });
+    }
+    Ok((out, dropped))
+}
+
+fn resolve_collapsing_checked(
+    rows: &[StoredRow],
+    order_by: &[String],
+    col_types: &HashMap<String, CustomColType>,
+    sign_col: &str,
+) -> Result<(Vec<StoredRow>, usize)> {
+    let mut mem = CtMemGuard::current();
+    let mut groups: BTreeMap<String, Vec<&StoredRow>> = BTreeMap::new();
+    let mut batch_bytes = 0usize;
+    for (idx, r) in rows.iter().enumerate() {
+        if (idx & 255) == 0 {
+            mem.reserve(batch_bytes)?;
+            batch_bytes = 0;
+        }
+        let key = if order_by.is_empty() {
+            format!("{:020}", r.write_seq)
+        } else {
+            order_by_key_canonical(&r.data, order_by, col_types)
+        };
+        if let Some(grp) = groups.get_mut(&key) {
+            batch_bytes = batch_bytes.saturating_add(std::mem::size_of::<&StoredRow>());
+            grp.push(r);
+        } else {
+            batch_bytes = batch_bytes.saturating_add(96 + key.len() + 16);
+            groups.insert(key, vec![r]);
+        }
+    }
+    if batch_bytes > 0 {
+        mem.reserve(batch_bytes)?;
+    }
+
+    let mut out = Vec::new();
+    let mut collapsed = 0usize;
+    for (idx, (_, mut grp)) in groups.into_iter().enumerate() {
+        if (idx & 255) == 0 {
+            mem.check()?;
+        }
+        grp.sort_by_key(|r| r.write_seq);
+        let mut net_sign: i64 = 0;
+        let mut last_pos: Option<&StoredRow> = None;
+        let mut last_neg: Option<&StoredRow> = None;
+        for r in &grp {
+            let s = row_sign(&r.data, sign_col);
+            net_sign += s;
+            if s > 0 {
+                last_pos = Some(r);
+            } else if s < 0 {
+                last_neg = Some(r);
+            }
+        }
+        if net_sign == 0 {
+            collapsed += grp.len();
+        } else if net_sign > 0 {
+            if let Some(winner) = last_pos {
+                out.push(winner.clone());
+                collapsed += grp.len().saturating_sub(1);
+            }
+        } else if let Some(winner) = last_neg {
+            out.push(winner.clone());
+            collapsed += grp.len().saturating_sub(1);
+        }
+    }
+    Ok((out, collapsed))
+}
+
+fn resolve_versioned_collapsing_checked(
+    rows: &[StoredRow],
+    order_by: &[String],
+    col_types: &HashMap<String, CustomColType>,
+    sign_col: &str,
+    version_col: &str,
+) -> Result<(Vec<StoredRow>, usize)> {
+    let mut key_cols = order_by.to_vec();
+    if !key_cols.iter().any(|c| c == version_col) {
+        key_cols.push(version_col.to_string());
+    }
+    resolve_collapsing_checked(rows, &key_cols, col_types, sign_col)
 }
 
 fn is_numeric_col_type(ty: &CustomColType) -> bool {
@@ -101166,6 +102575,9 @@ fn coerce_custom_rows_for_schema(
     let check_container_text = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    let fill_omitted_type_defaults = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS,
+    );
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         if !schema.allow_extra_columns {
@@ -101187,11 +102599,106 @@ fn coerce_custom_rows_for_schema(
                 row.insert(col.name.clone(), coerced);
             } else if col.col_type.is_nullable() {
                 row.insert(col.name.clone(), JsonValue::Null);
+            } else if fill_omitted_type_defaults
+                && col.materialized_expr.is_none()
+                && col.alias_expr.is_none()
+            {
+                row.insert(col.name.clone(), col.col_type.type_default_value());
             }
         }
         out.push(row);
     }
     Ok(out)
+}
+
+/// Omitted non-`Nullable` columns without an explicit `DEFAULT` receive their ClickHouse type
+/// default on a direct insert and inside a Multi-Raft entry stamped at the adopting apply level,
+/// and stay omitted inside an entry stamped below it (an unstamped entry or replicated migration
+/// included) so mixed-version replicas store identical rows. Explicit `JsonValue::Null` values
+/// (such as `pg-mirror` DELETE tombstones) are preserved as-is.
+#[cfg(test)]
+#[test]
+fn omitted_non_nullable_type_defaults_follow_the_entry_apply_level() {
+    use crate::cluster::apply_level::{
+        ApplyLevelScope, LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS,
+    };
+    let schema = CustomTableSchema::new(
+        "apply_level_omitted_defaults",
+        vec![
+            CustomColDef::new("id", CustomColType::Int64),
+            CustomColDef::new("s", CustomColType::String),
+            CustomColDef::new("n", CustomColType::Int64),
+            CustomColDef::new("f", CustomColType::Float64),
+            CustomColDef::new("b", CustomColType::Bool),
+            CustomColDef::new("d", CustomColType::Date),
+            CustomColDef::new("ts", CustomColType::DateTime64(3)),
+            CustomColDef::new("arr", CustomColType::Array(Box::new(CustomColType::Int64))),
+            CustomColDef::new(
+                "mp",
+                CustomColType::Map(Box::new(CustomColType::String), Box::new(CustomColType::Int64)),
+            ),
+            CustomColDef::new("opt", CustomColType::Nullable(Box::new(CustomColType::String))),
+            CustomColDef::new("def_n", CustomColType::Int64).with_default(JsonValue::Int(7)),
+        ],
+        CustomTableEngine::MergeTree,
+        vec!["id".into()],
+    );
+    let omitted_rows = || vec![CustomRow::from([("id".into(), JsonValue::Int(1))])];
+
+    let direct = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+    let r = &direct[0];
+    assert_eq!(r.get("s"), Some(&JsonValue::String(String::new())));
+    assert_eq!(r.get("n"), Some(&JsonValue::Int(0)));
+    assert_eq!(r.get("f"), Some(&JsonValue::Float(0.0)));
+    assert_eq!(r.get("b"), Some(&JsonValue::Bool(false)));
+    assert_eq!(r.get("d"), Some(&JsonValue::String("1970-01-01".into())));
+    assert_eq!(
+        r.get("ts"),
+        Some(&JsonValue::String("1970-01-01 00:00:00.000".into()))
+    );
+    assert_eq!(r.get("arr"), Some(&JsonValue::Array(Vec::new())));
+    assert_eq!(r.get("mp"), Some(&JsonValue::Object(BTreeMap::new())));
+    assert_eq!(r.get("opt"), Some(&JsonValue::Null));
+    assert_eq!(r.get("def_n"), Some(&JsonValue::Int(7)));
+
+    // Explicit NULL (e.g. pg-mirror DELETE tombstone) is preserved untouched.
+    let tombstone = coerce_custom_rows_for_schema(
+        &schema,
+        vec![CustomRow::from([
+            ("id".into(), JsonValue::Int(2)),
+            ("s".into(), JsonValue::Null),
+            ("n".into(), JsonValue::Null),
+        ])],
+    )
+    .unwrap();
+    assert_eq!(tombstone[0].get("s"), Some(&JsonValue::Null));
+    assert_eq!(tombstone[0].get("n"), Some(&JsonValue::Null));
+
+    // Replicated migration outside Raft keeps legacy omission until the level is adopted.
+    {
+        let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+        let mig = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+        assert_eq!(mig[0].get("s"), None);
+        assert_eq!(mig[0].get("n"), None);
+        assert_eq!(mig[0].get("opt"), Some(&JsonValue::Null));
+    }
+
+    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+        let unstamped = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+        assert_eq!(unstamped[0].get("s"), None);
+        assert_eq!(unstamped[0].get("n"), None);
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS - 1);
+            let below = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+            assert_eq!(below[0].get("s"), None);
+            assert_eq!(below[0].get("n"), None);
+        }
+        let _level = ApplyLevelScope::enter(LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS);
+        let adopted = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+        assert_eq!(adopted[0].get("s"), Some(&JsonValue::String(String::new())));
+        assert_eq!(adopted[0].get("n"), Some(&JsonValue::Int(0)));
+        assert_eq!(adopted[0].get("opt"), Some(&JsonValue::Null));
+    });
 }
 
 /// Undecodable `Array` text is refused on a direct insert and inside a Multi-Raft entry stamped
@@ -115763,24 +117270,20 @@ mod scan_perf_tests {
 
     #[test]
     fn heavy_scan_gate_bounds_concurrency_scales_workers_and_is_reentrant() {
-        let gate = Arc::new(CtHeavyScanGate {
-            max_scans: 2,
-            state: Mutex::new(HeavyScanGateState::default()),
-            cv: std::sync::Condvar::new(),
-        });
+        let gate = Arc::new(CtHeavyScanGate::new(2));
         // Single active scan gets full worker budget (None pin).
         {
-            let g1 = gate.acquire(16);
+            let g1 = gate.acquire(16).expect("acquire slot 1");
             assert_eq!(g1.worker_cap(), None);
             // Re-entrant acquisition on same thread must not deadlock or consume a second slot.
-            let nested = gate.acquire(16);
+            let nested = gate.acquire(16).expect("reentrant acquire");
             assert!(!nested.active_slot);
             assert_eq!(nested.worker_cap(), None);
             drop(nested);
             // Concurrent second scan sees demand=2 and scales workers to 16 / 2 = 8.
             let gate_c = Arc::clone(&gate);
             let h = std::thread::spawn(move || {
-                let g2 = gate_c.acquire(16);
+                let g2 = gate_c.acquire(16).expect("acquire slot 2");
                 assert_eq!(g2.worker_cap(), Some(8));
             });
             h.join().unwrap();
@@ -115794,7 +117297,7 @@ mod scan_perf_tests {
             let cur = Arc::clone(&cur_active);
             let peak = Arc::clone(&peak_active);
             threads.push(std::thread::spawn(move || {
-                let _guard = g.acquire(16);
+                let _guard = g.acquire(16).expect("acquire queued slot");
                 let now = cur.fetch_add(1, AtomicOrdering::AcqRel) + 1;
                 peak.fetch_max(now, AtomicOrdering::AcqRel);
                 std::thread::sleep(std::time::Duration::from_millis(15));
@@ -115808,6 +117311,77 @@ mod scan_perf_tests {
             peak_active.load(AtomicOrdering::Acquire) <= 2,
             "heavy scan gate must cap concurrent scans at max_scans=2"
         );
+        assert!(
+            gate.acquisitions.load(AtomicOrdering::Relaxed) >= 8,
+            "gate must record all admitted acquisitions"
+        );
+        assert!(
+            gate.waits.load(AtomicOrdering::Relaxed) >= 4,
+            "gate must record queued waits"
+        );
+    }
+
+    #[test]
+    fn heavy_scan_gate_honours_query_cancel_and_deadline_without_stalling_fifo() {
+        let gate = Arc::new(CtHeavyScanGate::new(1));
+        let holder = gate.acquire(8).expect("hold sole slot");
+
+        // Waiter 1 cancels while queued at the head of the FIFO.
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let g1 = Arc::clone(&gate);
+        let c1 = Arc::clone(&cancel_flag);
+        let w1 = std::thread::spawn(move || {
+            let qctx = crate::query::executor::QueryExecutionContext::new(
+                Some(30_000),
+                64 * 1024 * 1024,
+                Some(c1),
+            );
+            crate::query::executor::with_active_query_exec_ctx_for_test(&qctx, || g1.acquire(8).map(|_| ()))
+        });
+
+        // Wait until waiter 1 has queued.
+        while gate.waits.load(AtomicOrdering::Relaxed) < 1 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Waiter 2 queues behind waiter 1 with no cancel.
+        let g2 = Arc::clone(&gate);
+        let w2 = std::thread::spawn(move || {
+            let _guard = g2.acquire(8).expect("waiter 2 must proceed after waiter 1 cancels");
+        });
+        while gate.waits.load(AtomicOrdering::Relaxed) < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Cancel waiter 1 while holder still holds the slot.
+        cancel_flag.store(true, AtomicOrdering::Release);
+        let w1_res = w1.join().unwrap();
+        assert!(
+            matches!(w1_res, Err(DbError::QueryCancelled(_))),
+            "cancelled waiter must return QueryCancelled, got {w1_res:?}"
+        );
+        assert_eq!(gate.cancelled_waits.load(AtomicOrdering::Relaxed), 1);
+
+        // Waiter 3 expires by deadline while holder still holds the slot.
+        let g3 = Arc::clone(&gate);
+        let w3 = std::thread::spawn(move || {
+            let qctx = crate::query::executor::QueryExecutionContext::new(
+                Some(40),
+                64 * 1024 * 1024,
+                None,
+            );
+            crate::query::executor::with_active_query_exec_ctx_for_test(&qctx, || g3.acquire(8).map(|_| ()))
+        });
+        let w3_res = w3.join().unwrap();
+        assert!(
+            matches!(w3_res, Err(DbError::Timeout(_))),
+            "timed-out waiter must return Timeout, got {w3_res:?}"
+        );
+        assert_eq!(gate.cancelled_waits.load(AtomicOrdering::Relaxed), 2);
+
+        // Releasing holder must let waiter 2 acquire cleanly without FIFO stall.
+        drop(holder);
+        w2.join().unwrap();
     }
 
     #[test]

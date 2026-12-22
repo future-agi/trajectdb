@@ -62,7 +62,7 @@ DEFAULTS = {
     "pg-max-conns": "256 connections", "drain-secs": "2 s",
     "clickhouse-tcp-port": "0 (off)", "kms-cache-ttl-secs": "300 s",
     "block-cache-mb": "64 MiB", "block-cache-bytes": "67,108,864 bytes",
-    "max-query-ms": "30,000 ms", "max-query-memory-mb": "256 MiB",
+    "max-query-ms": "30,000 ms (0 disables)", "max-query-memory-mb": "256 MiB",
     "wal-fsync-every": "1 (sync each append or group)", "scrub-interval-secs": "3,600 s",
     "manifest-poll-ms": "500 ms", "nvme-cache-mb": "4,096 MiB if enabled",
     "nvme-cache-max-mb": "Alias of --nvme-cache-mb", "object-store-prefix": "trajectdb",
@@ -312,7 +312,7 @@ For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are chec
 | Setting | `serve` | Embedded `DbConfig::new` |
 | --- | --- | --- |
 | WAL sync | `--wal-fsync-every 1`, each append or group | `EveryN(64)`, measured in [WAL records](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs) |
-| Query timeout | `--max-query-ms 30000` | 30 s |
+| Query timeout | `--max-query-ms 30000` (`0` disables) | 30 s |
 | Query memory | `--max-query-memory-mb 256` | 256 MiB |
 | Block cache | `--block-cache-mb 64` | 64 MiB |
 | HTTP | `--bind 127.0.0.1:4318` | No listener |
@@ -927,7 +927,11 @@ Span `start_ns` and `end_ns` are unsigned 64-bit Unix nanoseconds, matching the 
 
 ## Exact quantiles {#exact-quantiles}
 
-On vectorized `spans` queries, `quantileExact`, `quantilesExact`, `p25` to `p99`, `median` and `PERCENTILE_DISC` keep every value of a group in memory, charged to the query memory budget. Each value is 8 bytes, and a buffer that grows by doubling is charged for its capacity. With the default 256 MiB budget, one ungrouped exact quantile holds at most 33,554,432 values, and only when nothing else in the query has reserved memory. Where the buffer grows by doubling, the step after 16,777,216 values needs the whole budget, so the practical limit there is 16,777,216 values. A larger input fails with a resource-exhausted error. See [aggregate function limits](../sql/functions-aggregate.md#limits).""")
+On vectorized `spans` queries, `quantileExact`, `quantilesExact`, `p25` to `p99`, `median` and `PERCENTILE_DISC` keep every value of a group in memory, charged to the query memory budget. Each value is 8 bytes, and a buffer that grows by doubling is charged for its capacity. With the default 256 MiB budget, one ungrouped exact quantile holds at most 33,554,432 values, and only when nothing else in the query has reserved memory. Where the buffer grows by doubling, the step after 16,777,216 values needs the whole budget, so the practical limit there is 16,777,216 values. A larger input fails with a resource-exhausted error. See [aggregate function limits](../sql/functions-aggregate.md#limits).
+
+## Custom-table query memory budget {#custom-table-query-memory}
+
+Custom-table `FINAL` and `GROUP BY` queries account working memory against `--max-query-memory-mb` (`TRAJECTDB_MAX_QUERY_MEMORY_MB`, default 256 MiB). Queries over roughly 1.0–1.15M input rows with 3 `Int64` columns (or fewer for wider rows), including `GROUP BY` without `FINAL` on tables holding delete rows, return HTTP `429` at the default 256 MiB budget where 1.12.0 answered. Custom-table `FINAL` and `GROUP BY` do not spill to disk under `TRAJECTDB_SPILL_MEMORY_MB` or `query_spill_threshold_bytes`; raise `--max-query-memory-mb` (or `TRAJECTDB_MAX_QUERY_MEMORY_MB`) when those queries must complete. The budget accounts estimated working memory and does not cap process RSS: measured peak RSS at refusal under the 256 MiB budget was roughly 1.1–1.3 GB (about 4–5× the accounted budget).""")
     return "\n".join(lines)
 
 
