@@ -11547,13 +11547,24 @@ impl ShardRaftGroup {
                     // Materialize volatile SQL calls (`now()`, `now64(...)`, `generateUUIDv4()`)
                     // and bare temporal-column keywords (`'now'`, `'today'`, `'tomorrow'`,
                     // `'yesterday'`) in INSERT/UPDATE/ALTER-UPDATE payloads once on the leader
-                    // before proposing, skipping quoted text as the replica's dialect lexes it.
+                    // before proposing, skipping quoted text as the replica's dialect lexes it
+                    // and honoring any request-scoped `?database=` or `X-ClickHouse-Database`.
                     let dialect = replicated_request_sql_dialect(&auth_req);
+                    let active_db =
+                        crate::server::routes::resolve_clickhouse_http_database(&auth_req)
+                            .ok()
+                            .and_then(|(name, explicit)| explicit.then_some(name))
+                            .unwrap_or_else(|| "default".to_string());
                     if let Ok(JsonValue::Object(mut obj)) = json::parse(raw_str) {
                         let mut changed = false;
                         for key in ["query", "sql"] {
                             if let Some(JsonValue::String(s)) = obj.get(key) {
-                                let rw = rewrite_volatile_sql_calls_for_db(&self.db, s, dialect);
+                                let rw = rewrite_volatile_sql_calls_for_db_in(
+                                    &self.db,
+                                    s,
+                                    dialect,
+                                    &active_db,
+                                );
                                 if rw != *s {
                                     obj.insert(key.into(), JsonValue::String(rw));
                                     changed = true;
@@ -11566,7 +11577,12 @@ impl ShardRaftGroup {
                             );
                         }
                     } else {
-                        let rw = rewrite_volatile_sql_calls_for_db(&self.db, raw_str, dialect);
+                        let rw = rewrite_volatile_sql_calls_for_db_in(
+                            &self.db,
+                            raw_str,
+                            dialect,
+                            &active_db,
+                        );
                         if rw != raw_str {
                             *body_b64 = crate::codec::base64::base64_encode(rw.as_bytes());
                         }
@@ -18274,6 +18290,8 @@ enum PendingTableState {
 
 #[derive(Default)]
 struct PendingTemporalOverlay {
+    /// Active database used when resolving unqualified table names (defaults to `"default"`).
+    active_db: String,
     /// Custom-table overlay keyed by lowercased `(database, table)`.
     custom_tables: HashMap<(String, String), PendingTableState>,
     /// Legacy relational user-table overlay (lives in `"default"`), keyed by lowercased table name.
@@ -18281,19 +18299,48 @@ struct PendingTemporalOverlay {
     /// Non-default databases dropped earlier in this migration (lowercased). Pre-existing catalog
     /// custom tables in these databases are treated as `Dropped` unless recreated in `custom_tables`.
     dropped_databases: std::collections::HashSet<String>,
-    /// Set by `USE <db>` or any untracked non-read-only statement so later DML never guesses a
-    /// stale or ambiguous schema.
+    /// Set only by statements that can execute untracked catalog/schema mutations (e.g.
+    /// `EXECUTE`, `RESTORE`, `MERGE BRANCH`, `SYSTEM`) so later DML never guesses a stale schema.
     untracked: bool,
 }
 
 impl PendingTemporalOverlay {
     fn new() -> Self {
-        Self::default()
+        Self::with_active_db("default")
+    }
+
+    fn with_active_db(active_db: &str) -> Self {
+        let trimmed = active_db.trim();
+        Self {
+            active_db: if trimmed.is_empty() {
+                "default".to_string()
+            } else {
+                trimmed.to_ascii_lowercase()
+            },
+            ..Self::default()
+        }
+    }
+
+    fn active_db(&self) -> &str {
+        if self.active_db.is_empty() {
+            "default"
+        } else {
+            &self.active_db
+        }
     }
 }
 
-fn normalize_overlay_db_table(database: Option<&str>, table: &str) -> (String, String) {
-    let (split_db, bare) = crate::query::namespace::split_name(table, "default");
+fn normalize_overlay_db_table(
+    database: Option<&str>,
+    table: &str,
+    active_db: &str,
+) -> (String, String) {
+    let fallback_db = if active_db.trim().is_empty() {
+        "default"
+    } else {
+        active_db.trim()
+    };
+    let (split_db, bare) = crate::query::namespace::split_name(table, fallback_db);
     let db_name = match database {
         Some(d) if !d.trim().is_empty() => d.trim(),
         _ => split_db,
@@ -18399,7 +18446,8 @@ fn lookup_table_temporal_columns_with_overlay(
     if pending_tables.untracked {
         return None;
     }
-    let (db_key, bare_key) = normalize_overlay_db_table(database, table);
+    let (db_key, bare_key) =
+        normalize_overlay_db_table(database, table, pending_tables.active_db());
     match lookup_custom_table_state(db, &db_key, &bare_key, pending_tables) {
         PendingTableState::Known(cols) => return Some(cols),
         PendingTableState::Unknown => return None,
@@ -18434,6 +18482,7 @@ fn track_migration_pending_table_ddl(
     if pending_tables.untracked {
         return;
     }
+    let active_db = pending_tables.active_db().to_string();
     match stmt {
         Statement::CreateCustomTable {
             database,
@@ -18442,7 +18491,8 @@ fn track_migration_pending_table_ddl(
             columns,
             ..
         } => {
-            let (db_key, bare_key) = normalize_overlay_db_table(database.as_deref(), &name);
+            let (db_key, bare_key) =
+                normalize_overlay_db_table(database.as_deref(), &name, &active_db);
             if if_not_exists
                 && custom_table_exists_anywhere_in_overlay_or_db(db, &bare_key, pending_tables)
             {
@@ -18469,7 +18519,7 @@ fn track_migration_pending_table_ddl(
             pending_tables.custom_tables.insert((db_key, bare_key), state);
         }
         Statement::CreateTable { name, columns } => {
-            let (_, bare_key) = normalize_overlay_db_table(None, &name);
+            let (_, bare_key) = normalize_overlay_db_table(None, &name, &active_db);
             let state = if columns.is_empty() {
                 PendingTableState::Unknown
             } else {
@@ -18483,7 +18533,8 @@ fn track_migration_pending_table_ddl(
             pending_tables.relational_tables.insert(bare_key, state);
         }
         Statement::DropTable { database, name, .. } => {
-            let (db_key, bare_key) = normalize_overlay_db_table(database.as_deref(), &name);
+            let (db_key, bare_key) =
+                normalize_overlay_db_table(database.as_deref(), &name, &active_db);
             let had_custom = !matches!(
                 lookup_custom_table_state(db, &db_key, &bare_key, pending_tables),
                 PendingTableState::Dropped
@@ -18513,46 +18564,55 @@ fn track_migration_pending_table_ddl(
         Statement::RenameTable {
             old_database,
             old_name,
-            new_database,
             new_name,
+            ..
         } => {
             let (old_db_key, old_bare) =
-                normalize_overlay_db_table(old_database.as_deref(), &old_name);
-            let (new_db_key, new_bare) = match new_database.as_deref() {
-                Some(d) if !d.trim().is_empty() => normalize_overlay_db_table(Some(d), &new_name),
-                _ => {
-                    let (_, nb) = crate::query::namespace::split_name(&new_name, "default");
-                    (old_db_key.clone(), nb.to_ascii_lowercase())
-                }
-            };
-            if old_db_key == new_db_key && old_bare == new_bare {
+                normalize_overlay_db_table(old_database.as_deref(), &old_name, &active_db);
+            // Mirror base executor (`rename_table_in`): `new_database` is ignored and the
+            // renamed custom table stays in `old_database` (defaulting to `active_db`).
+            let (_, new_bare_raw) = crate::query::namespace::split_name(&new_name, &old_db_key);
+            let new_bare = new_bare_raw.to_ascii_lowercase();
+            if old_bare == new_bare {
                 return;
             }
             let moved_state = lookup_custom_table_state(db, &old_db_key, &old_bare, pending_tables);
             if !matches!(moved_state, PendingTableState::Dropped) {
                 pending_tables
                     .custom_tables
-                    .insert((old_db_key, old_bare), PendingTableState::Dropped);
+                    .insert((old_db_key.clone(), old_bare), PendingTableState::Dropped);
                 pending_tables
                     .custom_tables
-                    .insert((new_db_key, new_bare), moved_state);
+                    .insert((old_db_key, new_bare), moved_state);
             }
         }
         Statement::CreateView { name, .. }
         | Statement::CreateMaterializedView { name, .. }
         | Statement::CreateClickHouseMv { name, .. }
-        | Statement::CreateDictionary { name, .. } => {
-            let (db_key, bare_key) = normalize_overlay_db_table(None, &name);
+        | Statement::CreateDictionary { name, .. }
+        | Statement::CreateExternalTable { name, .. }
+        | Statement::CreateRollupView { name, .. } => {
+            let (db_key, bare_key) = normalize_overlay_db_table(None, &name, &active_db);
             pending_tables
                 .custom_tables
                 .insert((db_key, bare_key), PendingTableState::Unknown);
+        }
+        Statement::DropMaterializedView { name, .. }
+        | Statement::DropDictionary { name, .. }
+        | Statement::DropExternalTable { name, .. }
+        | Statement::DropRollupView { name, .. } => {
+            let (db_key, bare_key) = normalize_overlay_db_table(None, &name, &active_db);
+            pending_tables
+                .custom_tables
+                .insert((db_key, bare_key), PendingTableState::Dropped);
         }
         Statement::AlterTable {
             database,
             table,
             actions,
         } => {
-            let (db_key, bare_key) = normalize_overlay_db_table(database.as_deref(), &table);
+            let (db_key, bare_key) =
+                normalize_overlay_db_table(database.as_deref(), &table, &active_db);
             let (is_custom, mut cols) =
                 match lookup_custom_table_state(db, &db_key, &bare_key, pending_tables) {
                     PendingTableState::Known(c) => (true, c),
@@ -18626,27 +18686,142 @@ fn track_migration_pending_table_ddl(
                 }
             }
         }
-        Statement::UseDatabase { .. } => {
+        // Statements that can execute arbitrary DDL or restore/merge catalog state: fail safe so
+        // later DML never guesses a stale schema.
+        Statement::ExecutePrepared { .. }
+        | Statement::RestorePitr { .. }
+        | Statement::RestoreFromTape { .. }
+        | Statement::MergeBranch { .. }
+        | Statement::SystemCmd(_) => {
             pending_tables.untracked = true;
         }
-        Statement::CreateDatabase { .. }
-        | Statement::InsertInto { .. }
-        | Statement::UpdateTable { .. }
-        | Statement::DeleteFrom { .. }
-        | Statement::TruncateTable { .. }
-        | Statement::OptimizeTable { .. }
-        | Statement::SetRole { .. }
+        // Exhaustive list of schema-neutral and read-only statements (including `CREATE INDEX`,
+        // `CREATE ROLE`, `CREATE POLICY`, `USE <db>` in stateless migrations, DML, maintenance,
+        // and queries): none of these mutate table columns or existence.
+        Statement::Select(_)
+        | Statement::SetOp { .. }
         | Statement::BeginTx { .. }
         | Statement::CommitTx { .. }
         | Statement::RollbackTx { .. }
         | Statement::Savepoint { .. }
         | Statement::ReleaseSavepoint { .. }
-        | Statement::RollbackToSavepoint { .. } => {}
-        other => {
-            if !crate::query::executor::is_read_only_sql_stmt(&other) {
-                pending_tables.untracked = true;
-            }
-        }
+        | Statement::RollbackToSavepoint { .. }
+        | Statement::TruncateTable { .. }
+        | Statement::InsertInto { .. }
+        | Statement::UpdateTable { .. }
+        | Statement::DeleteFrom { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropIndex { .. }
+        | Statement::ShowIndexes
+        | Statement::AnalyzeTable { .. }
+        | Statement::CreateRole { .. }
+        | Statement::DropRole { .. }
+        | Statement::GrantRole { .. }
+        | Statement::RevokeRole { .. }
+        | Statement::ShowRoles
+        | Statement::SetRole { .. }
+        | Statement::CreatePolicy { .. }
+        | Statement::DropPolicy { .. }
+        | Statement::ShowPolicies
+        | Statement::CreateEncryptionKey { .. }
+        | Statement::RotateEncryptionKey { .. }
+        | Statement::ShredEncryptionKey { .. }
+        | Statement::ShowEncryptionKeys
+        | Statement::ShowEncryptionStatus
+        | Statement::PrepareStmt { .. }
+        | Statement::DeallocatePrepared { .. }
+        | Statement::CopyTo { .. }
+        | Statement::CopyFrom { .. }
+        | Statement::Notify { .. }
+        | Statement::Listen { .. }
+        | Statement::CreateTrigger { .. }
+        | Statement::DropTrigger { .. }
+        | Statement::ShowTriggers
+        | Statement::ShowTree { .. }
+        | Statement::ShowLineage
+        | Statement::ShowTimeline { .. }
+        | Statement::ShowTables
+        | Statement::ShowViews
+        | Statement::ShowTiers
+        | Statement::ShowQueries { .. }
+        | Statement::DescribeTable { .. }
+        | Statement::RefreshMaterializedView { .. }
+        | Statement::ReloadDictionary { .. }
+        | Statement::ShowDictionaries
+        | Statement::ArchiveToTape { .. }
+        | Statement::ApplyRetention
+        | Statement::BackupTo { .. }
+        | Statement::DeleteUser { .. }
+        | Statement::PurgeTrace { .. }
+        | Statement::Vacuum
+        | Statement::VacuumTable { .. }
+        | Statement::OptimizeTable { .. }
+        | Statement::CheckTable { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::ShowDatabases
+        | Statement::UseDatabase { .. }
+        | Statement::ShowProcesses
+        | Statement::KillQuery { .. }
+        | Statement::AnalyzeCache { .. }
+        | Statement::AnalyzeVoice { .. }
+        | Statement::SyncMultimodal { .. }
+        | Statement::DiffExperiments { .. }
+        | Statement::DiffTrajectories { .. }
+        | Statement::DiffTrajectoryFailureCluster { .. }
+        | Statement::AnalyzeKvCache { .. }
+        | Statement::DetectAgentLoops { .. }
+        | Statement::ScanMerklePii { .. }
+        | Statement::ScanMerklePatterns { .. }
+        | Statement::SearchMerkleBm25 { .. }
+        | Statement::DiscoverCausalForks { .. }
+        | Statement::SimulateKvRouting { .. }
+        | Statement::AnalyzeCohortRetention { .. }
+        | Statement::AnalyzeDrift { .. }
+        | Statement::DetectChangepoints { .. }
+        | Statement::AnalyzeCorrelation { .. }
+        | Statement::ShowExternalTables
+        | Statement::PromoteDataset { .. }
+        | Statement::Replay { .. }
+        | Statement::ClusterFailures { .. }
+        | Statement::HybridSearch { .. }
+        | Statement::MineDpo { .. }
+        | Statement::MineGrpo { .. }
+        | Statement::RecallMemory { .. }
+        | Statement::ExportLeRobot { .. }
+        | Statement::RehydrateTrajectory { .. }
+        | Statement::AnalyzeCompaction { .. }
+        | Statement::ProveTrace { .. }
+        | Statement::ProveErasure { .. }
+        | Statement::VerifyProof { .. }
+        | Statement::ShowAttestationPublicKey
+        | Statement::SliceVideo { .. }
+        | Statement::UpdateTrainingPriority { .. }
+        | Statement::ShowTrainingStreamStats { .. }
+        | Statement::CreateBranch { .. }
+        | Statement::ShowBranches { .. }
+        | Statement::DiffBranch { .. }
+        | Statement::DropBranch { .. }
+        | Statement::CreateContinuousAlert { .. }
+        | Statement::ShowContinuousAlerts { .. }
+        | Statement::DropContinuousAlert { .. }
+        | Statement::ShowAlertHistory { .. }
+        | Statement::MineScenarios { .. }
+        | Statement::VerifyIntegrity
+        | Statement::VerifyCompliance
+        | Statement::ShowRollupViews { .. }
+        | Statement::ShowStreamSources { .. }
+        | Statement::ShowCdcSinks { .. }
+        | Statement::SetGeoResidencyPolicy { .. }
+        | Statement::DropGeoResidencyPolicy { .. }
+        | Statement::ShowGeoResidencyPolicies
+        | Statement::ShowReplicationStatus
+        | Statement::Explain(_)
+        | Statement::ExplainAnalyze(_)
+        | Statement::ExplainEstimate(_)
+        | Statement::Stats
+        | Statement::Flush
+        | Statement::Compact => {}
     }
 }
 
@@ -19095,7 +19270,16 @@ pub(crate) fn rewrite_volatile_sql_calls_for_db(
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
 ) -> String {
-    let empty = PendingTemporalOverlay::new();
+    rewrite_volatile_sql_calls_for_db_in(db, sql, dialect, "default")
+}
+
+pub(crate) fn rewrite_volatile_sql_calls_for_db_in(
+    db: &TrajectDb,
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+    active_db: &str,
+) -> String {
+    let empty = PendingTemporalOverlay::with_active_db(active_db);
     rewrite_volatile_sql_calls_for_db_with_overlay(db, sql, dialect, &empty)
 }
 
@@ -34896,22 +35080,425 @@ mod tests {
             String::from_utf8_lossy(&drop_db_ts_resp.body)
         );
 
-        // USE <db> marks the overlay untracked so later INSERT does not rewrite based on default.
-        let use_db_body = JsonValue::Object(BTreeMap::from([
-            ("version".into(), JsonValue::String("v_r11_use_db".into())),
+        // Schema-neutral statements (`CREATE INDEX`, `CREATE ROLE`, `USE <db>` in stateless
+        // migrations) must NOT poison the migration overlay, so subsequent temporal `INSERT`
+        // still materializes `'now'` and succeeds at apply level 2.
+        let neutral_stmts_body = JsonValue::Object(BTreeMap::from([
+            (
+                "version".into(),
+                JsonValue::String("v_r12_schema_neutral".into()),
+            ),
             (
                 "statements".into(),
                 JsonValue::Array(vec![
+                    JsonValue::String(
+                        "CREATE TABLE mig_neutral_r12 (id Int64, ts DateTime64(6), note String) \
+                         ENGINE=MergeTree ORDER BY id"
+                            .into(),
+                    ),
+                    JsonValue::String(
+                        "CREATE INDEX idx_mig_neutral_r12 ON mig_neutral_r12 (id)".into(),
+                    ),
+                    JsonValue::String("CREATE ROLE mig_neutral_role_r12".into()),
                     JsonValue::String("USE other_db_r11".into()),
-                    JsonValue::String("INSERT INTO mig_db_scope_ts VALUES (2, 'now')".into()),
+                    JsonValue::String(
+                        "INSERT INTO mig_neutral_r12 VALUES (1, 'now', 'now')".into(),
+                    ),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        let neutral_stmts_mat =
+            materialize_migration_temporal_keywords_body(&db2, neutral_stmts_body.as_bytes())
+                .expect("schema-neutral statements must not suppress temporal materialization");
+        let neutral_stmts_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: neutral_stmts_mat,
+                },
+            )
+        };
+        assert_eq!(
+            neutral_stmts_resp.status,
+            200,
+            "migration with CREATE INDEX / CREATE ROLE / USE + INSERT 'now' must apply at level 2: {}",
+            String::from_utf8_lossy(&neutral_stmts_resp.body)
+        );
+        let neutral_rows = db2
+            .query("SELECT ts, note FROM mig_neutral_r12 WHERE id = 1")?
+            .rows;
+        assert_eq!(neutral_rows.len(), 1);
+        assert!(
+            neutral_rows[0][0]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+            "temporal column after schema-neutral statements must materialize: {:?}",
+            neutral_rows[0]
+        );
+        assert_eq!(
+            neutral_rows[0][1],
+            JsonValue::String("now".into()),
+            "String column after schema-neutral statements must stay literal 'now'"
+        );
+
+        // `RENAME TABLE` overlay database scoping:
+        // (1) Same-database qualified rename (`RENAME TABLE other_db_r11.a TO other_db_r11.b`)
+        //     keeps the renamed schema in `other_db_r11` and materializes `'now'` at level 2.
+        // (2) Cross-database rename (`RENAME TABLE default_a TO other_db_r11.b`) never moves the
+        //     overlay entry into `other_db_r11` (mirroring executor `old_db_key`) and is refused
+        //     by namespace validation with 400.
+        db2.query(
+            "CREATE TABLE other_db_r11.mig_ren_db_a (id Int64, ts DateTime64(6), note String) \
+             ENGINE=MergeTree ORDER BY id",
+        )?;
+        let ren_same_db_body = JsonValue::Object(BTreeMap::from([
+            (
+                "version".into(),
+                JsonValue::String("v_r12_rename_same_db".into()),
+            ),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String(
+                        "RENAME TABLE other_db_r11.mig_ren_db_a TO other_db_r11.mig_ren_db_b"
+                            .into(),
+                    ),
+                    JsonValue::String(
+                        "INSERT INTO other_db_r11.mig_ren_db_b VALUES (1, 'now', 'now')".into(),
+                    ),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        let ren_same_db_mat =
+            materialize_migration_temporal_keywords_body(&db2, ren_same_db_body.as_bytes())
+                .expect("qualified same-db RENAME TABLE must materialize 'now' in other_db_r11");
+        let ren_same_db_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: ren_same_db_mat,
+                },
+            )
+        };
+        assert_eq!(
+            ren_same_db_resp.status,
+            200,
+            "qualified same-db RENAME TABLE + INSERT 'now' must apply cleanly at level 2: {}",
+            String::from_utf8_lossy(&ren_same_db_resp.body)
+        );
+        let ren_db_rows = db2
+            .query("SELECT ts, note FROM other_db_r11.mig_ren_db_b WHERE id = 1")?
+            .rows;
+        assert_eq!(ren_db_rows.len(), 1);
+        assert!(
+            ren_db_rows[0][0]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+            "qualified renamed table ts must materialize: {:?}",
+            ren_db_rows[0]
+        );
+        assert_eq!(
+            ren_db_rows[0][1],
+            JsonValue::String("now".into()),
+            "qualified renamed table String note must stay literal 'now'"
+        );
+
+        db2.query(
+            "CREATE TABLE mig_ren_x_a (id Int64, ts DateTime64(6)) ENGINE=MergeTree ORDER BY id",
+        )?;
+        let ren_cross_db_body = JsonValue::Object(BTreeMap::from([
+            (
+                "version".into(),
+                JsonValue::String("v_r12_rename_cross_db_ignored".into()),
+            ),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String(
+                        "RENAME TABLE mig_ren_x_a TO other_db_r11.mig_ren_x_b".into(),
+                    ),
+                    JsonValue::String(
+                        "INSERT INTO other_db_r11.mig_ren_x_b VALUES (1, 'now')".into(),
+                    ),
                 ]),
             ),
         ]))
         .to_canonical_string();
         assert!(
-            materialize_migration_temporal_keywords_body(&db2, use_db_body.as_bytes()).is_none(),
-            "USE <db> must mark migration overlay untracked and never guess default schema"
+            materialize_migration_temporal_keywords_body(&db2, ren_cross_db_body.as_bytes())
+                .is_none(),
+            "overlay must NOT relocate table into new_database on cross-db RENAME TABLE"
         );
+        let ren_cross_db_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: ren_cross_db_body.into_bytes(),
+                },
+            )
+        };
+        assert_eq!(
+            ren_cross_db_resp.status,
+            400,
+            "cross-database RENAME TABLE must be rejected with 400: {}",
+            String::from_utf8_lossy(&ren_cross_db_resp.body)
+        );
+
+        // Request-scoped `?database=` and `X-ClickHouse-Database` on leader `/api/v1/query`
+        // rewrite: unqualified `INSERT`/`UPDATE` targeting a table in `other_db_r11` must
+        // materialize `'now'` for temporal columns and leave `String` columns untouched.
+        db2.query(
+            "CREATE TABLE other_db_r11.scoped_q_t (id Int64, ts DateTime64(6), note String) \
+             ENGINE=MergeTree ORDER BY id",
+        )?;
+        let rw_ins_q = rewrite_volatile_sql_calls_for_db_in(
+            &db2,
+            "INSERT INTO scoped_q_t VALUES (1, 'now', 'now')",
+            crate::query::lexer::SqlDialect::Standard,
+            "other_db_r11",
+        );
+        assert_ne!(
+            rw_ins_q, "INSERT INTO scoped_q_t VALUES (1, 'now', 'now')",
+            "active_db='other_db_r11' must materialize unqualified INSERT into other_db_r11.scoped_q_t"
+        );
+        let q_ins_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: "database=other_db_r11".into(),
+                    headers: HashMap::new(),
+                    body: JsonValue::Object(BTreeMap::from([(
+                        "query".into(),
+                        JsonValue::String(rw_ins_q),
+                    )]))
+                    .to_canonical_string()
+                    .into_bytes(),
+                },
+            )
+        };
+        assert_eq!(
+            q_ins_resp.status,
+            200,
+            "?database=other_db_r11 INSERT 'now' must apply cleanly at level 2: {}",
+            String::from_utf8_lossy(&q_ins_resp.body)
+        );
+        let rw_upd_q = rewrite_volatile_sql_calls_for_db_in(
+            &db2,
+            "UPDATE scoped_q_t SET ts = 'today', note = 'now' WHERE id = 1",
+            crate::query::lexer::SqlDialect::Standard,
+            "other_db_r11",
+        );
+        assert_ne!(
+            rw_upd_q, "UPDATE scoped_q_t SET ts = 'today', note = 'now' WHERE id = 1",
+            "active_db='other_db_r11' must materialize unqualified UPDATE into other_db_r11.scoped_q_t"
+        );
+        let mut hdr_db = HashMap::new();
+        hdr_db.insert("x-clickhouse-database".into(), "other_db_r11".into());
+        let q_upd_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: hdr_db,
+                    body: JsonValue::Object(BTreeMap::from([(
+                        "query".into(),
+                        JsonValue::String(rw_upd_q),
+                    )]))
+                    .to_canonical_string()
+                    .into_bytes(),
+                },
+            )
+        };
+        assert_eq!(
+            q_upd_resp.status,
+            200,
+            "X-ClickHouse-Database UPDATE 'today' must apply cleanly at level 2: {}",
+            String::from_utf8_lossy(&q_upd_resp.body)
+        );
+        let scoped_rows = db2
+            .query("SELECT ts, note FROM other_db_r11.scoped_q_t WHERE id = 1")?
+            .rows;
+        assert_eq!(scoped_rows.len(), 1);
+        assert!(
+            scoped_rows[0][0]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+            "scoped_q_t ts must be materialized ISO timestamp: {:?}",
+            scoped_rows[0]
+        );
+        assert_eq!(
+            scoped_rows[0][1],
+            JsonValue::String("now".into()),
+            "scoped_q_t String note must remain literal 'now'"
+        );
+
+        // End-to-end Multi-Raft leader `ApplyLocalHttpWrite` rewrite on `POST /api/v1/query`
+        // with `?database=other_db_e2e` and `X-ClickHouse-Database: other_db_e2e` (INSERT,
+        // UPDATE, and ALTER TABLE ... UPDATE) verifying the leader materializes temporal
+        // keywords before logging and level-2 apply succeeds cleanly.
+        {
+            let tok = "scoped-db-leader-token";
+            let (l_dir, l_db, leader) =
+                elected_leader_with_admin_key("temporal_scoped_db_leader", tok);
+            l_db.query("CREATE DATABASE other_db_e2e")?;
+            l_db.query(
+                "CREATE TABLE other_db_e2e.scoped_e2e (id Int64, ts DateTime64(6), note String) \
+                 ENGINE=MergeTree ORDER BY id",
+            )?;
+            let propose_and_apply_l2 = |apply_idx: u64,
+                                        query_param: &str,
+                                        ch_db_hdr: Option<&str>,
+                                        sql: &str|
+             -> Result<String> {
+                let mut hdrs = BTreeMap::new();
+                hdrs.insert("content-type".into(), "application/json".into());
+                hdrs.insert("authorization".into(), format!("Bearer {tok}"));
+                if let Some(h) = ch_db_hdr {
+                    hdrs.insert("X-ClickHouse-Database".into(), h.into());
+                }
+                let body = JsonValue::Object(BTreeMap::from([(
+                    "query".into(),
+                    JsonValue::String(sql.into()),
+                )]))
+                .to_canonical_string();
+                let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: query_param.into(),
+                    body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                    headers: hdrs,
+                    auth_token: None,
+                    principal: None,
+                };
+                let (idx, _, _) = leader
+                    .propose_cmd_local(cmd, None)
+                    .expect("propose scoped-db query")
+                    .expect("leader present");
+                let logged_cmd = proposed_cmd_at(&leader, idx);
+                let MultiRaftCmd::ApplyLocalHttpWrite {
+                    body_b64: ref logged_b64,
+                    ..
+                } = logged_cmd
+                else {
+                    panic!("expected ApplyLocalHttpWrite");
+                };
+                let logged_body = String::from_utf8(
+                    crate::codec::base64::base64_decode(logged_b64).unwrap(),
+                )
+                .unwrap();
+                let entry = RaftLogEntry {
+                    index: apply_idx,
+                    term: 1,
+                    command: logged_cmd.to_log_bytes_issued(
+                        LEVEL_STRICT_TEMPORAL_VALUES,
+                        None,
+                        false,
+                        false,
+                        false,
+                    ),
+                };
+                let outcome = leader.apply_single_entry(&entry, false)?;
+                assert!(
+                    outcome.apply_error.is_none(),
+                    "level-2 apply of leader-rewritten scoped query failed: {:?} (body={logged_body})",
+                    outcome.apply_error
+                );
+                assert_eq!(
+                    outcome.http_response.as_ref().map(|(st, _)| *st),
+                    Some(200),
+                    "level-2 apply HTTP status must be 200 (body={logged_body}): {}",
+                    outcome
+                        .http_response
+                        .as_ref()
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default()
+                );
+                Ok(logged_body)
+            };
+            let b_ins = propose_and_apply_l2(
+                101,
+                "database=other_db_e2e",
+                None,
+                "INSERT INTO scoped_e2e VALUES (1, 'now', 'now')",
+            )?;
+            assert!(
+                b_ins.contains("'20") && b_ins.contains(", 'now')"),
+                "leader must rewrite temporal 'now' while keeping String 'now' under ?database=: {b_ins}"
+            );
+            let b_upd = propose_and_apply_l2(
+                102,
+                "",
+                Some("other_db_e2e"),
+                "UPDATE scoped_e2e SET ts = 'today', note = 'now' WHERE id = 1",
+            )?;
+            assert!(
+                !b_upd.contains("'today'") && b_upd.contains("note = 'now'"),
+                "leader must rewrite temporal 'today' while keeping String 'now' under X-ClickHouse-Database: {b_upd}"
+            );
+            let b_alt = propose_and_apply_l2(
+                103,
+                "database=other_db_e2e",
+                None,
+                "ALTER TABLE scoped_e2e UPDATE ts = 'now', note = 'now' WHERE id = 1",
+            )?;
+            assert!(
+                b_alt.contains("ts = '20") && b_alt.contains("note = 'now'"),
+                "leader must rewrite ALTER UPDATE temporal 'now' under ?database=: {b_alt}"
+            );
+            let e2e_rows = l_db
+                .query("SELECT ts, note FROM other_db_e2e.scoped_e2e WHERE id = 1")?
+                .rows;
+            assert_eq!(e2e_rows.len(), 1);
+            assert!(
+                e2e_rows[0][0]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+                "leader-rewritten scoped_e2e ts must be materialized ISO timestamp: {:?}",
+                e2e_rows[0]
+            );
+            assert_eq!(
+                e2e_rows[0][1],
+                JsonValue::String("now".into()),
+                "leader-rewritten scoped_e2e String note must stay literal 'now'"
+            );
+            drop(leader);
+            drop(l_db);
+            let _ = fs::remove_dir_all(l_dir);
+        }
 
         // Create-and-seed in ONE Multi-Raft migration body + checksum-less retry returning
         // `200 already_applied` (never `409 checksum drift`), while a modified body returns 409.

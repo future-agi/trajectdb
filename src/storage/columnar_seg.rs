@@ -6877,20 +6877,19 @@ impl ColumnarStore {
             pending_cold_purge_traces = parsed.pending_cold_purge_traces;
             legacy_manifest_deferred = parsed.legacy_manifest_deferred;
             manifest_has_checksum = parsed.has_valid_checksum;
-            // Scan existing segment files on disk so we never reuse an existing segment ID and
-            // detect truncated legacy manifests (no checksum) that lost all segment entries.
-            let max_disk_seg_id = max_seg_id_on_disk(&dir);
-            if !manifest_has_checksum
-                && local_seg_fnames.is_empty()
-                && pending_cold.is_empty()
-                && max_disk_seg_id > 0
-            {
-                return Err(DbError::Corruption(format!(
-                    "corrupt truncated segments MANIFEST at '{}': lists no segments while seg_*.tseg files exist on disk (max id {max_disk_seg_id}); restore from backup or inspect segment files before restarting",
-                    manifest_path.display()
-                )));
+            // For pre-checksum legacy manifests (where crash-leftover sweeping is inactive),
+            // scan existing segment files on disk so we never reuse an existing segment ID and
+            // detect truncated legacy manifests that lost all segment entries.
+            if !manifest_has_checksum {
+                let max_disk_seg_id = max_seg_id_on_disk(&dir);
+                if local_seg_fnames.is_empty() && pending_cold.is_empty() && max_disk_seg_id > 0 {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt truncated segments MANIFEST at '{}': lists no segments while seg_*.tseg files exist on disk (max id {max_disk_seg_id}); restore from backup or inspect segment files before restarting",
+                        manifest_path.display()
+                    )));
+                }
+                next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
             }
-            next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
         } else {
             let max_disk_seg_id = max_seg_id_on_disk(&dir);
             if max_disk_seg_id > 0 {

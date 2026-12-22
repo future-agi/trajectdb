@@ -1712,18 +1712,16 @@ impl EvalLsmStore {
                 next_sst_id = next_sst_id.max(id + 1);
                 ssts.push(meta);
             }
-            let max_disk_sst_id = max_sst_id_on_disk(&dir);
-            if !manifest_has_checksum
-                && ssts.is_empty()
-                && pending_remote.is_empty()
-                && max_disk_sst_id > 0
-            {
-                return Err(DbError::Corruption(format!(
-                    "corrupt truncated LSM_MANIFEST at '{}': lists no SSTables while .tsst files exist on disk (max id {max_disk_sst_id}); restore from backup or inspect .tsst files before restarting",
-                    manifest.display()
-                )));
+            if !manifest_has_checksum {
+                let max_disk_sst_id = max_sst_id_on_disk(&dir);
+                if ssts.is_empty() && pending_remote.is_empty() && max_disk_sst_id > 0 {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt truncated LSM_MANIFEST at '{}': lists no SSTables while .tsst files exist on disk (max id {max_disk_sst_id}); restore from backup or inspect .tsst files before restarting",
+                        manifest.display()
+                    )));
+                }
+                next_sst_id = next_sst_id.max(max_disk_sst_id.saturating_add(1));
             }
-            next_sst_id = next_sst_id.max(max_disk_sst_id.saturating_add(1));
         } else {
             let max_disk_sst_id = max_sst_id_on_disk(&dir);
             if max_disk_sst_id > 0 {
