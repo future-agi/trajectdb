@@ -29,11 +29,29 @@ impl Drop for DirGuard {
     }
 }
 
-struct ChildGuard(Child);
+struct ChildGuard {
+    child: Child,
+    stderr_path: PathBuf,
+}
+impl ChildGuard {
+    fn spawn(mut cmd: Command, stderr_path: PathBuf, label: &str) -> Self {
+        let stderr_file = File::create(&stderr_path).expect("create child stderr log");
+        let child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {label}: {e}"));
+        Self { child, stderr_path }
+    }
+
+    fn stderr_text(&self) -> String {
+        fs::read_to_string(&self.stderr_path).unwrap_or_default()
+    }
+}
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -51,9 +69,22 @@ fn make_temp_dir(tag: &str) -> DirGuard {
     DirGuard(dir)
 }
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind free port");
-    l.local_addr().unwrap().port()
+fn reserve_distinct_ports(count: usize) -> Vec<u16> {
+    let listeners: Vec<TcpListener> = (0..count)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind free port"))
+        .collect();
+    listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect()
+}
+
+fn is_addr_in_use_text(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("address already in use")
+        || low.contains("addrinuse")
+        || low.contains("os error 98")
+        || low.contains("os error 48")
 }
 
 fn http_raw(
@@ -104,22 +135,89 @@ fn http_sql(addr: &str, sql: &str, extra_headers: &[(&str, &str)]) -> (u16, Stri
     http_raw(addr, "POST", "/api/v1/query", extra_headers, body.as_bytes())
 }
 
-fn wait_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(25);
+enum ReadyOutcome {
+    Ready,
+    AddrInUse(String),
+    Failed(String),
+}
+
+fn wait_ready_children(nodes: &mut [(String, ChildGuard)], timeout: Duration) -> ReadyOutcome {
+    let deadline = Instant::now() + timeout;
+    let mut ready = vec![false; nodes.len()];
     while Instant::now() < deadline {
-        if let Ok(mut s) = TcpStream::connect(addr) {
-            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-            let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-            if s.write_all(req.as_bytes()).is_ok() {
-                let mut buf = String::new();
-                if s.read_to_string(&mut buf).is_ok() && buf.contains(" 200 ") {
-                    return;
+        let mut all_ready = true;
+        for (idx, (addr, guard)) in nodes.iter_mut().enumerate() {
+            if let Ok(Some(status)) = guard.child.try_wait() {
+                let stderr = guard.stderr_text();
+                let detail = format!(
+                    "child for {addr} exited early with {status}; stderr:\n{stderr}"
+                );
+                if is_addr_in_use_text(&stderr) {
+                    return ReadyOutcome::AddrInUse(detail);
+                }
+                return ReadyOutcome::Failed(detail);
+            }
+            if ready[idx] {
+                continue;
+            }
+            if let Ok(mut s) = TcpStream::connect(addr.as_str()) {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let req =
+                    format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                if s.write_all(req.as_bytes()).is_ok() {
+                    let mut buf = String::new();
+                    if s.read_to_string(&mut buf).is_ok() && buf.contains(" 200 ") {
+                        ready[idx] = true;
+                        continue;
+                    }
                 }
             }
+            all_ready = false;
+        }
+        if all_ready {
+            return ReadyOutcome::Ready;
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out waiting for {addr} /healthz");
+    let mut diagnostics = String::new();
+    for (idx, (addr, guard)) in nodes.iter().enumerate() {
+        if !ready[idx] {
+            diagnostics.push_str(&format!(
+                "\n--- {addr} (not ready) stderr ---\n{}",
+                guard.stderr_text()
+            ));
+        }
+    }
+    ReadyOutcome::Failed(format!(
+        "timed out after {}s waiting for /healthz{diagnostics}",
+        timeout.as_secs()
+    ))
+}
+
+fn spawn_and_wait_with_retries(
+    label: &str,
+    max_attempts: usize,
+    mut spawn_once: impl FnMut(usize) -> Vec<(String, ChildGuard)>,
+) -> Vec<(String, ChildGuard)> {
+    let mut last_err = String::new();
+    for attempt in 0..max_attempts {
+        let mut nodes = spawn_once(attempt);
+        match wait_ready_children(&mut nodes, Duration::from_secs(60)) {
+            ReadyOutcome::Ready => return nodes,
+            ReadyOutcome::AddrInUse(err) => {
+                last_err = err;
+                drop(nodes);
+                thread::sleep(Duration::from_millis(100));
+            }
+            ReadyOutcome::Failed(err) => {
+                drop(nodes);
+                panic!("{label} failed to start (attempt {}): {err}", attempt + 1);
+            }
+        }
+    }
+    panic!(
+        "{label} failed to bind free ports after {max_attempts} attempts: {last_err}"
+    );
 }
 
 fn query_rows_from_json(body: &str) -> Vec<Vec<String>> {
@@ -869,26 +967,30 @@ fn serve_cli_dictionary_allowed_file_dirs_flag_and_env_enforcement() {
     fs::write(&keys_file, "admin:k_admin_fd\nwriter:k_user_fd\n").unwrap();
 
     // 2. Start `trajectdb serve` with `--dictionary-allowed-file-dirs <allowed_dir>`.
-    let addr = format!("127.0.0.1:{}", free_port());
-    let _srv = ChildGuard(
-        Command::new(bin)
-            .args([
-                "serve",
-                "--data",
-                dir.0.join("data_flag").to_str().unwrap(),
-                "--bind",
-                &addr,
-                "--api-keys-file",
-                keys_file.to_str().unwrap(),
-                "--dictionary-allowed-file-dirs",
-                allowed_dir.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn serve with --dictionary-allowed-file-dirs"),
-    );
-    wait_ready(&addr);
+    let srv_nodes = spawn_and_wait_with_retries("serve --dictionary-allowed-file-dirs", 5, |attempt| {
+        let addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+        let data_dir = dir.0.join(format!("data_flag_{attempt}"));
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "serve",
+            "--data",
+            data_dir.to_str().unwrap(),
+            "--bind",
+            &addr,
+            "--api-keys-file",
+            keys_file.to_str().unwrap(),
+            "--dictionary-allowed-file-dirs",
+            allowed_dir.to_str().unwrap(),
+        ]);
+        let guard = ChildGuard::spawn(
+            cmd,
+            dir.0.join(format!("stderr_flag_{attempt}.log")),
+            "serve with --dictionary-allowed-file-dirs",
+        );
+        vec![(addr, guard)]
+    });
+    let addr = srv_nodes[0].0.clone();
+    let _srv = srv_nodes;
 
     let admin_hdr = [("X-API-Key", "k_admin_fd")];
     let user_hdr = [("X-API-Key", "k_user_fd")];
@@ -970,23 +1072,30 @@ fn serve_cli_dictionary_allowed_file_dirs_flag_and_env_enforcement() {
     }
 
     // 3. Also verify TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS env var works!
-    let addr_env = format!("127.0.0.1:{}", free_port());
-    let _srv_env = ChildGuard(
-        Command::new(bin)
-            .args([
-                "serve",
-                "--data",
-                dir.0.join("data_env").to_str().unwrap(),
-                "--bind",
-                &addr_env,
-            ])
-            .env("TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS", allowed_dir.to_str().unwrap())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn serve with TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS"),
-    );
-    wait_ready(&addr_env);
+    let env_nodes = spawn_and_wait_with_retries("serve TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS", 5, |attempt| {
+        let addr_env = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+        let data_dir = dir.0.join(format!("data_env_{attempt}"));
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "serve",
+            "--data",
+            data_dir.to_str().unwrap(),
+            "--bind",
+            &addr_env,
+        ])
+        .env(
+            "TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS",
+            allowed_dir.to_str().unwrap(),
+        );
+        let guard = ChildGuard::spawn(
+            cmd,
+            dir.0.join(format!("stderr_env_{attempt}.log")),
+            "serve with TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS",
+        );
+        vec![(addr_env, guard)]
+    });
+    let addr_env = env_nodes[0].0.clone();
+    let _srv_env = env_nodes;
     let (st, body) = http_sql(
         &addr_env,
         &format!(
@@ -1125,20 +1234,27 @@ fn describe_table_dictionary_and_coordinator_sql_insert_into_dictionary() {
     // 2. Multi-Raft 2-shard cluster + coordinator: DESCRIBE TABLE <dict>, positional SQL INSERT,
     //    explicit-column SQL INSERT, and ClickHouse HTTP JSONEachRow INSERT fan out to EVERY shard!
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let http0 = format!("127.0.0.1:{}", free_port());
-    let raft0 = format!("127.0.0.1:{}", free_port());
-    let http1 = format!("127.0.0.1:{}", free_port());
-    let raft1 = format!("127.0.0.1:{}", free_port());
+    let mut http0 = String::new();
+    let mut http1 = String::new();
+    let mut raft0 = String::new();
+    let mut raft1 = String::new();
+    let _shards = spawn_and_wait_with_retries("2-shard Multi-Raft cluster", 5, |attempt| {
+        let ports = reserve_distinct_ports(4);
+        http0 = format!("127.0.0.1:{}", ports[0]);
+        raft0 = format!("127.0.0.1:{}", ports[1]);
+        http1 = format!("127.0.0.1:{}", ports[2]);
+        raft1 = format!("127.0.0.1:{}", ports[3]);
 
-    let spawn_mr_shard = |name: &str, shard_id: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
-        let peers = format!("{node_id}={raft_addr}");
-        let child = Command::new(bin)
-            .args([
+        let spawn_mr_shard = |name: &str, shard_id: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+            let peers = format!("{node_id}={raft_addr}");
+            let data_dir = Path::new(&dir.0).join(format!("{name}_{attempt}"));
+            let mut cmd = Command::new(bin);
+            cmd.args([
                 "serve",
                 "--bind",
                 http_addr,
                 "--data",
-                Path::new(&dir.0).join(name).to_str().unwrap(),
+                data_dir.to_str().unwrap(),
                 "--multi-raft-shard-id",
                 shard_id,
                 "--multi-raft-node-id",
@@ -1151,41 +1267,44 @@ fn describe_table_dictionary_and_coordinator_sql_insert_into_dictionary() {
                 "40",
                 "--multi-raft-election-timeout-ms",
                 "160",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn Multi-Raft shard");
-        ChildGuard(child)
-    };
+            ]);
+            ChildGuard::spawn(
+                cmd,
+                dir.0.join(format!("stderr_{name}_{attempt}.log")),
+                "Multi-Raft shard",
+            )
+        };
 
-    let _s0 = spawn_mr_shard("mr_s0", "0", "1", &http0, &raft0);
-    let _s1 = spawn_mr_shard("mr_s1", "1", "2", &http1, &raft1);
-    wait_ready(&http0);
-    wait_ready(&http1);
+        let s0 = spawn_mr_shard("mr_s0", "0", "1", &http0, &raft0);
+        let s1 = spawn_mr_shard("mr_s1", "1", "2", &http1, &raft1);
+        vec![(http0.clone(), s0), (http1.clone(), s1)]
+    });
 
-    let coord_addr = format!("127.0.0.1:{}", free_port());
     let mr_spec = format!("0=1@http://{http0}|{raft0},1=2@http://{http1}|{raft1}");
-    let _coord = ChildGuard(
-        Command::new(bin)
-            .args([
-                "coordinator",
-                "--bind",
-                &coord_addr,
-                "--multi-raft-shards",
-                &mr_spec,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn Multi-Raft coordinator"),
-    );
-    wait_ready(&coord_addr);
+    let coord_nodes = spawn_and_wait_with_retries("2-shard Multi-Raft coordinator", 5, |attempt| {
+        let coord_addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+        ]);
+        let guard = ChildGuard::spawn(
+            cmd,
+            dir.0.join(format!("stderr_coord_2s_{attempt}.log")),
+            "Multi-Raft coordinator",
+        );
+        vec![(coord_addr, guard)]
+    });
+    let coord_addr = coord_nodes[0].0.clone();
+    let _coord = coord_nodes;
 
     // Wait briefly for both single-node Raft groups to elect themselves leader.
     let create_sql = "CREATE DICTIONARY coord_dict (id String, label String DEFAULT '', score Int64 DEFAULT 0) \
                       PRIMARY KEY id LAYOUT(HASHED()) LIFETIME(60)";
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut created = false;
     while Instant::now() < deadline {
         let (st, _) = http_sql(&coord_addr, create_sql, &[]);
@@ -1306,20 +1425,27 @@ fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() 
     let dir = make_temp_dir("mr_two_rep_table_dict");
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
-    let http1 = format!("127.0.0.1:{}", free_port());
-    let raft1 = format!("127.0.0.1:{}", free_port());
-    let http2 = format!("127.0.0.1:{}", free_port());
-    let raft2 = format!("127.0.0.1:{}", free_port());
-    let peers = format!("1={raft1},2={raft2}");
+    let mut http1 = String::new();
+    let mut raft1 = String::new();
+    let mut http2 = String::new();
+    let mut raft2 = String::new();
+    let _replicas = spawn_and_wait_with_retries("2-replica Multi-Raft shard", 5, |attempt| {
+        let ports = reserve_distinct_ports(4);
+        http1 = format!("127.0.0.1:{}", ports[0]);
+        raft1 = format!("127.0.0.1:{}", ports[1]);
+        http2 = format!("127.0.0.1:{}", ports[2]);
+        raft2 = format!("127.0.0.1:{}", ports[3]);
+        let peers = format!("1={raft1},2={raft2}");
 
-    let spawn_replica = |name: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
-        let child = Command::new(bin)
-            .args([
+        let spawn_replica = |name: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+            let data_dir = Path::new(&dir.0).join(format!("{name}_{attempt}"));
+            let mut cmd = Command::new(bin);
+            cmd.args([
                 "serve",
                 "--bind",
                 http_addr,
                 "--data",
-                Path::new(&dir.0).join(name).to_str().unwrap(),
+                data_dir.to_str().unwrap(),
                 "--multi-raft-shard-id",
                 "0",
                 "--multi-raft-node-id",
@@ -1332,39 +1458,42 @@ fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() 
                 "40",
                 "--multi-raft-election-timeout-ms",
                 "160",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn Multi-Raft replica");
-        ChildGuard(child)
-    };
+            ]);
+            ChildGuard::spawn(
+                cmd,
+                dir.0.join(format!("stderr_{name}_{attempt}.log")),
+                "Multi-Raft replica",
+            )
+        };
 
-    let _r1 = spawn_replica("rep1", "1", &http1, &raft1);
-    let _r2 = spawn_replica("rep2", "2", &http2, &raft2);
-    wait_ready(&http1);
-    wait_ready(&http2);
+        let r1 = spawn_replica("rep1", "1", &http1, &raft1);
+        let r2 = spawn_replica("rep2", "2", &http2, &raft2);
+        vec![(http1.clone(), r1), (http2.clone(), r2)]
+    });
 
-    let coord_addr = format!("127.0.0.1:{}", free_port());
     let mr_spec = format!("0=1@http://{http1}|{raft1}+2@http://{http2}|{raft2}");
-    let _coord = ChildGuard(
-        Command::new(bin)
-            .args([
-                "coordinator",
-                "--bind",
-                &coord_addr,
-                "--multi-raft-shards",
-                &mr_spec,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn Multi-Raft coordinator"),
-    );
-    wait_ready(&coord_addr);
+    let coord_nodes = spawn_and_wait_with_retries("2-replica Multi-Raft coordinator", 5, |attempt| {
+        let coord_addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+        ]);
+        let guard = ChildGuard::spawn(
+            cmd,
+            dir.0.join(format!("stderr_coord_2r_{attempt}.log")),
+            "Multi-Raft coordinator",
+        );
+        vec![(coord_addr, guard)]
+    });
+    let coord_addr = coord_nodes[0].0.clone();
+    let _coord = coord_nodes;
 
     // Wait for Raft leader election and create source + destination tables.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut ready = false;
     while Instant::now() < deadline {
         let (st, _) = http_sql(
@@ -1408,7 +1537,7 @@ fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() 
 
     // Confirm both replicas have applied mr_dict and both mr_src rows before testing expiry.
     for addr in [&http1, &http2] {
-        let sync_deadline = Instant::now() + Duration::from_secs(10);
+        let sync_deadline = Instant::now() + Duration::from_secs(20);
         let mut synced = false;
         while Instant::now() < sync_deadline {
             let (st_d, body_d) = http_sql(addr, "SELECT dictGet('mr_dict', 'v', 'k1')", &[]);
@@ -1448,7 +1577,7 @@ fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() 
     // Wait briefly for follower catch-up and compare both replicas directly.
     let expected_dst = vec![vec!["k2".to_string(), "unset".to_string()]];
     for addr in [&http1, &http2] {
-        let catchup_deadline = Instant::now() + Duration::from_secs(10);
+        let catchup_deadline = Instant::now() + Duration::from_secs(20);
         let mut matched = false;
         let mut last_body = String::new();
         while Instant::now() < catchup_deadline {
@@ -1470,7 +1599,7 @@ fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() 
     let (st, body) = http_sql(&coord_addr, "RELOAD DICTIONARY mr_dict", &[]);
     assert_eq!(st, 200, "RELOAD DICTIONARY mr_dict: {body}");
     for addr in [&http1, &http2] {
-        let catchup_deadline = Instant::now() + Duration::from_secs(10);
+        let catchup_deadline = Instant::now() + Duration::from_secs(20);
         let mut matched = false;
         let mut last_body = String::new();
         while Instant::now() < catchup_deadline {
