@@ -236,6 +236,22 @@ mod linux {
         flooding.store(false, Ordering::Release);
         let report = prober.join().unwrap();
 
+        eprintln!(
+            "fd_budget_low_nofile summary: connected_clients={} peak_open_fds={}/{} max_fd_in_use={}/{} rejected_total={} health_probes={}",
+            clients.len(),
+            report.max_open_fds,
+            SERVER_NOFILE,
+            report.max_in_use,
+            SERVER_FD_BUDGET,
+            report.rejected_total,
+            report.probes,
+        );
+
+        assert!(
+            clients.len() >= SERVER_NOFILE,
+            "expected at least {SERVER_NOFILE} clients to connect so the flood exceeds RLIMIT_NOFILE, got {}",
+            clients.len()
+        );
         assert!(report.probes > 0);
         assert!(
             report.failures.is_empty(),
@@ -263,8 +279,8 @@ mod linux {
             report.max_open_fds
         );
 
-        // Once the clients go away, a write still reaches the WAL and segments: the engine kept
-        // its descriptors throughout.
+        // Once the clients go away, both the main HTTP port's `/health` and a write to the WAL
+        // and segments succeed: the engine kept its descriptors throughout.
         drop(clients);
         let body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0000000000000000000000000000f00d","spanId":"000000000000f00d","name":"after-flood","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000001000000"}]}]}]}"#;
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -280,6 +296,10 @@ mod linux {
             thread::sleep(Duration::from_millis(250));
         }
         assert!(
+            matches!(request(&addr, "GET", "/health", ""), Some((200, _))),
+            "main HTTP listener /health must answer 200 after the flood clears"
+        );
+        assert!(
             matches!(request(&health, "GET", "/readyz", ""), Some((200, _))),
             "the server must stay ready"
         );
@@ -290,4 +310,80 @@ mod linux {
             "the server ran out of descriptors:\n{log_text}"
         );
     }
+}
+
+/// Spawning the CLI binary with malformed or zero HTTP admission flags must exit non-zero with
+/// an explicit validation message instead of silently falling back to auto-sized defaults.
+#[test]
+fn malformed_http_admission_flags_exit_nonzero() {
+    let base = std::env::temp_dir().join(format!(
+        "trajectdb_bad_admission_flags_{}",
+        trajectdb::SpanId::new_random().to_hex()
+    ));
+    let data_dir = base.join("data");
+    let store_dir = base.join("store");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let data_str = data_dir.to_str().unwrap().to_string();
+    let store_str = store_dir.to_str().unwrap().to_string();
+
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["serve", "--data", &data_str, "--http-max-queue", "2k"],
+            "invalid --http-max-queue '2k'",
+        ),
+        (
+            &["serve", "--data", &data_str, "--http-max-queue", "0"],
+            "invalid --http-max-queue '0'",
+        ),
+        (
+            &[
+                "serve",
+                "--data",
+                &data_str,
+                "--http-max-connections",
+                "not-a-number",
+            ],
+            "invalid --http-max-connections 'not-a-number'",
+        ),
+        (
+            &[
+                "serve",
+                "--data",
+                &data_str,
+                "--http-max-pending-per-ip",
+                "-1",
+            ],
+            "invalid --http-max-pending-per-ip '-1'",
+        ),
+        (
+            &[
+                "reader",
+                "--object-store-dir",
+                &store_str,
+                "--http-max-queue",
+                "0",
+            ],
+            "invalid --http-max-queue '0'",
+        ),
+    ];
+
+    for (args, expected_err) in cases {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+            .args(*args)
+            .output()
+            .expect("spawn trajectdb binary");
+        assert!(
+            !out.status.success(),
+            "args {args:?} unexpectedly exited with {}",
+            out.status
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "args {args:?}: expected stderr to contain {expected_err:?}, got:\n{stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }

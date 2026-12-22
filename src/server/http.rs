@@ -642,25 +642,118 @@ fn detect_host_memory_bytes() -> u64 {
 
 /// Parse a cgroup memory limit file: v2 `memory.max` (`max` means no limit) or v1
 /// `memory.limit_in_bytes`. `None` for no limit, `0` or an unparsable value.
+#[cfg(any(target_os = "linux", test))]
 fn parse_cgroup_memory_limit(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().filter(|&bytes| bytes > 0)
 }
 
-/// The container memory limit from cgroup v2 `memory.max`, else cgroup v1
-/// `memory.limit_in_bytes` (Linux only; `None` elsewhere or when unlimited).
-fn detect_cgroup_memory_limit() -> Option<u64> {
-    let paths: &[&str] = if cfg!(target_os = "linux") {
-        &[
-            "/sys/fs/cgroup/memory.max",
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        ]
-    } else {
-        &[]
+/// Extract relative cgroup paths for unified cgroup v2 (`0::/path`) and cgroup v1 `memory`
+/// controller (`N:...,memory,...:/path`) from `/proc/self/cgroup` content.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_self_cgroup(text: &str) -> (Option<String>, Option<String>) {
+    let mut v2_rel: Option<String> = None;
+    let mut v1_mem_rel: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(hierarchy), Some(controllers), Some(raw_path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let rel = raw_path.trim().trim_start_matches('/').to_string();
+        if hierarchy == "0" && controllers.is_empty() {
+            v2_rel = Some(rel);
+        } else if controllers.split(',').any(|c| c == "memory") {
+            v1_mem_rel = Some(rel);
+        }
+    }
+    (v2_rel, v1_mem_rel)
+}
+
+/// Join only normal path components of `rel` onto `root`, rejecting `..` or absolute escapes.
+#[cfg(any(target_os = "linux", test))]
+fn safe_join_cgroup_rel(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    let mut out = root.to_path_buf();
+    for comp in std::path::Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Walk a cgroup directory hierarchy from `root/<rel>` up to `root`, reading `file_name` at each
+/// level and returning the tightest (minimum) positive byte limit found.
+#[cfg(any(target_os = "linux", test))]
+fn collect_cgroup_hierarchy_min_limit(
+    root: &std::path::Path,
+    rel_path: Option<&str>,
+    file_name: &str,
+) -> Option<u64> {
+    let mut min_limit: Option<u64> = None;
+    let mut check_dir = |dir: &std::path::Path| {
+        if let Ok(text) = std::fs::read_to_string(dir.join(file_name))
+            && let Some(bytes) = parse_cgroup_memory_limit(&text)
+        {
+            min_limit = Some(min_limit.map_or(bytes, |prev| prev.min(bytes)));
+        }
     };
-    paths
-        .iter()
-        .find_map(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| parse_cgroup_memory_limit(&text))
+    check_dir(root);
+    if let Some(rel) = rel_path.filter(|r| !r.is_empty())
+        && let Some(mut cur) = safe_join_cgroup_rel(root, rel)
+    {
+        while cur.starts_with(root) && cur != root {
+            check_dir(&cur);
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    min_limit
+}
+
+/// Resolve the tightest effective container memory limit from cgroup v2 (`memory.max`) and
+/// cgroup v1 (`memory.limit_in_bytes`) trees, walking nested cgroup hierarchies reported by
+/// `/proc/self/cgroup` so hybrid hosts and non-cgroup-namespaced pods still honor their cap.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_memory_limit_from_roots(
+    v2_root: &std::path::Path,
+    v1_mem_root: &std::path::Path,
+    proc_cgroup_text: Option<&str>,
+) -> Option<u64> {
+    let (v2_rel, v1_rel) = proc_cgroup_text
+        .map(parse_proc_self_cgroup)
+        .unwrap_or((None, None));
+    let v2 = collect_cgroup_hierarchy_min_limit(v2_root, v2_rel.as_deref(), "memory.max");
+    let v1 =
+        collect_cgroup_hierarchy_min_limit(v1_mem_root, v1_rel.as_deref(), "memory.limit_in_bytes");
+    match (v2, v1) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// The container memory limit from cgroup v2 `memory.max` and cgroup v1
+/// `memory.limit_in_bytes`, walking `/proc/self/cgroup` ancestors (Linux only; `None` elsewhere
+/// or when unlimited).
+fn detect_cgroup_memory_limit() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
+        cgroup_memory_limit_from_roots(
+            std::path::Path::new("/sys/fs/cgroup"),
+            std::path::Path::new("/sys/fs/cgroup/memory"),
+            proc_cgroup.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Memory the HTTP admission defaults are sized from: host `MemTotal`, or a quarter of the
@@ -683,7 +776,7 @@ const QUEUED_ITEM_BUFFER_BYTES: u64 = 16 * 1024;
 /// socket, with its budget permit, and a read buffer, so the queue depth is a descriptor and
 /// memory bound (queue wait time is bounded separately, by the admission deadlines). Below a
 /// limit of about 1,280 descriptors the serving share is the lower of the two descriptor bounds.
-/// Connections default to RAM / 64 KiB clamped to `4096..=65536`, capped at 3/4 of the open-file
+/// Connections default to RAM / 64 KiB clamped to `64..=65536`, capped at 3/4 of the open-file
 /// limit, so the rest of the descriptors stay free for files, the WAL and the other listeners.
 /// Overrides are raised to at least `16` / `64`.
 fn http_admission_limits(
@@ -694,7 +787,7 @@ fn http_admission_limits(
 ) -> (usize, usize) {
     let fd_cap = nofile_limit.saturating_mul(3) / 4;
     let (fd_serving_share, _) = super::FdBudget::shares_for(nofile_limit);
-    let mem_conns = (mem_bytes / (64 * 1024)).clamp(4_096, 65_536) as usize;
+    let mem_conns = (mem_bytes / (64 * 1024)).clamp(64, 65_536) as usize;
     let mem_queue_cap =
         usize::try_from(mem_bytes / QUEUED_ITEM_BUFFER_BYTES).unwrap_or(usize::MAX);
     let default_queue = ((mem_bytes / (128 * 1024)).clamp(4_096, 32_768) as usize)
@@ -7541,6 +7634,170 @@ mod http_admission_limit_tests {
         req.headers.remove(OVERLOAD_AWARE_HEADER);
         conn.note_request(&req);
         assert!(!conn.overload_aware);
+    }
+
+    /// Hybrid cgroup v1+v2 hosts (where root v2 `memory.max` is `"max"`) and nested cgroup
+    /// hierarchies reported via `/proc/self/cgroup` resolve to the tightest effective byte limit.
+    #[test]
+    fn cgroup_memory_limit_handles_hybrid_and_nested_hierarchies() {
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_cgroup_test_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let v2_root = base.join("v2");
+        let v1_root = base.join("v1");
+        let pod_slice = v2_root.join("kubepods.slice/pod1");
+        let ctr_dir = pod_slice.join("ctr1");
+        let v1_docker = v1_root.join("docker/abc123");
+        std::fs::create_dir_all(&ctr_dir).unwrap();
+        std::fs::create_dir_all(&v1_docker).unwrap();
+
+        // 1. Hybrid host: v2 root says "max", v1 root holds 1 GiB. Must not short-circuit on "max".
+        std::fs::write(v2_root.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v1_root.join("memory.limit_in_bytes"), format!("{GIB}\n")).unwrap();
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some("0::/\n4:memory:/\n")),
+            Some(GIB)
+        );
+
+        // 2. Nested v2 hierarchy: leaf is "max", parent slice has 512 MiB, v1 is unlimited.
+        std::fs::write(v1_root.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+        std::fs::write(pod_slice.join("memory.max"), format!("{}\n", GIB / 2)).unwrap();
+        std::fs::write(ctr_dir.join("memory.max"), "max\n").unwrap();
+        let proc_v2 = "0::/kubepods.slice/pod1/ctr1\n";
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some(proc_v2)),
+            Some(GIB / 2)
+        );
+
+        // 3. Nested v2 leaf (2 GiB) looser than parent slice (512 MiB): tightest limit wins.
+        std::fs::write(ctr_dir.join("memory.max"), format!("{}\n", 2 * GIB)).unwrap();
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some(proc_v2)),
+            Some(GIB / 2)
+        );
+
+        // 4. Nested v2 leaf tighter (256 MiB) than parent slice (512 MiB): leaf wins.
+        std::fs::write(ctr_dir.join("memory.max"), format!("{}\n", GIB / 4)).unwrap();
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some(proc_v2)),
+            Some(GIB / 4)
+        );
+
+        // 5. Nested v1 memory controller (co-mounted with cpu) with 384 MiB limit.
+        let v1_limit = 384 * 1024 * 1024;
+        std::fs::write(v1_docker.join("memory.limit_in_bytes"), format!("{v1_limit}\n")).unwrap();
+        let proc_v1 = "0::/\n8:cpu,memory:/docker/abc123\n";
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some(proc_v1)),
+            Some(v1_limit)
+        );
+
+        // 6. Path traversal components in `/proc/self/cgroup` are safely rejected.
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some("0::/../../etc\n")),
+            Some(9_223_372_036_854_771_712)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Sub-1-GiB containers scale default `max_connections` down below 4,096 so parked read
+    /// buffers stay within a small fraction of the container's memory limit, and very low
+    /// open-file limits still cap `max_connections` below 3/4 of `RLIMIT_NOFILE`.
+    #[test]
+    fn sub_1gib_cgroup_and_low_nofile_scale_default_connections() {
+        for (cgroup_mib, expected_conns) in [(512u64, 2_048usize), (256, 1_024), (128, 512)] {
+            let cgroup_bytes = cgroup_mib * 1024 * 1024;
+            let budget = admission_memory_budget(64 * GIB, Some(cgroup_bytes));
+            assert_eq!(budget, cgroup_bytes / 4);
+            let (_, conns) = http_admission_limits(budget, 65_536, None, None);
+            assert_eq!(conns, expected_conns, "cgroup {cgroup_mib} MiB");
+            assert!(
+                (conns as u64) * 16 * 1024 <= budget / 4,
+                "parked read buffers must stay within 1/4 of the admission memory budget"
+            );
+        }
+        // Very low RLIMIT_NOFILE caps connections strictly below the process descriptor limit.
+        assert_eq!(http_admission_limits(4 * GIB, 64, None, None).1, 48);
+    }
+
+    /// While draining, both readiness reactor loops (`epoll` and `poll`) drop idle keep-alive
+    /// sockets immediately and still expire zero-byte new sockets once their deadline passes,
+    /// releasing their reactor slots and descriptor permits.
+    #[cfg(unix)]
+    #[test]
+    fn reactor_drain_drops_keepalive_and_still_expires_new_connections() {
+        for use_poll_fallback in [false, true] {
+            let budget: &'static crate::server::FdBudget =
+                Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+            let (mux, wake_rx) = KeepAliveMux::new(64).unwrap();
+            let queue = Arc::new(WorkQueue::new(16));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let draining = Arc::new(AtomicBool::new(false));
+            let reactor = {
+                let (m, q, s, d) = (mux.clone(), queue.clone(), shutdown.clone(), draining.clone());
+                thread::spawn(move || {
+                    if use_poll_fallback {
+                        run_keepalive_mux_poll(m, wake_rx, q, None, s, d);
+                    } else {
+                        run_keepalive_mux(m, wake_rx, q, None, s, d);
+                    }
+                })
+            };
+
+            let mut pairs = socket_pairs(2);
+            let (ka_client, ka_server) = pairs.pop().unwrap();
+            let (new_client, new_server) = pairs.pop().unwrap();
+
+            let mut ka = keepalive_conn(ka_server);
+            ka.fd_permit = Some(budget.try_acquire().expect("ka descriptor permit"));
+            mux.park(ka);
+
+            assert!(mux.try_reserve());
+            mux.inbox.lock().unwrap().push_back(MuxEntry {
+                conn: MuxConn::New {
+                    stream: new_server,
+                    peer_ip: "127.0.0.1".into(),
+                    fd_permit: Some(budget.try_acquire().expect("new descriptor permit")),
+                },
+                parked_at: Instant::now(),
+                deadline: Duration::from_millis(150),
+                _ip_slot: None,
+            });
+            mux.wake();
+            assert_eq!(budget.in_use(), 2);
+
+            // Start draining: idle keep-alive closes promptly, while the zero-byte new socket
+            // must also be swept once its deadline passes during drain.
+            draining.store(true, Ordering::SeqCst);
+            mux.wake();
+
+            assert!(
+                read_until_closed(&ka_client).is_empty(),
+                "idle keep-alive socket must close immediately when draining starts (poll={use_poll_fallback})"
+            );
+            assert!(
+                read_until_closed(&new_client).is_empty(),
+                "zero-byte new socket must expire even while draining (poll={use_poll_fallback})"
+            );
+
+            let start = Instant::now();
+            while budget.in_use() != 0 || mux.tracked_count.load(Ordering::Acquire) != 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "expired sockets kept permits/slots while draining (poll={use_poll_fallback}, in_use={}, tracked={})",
+                    budget.in_use(),
+                    mux.tracked_count.load(Ordering::Acquire),
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(queue.is_empty());
+
+            shutdown.store(true, Ordering::Release);
+            mux.wake();
+            reactor.join().unwrap();
+        }
     }
 }
 

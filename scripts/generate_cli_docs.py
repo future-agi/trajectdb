@@ -79,7 +79,7 @@ DEFAULTS = {
     "auto-split-max-spans": "50,000,000 spans when enabled",
     "wan-max-retained-bytes": "1,073,741,824 bytes per peer (0 = no cap)",
     "http-max-queue": "RAM / 128 KiB, clamped to 4,096–32,768, at most 3/4 of the open-file limit, the serving share of the connection descriptor budget and RAM / 16 KiB (RAM is host memory, or a quarter of a lower cgroup memory limit)",
-    "http-max-connections": "RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit)",
+    "http-max-connections": "RAM / 64 KiB, clamped to 64–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit)",
     "http-max-pending-per-ip": "0 (no cap). Applies on Unix only; other targets accept it and apply no cap",
 }
 OVERRIDES = {

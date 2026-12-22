@@ -141,7 +141,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--grpc-bind` | value | `TRAJECTDB_GRPC_BIND` | Unset |
 | `--health-bind` | value | `TRAJECTDB_HEALTH_BIND` | Unset |
 | `--help` | switch | — | Off |
-| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 64–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--http-max-pending-per-ip` | value | `TRAJECTDB_HTTP_MAX_PENDING_PER_IP` | 0 (no cap). Applies on Unix only; other targets accept it and apply no cap |
 | `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768, at most 3/4 of the open-file limit, the serving share of the connection descriptor budget and RAM / 16 KiB (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--iceberg-refresh-interval-secs` | value | `TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS` | Unset (scheduled refresh off) |
@@ -265,7 +265,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--gcs-use-gcloud-auth` | switch | `GCS_USE_GCLOUD_AUTH` | Off |
 | `--health-bind` | value | `TRAJECTDB_HEALTH_BIND` | Unset |
 | `--help` | switch | — | Off |
-| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 64–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--http-max-pending-per-ip` | value | `TRAJECTDB_HTTP_MAX_PENDING_PER_IP` | 0 (no cap). Applies on Unix only; other targets accept it and apply no cap |
 | `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768, at most 3/4 of the open-file limit, the serving share of the connection descriptor budget and RAM / 16 KiB (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
