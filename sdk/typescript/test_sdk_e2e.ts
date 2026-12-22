@@ -5,10 +5,12 @@ import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { TrajectClient, newTraceId } from "./trajectdb.ts";
+import { TrajectClient, newTraceId, openEmbedded, stringifyJsonLossless } from "./trajectdb.ts";
+import { TrajectClient as DistTrajectClient } from "./dist/trajectdb.js";
 // Synchronous and evaluated first: it swaps TMPDIR while it runs (TRA-303).
 import "./test_embedded_limits.ts";
 import "../../tests/embedded_bundle.mts";
+import { runRetryAndBatchSafetyTests } from "./test_retry_and_batch_safety.ts";
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -186,9 +188,159 @@ async function main(): Promise<void> {
     assert.equal(pqBuf.subarray(pqBuf.length - 4).toString("ascii"), "PAR1", "Parquet footer PAR1 missing");
 
     const mcpRes = await client.mcpCall("trajectdb_mcp_tool_analytics", { min_calls: 1, limit: 10 });
-    assert.ok(JSON.stringify(mcpRes).includes("postgres/query"), "MCP tool analytics missed postgres/query");
+    assert.ok(stringifyJsonLossless(mcpRes).includes("postgres/query"), "MCP tool analytics missed postgres/query");
 
     await checkLostReplyRetry(port, client);
+    await runRetryAndBatchSafetyTests();
+
+    // Exact 64-bit integer write, read, and re-filter round-trip (ns timestamps + Int64/UInt64 extremes)
+    const exactNs = 1766000000123456789n;
+    const aboveSafe = 9007199254740993n;
+    const i64Min = -9223372036854775808n;
+    const i64Max = 9223372036854775807n;
+    const nsTrace = newTraceId();
+    await client.ingestSpan({
+      trace_id: nsTrace,
+      name: "exact_ns_span",
+      kind: "TOOL",
+      start_ns: exactNs,
+      end_ns: exactNs + 50n,
+    });
+    const spanRead = await client.query(
+      `SELECT start_ns, end_ns FROM spans WHERE trace_id = '${nsTrace}'`
+    );
+    assert.equal(spanRead.rows.length, 1);
+    assert.equal(spanRead.rows[0].start_ns, exactNs);
+    assert.equal(spanRead.rows[0].end_ns, exactNs + 50n);
+    const spanRefilter = await client.query(
+      `SELECT start_ns FROM spans WHERE trace_id = '${nsTrace}' AND start_ns = ${spanRead.rows[0].start_ns}`
+    );
+    assert.equal(spanRefilter.rows.length, 1);
+    assert.equal(spanRefilter.rows[0].start_ns, exactNs);
+
+    await client.query(
+      "CREATE TABLE ts_int64_exact (id UInt64, s Int64, u UInt64) ENGINE = MergeTree ORDER BY id"
+    );
+    await client.query(
+      `INSERT INTO ts_int64_exact VALUES ` +
+        `(1, ${exactNs}, ${aboveSafe}), ` +
+        `(2, ${i64Min}, ${i64Max}), ` +
+        `(3, ${i64Max}, ${exactNs})`
+    );
+    const int64Rows = await client.query("SELECT id, s, u FROM ts_int64_exact ORDER BY id");
+    assert.deepEqual(int64Rows.rows, [
+      { id: 1, s: exactNs, u: aboveSafe },
+      { id: 2, s: i64Min, u: i64Max },
+      { id: 3, s: i64Max, u: exactNs },
+    ]);
+    for (const row of int64Rows.rows) {
+      const refiltered = await client.query(
+        `SELECT id, s, u FROM ts_int64_exact WHERE s = ${row.s} AND u = ${row.u}`
+      );
+      assert.deepEqual(refiltered.rows, [row]);
+    }
+
+    // Live-server UInt64 spatial 4D ingest/query round-trip above i64::MAX (src and dist)
+    const distClient = new DistTrajectClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      maxRetries: 2,
+    }) as unknown as TrajectClient;
+    try {
+      for (const c of [client, distClient]) {
+        const spatialIngest = await c.ingestSpatial4d([
+          {
+            record_id: "18446744073709551615",
+            timestamp_ns: "1766000000123456789",
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+          },
+          {
+            record_id: 18446744073709551615n,
+            timestamp_ns: 1766000000123456789n,
+            x: 1.5,
+            y: 2.5,
+            z: 3.5,
+          },
+          {
+            record_id: "+5",
+            timestamp_ns: "+1766000000123456789",
+            x: 2.0,
+            y: 3.0,
+            z: 4.0,
+          },
+        ]);
+        assert.equal(spatialIngest.ingested, 3);
+
+        const spatialStr = await c.querySpatial4d({
+          min_xyz: [0, 0, 0],
+          max_xyz: [5, 5, 5],
+          t_start_ns: "+0",
+          t_end_ns: "18446744073709551615",
+        });
+        assert.ok(Number(spatialStr.count) >= 3, `expected >= 3 spatial hits, got: ${stringifyJsonLossless(spatialStr)}`);
+
+        const spatialBig = await c.querySpatial4d({
+          min_xyz: [0, 0, 0],
+          max_xyz: [5, 5, 5],
+          t_start_ns: 0n,
+          t_end_ns: 18446744073709551615n,
+        });
+        assert.ok(Number(spatialBig.count) >= 3, `expected >= 3 spatial hits, got: ${stringifyJsonLossless(spatialBig)}`);
+      }
+    } finally {
+      distClient.close();
+    }
+
+    // Embedded vs HTTP row-shape parity (:memory: and directory): scalars, GROUP BY, repeated labels
+    const embDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb_ts_emb_parity_"));
+    try {
+      for (const target of [":memory:", embDir]) {
+        const emb = openEmbedded(target, { binaryPath: binPath });
+        try {
+          emb.ingestSpans([
+            {
+              trace_id: newTraceId(),
+              name: "compat_emb_num",
+              start_ns: Date.now() * 1_000_000,
+            },
+          ]);
+          emb.query("CREATE TABLE p01 (id Int64, x Int64, y Int64) ENGINE = MergeTree ORDER BY id");
+          emb.query("INSERT INTO p01 VALUES (1,100,200),(2,300,400)");
+          const httpScalar = await client.query("SELECT 1 AS n");
+          const embScalar = emb.query("SELECT 1 AS n");
+          assert.deepEqual(httpScalar.rows, [{ n: 1 }]);
+          assert.deepEqual(embScalar.rows, [[1]]);
+
+          const httpGroup = await client.query(
+            "SELECT x, COUNT(*) AS cnt FROM p01 GROUP BY x ORDER BY x"
+          );
+          const embGroup = emb.query(
+            "SELECT x, COUNT(*) AS cnt FROM p01 GROUP BY x ORDER BY x"
+          );
+          assert.deepEqual(httpGroup.rows, [
+            { x: 100, cnt: 1 },
+            { x: 300, cnt: 1 },
+          ]);
+          assert.deepEqual(embGroup.rows, [
+            [100, 1],
+            [300, 1],
+          ]);
+
+          const httpDup = await client.query<unknown[]>(
+            "SELECT x AS dup, y AS dup FROM p01 ORDER BY id"
+          );
+          const embDup = emb.query<unknown[]>(
+            "SELECT x AS dup, y AS dup FROM p01 ORDER BY id"
+          );
+          assert.deepEqual(embDup.rows, httpDup.rows);
+        } finally {
+          emb.close();
+        }
+      }
+    } finally {
+      fs.rmSync(embDir, { recursive: true, force: true });
+    }
 
     console.log("TypeScript E2E SDK v0.3 test PASSED!");
   } finally {
