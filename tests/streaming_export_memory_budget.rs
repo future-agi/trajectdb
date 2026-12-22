@@ -944,9 +944,18 @@ fn rls_custom_table_predecode_and_budget_do_not_leak_other_tenant_rows() {
 
     let assert_no_hidden_counts = |ctx: &str, hdrs: &BTreeMap<String, String>, body: &[u8]| {
         let body_s = String::from_utf8_lossy(body);
+        // Strip the nondeterministic wall-clock `elapsed_ms` float before substring checks so
+        // IEEE-754 decimal digits (e.g. `0.13845200000000002`) cannot falsely match `"20000"`.
+        let check_body = match json::parse(&body_s) {
+            Ok(JsonValue::Object(mut obj)) => {
+                obj.remove("elapsed_ms");
+                JsonValue::Object(obj).to_canonical_string()
+            }
+            _ => body_s.into_owned(),
+        };
         assert!(
-            !body_s.contains("20010") && !body_s.contains("20000"),
-            "{ctx}: response body leaked hidden row count: {body_s}"
+            !check_body.contains("20010") && !check_body.contains("20000"),
+            "{ctx}: response body leaked hidden row count: {check_body}"
         );
         for (k, v) in hdrs {
             assert!(
