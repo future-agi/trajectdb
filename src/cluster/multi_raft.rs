@@ -6277,7 +6277,7 @@ fn is_idempotent_ddl_replay_applied_stmt(
             matches!(err, DbError::NotFound(_))
                 && db.custom_tables().sql_table_name(&name).is_none()
                 && db.inner.read().is_ok_and(|guard| {
-                    matches!(guard.eval_lsm.get_user_table(&name.to_ascii_lowercase()), Ok(None))
+                    matches!(guard.eval_lsm.user_table_exists(&name.to_ascii_lowercase()), Ok(false))
                 })
         }
         Statement::DropDictionary { name, .. } => {
@@ -11494,7 +11494,7 @@ impl ShardRaftGroup {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             Ok(guard.eval_lsm.get_materialized_view(&low)?.is_some()
-                || guard.eval_lsm.get_user_table(&low)?.is_some())
+                || guard.eval_lsm.user_table_exists(&low)?)
         };
 
         match stmt {
@@ -48618,6 +48618,106 @@ mod routed_replication_tests {
             n.stop();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_does_not_fire_alerts_for_empty_column_rls_spans() -> Result<()> {
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
+        };
+
+        let mk_rule = |name: &str, tenant: &str| {
+            AlertRule::new(
+                name,
+                tenant,
+                "latency_ms",
+                AlertCondition::CusumDrift {
+                    target_mean: 10.0,
+                    slack_k: 0.0,
+                    threshold_h: 5.0,
+                    reset_on_fire: false,
+                },
+                AlertSeverity::Warning,
+                0,
+                AlertSinkConfig::SseBroadcast,
+            )
+        };
+
+        for streamed in [false, true] {
+            let dir = temp_dir(if streamed {
+                "snap_stream_no_alert"
+            } else {
+                "snap_single_no_alert"
+            });
+            let tid = TraceId::new_random();
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "snap_stored_row".into(),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            // Stored snapshot rows have no persisted __trajectdb_rls_scope and no transient override.
+            let span_json = sp.to_internal_json().to_canonical_string();
+
+            let tag = if streamed {
+                SNAPSHOT_STREAM_CHUNK_TAG
+            } else {
+                SNAPSHOT_FORMAT_TAG
+            };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[{span_json}]}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 2,
+                data,
+            };
+
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y")] {
+                db.streaming_alerts
+                    .create_rule(mk_rule(rname, tenant), true)?;
+            }
+            let cfg = ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                Arc::clone(&db),
+            );
+            let follower = ShardRaftGroup::open(cfg)?;
+            let resp = follower.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(
+                resp.success,
+                "streamed={streamed}: snapshot install must succeed"
+            );
+
+            let stored = db.get_trace_spans(&tid)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].rls_tenant_scope(), None);
+            assert!(
+                db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+                "streamed={streamed}: snapshot install must not fire tenant B alerts"
+            );
+            assert!(
+                db.streaming_alerts.alert_history(Some("Y"), 0, 10).is_empty(),
+                "streamed={streamed}: snapshot install must not fire tenant Y alerts"
+            );
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
     }
 
     #[test]

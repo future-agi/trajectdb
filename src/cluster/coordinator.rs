@@ -13288,6 +13288,89 @@ fn describe_custom_table_schema(
     }
 }
 
+/// Resolves whether each `SUM_IF` / `SUM(...) FILTER (WHERE ...)` `SumOrZero` spec in `plan`
+/// targets a declared integer column or wide-integer expression so all-empty distributed results
+/// return `Int(0)` rather than `Float(0.0)`, matching single-node `eval_agg_expr` semantics
+/// while keeping `SUMORNULLIF` on shards so mixed empty/non-empty shards never coerce `Int` to `Float`.
+fn resolve_dremel_sum_or_zero_int_types(
+    state: &CoordinatorState,
+    sel: &crate::query::ast::SelectStmt,
+    fwd_hdrs: &[(String, String)],
+    plan: &mut DremelPlan,
+) {
+    let has_sum_or_zero = plan
+        .final_specs
+        .iter()
+        .chain(plan.having_aggs.iter().map(|(_, sp)| sp))
+        .any(|sp| matches!(sp, FinalColSpec::SumOrZero { val_expr: Some(_), .. }));
+    if !has_sum_or_zero {
+        return;
+    }
+
+    let mut table_refs: Vec<(String, Option<String>)> = Vec::new();
+    let mut push_table = |tref: &crate::query::ast::TableRef,
+                          raw: Option<&str>,
+                          alias: Option<&str>| {
+        let tbl_name = match tref {
+            crate::query::ast::TableRef::MaterializedView(n)
+            | crate::query::ast::TableRef::RollupView { name: n } => {
+                raw.unwrap_or(n.as_str()).to_string()
+            }
+            _ => return,
+        };
+        table_refs.push((tbl_name, alias.map(str::to_string)));
+    };
+    push_table(
+        &sel.from,
+        sel.from_raw_name.as_deref(),
+        sel.from_alias.as_deref(),
+    );
+    for j in &sel.joins {
+        push_table(&j.table, j.table_raw_name.as_deref(), j.alias.as_deref());
+    }
+
+    let mut col_types: HashMap<String, crate::storage::custom_tables::CustomColType> =
+        HashMap::new();
+    for (tbl, alias) in &table_refs {
+        if let Some(schema_cols) = describe_custom_table_schema(state, tbl, fwd_hdrs) {
+            let tbl_low = tbl.to_ascii_lowercase();
+            let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+            let alias_low = alias.as_deref().map(str::to_ascii_lowercase);
+            for (cname, ty_str) in schema_cols {
+                if let Ok(cty) = crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
+                {
+                    let clow = cname.to_ascii_lowercase();
+                    col_types.entry(clow.clone()).or_insert_with(|| cty.clone());
+                    col_types.insert(format!("{tbl_bare}.{clow}"), cty.clone());
+                    if let Some(ref al) = alias_low {
+                        col_types.insert(format!("{al}.{clow}"), cty);
+                    }
+                }
+            }
+        }
+    }
+    let col_types_opt = if col_types.is_empty() {
+        None
+    } else {
+        Some(&col_types)
+    };
+    for sp in plan
+        .final_specs
+        .iter_mut()
+        .chain(plan.having_aggs.iter_mut().map(|(_, sp)| sp))
+    {
+        if let FinalColSpec::SumOrZero {
+            val_expr: Some(expr),
+            int_zero,
+            ..
+        } = sp
+        {
+            *int_zero =
+                crate::query::executor::expr_is_declared_int_for_sum_if(expr, col_types_opt);
+        }
+    }
+}
+
 impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHouseHandler {
     fn authenticate(
         &self,
@@ -14463,7 +14546,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     // Rewrites AVG -> (SUM, COUNT), STDDEV/VAR -> Chan's (COUNT, SUM, VARPOP),
     // COUNT(DISTINCT) -> exact key union, UNIQ -> HLL_SKETCH, P25..P99/QUANTILE -> DDSKETCH,
     // COUNT_IF/SUM_IF/AVG_IF, post-aggregate CASE WHEN / arithmetic / scalar functions, and HAVING!
-    let dremel_plan = if shards.len() > 1
+    let mut dremel_plan = if shards.len() > 1
         && !colocated_trace_gb_topk
         && let Some(ref sel) = parsed_select
     {
@@ -14477,6 +14560,9 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     } else {
         None
     };
+    if let (Some(plan), Some(sel)) = (dremel_plan.as_mut(), parsed_select.as_ref()) {
+        resolve_dremel_sum_or_zero_int_types(state, sel, fwd_hdrs, plan);
+    }
 
     // Inject hidden trailing `ORDER BY` expressions when a non-grouped, non-DISTINCT multi-shard
     // query sorts by a column not present in its `SELECT` list so global Top-K merge is 100% exact!
@@ -24420,6 +24506,8 @@ enum FinalColSpec {
     SumOrZero {
         name: String,
         map_idx: usize,
+        val_expr: Option<crate::query::ast::Expr>,
+        int_zero: bool,
     },
     SumDistinct {
         name: String,
@@ -26297,6 +26385,8 @@ fn register_dremel_leaf_agg(
                         FinalColSpec::SumOrZero {
                             name: col_name,
                             map_idx,
+                            val_expr: None,
+                            int_zero: false,
                         }
                     } else {
                         FinalColSpec::Direct {
@@ -26374,6 +26464,8 @@ fn register_dremel_leaf_agg(
                     FinalColSpec::SumOrZero {
                         name: col_name,
                         map_idx,
+                        val_expr: None,
+                        int_zero: false,
                     }
                 } else {
                     FinalColSpec::Direct {
@@ -26917,7 +27009,7 @@ fn register_dremel_leaf_agg(
                     "SUM" => format!("sum:{}", canonical_expr_key(args.first()?)?),
                     "SUM_IF" | "SUMIF" if args.len() == 2 => {
                         format!(
-                            "sumornullif:{}:{}",
+                            "sumif:{}:{}",
                             canonical_expr_key(&args[0])?,
                             canonical_expr_key(&args[1])?
                         )
@@ -26937,10 +27029,19 @@ fn register_dremel_leaf_agg(
                     map_kinds,
                     map_dedup,
                 );
-                let spec = if (is_sum_if_zero && args.len() == 2) || is_sum_kahan_if {
+                let spec = if is_sum_if_zero && args.len() == 2 {
                     FinalColSpec::SumOrZero {
                         name: col_name,
                         map_idx,
+                        val_expr: Some(args[0].clone()),
+                        int_zero: false,
+                    }
+                } else if is_sum_kahan_if {
+                    FinalColSpec::SumOrZero {
+                        name: col_name,
+                        map_idx,
+                        val_expr: None,
+                        int_zero: false,
                     }
                 } else {
                     FinalColSpec::Direct {
@@ -30780,17 +30881,28 @@ fn eval_final_spec_guarded(
             Some(DremelAcc::Hll(h)) => JsonValue::String(h.to_wire_b64()),
             _ => JsonValue::String(HllSketch::new().to_wire_b64()),
         },
-        FinalColSpec::SumOrZero { map_idx, .. } => match acc.get(*map_idx) {
-            Some(a) => {
-                let v = a.to_final_json();
-                if matches!(v, JsonValue::Null) {
-                    JsonValue::Float(0.0)
+        FinalColSpec::SumOrZero {
+            map_idx, int_zero, ..
+        } => {
+            let empty_zero = || {
+                if *int_zero {
+                    JsonValue::Int(0)
                 } else {
-                    v
+                    JsonValue::Float(0.0)
                 }
+            };
+            match acc.get(*map_idx) {
+                Some(a) => {
+                    let v = a.to_final_json();
+                    if matches!(v, JsonValue::Null) {
+                        empty_zero()
+                    } else {
+                        v
+                    }
+                }
+                None => empty_zero(),
             }
-            None => JsonValue::Float(0.0),
-        },
+        }
         FinalColSpec::SumDistinct { map_idx, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::ExactUniqValues { vals, .. }) => {
                 let mut int_sum: i128 = 0;
