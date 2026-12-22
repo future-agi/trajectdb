@@ -1648,6 +1648,19 @@ fn custom_table_mv_upgrade_rollback_reupgrade_no_double_count() {
 
 #[test]
 fn custom_table_mv_unmatched_batches_persist_cursor_on_flush_and_threshold() {
+    use trajectdb::storage::materialized_views::MaterializedViewCatalog;
+
+    let read_disk_watermark = |dir: &PathBuf| -> u64 {
+        // Load MV state files directly from disk WITHOUT running TrajectDb::open's startup
+        // reconcile loop, so this strictly observes what was durably persisted.
+        let cat = MaterializedViewCatalog::open_with_keyring_opts(dir, None, true).unwrap();
+        cat.custom_table_watermarks()
+            .into_iter()
+            .find(|(t, _)| t == "ct_sel")
+            .map(|(_, s)| s)
+            .unwrap_or(0)
+    };
+
     let dir = temp_dir("mv_unmatched_cursor_persist");
     {
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
@@ -1667,24 +1680,16 @@ fn custom_table_mv_unmatched_batches_persist_cursor_on_flush_and_threshold() {
             db.insert_custom_rows("ct_sel", vec![r]).unwrap();
         }
     }
-    // Reopen read-only and verify durable watermark already advanced past 64 on disk.
-    {
-        let mut ro_cfg = DbConfig::new(&dir);
-        ro_cfg.read_only = true;
-        let db = TrajectDb::open(ro_cfg).unwrap();
-        let wm = db
-            .mv_catalog()
-            .custom_table_watermarks()
-            .into_iter()
-            .find(|(t, _)| t == "ct_sel")
-            .map(|(_, s)| s)
-            .unwrap_or(0);
-        assert!(
-            wm >= 64,
-            "selective MV durable cursor must advance after threshold of non-matching batches, got {wm}"
-        );
-    }
-    // Insert 5 more non-matching batches and call flush(): durable cursor must reach exact max_seq.
+    // Directly verify on-disk MV checkpoint advanced at the 64-batch threshold (and did not
+    // magically include the 6 unpersisted tail batches).
+    let wm_after_threshold = read_disk_watermark(&dir);
+    assert!(
+        (64..70).contains(&wm_after_threshold),
+        "selective MV on-disk cursor must checkpoint at 64-batch threshold (expected 64..70, got {wm_after_threshold})"
+    );
+
+    // Insert 5 more non-matching batches WITHOUT flush(): on-disk cursor must stay below max_seq
+    // until flush() is called, proving the disk assertion is non-vacuous.
     let expected_max;
     {
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
@@ -1696,24 +1701,18 @@ fn custom_table_mv_unmatched_batches_persist_cursor_on_flush_and_threshold() {
             db.insert_custom_rows("ct_sel", vec![r]).unwrap();
         }
         expected_max = db.custom_tables().current_max_write_seq("ct_sel").unwrap();
+        let wm_before_flush = read_disk_watermark(&dir);
+        assert!(
+            wm_before_flush < expected_max,
+            "on-disk MV cursor should lag max_seq ({expected_max}) before flush(), got {wm_before_flush}"
+        );
         db.flush().unwrap();
     }
-    {
-        let mut ro_cfg = DbConfig::new(&dir);
-        ro_cfg.read_only = true;
-        let db = TrajectDb::open(ro_cfg).unwrap();
-        let wm = db
-            .mv_catalog()
-            .custom_table_watermarks()
-            .into_iter()
-            .find(|(t, _)| t == "ct_sel")
-            .map(|(_, s)| s)
-            .unwrap_or(0);
-        assert_eq!(
-            wm, expected_max,
-            "flush() must persist zero-match MV cursor to exact max_write_seq"
-        );
-    }
+    let wm_after_flush = read_disk_watermark(&dir);
+    assert_eq!(
+        wm_after_flush, expected_max,
+        "flush() must persist zero-match MV cursor to exact max_write_seq on disk"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1845,4 +1844,330 @@ fn custom_table_mv_real_sigkill_subprocess_durability() {
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn custom_table_mv_reconcile_streams_multi_tile_segment() {
+    // 40,000 rows span 2 CT_TILE_ROWS (32,768) tiles inside a single flushed TDE `.ctseg`,
+    // proving tile-by-tile chunk-bounded reconciliation recovers missed rows across tile
+    // boundaries and skips update ranges accurately.
+    let dir = temp_dir("mv_multi_tile_stream");
+    let mk_cfg = || {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(KeyRing::new(1, [0x33u8; 32]));
+        cfg
+    };
+    let saved_mv_bin;
+    {
+        let db = TrajectDb::open(mk_cfg()).unwrap();
+        db.query(
+            "CREATE TABLE ct_tile (id Int64, k String, payload String, v Int64) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_tile ENGINE = AggregatingMergeTree ORDER BY k AS \
+             SELECT k, sumState(v) AS s, countState() AS c FROM ct_tile GROUP BY k",
+        )
+        .unwrap();
+        // Batch 1: 1,000 rows committed to both table and MV, then checkpoint MV.
+        let b1: Vec<BTreeMap<String, JsonValue>> = (0..1_000i64)
+            .map(|i| {
+                let mut m = BTreeMap::new();
+                m.insert("id".into(), JsonValue::Int(i));
+                m.insert("k".into(), JsonValue::String(format!("g{}", i % 4)));
+                m.insert("payload".into(), JsonValue::String(format!("p-{i:06}")));
+                m.insert("v".into(), JsonValue::Int(1));
+                m
+            })
+            .collect();
+        db.insert_custom_rows("ct_tile", b1).unwrap();
+        db.flush().unwrap();
+        saved_mv_bin = fs::read(dir.join("mv_states").join("mv_tile.bin")).unwrap();
+
+        // Batch 2: 39,000 more rows (total 40,000 > CT_TILE_ROWS = 32,768) flushed into a single
+        // compacted multi-tile `.ctseg` segment.
+        let b2: Vec<BTreeMap<String, JsonValue>> = (1_000..40_000i64)
+            .map(|i| {
+                let mut m = BTreeMap::new();
+                m.insert("id".into(), JsonValue::Int(i));
+                m.insert("k".into(), JsonValue::String(format!("g{}", i % 4)));
+                m.insert("payload".into(), JsonValue::String(format!("p-{i:06}")));
+                m.insert("v".into(), JsonValue::Int(1));
+                m
+            })
+            .collect();
+        db.insert_custom_rows("ct_tile", b2).unwrap();
+        db.flush().unwrap();
+        db.custom_tables().compact_table("ct_tile").unwrap();
+    }
+    // Roll MV state back to after Batch 1 (simulating crash where 39,000 rows across 2 tiles
+    // were flushed to `.ctseg` before MV persisted them).
+    fs::write(dir.join("mv_states").join("mv_tile.bin"), &saved_mv_bin).unwrap();
+    let _ = fs::remove_file(dir.join("mv_states").join("mv_tile.wal"));
+
+    let db = TrajectDb::open(mk_cfg()).unwrap();
+    let mv_res = db
+        .query("SELECT k, sumMerge(s), countMerge(c) FROM mv_tile GROUP BY k ORDER BY k")
+        .unwrap();
+    assert_eq!(mv_res.rows.len(), 4);
+    for row in &mv_res.rows {
+        assert_eq!(row[1].as_f64(), Some(10_000.0));
+        assert_eq!(row[2].as_i64(), Some(10_000));
+    }
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_table_mv_rollback_update_reupgrade_no_inflation() {
+    // Simulates: upgrade to this build -> flush table & MV -> roll back to older build that runs
+    // `ALTER TABLE ... UPDATE` (writing higher write_seq rows and rewriting `manifest.json`
+    // WITHOUT `update_seq_tracking` / `update_seq_ranges`, and writing no MV delta) -> re-upgrade.
+    // Re-upgrade must NOT replay the untracked older-build rewrite rows into the MV, while new
+    // post-reupgrade inserts still reconcile normally.
+    let dir = temp_dir("mv_rollback_update_reupgrade");
+    let saved_mv_bin;
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE ct_rbu (k String, v Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_rbu ENGINE = AggregatingMergeTree ORDER BY k AS \
+             SELECT k, sumState(v) AS s, countState() AS c FROM ct_rbu GROUP BY k",
+        )
+        .unwrap();
+        let rows: Vec<BTreeMap<String, JsonValue>> = (1..=4i64)
+            .map(|v| {
+                let mut m = BTreeMap::new();
+                m.insert("k".into(), JsonValue::String("a".into()));
+                m.insert("v".into(), JsonValue::Int(v));
+                m
+            })
+            .collect();
+        db.insert_custom_rows("ct_rbu", rows).unwrap();
+        db.flush().unwrap();
+        saved_mv_bin = fs::read(dir.join("mv_states").join("mv_rbu.bin")).unwrap();
+
+        // Perform an in-place UPDATE (allocates higher write_seq values and rewrites manifest).
+        db.query("ALTER TABLE ct_rbu UPDATE v = 99 WHERE k = 'a'")
+            .unwrap();
+    }
+    // Restore MV to pre-UPDATE state (older build wrote no MV delta on UPDATE) and strip
+    // `update_seq_tracking` + `update_seq_ranges` from `manifest.json` to match an older build.
+    fs::write(dir.join("mv_states").join("mv_rbu.bin"), &saved_mv_bin).unwrap();
+    let _ = fs::remove_file(dir.join("mv_states").join("mv_rbu.wal"));
+    let manifest_path = dir
+        .join("custom_tables")
+        .join("ct_rbu")
+        .join("manifest.json");
+    let mraw = fs::read_to_string(&manifest_path).unwrap();
+    let mut mparsed = trajectdb::codec::json::parse(&mraw).unwrap();
+    if let JsonValue::Object(ref mut obj) = mparsed {
+        obj.remove("update_seq_tracking");
+        obj.remove("update_seq_ranges");
+    }
+    fs::write(&manifest_path, mparsed.to_canonical_string()).unwrap();
+
+    // Re-open on current build: MV must stay at original sum=10, count=4 (zero inflation!).
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let res = db
+            .query("SELECT k, sumMerge(s), countMerge(c) FROM mv_rbu GROUP BY k")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][1].as_f64(), Some(10.0));
+        assert_eq!(res.rows[0][2].as_i64(), Some(4));
+
+        // Manifest is now upgraded to track updates again, and new inserts still reconcile cleanly.
+        let mut r = BTreeMap::new();
+        r.insert("k".into(), JsonValue::String("a".into()));
+        r.insert("v".into(), JsonValue::Int(5));
+        db.insert_custom_rows("ct_rbu", vec![r]).unwrap();
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let res = db
+        .query("SELECT k, sumMerge(s), countMerge(c) FROM mv_rbu GROUP BY k")
+        .unwrap();
+    assert_eq!(res.rows[0][1].as_f64(), Some(15.0));
+    assert_eq!(res.rows[0][2].as_i64(), Some(5));
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_table_mv_http_idempotency_key_survives_restart_retry() {
+    use std::collections::HashMap;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let dir = temp_dir("mv_http_idem_restart");
+    let mk_sql_req = |key: &str, sql: &str| {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        headers.insert("idempotency-key".into(), key.into());
+        let mut body = BTreeMap::new();
+        body.insert("query".into(), JsonValue::String(sql.into()));
+        HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers,
+            body: JsonValue::Object(body).to_canonical_string().into_bytes(),
+        }
+    };
+    let mk_ch_req = |key: &str, payload: &str| {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".into(), "text/plain".into());
+        headers.insert("idempotency-key".into(), key.into());
+        HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20ct_idem%20FORMAT%20JSONEachRow".into(),
+            headers,
+            body: payload.as_bytes().to_vec(),
+        }
+    };
+
+    let sql_insert = "INSERT INTO ct_idem (k, v) VALUES ('a', 10), ('a', 20)";
+    let ch_payload = "{\"k\":\"a\",\"v\":30}\n{\"k\":\"a\",\"v\":40}\n";
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE ct_idem (k String, v Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_idem ENGINE = AggregatingMergeTree ORDER BY k AS \
+             SELECT k, sumState(v) AS s, countState() AS c FROM ct_idem GROUP BY k",
+        )
+        .unwrap();
+        let r1 = handle_request(&db, &mk_sql_req("idem-sql-1", sql_insert));
+        assert_eq!(r1.status, 200, "initial SQL INSERT failed: {}", r1.status);
+        let r2 = handle_request(&db, &mk_ch_req("idem-ch-1", ch_payload));
+        assert_eq!(r2.status, 200, "initial CH INSERT failed: {}", r2.status);
+    }
+
+    // Reopen fresh TrajectDb (empty in-memory HTTP receipt cache!) and retry both writes with
+    // the exact same Idempotency-Keys: neither base table nor MV may double-count.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let r1 = handle_request(&db, &mk_sql_req("idem-sql-1", sql_insert));
+        assert_eq!(r1.status, 200, "retried SQL INSERT failed: {}", r1.status);
+        let r2 = handle_request(&db, &mk_ch_req("idem-ch-1", ch_payload));
+        assert_eq!(r2.status, 200, "retried CH INSERT failed: {}", r2.status);
+
+        let base = db
+            .query("SELECT COUNT(*), SUM(v) FROM ct_idem")
+            .unwrap();
+        assert_eq!(base.rows[0][0].as_i64(), Some(4));
+        assert_eq!(base.rows[0][1].as_f64().or_else(|| base.rows[0][1].as_i64().map(|n| n as f64)), Some(100.0));
+        let mv = db
+            .query("SELECT countMerge(c), sumMerge(s) FROM mv_idem")
+            .unwrap();
+        assert_eq!(mv.rows[0][0].as_i64(), Some(4));
+        assert_eq!(mv.rows[0][1].as_f64().or_else(|| mv.rows[0][1].as_i64().map(|n| n as f64)), Some(100.0));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_table_mv_http_sql_idempotency_key_survives_sigkill_retry() {
+    use std::collections::HashMap;
+    use std::process::Command;
+    use std::time::Duration;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let mk_sql_req = |batch: i64| {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        headers.insert("idempotency-key".into(), format!("sigkill-idem-{batch}"));
+        let mut body = BTreeMap::new();
+        body.insert(
+            "query".into(),
+            JsonValue::String("INSERT INTO ct_kill_idem (k, v) VALUES ('k0', 7)".into()),
+        );
+        HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers,
+            body: JsonValue::Object(body).to_canonical_string().into_bytes(),
+        }
+    };
+
+    if let Ok(worker_dir) = std::env::var("TDB_IDEM_SIGKILL_WORKER_DIR") {
+        let db = TrajectDb::open(DbConfig::new(&worker_dir)).unwrap();
+        for b in 0..80i64 {
+            println!("START:{b}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let resp = handle_request(&db, &mk_sql_req(b));
+            assert_eq!(resp.status, 200);
+            println!("ACK:{b}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+        return;
+    }
+
+    let dir = temp_dir("mv_http_idem_sigkill");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE ct_kill_idem (k String, v Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_kill_idem ENGINE = AggregatingMergeTree ORDER BY k AS \
+             SELECT k, sumState(v) AS s, countState() AS c FROM ct_kill_idem GROUP BY k",
+        )
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(&exe)
+        .args([
+            "e2e_storage_retention_mv_migrations::custom_table_mv_http_sql_idempotency_key_survives_sigkill_retry",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("TDB_IDEM_SIGKILL_WORKER_DIR", dir.to_str().unwrap())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(45));
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let max_started: i64 = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("START:").and_then(|s| s.parse().ok()))
+        .max()
+        .unwrap_or(0);
+
+    // Restart and retry EVERY started batch 0..=max_started (both acked and in-flight at SIGKILL)
+    // with their exact original Idempotency-Keys: each batch must exist EXACTLY once!
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    for b in 0..=max_started {
+        let resp = handle_request(&db, &mk_sql_req(b));
+        assert_eq!(resp.status, 200, "retry of batch {b} failed: {}", resp.status);
+    }
+    let expected = max_started + 1;
+    let base = db
+        .query("SELECT COUNT(*), SUM(v) FROM ct_kill_idem")
+        .unwrap();
+    let mv = db
+        .query("SELECT countMerge(c), sumMerge(s) FROM mv_kill_idem")
+        .unwrap();
+    assert_eq!(base.rows[0][0].as_i64(), Some(expected));
+    assert_eq!(
+        base.rows[0][1].as_f64().or_else(|| base.rows[0][1].as_i64().map(|n| n as f64)),
+        Some((expected * 7) as f64)
+    );
+    assert_eq!(mv.rows[0][0].as_i64(), Some(expected));
+    assert_eq!(
+        mv.rows[0][1].as_f64().or_else(|| mv.rows[0][1].as_i64().map(|n| n as f64)),
+        Some((expected * 7) as f64)
+    );
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
 }

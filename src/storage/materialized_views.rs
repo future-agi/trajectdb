@@ -6623,6 +6623,59 @@ impl MaterializedViewCatalog {
         Ok(())
     }
 
+    /// Advance lagging custom-table MV cursors up to `flushed_max_seq` when the base table's
+    /// manifest was rewritten by an older build without `update_seq_ranges` tracking (for
+    /// example an `ALTER TABLE ... UPDATE` performed after rolling back), preventing those
+    /// untracked flushed rewrite sequences from being replayed as new inserts on re-upgrade.
+    pub(crate) fn advance_custom_seq_for_untracked_manifest(
+        &self,
+        table_name: &str,
+        flushed_max_seq: u64,
+        persist: bool,
+    ) -> Result<()> {
+        if flushed_max_seq == 0 {
+            return Ok(());
+        }
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let MvRegistry { views, by_source, .. } = &mut *guard;
+            let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+                return Ok(());
+            };
+            for name in names {
+                let Some(mv) = views.get_mut(name) else {
+                    continue;
+                };
+                if let Some(cur) = mv.applied_custom_seq
+                    && cur < flushed_max_seq
+                {
+                    mv.record_custom_seq_range(1, flushed_max_seq);
+                    if persist {
+                        mv.wal_seq = mv.wal_seq.saturating_add(1);
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        mv.persisted_custom_seq = mv.applied_custom_seq;
+                        mv.unmatched_batches_since_cursor_persist = 0;
+                        snapshots.push((mv.def.name.clone(), mv.encode_state_bin()));
+                    }
+                }
+            }
+        }
+        for (name, payload) in snapshots {
+            self.write_mv_state_file(&name, &payload)?;
+            self.reset_wal(&name)?;
+        }
+        Ok(())
+    }
+
     /// Return `(table_name, min_applied_custom_seq)` for each custom source table that has
     /// at least one incremental MV tracking `applied_custom_seq`.
     pub fn custom_table_watermarks(&self) -> Vec<(String, u64)> {

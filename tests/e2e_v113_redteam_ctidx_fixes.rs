@@ -493,8 +493,14 @@ fn test_p0_5_unicode_cafe_and_kelvin_parity() {
     }
 
     for q in [
+        "SELECT count() FROM {T} WHERE hasAllTokens(Body, ['\u{212A}elvin'])",
+        "SELECT count() FROM {T} WHERE hasAllTokens(Body, ['kelvin'])",
         "SELECT count() FROM {T} WHERE hasToken(Body, '\u{212A}elvin')",
         "SELECT count() FROM {T} WHERE hasToken(Body, 'kelvin')",
+        "SELECT count() FROM {T} WHERE hasTokenCaseInsensitive(Body, '\u{212A}elvin')",
+        "SELECT count() FROM {T} WHERE hasTokenCaseInsensitive(Body, 'kelvin')",
+        "SELECT count() FROM {T} WHERE hasTokenCaseInsensitive(Body, 'caf')",
+        "SELECT count() FROM {T} WHERE hasTokenCaseInsensitive(Body, 'café')",
         "SELECT id, BM25_SCORE(Body, '\u{212A}elvin') AS sc FROM {T} ORDER BY sc DESC, id ASC LIMIT 5",
         "SELECT id, BM25_SCORE(Body, '\u{212A}elvin~1') AS sc FROM {T} ORDER BY sc DESC, id ASC LIMIT 5",
         "SELECT id, BM25_SCORE(Body, 'café~1') AS sc FROM {T} ORDER BY sc DESC, id ASC LIMIT 5",
@@ -513,11 +519,48 @@ fn test_p0_5_unicode_cafe_and_kelvin_parity() {
         }
     }
 
-    // Verify `Kelvin` matches all 3 rows (ids 1, 2, 5: flushed `Kelvin`, flushed `kelvin`, memtable `Kelvin`)!
+    // Verify Unicode-folded `hasAllTokens` matches all 3 rows (ids 1, 2, 5: flushed `Kelvin`,
+    // flushed `kelvin`, memtable `Kelvin`), while ClickHouse `hasToken` / `hasTokenCaseInsensitive`
+    // treat non-ASCII bytes as token bytes and fold ASCII only!
     let k_cnt = db
-        .query("SELECT count() FROM uni_idx WHERE hasToken(Body, '\u{212A}elvin')")
+        .query("SELECT count() FROM uni_idx WHERE hasAllTokens(Body, ['\u{212A}elvin'])")
         .unwrap();
     assert_eq!(k_cnt.rows[0][0].as_i64(), Some(3));
+    assert_eq!(
+        db.query("SELECT count() FROM uni_idx WHERE hasToken(Body, '\u{212A}elvin')")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(2)
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM uni_idx WHERE hasTokenCaseInsensitive(Body, '\u{212A}elvin')")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(2)
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM uni_idx WHERE hasTokenCaseInsensitive(Body, 'kelvin')")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM uni_idx WHERE hasTokenCaseInsensitive(Body, 'caf')")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(0)
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM uni_idx WHERE hasTokenCaseInsensitive(Body, 'café')")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(2)
+    );
 }
 
 // =============================================================================

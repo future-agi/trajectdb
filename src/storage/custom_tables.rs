@@ -8125,6 +8125,8 @@ impl CustomGroupKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CtTextPred {
     Term(String),
+    TermExact(String),
+    TermAsciiCi(String),
     AllTerms(Vec<String>),
     AnyTerms(Vec<String>),
     Phrase(Vec<String>),
@@ -10525,6 +10527,9 @@ struct TableManifest {
     /// Sorted, disjoint `(start_seq, end_seq)` write_seq ranges allocated by in-place
     /// `ALTER TABLE ... UPDATE` rewrites rather than new `INSERT`s.
     update_seq_ranges: Vec<(u64, u64)>,
+    /// True when the build that wrote this manifest records `update_seq_ranges` for in-place
+    /// `ALTER TABLE ... UPDATE` rewrites; false (absent) for manifests written by older builds.
+    update_seq_tracking: bool,
     /// Latest Multi-Raft insert batch `(raft_index, step_ordinal, start_seq, end_seq)` per
     /// `shard_id` so re-applying an already-committed step forwards its exact `write_seq` range
     /// to downstream incremental materialized views.
@@ -10618,6 +10623,9 @@ impl TableManifest {
                 })
                 .collect();
             m.insert("update_seq_ranges".into(), JsonValue::Array(arr));
+        }
+        if self.update_seq_tracking {
+            m.insert("update_seq_tracking".into(), JsonValue::Bool(true));
         }
         if !self.applied_raft_step_seqs.is_empty() {
             let mut sm = BTreeMap::new();
@@ -10735,6 +10743,10 @@ impl TableManifest {
                 }
             }
         }
+        let update_seq_tracking = v
+            .get("update_seq_tracking")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         let mut applied_raft_step_seqs = BTreeMap::new();
         if let Some(obj) = v
             .get("applied_raft_step_seqs")
@@ -10767,6 +10779,7 @@ impl TableManifest {
             applied_raft_steps,
             applied_op_ids,
             update_seq_ranges,
+            update_seq_tracking,
             applied_raft_step_seqs,
         })
     }
@@ -10804,6 +10817,9 @@ struct TableState {
     applied_op_ids: HashMap<String, usize>,
     applied_op_id_order: VecDeque<String>,
     update_seq_ranges: Vec<(u64, u64)>,
+    /// True when the on-disk `manifest.json` loaded at open was written by a build without
+    /// `update_seq_ranges` tracking (e.g., after a rollback to an older release).
+    manifest_lacks_update_seq_tracking: bool,
     applied_raft_step_seqs: BTreeMap<u32, (u64, u32, u64, u64)>,
     wal_frames: usize,
     wal_bytes: u64,
@@ -10875,6 +10891,7 @@ impl TableState {
             applied_op_ids: HashMap::new(),
             applied_op_id_order: VecDeque::new(),
             update_seq_ranges: Vec::new(),
+            manifest_lacks_update_seq_tracking: false,
             applied_raft_step_seqs: BTreeMap::new(),
             wal_frames,
             wal_bytes,
@@ -10997,6 +11014,7 @@ impl TableState {
             applied_raft_steps,
             applied_op_ids: self.applied_op_ids_vec(),
             update_seq_ranges: self.update_seq_ranges.clone(),
+            update_seq_tracking: true,
             applied_raft_step_seqs: self.applied_raft_step_seqs.clone(),
         }
     }
@@ -12046,6 +12064,7 @@ impl CustomTableStore {
                 mut applied_raft_steps,
                 mut applied_op_ids_list,
                 update_seq_ranges,
+                manifest_lacks_update_seq_tracking,
                 mut applied_raft_step_seqs,
             ) = load_table_segments(&table_dir, &schema, key_ring.as_ref())?;
 
@@ -12089,6 +12108,7 @@ impl CustomTableStore {
                     applied_raft_steps: applied_raft_steps.clone(),
                     applied_op_ids: applied_op_ids_list.clone(),
                     update_seq_ranges: update_seq_ranges.clone(),
+                    update_seq_tracking: true,
                     applied_raft_step_seqs: applied_raft_step_seqs.clone(),
                 };
                 write_table_manifest(&table_dir, &schema.name, &manifest, key_ring.as_ref())?;
@@ -12199,6 +12219,7 @@ impl CustomTableStore {
             st.applied_raft_indices = applied_raft_indices;
             st.applied_raft_steps = applied_raft_steps;
             st.update_seq_ranges = update_seq_ranges;
+            st.manifest_lacks_update_seq_tracking = manifest_lacks_update_seq_tracking;
             st.applied_raft_step_seqs = applied_raft_step_seqs;
             // Only the catalog value counts: a table flushed by an older binary has a manifest
             // above 1 and a catalog entry at 1, and needs a catalog record at its next flush.
@@ -14951,6 +14972,7 @@ impl CustomTableStore {
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
             update_seq_ranges: state.update_seq_ranges.clone(),
+            update_seq_tracking: true,
             applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
@@ -19520,11 +19542,42 @@ impl CustomTableStore {
             .unwrap_or_default()
     }
 
+    /// Return the highest flushed `write_seq` (`flushed_through_seq - 1`) when `table`'s on-disk
+    /// `manifest.json` was written by an older build lacking `update_seq_ranges` tracking, or
+    /// `None` when the table manifest tracks update ranges (or no manifest exists).
+    pub(crate) fn untracked_update_flushed_max_seq(&self, table: &str) -> Option<u64> {
+        let st = self.tables.get(table).ok()?;
+        if st.manifest_lacks_update_seq_tracking && st.flushed_through_seq > 1 {
+            Some(st.flushed_through_seq.saturating_sub(1))
+        } else {
+            None
+        }
+    }
+
+    /// Persist `table`'s manifest with `update_seq_tracking: true` once any rollback-era untracked
+    /// flushed sequences have been accounted for on a writable open.
+    pub(crate) fn mark_manifest_update_seq_tracked(&self, table: &str) -> Result<()> {
+        let kr = self.key_ring_clone();
+        let lease = self.tables.lease(table, false)?;
+        let mut st = lease.edit(table)?;
+        if !st.manifest_lacks_update_seq_tracking {
+            return Ok(());
+        }
+        let table_dir = self.root_dir.join(&st.schema.name);
+        if table_dir.exists() {
+            let manifest = st.manifest_with_raft_step(None);
+            write_table_manifest(&table_dir, &st.schema.name, &manifest, kr.as_ref())?;
+        }
+        st.manifest_lacks_update_seq_tracking = false;
+        Ok(())
+    }
+
     /// Scan inserted rows in `table` whose `write_seq > after_seq` (excluding `write_seq` values
-    /// allocated by in-place `ALTER TABLE ... UPDATE` rewrites), streaming them to `on_batch` in
-    /// bounded chunks of at most `batch_size` rows per call so startup reconciliation never
-    /// materializes an entire table into a single `Vec`. Skips `.ctseg` segments whose
-    /// `max_write_seq <= after_seq` and projects only `needed_cols` when provided.
+    /// allocated by in-place `ALTER TABLE ... UPDATE` rewrites), streaming `.ctseg` segments
+    /// tile-by-tile (`CT_TILE_ROWS`) and materializing at most `batch_size` rows per `on_batch`
+    /// call so startup reconciliation never builds an unbounded whole-segment `Vec<StoredRow>`.
+    /// Skips `.ctseg` segments whose `max_write_seq <= after_seq`, skips segments/tiles with no
+    /// surviving rows after update-range filtering, and projects only `needed_cols` when provided.
     pub fn scan_rows_after_write_seq_batched<F>(
         &self,
         table: &str,
@@ -19552,32 +19605,19 @@ impl CustomTableStore {
             .collect();
         qualifying_segs.sort_by_key(|seg| (seg.min_write_seq, seg.seg_id));
         for seg in qualifying_segs {
-            let mut seg_rows = Vec::new();
-            for sr in read_segment_rows_evolved_opts(
+            stream_segment_rows_after_write_seq_evolved(
                 seg,
                 &state.schema,
                 needed_cols,
-                false,
-                true,
+                after_seq,
+                &state.update_seq_ranges,
+                chunk_cap,
                 kr.as_ref(),
-                true,
-            )? {
-                if sr.write_seq > after_seq
-                    && !seq_in_ranges(&state.update_seq_ranges, sr.write_seq)
-                {
-                    let row = Arc::try_unwrap(sr.data).unwrap_or_else(|a| (*a).clone());
-                    seg_rows.push((sr.write_seq, row));
-                }
-            }
-            seg_rows.sort_by_key(|(seq, _)| *seq);
-            let mut offset = 0usize;
-            while offset < seg_rows.len() {
-                let end = (offset + chunk_cap).min(seg_rows.len());
-                on_batch(&seg_rows[offset..end])?;
-                offset = end;
-            }
+                &mut on_batch,
+            )?;
         }
-        let mut mem_batch: Vec<(u64, CustomRow)> = Vec::with_capacity(chunk_cap.min(state.memtable.len()));
+        let mut mem_batch: Vec<(u64, CustomRow)> =
+            Vec::with_capacity(chunk_cap.min(state.memtable.len()));
         for mr in &state.memtable {
             if mr.write_seq > after_seq
                 && !seq_in_ranges(&state.update_seq_ranges, mr.write_seq)
@@ -23650,26 +23690,34 @@ impl CustomTableStore {
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
+                    let hastoken_legacy =
+                        crate::cluster::apply_level::hastoken_legacy_for_current_thread();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
-                                with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
-                                    let mut b_file = seg.open_reader()?;
-                                    let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
-                                    filter_segment_surviving_rows_plan(
-                                        &mut b_file,
-                                        seg,
-                                        schema_ref,
-                                        b_preds,
-                                        b_plan_ref,
-                                        &empty_keep,
-                                        &mut b_cache,
-                                        None,
-                                        None,
-                                        kr_ref,
-                                        bc_ref,
-                                    )
-                                })
+                                crate::cluster::apply_level::with_inherited_hastoken_legacy(
+                                    hastoken_legacy,
+                                    || {
+                                        with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
+                                            let mut b_file = seg.open_reader()?;
+                                            let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
+                                                HashMap::new();
+                                            filter_segment_surviving_rows_plan(
+                                                &mut b_file,
+                                                seg,
+                                                schema_ref,
+                                                b_preds,
+                                                b_plan_ref,
+                                                &empty_keep,
+                                                &mut b_cache,
+                                                None,
+                                                None,
+                                                kr_ref,
+                                                bc_ref,
+                                            )
+                                        })
+                                    },
+                                )
                             });
                             let a_out = (|| -> Result<Vec<usize>> {
                                 let mut a_file = seg.open_reader()?;
@@ -29738,6 +29786,7 @@ impl CustomTableStore {
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
             update_seq_ranges: state.update_seq_ranges.clone(),
+            update_seq_tracking: true,
             applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
@@ -31088,6 +31137,7 @@ impl CustomTableStore {
                 applied_raft_steps: state.applied_raft_steps.clone(),
                 applied_op_ids: state.applied_op_ids_vec(),
                 update_seq_ranges: state.update_seq_ranges.clone(),
+                update_seq_tracking: true,
                 applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
             };
             if let Err(err) =
@@ -31298,6 +31348,7 @@ impl CustomTableStore {
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
             update_seq_ranges: state.update_seq_ranges.clone(),
+            update_seq_tracking: true,
             applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
@@ -33370,6 +33421,7 @@ fn load_table_segments(
     BTreeMap<u32, (u64, u32)>,
     Vec<(String, usize)>,
     Vec<(u64, u64)>,
+    bool,
     BTreeMap<u32, (u64, u32, u64, u64)>,
 )> {
     let table_name = schema.name.as_str();
@@ -33384,6 +33436,7 @@ fn load_table_segments(
             BTreeMap::new(),
             Vec::new(),
             Vec::new(),
+            false,
             BTreeMap::new(),
         ));
     }
@@ -33417,6 +33470,7 @@ fn load_table_segments(
     let mut applied_raft_steps = BTreeMap::new();
     let mut applied_op_ids = Vec::new();
     let mut update_seq_ranges = Vec::new();
+    let mut manifest_lacks_update_seq_tracking = false;
     let mut applied_raft_step_seqs = BTreeMap::new();
 
     if let Some(m) = manifest {
@@ -33427,6 +33481,7 @@ fn load_table_segments(
         applied_raft_steps = m.applied_raft_steps;
         applied_op_ids = m.applied_op_ids;
         update_seq_ranges = m.update_seq_ranges;
+        manifest_lacks_update_seq_tracking = !m.update_seq_tracking && flushed_seq > 1;
         applied_raft_step_seqs = m.applied_raft_step_seqs;
         let active_set: HashSet<u64> = m.active_seg_ids.iter().copied().collect();
         let seg_paths: Vec<(u64, PathBuf)> = m
@@ -33516,6 +33571,7 @@ fn load_table_segments(
         applied_raft_steps,
         applied_op_ids,
         update_seq_ranges,
+        manifest_lacks_update_seq_tracking,
         applied_raft_step_seqs,
     ))
 }
@@ -34134,6 +34190,7 @@ mod local_segment_open_tests {
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: Vec::new(),
             update_seq_ranges: Vec::new(),
+            update_seq_tracking: true,
             applied_raft_step_seqs: BTreeMap::new(),
         };
         write_table_manifest(table_dir, &schema.name, &manifest, key_ring).unwrap();
@@ -45818,6 +45875,7 @@ fn lower_single_text_pred_to_ctidx(
     use crate::storage::ct_text_index::CtTextQuery;
     match pred {
         CtTextPred::Term(t) => Some(CtTextQuery::Term(t.to_lowercase())),
+        CtTextPred::TermExact(_) | CtTextPred::TermAsciiCi(_) => None,
         CtTextPred::AllTerms(ts) if !ts.is_empty() => Some(CtTextQuery::AllTerms(
             ts.iter().map(|s| s.to_lowercase()).collect(),
         )),
@@ -45997,6 +46055,97 @@ fn lower_or_pred_for_col_to_ctidx(
     })
 }
 
+/// Lower a positive `TermExact` or `TermAsciiCi` predicate to a case-folded `.ctidx` candidate
+/// pre-filter query when the token is non-empty pure ASCII alphanumeric. Callers MUST retain the
+/// original predicate in `residual_preds` and MUST NEVER use this for negated predicates (since
+/// a case-folded `.ctidx` match on e.g. `"Error"` or `"café"`/`"100K"` does not prove negation).
+fn lower_term_exact_candidate_to_ctidx(
+    pred: &CtTextPred,
+) -> Option<crate::storage::ct_text_index::CtTextQuery> {
+    let t = match pred {
+        CtTextPred::TermExact(t) | CtTextPred::TermAsciiCi(t) => t,
+        _ => return None,
+    };
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(crate::storage::ct_text_index::CtTextQuery::Term(
+            t.to_ascii_lowercase(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Lower an `OR` disjunction on `target_col_idx` to a `.ctidx` query, optionally using case-folded
+/// candidate pre-filters for positive `TermExact` / `TermAsciiCi` leaves. Returns
+/// `(query, needs_residual)`: whenever `needs_residual` is `true`, the caller MUST retain the
+/// original `CtColPred::Or` in `residual_preds` to re-verify exact tokens on candidate rows.
+fn lower_or_pred_for_col_to_ctidx_with_candidates(
+    branches: &[Vec<CtColPred>],
+    target_col_idx: usize,
+    schema: &CustomTableSchema,
+    pos_enabled: bool,
+) -> Option<(crate::storage::ct_text_index::CtTextQuery, bool)> {
+    use crate::storage::ct_text_index::CtTextQuery;
+    if branches.is_empty() {
+        return None;
+    }
+    if let Some(exact_q) =
+        lower_or_pred_for_col_to_ctidx(branches, target_col_idx, schema, pos_enabled)
+    {
+        return Some((exact_q, false));
+    }
+    let mut lowered_branches: Vec<CtTextQuery> = Vec::with_capacity(branches.len());
+    let mut needs_residual = false;
+    for branch in branches {
+        if branch.is_empty() {
+            return None;
+        }
+        let mut branch_qs: Vec<CtTextQuery> = Vec::with_capacity(branch.len());
+        for p in branch {
+            match p {
+                CtColPred::Text {
+                    col,
+                    pred,
+                    negated: false,
+                } => {
+                    if find_schema_col_index(schema, col) != Some(target_col_idx) {
+                        return None;
+                    }
+                    if let Some(q) = lower_single_text_pred_to_ctidx(pred, pos_enabled) {
+                        branch_qs.push(q);
+                    } else {
+                        let q = lower_term_exact_candidate_to_ctidx(pred)?;
+                        branch_qs.push(q);
+                        needs_residual = true;
+                    }
+                }
+                CtColPred::Or(sub_branches) => {
+                    let (q, sub_res) = lower_or_pred_for_col_to_ctidx_with_candidates(
+                        sub_branches,
+                        target_col_idx,
+                        schema,
+                        pos_enabled,
+                    )?;
+                    branch_qs.push(q);
+                    needs_residual |= sub_res;
+                }
+                _ => return None,
+            }
+        }
+        lowered_branches.push(if branch_qs.len() == 1 {
+            branch_qs.pop().unwrap()
+        } else {
+            CtTextQuery::And(branch_qs)
+        });
+    }
+    let q = if lowered_branches.len() == 1 {
+        lowered_branches.pop().unwrap()
+    } else {
+        CtTextQuery::Or(lowered_branches)
+    };
+    Some((q, needs_residual))
+}
+
 /// Extract lowercased literals from a pure positive `SubstrCi` guard on `target_col_idx`
 /// (either a single `SubstrCi(lit)` or an `Or` of single `SubstrCi(lit_i)` branches).
 fn extract_substr_ci_guard_lits(
@@ -46172,15 +46321,28 @@ fn extract_seg_ctidx_plan(
                         } else {
                             pos_queries.push(q);
                         }
+                    } else if !*negated
+                        && let Some(q) = lower_term_exact_candidate_to_ctidx(pred)
+                    {
+                        pos_queries.push(q);
+                        residual_preds.push(p.clone());
                     } else {
                         residual_preds.push(p.clone());
                     }
                 }
                 CtColPred::Or(branches) => {
-                    if let Some(q) =
-                        lower_or_pred_for_col_to_ctidx(branches, col_idx, schema, pos_enabled)
+                    if let Some((q, needs_residual)) =
+                        lower_or_pred_for_col_to_ctidx_with_candidates(
+                            branches,
+                            col_idx,
+                            schema,
+                            pos_enabled,
+                        )
                     {
                         pos_queries.push(q);
+                        if needs_residual {
+                            residual_preds.push(p.clone());
+                        }
                     } else {
                         residual_preds.push(p.clone());
                     }
@@ -49292,8 +49454,70 @@ pub(crate) fn ascii_alnum_tokenize_lower(s: &str) -> Vec<String> {
     out
 }
 
+/// Zero-alloc case-sensitive exact token check matching ClickHouse `hasToken(haystack, token)`:
+/// ASCII non-alphanumeric bytes act as token separators, while ASCII alphanumeric and non-ASCII
+/// UTF-8 bytes belong to tokens.
+#[inline]
+pub(crate) fn has_token_exact_bytes(hay: &[u8], tok: &[u8]) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    #[inline]
+    fn is_tok_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || !b.is_ascii()
+    }
+    let tlen = tok.len();
+    let n = hay.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && !is_tok_byte(hay[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && is_tok_byte(hay[i]) {
+            i += 1;
+        }
+        if i - start == tlen && &hay[start..i] == tok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-alloc ASCII case-insensitive token check matching ClickHouse
+/// `hasTokenCaseInsensitive(haystack, token)`: ASCII non-alphanumeric bytes act as token
+/// separators, ASCII alphanumeric and non-ASCII UTF-8 bytes belong to tokens, and only ASCII
+/// bytes are case-folded (non-ASCII bytes are compared verbatim).
+#[inline]
+pub(crate) fn has_token_case_insensitive_bytes(hay: &[u8], tok: &[u8]) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    #[inline]
+    fn is_tok_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || !b.is_ascii()
+    }
+    let tlen = tok.len();
+    let n = hay.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && !is_tok_byte(hay[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && is_tok_byte(hay[i]) {
+            i += 1;
+        }
+        if i - start == tlen && hay[start..i].eq_ignore_ascii_case(tok) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Zero-alloc check whether `hay` contains `tok_lower` as an exact case-folded ASCII
-/// `[A-Za-z0-9]+` token (100% ClickHouse `hasToken` / DuckDB parity).
+/// `[A-Za-z0-9]+` token (legacy Unicode-folded matching for `hasAllTokens`/`hasAnyTokens`
+/// and replicated apply below `LEVEL_HASTOKEN_CASE_SENSITIVE`).
 #[inline]
 pub(crate) fn ascii_alnum_has_token_bytes(hay: &[u8], tok_lower: &[u8]) -> bool {
     if tok_lower.is_empty() {
@@ -49926,6 +50150,8 @@ pub(crate) fn ascii_token_dl_within(run: &[u8], target_lower: &[u8], max_edits: 
 
 enum CompiledTextPred {
     Term(Vec<u8>),
+    TermExact(Vec<u8>),
+    TermAsciiCi(Vec<u8>),
     AllTerms(Vec<Vec<u8>>),
     AnyTerms(Vec<Vec<u8>>),
     Phrase(Vec<Vec<u8>>),
@@ -49959,6 +50185,8 @@ impl CompiledTextPred {
     fn compile(pred: &CtTextPred) -> Self {
         match pred {
             CtTextPred::Term(t) => Self::Term(t.to_lowercase().into_bytes()),
+            CtTextPred::TermExact(t) => Self::TermExact(t.as_bytes().to_vec()),
+            CtTextPred::TermAsciiCi(t) => Self::TermAsciiCi(t.as_bytes().to_vec()),
             CtTextPred::AllTerms(ts) => {
                 Self::AllTerms(ts.iter().map(|t| t.to_lowercase().into_bytes()).collect())
             }
@@ -50011,6 +50239,8 @@ impl CompiledTextPred {
         match self {
             Self::AlwaysFalse => false,
             Self::Term(t) => ascii_alnum_has_token_bytes(bytes, t),
+            Self::TermExact(t) => has_token_exact_bytes(bytes, t),
+            Self::TermAsciiCi(t) => has_token_case_insensitive_bytes(bytes, t),
             Self::AllTerms(ts) => ascii_alnum_has_all_tokens_bytes(bytes, ts),
             Self::AnyTerms(ts) => ascii_alnum_has_any_tokens_bytes(bytes, ts),
             Self::Phrase(ts) => ascii_alnum_match_phrase_bytes(bytes, ts),
@@ -101086,6 +101316,337 @@ fn read_segment_rows_evolved_opts(
     }
 
     Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_segment_rows_after_write_seq_evolved<F>(
+    seg: &CtsegMeta,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    after_seq: u64,
+    update_seq_ranges: &[(u64, u64)],
+    chunk_cap: usize,
+    key_ring: Option<&KeyRing>,
+    on_batch: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&[(u64, CustomRow)]) -> Result<()>,
+{
+    let row_count = seg.row_count as usize;
+    if row_count == 0 {
+        return Ok(());
+    }
+
+    // 1. Read only WRITE_SEQ_COL_ID first and partition surviving rows by CT_TILE_ROWS tile.
+    let write_seqs: Option<Vec<u64>> = if seg.cols_by_id.contains_key(&WRITE_SEQ_COL_ID) {
+        let mut seq_cols = read_ctseg_columns(seg, &[WRITE_SEQ_COL_ID], schema, key_ring)?;
+        match seq_cols.remove(&WRITE_SEQ_COL_ID) {
+            Some(DecodedColumn::U64(v)) => Some(v),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let num_tiles = row_count.div_ceil(CT_TILE_ROWS).max(1);
+    let mut qualifying_tiles: Vec<(usize, Vec<(usize, u64)>)> = Vec::new();
+    for t in 0..num_tiles {
+        let t_start = t * CT_TILE_ROWS;
+        let t_end = (t_start + CT_TILE_ROWS).min(row_count);
+        let mut tile_rows = Vec::new();
+        for i in t_start..t_end {
+            let wseq = write_seqs
+                .as_ref()
+                .and_then(|v| v.get(i).copied())
+                .unwrap_or(seg.min_write_seq.saturating_add(i as u64));
+            if wseq > after_seq && !seq_in_ranges(update_seq_ranges, wseq) {
+                tile_rows.push((i, wseq));
+            }
+        }
+        if !tile_rows.is_empty() {
+            qualifying_tiles.push((t, tile_rows));
+        }
+    }
+    drop(write_seqs);
+    if qualifying_tiles.is_empty() {
+        return Ok(());
+    }
+
+    // 2. Plan required data columns (excluding WRITE_SEQ_COL_ID, already resolved above).
+    let declared_names: HashSet<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    let mut req_col_ids: Vec<u32> = Vec::new();
+    let mut need_extra = false;
+    let mut jshred_parents: Vec<(u32, Vec<(String, u32)>)> = Vec::new();
+    for col in &schema.columns {
+        if let Some(req) = required_names
+            && !req.contains(&col.name)
+        {
+            continue;
+        }
+        if seg.cols_by_id.contains_key(&col.col_id) {
+            req_col_ids.push(col.col_id);
+            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
+                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
+                if !subcols.is_empty() {
+                    for &(_, scid) in &subcols {
+                        req_col_ids.push(scid);
+                    }
+                    jshred_parents.push((col.col_id, subcols));
+                }
+            }
+        } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
+            need_extra = true;
+        }
+    }
+
+    if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
+        match required_names {
+            None => {
+                if schema.allow_extra_columns {
+                    need_extra = true;
+                }
+            }
+            Some(req) => {
+                if (schema.allow_extra_columns && !req.is_empty())
+                    || req.iter().any(|name| !declared_names.contains(name.as_str()))
+                {
+                    need_extra = true;
+                }
+            }
+        }
+    }
+    if need_extra {
+        req_col_ids.push(EXTRA_COL_ID);
+    }
+
+    // 3. Read and CRC-verify compressed column blocks once. Keep tiled-AEAD blocks encrypted
+    //    until each qualifying tile is visited so inactive tiles are never decrypted, keep
+    //    CTSEG_CODEC_RAW zero-copy so tile-encoded inner codecs decode only active tiles, and
+    //    decompress single-frame codecs once per segment.
+    enum StreamColBlock {
+        TiledAead {
+            entry: CtsegColEntry,
+            comp: Vec<u8>,
+        },
+        RawZeroCopy {
+            comp: Vec<u8>,
+        },
+        Decompressed {
+            raw: Vec<u8>,
+        },
+    }
+
+    let mut to_read: Vec<&CtsegColEntry> = req_col_ids
+        .iter()
+        .filter_map(|id| seg.cols_by_id.get(id))
+        .collect();
+    to_read.sort_by_key(|e| e.offset);
+    to_read.dedup_by_key(|e| e.col_id);
+
+    let mut col_blocks: Vec<(u32, StreamColBlock)> = Vec::with_capacity(to_read.len());
+    if !to_read.is_empty() {
+        let mut f = seg.open_reader()?;
+        let ranges: Vec<(u64, usize)> = to_read
+            .iter()
+            .map(|e| (e.offset, e.compressed_len as usize))
+            .collect();
+        let fetched = f.read_ranges_coalesced(&ranges)?;
+        let has_master = key_ring.is_some_and(|kr| kr.has_master_key());
+        for (entry, comp) in to_read.into_iter().zip(fetched) {
+            let actual_crc = crc32c(&comp);
+            if actual_crc != entry.block_crc32c {
+                return Err(DbError::Corruption(format!(
+                    ".ctseg '{}' col {} CRC32C mismatch (expected {:#x}, got {:#x})",
+                    seg.path.display(),
+                    entry.col_id,
+                    entry.block_crc32c,
+                    actual_crc
+                )));
+            }
+            let (_, col_must_be_encrypted) = read_policy_for_col(schema, entry.col_id);
+            let must_be_encrypted = col_must_be_encrypted || has_master;
+            let codec = comp.first().copied();
+            if seg.format_version != CTSEG_VERSION_V1
+                && matches!(
+                    codec,
+                    Some(CTSEG_CODEC_TILED_ZSTD_AEAD | CTSEG_CODEC_STRING_TILED_AEAD)
+                )
+            {
+                col_blocks.push((
+                    entry.col_id,
+                    StreamColBlock::TiledAead {
+                        entry: entry.clone(),
+                        comp,
+                    },
+                ));
+            } else if seg.format_version != CTSEG_VERSION_V1
+                && codec == Some(CTSEG_CODEC_RAW)
+                && !must_be_encrypted
+                && comp.len() == 1 + entry.uncompressed_len as usize
+            {
+                col_blocks.push((entry.col_id, StreamColBlock::RawZeroCopy { comp }));
+            } else {
+                let raw = decompress_ctseg_block_with_crypto(
+                    seg.format_version,
+                    &comp,
+                    entry.uncompressed_len as usize,
+                    seg.seg_id,
+                    entry.col_id,
+                    schema,
+                    key_ring,
+                    None,
+                    row_count,
+                )?;
+                col_blocks.push((entry.col_id, StreamColBlock::Decompressed { raw }));
+            }
+        }
+    }
+
+    // 4. Stream one tile at a time and sub-chunk each tile to <= chunk_cap materialized rows.
+    let mut active_tiles = vec![false; num_tiles];
+    for (tile_idx, tile_rows) in qualifying_tiles {
+        active_tiles[tile_idx] = true;
+        let mut tile_aead_raws: HashMap<u32, Vec<u8>> = HashMap::new();
+        for (col_id, block) in &col_blocks {
+            if let StreamColBlock::TiledAead { entry, comp } = block {
+                let raw = decompress_ctseg_block_with_crypto(
+                    seg.format_version,
+                    comp,
+                    entry.uncompressed_len as usize,
+                    seg.seg_id,
+                    entry.col_id,
+                    schema,
+                    key_ring,
+                    Some(&active_tiles),
+                    row_count,
+                )?;
+                tile_aead_raws.insert(*col_id, raw);
+            }
+        }
+        active_tiles[tile_idx] = false;
+
+        for chunk in tile_rows.chunks(chunk_cap) {
+            ct_query_check()?;
+            let surviving: Vec<usize> = chunk.iter().map(|&(idx, _)| idx).collect();
+            let mut extras_vec: Option<Vec<BTreeMap<String, JsonValue>>> = None;
+            let mut json_cols: HashMap<u32, (Vec<JsonValue>, bool)> =
+                HashMap::with_capacity(col_blocks.len());
+
+            for (col_id, block) in &col_blocks {
+                let raw_slice: &[u8] = match block {
+                    StreamColBlock::TiledAead { .. } => tile_aead_raws
+                        .get(col_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    StreamColBlock::RawZeroCopy { comp } => &comp[1..],
+                    StreamColBlock::Decompressed { raw } => raw.as_slice(),
+                };
+                let dec = decode_column_block_selected(
+                    raw_slice,
+                    row_count,
+                    &surviving,
+                    *col_id == EXTRA_COL_ID,
+                )?;
+                match dec {
+                    DecodedColumn::Extra(v) => extras_vec = Some(v),
+                    DecodedColumn::Json(v) => {
+                        let needs_coerce = schema
+                            .columns
+                            .iter()
+                            .find(|c| c.col_id == *col_id)
+                            .is_none_or(|c| {
+                                seg.cols_by_id
+                                    .get(col_id)
+                                    .is_none_or(|e| e.col_type != c.col_type)
+                            });
+                        json_cols.insert(*col_id, (v, needs_coerce));
+                    }
+                    DecodedColumn::U64(_) => {}
+                }
+            }
+
+            for (parent_cid, subcols) in &jshred_parents {
+                let mut decoded_subs: Vec<(&str, Vec<JsonValue>)> =
+                    Vec::with_capacity(subcols.len());
+                for (path, scid) in subcols {
+                    if let Some((vals, _)) = json_cols.remove(scid) {
+                        decoded_subs.push((path.as_str(), vals));
+                    }
+                }
+                if let Some((parent_vals, _)) = json_cols.get_mut(parent_cid) {
+                    for (path, mut sub_vals) in decoded_subs {
+                        for (pv, sv) in parent_vals.iter_mut().zip(sub_vals.iter_mut()) {
+                            if let JsonValue::Object(map) = pv
+                                && !matches!(sv, JsonValue::Null)
+                            {
+                                let taken = std::mem::replace(sv, JsonValue::Null);
+                                merge_jshred_val_into_obj(map, path, taken);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut batch: Vec<(u64, CustomRow)> = Vec::with_capacity(chunk.len());
+            for (local_i, &(_, wseq)) in chunk.iter().enumerate() {
+                let mut extra_map = extras_vec
+                    .as_mut()
+                    .map(|v| std::mem::take(&mut v[local_i]))
+                    .unwrap_or_default();
+                let mut row = CustomRow::new();
+                for col in &schema.columns {
+                    if let Some(req) = required_names
+                        && !req.contains(&col.name)
+                    {
+                        continue;
+                    }
+                    let cleared = schema
+                        .col_cleared_before_seq
+                        .get(&col.col_id)
+                        .is_some_and(|&cutoff| wseq < cutoff);
+                    if cleared {
+                        extra_map.remove(&col.name);
+                        row.insert(col.name.clone(), col.materialize_default());
+                        continue;
+                    }
+                    if let Some((vals, needs_coerce)) = json_cols.get_mut(&col.col_id) {
+                        let raw_val = vals
+                            .get_mut(local_i)
+                            .map(|slot| std::mem::replace(slot, JsonValue::Null))
+                            .unwrap_or(JsonValue::Null);
+                        let final_val = if *needs_coerce {
+                            col.col_type.coerce_value(&raw_val)
+                        } else {
+                            raw_val
+                        };
+                        row.insert(col.name.clone(), final_val);
+                        extra_map.remove(&col.name);
+                    } else if let Some(promoted) = extra_map.remove(&col.name) {
+                        let coerced = col.col_type.coerce_value(&promoted);
+                        row.insert(col.name.clone(), coerced);
+                    } else {
+                        row.insert(col.name.clone(), col.materialize_default());
+                    }
+                }
+                if schema.allow_extra_columns {
+                    for (k, v) in extra_map {
+                        if declared_names.contains(k.as_str()) {
+                            continue;
+                        }
+                        if let Some(req) = required_names
+                            && !extra_key_matches_required(req, &k, true)
+                        {
+                            continue;
+                        }
+                        row.insert(k, v);
+                    }
+                }
+                batch.push((wseq, row));
+            }
+            on_batch(&batch)?;
+        }
+    }
+    Ok(())
 }
 
 fn materialize_memtable_row(

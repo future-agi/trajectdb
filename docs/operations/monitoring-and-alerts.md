@@ -77,7 +77,7 @@ Every `trajectdb serve` instance exports the following metrics at `GET /metrics`
 
 | Metric Name | Type | Description |
 | :--- | :--- | :--- |
-| `trajectdb_wal_errors_total` | `counter` | Cumulative WAL write or fsync errors (**must remain `0`**) |
+| `trajectdb_wal_errors_total` | `counter` | Cumulative local WAL write/fsync errors and pre-WAL Merkle storage or I/O failures (including during LWW tombstone flushes; **must remain `0`**) |
 | `trajectdb_flush_errors_total` | `counter` | Cumulative segment flush errors (**must remain `0`**) |
 | `trajectdb_s3_errors_total` | `counter` | Cumulative object-store write errors. An object-store-primary flush counts a failed Merkle pack, eval SST or segment upload, a failed segment manifest commit, and a custom-table manifest commit that still conflicts after 16 attempts; other custom-table publish errors in that flush are not counted. A stateless-S3 shard counts each failed segment write from span ingest and flush, compaction run by the shard, and DELETE/erasure rewrites (a failed local segment encode, segment PUT or manifest CAS commit), and each failed state-object PUT. On both paths, a manifest read or object existence check that fails inside a counted upload or commit attempt counts as that failed attempt. Nothing else is counted: stateless custom-table publishes, state-object and orphan-GC deletes, best-effort manifest hint writes, and read, list and GET errors outside counted attempts stay out of this counter. |
 | `trajectdb_scrub_corrupted_objects` | `gauge` | Corrupted objects detected by last CRC32C/BLAKE3 integrity scrub (**page immediately if `> 0`**) |

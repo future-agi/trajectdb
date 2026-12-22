@@ -324,6 +324,8 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
     for oi in 0..2 {
         let orx = ov_rx.clone();
         let tls_o = grpc_tls.clone();
+        let dr_o = draining.clone();
+        let sd_o = shutdown.clone();
         let j = thread::Builder::new()
             .name(format!("trajectdb-grpc-ov{oi}"))
             .spawn(move || loop {
@@ -338,7 +340,13 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                 };
                 // `reject_grpc_overflow_stream` closes the socket; the permit drops after it.
                 let (transport, preface_already_done, _fd_permit) = item;
-                reject_grpc_overflow_stream(transport, tls_o.as_ref(), preface_already_done);
+                reject_grpc_overflow_stream(
+                    transport,
+                    tls_o.as_ref(),
+                    preface_already_done,
+                    dr_o.load(Ordering::SeqCst),
+                    &sd_o,
+                );
             })?;
         worker_joins.push(j);
     }
@@ -913,10 +921,182 @@ fn append_h2_goaway(buf: &mut Vec<u8>, last_sid: u32, error_code: u32, debug_dat
     append_h2_frame(buf, FRAME_GOAWAY, 0, 0, &payload);
 }
 
+fn read_exact_before(
+    transport: &mut MaybeTlsStream,
+    dst: &mut [u8],
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> bool {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        if shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20))
+            .max(Duration::from_millis(1));
+        if transport.set_read_timeout(Some(step)).is_err() {
+            return false;
+        }
+        match transport.read(&mut dst[filled..]) {
+            Ok(0) => return false,
+            Ok(n) => filled += n,
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn reject_grpc_draining_stream(
+    transport: &mut MaybeTlsStream,
+    preface_already_done: bool,
+    shutdown: &AtomicBool,
+) {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    if !preface_already_done {
+        // Send initial SETTINGS so standard gRPC clients finish their HTTP/2 handshake and send
+        // stream 1 HEADERS; reply with explicit gRPC `UNAVAILABLE` (14) + `GOAWAY(NO_ERROR)`
+        // rather than `GOAWAY(ENHANCE_YOUR_CALM)` / `server_overloaded`.
+        if write_h2_frame(transport, FRAME_SETTINGS, 0, 0, &[]).is_err()
+            || transport.flush().is_err()
+        {
+            return;
+        }
+        let mut preface = [0u8; 24];
+        if !read_exact_before(transport, &mut preface, deadline, shutdown)
+            || &preface != H2_PREFACE
+        {
+            let _ = send_h2_goaway(transport, 0, H2_ERR_NO_ERROR, b"server_draining");
+            return;
+        }
+    }
+
+    let mut hdr = [0u8; 9];
+    for _ in 0..16 {
+        if !read_exact_before(transport, &mut hdr, deadline, shutdown) {
+            break;
+        }
+        let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+        let ftype = hdr[3];
+        let flags = hdr[4];
+        let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+        if len > 64 * 1024 {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 && !read_exact_before(transport, &mut payload, deadline, shutdown) {
+            break;
+        }
+        match ftype {
+            FRAME_SETTINGS => {
+                if (flags & FLAG_ACK) == 0 {
+                    let _ = write_h2_frame(transport, FRAME_SETTINGS, FLAG_ACK, 0, &[]);
+                    let _ = transport.flush();
+                }
+            }
+            FRAME_PING => {
+                if (flags & FLAG_ACK) == 0 && payload.len() == 8 {
+                    let _ = write_h2_frame(transport, FRAME_PING, FLAG_ACK, 0, &payload);
+                    let _ = transport.flush();
+                }
+            }
+            FRAME_WINDOW_UPDATE | FRAME_PRIORITY => {}
+            FRAME_HEADERS if sid > 0 && (sid & 1) == 1 => {
+                let mut off = 0usize;
+                let pad = if (flags & FLAG_PADDED) != 0 {
+                    if payload.is_empty() {
+                        break;
+                    }
+                    off += 1;
+                    payload[0] as usize
+                } else {
+                    0
+                };
+                if (flags & FLAG_PRIORITY) != 0 {
+                    off += 5;
+                }
+                let end = payload.len().saturating_sub(pad);
+                let mut hdrs = HashMap::new();
+                if off <= end {
+                    let mut dyn_table = Vec::new();
+                    decode_hpack_block(&payload[off..end], &mut dyn_table, &mut hdrs);
+                }
+                if hdrs.get(":path").map(String::as_str) == Some("/grpc.health.v1.Health/Check") {
+                    let mut resp_hdrs = Vec::with_capacity(64);
+                    hpack_encode_indexed_status_200(&mut resp_hdrs);
+                    hpack_encode_literal(&mut resp_hdrs, "content-type", "application/grpc");
+                    let _ =
+                        write_h2_frame(transport, FRAME_HEADERS, FLAG_END_HEADERS, sid, &resp_hdrs);
+                    let mut pw = ProtoWriter::new();
+                    pw.write_varint(1, 2); // NOT_SERVING
+                    let msg = pw.into_bytes();
+                    let mut data = Vec::with_capacity(5 + msg.len());
+                    data.push(0);
+                    data.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                    data.extend_from_slice(&msg);
+                    let _ = write_h2_frame(transport, FRAME_DATA, 0, sid, &data);
+                    let mut trailers = Vec::with_capacity(32);
+                    hpack_encode_literal(&mut trailers, "grpc-status", "0");
+                    let _ = write_h2_frame(
+                        transport,
+                        FRAME_HEADERS,
+                        FLAG_END_HEADERS | FLAG_END_STREAM,
+                        sid,
+                        &trailers,
+                    );
+                } else {
+                    let mut trailers = Vec::with_capacity(128);
+                    hpack_encode_indexed_status_200(&mut trailers);
+                    hpack_encode_literal(&mut trailers, "content-type", "application/grpc");
+                    hpack_encode_literal(&mut trailers, "grpc-accept-encoding", "gzip, identity");
+                    hpack_encode_literal(
+                        &mut trailers,
+                        "grpc-status",
+                        &GRPC_UNAVAILABLE.to_string(),
+                    );
+                    hpack_encode_literal(
+                        &mut trailers,
+                        "grpc-message",
+                        &percent_encode_grpc_msg("server is draining"),
+                    );
+                    let _ = write_h2_frame(
+                        transport,
+                        FRAME_HEADERS,
+                        FLAG_END_HEADERS | FLAG_END_STREAM,
+                        sid,
+                        &trailers,
+                    );
+                }
+                let _ = send_h2_goaway(transport, sid, H2_ERR_NO_ERROR, b"server_draining");
+                return;
+            }
+            _ => break,
+        }
+    }
+    let _ = send_h2_goaway(transport, 0, H2_ERR_NO_ERROR, b"server_draining");
+}
+
 fn reject_grpc_overflow_stream(
     item: OverflowTransport,
     tls: Option<&TlsServerConfig>,
     preface_already_done: bool,
+    draining: bool,
+    shutdown: &AtomicBool,
 ) {
     let mut transport = match item {
         OverflowTransport::Established(ts) => {
@@ -940,7 +1120,9 @@ fn reject_grpc_overflow_stream(
             }
         }
     };
-    if !preface_already_done {
+    if draining {
+        reject_grpc_draining_stream(&mut transport, preface_already_done, shutdown);
+    } else if !preface_already_done {
         let mut buf = Vec::with_capacity(32);
         append_h2_frame(&mut buf, FRAME_SETTINGS, 0, 0, &[]);
         append_h2_goaway(&mut buf, 0, H2_ERR_ENHANCE_YOUR_CALM, b"server_overloaded");
@@ -954,8 +1136,18 @@ fn reject_grpc_overflow_stream(
         );
     }
     let _ = transport.flush();
-    if let Some(plain) = transport.take_plain() {
+    if let Some(mut plain) = transport.take_plain() {
         let _ = plain.shutdown(std::net::Shutdown::Write);
+        if plain.set_nonblocking(true).is_ok() {
+            let mut drain_buf = [0u8; 4096];
+            let mut drained = 0usize;
+            while drained < 64 * 1024 {
+                match plain.read(&mut drain_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
+            }
+        }
     }
 }
 
@@ -1995,6 +2187,7 @@ impl<'a> H2ConnState<'a> {
             if max_queued_frame_bytes.is_none()
                 && self.draining.load(Ordering::SeqCst)
                 && self.streams.is_empty()
+                && self.prefetched_rx.is_empty()
             {
                 self.send_goaway(H2_ERR_NO_ERROR, b"server_draining");
                 return Ok(H2ReadOutcome::Eof);
@@ -2237,6 +2430,7 @@ impl<'a> H2ConnState<'a> {
                 if max_queued_frame_bytes.is_none()
                     && self.draining.load(Ordering::SeqCst)
                     && self.streams.is_empty()
+                    && self.prefetched_rx.is_empty()
                 {
                     self.send_goaway(H2_ERR_NO_ERROR, b"server_draining");
                     return Ok(H2ReadOutcome::Eof);
@@ -2805,7 +2999,7 @@ fn handle_h2_connection(
             conn.send_goaway(H2_ERR_NO_ERROR, b"server_shutdown");
             break;
         }
-        if draining.load(Ordering::SeqCst) {
+        if draining.load(Ordering::SeqCst) && conn.prefetched_rx.is_empty() {
             conn.send_goaway(H2_ERR_NO_ERROR, b"server_draining");
             if conn.streams.is_empty() && conn.pending_frames.is_empty() {
                 break;
@@ -10036,8 +10230,14 @@ fn dispatch_grpc_stream(
                         .validate_span_write_scope(&mut spans, resolved_role.as_deref())
                         .is_ok());
 
+            let effective_role = if principal.is_superuser {
+                None
+            } else {
+                resolved_role.as_deref()
+            };
+
             if batch_ok {
-                return match db.ingest_spans(spans) {
+                return match db.ingest_spans_otlp_idempotent_as_role(spans, effective_role) {
                     Ok(_) => {
                         // Empty ExportTraceServiceResponse indicates 0 rejected spans per OTLP spec!
                         send_grpc_response_messages(w, stream_id, &[Vec::new()], GRPC_OK, None)
@@ -10057,7 +10257,7 @@ fn dispatch_grpc_stream(
                 Err(e) => return send_otlp_ingest_error(w, stream_id, &e),
             };
 
-            match db.ingest_spans(accepted) {
+            match db.ingest_spans_otlp_idempotent_as_role(accepted, effective_role) {
                 Ok(_) => {
                     let resp = if rejected_spans > 0 {
                         let emsg = first_err
@@ -13620,5 +13820,100 @@ mod tests {
         let parsed_legacy = parse_flight_data(&legacy_msg.into_bytes()).unwrap();
         assert_eq!(parsed_legacy.data_header, b"hdr4");
         assert_eq!(parsed_legacy.data_body, b"body4");
+    }
+
+    #[test]
+    fn drain_answers_prefetched_stream_with_unavailable() {
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_grpc_drain_prefetch_{}_{}",
+            std::process::id(),
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open_path(&dir).unwrap();
+
+        let mut rx_leftover = Vec::new();
+        let mut blk = Vec::new();
+        hpack_encode_literal(&mut blk, ":method", "POST");
+        hpack_encode_literal(&mut blk, ":scheme", "http");
+        hpack_encode_literal(
+            &mut blk,
+            ":path",
+            "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        );
+        hpack_encode_literal(&mut blk, ":authority", "127.0.0.1");
+        hpack_encode_literal(&mut blk, "content-type", "application/grpc");
+        hpack_encode_literal(&mut blk, "te", "trailers");
+        append_h2_frame(&mut rx_leftover, FRAME_HEADERS, FLAG_END_HEADERS, 1, &blk);
+        let msg = [0u8, 0, 0, 0, 0];
+        append_h2_frame(&mut rx_leftover, FRAME_DATA, FLAG_END_STREAM, 1, &msg);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        let meta = PreAuthHandoffMeta {
+            rx_leftover,
+            peer_max_frame_size: 16 * 1024,
+            peer_initial_window_size: 65_535,
+            conn_send_window: 65_535,
+            pings_without_rpc: 0,
+            zero_progress_control_frames: 0,
+            pre_authenticated: true,
+        };
+        let handle = thread::spawn(move || {
+            let shutdown = AtomicBool::new(false);
+            let draining = AtomicBool::new(true);
+            let requests_total = AtomicU64::new(0);
+            let flight_state = FlightSqlSessionState::new([0u8; 32]);
+            handle_h2_connection(
+                MaybeTlsStream::Plain(server),
+                &db,
+                &shutdown,
+                &draining,
+                &requests_total,
+                &flight_state,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Some(meta),
+                None,
+            );
+        });
+
+        let mut dyn_table = Vec::new();
+        let mut grpc_status: Option<String> = None;
+        let mut goaway_codes = Vec::new();
+        let mut hdr = [0u8; 9];
+        while client.read_exact(&mut hdr).is_ok() {
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let ftype = hdr[3];
+            let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+            let mut payload = vec![0u8; len];
+            if len > 0 && client.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if ftype == FRAME_GOAWAY && payload.len() >= 8 {
+                goaway_codes.push(u32::from_be_bytes(payload[4..8].try_into().unwrap()));
+            } else if ftype == FRAME_HEADERS && sid == 1 {
+                let mut hdrs = HashMap::new();
+                decode_hpack_block(&payload, &mut dyn_table, &mut hdrs);
+                if let Some(st) = hdrs.remove("grpc-status") {
+                    grpc_status = Some(st);
+                    break;
+                }
+            }
+        }
+        handle.join().unwrap();
+        assert!(!goaway_codes.contains(&H2_ERR_ENHANCE_YOUR_CALM));
+        assert_eq!(
+            grpc_status.as_deref(),
+            Some("14"),
+            "prefetched stream during drain must receive UNAVAILABLE (14), goaway={goaway_codes:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

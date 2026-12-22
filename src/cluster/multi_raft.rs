@@ -5894,6 +5894,25 @@ fn classify_local_http_write_response(
                     body_str.as_deref().unwrap_or("")
                 )));
             }
+            "geo_residency_violation"
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                ) =>
+            {
+                // Geo-residency refusals depend on node-local residency policy (not ordered by the
+                // Raft log). On any non-proposing replica (follower), return a fixed Storage-class
+                // error containing no caller-controlled body text so `from_apply_error` ALWAYS
+                // halts apply (even if caller-supplied JSON-RPC `id` or `tenant_id` echoes strings
+                // like `"cross-tenant "` or `"belongs to another tenant"`). On the proposing
+                // leader, record and return the original client refusal reply unchanged.
+                if !is_locally_proposed {
+                    return Err(DbError::Storage(format!(
+                        "Multi-Raft LocalHttpWrite {method} {path} refused by node-local geo residency policy (geo_residency_violation, HTTP {})",
+                        resp.status
+                    )));
+                }
+                return Ok(());
+            }
             "not_found" if !is_locally_proposed => {
                 return Err(DbError::NotFound(format!(
                     "Multi-Raft follower LocalHttpWrite {method} {path} failed with error class 'not_found' (HTTP {}): {}",
@@ -11654,6 +11673,10 @@ impl ShardRaftGroup {
         // `adopt_apply_level` advances `effective_apply_level()` before the append lock is taken,
         // those readers are re-run at the exact `stamp_level` written on the log entry.
         let mut migration_precheck: Option<(u32, HttpRequest, Option<String>, bool)> = None;
+        // Apply level under which leader geo-residency pre-checks ran; verified against
+        // `stamp_level` under the runtime lock before appending so a concurrent apply-level
+        // adoption cannot stamp level 2 onto an entry pre-checked at level 1.
+        let mut geo_pre_checked_level: Option<u32> = None;
         let mut http_idemp_key: Option<String> = None;
         // Apply level assumed by a level-sensitive pre-check (score RLS strictness, KMS SHRED, or
         // REST retention stamping). Checked under the runtime lock against
@@ -11777,7 +11800,17 @@ impl ShardRaftGroup {
                 let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
                 writes_spans = !spans.is_empty();
                 if self.db.is_pii_redaction_enabled() {
-                    self.db.enforce_geo_residency_for_spans(&spans)?;
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
+                    {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                        self.db.enforce_geo_residency_for_spans(&spans)?;
+                    }
                     let mut redacted_any = false;
                     for sp in &mut spans {
                         if crate::model::pii::redact_span_pii(sp) > 0 {
@@ -12036,6 +12069,22 @@ impl ShardRaftGroup {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
                     })?;
+                }
+                // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
+                // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
+                // the Raft log, so disallowed writes are refused without entering the log while
+                // any node-local policy drift on a committed entry still halts followers loudly.
+                {
+                    geo_pre_checked_level = Some(effective_level);
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                    crate::server::routes::pre_check_local_http_write_geo_residency(
+                        &self.db,
+                        auth_req.method.as_str(),
+                        auth_req.path.as_str(),
+                        &auth_req.body,
+                        &verified,
+                    )?;
                 }
                 if pre_check_http_write_kms_ddl(&auth_req, effective_level)? {
                     pre_check_apply_level = Some(effective_level);
@@ -12336,6 +12385,9 @@ impl ShardRaftGroup {
                 let is_admin = *mig_is_admin;
                 drop(rt);
                 drop(_dataset_apply_guard);
+                if pre_check_http_write_kms_ddl(&req_copy, stamp_level)? {
+                    pre_check_apply_level = Some(stamp_level);
+                }
                 self.pre_check_migration_dict_reads(&req_copy, role_copy.as_deref(), stamp_level)?;
                 let (new_erasure, new_unverified, new_compaction) = self
                     .pre_check_replicated_migration_http_write(
@@ -12527,6 +12579,14 @@ impl ShardRaftGroup {
             // issued a role-less command, and, when the gate above allowed it, the stamped
             // compaction op. Also mark the owner the leader resolved, after its capability check
             // passed above. An owned entry keeps the strict value stamp like any other entry.
+            if let Some(checked_level) = geo_pre_checked_level
+                && checked_level < stamp_level
+            {
+                return Err(DbError::Conflict(format!(
+                    "shard {} apply level advanced from {checked_level} to {stamp_level} during proposal; retry write",
+                    self.shard_id
+                )));
+            }
             if let Some(checked_level) = pre_check_apply_level
                 && checked_level != stamp_level
             {
@@ -18747,6 +18807,24 @@ fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<b
         }
         Ok(checked_shred)
     };
+    let check_migration_sql = |sql: &str| -> Result<bool> {
+        if !sql
+            .as_bytes()
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"encryption"))
+        {
+            return Ok(false);
+        }
+        let mut checked_shred = false;
+        for piece in crate::storage::migrations::split_migration_sql_at(apply_level, sql)? {
+            if let Ok(stmt) =
+                crate::query::parser::parse_query_with_dialect(&piece, SqlDialect::Standard)
+            {
+                checked_shred |= pre_check_replicated_kms_stmt(&stmt, apply_level)?;
+            }
+        }
+        Ok(checked_shred)
+    };
     let mut checked_shred = false;
     match req.path.as_str() {
         "/api/v1/query" => {
@@ -18768,13 +18846,13 @@ fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<b
                     if let Some(arr) = v.get(field).and_then(|x| x.as_array()) {
                         for item in arr {
                             if let Some(s) = item.as_str() {
-                                checked_shred |= check_sql(s, SqlDialect::Standard)?;
+                                checked_shred |= check_migration_sql(s)?;
                             }
                         }
                     }
                 }
                 if let Some(sql) = v.get("sql").and_then(|x| x.as_str()) {
-                    checked_shred |= check_sql(sql, SqlDialect::Standard)?;
+                    checked_shred |= check_migration_sql(sql)?;
                 }
             }
         }
@@ -42686,6 +42764,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(idx > 0);
+
+        // 2b. Nested-comment prefix before CREATE ENCRYPTION KEY is refused by
+        //     `pre_check_http_write_kms_ddl` BEFORE entering the Raft log at level 2.
+        let kms_nested_sql = "/* a /* b */ c */ CREATE ENCRYPTION KEY k_nested";
+        let before_kms_log = leader.status().unwrap().log_len;
+        let kms_err = propose(mig_sql(token, "v_kms_l2", kms_nested_sql)).unwrap_err();
+        assert!(
+            matches!(kms_err, DbError::InvalidArgument(ref m) if m.to_ascii_lowercase().contains("encryption")),
+            "expected KMS DDL refusal before log at level 2, got: {kms_err:?}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            before_kms_log,
+            "refused nested-comment KMS DDL migration must not enter the Raft log"
+        );
         assert!(leader.status().unwrap().log_len > before_log);
 
         // 3. Nested-comment prefix before a `media_tracks` read is caught by the masked
