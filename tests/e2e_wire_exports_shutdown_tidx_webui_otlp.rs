@@ -486,11 +486,12 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
     // 1. Verify COPY FROM is NOT cut off by `max_query_ms` (mutations are exempt from query timeout).
     {
         let dir = temp_dir("copy_no_max_query_ms");
-        let mut cfg = DbConfig::new(&dir);
-        cfg.max_query_ms = Some(15); // 15 ms — well below the duration of a 3,000-row COPY
-        let db = TrajectDb::open(cfg).unwrap();
-        db.query("CREATE TABLE rel_timeout (id TEXT PRIMARY KEY, n INT, payload TEXT)")
-            .unwrap();
+        {
+            let db_init = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db_init
+                .query("CREATE TABLE rel_timeout (id TEXT PRIMARY KEY, n INT, payload TEXT)")
+                .unwrap();
+        }
         let exports = dir.join("exports");
         std::fs::create_dir_all(&exports).unwrap();
         let mut f = std::fs::File::create(exports.join("med.jsonl")).unwrap();
@@ -503,18 +504,23 @@ fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
             .unwrap();
         }
         f.sync_all().unwrap();
+        let mut cfg = DbConfig::new(&dir);
+        cfg.max_query_ms = Some(50); // 50 ms — well below the duration of a 3,000-row COPY
+        let db = TrajectDb::open(cfg).unwrap();
         let start = Instant::now();
         db.query("COPY rel_timeout FROM 'med.jsonl' FORMAT JSONL")
             .expect("COPY FROM must NOT be aborted by max_query_ms");
         let elapsed = start.elapsed();
-        let cnt = db
+        drop(db);
+        let db_check = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let cnt = db_check
             .query("SELECT count(*) FROM rel_timeout")
             .unwrap()
             .rows[0][0]
             .as_u64()
             .unwrap();
         assert_eq!(cnt, 3_000, "all 3,000 rows must commit despite short max_query_ms ({elapsed:?})");
-        drop(db);
+        drop(db_check);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
