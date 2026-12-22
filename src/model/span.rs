@@ -10,7 +10,7 @@ use crate::codec::varint;
 use crate::error::{DbError, Result};
 pub use crate::model::ids::{
     is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE,
+    ATTR_RLS_TENANT_SCOPE, ATTR_WAN_TENANT_PROVENANCE,
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
@@ -1464,26 +1464,38 @@ impl Span {
     }
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
-    /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`]
-    /// that [`Self::to_json`] intentionally hides from public API responses (`TRA-13`).
+    /// export/import, geo-replication), preserving server-stamped [`ATTR_RLS_TENANT_SCOPE`] and
+    /// [`ATTR_WAN_TENANT_PROVENANCE`] that [`Self::to_json`] intentionally hides from public API
+    /// responses (`TRA-13`).
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
-        if let Some(rls_scope) = self.rls_tenant_scope()
+        let rls_scope = self.rls_tenant_scope().map(str::to_string);
+        let wan_prov = self
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if (rls_scope.is_some() || wan_prov.is_some())
             && let JsonValue::Object(ref mut m) = val
         {
-            match m.get_mut("attributes") {
-                Some(JsonValue::Object(attrs)) => {
+            let insert_into = |attrs: &mut BTreeMap<String, JsonValue>| {
+                if let Some(ref s) = rls_scope {
+                    attrs.insert(ATTR_RLS_TENANT_SCOPE.into(), JsonValue::String(s.clone()));
+                }
+                if let Some(ref p) = wan_prov {
                     attrs.insert(
-                        ATTR_RLS_TENANT_SCOPE.into(),
-                        JsonValue::String(rls_scope.to_string()),
+                        ATTR_WAN_TENANT_PROVENANCE.into(),
+                        JsonValue::String(p.clone()),
                     );
                 }
+            };
+            match m.get_mut("attributes") {
+                Some(JsonValue::Object(attrs)) => insert_into(attrs),
                 _ => {
                     let mut attrs = BTreeMap::new();
-                    attrs.insert(
-                        ATTR_RLS_TENANT_SCOPE.into(),
-                        JsonValue::String(rls_scope.to_string()),
-                    );
+                    insert_into(&mut attrs);
                     m.insert("attributes".into(), JsonValue::Object(attrs));
                 }
             }
@@ -1492,7 +1504,8 @@ impl Span {
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] while public [`Self::from_json`] continues to strip it (`TRA-13`).
+    /// [`ATTR_RLS_TENANT_SCOPE`] and [`ATTR_WAN_TENANT_PROVENANCE`] while public
+    /// [`Self::from_json`] continues to strip them (`TRA-13`).
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1501,9 +1514,20 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let wan_prov = v
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_WAN_TENANT_PROVENANCE))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
+        }
+        if let Some(prov) = wan_prov {
+            sp.attributes
+                .insert(ATTR_WAN_TENANT_PROVENANCE.into(), JsonValue::String(prov));
         }
         Ok(sp)
     }

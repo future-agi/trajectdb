@@ -3845,3 +3845,260 @@ fn wan_geo_receiver_initiated_erasure_propagates_to_origin_across_mismatched_and
         mesh_eu.shutdown();
     }
 }
+
+#[test]
+fn wan_geo_receiver_erasure_survives_internal_json_roundtrip_flush_and_restart() {
+    let dir = TempDirGuard::new("wan_geo_rx_erasure_persist");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let make_oidc = |col: &str| OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: col.into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+
+    // 1. Direct Span::to_internal_json / Span::from_internal_json round-trip preserves
+    //    `__trajectdb_wan_tenant`, while public `to_json` hides it and `from_json` strips it.
+    {
+        let mut sp = make_span(None, "internal_json_roundtrip", 1);
+        sp.attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+        sp.attributes.insert(
+            trajectdb::model::ids::ATTR_WAN_TENANT_PROVENANCE.into(),
+            JsonValue::String("col:_tenant=acme-eu".into()),
+        );
+        let pub_val = sp.to_json();
+        assert!(
+            pub_val
+                .get("attributes")
+                .and_then(|a| a.get(trajectdb::model::ids::ATTR_WAN_TENANT_PROVENANCE))
+                .is_none(),
+            "public Span::to_json must hide __trajectdb_wan_tenant"
+        );
+        let int_val = sp.to_internal_json();
+        assert_eq!(
+            int_val
+                .get("attributes")
+                .and_then(|a| a.get(trajectdb::model::ids::ATTR_WAN_TENANT_PROVENANCE))
+                .and_then(|v| v.as_str()),
+            Some("col:_tenant=acme-eu"),
+            "Span::to_internal_json must preserve __trajectdb_wan_tenant"
+        );
+        let restored = trajectdb::model::span::Span::from_internal_json(&int_val).unwrap();
+        assert_eq!(
+            restored
+                .attributes
+                .get(trajectdb::model::ids::ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str()),
+            Some("col:_tenant=acme-eu"),
+            "Span::from_internal_json must restore __trajectdb_wan_tenant"
+        );
+        let public_parsed = trajectdb::model::span::Span::from_json(&int_val).unwrap();
+        assert!(
+            !public_parsed
+                .attributes
+                .contains_key(trajectdb::model::ids::ATTR_WAN_TENANT_PROVENANCE),
+            "public Span::from_json must strip client-supplied __trajectdb_wan_tenant"
+        );
+    }
+
+    // 2. End-to-end flush + close + reopen on mismatched-OIDC receiver (`_tenant` -> `org_unit`):
+    //    provenance persists through segment flush + DB restart and receiver-initiated erasure
+    //    still propagates back to Origin under `default_deny = true`.
+    {
+        let us_path = dir.0.join("persist_us");
+        let eu_path = dir.0.join("persist_eu");
+
+        let mut cfg_us = DbConfig::new(&us_path).with_region_id("us-east-1");
+        cfg_us.oidc_config = Some(make_oidc("_tenant"));
+        let db_us = Arc::new(TrajectDb::open(cfg_us).unwrap());
+
+        let aa =
+            GeoResidencyPolicy::active_active("acme-eu", us.clone(), vec![eu.clone()]).unwrap();
+        db_us.set_geo_residency_policy(aa.clone()).unwrap();
+        db_us.set_geo_default_deny_unregistered(true).unwrap();
+
+        let mesh_us = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_us),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        db_us.attach_wan_mesh(Arc::clone(&mesh_us)).unwrap();
+
+        let mut sp_user = make_span(None, "restart_erase_user", 1);
+        sp_user.user_id = "alice_restart".into();
+        sp_user
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+        let mut sp_trace = make_span(None, "restart_erase_trace", 2);
+        let trace_id_purge = sp_trace.trace_id;
+        sp_trace
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+        let mut sp_keep = make_span(None, "restart_keep", 3);
+        sp_keep.user_id = "bob_restart".into();
+        sp_keep
+            .attributes
+            .insert("_tenant".into(), JsonValue::String("acme-eu".into()));
+
+        // Phase A: Replicate from US -> EU, flush EU to disk, then close & drop EU!
+        {
+            let mut cfg_eu = DbConfig::new(&eu_path).with_region_id("eu-west-1");
+            cfg_eu.oidc_config = Some(make_oidc("org_unit"));
+            let db_eu = Arc::new(TrajectDb::open(cfg_eu).unwrap());
+            db_eu.set_geo_residency_policy(aa.clone()).unwrap();
+            db_eu.set_geo_default_deny_unregistered(true).unwrap();
+
+            let mesh_eu = Arc::new(
+                WanReplicationMesh::start(
+                    "127.0.0.1:0",
+                    Arc::clone(&db_eu),
+                    Arc::new(GeoResidencyRegistry::new()),
+                    WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                    WanAuthConfig::default(),
+                )
+                .unwrap(),
+            );
+            mesh_us
+                .add_peer(
+                    eu.clone(),
+                    mesh_eu.local_addr().unwrap().to_string(),
+                    WanAuthConfig::default(),
+                )
+                .unwrap();
+            db_eu.attach_wan_mesh(Arc::clone(&mesh_eu)).unwrap();
+            let mut bg_us = mesh_us
+                .spawn_background_replicator(Duration::from_millis(20))
+                .unwrap();
+
+            db_us
+                .ingest_spans(vec![sp_user, sp_trace, sp_keep])
+                .unwrap();
+            wait_until(
+                Duration::from_secs(5),
+                "spans arrive on EU before flush & restart",
+                || {
+                    db_eu
+                        .query("SELECT COUNT(*) FROM spans")
+                        .ok()
+                        .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                        == Some(3)
+                },
+            );
+            // Flush EU to immutable `.tseg` segments on disk before shutting down.
+            db_eu.flush().unwrap();
+            bg_us.stop();
+            db_eu.detach_wan_mesh();
+            mesh_eu.shutdown();
+            drop(mesh_eu);
+            drop(db_eu);
+        }
+
+        // Phase B: Reopen EU from disk, verify SQL hides `__trajectdb_wan_tenant` while internal
+        // stored span retained it across flush+restart, then erase ON RESTARTED EU!
+        {
+            let mut cfg_eu2 = DbConfig::new(&eu_path).with_region_id("eu-west-1");
+            cfg_eu2.oidc_config = Some(make_oidc("org_unit"));
+            let db_eu2 = Arc::new(TrajectDb::open(cfg_eu2).unwrap());
+            db_eu2.set_geo_residency_policy(aa.clone()).unwrap();
+            db_eu2.set_geo_default_deny_unregistered(true).unwrap();
+
+            let stored_after = db_eu2.get_trace_spans(&trace_id_purge).unwrap();
+            assert_eq!(stored_after.len(), 1);
+            assert_eq!(
+                stored_after[0]
+                    .attributes
+                    .get(trajectdb::model::ids::ATTR_WAN_TENANT_PROVENANCE)
+                    .and_then(|v| v.as_str()),
+                Some("col:_tenant=acme-eu"),
+                "__trajectdb_wan_tenant must survive flush + DB reopen"
+            );
+            let sql_attrs = db_eu2
+                .query("SELECT attributes FROM spans WHERE name = 'restart_erase_trace'")
+                .unwrap();
+            assert_eq!(sql_attrs.rows.len(), 1);
+            assert!(
+                !sql_attrs.rows[0][0]
+                    .to_canonical_string()
+                    .contains("__trajectdb_wan_tenant"),
+                "SQL SELECT attributes must not expose __trajectdb_wan_tenant"
+            );
+
+            let mesh_eu2 = Arc::new(
+                WanReplicationMesh::start(
+                    "127.0.0.1:0",
+                    Arc::clone(&db_eu2),
+                    Arc::new(GeoResidencyRegistry::new()),
+                    WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                    WanAuthConfig::default(),
+                )
+                .unwrap(),
+            );
+            mesh_eu2
+                .add_peer(
+                    us.clone(),
+                    mesh_us.local_addr().unwrap().to_string(),
+                    WanAuthConfig::default(),
+                )
+                .unwrap();
+            db_eu2.attach_wan_mesh(Arc::clone(&mesh_eu2)).unwrap();
+            let mut bg_eu2 = mesh_eu2
+                .spawn_background_replicator(Duration::from_millis(20))
+                .unwrap();
+
+            db_eu2.delete_user_data("alice_restart").unwrap();
+            db_eu2.purge_trace(&trace_id_purge).unwrap();
+
+            wait_until(
+                Duration::from_secs(5),
+                "restarted EU erasures propagate back to US origin and delete origin copies",
+                || {
+                    let us_cnt = db_us
+                        .query("SELECT COUNT(*) FROM spans")
+                        .ok()
+                        .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()));
+                    let eu_cnt = db_eu2
+                        .query("SELECT COUNT(*) FROM spans")
+                        .ok()
+                        .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()));
+                    us_cnt == Some(1) && eu_cnt == Some(1)
+                },
+            );
+            assert_eq!(
+                db_us
+                    .query("SELECT name FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_str(),
+                Some("restart_keep")
+            );
+            assert_eq!(
+                mesh_us.stream().inbound_records_quarantined(),
+                0,
+                "origin must not quarantine tombstones from restarted receiver"
+            );
+
+            bg_eu2.stop();
+            db_eu2.detach_wan_mesh();
+            mesh_eu2.shutdown();
+        }
+        db_us.detach_wan_mesh();
+        mesh_us.shutdown();
+    }
+}
