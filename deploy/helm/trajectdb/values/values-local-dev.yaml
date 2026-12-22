@@ -58,6 +58,9 @@ raft:
 podDisruptionBudget:
   enabled: false
 
+pdb:
+  enabled: false
+
 networkPolicy:
   enabled: false
 

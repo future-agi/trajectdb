@@ -50,6 +50,6 @@ docker run --rm -p 127.0.0.1:5050:5050 \
 
 Profiles contain **unencrypted** tokens in `~/.trajectdb-studio/connections.json` unless you change `TRAJECTDB_STUDIO_HOME`. Browser storage retains raw SQL. Uninstalling leaves both in place. See the [Studio guide](../docs/guides/trajectdb-studio.md) and [limits, troubleshooting and deletion steps](../docs/guides/studio-troubleshooting.md).
 
-## Local browser regression tests
+## Local regression tests
 
-Run `node studio/test_imports.cjs` from the repository root after building the database. The [test](test_imports.cjs) requires Node 22+, Playwright, a local Chromium installation and Python 3. Set `TRAJECTDB_BIN` to override the default `target/debug/trajectdb` and `CHROME_BIN` to use a locally installed Chrome executable. The tests use temporary data directories, a local Studio proxy and loopback upstreams. Pass ticket numbers as arguments to select cases, for example `node studio/test_imports.cjs 307 308`.
+Run Python unit tests with `python3 -m unittest discover -s studio -p 'test_*.py'`. Browser and JavaScript regression suites live in [tests_js/](tests_js/) and run with Node 22+ from the repository root after building the database, for example `node studio/tests_js/test_studio_json_bigint.mjs` or `node studio/tests_js/test_studio_csv_import.mjs`. Browser tests drive a local Chrome/Chromium binary over Chrome DevTools Protocol via [cdp.mjs](tests_js/cdp.mjs) and require Python 3; set `TRAJECTDB_BIN` to override the default `target/debug/trajectdb` and `CHROME_BIN` to use a specific Chrome executable. Tests use temporary data directories, a local Studio proxy, and loopback upstreams.

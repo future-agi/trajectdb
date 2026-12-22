@@ -15,8 +15,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --no-create-home --shell /usr/sbin/nologin -u 10001 traject \
-    && mkdir -p /data /tmp/trajectdb \
-    && chown -R traject:traject /data /tmp/trajectdb
+    && mkdir -p /data /tmp/trajectdb /var/lib/trajectdb-coord \
+    && chown -R 10001:10001 /data /tmp/trajectdb /var/lib/trajectdb-coord
 COPY --from=builder /build/target/release/trajectdb /usr/local/bin/trajectdb
 USER 10001:10001
 WORKDIR /data

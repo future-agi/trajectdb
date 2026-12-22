@@ -16,8 +16,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --no-create-home --shell /usr/sbin/nologin -u 10001 traject \
-    && mkdir -p /data /tmp/trajectdb \
-    && chown -R traject:traject /data /tmp/trajectdb
+    && mkdir -p /data /tmp/trajectdb /var/lib/trajectdb-coord \
+    && chown -R 10001:10001 /data /tmp/trajectdb /var/lib/trajectdb-coord
 
 COPY --chmod=0755 binaries/linux-${TARGETARCH}/trajectdb /usr/local/bin/trajectdb
 
