@@ -7425,8 +7425,119 @@ enum CatalogProjExpr {
     AlwaysTrue,
     Literal(JsonValue),
     Coalesce(Vec<CatalogProjExpr>),
+    SimpleCase {
+        operand: Box<CatalogProjExpr>,
+        when_then: Vec<(CatalogProjExpr, CatalogProjExpr)>,
+        else_expr: Option<Box<CatalogProjExpr>>,
+    },
     CountStar,
     NullFallback,
+}
+
+fn compile_catalog_simple_case(
+    expr_clean: &str,
+    columns: &[String],
+    col_oids: &[u32],
+) -> Option<(CatalogProjExpr, u32)> {
+    let after_case = expr_clean.get(..4)?.eq_ignore_ascii_case("CASE").then(|| {
+        let rest = &expr_clean[4..];
+        rest.as_bytes()
+            .first()
+            .copied()
+            .is_some_and(|b| b.is_ascii_whitespace())
+            .then_some(rest)
+    })??;
+    let body_trimmed = after_case.trim();
+    if body_trimmed.len() < 4 {
+        return None;
+    }
+    let end_start = body_trimmed.len() - 3;
+    if !body_trimmed.is_char_boundary(end_start)
+        || !body_trimmed[end_start..].eq_ignore_ascii_case("END")
+        || !body_trimmed.as_bytes()[end_start - 1].is_ascii_whitespace()
+    {
+        return None;
+    }
+    let body = body_trimmed[..end_start].trim();
+    if find_top_level_sql_keyword(body, "CASE").is_some() {
+        return None;
+    }
+    let first_when = find_top_level_sql_keyword(body, "WHEN")?;
+    let operand_raw = body.get(..first_when)?.trim();
+    if operand_raw.is_empty() {
+        return None;
+    }
+    let (operand, _, _) = compile_catalog_proj_expr(operand_raw, columns, col_oids);
+    let mut rest = body.get(first_when..)?;
+    let mut when_then: Vec<(CatalogProjExpr, CatalogProjExpr)> = Vec::new();
+    let mut else_expr: Option<CatalogProjExpr> = None;
+    let mut result_oid: Option<u32> = None;
+
+    while let Some(after_when) = rest
+        .get(..4)
+        .filter(|kw| kw.eq_ignore_ascii_case("WHEN"))
+        .and_then(|_| rest.get(4..))
+    {
+        let after_when = after_when.trim_start();
+        let then_pos = find_top_level_sql_keyword(after_when, "THEN")?;
+        let when_raw = after_when.get(..then_pos)?.trim();
+        let after_then = after_when.get(then_pos + 4..)?.trim_start();
+
+        let next_when = find_top_level_sql_keyword(after_then, "WHEN");
+        let next_else = find_top_level_sql_keyword(after_then, "ELSE");
+
+        let (then_raw, next_rest, is_else) = match (next_when, next_else) {
+            (Some(w), Some(e)) if e < w => return None,
+            (Some(w), _) => (after_then.get(..w)?.trim(), after_then.get(w..)?, false),
+            (None, Some(e)) => (after_then.get(..e)?.trim(), after_then.get(e + 4..)?, true),
+            (None, None) => (after_then.trim(), "", false),
+        };
+        if when_raw.is_empty() || then_raw.is_empty() {
+            return None;
+        }
+        let (when_e, _, _) = compile_catalog_proj_expr(when_raw, columns, col_oids);
+        let (then_e, _, then_oid) = compile_catalog_proj_expr(then_raw, columns, col_oids);
+        if result_oid.is_none() {
+            result_oid = Some(then_oid);
+        }
+        when_then.push((when_e, then_e));
+
+        if is_else {
+            let else_raw = next_rest.trim();
+            if else_raw.is_empty() {
+                return None;
+            }
+            let (ee, _, else_oid) = compile_catalog_proj_expr(else_raw, columns, col_oids);
+            if result_oid.is_none() {
+                result_oid = Some(else_oid);
+            }
+            else_expr = Some(ee);
+            break;
+        }
+        rest = next_rest;
+    }
+
+    if when_then.is_empty() {
+        return None;
+    }
+    Some((
+        CatalogProjExpr::SimpleCase {
+            operand: Box::new(operand),
+            when_then,
+            else_expr: else_expr.map(Box::new),
+        },
+        result_oid.unwrap_or(OID_TEXT),
+    ))
+}
+
+fn catalog_json_eq(lhs: &JsonValue, rhs: &JsonValue) -> bool {
+    match (lhs, rhs) {
+        (JsonValue::String(a), JsonValue::String(b)) => a == b,
+        (JsonValue::Int(a), JsonValue::Int(b)) => a == b,
+        (JsonValue::Bool(a), JsonValue::Bool(b)) => a == b,
+        (JsonValue::Float(a), JsonValue::Float(b)) => a == b,
+        _ => format_text_cell(lhs) == format_text_cell(rhs),
+    }
 }
 
 fn compile_catalog_proj_expr(
@@ -7507,6 +7618,16 @@ fn compile_catalog_proj_expr(
             CatalogProjExpr::Coalesce(compiled),
             alias_opt.unwrap_or_else(|| "coalesce".into()),
             cast_oid.unwrap_or(first_oid),
+        );
+    }
+
+    // Simple `CASE <operand> WHEN <val> THEN <res> ... [ELSE <res>] END` (e.g. psql `\dt` `relkind` mapping)
+    if let Some((case_expr, case_oid)) = compile_catalog_simple_case(expr_clean, columns, col_oids)
+    {
+        return (
+            case_expr,
+            alias_opt.unwrap_or_else(|| "case".into()),
+            cast_oid.unwrap_or(case_oid),
         );
     }
 
@@ -7630,6 +7751,25 @@ fn eval_catalog_proj_expr(
                 }
             }
             JsonValue::Null
+        }
+        CatalogProjExpr::SimpleCase {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let lhs = eval_catalog_proj_expr(operand, columns, row, session_user);
+            if !matches!(lhs, JsonValue::Null) {
+                for (when_e, then_e) in when_then {
+                    let rhs = eval_catalog_proj_expr(when_e, columns, row, session_user);
+                    if !matches!(rhs, JsonValue::Null) && catalog_json_eq(&lhs, &rhs) {
+                        return eval_catalog_proj_expr(then_e, columns, row, session_user);
+                    }
+                }
+            }
+            else_expr
+                .as_deref()
+                .map(|e| eval_catalog_proj_expr(e, columns, row, session_user))
+                .unwrap_or(JsonValue::Null)
         }
         CatalogProjExpr::CountStar => JsonValue::Int(1),
         CatalogProjExpr::NullFallback => JsonValue::Null,
@@ -9797,12 +9937,23 @@ fn stmt_returns_rows(upper: &str) -> bool {
 
 fn compute_command_tag(up: &str, qr: &QueryResult) -> String {
     let count = qr.rows.len();
-    let affected = qr
-        .rows
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|v| v.as_u64())
-        .unwrap_or(count as u64);
+    let affected = if qr.rows.len() == 1 {
+        let r = &qr.rows[0];
+        qr.columns
+            .iter()
+            .position(|c| {
+                c.eq_ignore_ascii_case("affected")
+                    || c.eq_ignore_ascii_case("rows_affected")
+                    || c.eq_ignore_ascii_case("rows_inserted")
+                    || c.eq_ignore_ascii_case("inserted")
+            })
+            .and_then(|idx| r.get(idx))
+            .and_then(|v| v.as_u64())
+            .or_else(|| r.first().and_then(|v| v.as_u64()))
+            .unwrap_or(count as u64)
+    } else {
+        count as u64
+    };
     if up.starts_with("INSERT ") {
         format!("INSERT 0 {affected}")
     } else if up.starts_with("UPDATE ") {
@@ -13112,5 +13263,125 @@ fn infer_result_types_checks_all_rows_for_int8_float_compatibility() {
         integral_types[0].oid, OID_INT8,
         "all-integral float rows within Int64 range should keep INT8"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pgwire_multi_row_insert_command_tag_reports_exact_rowcount() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_insert_rowcount_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+    let mut settings = HashMap::new();
+    let mut state = PgTxState::Idle;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut run = |sql: &str| {
+        exec_pg_sql(
+            &db,
+            sql,
+            PgSessionCtx {
+                role: None,
+                session_user: "trajectdb",
+                backend_pid: 1,
+                session_id: "pgwire_insert_rowcount_sess",
+                database_name: "trajectdb",
+                active_database: None,
+                described_types: &[],
+            },
+            &mut settings,
+            &mut state,
+            &cancel,
+        )
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e:?}"))
+    };
+
+    run("CREATE TABLE items (id Int64, label String)");
+    match run("INSERT INTO items (id, label) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')") {
+        PgExecOutcome::Command { tag, .. } => assert_eq!(tag, "INSERT 0 4"),
+        PgExecOutcome::Rows { .. } => panic!("expected Command outcome for INSERT, got Rows"),
+    }
+    match run("UPDATE items SET label = 'z' WHERE id <= 2") {
+        PgExecOutcome::Command { tag, .. } => assert_eq!(tag, "UPDATE 2"),
+        PgExecOutcome::Rows { .. } => panic!("expected Command outcome for UPDATE, got Rows"),
+    }
+    match run("DELETE FROM items WHERE id >= 3") {
+        PgExecOutcome::Command { tag, .. } => assert_eq!(tag, "DELETE 2"),
+        PgExecOutcome::Rows { .. } => panic!("expected Command outcome for DELETE, got Rows"),
+    }
+    match run("DELETE FROM items WHERE id = 999") {
+        PgExecOutcome::Command { tag, .. } => assert_eq!(tag, "DELETE 0"),
+        PgExecOutcome::Rows { .. } => panic!("expected Command outcome for 0-row DELETE, got Rows"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pgwire_psql_dt_case_relkind_projects_type_column() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_psql_dt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE dt_demo (id Int64)").unwrap();
+
+    let psql_dt = r#"SELECT n.nspname as "Schema",
+  c.relname as "Name",
+  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+  pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+WHERE c.relkind IN ('r','p','')
+      AND n.nspname <> 'pg_catalog'
+      AND n.nspname !~ '^pg_toast'
+      AND n.nspname <> 'information_schema'
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY 1,2"#;
+
+    let mut settings = HashMap::new();
+    let mut state = PgTxState::Idle;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let outcome = exec_pg_sql(
+        &db,
+        psql_dt,
+        PgSessionCtx {
+            role: None,
+            session_user: "trajectdb",
+            backend_pid: 1,
+            session_id: "pgwire_psql_dt_sess",
+            database_name: "trajectdb",
+            active_database: None,
+            described_types: &[],
+        },
+        &mut settings,
+        &mut state,
+        &cancel,
+    )
+    .expect("psql \\dt query must succeed");
+
+    match outcome {
+        PgExecOutcome::Rows { columns, rows, .. } => {
+            assert_eq!(columns, vec!["Schema", "Name", "Type", "Owner"]);
+            let demo_row = rows
+                .iter()
+                .find(|r| r[1].as_str() == Some("dt_demo"))
+                .expect("dt_demo must appear in psql \\dt results");
+            assert_eq!(demo_row[0].as_str(), Some("public"));
+            assert_eq!(demo_row[2].as_str(), Some("table"));
+            assert_eq!(demo_row[3].as_str(), Some("trajectdb"));
+        }
+        PgExecOutcome::Command { tag, .. } => {
+            panic!("expected Rows outcome for psql \\dt, got Command({tag})")
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
