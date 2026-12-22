@@ -9760,7 +9760,13 @@ impl TrajectDb {
         // leaves the engine with mixed key state across subsystems. Force read-only fail-closed
         // so later writes cannot append mismatched plaintext frames into encrypted ledgers/stores.
         let transition_res: Result<()> = (|| {
-            db.merkle.set_key_ring(Some(ring.clone()))?;
+            if had_master_tde {
+                db.merkle.set_key_ring(Some(ring.clone()))?;
+            } else {
+                db.merkle.upgrade_to_tde_key_ring(ring.clone())?;
+            }
+            let refreshed_mh = db.merkle.read_handle();
+            db.columnar.set_merkle_handle(refreshed_mh);
             // Publishes the tape purge ledger staged above; a failed rename latches it as well.
             db.columnar.install_key_ring(Some(ring.clone()), staged_tape)?;
             if had_master_tde {

@@ -525,7 +525,7 @@ fn new_lww_epoch() -> [u8; 16] {
     TraceId::new_random().0
 }
 
-fn write_lww_epoch_seal(chunks_dir: &Path) -> Result<()> {
+pub(super) fn write_lww_epoch_seal(chunks_dir: &Path) -> Result<()> {
     let epoch_path = chunks_dir.with_file_name(LWW_EPOCH);
     let seal_path = chunks_dir.with_file_name(LWW_SEAL);
     if !epoch_path.try_exists()? {
@@ -625,7 +625,7 @@ fn fresh_distinct_lww_epoch(chunks_dir: &Path) -> Result<[u8; 16]> {
 /// 3. The sampled prefix fingerprint of the anchor pack and `dag_nodes.log` must remain intact
 ///    (invariant under normal appends and copies, invalidated by an earlier build's repack even
 ///    after a full-directory copy).
-fn lww_epoch_seal_valid(chunks_dir: &Path) -> Result<bool> {
+pub(super) fn lww_epoch_seal_valid(chunks_dir: &Path) -> Result<bool> {
     let epoch_path = chunks_dir.with_file_name(LWW_EPOCH);
     if read_lww_epoch(&epoch_path)?.is_none() {
         return Ok(false);

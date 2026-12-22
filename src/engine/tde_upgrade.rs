@@ -71,10 +71,10 @@ impl TrajectDb {
     /// re-encrypted copies are committed, so the estimate adds up the custom tables, the span
     /// segments that are not sealed yet with their `.tidx` sidecars (cold-remote ones included,
     /// because their sealed copies stay on local disk until every upload has finished), every
-    /// eval `.tsst` file (remote ones
-    /// included), the span memtable that the WAL checkpoint flushes into a new segment, and the
-    /// largest single file of the video, spatial and training stores, which are rewritten one
-    /// file at a time. Merkle-DAG packs are not rewritten by the upgrade.
+    /// eval `.tsst` file (remote ones included), the Merkle-DAG packfiles (plus sidecar indexes,
+    /// disk chunk index when present, staged solid chunks, and compaction edges log), the span
+    /// memtable that the WAL checkpoint flushes into a new segment, and the largest single file
+    /// of the video, spatial and training stores, which are rewritten one file at a time.
     pub(super) fn tde_upgrade_staging(&self, db: &DbInner) -> TdeUpgradeStaging {
         let (segment_bytes, cold_remote_segments) = db.columnar.tde_upgrade_staging_bytes();
         let largest_rewritten_file = ["video_gop", "spatial_4d", "training_per"]
@@ -86,6 +86,7 @@ impl TrajectDb {
             tree_file_bytes(&self.storage_root.join("custom_tables")),
             segment_bytes,
             db.eval_lsm.tde_upgrade_staging_bytes(),
+            db.merkle.tde_upgrade_staging_bytes(),
             db.span_memtable.active_bytes() as u64,
             largest_rewritten_file,
         ]
@@ -150,7 +151,7 @@ pub(super) fn check_tde_upgrade_space(
     let needed = with_margin(staging.bytes);
     match available {
         Some(free) if free < needed => Err(DbError::InvalidArgument(format!(
-            "cannot enable whole-DB TDE: the upgrade writes re-encrypted copies of about {} bytes (custom tables, span segments including {} cold-remote segment(s), eval .tsst files) next to the plaintext files under '{}' and needs {needed} bytes free including a 10% margin, but only {free} bytes are available; nothing was changed, free disk space and retry",
+            "cannot enable whole-DB TDE: the upgrade writes re-encrypted copies of about {} bytes (custom tables, span segments including {} cold-remote segment(s), eval .tsst files, Merkle-DAG packfiles) next to the plaintext files under '{}' and needs {needed} bytes free including a 10% margin, but only {free} bytes are available; nothing was changed, free disk space and retry",
             staging.bytes,
             staging.cold_remote_segments,
             storage_root.display()
@@ -571,5 +572,221 @@ mod tests {
                 .expect("a writable open after a failed upgrade must be refused");
             assert!(err.to_string().contains("did not finish"), "{err}");
         }
+    }
+
+    #[test]
+    fn staging_estimate_covers_merkle_packfiles() {
+        let dir = Directory::new("merkle_estimate");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        // Store a raw PNG-prefixed media blob so it is written verbatim into chunks/pack_*.pak.
+        let mut png_blob = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_blob.extend((0..65_536u32).map(|i| (i.wrapping_mul(31) & 0xFF) as u8));
+        db.intern_multimodal_blob(&png_blob).unwrap();
+        db.flush().unwrap();
+
+        let chunks_dir = dir.0.join("chunks");
+        let pack_bytes: u64 = fs::read_dir(&chunks_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                s.starts_with("pack_") && s.ends_with(".pak")
+            })
+            .map(|e| e.metadata().unwrap().len())
+            .sum();
+        assert!(pack_bytes >= png_blob.len() as u64, "precondition: non-empty Merkle packfile");
+
+        let inner = db.inner.read().unwrap();
+        let staging = db.tde_upgrade_staging(&inner);
+        assert!(
+            staging.bytes >= pack_bytes,
+            "staging estimate {} must cover Merkle packfiles {pack_bytes}",
+            staging.bytes
+        );
+    }
+
+    #[test]
+    fn upgrade_reencrypts_merkle_span_payloads_and_media_blobs() {
+        let dir = Directory::new("merkle_payloads");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+        let msg_marker = "MERKLE_TDE_INPUT_MESSAGE_MARKER_ALPHA_90210";
+        let out_marker = "MERKLE_TDE_OUTPUT_TEXT_MARKER_BETA_44112";
+        let args_marker = "MERKLE_TDE_TOOL_ARGS_MARKER_GAMMA_77889";
+        let res_marker = "MERKLE_TDE_TOOL_RESULT_MARKER_DELTA_55667";
+        let attr_marker = "MERKLE_TDE_LARGE_ATTR_MARKER_EPSILON_33445";
+        let media_marker = b"MERKLE_TDE_RAW_PNG_MEDIA_MARKER_ZETA_88990";
+        let cdc_marker = b"MERKLE_TDE_FASTCDC_BLOB_MARKER_ETA_11223";
+
+        // Build enough multi-turn spans with non-empty payloads to exercise both v1 solid blocks
+        // and ZDF2 seekable trained-dictionary solid blocks (>= 128 KiB across >= 4 chunks).
+        let mut written_spans = Vec::new();
+        for i in 0..8u64 {
+            let large_attr = format!(
+                "{attr_marker}_idx_{i}_{}",
+                "payload_segment_".repeat(300)
+            );
+            let mut attrs = BTreeMap::new();
+            attrs.insert("doc.large_context".to_string(), JsonValue::String(large_attr));
+            let sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("agent_turn_{i}"),
+                user_id: "alice".into(),
+                start_ns: 1_700_000_000_000_000_000 + i * 1000,
+                end_ns: 1_700_000_000_000_000_500 + i * 1000,
+                input_messages: vec![
+                    ChatMessage::new(
+                        "system",
+                        format!("Shared system prompt prefix for {msg_marker} batch verification."),
+                    ),
+                    ChatMessage::new(
+                        "user",
+                        format!(
+                            "{msg_marker}_turn_{i}_{}",
+                            "conversation_turn_content_".repeat(400)
+                        ),
+                    ),
+                ],
+                output_text: format!(
+                    "{out_marker}_turn_{i}_{}",
+                    "assistant_response_body_".repeat(250)
+                ),
+                tool_args: format!("{{\"query\":\"{args_marker}_turn_{i}\",\"limit\":25}}"),
+                tool_result: format!(
+                    "{{\"status\":\"ok\",\"data\":\"{res_marker}_turn_{i}_{}\"}}",
+                    "tool_output_record_".repeat(200)
+                ),
+                attributes: attrs,
+                ..Span::default()
+            };
+            written_spans.push(sp);
+        }
+        db.ingest_spans(written_spans.clone()).unwrap();
+
+        // Store a standalone raw-passthrough media blob (PNG magic prevents Zstd solid packing
+        // so plaintext bytes sit verbatim in the packfile before upgrade).
+        let mut png_media = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_media.extend_from_slice(media_marker);
+        png_media.extend_from_slice(&[0x42u8; 4096]);
+        let png_hash = db.intern_multimodal_blob(&png_media).unwrap();
+
+        // Store a FastCDC chunked media blob (FM01 manifest + content chunks).
+        let mut fastcdc_blob = Vec::with_capacity(48 * 1024);
+        fastcdc_blob.extend_from_slice(cdc_marker);
+        for b in 0..48_000u32 {
+            fastcdc_blob.push((b.wrapping_mul(17).wrapping_add(b >> 5) & 0xFF) as u8);
+        }
+        let cdc_info = db.put_blob_fastcdc(&fastcdc_blob).unwrap();
+
+        db.flush().unwrap();
+
+        // Precondition: raw PNG media marker appears in plaintext packfiles before upgrade.
+        let read_all_pack_bytes = |root: &Path| -> Vec<u8> {
+            let mut combined = Vec::new();
+            let mut entries: Vec<PathBuf> = fs::read_dir(root.join("chunks"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.starts_with("pack_") && s.ends_with(".pak"))
+                })
+                .collect();
+            entries.sort();
+            for p in entries {
+                combined.extend_from_slice(&fs::read(p).unwrap());
+            }
+            combined
+        };
+        let packs_before = read_all_pack_bytes(&dir.0);
+        assert!(
+            packs_before
+                .windows(media_marker.len())
+                .any(|w| w == media_marker),
+            "precondition: plaintext raw media marker must exist in packfiles prior to upgrade"
+        );
+
+        // Enable whole-DB TDE on the populated plaintext directory.
+        FREE_BYTES_OVERRIDE.set(Some(u64::MAX));
+        db.rotate_encryption_key(1, KEY).unwrap();
+
+        let assert_hydrated = |handle: &TrajectDb| {
+            for sp in &written_spans {
+                let got = handle.get_trace_spans_hydrated(&sp.trace_id).unwrap();
+                assert_eq!(got.len(), 1, "span {} must hydrate", sp.name);
+                assert_eq!(got[0].input_messages, sp.input_messages);
+                assert_eq!(got[0].output_text, sp.output_text);
+                assert_eq!(got[0].tool_args, sp.tool_args);
+                assert_eq!(got[0].tool_result, sp.tool_result);
+                assert_eq!(
+                    got[0].attributes.get("doc.large_context"),
+                    sp.attributes.get("doc.large_context")
+                );
+            }
+            assert_eq!(handle.read_multimodal_blob(png_hash).unwrap(), png_media);
+            assert_eq!(
+                handle
+                    .get_blob_fastcdc(&cdc_info.blob_hash, 1024 * 1024)
+                    .unwrap()
+                    .unwrap(),
+                fastcdc_blob
+            );
+        };
+
+        // Verify hydrated readback immediately after upgrade (before reopen).
+        assert_hydrated(&db);
+
+        // Verify zero plaintext marker bytes remain inside any chunks/pack_*.pak file on disk.
+        let packs_after = read_all_pack_bytes(&dir.0);
+        assert!(!packs_after.is_empty(), "encrypted packfiles must be non-empty");
+        for marker in [
+            msg_marker.as_bytes(),
+            out_marker.as_bytes(),
+            args_marker.as_bytes(),
+            res_marker.as_bytes(),
+            attr_marker.as_bytes(),
+            media_marker.as_slice(),
+            cdc_marker.as_slice(),
+        ] {
+            assert!(
+                !packs_after.windows(marker.len()).any(|w| w == marker),
+                "plaintext marker {:?} remained in packfiles after TDE activation",
+                String::from_utf8_lossy(marker)
+            );
+        }
+
+        // Verify post-upgrade ingest and reopen with the master key ring.
+        let post_span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "post_upgrade_turn".into(),
+            user_id: "bob".into(),
+            start_ns: 1_700_000_000_000_100_000,
+            end_ns: 1_700_000_000_000_100_500,
+            input_messages: vec![ChatMessage::new("user", "post-upgrade encrypted message")],
+            output_text: "post-upgrade encrypted response".into(),
+            tool_args: "{\"k\":\"post\"}".into(),
+            tool_result: "{\"ok\":true}".into(),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![post_span.clone()]).unwrap();
+        db.flush().unwrap();
+        drop(db);
+
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.key_ring = Some(KeyRing::new(1, KEY));
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_hydrated(&reopened);
+        let got_post = reopened
+            .get_trace_spans_hydrated(&post_span.trace_id)
+            .unwrap();
+        assert_eq!(got_post.len(), 1);
+        assert_eq!(got_post[0].input_messages, post_span.input_messages);
+        assert_eq!(got_post[0].output_text, post_span.output_text);
+        assert_eq!(got_post[0].tool_args, post_span.tool_args);
+        assert_eq!(got_post[0].tool_result, post_span.tool_result);
     }
 }
