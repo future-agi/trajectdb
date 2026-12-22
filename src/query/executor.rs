@@ -104446,11 +104446,40 @@ fn build_show_create_ddl(
         ShowCreateKind::Table => {
             if let Some(actual) = resolve_custom_table_name(db, name) {
                 let schema = db.custom_tables().describe_table(&actual)?;
-                schema.check_owner_access(
-                    caller.role_name.as_deref(),
-                    caller.is_admin,
-                    caller.tenant_scope.as_deref(),
-                )?;
+                if !caller.is_admin {
+                    if schema.owner_role.is_some() || schema.tenant_scope.is_some() {
+                        schema.check_owner_access(
+                            caller.role_name.as_deref(),
+                            caller.is_admin,
+                            caller.tenant_scope.as_deref(),
+                        )?;
+                    } else if let Some(role_name) = caller.role_name.as_deref() {
+                        let role_opt = {
+                            let g = db
+                                .inner
+                                .read()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            g.get_role_effective(role_name)?
+                        };
+                        let allowed = role_opt.is_some_and(|role| {
+                            role.is_superuser
+                                || role.allows_table(&actual)
+                                || role.allows_table(&schema.name)
+                                || role.allows_table(&low)
+                        });
+                        if !allowed {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{role_name}' on SHOW CREATE TABLE '{name}'"
+                            )));
+                        }
+                    } else {
+                        schema.check_owner_access(
+                            caller.role_name.as_deref(),
+                            caller.is_admin,
+                            caller.tenant_scope.as_deref(),
+                        )?;
+                    }
+                }
                 return db.custom_tables().show_create_table(&actual);
             }
             if db

@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use trajectdb::cluster::coordinator::{
-    parse_shard_spec, spawn_coordinator_with_config, CoordinatorConfig,
+    parse_shard_spec, spawn_coordinator_with_config, CoordinatorApiKeyPolicy, CoordinatorConfig,
 };
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
@@ -2013,7 +2013,8 @@ fn test_multishard_coordinator_wide_table_show_create_and_fail_closed_schema_err
         let h0 = thread::spawn(move || {
             while !stop0.load(Ordering::Acquire) {
                 if let Ok((mut stream, _)) = s0_listener.accept() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
@@ -2043,7 +2044,8 @@ fn test_multishard_coordinator_wide_table_show_create_and_fail_closed_schema_err
         let h1 = thread::spawn(move || {
             while !stop1.load(Ordering::Acquire) {
                 if let Ok((mut stream, _)) = s1_listener.accept() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
@@ -2103,5 +2105,407 @@ fn test_multishard_coordinator_wide_table_show_create_and_fail_closed_schema_err
         drop(coord);
         h0.join().unwrap();
         h1.join().unwrap();
+    }
+}
+
+fn ch_http_post_raw(addr: &str, api_key: Option<&str>, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect coordinator");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let auth_hdr = api_key
+        .map(|k| format!("Authorization: Bearer {k}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write HTTP req");
+    stream.flush().expect("flush HTTP req");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read HTTP resp");
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, resp_body.to_string())
+}
+
+/// Verifies that keyless multi-shard `JSONEachRow` inserts (and relocated `ReplacingMergeTree`
+/// deletes) succeed on custom tables whose names contain `-`, `--`, or start with a digit,
+/// including tables with hyphenated `ReplacingMergeTree` / `ORDER BY` column names.
+#[test]
+fn test_multishard_coordinator_hyphenated_and_digit_table_names() {
+    let dir = temp_dir("coord_hyphenated_tables");
+    let s0_db = TrajectDb::open(DbConfig::new(dir.join("shard0"))).unwrap();
+    let s1_db = TrajectDb::open(DbConfig::new(dir.join("shard1"))).unwrap();
+    let s0_srv = spawn_server(s0_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let s1_srv = spawn_server(s1_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let spec = format!("0=http://{},1=http://{}", s0_srv.addr, s1_srv.addr);
+    let ring = parse_shard_spec(&spec).unwrap();
+    let coord =
+        spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let coord_addr = coord.addr.to_string();
+    let coord_url = format!("http://{coord_addr}");
+    let sink = RemoteHttpTrajectDbSink::from_url(
+        &coord_url,
+        None,
+        None,
+        None,
+        NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        },
+    )
+    .unwrap();
+
+    // 1. Plain MergeTree table with `-` in its name (`events-2024`), keyless insert via ClickHouse HTTP.
+    sink.execute_ddl(
+        "CREATE TABLE IF NOT EXISTS `events-2024` (`id` Int64, `payload` String) \
+         ENGINE = MergeTree() ORDER BY (`id`)",
+    )
+    .unwrap();
+    let (st, resp) = ch_http_post_raw(
+        &coord_addr,
+        None,
+        "INSERT INTO `events-2024` FORMAT JSONEachRow\n{\"id\":1,\"payload\":\"hyphen-ok\"}\n",
+    );
+    assert_eq!(st, 200, "events-2024 keyless insert must succeed: {resp}");
+    let mt_res = s0_db
+        .query("SELECT id, payload FROM `events-2024` ORDER BY id")
+        .unwrap();
+    assert_eq!(mt_res.rows.len(), 1);
+    assert_eq!(mt_res.rows[0][0].as_i64(), Some(1));
+    assert_eq!(mt_res.rows[0][1].as_str(), Some("hyphen-ok"));
+
+    // 2. Relocated ReplacingMergeTree table with `--` in its name (`orders--archive`):
+    //    live row with source `is_deleted = 1` routes only to its trace_id shard (not broadcast),
+    //    and relocated tombstone with `trace_id = null` broadcasts to all shards.
+    sink.execute_ddl(
+        "CREATE TABLE IF NOT EXISTS `orders--archive` (\
+         `id` Int64, \
+         `trace_id` Nullable(String), \
+         `is_deleted` Int64, \
+         `__trajectdb_cdc_version` Int64 DEFAULT 0, \
+         `__trajectdb_cdc_is_deleted` Int64 DEFAULT 0\
+         ) ENGINE = ReplacingMergeTree(`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`) \
+         ORDER BY (`id`)",
+    )
+    .unwrap();
+
+    // Find a valid 32-hex trace_id that routes to shard 1 so we prove tombstone broadcast reaches shard 1!
+    let ring_check = parse_shard_spec(&spec).unwrap();
+    let shard1_tid = (1..=10_000u64)
+        .map(|i| format!("{i:032x}"))
+        .find(|t| ring_check.route(t).is_some_and(|sg| sg.shard_id == 1))
+        .expect("find shard 1 trace_id");
+
+    let live_body = format!(
+        "INSERT INTO `orders--archive` FORMAT JSONEachRow\n\
+         {{\"id\":10,\"trace_id\":\"{shard1_tid}\",\"is_deleted\":1,\"__trajectdb_cdc_version\":1,\"__trajectdb_cdc_is_deleted\":0}}\n"
+    );
+    let (st, resp) = ch_http_post_raw(&coord_addr, None, &live_body);
+    assert_eq!(st, 200, "orders--archive live insert must succeed: {resp}");
+    assert_eq!(
+        s0_db
+            .query("SELECT id FROM `orders--archive` FINAL")
+            .unwrap()
+            .rows
+            .len(),
+        0,
+        "live row with source is_deleted=1 must not be broadcast to shard 0"
+    );
+    assert_eq!(
+        s1_db
+            .query("SELECT id FROM `orders--archive` FINAL")
+            .unwrap()
+            .rows
+            .len(),
+        1,
+        "live row must land on shard 1"
+    );
+
+    let del_body = "INSERT INTO `orders--archive` FORMAT JSONEachRow\n\
+        {\"id\":10,\"trace_id\":null,\"is_deleted\":0,\"__trajectdb_cdc_version\":2,\"__trajectdb_cdc_is_deleted\":1}\n";
+    let (st, resp) = ch_http_post_raw(&coord_addr, None, del_body);
+    assert_eq!(st, 200, "orders--archive delete insert must succeed: {resp}");
+    assert_eq!(
+        s1_db
+            .query("SELECT id FROM `orders--archive` FINAL")
+            .unwrap()
+            .rows
+            .len(),
+        0,
+        "relocated delete tombstone with NULL trace_id must broadcast to shard 1 and remove row 10"
+    );
+
+    // 3. Digit-leading table name (`2024_events`) with hyphenated engine & ORDER BY column names.
+    sink.execute_ddl(
+        "CREATE TABLE IF NOT EXISTS `2024_events` (\
+         `row-id` Int64, \
+         `ver-col` Int64 DEFAULT 0, \
+         `del-col` Int64 DEFAULT 0\
+         ) ENGINE = ReplacingMergeTree(`ver-col`, `del-col`) ORDER BY (`row-id`)",
+    )
+    .unwrap();
+    let (st, resp) = ch_http_post_raw(
+        &coord_addr,
+        None,
+        "INSERT INTO `2024_events` FORMAT JSONEachRow\n{\"row-id\":7,\"ver-col\":1,\"del-col\":0}\n",
+    );
+    assert_eq!(st, 200, "2024_events keyless insert must succeed: {resp}");
+    assert_eq!(
+        s0_db
+            .query("SELECT `row-id` FROM `2024_events` FINAL")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+
+    drop(coord);
+    drop(s0_srv);
+    drop(s1_srv);
+    drop(s0_db);
+    drop(s1_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Verifies that a non-admin writer role inserting keyless rows (and relocated CDC tombstones)
+/// into an unowned admin-created custom table on a 2-shard coordinator succeeds under both
+/// `with_api_key_policies` (no coordinator admin key) and `with_api_keys_file` (coordinator admin
+/// key present), while unauthorized roles still receive HTTP 403 with zero rows written.
+#[test]
+fn test_multishard_coordinator_non_admin_writer_on_unowned_table() {
+    for use_keys_file in [false, true] {
+        let label = if use_keys_file {
+            "keys_file"
+        } else {
+            "key_policies"
+        };
+        let dir = temp_dir(&format!("coord_non_admin_writer_{label}"));
+        let s0_db = TrajectDb::open(DbConfig::new(dir.join("shard0"))).unwrap();
+        let s1_db = TrajectDb::open(DbConfig::new(dir.join("shard1"))).unwrap();
+
+        let admin_key = "sk-adm-unowned-9001";
+        let writer_key = "sk-wri-unowned-9002";
+        let restricted_key = "sk-res-unowned-9003";
+        let ro_key = "sk-ro-unowned-9004";
+
+        for db in [&s0_db, &s1_db] {
+            db.query(&format!(
+                "CREATE ROLE admin SUPERUSER WRITE API_KEY '{admin_key}'"
+            ))
+            .unwrap();
+            db.query(&format!("CREATE ROLE writer WRITE API_KEY '{writer_key}'"))
+                .unwrap();
+            db.query("GRANT SELECT ON shared_mt TO writer").unwrap();
+            db.query("GRANT SELECT ON shared_rmt TO writer").unwrap();
+            db.query(&format!(
+                "CREATE ROLE restricted_writer WRITE API_KEY '{restricted_key}'"
+            ))
+            .unwrap();
+            db.query("GRANT SELECT ON unrelated_table TO restricted_writer")
+                .unwrap();
+            db.query(&format!("CREATE ROLE reader_only API_KEY '{ro_key}'"))
+                .unwrap();
+            db.query("GRANT SELECT ON shared_mt TO reader_only")
+                .unwrap();
+        }
+
+        let s0_srv = spawn_server(s0_db.clone(), "127.0.0.1:0", 4).unwrap();
+        let s1_srv = spawn_server(s1_db.clone(), "127.0.0.1:0", 4).unwrap();
+        let spec = format!("0=http://{},1=http://{}", s0_srv.addr, s1_srv.addr);
+        let ring = parse_shard_spec(&spec).unwrap();
+
+        let coord_cfg = if use_keys_file {
+            let keys_file = dir.join("api_keys.txt");
+            fs::write(
+                &keys_file,
+                format!(
+                    "admin:{admin_key}\n\
+                     writer:{writer_key}\n\
+                     restricted_writer:{restricted_key}\n\
+                     reader_only:{ro_key}:readonly=true\n"
+                ),
+            )
+            .unwrap();
+            CoordinatorConfig::new("127.0.0.1:0")
+                .with_api_keys_file(&keys_file)
+                .unwrap()
+        } else {
+            CoordinatorConfig::new("127.0.0.1:0").with_api_key_policies(vec![
+                CoordinatorApiKeyPolicy::new("admin", admin_key, true, true, BTreeMap::new()),
+                CoordinatorApiKeyPolicy::new("writer", writer_key, false, true, BTreeMap::new()),
+                CoordinatorApiKeyPolicy::new(
+                    "restricted_writer",
+                    restricted_key,
+                    false,
+                    true,
+                    BTreeMap::new(),
+                ),
+                CoordinatorApiKeyPolicy::new("reader_only", ro_key, false, false, BTreeMap::new()),
+            ])
+        };
+
+        let coord = spawn_coordinator_with_config(ring, coord_cfg).unwrap();
+        let coord_url = format!("http://{}", coord.addr);
+        let policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        let admin_sink = RemoteHttpTrajectDbSink::from_url(
+            &coord_url,
+            Some(admin_key.to_string()),
+            None,
+            None,
+            policy,
+        )
+        .unwrap();
+        let writer_sink = RemoteHttpTrajectDbSink::from_url(
+            &coord_url,
+            Some(writer_key.to_string()),
+            None,
+            None,
+            policy,
+        )
+        .unwrap();
+        let restricted_sink = RemoteHttpTrajectDbSink::from_url(
+            &coord_url,
+            Some(restricted_key.to_string()),
+            None,
+            None,
+            policy,
+        )
+        .unwrap();
+        let ro_sink = RemoteHttpTrajectDbSink::from_url(
+            &coord_url,
+            Some(ro_key.to_string()),
+            None,
+            None,
+            policy,
+        )
+        .unwrap();
+
+        // Admin creates two UNOWNED custom tables (plain MergeTree + relocated ReplacingMergeTree).
+        admin_sink
+            .execute_ddl(
+                "CREATE TABLE IF NOT EXISTS `shared_mt` (`id` Int64, `val` String) \
+                 ENGINE = MergeTree() ORDER BY (`id`)",
+            )
+            .unwrap();
+        admin_sink
+            .execute_ddl(
+                "CREATE TABLE IF NOT EXISTS `shared_rmt` (\
+                 `id` Int64, \
+                 `trace_id` Nullable(String), \
+                 `is_deleted` Int64, \
+                 `__trajectdb_cdc_version` Int64 DEFAULT 0, \
+                 `__trajectdb_cdc_is_deleted` Int64 DEFAULT 0\
+                 ) ENGINE = ReplacingMergeTree(`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`) \
+                 ORDER BY (`id`)",
+            )
+            .unwrap();
+
+        // 1. Non-admin writer inserts a keyless row into unowned MergeTree -> MUST succeed (200 OK).
+        let mut mt_row: CustomRow = BTreeMap::new();
+        mt_row.insert("id".into(), JsonValue::Int(1));
+        mt_row.insert("val".into(), JsonValue::String("writer-ok".into()));
+        writer_sink
+            .insert_rows("shared_mt", vec![mt_row], &format!("wri-mt-{label}"))
+            .unwrap();
+        let mt_rows = s0_db.query("SELECT id, val FROM `shared_mt`").unwrap().rows;
+        assert_eq!(mt_rows.len(), 1, "{label}: expected 1 row in shared_mt");
+        assert_eq!(mt_rows[0][1].as_str(), Some("writer-ok"));
+
+        // 2. Non-admin writer inserts a live row routed to shard 1 + a keyless relocated tombstone
+        //    into unowned ReplacingMergeTree -> MUST succeed and remove the row from shard 1!
+        let ring_check = parse_shard_spec(&spec).unwrap();
+        let shard1_tid = (1..=10_000u64)
+            .map(|i| format!("{i:032x}"))
+            .find(|t| ring_check.route(t).is_some_and(|sg| sg.shard_id == 1))
+            .expect("find shard 1 trace_id");
+
+        let mut live: CustomRow = BTreeMap::new();
+        live.insert("id".into(), JsonValue::Int(100));
+        live.insert("trace_id".into(), JsonValue::String(shard1_tid));
+        live.insert("is_deleted".into(), JsonValue::Int(1));
+        live.insert("__trajectdb_cdc_version".into(), JsonValue::Int(1));
+        live.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(0));
+        writer_sink
+            .insert_rows("shared_rmt", vec![live], &format!("wri-rmt-live-{label}"))
+            .unwrap();
+        assert_eq!(
+            s1_db
+                .query("SELECT id FROM `shared_rmt` FINAL")
+                .unwrap()
+                .rows
+                .len(),
+            1,
+            "{label}: live row must land on shard 1"
+        );
+
+        let mut tomb: CustomRow = BTreeMap::new();
+        tomb.insert("id".into(), JsonValue::Int(100));
+        tomb.insert("trace_id".into(), JsonValue::Null);
+        tomb.insert("is_deleted".into(), JsonValue::Int(0));
+        tomb.insert("__trajectdb_cdc_version".into(), JsonValue::Int(2));
+        tomb.insert("__trajectdb_cdc_is_deleted".into(), JsonValue::Int(1));
+        writer_sink
+            .insert_rows("shared_rmt", vec![tomb], &format!("wri-rmt-del-{label}"))
+            .unwrap();
+        assert_eq!(
+            s1_db
+                .query("SELECT id FROM `shared_rmt` FINAL")
+                .unwrap()
+                .rows
+                .len(),
+            0,
+            "{label}: relocated delete tombstone by non-admin writer must remove row on shard 1"
+        );
+
+        // 3. Restricted non-admin role (without table grant) and read-only role MUST still be
+        //    refused with 403 and write zero rows.
+        let mut bad_row: CustomRow = BTreeMap::new();
+        bad_row.insert("id".into(), JsonValue::Int(999));
+        bad_row.insert("val".into(), JsonValue::String("denied".into()));
+        let err_res = restricted_sink
+            .insert_rows(
+                "shared_mt",
+                vec![bad_row.clone()],
+                &format!("res-denied-{label}"),
+            )
+            .expect_err("restricted role without grant must be denied");
+        assert!(
+            err_res.to_string().contains("403")
+                || err_res
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("permission denied"),
+            "{label}: unexpected restricted error: {err_res}"
+        );
+        let err_ro = ro_sink
+            .insert_rows("shared_mt", vec![bad_row], &format!("ro-denied-{label}"))
+            .expect_err("read-only role must be denied");
+        assert!(
+            err_ro.to_string().contains("403")
+                || err_ro
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("write"),
+            "{label}: unexpected read-only error: {err_ro}"
+        );
+        assert_eq!(
+            s0_db.query("SELECT id FROM `shared_mt`").unwrap().rows.len(),
+            1,
+            "{label}: denied inserts must leave row count unchanged"
+        );
+
+        drop(coord);
+        drop(s0_srv);
+        drop(s1_srv);
+        drop(s0_db);
+        drop(s1_db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
