@@ -172,7 +172,7 @@ curl -s http://127.0.0.1:4318/api/v1/stats | jq '{
 
 ### A. Live End-to-End HTTP Server Benchmark (`deploy/benchmarks/bench_lossless_codecs.py`, `profile=balanced`)
 
-Measured live over HTTP with the synthetic inputs in `deploy/benchmarks/bench_lossless_codecs.py`, against a local Darwin arm64 server (build profile not recorded in the artifact) started with `--compression-profile balanced`, with **SHA-256 bit-exact round-trip verification** before and after a full server restart (`5/5` blobs + `7/7` images, including a 4-hop `FD01`/`TD01` delta chain). Blob rows were uploaded through `POST /api/v1/blobs` and image rows through `POST /api/v1/media/image`. The run is recorded in `deploy/benchmarks/codec_benchmark_results.json`, including the server binary's SHA-256 digest and per-request PUT / GET latencies. Each upload response reports its own stored byte count. A blob can reuse chunks from earlier uploads: the 37-byte prefix shift reused 13 of 14 chunks (`92.9%` dedup).
+Measured live over HTTP with the synthetic inputs in `deploy/benchmarks/bench_lossless_codecs.py`, against a local Darwin arm64 debug server started with `--compression-profile balanced`, with **SHA-256 bit-exact round-trip verification** before and after a full server restart (`5/5` blobs + `7/7` images, including a 4-hop `FD01`/`TD01` delta chain). Blob rows were uploaded through `POST /api/v1/blobs` and image rows through `POST /api/v1/media/image`. The run is recorded in `deploy/benchmarks/codec_benchmark_results.json` (which records `platform: "Darwin arm64"`, the server binary's SHA-256 digest, and per-request PUT / GET latencies; see [Real-World Benchmarks](../benchmarks/real-world-benchmarks.md#4-live-multimodal-lossless-codec-http-benchmark-bench_lossless_codecspy)). Each upload response reports its own stored byte count. A blob can reuse chunks from earlier uploads: the 37-byte prefix shift reused 13 of 14 chunks (`92.9%` dedup).
 
 | Endpoint & Workload (`profile=balanced`, SHA-256 verified) | Format / Codec | Raw Bytes | Stored Bytes | Measured Ratio |
 | :--- | :--- | ---: | ---: | ---: |
@@ -190,7 +190,7 @@ Measured live over HTTP with the synthetic inputs in `deploy/benchmarks/bench_lo
 | 256x256 Gray16 Depth Map (TI01) | `ti01_zstd` | `131,072 B` | `2,273 B` | `57.66×` |
 | 256 × 128-dim `f32` vectors (`.thnsw` v3, `/api/v1/stats` after flush) | `THN3` + `TV01` | `131,072 B` | `113,354 B` | `1.16×` |
 
-Per-request chunk, dedup and latency detail from the same artifact. The artifact does not record the server build profile, so treat the PUT / GET latencies as indicative only.
+Per-request chunk, dedup and latency detail from the same artifact. Because this run used a local Darwin arm64 debug build (and the JSON does not record a release build profile), treat the PUT / GET latencies as indicative debug-build figures only.
 
 | Workload | Chunks | Deduped Chunks | `is_delta` | PUT | GET |
 | :--- | ---: | ---: | :---: | ---: | ---: |
@@ -211,15 +211,13 @@ The script checked SHA-256 digests for all 5 blobs and 7 images before and after
 
 For 256 vectors of 128 `f32` elements, `/api/v1/stats` reported `131,072 B` raw and `113,354 B` compressed (`1.16×`) after flush. The HTTP benchmark measures only vector size counters. The Rust test `test_1_exact_f32_lossless_vectors_thnsw_restart` in `tests/e2e_v06_lossless_codecs.rs` compares vector values bit by bit after restart.
 
-### B. Real-World Public Dataset Storage Impact (`profile=balanced`)
+### B. Real-World Public Dataset Storage Impact
 
-- **Azure GHCP Coding Agent 2026 (`313,642` spans):** `.tseg` columnar footprint **`26.34 MiB`** (**`43.3×`** vs raw JSONL / **`8.5×`** vs ingested JSON, **`88.1 B/span`**).
-- **SWE-bench / SWE-smith (`83,252` multi-turn coding spans, `533.99 MiB` logical text):** `.tseg` (`10.84 MiB`) + Merkle `TC01` (`43.01 MiB`) = **`53.85 MiB`** (**`12.41×` / `91.94%` Merkle dedup**). This excludes the `.tidx` full-text index and other non-WAL files, so it is not the full storage footprint.
-- **LeRobot v3.0 DROID 1.0.1 (`321,344` robot frames):** `.tseg` (`30.59 MiB`) + Merkle (`0.08 MiB`) = **`30.67 MiB`** (**`9.2×`** vs JSON / **`2.8×`** vs 17-col Arrow, **`100.1 B/frame`**).
+Historical storage-footprint numbers for public datasets (GHCP, SWE-smith, DROID) are not reported here because no complete committed measurement artifacts with machine, binary, and storage breakdowns are archived in the repository. To measure storage impact on your own host with `--compression-profile balanced`, run `deploy/benchmarks/bench_real_world_datasets.py` as documented in [Real-World Benchmarks & Public Dataset Handbook](../benchmarks/real-world-benchmarks.md).
 
 ### C. Micro-Benchmark Unit-Test Suite (`cargo test --lib -- codec::`)
 
-Every workload below is verified **100% bit-exact lossless** (`decode(encode(x)) == x`, exact `f32::to_bits()`/`f64::to_bits()`, exact pixel/byte equality) in the codec unit & E2E integration test suites. The byte counts and ratios are from a recorded run, not exact test assertions: the tests assert lower bounds instead, such as `>3×` on the RGBA screenshot, `>4×` on the `Gray16` depth map, `>10×` on the 3%-changed frame and `>80%` FastCDC byte reuse (`src/codec/media.rs`). The two `TI01` rows that name `LzRans` were recorded with an earlier codec set; the current `Balanced` profile does not try `LzRans` for `TI01` (section 2), so current ratios on those images differ (compare section 7A).
+Every workload below is verified **100% bit-exact lossless** (`decode(encode(x)) == x`, exact `f32::to_bits()`/`f64::to_bits()`, exact pixel/byte equality) in the codec unit & E2E integration test suites. The byte counts and ratios are illustrative unit-test measurements rather than exact test assertions: the tests assert lower bounds instead, such as `>3×` on the RGBA screenshot, `>4×` on the `Gray16` depth map, `>10×` on the 3%-changed frame and `>80%` FastCDC byte reuse (`src/codec/media.rs`). For current `Balanced` `TI01` image and `FD01`/`TD01` frame-delta compression ratios (where `Balanced` tries `Raw`, `Rle`, `Lz4Fast`, and `Zstd`, not `LzRans`), see the committed HTTP benchmark results in section 7A (`deploy/benchmarks/codec_benchmark_results.json`).
 
 | Workload | Raw Size | Baseline | TrajectDB Lossless Codec | Measured Ratio |
 | :--- | :---: | :--- | :--- | :---: |
@@ -227,9 +225,6 @@ Every workload below is verified **100% bit-exact lossless** (`decode(encode(x))
 | **High-cardinality telemetry URLs** (500 rows) | `62,500 B` | — | `FSST` (`FS01`, `O(1)` random access): **`12,984 B`** (`4.81×`) / `columnar_auto` (`LZR1`): **`1,189 B`** | **`4.81×` / `52.57×`** |
 | **1536-dim normalized `f32` Gaussian embedding** | `6,144 B` | Raw `LZ4`: `6,149 B` (`1.00×`) | `TV01` (`bit_shuffle+lz_rans`, exact `to_bits()`): **`5,425 B`** | **`1.13×`** |
 | **Smooth robotics `f64` kinematics** (1,024 pts) | `8,192 B` | `Gorilla`: `7,665 B` (`1.07×`) | `Chimp128`: **`6,827 B`** (`1.20×`) / `columnar_auto`: **`6,691 B`** | **`1.20×` / `1.22×`** |
-| **256×256 RGBA UI screenshot** | `262,144 B` | — | `TI01` (`YCoCg-R` + PNG adaptive + `LzRans`): **`576 B`** | **`455.11×`** |
-| **256×256 3%-changed sequential frame** | `262,144 B` | — | `TD01` Temporal Frame-Delta: **`79 B`** | **`3,318.28×`** |
-| **256×256 `Gray16` depth map** | `131,072 B` | — | `TI01` (PNG adaptive + `LzRans`): **`1,188 B`** | **`110.33×`** |
 | **FastCDC blob** (128 KiB random + 37 B prefix insert) | `131,072 B` | — | Shift-invariant content-defined chunking (`FM01`) | **`95.8%` byte dedup** |
 
 ---
