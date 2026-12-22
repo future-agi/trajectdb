@@ -17,7 +17,6 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Run a Python verification script requiring `module`.
@@ -77,13 +76,11 @@ fn run_python_with_module(
     None
 }
 
-/// Resolve a `NODE_PATH` that can `require('@clickhouse/client')`, installing into a shared
-/// process-temp cache via `npm` on demand when `node` + `npm` are available on `PATH`.
-/// Delegates to [`crate::require::require_or_skip`] when unavailable (panics under
-/// `TDB_STRICT_SKIPS=1`).
+/// Resolve a `NODE_PATH` that can `require('@clickhouse/client')`, installing into a per-call
+/// isolated temp directory via `npm` on demand when `node` + `npm` are available on `PATH` (safe
+/// under parallel multi-process `cargo nextest` execution). Delegates to
+/// [`crate::require::require_or_skip`] when unavailable (panics under `TDB_STRICT_SKIPS=1`).
 fn run_node_with_ch_client(script: &str, args: &[&str]) -> Option<Output> {
-    static INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
     let node_can_require = |node_path: Option<&str>| -> bool {
         let mut cmd = Command::new("node");
         if let Some(np) = node_path {
@@ -113,38 +110,51 @@ fn run_node_with_ch_client(script: &str, args: &[&str]) -> Option<Output> {
         .unwrap_or(false);
 
     if has_node && has_npm {
-        let _guard = INSTALL_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
-        let cache_dir = std::env::temp_dir().join("tdb_e2e_ch_js_client_1_11_1");
-        let nm_dir = cache_dir.join("node_modules");
-        let nm_str = nm_dir.to_string_lossy().into_owned();
-        if !node_can_require(Some(&nm_str)) {
-            let _ = std::fs::create_dir_all(&cache_dir);
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let tmp_js = TempDirGuard::new(&format!("ch_js_client_{attempt}"));
+            let pkg_json = tmp_js.0.join("package.json");
+            let _ = std::fs::write(&pkg_json, r#"{"name":"tdb-e2e-ch","private":true}"#);
+            let npm_cache = tmp_js.0.join("npm-cache");
+            let nm_dir = tmp_js.0.join("node_modules");
+            let nm_str = nm_dir.to_string_lossy().into_owned();
             let inst = Command::new("npm")
-                .current_dir(&cache_dir)
+                .current_dir(&tmp_js.0)
+                .env("npm_config_cache", &npm_cache)
                 .args([
                     "install",
-                    "--no-save",
                     "--no-audit",
                     "--no-fund",
                     "@clickhouse/client@1.11.1",
                 ])
                 .output();
-            if inst.as_ref().is_ok_and(|o| o.status.success()) && node_can_require(Some(&nm_str)) {
-                let mut cmd = Command::new("node");
-                cmd.env("NODE_PATH", &nm_str)
-                    .arg("-e")
-                    .arg(script)
-                    .args(args);
-                return Some(cmd.output().expect("run node @clickhouse/client verification"));
+            match inst {
+                Ok(o) if o.status.success() && node_can_require(Some(&nm_str)) => {
+                    let mut cmd = Command::new("node");
+                    cmd.env("NODE_PATH", &nm_str)
+                        .arg("-e")
+                        .arg(script)
+                        .args(args);
+                    return Some(cmd.output().expect("run node @clickhouse/client verification"));
+                }
+                Ok(o) => {
+                    last_err = format!(
+                        "npm install exited {:?}: stdout={} stderr={}",
+                        o.status.code(),
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                }
+                Err(e) => {
+                    last_err = format!("failed to spawn npm: {e}");
+                }
             }
-        } else {
-            let mut cmd = Command::new("node");
-            cmd.env("NODE_PATH", &nm_str)
-                .arg("-e")
-                .arg(script)
-                .args(args);
-            return Some(cmd.output().expect("run node @clickhouse/client verification"));
         }
+        crate::require::require_or_skip(
+            crate::require::Capability::Node,
+            &format!("failed to provision '@clickhouse/client' via npm ({last_err})"),
+        );
+        return None;
     }
 
     crate::require::require_or_skip(
@@ -154,11 +164,13 @@ fn run_node_with_ch_client(script: &str, args: &[&str]) -> Option<Output> {
     None
 }
 
+use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
 use trajectdb::cluster::sharding::ConsistentHashRing;
 use trajectdb::codec::json::{self, JsonValue};
-use trajectdb::engine::TrajectDb;
-use trajectdb::server::http::{HttpServerConfig, spawn_server_with_config};
+use trajectdb::engine::{AuthenticatedPrincipal, TrajectDb};
+use trajectdb::server::http::{HttpRequest, HttpServerConfig, spawn_server_with_config};
+use trajectdb::server::routes::handle_request_with_principal;
 use trajectdb::streaming::NetworkEndpointPolicy;
 use trajectdb::streaming::pg_cdc::{PgCdcSink, RemoteHttpTrajectDbSink};
 use trajectdb::{DbConfig, Span, SpanId, SpanKind, SpanStatus, TraceId};
@@ -1789,4 +1801,149 @@ fn correlated_subqueries_over_spans_decorrelate_linearly_with_exact_parity() {
         vec![vec![JsonValue::Int(1)]],
         "selective outer query must succeed via per-row fallback when eager decorrelation exceeds soft memory cap"
     );
+}
+
+#[test]
+fn clickhouse_http_param_binding_respects_apply_level_gate() {
+    let tmp = TempDirGuard::new("ch_param_apply_level");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    db.query("CREATE TABLE lvl_str (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE lvl_num (id Int64, n Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE lvl_dec (id Int64, d Float64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+
+    let admin = || AuthenticatedPrincipal {
+        actor: "apply_test".into(),
+        resolved_role: None,
+        is_admin: true,
+        is_superuser: true,
+        can_write: true,
+        tenant_scopes: vec![],
+        unscoped_single_tenant: true,
+        auth_method: "apply_test",
+        forwarding_credential: None,
+    };
+
+    let run_ch_http = |query: &str, body: &str| {
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: query.into(),
+            headers: Default::default(),
+            body: body.as_bytes().to_vec(),
+        };
+        handle_request_with_principal(&db, &req, admin())
+    };
+
+    // 1. Level-1 replicated apply preserves legacy (pre-level-2) parameter binding:
+    //    - String `{v:String}` and `%(v)s` do NOT run TSV unescaping (`it\'s` stays literal `it\'s`).
+    //    - `Array(T)` after `(` renders as legacy tuple/list (not `[...]`), so `arraySum((1, 2, 3))` = 0.
+    //    - `Decimal` rejects scientific-notation exponent `1e3` with HTTP 400.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+
+        let r_str = run_ch_http(
+            "param_v=it%5C%27s",
+            "INSERT INTO lvl_str VALUES (1, {v:String})",
+        );
+        assert_eq!(r_str.status, 200, "lvl1 string insert failed: {}", String::from_utf8_lossy(&r_str.body));
+
+        let r_py = run_ch_http(
+            "param_v=a%5Ctb",
+            "INSERT INTO lvl_str VALUES (2, %(v)s)",
+        );
+        assert_eq!(r_py.status, 200, "lvl1 %(v)s insert failed: {}", String::from_utf8_lossy(&r_py.body));
+
+        let r_arr = run_ch_http(
+            "param_p=%5B1,2,3%5D",
+            "INSERT INTO lvl_num VALUES (1, arraySum({p:Array(Int64)}))",
+        );
+        assert_eq!(r_arr.status, 200, "lvl1 array insert failed: {}", String::from_utf8_lossy(&r_arr.body));
+
+        let r_dec = run_ch_http(
+            "param_d=1e3",
+            "INSERT INTO lvl_dec VALUES (1, {d:Decimal(10, 2)})",
+        );
+        assert_eq!(
+            r_dec.status, 400,
+            "lvl1 Decimal exponent must be rejected with 400: status={} body={}",
+            r_dec.status,
+            String::from_utf8_lossy(&r_dec.body)
+        );
+    }
+
+    // 2. Level-2 replicated apply enables the new ClickHouse HTTP parameter binding:
+    //    - String `{v:String}` and `%(v)s` run TSV unescaping (`it\'s` -> `it's`, `a\tb` -> `a\tb`).
+    //    - `Array(T)` after `(` renders as `[1, 2, 3]`, so `arraySum([1, 2, 3])` = 6.
+    //    - `Decimal` accepts finite scientific-notation exponent `1e3` -> `1000`.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+
+        let r_str = run_ch_http(
+            "param_v=it%5C%27s",
+            "INSERT INTO lvl_str VALUES (10, {v:String})",
+        );
+        assert_eq!(r_str.status, 200, "lvl2 string insert failed: {}", String::from_utf8_lossy(&r_str.body));
+
+        let r_py = run_ch_http(
+            "param_v=a%5Ctb",
+            "INSERT INTO lvl_str VALUES (20, %(v)s)",
+        );
+        assert_eq!(r_py.status, 200, "lvl2 %(v)s insert failed: {}", String::from_utf8_lossy(&r_py.body));
+
+        let r_arr = run_ch_http(
+            "param_p=%5B1,2,3%5D",
+            "INSERT INTO lvl_num VALUES (10, arraySum({p:Array(Int64)}))",
+        );
+        assert_eq!(r_arr.status, 200, "lvl2 array insert failed: {}", String::from_utf8_lossy(&r_arr.body));
+
+        let r_dec = run_ch_http(
+            "param_d=1e3",
+            "INSERT INTO lvl_dec VALUES (10, {d:Decimal(10, 2)})",
+        );
+        assert_eq!(r_dec.status, 200, "lvl2 Decimal exponent failed: {}", String::from_utf8_lossy(&r_dec.body));
+    }
+
+    // 3. Direct single-node request (outside any ApplyLevelScope) matches level 2.
+    let r_direct = run_ch_http(
+        "param_d=1e3",
+        "INSERT INTO lvl_dec VALUES (20, {d:Decimal(10, 2)})",
+    );
+    assert_eq!(r_direct.status, 200);
+
+    // Verify stored rows distinguish level 1 (legacy) from level 2 (new) cleanly.
+    let str_rows = db
+        .query("SELECT id, s FROM lvl_str ORDER BY id ASC")
+        .unwrap();
+    assert_eq!(
+        str_rows.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::String(r"it\'s".into())],
+            vec![JsonValue::Int(2), JsonValue::String(r"a\tb".into())],
+            vec![JsonValue::Int(10), JsonValue::String("it's".into())],
+            vec![JsonValue::Int(20), JsonValue::String("a\tb".into())],
+        ]
+    );
+
+    let num_rows = db
+        .query("SELECT id, n FROM lvl_num ORDER BY id ASC")
+        .unwrap();
+    assert_eq!(
+        num_rows.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(0)],
+            vec![JsonValue::Int(10), JsonValue::Int(6)],
+        ]
+    );
+
+    let dec_rows = db
+        .query("SELECT id, d FROM lvl_dec ORDER BY id ASC")
+        .unwrap();
+    assert_eq!(dec_rows.rows.len(), 2);
+    assert_eq!(dec_rows.rows[0][0], JsonValue::Int(10));
+    assert_eq!(dec_rows.rows[0][1].as_f64(), Some(1000.0));
+    assert_eq!(dec_rows.rows[1][0], JsonValue::Int(20));
+    assert_eq!(dec_rows.rows[1][1].as_f64(), Some(1000.0));
 }

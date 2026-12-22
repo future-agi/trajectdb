@@ -7025,7 +7025,10 @@ fn is_valid_ch_decimal_literal(s: &str) -> bool {
 /// Parse elements inside a ClickHouse array literal (`'a, b', 'it\'s', 'c''d'`, nested `[...]`,
 /// or bare numeric/string tokens), preserving escaped quotes and commas inside elements.
 /// Returns `Vec<(value, already_unquoted)>`.
-fn split_ch_http_array_elements(inner: &str) -> std::result::Result<Vec<(String, bool)>, String> {
+fn split_ch_http_array_elements(
+    inner: &str,
+    legacy_param_binding: bool,
+) -> std::result::Result<Vec<(String, bool)>, String> {
     let trimmed = inner.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -7056,20 +7059,22 @@ fn split_ch_http_array_elements(inner: &str) -> std::result::Result<Vec<(String,
                         match ch {
                             '\'' => val.push('\''),
                             '"' => val.push('"'),
-                            '`' => val.push('`'),
                             '\\' => val.push('\\'),
-                            '/' => val.push('/'),
-                            '=' => val.push('='),
                             'n' => val.push('\n'),
                             'r' => val.push('\r'),
                             't' => val.push('\t'),
-                            '0' => val.push('\0'),
-                            'b' => val.push('\u{08}'),
-                            'f' => val.push('\u{0C}'),
-                            'a' => val.push('\u{07}'),
-                            'v' => val.push('\u{0B}'),
-                            'e' => val.push('\u{1B}'),
-                            ctrl if (ctrl as u32) <= 0x1F => val.push(ctrl),
+                            '`' if !legacy_param_binding => val.push('`'),
+                            '/' if !legacy_param_binding => val.push('/'),
+                            '=' if !legacy_param_binding => val.push('='),
+                            '0' if !legacy_param_binding => val.push('\0'),
+                            'b' if !legacy_param_binding => val.push('\u{08}'),
+                            'f' if !legacy_param_binding => val.push('\u{0C}'),
+                            'a' if !legacy_param_binding => val.push('\u{07}'),
+                            'v' if !legacy_param_binding => val.push('\u{0B}'),
+                            'e' if !legacy_param_binding => val.push('\u{1B}'),
+                            ctrl if !legacy_param_binding && (ctrl as u32) <= 0x1F => {
+                                val.push(ctrl);
+                            }
                             other => {
                                 val.push('\\');
                                 val.push(other);
@@ -7192,8 +7197,9 @@ fn format_clickhouse_param_value(
     raw: &str,
     ch_type: &str,
     array_ctx: ArrayParamContext,
+    legacy_param_binding: bool,
 ) -> std::result::Result<String, String> {
-    format_clickhouse_param_value_depth(raw, ch_type, array_ctx, false, 0)
+    format_clickhouse_param_value_depth(raw, ch_type, array_ctx, false, legacy_param_binding, 0)
 }
 
 fn format_clickhouse_param_value_depth(
@@ -7201,6 +7207,7 @@ fn format_clickhouse_param_value_depth(
     ch_type: &str,
     array_ctx: ArrayParamContext,
     already_unquoted: bool,
+    legacy_param_binding: bool,
     depth: usize,
 ) -> std::result::Result<String, String> {
     if depth >= crate::server::clickhouse_tcp::MAX_TYPE_NESTING_DEPTH {
@@ -7224,6 +7231,7 @@ fn format_clickhouse_param_value_depth(
             inner,
             array_ctx,
             already_unquoted,
+            legacy_param_binding,
             depth + 1,
         );
     }
@@ -7237,6 +7245,7 @@ fn format_clickhouse_param_value_depth(
             inner,
             array_ctx,
             already_unquoted,
+            legacy_param_binding,
             depth + 1,
         );
     }
@@ -7245,6 +7254,11 @@ fn format_clickhouse_param_value_depth(
         .or_else(|| t.strip_prefix("array("))
         .and_then(|s| s.strip_suffix(')'))
     {
+        let nested_array_ctx = if legacy_param_binding {
+            ArrayParamContext::InListTuple
+        } else {
+            ArrayParamContext::ArrayLiteral
+        };
         let trimmed = raw.trim();
         let elems: Vec<String> = if trimmed.starts_with('[') {
             if !trimmed.ends_with(']') {
@@ -7266,22 +7280,25 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &s,
                         inner,
-                        ArrayParamContext::ArrayLiteral,
+                        nested_array_ctx,
                         unq,
+                        legacy_param_binding,
                         depth + 1,
                     )?);
                 }
                 out
             } else {
                 let inner_slice = &trimmed[1..trimmed.len() - 1];
-                let parsed_elems = split_ch_http_array_elements(inner_slice)?;
+                let parsed_elems =
+                    split_ch_http_array_elements(inner_slice, legacy_param_binding)?;
                 let mut out = Vec::with_capacity(parsed_elems.len());
                 for (elem, was_quoted) in parsed_elems {
                     out.push(format_clickhouse_param_value_depth(
                         &elem,
                         inner,
-                        ArrayParamContext::ArrayLiteral,
+                        nested_array_ctx,
                         was_quoted,
+                        legacy_param_binding,
                         depth + 1,
                     )?);
                 }
@@ -7290,14 +7307,15 @@ fn format_clickhouse_param_value_depth(
         } else if trimmed.is_empty() {
             Vec::new()
         } else {
-            let parsed_elems = split_ch_http_array_elements(trimmed)?;
+            let parsed_elems = split_ch_http_array_elements(trimmed, legacy_param_binding)?;
             let mut out = Vec::with_capacity(parsed_elems.len());
             for (elem, was_quoted) in parsed_elems {
                 out.push(format_clickhouse_param_value_depth(
                     &elem,
                     inner,
-                    ArrayParamContext::ArrayLiteral,
+                    nested_array_ctx,
                     was_quoted,
+                    legacy_param_binding,
                     depth + 1,
                 )?);
             }
@@ -7321,8 +7339,11 @@ fn format_clickhouse_param_value_depth(
         if is_valid_ch_decimal_literal(num) {
             return Ok(num.to_string());
         }
-        // Also accept finite scientific-notation decimal parameters (e.g., `1e3`, `-2.5e-2`).
-        if let Some(v) = num.parse::<f64>().ok().filter(|f| f.is_finite()) {
+        // Also accept finite scientific-notation decimal parameters (e.g., `1e3`, `-2.5e-2`)
+        // outside level-1 replicated apply.
+        if !legacy_param_binding
+            && let Some(v) = num.parse::<f64>().ok().filter(|f| f.is_finite())
+        {
             return Ok(format!("{v}"));
         }
         return Err(format!("invalid decimal parameter value '{raw}' for {ch_type}"));
@@ -7385,7 +7406,7 @@ fn format_clickhouse_param_value_depth(
             Ok(trimmed.to_string())
         }
         _ => {
-            if already_unquoted {
+            if already_unquoted || legacy_param_binding {
                 Ok(sql_quote_string_literal(raw))
             } else {
                 let unescaped = unescape_clickhouse_tsv(raw);
@@ -7458,6 +7479,9 @@ pub(crate) fn substitute_clickhouse_params(
             "SQL query exceeds {MAX_EXPANDED_SQL_BYTES} byte limit"
         ));
     }
+    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
+    );
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len.saturating_add(64).min(MAX_EXPANDED_SQL_BYTES));
@@ -7541,8 +7565,21 @@ pub(crate) fn substitute_clickhouse_params(
                         let raw = params
                             .get(pname)
                             .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                        let array_ctx = detect_array_param_context(&out, &sql[k + 1..]);
-                        let formatted = format_clickhouse_param_value(raw, ch_type, array_ctx)?;
+                        let array_ctx = if legacy_param_binding {
+                            if out.trim_end().ends_with('(') {
+                                ArrayParamContext::InListParens
+                            } else {
+                                ArrayParamContext::InListTuple
+                            }
+                        } else {
+                            detect_array_param_context(&out, &sql[k + 1..])
+                        };
+                        let formatted = format_clickhouse_param_value(
+                            raw,
+                            ch_type,
+                            array_ctx,
+                            legacy_param_binding,
+                        )?;
                         push_ch_http_sql_bounded(&mut out, &formatted)?;
                         i = k + 1;
                         continue;
@@ -7567,8 +7604,12 @@ pub(crate) fn substitute_clickhouse_params(
                 let raw = params
                     .get(pname)
                     .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                let unescaped = unescape_clickhouse_tsv(raw);
-                let quoted = sql_quote_string_literal(&unescaped);
+                let quoted = if legacy_param_binding {
+                    sql_quote_string_literal(raw)
+                } else {
+                    let unescaped = unescape_clickhouse_tsv(raw);
+                    sql_quote_string_literal(&unescaped)
+                };
                 push_ch_http_sql_bounded(&mut out, &quoted)?;
                 i = j + 2;
                 continue;
