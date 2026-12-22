@@ -556,6 +556,7 @@ fn ok_ack(batch_seq: u64, applied_records: u64) -> WanBatchAck {
         high_water_seq: batch_seq,
         ack_timestamp_ns: now_unix_nanos(),
         error: None,
+        blocked_tenants: Vec::new(),
     }
 }
 
@@ -1970,6 +1971,7 @@ fn wan_geo_one_region_rollback_to_v112_downgrades_caps_without_wedging() {
                                     high_water_seq: 0,
                                     ack_timestamp_ns: now_unix_nanos(),
                                     error: Some(reason),
+                                    blocked_tenants: Vec::new(),
                                 },
                                 false,
                             )
@@ -1987,6 +1989,7 @@ fn wan_geo_one_region_rollback_to_v112_downgrades_caps_without_wedging() {
                                     high_water_seq: v112_hwm,
                                     ack_timestamp_ns: now_unix_nanos(),
                                     error: None,
+                                    blocked_tenants: Vec::new(),
                                 },
                                 false,
                             )
@@ -2004,6 +2007,7 @@ fn wan_geo_one_region_rollback_to_v112_downgrades_caps_without_wedging() {
                                 high_water_seq: 0,
                                 ack_timestamp_ns: now_unix_nanos(),
                                 error: Some(e.to_string()),
+                                blocked_tenants: Vec::new(),
                             });
                         (ack, true)
                     };

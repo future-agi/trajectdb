@@ -1736,7 +1736,7 @@ impl GeoResidencyRegistry {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_violation_inner(
+    pub(crate) fn record_violation_inner(
         &self,
         operation: GeoOperation,
         tenant_id: &str,
@@ -1877,6 +1877,81 @@ impl GeoResidencyRegistry {
                     Ok(())
                 }
             }
+        }
+    }
+
+    /// Read-only residency check verifying both replication (`src_region -> dst_region`) and
+    /// destination write authorization without mutating violation counters or persisting files.
+    /// Returns `Err((operation, policy_mode, reason))` on denial so callers can deduplicate
+    /// audit persistence on retries before recording violations.
+    fn check_replicate_and_write_allowed(
+        &self,
+        tenant: &str,
+        src_region: &RegionId,
+        dst_region: &RegionId,
+        transport_is_tls: bool,
+    ) -> std::result::Result<(), (GeoOperation, String, String)> {
+        let clean = tenant.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return Err((
+                GeoOperation::Replicate,
+                "InvalidTenant".into(),
+                format!(
+                    "geo_residency_violation: empty tenant_id forbidden from replication '{src_region}' -> '{dst_region}'"
+                ),
+            ));
+        }
+        let (policy_opt, default_deny) = match self.inner.read() {
+            Ok(g) => (g.policies.get(&clean).cloned(), g.default_deny_unregistered),
+            Err(_) => (None, true),
+        };
+        match policy_opt {
+            Some(policy) => {
+                if !policy.allows_replication(src_region, dst_region) {
+                    let authorized = policy.authorized_regions();
+                    let allowed: Vec<&str> = authorized.iter().map(|r| r.as_str()).collect();
+                    return Err((
+                        GeoOperation::Replicate,
+                        policy.mode.mode_label().into(),
+                        format!(
+                            "geo_residency_violation: tenant '{clean}' ({}) forbids replication '{src_region}' -> '{dst_region}' (authorized: [{}])",
+                            policy.mode.mode_label(),
+                            allowed.join(", ")
+                        ),
+                    ));
+                }
+                if policy.require_tls && !transport_is_tls {
+                    return Err((
+                        GeoOperation::Replicate,
+                        policy.mode.mode_label().into(),
+                        format!(
+                            "geo_residency_violation: tenant '{clean}' requires TLS 1.3/mTLS for replication '{src_region}' -> '{dst_region}'"
+                        ),
+                    ));
+                }
+                if !policy.allows_region(dst_region) {
+                    let authorized = policy.authorized_regions();
+                    let allowed: Vec<&str> = authorized.iter().map(|r| r.as_str()).collect();
+                    return Err((
+                        GeoOperation::Write,
+                        policy.mode.mode_label().into(),
+                        format!(
+                            "geo_residency_violation: tenant '{clean}' ({}) forbids write to region '{dst_region}' (authorized: [{}])",
+                            policy.mode.mode_label(),
+                            allowed.join(", ")
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            None if !default_deny => Ok(()),
+            None => Err((
+                GeoOperation::Replicate,
+                "Unregistered".into(),
+                format!(
+                    "geo_residency_violation: unregistered tenant '{clean}' forbidden from cross-region replication '{src_region}' -> '{dst_region}'"
+                ),
+            )),
         }
     }
 
@@ -3097,6 +3172,7 @@ pub struct WanBatchAck {
     pub applied_records: u64,
     pub conflicts_resolved: u64,
     pub violations_blocked: u64,
+    pub blocked_tenants: Vec<String>,
     pub high_water_seq: u64,
     pub ack_timestamp_ns: u64,
     pub error: Option<String>,
@@ -3120,6 +3196,18 @@ impl WanBatchAck {
             "violations_blocked".into(),
             u64_to_json_int(self.violations_blocked),
         );
+        if !self.blocked_tenants.is_empty() {
+            m.insert(
+                "blocked_tenants".into(),
+                JsonValue::Array(
+                    self.blocked_tenants
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            );
+        }
         m.insert(
             "high_water_seq".into(),
             u64_to_json_int(self.high_water_seq),
@@ -3135,6 +3223,15 @@ impl WanBatchAck {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let blocked_tenants = v
+            .get("blocked_tenants")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             accepted: v.get("accepted").and_then(|x| x.as_bool()).unwrap_or(false),
             duplicate: v
@@ -3154,6 +3251,7 @@ impl WanBatchAck {
                 .get("violations_blocked")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
+            blocked_tenants,
             high_water_seq: v
                 .get("high_water_seq")
                 .and_then(|x| x.as_u64())
@@ -3643,6 +3741,9 @@ pub struct PeerCheckpoint {
     pub high_water_seq: u64,
     /// Bounded set of out-of-order `batch_seq > high_water_seq` already applied.
     pub seen_above_hwm: BTreeSet<u64>,
+    /// Monotonic replay-protection watermark for unsequenced deferred residency retry frames
+    /// (`deferred_retry == true, batch_seq == 0`), tracked independently from `high_water_seq`.
+    pub deferred_high_water_seq: u64,
     pub high_water_lsn: u64,
     pub last_applied_ns: u64,
     pub batches_applied: u64,
@@ -3656,12 +3757,20 @@ impl PeerCheckpoint {
             peer_region,
             high_water_seq: 0,
             seen_above_hwm: BTreeSet::new(),
+            deferred_high_water_seq: 0,
             high_water_lsn: 0,
             last_applied_ns: 0,
             batches_applied: 0,
             records_applied: 0,
             duplicate_batches_skipped: 0,
         }
+    }
+
+    pub fn is_deferred_duplicate(&self, deferred_seq: u64) -> bool {
+        if deferred_seq == 0 || deferred_seq > i64::MAX as u64 {
+            return true;
+        }
+        deferred_seq <= self.deferred_high_water_seq
     }
 
     pub fn is_duplicate(&self, batch_seq: u64) -> bool {
@@ -3741,6 +3850,12 @@ impl PeerCheckpoint {
                     .collect(),
             ),
         );
+        if self.deferred_high_water_seq > 0 {
+            m.insert(
+                "deferred_high_water_seq".into(),
+                u64_to_json_int(self.deferred_high_water_seq),
+            );
+        }
         m.insert(
             "high_water_lsn".into(),
             u64_to_json_int(self.high_water_lsn),
@@ -3802,10 +3917,20 @@ impl PeerCheckpoint {
                 seen_above_hwm.insert(s);
             }
         }
+        let deferred_high_water_seq = v
+            .get("deferred_high_water_seq")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        if deferred_high_water_seq > i64::MAX as u64 {
+            return Err(DbError::Corruption(format!(
+                "PeerCheckpoint deferred_high_water_seq {deferred_high_water_seq} exceeds i64::MAX"
+            )));
+        }
         Ok(Self {
             peer_region,
             high_water_seq,
             seen_above_hwm,
+            deferred_high_water_seq,
             high_water_lsn: v
                 .get("high_water_lsn")
                 .and_then(|x| x.as_u64())
@@ -4084,6 +4209,15 @@ impl WanCheckpointStore {
             .is_some_and(|cp| cp.is_duplicate(batch_seq))
     }
 
+    pub fn is_deferred_duplicate(&self, peer: &RegionId, deferred_seq: u64) -> bool {
+        if deferred_seq == 0 || deferred_seq > i64::MAX as u64 {
+            return true;
+        }
+        self.peers
+            .get(peer)
+            .is_some_and(|cp| cp.is_deferred_duplicate(deferred_seq))
+    }
+
     /// Pre-check whether `(peer, batch_seq)` can be recorded without exceeding bounds or capacity.
     pub fn can_record_applied(&self, peer: &RegionId, batch_seq: u64) -> Result<()> {
         if batch_seq == 0 || batch_seq > i64::MAX as u64 {
@@ -4162,6 +4296,56 @@ impl WanCheckpointStore {
             )));
         }
         let next_hlc = self.last_hlc.max(hlc);
+        self.save_snapshot(&staged_peers, &staged_vc, next_hlc)?;
+        self.peers = staged_peers;
+        self.vector_clock = staged_vc;
+        self.last_hlc = next_hlc;
+        Ok(hwm)
+    }
+
+    /// Advance and persist the independent `deferred_high_water_seq` replay watermark (plus HLC /
+    /// vector-clock state when records applied) for a deferred residency retry frame
+    /// (`batch_seq == 0`, `deferred_retry == true`) WITHOUT mutating `high_water_seq` or
+    /// `seen_above_hwm`.
+    fn record_deferred_applied(
+        &mut self,
+        peer: &RegionId,
+        deferred_seq: u64,
+        records: u64,
+        vc: &RegionVectorClock,
+        hlc: HlcTimestamp,
+    ) -> Result<u64> {
+        if deferred_seq == 0 || deferred_seq > i64::MAX as u64 {
+            return Err(DbError::InvalidArgument(format!(
+                "invalid deferred_seq {deferred_seq} (must be in 1..={})",
+                i64::MAX
+            )));
+        }
+        let mut staged_peers = self.peers.clone();
+        let cp = staged_peers
+            .entry(peer.clone())
+            .or_insert_with(|| PeerCheckpoint::new(peer.clone()));
+        cp.deferred_high_water_seq = cp.deferred_high_water_seq.max(deferred_seq);
+        if records > 0 {
+            cp.records_applied = cp.records_applied.saturating_add(records);
+            cp.last_applied_ns = now_unix_nanos();
+        }
+        let hwm = cp.high_water_seq;
+        let mut staged_vc = self.vector_clock.clone();
+        if records > 0 {
+            staged_vc.merge(vc);
+            if staged_vc.entries.len() > MAX_VECTOR_CLOCK_ENTRIES {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "merged vector clock size {} exceeds MAX_VECTOR_CLOCK_ENTRIES ({MAX_VECTOR_CLOCK_ENTRIES})",
+                    staged_vc.entries.len()
+                )));
+            }
+        }
+        let next_hlc = if records > 0 {
+            self.last_hlc.max(hlc)
+        } else {
+            self.last_hlc
+        };
         self.save_snapshot(&staged_peers, &staged_vc, next_hlc)?;
         self.peers = staged_peers;
         self.vector_clock = staged_vc;
@@ -5055,6 +5239,48 @@ impl HeldRecordStore {
     }
 }
 
+/// Per-tenant byte cap for records deferred on the sender while a receiver's residency policy
+/// does not yet authorize that tenant. Keeps one tenant's residency gap bounded without stalling
+/// or triggering `needs_resync` for other tenants replicating to the same peer.
+const MAX_DEFERRED_RESIDENCY_BYTES_PER_TENANT: u64 = 16 * 1024 * 1024;
+const DEFERRED_RETRY_INITIAL_BACKOFF_MS: u64 = 250;
+const DEFERRED_RETRY_MAX_BACKOFF_MS: u64 = 5_000;
+const RECEIVER_RESIDENCY_DEDUP_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RECEIVER_RESIDENCY_DEDUP_ENTRIES: usize = 4_096;
+
+#[derive(Debug)]
+struct DeferredTenantQueue {
+    records: VecDeque<(WanWalRecord, u64)>,
+    bytes: u64,
+    retry_backoff_ms: u64,
+    next_retry_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl DeferredTenantQueue {
+    fn new(last_error: Option<String>) -> Self {
+        Self {
+            records: VecDeque::new(),
+            bytes: 0,
+            retry_backoff_ms: DEFERRED_RETRY_INITIAL_BACKOFF_MS,
+            next_retry_at: Some(
+                Instant::now() + Duration::from_millis(DEFERRED_RETRY_INITIAL_BACKOFF_MS),
+            ),
+            last_error,
+        }
+    }
+
+    fn push_bounded(&mut self, rec: WanWalRecord, est_bytes: u64) -> bool {
+        let sz = est_bytes.max(1);
+        if self.bytes.saturating_add(sz) > MAX_DEFERRED_RESIDENCY_BYTES_PER_TENANT {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(sz);
+        self.records.push_back((rec, sz));
+        true
+    }
+}
+
 #[derive(Debug)]
 struct PeerOutboundState {
     /// Next outbound log sequence to scan into a batch.
@@ -5069,6 +5295,12 @@ struct PeerOutboundState {
     pending_queue: VecDeque<QueuedWanBatch>,
     /// Log range of each entry of `pending_queue`, in the same order.
     inflight: VecDeque<OutboundInflightBatch>,
+    /// Per-tenant records temporarily held after the receiver blocked that tenant for residency,
+    /// so allowed tenants keep streaming without head-of-line stalling.
+    deferred_by_tenant: BTreeMap<String, DeferredTenantQueue>,
+    /// Monotonic sender-assigned identifier for deferred residency retry frames (independent of
+    /// `next_batch_seq`; seeded from wall-clock nanos so it advances across sender restarts).
+    last_deferred_seq: u64,
     needs_resync: bool,
     resync_reason: Option<String>,
     batches_shipped: u64,
@@ -5108,6 +5340,8 @@ impl PeerOutboundState {
             next_batch_seq: 1,
             pending_queue: VecDeque::new(),
             inflight: VecDeque::new(),
+            deferred_by_tenant: BTreeMap::new(),
+            last_deferred_seq: 0,
             needs_resync: false,
             resync_reason: None,
             batches_shipped: 0,
@@ -5151,6 +5385,7 @@ impl PeerOutboundState {
         self.resync_reason = Some(reason);
         self.pending_queue.clear();
         self.inflight.clear();
+        self.deferred_by_tenant.clear();
     }
 
     /// Synchronize advertised peer capabilities from a peer `BatchAck` (accepted or rejected).
@@ -5212,6 +5447,9 @@ struct WanStreamState {
     table_rows: BTreeMap<(String, String, String), BTreeMap<String, JsonValue>>,
     conflict_stats: ConflictResolutionStats,
     checkpoints: WanCheckpointStore,
+    /// Deduplicates repeated receiver-side residency violation persistence and audit writes when
+    /// a sender retries the same deferred `(min_lsn, max_lsn)` range for `(source_region, tenant)`.
+    residency_block_dedup: HashMap<(RegionId, String), (u64, u64, Instant)>,
 }
 
 /// Release outbound log records that no peer needs any more and enforce the per-peer retention
@@ -5484,6 +5722,8 @@ impl WanReplicationStream {
             .saturating_add(1)
             .max(log.last_lsn().saturating_add(1));
 
+        let max_conflict_entries = config.max_conflict_entries.max(1);
+
         Ok(Self {
             local_region,
             db,
@@ -5494,7 +5734,7 @@ impl WanReplicationStream {
             hmac_secret,
             require_hmac,
             max_retained_bytes: config.max_retained_bytes,
-            max_conflict_entries: config.max_conflict_entries.max(1),
+            max_conflict_entries,
             max_held_records: config.max_held_records.max(1),
             max_held_bytes: config.max_held_bytes.max(1),
             held_location,
@@ -5514,6 +5754,7 @@ impl WanReplicationStream {
                 table_rows: BTreeMap::new(),
                 conflict_stats: ConflictResolutionStats::default(),
                 checkpoints,
+                residency_block_dedup: HashMap::new(),
             }),
             staged: Mutex::new(Vec::new()),
             enqueue_dropped_records: AtomicU64::new(0),
@@ -5752,9 +5993,9 @@ impl WanReplicationStream {
             }
         }
 
-        // 2b. Scrub every peer's holdback store (`HeldRecordStore` / `TWLH01`) so erased span
-        //     payloads are physically removed from disk and never resurrected once a tenant
-        //     policy is registered or a peer advertises `WAN_CAP_EXTENDED_TENANTS`.
+        // 2b. Scrub every peer's holdback store (`HeldRecordStore` / `TWLH01`) and receiver-side
+        //     deferred residency queues (`deferred_by_tenant`) so erased span payloads are
+        //     removed and never resurrected once a policy is registered or widened.
         for p in st.peers.values_mut() {
             let removed = p.held.scrub_erased(|rec| scrub.matches_record(rec))?;
             if !removed.is_empty() {
@@ -5770,6 +6011,38 @@ impl WanReplicationStream {
                         extra_deletes.push(target);
                     }
                 }
+            }
+            let mut empty_deferred_tenants: Vec<String> = Vec::new();
+            for (tenant, q) in p.deferred_by_tenant.iter_mut() {
+                let mut kept = VecDeque::with_capacity(q.records.len());
+                let mut new_bytes = 0u64;
+                let mut removed_any = false;
+                while let Some((rec, sz)) = q.records.pop_front() {
+                    if scrub.matches_record(&rec) {
+                        removed_any = true;
+                        scrubbed_any = true;
+                        if let WanRecordOp::SpanUpsert { span } = &rec.op
+                            && let Some(target) = WanSpanDeleteTarget::from_span_with_tenant(
+                                span,
+                                rec.tenant_id,
+                                oidc_col.as_deref(),
+                            )
+                        {
+                            extra_deletes.push(target);
+                        }
+                    } else {
+                        new_bytes = new_bytes.saturating_add(sz);
+                        kept.push_back((rec, sz));
+                    }
+                }
+                q.records = kept;
+                q.bytes = new_bytes;
+                if removed_any && q.records.is_empty() {
+                    empty_deferred_tenants.push(tenant.clone());
+                }
+            }
+            for t in empty_deferred_tenants {
+                p.deferred_by_tenant.remove(&t);
             }
         }
 
@@ -5939,6 +6212,7 @@ impl WanReplicationStream {
                     .fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             }
+            let stored_ver = raw_span.lww_version();
             let mut span = raw_span.clone();
             span.attributes.remove(ATTR_GEO_TENANT_COL);
             span.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
@@ -5989,14 +6263,26 @@ impl WanReplicationStream {
                 &mut staged_stats,
                 &record,
             )?;
+            // Preserve the local storage `_version` so a later winning peer record always
+            // derives a strictly higher storage version even if the local client supplied a
+            // version ahead of the node's HLC clock.
+            let ckey = record.conflict_key();
+            if let Some(entry) = staged_conflicts.get_mut(&ckey) {
+                entry.local_db_version = entry
+                    .local_db_version
+                    .max(stored_ver)
+                    .min(i64::MAX as u64);
+            }
             next_lsn = next_lsn.saturating_add(1);
             if queue {
                 records.push(record);
             }
         }
-        if !records.is_empty() {
-            st.log.append(&records)?;
-        }
+        let append_err = if !records.is_empty() {
+            st.log.append(&records).err()
+        } else {
+            None
+        };
         st.hlc = staged_hlc;
         st.vector_clock = staged_vc;
         st.next_local_lsn = next_lsn;
@@ -6005,6 +6291,16 @@ impl WanReplicationStream {
             st.conflict_table.insert(k, v);
         }
         self.bound_conflict_table(st);
+        if let Some(err) = append_err {
+            let msg = format!(
+                "outbound batch of {} committed local span(s) could not be queued; peers may miss them: {err}",
+                records.len()
+            );
+            for p in st.peers.values_mut() {
+                p.last_error = Some(msg.clone());
+            }
+            return Err(err);
+        }
         if !records.is_empty() {
             release_outbound_log(st, self.max_retained_bytes);
         }
@@ -6462,9 +6758,30 @@ impl WanReplicationStream {
         records: &[WanWalRecord],
         created_ns: u64,
     ) -> Result<QueuedWanBatch> {
+        self.encode_batch_with_flags(peer, batch_seq, records, created_ns, None)
+    }
+
+    fn encode_deferred_batch(
+        &self,
+        peer: &RegionId,
+        deferred_seq: u64,
+        records: &[WanWalRecord],
+        created_ns: u64,
+    ) -> Result<QueuedWanBatch> {
+        self.encode_batch_with_flags(peer, 0, records, created_ns, Some(deferred_seq))
+    }
+
+    fn encode_batch_with_flags(
+        &self,
+        peer: &RegionId,
+        batch_seq: u64,
+        records: &[WanWalRecord],
+        created_ns: u64,
+        deferred_seq: Option<u64>,
+    ) -> Result<QueuedWanBatch> {
         let min_lsn = records.first().map(|r| r.lsn).unwrap_or(0);
         let max_lsn = records.last().map(|r| r.lsn).unwrap_or(0);
-        let raw_payload = serialize_wal_batch_payload(records);
+        let raw_payload = serialize_wal_batch_payload_with_flags(records, deferred_seq);
         let meta = WanFrameMeta {
             msg_type: WanFrameType::WalBatch,
             source_region: self.local_region.clone(),
@@ -6535,6 +6852,7 @@ impl WanReplicationStream {
         p.held.clear()?;
         p.last_held_eval_gen = 0;
         p.last_held_eval_unscoped = false;
+        p.deferred_by_tenant.clear();
         p.scan_seq = next;
         p.scan_offset = end;
         p.acked_seq = next.saturating_sub(1);
@@ -6721,7 +7039,11 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        self.drain_staged_events_locked(&mut st)?;
+        if let Err(e) = self.drain_staged_events_locked(&mut st) {
+            eprintln!(
+                "[trajectdb] WAN staged local span drain error before local_write_span: {e}"
+            );
+        }
         let lsn = st.next_local_lsn;
         let mut staged_hlc = st.hlc.clone();
         let hlc_ts = match explicit_hlc_ts_ns {
@@ -6814,7 +7136,11 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        self.drain_staged_events_locked(&mut st)?;
+        if let Err(e) = self.drain_staged_events_locked(&mut st) {
+            eprintln!(
+                "[trajectdb] WAN staged local span drain error before local_delete_span: {e}"
+            );
+        }
         let lsn = st.next_local_lsn;
         let mut staged_hlc = st.hlc.clone();
         let hlc_ts = match explicit_hlc_ts_ns {
@@ -7224,7 +7550,22 @@ impl WanReplicationStream {
                                     // `WAN_CAP_EXTENDED_TENANTS`.
                                     new_held.push((HeldKind::ExtendedTenantDeferred, entry.record));
                                 } else {
-                                    batch_records.push(entry.record);
+                                    let canon_t =
+                                        entry.record.tenant_id.trim().to_ascii_lowercase();
+                                    if let Some(deferred_q) = st
+                                        .peers
+                                        .get_mut(peer_region)
+                                        .and_then(|p| p.deferred_by_tenant.get_mut(&canon_t))
+                                    {
+                                        // Keep per-tenant FIFO order while this tenant is waiting on
+                                        // the receiver's residency policy, without stalling other
+                                        // tenants.
+                                        if !deferred_q.push_bounded(entry.record, rec_est as u64) {
+                                            filtered_count += 1;
+                                        }
+                                    } else {
+                                        batch_records.push(entry.record);
+                                    }
                                 }
                             }
                             ReplicationDecision::DeniedByPolicy => {
@@ -7536,8 +7877,47 @@ impl WanReplicationStream {
             return self.renumber_pending(&mut st, peer_region, ack.high_water_seq + 1);
         }
         let batch = p.pending_queue.pop_front().unwrap();
-        p.batches_shipped = p.batches_shipped.saturating_add(1);
-        p.records_shipped = p.records_shipped.saturating_add(batch.record_count);
+        let mut delivered_count = batch.record_count;
+        let mut newly_deferred = false;
+        if ack.violations_blocked > 0 && !ack.blocked_tenants.is_empty() {
+            let blocked_set: HashSet<String> = ack
+                .blocked_tenants
+                .iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect();
+            let hmac_required = self.require_hmac || self.hmac_secret.is_some();
+            if let Ok((_hdr, raw_payload)) =
+                decode_wan_frame(&batch.wire_frame, self.hmac_secret.as_ref(), hmac_required)
+                && let Ok(recs) = deserialize_wal_batch_payload(&raw_payload)
+            {
+                let mut blocked_in_batch = 0u64;
+                for rec in recs {
+                    let canon_t = rec.tenant_id.trim().to_ascii_lowercase();
+                    if blocked_set.contains(&canon_t) {
+                        blocked_in_batch = blocked_in_batch.saturating_add(1);
+                        let est = rec.to_json().to_canonical_string().len() as u64 + 1;
+                        let q = p
+                            .deferred_by_tenant
+                            .entry(canon_t)
+                            .or_insert_with(|| DeferredTenantQueue::new(ack.error.clone()));
+                        q.last_error = ack.error.clone();
+                        if !q.push_bounded(rec, est) {
+                            p.records_filtered_residency =
+                                p.records_filtered_residency.saturating_add(1);
+                        } else {
+                            newly_deferred = true;
+                        }
+                    }
+                }
+                delivered_count = batch.record_count.saturating_sub(blocked_in_batch);
+            } else {
+                delivered_count = batch.record_count.saturating_sub(ack.violations_blocked);
+            }
+        }
+        if delivered_count > 0 || ack.violations_blocked == 0 {
+            p.batches_shipped = p.batches_shipped.saturating_add(1);
+        }
+        p.records_shipped = p.records_shipped.saturating_add(delivered_count);
         p.bytes_raw = p.bytes_raw.saturating_add(batch.raw_bytes);
         p.bytes_shipped_compressed = p
             .bytes_shipped_compressed
@@ -7545,7 +7925,18 @@ impl WanReplicationStream {
         p.last_ack_ns = ack.ack_timestamp_ns.max(now_unix_nanos());
         p.high_water_acked_seq = p.high_water_acked_seq.max(batch_seq);
         p.violations_blocked = p.violations_blocked.saturating_add(ack.violations_blocked);
-        p.last_error = None;
+        if newly_deferred || !p.deferred_by_tenant.is_empty() {
+            if let Some(ref err) = ack.error {
+                p.last_error = Some(err.clone());
+            } else if p.last_error.is_none() {
+                p.last_error = p
+                    .deferred_by_tenant
+                    .values()
+                    .find_map(|q| q.last_error.clone());
+            }
+        } else {
+            p.last_error = None;
+        }
         if p.inflight.front().is_some_and(|r| r.batch_seq == batch_seq) {
             let range = p.inflight.pop_front().unwrap();
             p.acked_seq = p.acked_seq.max(range.end_seq);
@@ -7638,6 +8029,185 @@ impl WanReplicationStream {
             .peers
             .get(peer_region)
             .map(|p| (p.held.record_count, p.held.overflow_dropped, p.held.disk_reads)))
+    }
+
+    /// Build the next idempotent deferred residency retry batch (`batch_seq == 0`,
+    /// `deferred_retry == true`) for a due per-tenant queue (or forced on a direct `sync_peer`
+    /// call). Does NOT allocate or persist `next_batch_seq`, so transport failures, sender
+    /// restarts, or sender-side revocations can never leave a receiver checkpoint gap.
+    fn next_deferred_retry_batch(
+        &self,
+        peer_region: &RegionId,
+        transport_is_tls: bool,
+        force_due: bool,
+        attempted: &HashSet<String>,
+    ) -> Result<Option<(String, usize, QueuedWanBatch)>> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut any_violation_audit = false;
+        let now = Instant::now();
+
+        let result: Result<Option<(String, usize, QueuedWanBatch)>> = (|| {
+            let mut revoked_tenants: Vec<String> = Vec::new();
+            let mut chosen: Option<(String, Vec<WanWalRecord>)> = None;
+
+            if let Some(p) = st.peers.get(peer_region) {
+                if p.needs_resync {
+                    return Ok(None);
+                }
+                for (tenant, q) in &p.deferred_by_tenant {
+                    if q.records.is_empty() || attempted.contains(tenant) {
+                        continue;
+                    }
+                    if self
+                        .registry
+                        .authorize_replicate_with_transport_inner(
+                            tenant,
+                            &self.local_region,
+                            peer_region,
+                            transport_is_tls,
+                            false,
+                        )
+                        .is_err()
+                    {
+                        revoked_tenants.push(tenant.clone());
+                        continue;
+                    }
+                    if !force_due && q.next_retry_at.is_some_and(|due| now < due) {
+                        continue;
+                    }
+                    let mut recs = Vec::new();
+                    let mut raw_est = 32usize;
+                    for (rec, est) in &q.records {
+                        if recs.len() >= self.max_records_per_batch {
+                            break;
+                        }
+                        let est_u = *est as usize;
+                        if !recs.is_empty()
+                            && raw_est.saturating_add(est_u) > MAX_WAN_BATCH_RAW_PAYLOAD_BYTES
+                        {
+                            break;
+                        }
+                        raw_est = raw_est.saturating_add(est_u);
+                        recs.push(rec.clone());
+                    }
+                    if !recs.is_empty() {
+                        chosen = Some((tenant.clone(), recs));
+                        break;
+                    }
+                }
+            }
+
+            if !revoked_tenants.is_empty()
+                && let Some(p) = st.peers.get_mut(peer_region)
+            {
+                for t in revoked_tenants {
+                    if let Some(q) = p.deferred_by_tenant.remove(&t) {
+                        let dropped = q.records.len() as u64;
+                        p.records_filtered_residency =
+                            p.records_filtered_residency.saturating_add(dropped);
+                        p.violations_blocked = p.violations_blocked.saturating_add(dropped);
+                        any_violation_audit = true;
+                    }
+                }
+                if p.deferred_by_tenant.is_empty() {
+                    p.last_error = None;
+                }
+            }
+
+            let Some((tenant, recs)) = chosen else {
+                return Ok(None);
+            };
+            let count = recs.len();
+            let now_ns = now_unix_nanos();
+            let deferred_seq = if let Some(p) = st.peers.get_mut(peer_region) {
+                let next = now_ns
+                    .min(i64::MAX as u64)
+                    .max(p.last_deferred_seq.saturating_add(1))
+                    .max(1)
+                    .min(i64::MAX as u64);
+                p.last_deferred_seq = next;
+                next
+            } else {
+                return Ok(None);
+            };
+            let batch = self.encode_deferred_batch(peer_region, deferred_seq, &recs, now_ns)?;
+            Ok(Some((tenant, count, batch)))
+        })();
+
+        if any_violation_audit {
+            let _ = self.registry.save();
+        }
+        result
+    }
+
+    /// Apply the peer's response for an unsequenced per-tenant deferred retry batch: drain
+    /// delivered records on success, or advance exponential backoff while keeping them queued if
+    /// still blocked or rejected.
+    fn complete_deferred_retry_batch(
+        &self,
+        peer_region: &RegionId,
+        tenant: &str,
+        sent_count: usize,
+        batch: &QueuedWanBatch,
+        ack: &WanBatchAck,
+    ) -> Result<bool> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(p) = st.peers.get_mut(peer_region) else {
+            return Ok(false);
+        };
+        let still_blocked = !ack.accepted
+            || ack.duplicate
+            || ack.violations_blocked > 0
+            || ack
+                .blocked_tenants
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(tenant));
+        if still_blocked {
+            if let Some(q) = p.deferred_by_tenant.get_mut(tenant) {
+                q.retry_backoff_ms = q
+                    .retry_backoff_ms
+                    .saturating_mul(2)
+                    .clamp(DEFERRED_RETRY_INITIAL_BACKOFF_MS, DEFERRED_RETRY_MAX_BACKOFF_MS);
+                q.next_retry_at = Some(Instant::now() + Duration::from_millis(q.retry_backoff_ms));
+                q.last_error = ack.error.clone();
+            }
+            p.last_error = ack.error.clone().or_else(|| {
+                Some(format!(
+                    "geo_residency_violation: peer '{peer_region}' refused tenant '{tenant}'"
+                ))
+            });
+            return Ok(false);
+        }
+        if let Some(q) = p.deferred_by_tenant.get_mut(tenant) {
+            for _ in 0..sent_count {
+                if let Some((_, sz)) = q.records.pop_front() {
+                    q.bytes = q.bytes.saturating_sub(sz);
+                }
+            }
+            q.retry_backoff_ms = DEFERRED_RETRY_INITIAL_BACKOFF_MS;
+            q.next_retry_at = None;
+            q.last_error = None;
+            if q.records.is_empty() {
+                p.deferred_by_tenant.remove(tenant);
+            }
+        }
+        p.batches_shipped = p.batches_shipped.saturating_add(1);
+        p.records_shipped = p.records_shipped.saturating_add(sent_count as u64);
+        p.bytes_raw = p.bytes_raw.saturating_add(batch.raw_bytes);
+        p.bytes_shipped_compressed = p
+            .bytes_shipped_compressed
+            .saturating_add(batch.compressed_bytes);
+        p.last_ack_ns = ack.ack_timestamp_ns.max(now_unix_nanos());
+        if p.deferred_by_tenant.is_empty() {
+            p.last_error = None;
+        }
+        Ok(true)
     }
 
     /// Give every queued batch of `peer` a new number starting at `start`, keeping its records,
@@ -7781,6 +8351,17 @@ impl WanReplicationStream {
                 "self-region TWAN01 replication frame rejected",
                 true,
             );
+            self.db.record_wan_residency_violations(
+                &header.source_region,
+                &self.local_region,
+                header.batch_seq,
+                &[(
+                    GeoOperation::Replicate,
+                    "_frame".into(),
+                    "self_region_loop".into(),
+                    "self-region TWAN01 replication frame rejected".into(),
+                )],
+            );
             return Err(DbError::PermissionDenied(format!(
                 "geo_residency_violation: TWAN01 frame source_region '{}' equals local_region '{}'",
                 header.source_region, self.local_region
@@ -7792,15 +8373,6 @@ impl WanReplicationStream {
                 header.target_region, self.local_region
             )));
         }
-        // RT4-P1-2 & RT4-P0-6: Reject batch_seq == 0 or > i64::MAX (and oversized LSN/timestamp)
-        // so u64 -> i64 JSON serialization can NEVER wrap/replay across TWNC01 restarts!
-        if header.batch_seq == 0 || header.batch_seq > i64::MAX as u64 {
-            return Err(DbError::InvalidArgument(format!(
-                "invalid TWAN01 batch_seq {} (must be in 1..={})",
-                header.batch_seq,
-                i64::MAX
-            )));
-        }
         if header.min_lsn > i64::MAX as u64
             || header.max_lsn > i64::MAX as u64
             || header.timestamp_ns > i64::MAX as u64
@@ -7810,57 +8382,108 @@ impl WanReplicationStream {
             ));
         }
 
-        let records = deserialize_wal_batch_payload(raw_payload)?;
+        let (records, deferred_seq_opt) = deserialize_wal_batch_payload_with_flags(raw_payload)?;
+        if let Some(deferred_seq) = deferred_seq_opt {
+            if header.batch_seq != 0 {
+                return Err(DbError::InvalidArgument(format!(
+                    "invalid TWAN01 deferred_retry batch_seq {} (must be 0)",
+                    header.batch_seq
+                )));
+            }
+            if deferred_seq == 0 || deferred_seq > i64::MAX as u64 {
+                return Err(DbError::InvalidArgument(format!(
+                    "invalid TWAN01 deferred_seq {} (must be in 1..={})",
+                    deferred_seq,
+                    i64::MAX
+                )));
+            }
+        } else {
+            // RT4-P1-2 & RT4-P0-6: Reject batch_seq == 0 or > i64::MAX so u64 -> i64 JSON
+            // serialization can NEVER wrap/replay across TWNC01 restarts!
+            if header.batch_seq == 0 || header.batch_seq > i64::MAX as u64 {
+                return Err(DbError::InvalidArgument(format!(
+                    "invalid TWAN01 batch_seq {} (must be in 1..={})",
+                    header.batch_seq,
+                    i64::MAX
+                )));
+            }
+        }
 
         let mut st = self
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        // 1. Durable per-peer `(peer_region, high_water_seq)` checkpoint deduplication (`TWNC01`)!
-        if st
-            .checkpoints
-            .is_duplicate(&header.source_region, header.batch_seq)
-        {
-            let hwm = st.checkpoints.record_duplicate(&header.source_region)?;
-            st.conflict_stats.duplicates_ignored =
-                st.conflict_stats.duplicates_ignored.saturating_add(1);
-            return Ok(WanBatchAck {
-                accepted: true,
-                duplicate: true,
-                batch_seq: header.batch_seq,
-                applied_records: 0,
-                conflicts_resolved: 0,
-                violations_blocked: 0,
-                high_water_seq: hwm,
-                ack_timestamp_ns: now_unix_nanos(),
-                error: None,
-            });
+        // 1. Durable per-peer checkpoint deduplication (`TWNC01`)!
+        //    Deferred residency retries (`deferred_retry == true, batch_seq == 0`) enforce a
+        //    separate monotonic `deferred_high_water_seq` replay watermark without touching
+        //    `high_water_seq` or `seen_above_hwm`, preventing both replay and sequence gaps.
+        if let Some(deferred_seq) = deferred_seq_opt {
+            if st
+                .checkpoints
+                .is_deferred_duplicate(&header.source_region, deferred_seq)
+            {
+                let hwm = st.checkpoints.record_duplicate(&header.source_region)?;
+                st.conflict_stats.duplicates_ignored =
+                    st.conflict_stats.duplicates_ignored.saturating_add(1);
+                return Ok(WanBatchAck {
+                    accepted: true,
+                    duplicate: true,
+                    batch_seq: 0,
+                    applied_records: 0,
+                    conflicts_resolved: 0,
+                    violations_blocked: 0,
+                    blocked_tenants: Vec::new(),
+                    high_water_seq: hwm,
+                    ack_timestamp_ns: now_unix_nanos(),
+                    error: None,
+                });
+            }
+        } else {
+            if st
+                .checkpoints
+                .is_duplicate(&header.source_region, header.batch_seq)
+            {
+                let hwm = st.checkpoints.record_duplicate(&header.source_region)?;
+                st.conflict_stats.duplicates_ignored =
+                    st.conflict_stats.duplicates_ignored.saturating_add(1);
+                return Ok(WanBatchAck {
+                    accepted: true,
+                    duplicate: true,
+                    batch_seq: header.batch_seq,
+                    applied_records: 0,
+                    conflicts_resolved: 0,
+                    violations_blocked: 0,
+                    blocked_tenants: Vec::new(),
+                    high_water_seq: hwm,
+                    ack_timestamp_ns: now_unix_nanos(),
+                    error: None,
+                });
+            }
+
+            // RT4-P1-4: Pre-check checkpoint capacity & bounds BEFORE staging or mutating any state!
+            st.checkpoints
+                .can_record_applied(&header.source_region, header.batch_seq)?;
         }
 
-        // RT4-P1-4: Pre-check checkpoint capacity & bounds BEFORE staging or mutating any state!
-        st.checkpoints
-            .can_record_applied(&header.source_region, header.batch_seq)?;
-
-        // Stage ALL in-memory state mutations so any failure leaves `st` 100% untouched!
-        let mut staged_hlc = st.hlc.clone();
-        let mut staged_vc = st.vector_clock.clone();
-        let mut staged_conflicts: HashMap<ConflictKey, ResolvedEntry> = HashMap::new();
-        let mut staged_table_ops: Vec<StagedTableOp> = Vec::new();
-        let mut staged_stats = st.conflict_stats.clone();
-
-        let mut spans_to_ingest: Vec<Span> = Vec::new();
-        let mut span_wan_tenants: Vec<String> = Vec::new();
-        let mut applied_records = 0u64;
-        let mut conflicts_resolved = 0u64;
+        // Phase A: Validate every record's tenant scope, residency policy, and header/vector-clock
+        // bounds before acquiring the storage LWW import lock or mutating any state.
+        // Allowed records in a mixed batch still apply so one tenant's residency gap never stalls
+        // other tenants replicating from the same peer; blocked tenants are reported in
+        // `WanBatchAck.blocked_tenants` so the sender holds and retries only those records.
         let mut violations_blocked = 0u64;
-        let mut batch_vc = RegionVectorClock::new();
         let mut any_violation_audit = false;
         let mut quarantined_in_batch = 0u64;
         let mut first_quarantine_reason: Option<String> = None;
-        let now_ns = now_unix_nanos();
+        let mut first_quarantine_violation: Option<(GeoOperation, String, RegionId, String, String)> =
+            None;
+        let mut allowed_records: Vec<(&WanWalRecord, String)> = Vec::with_capacity(records.len());
+        // tenant -> (op, min_lsn, max_lsn, count, policy_mode, first_reason)
+        let mut blocked_by_tenant: BTreeMap<String, (GeoOperation, u64, u64, usize, String, String)> =
+            BTreeMap::new();
+        let mut fatal_violation: Option<(GeoOperation, String, RegionId, String, String)> = None;
 
-        let loop_res: Result<()> = (|| {
+        let validation_res: Result<()> = (|| {
             'records: for rec in &records {
                 if matches!(rec.op, WanRecordOp::Skipped) {
                     return Err(DbError::InvalidArgument(
@@ -7908,17 +8531,31 @@ impl WanReplicationStream {
                         }
                         Ok(None) if rec_tenant == DEFAULT_UNSCOPED_WAN_TENANT => {
                             if !self.unscoped_spans_allowed() {
+                                let detail =
+                                    "inbound unscoped SpanUpsert rejected under active residency enforcement"
+                                        .to_string();
+                                let reason = format!("geo_residency_violation: {detail}");
                                 self.registry.record_violation_inner(
                                     GeoOperation::Replicate,
                                     &rec_tenant,
                                     Some(header.source_region.clone()),
                                     &self.local_region,
                                     "inbound_span_tenant_missing",
-                                    "inbound unscoped SpanUpsert rejected under active residency enforcement",
+                                    &detail,
                                     false,
                                 );
                                 violations_blocked += 1;
                                 quarantined_in_batch += 1;
+                                if first_quarantine_reason.is_none() {
+                                    first_quarantine_reason = Some(reason);
+                                    first_quarantine_violation = Some((
+                                        GeoOperation::Replicate,
+                                        rec_tenant.clone(),
+                                        header.source_region.clone(),
+                                        "inbound_span_tenant_missing".into(),
+                                        detail,
+                                    ));
+                                }
                                 any_violation_audit = true;
                                 continue 'records;
                             }
@@ -7982,6 +8619,8 @@ impl WanReplicationStream {
                                     )
                                 });
                             if !rx_col_match && !user_id_match && !wire_col_match {
+                                let detail =
+                                    "inbound SpanUpsert missing tenant attribute scope".to_string();
                                 let reason = format!(
                                     "geo_residency_violation: inbound SpanUpsert missing tenant scope for WAL record tenant '{}'",
                                     rec_tenant
@@ -7992,19 +8631,30 @@ impl WanReplicationStream {
                                     Some(header.source_region.clone()),
                                     &self.local_region,
                                     "inbound_span_tenant_missing",
-                                    "inbound SpanUpsert missing tenant attribute scope",
+                                    &detail,
                                     false,
                                 );
                                 violations_blocked += 1;
                                 quarantined_in_batch += 1;
                                 if first_quarantine_reason.is_none() {
                                     first_quarantine_reason = Some(reason);
+                                    first_quarantine_violation = Some((
+                                        GeoOperation::Replicate,
+                                        rec_tenant.clone(),
+                                        header.source_region.clone(),
+                                        "inbound_span_tenant_missing".into(),
+                                        detail,
+                                    ));
                                 }
                                 any_violation_audit = true;
                                 continue 'records;
                             }
                         }
                         Ok(Some(span_tenant)) => {
+                            let detail = format!(
+                                "inbound SpanUpsert tenant '{}' mismatches WAL record tenant '{}'",
+                                span_tenant, rec_tenant
+                            );
                             let reason = format!(
                                 "geo_residency_violation: inbound SpanUpsert tenant '{}' does not match WAL record tenant '{}'",
                                 span_tenant, rec_tenant
@@ -8015,21 +8665,27 @@ impl WanReplicationStream {
                                 Some(header.source_region.clone()),
                                 &self.local_region,
                                 "inbound_span_tenant_mismatch",
-                                &format!(
-                                    "inbound SpanUpsert tenant '{}' mismatches WAL record tenant '{}'",
-                                    span_tenant, rec_tenant
-                                ),
+                                &detail,
                                 false,
                             );
                             violations_blocked += 1;
                             quarantined_in_batch += 1;
                             if first_quarantine_reason.is_none() {
                                 first_quarantine_reason = Some(reason);
+                                first_quarantine_violation = Some((
+                                    GeoOperation::Replicate,
+                                    rec_tenant.clone(),
+                                    header.source_region.clone(),
+                                    "inbound_span_tenant_mismatch".into(),
+                                    detail,
+                                ));
                             }
                             any_violation_audit = true;
-                            continue;
+                            continue 'records;
                         }
                         Err(e) => {
+                            let detail =
+                                format!("inbound SpanUpsert ambiguous tenant attributes: {e}");
                             let reason = format!("geo_residency_violation: {e}");
                             self.registry.record_violation_inner(
                                 GeoOperation::Replicate,
@@ -8037,39 +8693,45 @@ impl WanReplicationStream {
                                 Some(header.source_region.clone()),
                                 &self.local_region,
                                 "inbound_span_tenant_ambiguous",
-                                &format!("inbound SpanUpsert ambiguous tenant attributes: {e}"),
+                                &detail,
                                 false,
                             );
                             violations_blocked += 1;
                             quarantined_in_batch += 1;
                             if first_quarantine_reason.is_none() {
                                 first_quarantine_reason = Some(reason);
+                                first_quarantine_violation = Some((
+                                    GeoOperation::Replicate,
+                                    rec_tenant.clone(),
+                                    header.source_region.clone(),
+                                    "inbound_span_tenant_ambiguous".into(),
+                                    detail,
+                                ));
                             }
                             any_violation_audit = true;
-                            continue;
+                            continue 'records;
                         }
                     }
                 }
 
-                // 2. Inbound defense-in-depth residency fence (batched audit persistence outside loop).
-                let rep_ok = self
-                    .registry
-                    .authorize_replicate_with_transport_inner(
-                        &rec_tenant,
-                        &header.source_region,
-                        &self.local_region,
-                        transport_is_tls,
-                        false,
-                    )
-                    .is_ok();
-                let write_ok = rep_ok
-                    && self
-                        .registry
-                        .authorize_write_inner(&rec_tenant, &self.local_region, false)
-                        .is_ok();
-                if !write_ok {
+                // 2. Read-only inbound defense-in-depth residency check (audit persistence is
+                //    deduplicated per `(source_region, tenant, min_lsn..=max_lsn)` below so
+                //    retries of deferred records never rewrite the sealed catalog or flood logs).
+                if let Err((op, mode, reason)) = self.registry.check_replicate_and_write_allowed(
+                    &rec_tenant,
+                    &header.source_region,
+                    &self.local_region,
+                    transport_is_tls,
+                ) {
                     violations_blocked += 1;
-                    any_violation_audit = true;
+                    blocked_by_tenant
+                        .entry(rec_tenant)
+                        .and_modify(|e| {
+                            e.1 = e.1.min(rec.lsn);
+                            e.2 = e.2.max(rec.lsn);
+                            e.3 = e.3.saturating_add(1);
+                        })
+                        .or_insert((op, rec.lsn, rec.lsn, 1, mode, reason));
                     continue;
                 }
 
@@ -8077,16 +8739,25 @@ impl WanReplicationStream {
                 if let Some(pol) = self.registry.get_policy(&rec_tenant)?
                     && !pol.allows_region(&rec.stamp.region_id)
                 {
+                    let reason =
+                        "inbound WAL record stamp.region_id is unauthorized for tenant".to_string();
                     self.registry.record_violation_inner(
                         GeoOperation::Replicate,
                         &rec_tenant,
                         Some(rec.stamp.region_id.clone()),
                         &self.local_region,
                         pol.mode.mode_label(),
-                        "inbound WAL record stamp.region_id is unauthorized for tenant",
+                        &reason,
                         false,
                     );
                     any_violation_audit = true;
+                    fatal_violation = Some((
+                        GeoOperation::Replicate,
+                        rec_tenant.clone(),
+                        rec.stamp.region_id.clone(),
+                        pol.mode.mode_label().into(),
+                        reason,
+                    ));
                     return Err(DbError::PermissionDenied(format!(
                         "geo_residency_violation: WAL record stamp.region_id '{}' is not authorized for tenant '{}'",
                         rec.stamp.region_id, rec_tenant
@@ -8110,70 +8781,98 @@ impl WanReplicationStream {
                         ));
                     }
                 }
-
-                // 3. Validate & advance staged HLC (strictly bounded future drift + <= i64::MAX)
-                //    and causal vector clock.
-                let _ = staged_hlc.try_receive_at(now_ns, rec.stamp.hlc())?;
-                staged_vc.merge(&rec.vector_clock);
-                staged_vc.observe(&rec.stamp.region_id, rec.stamp.lsn);
-                if staged_vc.entries.len() > MAX_VECTOR_CLOCK_ENTRIES {
-                    return Err(DbError::PayloadTooLarge(format!(
-                        "merged vector_clock size {} exceeds MAX_VECTOR_CLOCK_ENTRIES ({MAX_VECTOR_CLOCK_ENTRIES})",
-                        staged_vc.entries.len()
-                    )));
-                }
-                batch_vc.merge(&rec.vector_clock);
-                batch_vc.observe(&rec.stamp.region_id, rec.stamp.lsn);
-
-                // 4. Deterministic active-active LWW conflict resolution into staged state.
-                let prev_won = staged_stats.conflicts_won;
-                let prev_lost = staged_stats.conflicts_lost;
-                match &rec.op {
-                    WanRecordOp::SpanUpsert { .. } | WanRecordOp::SpanDelete { .. } => {
-                        self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
-                        if let Some(sp) = resolve_and_prepare_span_staged(
-                            &st.conflict_table,
-                            &mut staged_conflicts,
-                            &mut staged_stats,
-                            rec,
-                        )? {
-                            spans_to_ingest.push(sp);
-                            span_wan_tenants.push(rec_tenant.clone());
-                            applied_records += 1;
-                        }
-                    }
-                    WanRecordOp::TableRowUpsert { .. } | WanRecordOp::TableRowDelete { .. } => {
-                        if resolve_and_stage_table_row(
-                            &st.conflict_table,
-                            &mut staged_conflicts,
-                            &mut staged_stats,
-                            &mut staged_table_ops,
-                            rec,
-                        ) {
-                            applied_records += 1;
-                        }
-                    }
-                    WanRecordOp::Skipped => {}
-                }
-                if staged_stats.conflicts_won > prev_won
-                    || staged_stats.conflicts_lost > prev_lost
-                {
-                    conflicts_resolved += 1;
-                }
+                allowed_records.push((rec, rec_tenant));
             }
             Ok(())
         })();
+
+        // Record non-deduplicated residency violations into the mesh registry and collect
+        // database-level violations to persist after releasing `st`.
+        let mut db_violations_to_record: Vec<(GeoOperation, String, String, String)> = Vec::new();
+        let blocked_tenants: Vec<String> = blocked_by_tenant.keys().cloned().collect();
+        let first_block_error: Option<String> = blocked_by_tenant
+            .values()
+            .next()
+            .map(|(_, _, _, _, _, r)| {
+                format!(
+                    "{r} ({violations_blocked} record(s) blocked in batch {})",
+                    header.batch_seq
+                )
+            });
+        if validation_res.is_ok() && !blocked_by_tenant.is_empty() {
+            let now_inst = Instant::now();
+            if st.residency_block_dedup.len() >= MAX_RECEIVER_RESIDENCY_DEDUP_ENTRIES {
+                st.residency_block_dedup
+                    .retain(|_, (_, _, at)| at.elapsed() < RECEIVER_RESIDENCY_DEDUP_WINDOW);
+                if st.residency_block_dedup.len() >= MAX_RECEIVER_RESIDENCY_DEDUP_ENTRIES {
+                    st.residency_block_dedup.clear();
+                }
+            }
+            for (tenant, (op, min_lsn, max_lsn, count, mode, reason)) in &blocked_by_tenant {
+                let dkey = (header.source_region.clone(), tenant.clone());
+                let is_recent_dup = st.residency_block_dedup.get(&dkey).is_some_and(
+                    |&(prev_min, prev_max, prev_at)| {
+                        prev_min == *min_lsn
+                            && prev_max == *max_lsn
+                            && prev_at.elapsed() < RECEIVER_RESIDENCY_DEDUP_WINDOW
+                    },
+                );
+                if is_recent_dup {
+                    continue;
+                }
+                st.residency_block_dedup
+                    .insert(dkey, (*min_lsn, *max_lsn, now_inst));
+                for _ in 0..*count {
+                    self.registry.record_violation_inner(
+                        *op,
+                        tenant,
+                        Some(header.source_region.clone()),
+                        &self.local_region,
+                        mode,
+                        reason,
+                        false,
+                    );
+                    db_violations_to_record.push((
+                        *op,
+                        tenant.clone(),
+                        mode.clone(),
+                        reason.clone(),
+                    ));
+                }
+                any_violation_audit = true;
+            }
+        }
 
         // RT4-P1-3: Persist batched residency violation audit entries ONCE outside the per-record loop.
         if any_violation_audit {
             let _ = self.registry.save();
         }
-        loop_res?;
+        if let Err(err) = validation_res {
+            drop(st);
+            if let Some((op, tenant, src, mode, reason)) = fatal_violation {
+                self.db.record_wan_residency_violations(
+                    &src,
+                    &self.local_region,
+                    header.batch_seq,
+                    &[(op, tenant, mode, reason)],
+                );
+            }
+            return Err(err);
+        }
         if !quarantine_all_tenant_mismatches
             && quarantined_in_batch > 0
             && quarantined_in_batch == records.len() as u64
             && let Some(reason) = first_quarantine_reason
         {
+            drop(st);
+            if let Some((op, tenant, src, mode, detail)) = first_quarantine_violation {
+                self.db.record_wan_residency_violations(
+                    &src,
+                    &self.local_region,
+                    header.batch_seq,
+                    &[(op, tenant, mode, detail)],
+                );
+            }
             return Err(DbError::PermissionDenied(reason));
         }
         if quarantined_in_batch > 0 {
@@ -8181,23 +8880,137 @@ impl WanReplicationStream {
                 .fetch_add(quarantined_in_batch, AtomicOrdering::Relaxed);
         }
 
+        // Phase B: Serialize inbound peer conflict resolution and storage apply against local
+        // LWW writes (`state -> dedup_import_lock` lock order), draining any already-committed
+        // local LWW changes first so storage commit order and conflict-table stamp order never
+        // invert under concurrent writes. A drain failure on an already-committed local span is
+        // logged and never stalls inbound peer apply.
+        let dedup_guard = self.db.lock_dedup_import()?;
+        if let Err(e) = self.drain_staged_events_locked(&mut st) {
+            eprintln!(
+                "[trajectdb] WAN staged local span drain error before inbound apply (already committed locally): {e}"
+            );
+        }
+
+        // Stage ALL in-memory state mutations so any failure leaves `st` 100% untouched!
+        let mut staged_hlc = st.hlc.clone();
+        let mut staged_vc = st.vector_clock.clone();
+        let mut staged_conflicts: HashMap<ConflictKey, ResolvedEntry> = HashMap::new();
+        let mut staged_table_ops: Vec<StagedTableOp> = Vec::new();
+        let mut staged_stats = st.conflict_stats.clone();
+
+        let mut spans_to_ingest: Vec<Span> = Vec::new();
+        let mut span_wan_tenants: Vec<String> = Vec::new();
+        let mut proven_winners: HashSet<SpanLwwKey> = HashSet::new();
+        let mut span_conflict_keys: Vec<(SpanLwwKey, ConflictKey)> = Vec::new();
+        let mut applied_records = 0u64;
+        let mut conflicts_resolved = 0u64;
+        let mut batch_vc = RegionVectorClock::new();
+        let now_ns = now_unix_nanos();
+
+        for (rec, rec_tenant) in &allowed_records {
+            // 3. Validate & advance staged HLC (strictly bounded future drift + <= i64::MAX)
+            //    and causal vector clock.
+            let _ = staged_hlc.try_receive_at(now_ns, rec.stamp.hlc())?;
+            staged_vc.merge(&rec.vector_clock);
+            staged_vc.observe(&rec.stamp.region_id, rec.stamp.lsn);
+            if staged_vc.entries.len() > MAX_VECTOR_CLOCK_ENTRIES {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "merged vector_clock size {} exceeds MAX_VECTOR_CLOCK_ENTRIES ({MAX_VECTOR_CLOCK_ENTRIES})",
+                    staged_vc.entries.len()
+                )));
+            }
+            batch_vc.merge(&rec.vector_clock);
+            batch_vc.observe(&rec.stamp.region_id, rec.stamp.lsn);
+
+            // 4. Deterministic active-active LWW conflict resolution into staged state.
+            let prev_won = staged_stats.conflicts_won;
+            let prev_lost = staged_stats.conflicts_lost;
+            match &rec.op {
+                WanRecordOp::SpanUpsert { .. } | WanRecordOp::SpanDelete { .. } => {
+                    self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
+                    let (sp_opt, was_proven_winner) = resolve_and_prepare_span_staged_ex(
+                        &st.conflict_table,
+                        &mut staged_conflicts,
+                        &mut staged_stats,
+                        rec,
+                    )?;
+                    if let Some(sp) = sp_opt {
+                        let lww_key = sp.lww_key();
+                        if was_proven_winner {
+                            proven_winners.insert(lww_key.clone());
+                        }
+                        span_conflict_keys.push((lww_key, rec.conflict_key()));
+                        spans_to_ingest.push(sp);
+                        span_wan_tenants.push(rec_tenant.clone());
+                        applied_records += 1;
+                    }
+                }
+                WanRecordOp::TableRowUpsert { .. } | WanRecordOp::TableRowDelete { .. } => {
+                    if resolve_and_stage_table_row(
+                        &st.conflict_table,
+                        &mut staged_conflicts,
+                        &mut staged_stats,
+                        &mut staged_table_ops,
+                        rec,
+                    ) {
+                        applied_records += 1;
+                    }
+                }
+                WanRecordOp::Skipped => {}
+            }
+            if staged_stats.conflicts_won > prev_won || staged_stats.conflicts_lost > prev_lost {
+                conflicts_resolved += 1;
+            }
+        }
+
         // 5. Commit all winning spans atomically into local `TrajectDb` BEFORE advancing checkpoint!
         //    A peer's records are never queued for WAN shipping again (no echo back to the peer).
+        let mut wan_lww_outcome = None;
         if !spans_to_ingest.is_empty() {
             let _no_feed = WanFeedSuppressGuard::new();
-            self.db
-                .ingest_spans_lww_with_wan_tenants(spans_to_ingest, &span_wan_tenants)?;
+            let out = self.db.apply_wan_winning_spans_locked(
+                &dedup_guard,
+                spans_to_ingest,
+                &proven_winners,
+                &span_wan_tenants,
+            )?;
+            let applied_map: HashMap<SpanLwwKey, u64> =
+                out.applied_versions.iter().cloned().collect();
+            for (lww_key, ck) in &span_conflict_keys {
+                if let Some(&eff_ver) = applied_map.get(lww_key) {
+                    if let Some(entry) = staged_conflicts.get_mut(ck) {
+                        entry.local_db_version = entry.local_db_version.max(eff_ver);
+                    }
+                } else {
+                    // Storage rejected the peer record as stale against a newer stored stamp or
+                    // newer local row/tombstone (e.g. after a restart); do not record the stale stamp.
+                    staged_conflicts.remove(ck);
+                    applied_records = applied_records.saturating_sub(1);
+                }
+            }
+            wan_lww_outcome = Some(out);
         }
 
         // 6. Atomically advance and persist `TWNC01` per-peer checkpoint & HLC watermark!
-        let hwm = st.checkpoints.record_applied_with_hlc(
-            &header.source_region,
-            header.batch_seq,
-            header.max_lsn,
-            applied_records,
-            &batch_vc,
-            staged_hlc.current(),
-        )?;
+        let hwm = if let Some(deferred_seq) = deferred_seq_opt {
+            st.checkpoints.record_deferred_applied(
+                &header.source_region,
+                deferred_seq,
+                applied_records,
+                &batch_vc,
+                staged_hlc.current(),
+            )?
+        } else {
+            st.checkpoints.record_applied_with_hlc(
+                &header.source_region,
+                header.batch_seq,
+                header.max_lsn,
+                applied_records,
+                &batch_vc,
+                staged_hlc.current(),
+            )?
+        };
 
         // 7. RT4-P1-4: Commit staged in-memory state ONLY AFTER both DB ingest & checkpoint succeed!
         st.hlc = staged_hlc;
@@ -8217,6 +9030,21 @@ impl WanReplicationStream {
             }
         }
         self.bound_conflict_table(&mut st);
+        drop(dedup_guard);
+        drop(st);
+
+        if let Some(out) = wan_lww_outcome {
+            out.finish_stateless_rollup_publish(&self.db);
+        }
+
+        if !db_violations_to_record.is_empty() {
+            self.db.record_wan_residency_violations(
+                &header.source_region,
+                &self.local_region,
+                header.batch_seq,
+                &db_violations_to_record,
+            );
+        }
 
         Ok(WanBatchAck {
             accepted: true,
@@ -8225,9 +9053,10 @@ impl WanReplicationStream {
             applied_records,
             conflicts_resolved,
             violations_blocked,
+            blocked_tenants,
             high_water_seq: hwm,
             ack_timestamp_ns: now_unix_nanos(),
-            error: None,
+            error: first_block_error,
         })
     }
 
@@ -8300,10 +9129,13 @@ fn build_lag_report(
     log: &WanOutboundLog,
 ) -> RegionLagReport {
     let end = log.end_offset();
+    let deferred_bytes: u64 = p.deferred_by_tenant.values().map(|q| q.bytes).sum();
+    let deferred_tenants: usize = p.deferred_by_tenant.len();
     let (lag_bytes, retained_bytes) = if p.needs_resync {
         (
             end.saturating_sub(p.acked_offset)
-                .saturating_add(p.held.data_bytes),
+                .saturating_add(p.held.data_bytes)
+                .saturating_add(deferred_bytes),
             0,
         )
     } else {
@@ -8311,7 +9143,8 @@ fn build_lag_report(
         let retain_floor = peer_retention_floor_offset(p, log.is_durable());
         (
             end.saturating_sub(lag_floor)
-                .saturating_add(p.held.data_bytes),
+                .saturating_add(p.held.data_bytes)
+                .saturating_add(deferred_bytes),
             end.saturating_sub(retain_floor.max(log.first_offset())),
         )
     };
@@ -8336,7 +9169,7 @@ fn build_lag_report(
         source_region: source_region.clone(),
         peer_region: peer_region.clone(),
         lag_ms,
-        pending_batches: p.pending_queue.len(),
+        pending_batches: p.pending_queue.len().saturating_add(deferred_tenants),
         batches_shipped: p.batches_shipped,
         records_shipped: p.records_shipped,
         records_filtered_residency: p.records_filtered_residency,
@@ -8361,7 +9194,7 @@ fn build_lag_report(
 }
 
 /// Read back the winning stamp that [`apply_geo_attrs_to_span`] stored on a span.
-fn stored_span_stamp(sp: &Span) -> Option<LwwStamp> {
+pub(crate) fn stored_span_stamp(sp: &Span) -> Option<LwwStamp> {
     let int = |key: &str| sp.attributes.get(key).and_then(|v| v.as_u64());
     let region = sp
         .attributes
@@ -8406,13 +9239,13 @@ fn derive_durable_db_version(stamp: &LwwStamp) -> u64 {
         .min(i64::MAX as u64)
 }
 
-fn resolve_lww_key_staged(
+fn resolve_lww_key_staged_ex(
     base_table: &HashMap<ConflictKey, ResolvedEntry>,
     staged_table: &mut HashMap<ConflictKey, ResolvedEntry>,
     stats: &mut ConflictResolutionStats,
     key: ConflictKey,
     incoming: &LwwStamp,
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     let derived = derive_durable_db_version(incoming);
     let existing_opt = staged_table
         .get(&key)
@@ -8438,7 +9271,7 @@ fn resolve_lww_key_staged(
                         local_db_version: next_ver,
                     },
                 );
-                Some(next_ver)
+                Some((next_ver, true))
             }
             Ordering::Equal => {
                 stats.duplicates_ignored = stats.duplicates_ignored.saturating_add(1);
@@ -8464,8 +9297,18 @@ fn resolve_lww_key_staged(
                 local_db_version: derived,
             },
         );
-        Some(derived)
+        Some((derived, false))
     }
+}
+
+fn resolve_lww_key_staged(
+    base_table: &HashMap<ConflictKey, ResolvedEntry>,
+    staged_table: &mut HashMap<ConflictKey, ResolvedEntry>,
+    stats: &mut ConflictResolutionStats,
+    key: ConflictKey,
+    incoming: &LwwStamp,
+) -> Option<u64> {
+    resolve_lww_key_staged_ex(base_table, staged_table, stats, key, incoming).map(|(v, _)| v)
 }
 
 fn resolve_lww_key(
@@ -8487,17 +9330,17 @@ fn resolve_lww_key(
     res
 }
 
-fn resolve_and_prepare_span_staged(
+fn resolve_and_prepare_span_staged_ex(
     base_table: &HashMap<ConflictKey, ResolvedEntry>,
     staged_table: &mut HashMap<ConflictKey, ResolvedEntry>,
     stats: &mut ConflictResolutionStats,
     rec: &WanWalRecord,
-) -> Result<Option<Span>> {
+) -> Result<(Option<Span>, bool)> {
     let key = rec.conflict_key();
-    let Some(db_version) =
-        resolve_lww_key_staged(base_table, staged_table, stats, key, &rec.stamp)
+    let Some((db_version, proven_winner)) =
+        resolve_lww_key_staged_ex(base_table, staged_table, stats, key, &rec.stamp)
     else {
-        return Ok(None);
+        return Ok((None, false));
     };
     match &rec.op {
         WanRecordOp::SpanUpsert { span } => {
@@ -8533,14 +9376,16 @@ fn resolve_and_prepare_span_staged(
                 "_version".into(),
                 JsonValue::Int(db_version.min(i64::MAX as u64) as i64),
             );
+            sp.attributes.remove("_peerdb_version");
             // Full-identity tombstones travel with the original span fields.
             // The older ID-only SpanDelete operation remains unscoped.
             if rec.stamp.is_deleted {
                 sp.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
             } else {
                 sp.attributes.remove("is_deleted");
+                sp.attributes.remove("_peerdb_is_deleted");
             }
-            Ok(Some(sp))
+            Ok((Some(sp), proven_winner))
         }
         WanRecordOp::SpanDelete { trace_id, span_id } => {
             let mut attrs = BTreeMap::new();
@@ -8565,10 +9410,19 @@ fn resolve_and_prepare_span_staged(
                 ..Span::default()
             };
             apply_geo_attrs_to_span(&mut tomb, &rec.stamp);
-            Ok(Some(tomb))
+            Ok((Some(tomb), proven_winner))
         }
-        _ => Ok(None),
+        _ => Ok((None, false)),
     }
+}
+
+fn resolve_and_prepare_span_staged(
+    base_table: &HashMap<ConflictKey, ResolvedEntry>,
+    staged_table: &mut HashMap<ConflictKey, ResolvedEntry>,
+    stats: &mut ConflictResolutionStats,
+    rec: &WanWalRecord,
+) -> Result<Option<Span>> {
+    resolve_and_prepare_span_staged_ex(base_table, staged_table, stats, rec).map(|(sp, _)| sp)
 }
 
 type StagedTableOp = (String, String, String, Option<BTreeMap<String, JsonValue>>);
@@ -8622,15 +9476,30 @@ fn apply_table_row_record(st: &mut WanStreamState, rec: &WanWalRecord) -> bool {
 }
 
 fn serialize_wal_batch_payload(records: &[WanWalRecord]) -> Vec<u8> {
+    serialize_wal_batch_payload_with_flags(records, None)
+}
+
+fn serialize_wal_batch_payload_with_flags(
+    records: &[WanWalRecord],
+    deferred_seq: Option<u64>,
+) -> Vec<u8> {
     let mut root = BTreeMap::new();
     root.insert(
         "records".into(),
         JsonValue::Array(records.iter().map(|r| r.to_json()).collect()),
     );
+    if let Some(seq) = deferred_seq {
+        root.insert("deferred_retry".into(), JsonValue::Bool(true));
+        root.insert("deferred_seq".into(), u64_to_json_int(seq));
+    }
     JsonValue::Object(root).to_canonical_string().into_bytes()
 }
 
 fn deserialize_wal_batch_payload(raw: &[u8]) -> Result<Vec<WanWalRecord>> {
+    deserialize_wal_batch_payload_with_flags(raw).map(|(recs, _)| recs)
+}
+
+fn deserialize_wal_batch_payload_with_flags(raw: &[u8]) -> Result<(Vec<WanWalRecord>, Option<u64>)> {
     let s = std::str::from_utf8(raw)
         .map_err(|_| DbError::Corruption("TWAN01 batch payload is not valid UTF-8".into()))?;
     let v = json::parse(s)?;
@@ -8642,7 +9511,20 @@ fn deserialize_wal_batch_payload(raw: &[u8]) -> Result<Vec<WanWalRecord>> {
     for item in arr {
         out.push(WanWalRecord::from_json(item)?);
     }
-    Ok(out)
+    let deferred_retry = v
+        .get("deferred_retry")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let deferred_seq = if deferred_retry {
+        let seq = v
+            .get("deferred_seq")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        Some(seq)
+    } else {
+        None
+    };
+    Ok((out, deferred_seq))
 }
 
 // ============================================================================
@@ -8921,6 +9803,7 @@ fn handle_wan_connection(
                     applied_records: 0,
                     conflicts_resolved: 0,
                     violations_blocked: 0,
+                    blocked_tenants: Vec::new(),
                     high_water_seq: 0,
                     ack_timestamp_ns: now_unix_nanos(),
                     error: Some(err.to_string()),
@@ -8959,6 +9842,7 @@ fn handle_wan_connection(
                 applied_records: 0,
                 conflicts_resolved: 0,
                 violations_blocked: 1,
+                blocked_tenants: Vec::new(),
                 high_water_seq: 0,
                 ack_timestamp_ns: now_unix_nanos(),
                 error: Some(err.to_string()),
@@ -9343,7 +10227,7 @@ impl WanReplicationMesh {
                 .cloned()
                 .ok_or_else(|| DbError::NotFound(format!("WAN peer '{peer_region}' not found")))?
         };
-        sync_peer_inner(&self.stream, peer_region, &route)
+        sync_peer_inner(&self.stream, peer_region, &route, true)
     }
 
     /// Sync all registered peers once, returning per-peer sync outcomes.
@@ -9355,7 +10239,7 @@ impl WanReplicationMesh {
             .unwrap_or_default();
         let mut results = BTreeMap::new();
         for (peer_id, route) in peer_list {
-            let r = sync_peer_inner(&self.stream, &peer_id, &route);
+            let r = sync_peer_inner(&self.stream, &peer_id, &route, true);
             results.insert(peer_id, r);
         }
         results
@@ -9406,7 +10290,7 @@ impl WanReplicationMesh {
                         if stop_ref.load(AtomicOrdering::Acquire) {
                             break;
                         }
-                        let _ = sync_peer_inner(&stream_ref, &peer_id, &route);
+                        let _ = sync_peer_inner(&stream_ref, &peer_id, &route, false);
                     }
                     thread::sleep(interval);
                 }
@@ -9438,6 +10322,7 @@ fn sync_peer_inner(
     stream: &WanReplicationStream,
     peer_region: &RegionId,
     route: &PeerRoute,
+    force_retry_deferred: bool,
 ) -> Result<PeerSyncReport> {
     let is_tls = route.sender.is_tls();
     // A full queue still drains: send what is queued and batch the rest on a later pass.
@@ -9467,6 +10352,7 @@ fn sync_peer_inner(
         used_post_quantum_tls: false,
     };
 
+    let mut attempted_blocked: HashSet<String> = HashSet::new();
     for _round in 0..2 {
         if stream.peer_needs_cap_probe(peer_region)? {
             let probe = stream.prepare_cap_probe_batch(peer_region)?;
@@ -9512,6 +10398,9 @@ fn sync_peer_inner(
                         return Err(DbError::PermissionDenied(err_msg));
                     }
                     retries_after_downgrade = 0;
+                    for t in &ack.blocked_tenants {
+                        attempted_blocked.insert(t.trim().to_ascii_lowercase());
+                    }
                     stream.ack_pending_batch_with_caps(
                         peer_region,
                         batch.batch_seq,
@@ -9543,6 +10432,44 @@ fn sync_peer_inner(
             continue;
         }
         break;
+    }
+
+    // Probe any due per-tenant deferred queues (records previously blocked by the receiver's
+    // residency policy). Each blocked tenant is probed at most once per sync pass and backs off
+    // exponentially while blocked, draining completely as soon as the receiver's policy widens.
+    while let Some((tenant, count, batch)) = stream.next_deferred_retry_batch(
+        peer_region,
+        is_tls,
+        force_retry_deferred,
+        &attempted_blocked,
+    )? {
+        if route.partitioned.load(AtomicOrdering::Acquire) {
+            let msg = format!("WAN link to '{peer_region}' partitioned mid-sync");
+            stream.record_peer_send_error(peer_region, &msg);
+            return Err(DbError::Http(msg));
+        }
+        match route.sender.send_raw_frame(&batch.wire_frame) {
+            Ok((ack, used_pq)) => {
+                let delivered = stream
+                    .complete_deferred_retry_batch(peer_region, &tenant, count, &batch, &ack)?;
+                report.batches_sent += 1;
+                report.records_applied_remote += ack.applied_records;
+                if ack.duplicate {
+                    report.duplicate_acks += 1;
+                }
+                report.violations_blocked_remote += ack.violations_blocked;
+                if used_pq {
+                    report.used_post_quantum_tls = true;
+                }
+                if !delivered {
+                    attempted_blocked.insert(tenant);
+                }
+            }
+            Err(e) => {
+                stream.record_peer_send_error(peer_region, &e.to_string());
+                return Err(e);
+            }
+        }
     }
     Ok(report)
 }
@@ -11397,6 +12324,7 @@ mod tests {
                 applied_records: b.record_count,
                 conflicts_resolved: 0,
                 violations_blocked: 0,
+                blocked_tenants: Vec::new(),
                 high_water_seq: b.batch_seq,
                 ack_timestamp_ns: now_unix_nanos(),
                 error: None,
@@ -11509,6 +12437,7 @@ mod tests {
             applied_records: 0,
             conflicts_resolved: 0,
             violations_blocked: 0,
+            blocked_tenants: Vec::new(),
             high_water_seq: 50,
             ack_timestamp_ns: now_unix_nanos(),
             error: None,
