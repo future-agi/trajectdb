@@ -19,6 +19,220 @@ const MAX_PATTERN_CHARS: usize = 512;
 const MAX_NFA_STATES: usize = 1024;
 const MAX_CAPTURE_GROUPS: usize = 32;
 
+/// Cooperative query deadline / cancel hook for the PikeVM loops. A caller that evaluates a
+/// regex on behalf of a query installs the query's deadline and cancel flag with
+/// [`install_abort`]; the match loops then stop early once either trips and the caller reads
+/// [`AbortGuard::tripped`]. Without the `full` feature (Edge / WASM) every item is a no-op.
+#[cfg(feature = "full")]
+mod abort_hook {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    type Hook = (Option<Instant>, Arc<AtomicBool>, Arc<AtomicBool>);
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static TICKS: Cell<u32> = const { Cell::new(0) };
+        static TRIPPED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Check the clock once per this many ticks (one tick is one text position).
+    const CHECK_EVERY: u32 = 1024;
+
+    pub struct AbortGuard {
+        prev: Option<Hook>,
+        prev_tripped: bool,
+        shared_tripped: Arc<AtomicBool>,
+    }
+
+    impl AbortGuard {
+        /// True once the deadline or cancel flag tripped on this thread or any worker thread
+        /// sharing this guard's abort scope.
+        pub fn tripped(&self) -> bool {
+            TRIPPED.with(Cell::get) || self.shared_tripped.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            let prev = self.prev.take();
+            let prev_tripped = self.prev_tripped;
+            HOOK.with(|h| *h.borrow_mut() = prev);
+            TRIPPED.with(|t| t.set(prev_tripped));
+        }
+    }
+
+    pub fn install_abort(deadline: Option<Instant>, cancel: Arc<AtomicBool>) -> AbortGuard {
+        install_abort_shared(deadline, cancel, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn install_abort_shared(
+        deadline: Option<Instant>,
+        cancel: Arc<AtomicBool>,
+        shared_tripped: Arc<AtomicBool>,
+    ) -> AbortGuard {
+        let prev = HOOK.with(|h| {
+            h.borrow_mut()
+                .replace((deadline, cancel, Arc::clone(&shared_tripped)))
+        });
+        let prev_tripped = TRIPPED.with(|t| t.replace(false));
+        AbortGuard {
+            prev,
+            prev_tripped,
+            shared_tripped,
+        }
+    }
+
+    /// Suspend any active abort hook on the current thread so replicated log apply never
+    /// inherits a caller's deadline or cancel state.
+    pub fn suspend_abort() -> AbortGuard {
+        let prev = HOOK.with(|h| h.borrow_mut().take());
+        let prev_tripped = TRIPPED.with(|t| t.replace(false));
+        AbortGuard {
+            prev,
+            prev_tripped,
+            shared_tripped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Clone the currently installed `(deadline, cancel, shared_tripped)` hook so scoped pool
+    /// workers inherit the caller's cooperative abort scope and report trips back to the caller.
+    #[inline]
+    pub fn current_abort_hook() -> Option<Hook> {
+        HOOK.with(|h| {
+            h.borrow()
+                .as_ref()
+                .map(|(d, c, t)| (*d, Arc::clone(c), Arc::clone(t)))
+        })
+    }
+
+    #[inline]
+    pub fn is_active() -> bool {
+        HOOK.with(|h| h.borrow().is_some())
+    }
+
+    /// Account `n` units of work; returns true when the caller must stop.
+    #[inline]
+    pub fn tick(n: u32) -> bool {
+        if TRIPPED.with(Cell::get) {
+            return true;
+        }
+        let due = TICKS.with(|t| {
+            let v = t.get().saturating_add(n);
+            if v >= CHECK_EVERY {
+                t.set(0);
+                true
+            } else {
+                t.set(v);
+                false
+            }
+        });
+        if !due {
+            return false;
+        }
+        let stop = HOOK.with(|h| match h.borrow().as_ref() {
+            Some((deadline, cancel, shared_tripped))
+                if shared_tripped.load(Ordering::Relaxed)
+                    || cancel.load(Ordering::Relaxed)
+                    || deadline.is_some_and(|d| Instant::now() >= d) =>
+            {
+                shared_tripped.store(true, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        });
+        if stop {
+            TRIPPED.with(|t| t.set(true));
+            // Keep ticks armed so subsequent regex calls on the same expired query bail out on
+            // their very first tick without allocating character tables.
+            TICKS.with(|t| t.set(CHECK_EVERY));
+        }
+        stop
+    }
+
+    #[inline(always)]
+    pub fn is_tripped() -> bool {
+        TRIPPED.with(|t| t.get())
+            || HOOK.with(|h| {
+                h.borrow()
+                    .as_ref()
+                    .is_some_and(|(_, _, shared)| shared.load(Ordering::Relaxed))
+            })
+    }
+
+    #[inline(always)]
+    pub fn is_cancelled() -> bool {
+        HOOK.with(|h| {
+            h.borrow()
+                .as_ref()
+                .is_some_and(|(_, cancel, _)| cancel.load(Ordering::Relaxed))
+        })
+    }
+}
+
+#[cfg(not(feature = "full"))]
+mod abort_hook {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    pub struct AbortGuard;
+
+    impl AbortGuard {
+        pub fn tripped(&self) -> bool {
+            false
+        }
+    }
+
+    pub fn install_abort(_deadline: Option<Instant>, _cancel: Arc<AtomicBool>) -> AbortGuard {
+        AbortGuard
+    }
+
+    pub fn install_abort_shared(
+        _deadline: Option<Instant>,
+        _cancel: Arc<AtomicBool>,
+        _shared_tripped: Arc<AtomicBool>,
+    ) -> AbortGuard {
+        AbortGuard
+    }
+
+    pub fn suspend_abort() -> AbortGuard {
+        AbortGuard
+    }
+
+    #[inline(always)]
+    pub fn current_abort_hook() -> Option<(Option<Instant>, Arc<AtomicBool>, Arc<AtomicBool>)> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn is_active() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn tick(_n: u32) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn is_tripped() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn is_cancelled() -> bool {
+        false
+    }
+}
+
+pub use abort_hook::{
+    AbortGuard, current_abort_hook, install_abort, install_abort_shared, is_cancelled, is_tripped,
+    suspend_abort,
+};
+
 /// Returns true iff `pattern` ends with an unescaped `$` or `\z` end-of-text anchor.
 /// Counts consecutive preceding backslashes so `\\z` (literal `\z`) and `\$` (literal `$`)
 /// are NOT misclassified as end anchors, while `\\$` and `\\\z` ARE (`TRA-12`).
@@ -226,6 +440,10 @@ impl LinearRegex {
         if start_byte > text.len() || (self.anchored_start && start_byte > 0) {
             return None;
         }
+        let abort_active = abort_hook::is_active();
+        if abort_active && abort_hook::tick(64) {
+            return None;
+        }
         let tail = &text[start_byte..];
         let mut positions: Vec<(usize, Option<char>)> = tail
             .char_indices()
@@ -244,6 +462,9 @@ impl LinearRegex {
         let mut best: Option<Vec<Option<usize>>> = None;
 
         for &(byte_pos, ch_opt) in &positions {
+            if abort_active && abort_hook::tick(1) {
+                return None;
+            }
             let at_start = byte_pos == 0;
             let at_end = byte_pos == text.len();
 
@@ -380,11 +601,18 @@ impl LinearRegex {
         let mut rest = text;
         // Give up on cycles through empty subexpressions and long epsilon chains.
         // This probe adds only linear work, regardless of whether the VM must retry.
+        let abort_active = abort_hook::is_active();
+        if abort_active && abort_hook::tick(64) {
+            return false;
+        }
         let budget = self
             .insts
             .len()
             .saturating_add(text.len().saturating_mul(4));
         for _ in 0..budget {
+            if abort_active && abort_hook::tick(1) {
+                return false;
+            }
             pc = match &self.insts[pc] {
                 Inst::Match => {
                     caps[0] = Some((0, text.len() - rest.len()));
@@ -738,6 +966,10 @@ impl LinearRegex {
 
     /// Returns true if `text` contains a match anywhere (unless anchored with `^`/`$`).
     pub fn is_match(&self, text: &str) -> bool {
+        let abort_active = abort_hook::is_active();
+        if abort_active && abort_hook::tick(64) {
+            return false;
+        }
         let chars: Vec<char> = text.chars().collect();
         let n_states = self.insts.len();
         let mut curr_gen = vec![0u32; n_states];
@@ -750,6 +982,9 @@ impl LinearRegex {
         self.add_state(&mut curr, &mut curr_gen, gen_id, 0, true, chars.is_empty());
 
         for (i, &ch) in chars.iter().enumerate() {
+            if abort_active && abort_hook::tick(1) {
+                return false;
+            }
             let at_end = i + 1 == chars.len();
             gen_id = gen_id.wrapping_add(1).max(1);
             next.clear();
@@ -785,6 +1020,10 @@ impl LinearRegex {
         at_input_start: bool,
         at_input_end: bool,
     ) -> bool {
+        let abort_active = abort_hook::is_active();
+        if abort_active && abort_hook::tick(64) {
+            return false;
+        }
         let chars: Vec<char> = text.chars().collect();
         let n_states = self.insts.len();
         let mut curr_gen = vec![0u32; n_states];
@@ -803,6 +1042,9 @@ impl LinearRegex {
         );
 
         for (i, &ch) in chars.iter().enumerate() {
+            if abort_active && abort_hook::tick(1) {
+                return false;
+            }
             let at_end = at_input_end && (i + 1 == chars.len());
             gen_id = gen_id.wrapping_add(1).max(1);
             next.clear();
