@@ -10264,6 +10264,11 @@ impl ShardRaftGroup {
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if level <= rt.active_apply_level {
+                Self::sync_mv_canonical_non_finite_mode(
+                    &self.db,
+                    &rt.active_features,
+                    rt.active_apply_level,
+                );
                 return Ok(());
             }
         }
@@ -10293,6 +10298,11 @@ impl ShardRaftGroup {
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if rt.active_features.contains_key(feature) {
+                Self::sync_mv_canonical_non_finite_mode(
+                    &self.db,
+                    &rt.active_features,
+                    rt.active_apply_level,
+                );
                 return Ok(());
             }
             rt.active_features.clone()
@@ -44008,6 +44018,124 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_crash_window_replay_non_finite_reconciles_mv_on_early_return() {
+        use crate::cluster::apply_level::{
+            CanonicalizeNonFiniteFloatsScope, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+        };
+        use crate::storage::materialized_views::MvFilter;
+
+        for mode in ["apply_level_2", "feature_active"] {
+            let dir = temp_dir(&format!("mr_crash_win_mv_{mode}"));
+            let db = span_parts_db(&dir);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+
+            // Simulate post-crash startup where `apply_level.state = 2` (or `features.state` has
+            // `non_finite_float_v1`) was persisted before `applied_index.state`, so the runtime
+            // already holds the upgraded level/feature and canonical mode is already `false`.
+            if mode == "apply_level_2" {
+                group
+                    .record_active_apply_level(LEVEL_NON_NULLABLE_FLOAT_CHECKS)
+                    .unwrap();
+            } else {
+                group
+                    .record_active_feature(NON_FINITE_FLOAT_FEATURE, 1)
+                    .unwrap();
+            }
+
+            // Replaying pre-adopt level-1 entries enters `CanonicalizeNonFiniteFloatsScope(true)`,
+            // which creates `legacy_canonical_def` and `legacy_canonical_groups` markers in memory.
+            {
+                let _scope = CanonicalizeNonFiniteFloatsScope::enter(true);
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_cw ENGINE = AggregatingMergeTree() ORDER BY model \
+                     AS SELECT model, countState() AS c, countIfState(latency_ms > 1e400) AS cif \
+                     FROM spans WHERE latency_ms > 1e400 GROUP BY model",
+                )
+                .unwrap();
+                db.query(
+                    "CREATE TABLE ct_cw (id UInt64, grp String, v Float64) ENGINE = MergeTree ORDER BY id",
+                )
+                .unwrap();
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_cw_sum ENGINE = AggregatingMergeTree() ORDER BY grp \
+                     AS SELECT grp, sumState(v) AS s FROM ct_cw GROUP BY grp",
+                )
+                .unwrap();
+                db.query("INSERT INTO ct_cw VALUES (1, 'g', 1e308), (2, 'g', 1e308)")
+                    .unwrap();
+            }
+
+            // Replaying `AdoptApplyLevel { level: 2 }` / `ActivateFeature` hits the early-return
+            // path (`level <= rt.active_apply_level` / `active_features.contains_key`) and MUST
+            // still reconcile in-memory `legacy_canonical_def` (WHERE + *If) and
+            // `legacy_canonical_groups` to canonical `0.0`!
+            if mode == "apply_level_2" {
+                group
+                    .record_active_apply_level(LEVEL_NON_NULLABLE_FLOAT_CHECKS)
+                    .unwrap();
+            } else {
+                group
+                    .record_active_feature(NON_FINITE_FLOAT_FEATURE, 1)
+                    .unwrap();
+            }
+
+            let def = db.mv_catalog().get_mv("mv_cw").unwrap().unwrap();
+            assert!(
+                matches!(
+                    def.where_filter.as_ref(),
+                    Some(MvFilter::GreaterThan { field, value }) if field == "latency_ms" && *value == 0.0
+                ),
+                "{mode}: mv_cw WHERE filter must be reconciled to 0.0 on early return, got {:?}",
+                def.where_filter
+            );
+            let cif = def
+                .aggregates
+                .iter()
+                .find(|a| a.alias == "cif")
+                .expect("cif agg");
+            assert!(
+                matches!(
+                    cif.condition.as_ref(),
+                    Some(MvFilter::GreaterThan { field, value }) if field == "latency_ms" && *value == 0.0
+                ),
+                "{mode}: mv_cw *If condition must be reconciled to 0.0 on early return, got {:?}",
+                cif.condition
+            );
+            let sum_res = db
+                .query("SELECT grp, sumMerge(s) FROM mv_cw_sum WHERE grp = 'g' GROUP BY grp")
+                .unwrap();
+            assert_eq!(
+                sum_res.rows[0][1].as_f64(),
+                Some(0.0),
+                "{mode}: mv_cw_sum group 'g' must be reconciled to 0.0 on early return"
+            );
+
+            // Subsequent level-2 write into group `'g'` must add onto 0.0 (yielding 12.5, not +inf).
+            db.query("INSERT INTO ct_cw VALUES (3, 'g', 12.5)").unwrap();
+            let sum_after = db
+                .query("SELECT grp, sumMerge(s) FROM mv_cw_sum WHERE grp = 'g' GROUP BY grp")
+                .unwrap();
+            assert_eq!(
+                sum_after.rows[0][1].as_f64(),
+                Some(12.5),
+                "{mode}: post-reconcile finite write into group 'g' must equal 12.5"
+            );
+
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
