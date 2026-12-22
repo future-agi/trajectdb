@@ -23,6 +23,8 @@ mod e2e_branch_writes_lake_refresh_retention;
 mod e2e_wire_flight_otlp_sdk_compat;
 #[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]
 mod e2e_streaming_kafka_compressed_and_nats_checkpoints;
+#[path = "e2e_sdk_idempotency_routes.rs"]
+mod e2e_sdk_idempotency_routes;
 #[cfg(unix)]
 #[path = "e2e_tra01_soak_vm_isolation.rs"]
 mod e2e_tra01_soak_vm_isolation;

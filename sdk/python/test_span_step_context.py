@@ -7,6 +7,8 @@ from trajectdb import TrajectClient, _current_span_id, _current_step, _current_t
 class _CaptureClient(TrajectClient):
     def __init__(self, *, fail_export_exc=None):
         self.batch_processor = None
+        self._sync_failed_spans = 0
+        self._on_export_error = None
         self.records = []
         self._fail_export_exc = fail_export_exc
 

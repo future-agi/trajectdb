@@ -6718,7 +6718,7 @@ impl Parser<'_> {
             ));
         }
         if self.eat_kw("LIKE") {
-            if let Some(qexpr) = self.try_parse_quantified_rhs(left.clone(), "LIKE")? {
+            if let Some(qexpr) = self.try_parse_quantified_rhs(left.clone(), BinOp::Like, "LIKE")? {
                 return Ok(qexpr);
             }
             let right = self.parse_additive()?;
@@ -6736,7 +6736,9 @@ impl Parser<'_> {
             });
         }
         if self.eat_kw("ILIKE") {
-            if let Some(qexpr) = self.try_parse_quantified_rhs(left.clone(), "ILIKE")? {
+            if let Some(qexpr) =
+                self.try_parse_quantified_rhs(left.clone(), BinOp::ILike, "ILIKE")?
+            {
                 return Ok(qexpr);
             }
             let right = self.parse_additive()?;
@@ -6830,7 +6832,7 @@ impl Parser<'_> {
                 BinOp::NotIRegex => "!~*",
                 _ => "=",
             };
-            if let Some(qexpr) = self.try_parse_quantified_rhs(left.clone(), op_tag)? {
+            if let Some(qexpr) = self.try_parse_quantified_rhs(left.clone(), op, op_tag)? {
                 return Ok(qexpr);
             }
             let right = self.parse_additive()?;
@@ -6844,7 +6846,12 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    fn try_parse_quantified_rhs(&mut self, left: Expr, op_tag: &str) -> Result<Option<Expr>> {
+    fn try_parse_quantified_rhs(
+        &mut self,
+        left: Expr,
+        op: BinOp,
+        op_tag: &str,
+    ) -> Result<Option<Expr>> {
         if crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active() {
             return Ok(None);
         }
@@ -6858,11 +6865,16 @@ impl Parser<'_> {
         } else {
             return Ok(None);
         };
-        let saved_pos = self.pos;
-        let saved_nodes = self.expr_nodes;
         self.advance(); // ANY / SOME / ALL
         self.advance(); // '('
-        let right = self.parse_expr()?;
+        let mut call_args = Vec::new();
+        if !matches!(self.peek(), Token::RParen) {
+            call_args.push(self.parse_expr()?);
+            while matches!(self.peek(), Token::Comma) {
+                self.advance();
+                call_args.push(self.parse_expr()?);
+            }
+        }
         if !matches!(self.advance(), Token::RParen) {
             return Err(DbError::QueryParse(
                 "expected ')' closing ANY/SOME/ALL comparison".into(),
@@ -6870,11 +6882,13 @@ impl Parser<'_> {
         }
         // Disambiguate ClickHouse's `any(expr)` aggregate (e.g. `SELECT any(hay) ~ any(pat) FROM t`
         // or `HAVING max(v) > any(v)`) from PostgreSQL's quantified array comparison
-        // (`col = ANY($1)` / `ANY(ARRAY[...])`): outside `WHERE`/`ON`, `ANY(expr)` is parsed as
-        // quantified only when `expr` is explicitly an array cast, parameter, or array-returning
-        // function (never a scalar column, scalar cast, or scalar subquery).
-        if is_any_kw && !self.in_where_or_on {
-            let is_pg_quantified_operand = match &right {
+        // (`col = ANY($1)` / `ANY(ARRAY[...])`) in a single pass with ZERO backtracking:
+        // when `ANY(...)` is not a quantified operand, construct the normal `ANY(...)` function
+        // call AST directly and finish postfix/multiplicative/additive tails in O(1) work.
+        let treat_as_any_func = if is_any_kw && call_args.len() != 1 {
+            true
+        } else if is_any_kw && !self.in_where_or_on {
+            let is_pg_quantified_operand = match &call_args[0] {
                 Expr::Cast { target_type, .. } => {
                     let up = target_type.trim().to_ascii_uppercase();
                     up.starts_with("ARRAY(") || up.ends_with("[]")
@@ -6895,12 +6909,41 @@ impl Parser<'_> {
                 ),
                 _ => false,
             };
-            if !is_pg_quantified_operand {
-                self.pos = saved_pos;
-                self.expr_nodes = saved_nodes;
-                return Ok(None);
+            !is_pg_quantified_operand
+        } else {
+            false
+        };
+        if treat_as_any_func {
+            let call = Expr::Function {
+                name: "ANY".into(),
+                args: call_args,
+            };
+            let rhs = self.finish_postfix(call)?;
+            let rhs = self.finish_multiplicative(rhs)?;
+            let rhs = self.finish_additive(rhs)?;
+            if matches!(op, BinOp::Like | BinOp::ILike) && self.eat_kw("ESCAPE") {
+                let esc = self.parse_like_escape_expr()?;
+                return Ok(Some(Expr::Function {
+                    name: if matches!(op, BinOp::Like) {
+                        "__LIKE_ESCAPE__".into()
+                    } else {
+                        "__ILIKE_ESCAPE__".into()
+                    },
+                    args: vec![left, rhs, esc],
+                }));
             }
+            return Ok(Some(Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(rhs),
+            }));
         }
+        if call_args.len() != 1 {
+            return Err(DbError::QueryParse(
+                "expected single argument in ANY/SOME/ALL comparison".into(),
+            ));
+        }
+        let right = call_args.into_iter().next().unwrap();
         Ok(Some(Expr::Function {
             name: fn_name.into(),
             args: vec![Expr::Literal(Literal::Str(op_tag.to_string())), left, right],
@@ -7057,7 +7100,11 @@ impl Parser<'_> {
     }
 
     fn parse_additive(&mut self) -> Result<Expr> {
-        let mut left = self.parse_multiplicative()?;
+        let left = self.parse_multiplicative()?;
+        self.finish_additive(left)
+    }
+
+    fn finish_additive(&mut self, mut left: Expr) -> Result<Expr> {
         let mut chain_len = 0usize;
         loop {
             // PostgreSQL `OPERATOR(pg_catalog.~)` / `OPERATOR(pg_catalog.=)` syntax used by `psql \d`.
@@ -7126,7 +7173,11 @@ impl Parser<'_> {
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
+        let left = self.parse_unary()?;
+        self.finish_multiplicative(left)
+    }
+
+    fn finish_multiplicative(&mut self, mut left: Expr) -> Result<Expr> {
         let mut chain_len = 0usize;
         loop {
             // PostgreSQL `OPERATOR(pg_catalog.~)` / `OPERATOR(pg_catalog.=)` syntax used by `psql \d`.
@@ -7206,7 +7257,11 @@ impl Parser<'_> {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        self.finish_postfix(expr)
+    }
+
+    fn finish_postfix(&mut self, mut expr: Expr) -> Result<Expr> {
         loop {
             // Tuple 1-based positional access: `expr.1`, `argMax(tuple(x), _version).1`, `s.9.1`
             if matches!(self.peek(), Token::Dot) && matches!(self.peek_at(1), Token::IntLit(_)) {

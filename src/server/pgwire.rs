@@ -1199,7 +1199,7 @@ fn handle_pg_session(
                                 s,
                                 role_name.as_deref(),
                                 &session_guard.session_id,
-                                &database_name,
+                                active_database.as_deref(),
                                 &session_params,
                                 &mut tx_state,
                                 msg_deadline,
@@ -1398,13 +1398,16 @@ fn handle_pg_session(
                             // Only this call expands `SELECT *` over a JOIN from the catalog; the
                             // portal checks the executed names against `join_star`.
                             let mut join_star = None;
-                            if let Some((cols, oids)) = describe_prepared_statement_in_database(
-                                &db,
-                                &ps.sql,
-                                role_name.as_deref(),
-                                active_database.as_deref(),
-                                Some(&mut join_star),
-                            ) {
+                            if let Some((cols, oids)) =
+                                describe_prepared_statement_in_database_with_params(
+                                    &db,
+                                    &ps.sql,
+                                    role_name.as_deref(),
+                                    active_database.as_deref(),
+                                    &ps.param_oids,
+                                    Some(&mut join_star),
+                                )
+                            {
                                 send_row_description(&mut stream, &cols, &oids, &[])?;
                                 ps.described_types = oids;
                                 ps.join_star = join_star;
@@ -1422,6 +1425,14 @@ fn handle_pg_session(
                     }
                     b'P' => {
                         if let Some(portal) = portals.get_mut(&name) {
+                            let copy_norm = normalize_pg_whitespace(&strip_pg_sql_comments(
+                                &portal.bound_sql,
+                            ))
+                            .to_ascii_uppercase();
+                            if is_pg_copy_from_stdin(&copy_norm) {
+                                write_msg(&mut stream, b'n', &[])?; // NoData
+                                continue;
+                            }
                             if !portal.executed {
                                 cancel_flag.store(false, Ordering::SeqCst);
                                 match exec_pg_sql(
@@ -1559,7 +1570,7 @@ fn handle_pg_session(
                             &portal.bound_sql,
                             role_name.as_deref(),
                             &session_guard.session_id,
-                            &database_name,
+                            active_database.as_deref(),
                             &session_params,
                             &mut tx_state,
                             msg_deadline,
@@ -4784,7 +4795,7 @@ fn handle_pg_copy_from_stdin(
     sql: &str,
     role: Option<&str>,
     session_id: &str,
-    database_name: &str,
+    active_database: Option<&str>,
     session_params: &HashMap<String, String>,
     tx_state: &mut PgTxState,
     msg_deadline: Instant,
@@ -4840,7 +4851,8 @@ fn handle_pg_copy_from_stdin(
     };
     let eff_db = explicit_db
         .as_deref()
-        .unwrap_or_else(|| if database_name.eq_ignore_ascii_case("trajectdb") { "default" } else { database_name });
+        .or(active_database)
+        .unwrap_or("default");
 
     // Resolve effective caller role & enforce per-table write grants (`allows_write`, including
     // `write_exceptions`) BEFORE entering CopyIn mode.
@@ -11905,15 +11917,94 @@ pub(crate) fn materialize_pg_catalog_table(
                 JsonValue::Null,
             ]],
         )),
-        "pg_roles" | "pg_authid" | "pg_user" => Ok(to_maps(
-            &["oid", "rolname", "usename", "rolsuper", "usesuper"],
-            vec![vec![
+        "pg_roles" | "pg_authid" => {
+            let is_super = db.is_role_superuser(role);
+            let mut rows = vec![vec![
                 JsonValue::Int(10),
                 JsonValue::String(session_user.to_string()),
-                JsonValue::String(session_user.to_string()),
+                JsonValue::Bool(is_super),
                 JsonValue::Bool(true),
+                JsonValue::Bool(is_super),
+                JsonValue::Bool(is_super),
                 JsonValue::Bool(true),
-            ]],
+                JsonValue::Bool(false),
+                JsonValue::Bool(is_super),
+                JsonValue::Int(-1),
+                JsonValue::String("********".into()),
+                JsonValue::Null,
+            ]];
+            if session_user != "trajectdb" {
+                rows.push(vec![
+                    JsonValue::Int(11),
+                    JsonValue::String("trajectdb".into()),
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(true),
+                    JsonValue::Int(-1),
+                    JsonValue::String("********".into()),
+                    JsonValue::Null,
+                ]);
+            }
+            Ok(to_maps(
+                &[
+                    "oid",
+                    "rolname",
+                    "rolsuper",
+                    "rolinherit",
+                    "rolcreaterole",
+                    "rolcreatedb",
+                    "rolcanlogin",
+                    "rolreplication",
+                    "rolbypassrls",
+                    "rolconnlimit",
+                    "rolpassword",
+                    "rolvaliduntil",
+                ],
+                rows,
+            ))
+        }
+        "pg_user" => {
+            let is_super = db.is_role_superuser(role);
+            Ok(to_maps(
+                &[
+                    "usename",
+                    "usesysid",
+                    "usecreatedb",
+                    "usesuper",
+                    "userepl",
+                    "usebypassrls",
+                    "passwd",
+                    "valuntil",
+                    "useconfig",
+                ],
+                vec![vec![
+                    JsonValue::String(session_user.to_string()),
+                    JsonValue::Int(10),
+                    JsonValue::Bool(is_super),
+                    JsonValue::Bool(is_super),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(is_super),
+                    JsonValue::String("********".into()),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                ]],
+            ))
+        }
+        "pg_auth_members" => Ok(to_maps(
+            &[
+                "oid",
+                "roleid",
+                "member",
+                "grantor",
+                "admin_option",
+                "inherit_option",
+                "set_option",
+            ],
+            Vec::new(),
         )),
         "pg_database" => Ok(to_maps(
             &["oid", "datname", "datdba", "encoding", "datcollate", "datctype", "datistemplate", "datallowconn"],
@@ -12075,6 +12166,7 @@ pub(crate) fn is_known_virtual_pg_catalog_table(table_lower: &str) -> bool {
             | "pg_rewrite"
             | "pg_extension"
             | "pg_sequence"
+            | "pg_auth_members"
     )
 }
 
@@ -13038,32 +13130,18 @@ fn projected_pg_type(
             match op {
                 BinOp::Div => OID_FLOAT8,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                    let lhs = projected_pg_type(left, columns);
-                    let rhs = projected_pg_type(right, columns);
-                    match (lhs, rhs) {
-                        (Some(l), Some(r)) => {
-                            if matches!(l.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                                && matches!(r.oid, OID_INT2 | OID_INT4 | OID_INT8)
-                            {
-                                OID_INT8
-                            } else if matches!(l.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
-                                && matches!(r.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
-                            {
-                                OID_NUMERIC
-                            } else {
-                                OID_FLOAT8
-                            }
-                        }
-                        // When one side is an untyped placeholder (normalized to NULL in the
-                        // Describe AST), preserve the known numeric operand's type so drivers
-                        // like asyncpg decode `col + $1` as int/float rather than text.
-                        (Some(known), None) | (None, Some(known)) => match known.oid {
-                            OID_INT2 | OID_INT4 | OID_INT8 => OID_INT8,
-                            OID_NUMERIC => OID_NUMERIC,
-                            OID_FLOAT4 | OID_FLOAT8 => OID_FLOAT8,
-                            _ => return None,
-                        },
-                        (None, None) => return None,
+                    let lhs = projected_pg_type(left, columns)?;
+                    let rhs = projected_pg_type(right, columns)?;
+                    if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
+                        && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
+                    {
+                        OID_INT8
+                    } else if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
+                        && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8 | OID_NUMERIC)
+                    {
+                        OID_NUMERIC
+                    } else {
+                        OID_FLOAT8
                     }
                 }
                 BinOp::Concat => OID_TEXT,
@@ -13240,12 +13318,31 @@ fn describe_prepared_statement_in_database(
     active_database: Option<&str>,
     join_star_out: Option<&mut Option<JoinStarShape>>,
 ) -> Option<(Vec<String>, Vec<PgResultType>)> {
-    let expand_join_star = join_star_out.is_some();
-    describe_statement_columns_detailed(
+    describe_prepared_statement_in_database_with_params(
         db,
         sql,
         role,
         active_database,
+        &[],
+        join_star_out,
+    )
+}
+
+fn describe_prepared_statement_in_database_with_params(
+    db: &TrajectDb,
+    sql: &str,
+    role: Option<&str>,
+    active_database: Option<&str>,
+    param_oids: &[u32],
+    join_star_out: Option<&mut Option<JoinStarShape>>,
+) -> Option<(Vec<String>, Vec<PgResultType>)> {
+    let expand_join_star = join_star_out.is_some();
+    describe_statement_columns_detailed_with_params(
+        db,
+        sql,
+        role,
+        active_database,
+        param_oids,
         expand_join_star,
         join_star_out,
     )
@@ -13265,6 +13362,26 @@ fn describe_statement_columns_detailed(
     sql: &str,
     role: Option<&str>,
     active_database: Option<&str>,
+    expand_join_star: bool,
+    join_star_out: Option<&mut Option<JoinStarShape>>,
+) -> Option<(Vec<String>, Vec<PgResultType>, Vec<bool>)> {
+    describe_statement_columns_detailed_with_params(
+        db,
+        sql,
+        role,
+        active_database,
+        &[],
+        expand_join_star,
+        join_star_out,
+    )
+}
+
+fn describe_statement_columns_detailed_with_params(
+    db: &TrajectDb,
+    sql: &str,
+    role: Option<&str>,
+    active_database: Option<&str>,
+    param_oids: &[u32],
     expand_join_star: bool,
     join_star_out: Option<&mut Option<JoinStarShape>>,
 ) -> Option<(Vec<String>, Vec<PgResultType>, Vec<bool>)> {
@@ -13425,6 +13542,11 @@ fn describe_statement_columns_detailed(
             table_schemas.push((tbl.clone(), tcols));
         }
     }
+    for (idx, &oid) in param_oids.iter().enumerate() {
+        if oid != 0 {
+            col_oid_map.insert(format!("__tdb_pg_param_{}__", idx + 1), oid.into());
+        }
+    }
 
     let items = split_top_level_commas(proj_clean);
     if items.is_empty() {
@@ -13450,6 +13572,20 @@ fn describe_statement_columns_detailed(
         let it = item.trim();
         it == "*" || it.ends_with(".*")
     });
+    if (projections.is_empty() || (join_star.is_none() && has_star))
+        && !param_oids.is_empty()
+        && count_sql_placeholders(trimmed).is_ok_and(|c| c > 0)
+        && let Ok(Statement::Select(select)) =
+            crate::query::parser::parse_query(&rewrite_pg_params_for_ast(trimmed))
+    {
+        has_join |= !select.joins.is_empty();
+        if join_star.is_none() && has_star && expand_join_star {
+            join_star = describe_join_star_columns(db, &select, &catalog_access);
+        }
+        if projections.is_empty() {
+            projections = select.projections;
+        }
+    }
     if projections.is_empty() || (join_star.is_none() && has_star) {
         if let Some((select, used_null_params)) = parse_select_with_null_params_detailed(trimmed) {
             has_join |= !select.joins.is_empty();

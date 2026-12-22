@@ -104,19 +104,31 @@ fn compress(
     ];
     let mut block = *block_words;
 
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
+    #[cfg(target_arch = "wasm32")]
+    {
+        for r in 0..7 {
+            round(&mut state, &block);
+            if r < 6 {
+                permute(&mut block);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        round(&mut state, &block);
+        permute(&mut block);
+        round(&mut state, &block);
+        permute(&mut block);
+        round(&mut state, &block);
+        permute(&mut block);
+        round(&mut state, &block);
+        permute(&mut block);
+        round(&mut state, &block);
+        permute(&mut block);
+        round(&mut state, &block);
+        permute(&mut block);
+        round(&mut state, &block);
+    }
 
     for i in 0..8 {
         state[i] ^= state[i + 8];
@@ -127,7 +139,16 @@ fn compress(
 
 #[inline(always)]
 fn first_8_words(compression_output: [u32; 16]) -> [u32; 8] {
-    compression_output[0..8].try_into().unwrap()
+    [
+        compression_output[0],
+        compression_output[1],
+        compression_output[2],
+        compression_output[3],
+        compression_output[4],
+        compression_output[5],
+        compression_output[6],
+        compression_output[7],
+    ]
 }
 
 fn words_from_le_bytes(bytes: &[u8], out: &mut [u32]) {
@@ -426,8 +447,9 @@ const SHA256_K: [u32; 64] = [
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for i in 0..16 {
-        w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+    for (i, slot) in w.iter_mut().take(16).enumerate() {
+        let j = i * 4;
+        *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -465,46 +487,34 @@ fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
     h[7] = h[7].wrapping_add(hh);
 }
 
-#[inline(never)]
-fn zeroize_u8_local(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, exclusively borrowed mutable reference to `u8`.
-        unsafe { std::ptr::write_volatile(b, 0u8) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-#[inline(never)]
-fn zeroize_u32_local(buf: &mut [u32]) {
-    for w in buf.iter_mut() {
-        // SAFETY: `w` is a valid, exclusively borrowed mutable reference to `u32`.
-        unsafe { std::ptr::write_volatile(w, 0u32) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Compute SHA-256 (needed for AWS SigV4 signing, SCRAM-SHA-256, and PBKDF2-HMAC-SHA256).
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h = SHA256_IV;
-
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in padded.as_chunks::<64>().0 {
+fn sha256_finalize_state(mut h: [u32; 8], prefix_bytes: u64, data: &[u8]) -> [u8; 32] {
+    let bit_len = prefix_bytes.wrapping_add(data.len() as u64).wrapping_mul(8);
+    let (chunks, rem) = data.as_chunks::<64>();
+    for block in chunks {
         sha256_compress(&mut h, block);
     }
+    let mut blk = [0u8; 64];
+    blk[..rem.len()].copy_from_slice(rem);
+    blk[rem.len()] = 0x80;
+    if rem.len() >= 56 {
+        sha256_compress(&mut h, &blk);
+        blk.fill(0);
+    }
+    blk[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    sha256_compress(&mut h, &blk);
 
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
+    zeroize_u8_slice(&mut blk);
+    zeroize_u32_slice(&mut h);
     out
+}
+
+/// Compute SHA-256 (needed for AWS SigV4 signing, SCRAM-SHA-256, and PBKDF2-HMAC-SHA256).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    sha256_finalize_state(SHA256_IV, 0, data)
 }
 
 /// HMAC-SHA256 for AWS SigV4 signing, SCRAM-SHA-256, and PBKDF2-HMAC-SHA256.
@@ -531,12 +541,12 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     outer[..64].copy_from_slice(&opad);
     outer[64..].copy_from_slice(&inner_hash);
     let out = sha256(&outer);
-    zeroize_u8_local(&mut k);
-    zeroize_u8_local(&mut ipad);
-    zeroize_u8_local(&mut opad);
-    zeroize_u8_local(&mut inner);
-    zeroize_u8_local(&mut inner_hash);
-    zeroize_u8_local(&mut outer);
+    zeroize_u8_slice(&mut k);
+    zeroize_u8_slice(&mut ipad);
+    zeroize_u8_slice(&mut opad);
+    zeroize_u8_slice(&mut inner);
+    zeroize_u8_slice(&mut inner_hash);
+    zeroize_u8_slice(&mut outer);
     out
 }
 
@@ -597,17 +607,27 @@ pub fn pbkdf2_hmac_sha256_portable(password: &[u8], salt: &[u8], iterations: u32
     let mut opad_state = SHA256_IV;
     sha256_compress(&mut opad_state, &opad);
 
-    // U_1 = HMAC(password, salt || INT_32_BE(1))
+    // U_1 = HMAC(password, salt || INT_32_BE(1)) using precomputed ipad/opad states.
     let mut msg = Vec::with_capacity(salt.len() + 4);
     msg.extend_from_slice(salt);
     msg.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &msg);
-    let mut out = u;
+    let mut u1_inner = sha256_finalize_state(ipad_state, 64, &msg);
 
     // Pre-formatted 64-byte final blocks for fixed 96-byte (768-bit) inner & outer HMAC inputs.
     let mut block = [0u8; 64];
+    block[..32].copy_from_slice(&u1_inner);
     block[32] = 0x80;
     block[56..64].copy_from_slice(&(96u64 * 8).to_be_bytes());
+    zeroize_u8_slice(&mut u1_inner);
+
+    let mut st_u1 = opad_state;
+    sha256_compress(&mut st_u1, &block);
+    let mut u = [0u8; 32];
+    for (i, word) in st_u1.iter().enumerate() {
+        u[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    zeroize_u32_slice(&mut st_u1);
+    let mut out = u;
 
     for _ in 1..iters {
         block[..32].copy_from_slice(&u);
@@ -626,14 +646,14 @@ pub fn pbkdf2_hmac_sha256_portable(password: &[u8], salt: &[u8], iterations: u32
         }
     }
 
-    zeroize_u8_local(&mut k);
-    zeroize_u8_local(&mut ipad);
-    zeroize_u8_local(&mut opad);
-    zeroize_u32_local(&mut ipad_state);
-    zeroize_u32_local(&mut opad_state);
-    zeroize_u8_local(&mut block);
-    zeroize_u8_local(&mut u);
-    zeroize_u8_local(&mut msg);
+    zeroize_u8_slice(&mut k);
+    zeroize_u8_slice(&mut ipad);
+    zeroize_u8_slice(&mut opad);
+    zeroize_u32_slice(&mut ipad_state);
+    zeroize_u32_slice(&mut opad_state);
+    zeroize_u8_slice(&mut block);
+    zeroize_u8_slice(&mut u);
+    zeroize_u8_slice(&mut msg);
     out
 }
 

@@ -963,22 +963,17 @@ fn json_value_to_arrow_timestamp(
         };
         i64::try_from(scaled).ok()
     };
+    let _ = dt64_prec;
     match val {
         JsonValue::Int(i) => {
-            if let Some(p) = dt64_prec {
-                // Stored integer ticks for `DateTime64(p)` are in 10^-p seconds unless a reader
-                // already emitted nanoseconds; scale exact `p` -> `unit`.
-                scale_ticks(*i as i128, (p as i32).min(9))
-            } else {
-                // Default built-in nanosecond ticks
-                scale_ticks(*i as i128, 9)
-            }
+            // Stored integer `DateTime64(p)` and built-in timestamp cells hold UTC epoch
+            // nanoseconds (Int64); scale from nanoseconds (10^-9) to the target Arrow `TimeUnit`.
+            scale_ticks(*i as i128, 9)
         }
         JsonValue::String(s) => {
             let t = s.trim();
             if let Ok(i) = t.parse::<i64>() {
-                let p = dt64_prec.map(|p| (p as i32).min(9)).unwrap_or(9);
-                return scale_ticks(i as i128, p);
+                return scale_ticks(i as i128, 9);
             }
             parse_iso_to_unit_ticks(t, unit_prec)
         }

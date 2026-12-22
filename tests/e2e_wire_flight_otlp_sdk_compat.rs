@@ -2016,7 +2016,7 @@ fn arrow_ipc_and_parquet_export_typed_map_tuple_and_all_null_columns() {
     )
     .unwrap();
     db.query(
-        "INSERT INTO nested_dt VALUES (1, [1700000000123], map('t', 1700000000456), tuple(7, 1700000000789))",
+        "INSERT INTO nested_dt VALUES (1, [1700000000123000000], map('t', 1700000000456000000), tuple(7, 1700000000789000000))",
     )
     .unwrap();
     let (st_ndt, _, ndt_ipc) = send_http(
@@ -2977,4 +2977,520 @@ fn http_raw_post(addr: &str, path: &str, extra_headers: &[(&str, &str)], body: &
         .map(|(_, b)| b.to_string())
         .unwrap_or_default();
     (status, body_part)
+}
+
+fn pg_connect_with_db(addr: &str, user: &str, database: &str, password: Option<&str>) -> TcpStream {
+    let mut s = TcpStream::connect(addr).expect("connect pgwire");
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&196608u32.to_be_bytes());
+    for (k, v) in [("user", user), ("database", database)] {
+        payload.extend_from_slice(k.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(v.as_bytes());
+        payload.push(0);
+    }
+    payload.push(0);
+    let total_len = (payload.len() + 4) as u32;
+    s.write_all(&total_len.to_be_bytes()).unwrap();
+    s.write_all(&payload).unwrap();
+    s.flush().unwrap();
+
+    loop {
+        let (tag, body) = pg_read_msg(&mut s);
+        match tag {
+            b'R' => {
+                if body.len() >= 4 {
+                    let auth_type = u32::from_be_bytes(body[0..4].try_into().unwrap());
+                    if auth_type == 3 {
+                        let pw = password.unwrap_or("");
+                        let mut p = pw.as_bytes().to_vec();
+                        p.push(0);
+                        pg_write_msg(&mut s, b'p', &p);
+                        s.flush().unwrap();
+                    }
+                }
+            }
+            b'S' | b'K' => {}
+            b'Z' => break,
+            b'E' => panic!("PG startup error: {}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+    s
+}
+
+// ============================================================================
+// 12. Round 4 regression tests: COPY active_database & Describe('P'),
+//     pg_roles non-superuser + psql 15 \du (pg_auth_members), branch event
+//     reopen > i64::MAX, coordinator scores JSONEachRow numeric value,
+//     O(d) nested any() parse, Describe('S') int_col + $1(float8)/GREATEST,
+//     Arrow DateTime64(3) epoch-ns scaling, and dictGetUInt8/32 non-truncation
+// ============================================================================
+
+#[test]
+fn pgwire_copy_active_database_and_extended_describe_portal() {
+    let dir = TempDir::new("pg_copy_active_db_desc_p");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.query("CREATE TABLE copy_legacy_repro (id INT, label TEXT)")
+        .unwrap();
+    db.query("CREATE DATABASE copy_custom_db").unwrap();
+    db.query(
+        "CREATE TABLE copy_custom_db.scoped_ct (id Int64, label String) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+
+    // 1. Connect with startup dbname=postgres (NOT trajectdb/default): COPY must still resolve
+    //    default legacy table identically to SQL INSERT.
+    let mut s = pg_connect_with_db(&pg.addr, "trajectdb", "postgres", None);
+    pg_write_msg(
+        &mut s,
+        b'Q',
+        b"COPY copy_legacy_repro (id, label) FROM STDIN\0",
+    );
+    let (tag, _) = pg_read_msg(&mut s);
+    assert_eq!(tag, b'G', "expected CopyInResponse with startup dbname=postgres");
+    pg_write_msg(&mut s, b'd', b"1\talpha\n2\tbeta\n");
+    pg_write_msg(&mut s, b'c', &[]);
+    let mut saw_copy_2 = false;
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        if t == b'C' {
+            saw_copy_2 = String::from_utf8_lossy(&b).contains("COPY 2");
+        } else if t == b'E' {
+            panic!("unexpected copy error: {}", pg_extract_err_field(&b, b'M'));
+        } else if t == b'Z' {
+            break;
+        }
+    }
+    assert!(saw_copy_2);
+    let leg_rows = db.query("SELECT id, label FROM copy_legacy_repro ORDER BY id").unwrap();
+    assert_eq!(leg_rows.rows.len(), 2);
+
+    // 2. USE copy_custom_db + Extended Query Parse -> Bind -> Describe('P') -> Execute -> Sync
+    //    (exact libpq PQsendQueryParams / psycopg cur.copy flow).
+    let r_use = pg_simple(&mut s, "USE copy_custom_db");
+    assert!(r_use.error_code.is_none(), "USE failed: {:?}", r_use);
+
+    let mut parse = Vec::new();
+    parse.extend_from_slice(b"copy_stmt\0");
+    parse.extend_from_slice(b"COPY scoped_ct (id, label) FROM STDIN\0");
+    parse.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(&mut s, b'P', &parse);
+
+    let mut bind = Vec::new();
+    bind.extend_from_slice(b"copy_portal\0");
+    bind.extend_from_slice(b"copy_stmt\0");
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(&mut s, b'B', &bind);
+
+    pg_write_msg(&mut s, b'D', b"Pcopy_portal\0");
+    let mut exec = Vec::new();
+    exec.extend_from_slice(b"copy_portal\0");
+    exec.extend_from_slice(&0i32.to_be_bytes());
+    pg_write_msg(&mut s, b'E', &exec);
+    pg_write_msg(&mut s, b'H', &[]); // Flush so server sends ParseComplete, BindComplete, NoData, CopyInResponse
+    s.flush().unwrap();
+
+    let mut saw_no_data = false;
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        match t {
+            b'1' | b'2' => {}
+            b'n' => saw_no_data = true,
+            b'G' => break,
+            b'E' => panic!(
+                "Describe('P')/Execute on COPY FROM STDIN must not error: {}",
+                pg_extract_err_field(&b, b'M')
+            ),
+            _ => {}
+        }
+    }
+    assert!(saw_no_data, "Describe('P') must return NoData ('n') for COPY FROM STDIN");
+
+    pg_write_msg(&mut s, b'd', b"99\tfrom_ext_desc_p\n");
+    pg_write_msg(&mut s, b'c', &[]);
+    pg_write_msg(&mut s, b'S', &[]);
+    s.flush().unwrap();
+
+    let mut saw_ext_done = false;
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        if t == b'C' {
+            saw_ext_done = String::from_utf8_lossy(&b).contains("COPY 1");
+        } else if t == b'E' {
+            panic!("extended COPY error: {}", pg_extract_err_field(&b, b'M'));
+        } else if t == b'Z' {
+            break;
+        }
+    }
+    assert!(saw_ext_done);
+    let scoped_res = db
+        .query("SELECT id, label FROM copy_custom_db.scoped_ct")
+        .unwrap();
+    assert_eq!(
+        scoped_res.rows,
+        vec![vec![
+            JsonValue::Int(99),
+            JsonValue::String("from_ext_desc_p".into())
+        ]]
+    );
+}
+
+#[test]
+fn pgwire_delegated_pg_roles_non_superuser_and_psql15_du_query() {
+    let dir = TempDir::new("pg_roles_du");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.set_api_key(vec!["adm_du_key".into()]).unwrap();
+    db.create_role(RoleDef {
+        role_name: "analyst".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("secret".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let mut cfg_pg = PgWireConfig::new("127.0.0.1:0");
+    cfg_pg.auth_mode = PgAuthMode::Cleartext;
+    let pg = spawn_pgwire_server_with_config(db.clone(), cfg_pg).unwrap();
+    let mut s = pg_connect_with_db(&pg.addr, "analyst", "trajectdb", Some("secret"));
+
+    // Delegated JOIN against pg_roles & pg_auth_members (exact psql 15 \du shape) must
+    // succeed and report rolsuper = false ('f') for non-superuser `analyst`.
+    let du_sql = "SELECT r.rolname, r.rolsuper, r.rolinherit, r.rolcreaterole, r.rolcreatedb, \
+        r.rolcanlogin, r.rolconnlimit, r.rolvaliduntil, r.rolreplication, r.rolbypassrls, \
+        b.rolname AS member_of \
+        FROM pg_catalog.pg_roles r \
+        LEFT JOIN pg_catalog.pg_auth_members m ON m.member = r.oid \
+        LEFT JOIN pg_catalog.pg_roles b ON m.roleid = b.oid \
+        WHERE r.rolname !~ '^pg_' \
+        ORDER BY r.rolname";
+    let res = pg_simple(&mut s, du_sql);
+    assert!(
+        res.error_code.is_none(),
+        "psql 15 \\du query failed: {:?}",
+        res
+    );
+    let by_role: HashMap<String, Option<String>> = res
+        .rows
+        .iter()
+        .filter_map(|r| Some((pg_cell_text(&r[0])?, pg_cell_text(&r[1]))))
+        .collect();
+    assert_eq!(
+        by_role.get("analyst").and_then(|v| v.as_deref()),
+        Some("f"),
+        "non-superuser role must report rolsuper = false in delegated pg_roles JOIN, got {:?}",
+        by_role
+    );
+    assert_eq!(
+        by_role.get("trajectdb").and_then(|v| v.as_deref()),
+        Some("t"),
+        "trajectdb superuser row must be present with rolsuper = true, got {:?}",
+        by_role
+    );
+}
+
+#[test]
+fn branch_catalog_reopen_preserves_legacy_event_ts_above_i64_max() {
+    let dir = TempDir::new("branch_event_ts_reopen");
+    let huge_ts = (i64::MAX as u64) + 555;
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.create_branch("exp_ev", Some("main"), "default", "test")
+            .unwrap();
+        let mut sp = trajectdb::Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "branched_legacy_ev".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            ..Default::default()
+        };
+        sp.events.push(trajectdb::model::span::SpanEvent {
+            name: "legacy_evt".into(),
+            timestamp_ns: huge_ts,
+            attributes: BTreeMap::new(),
+        });
+        db.write_spans_to_branch("exp_ev", "default", vec![sp])
+            .unwrap();
+    }
+
+    // Reopen DB with the newly persisted lossless branch catalog JSON.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0))
+            .expect("TrajectDb::open must succeed on branch catalog with event ts > i64::MAX");
+        let resolved = db
+            .branches
+            .resolve_branch_view("exp_ev", "default", &[], &[])
+            .unwrap();
+        assert_eq!(resolved.spans.len(), 1);
+        assert_eq!(resolved.spans[0].events[0].timestamp_ns, huge_ts);
+    }
+
+    // Also simulate a pre-upgrade legacy catalog JSON where `timestamp_ns` was saved as a
+    // wrapped negative Int (`huge_ts as i64`) and verify TrajectDb::open succeeds!
+    let cat_path = dir.0.join("branches").join("catalog.json");
+    let raw_cat = std::fs::read_to_string(&cat_path).unwrap();
+    let legacy_cat = raw_cat.replace(
+        &format!("\"{huge_ts}\""),
+        &(huge_ts as i64).to_string(),
+    );
+    assert_ne!(raw_cat, legacy_cat, "expected huge_ts string in catalog.json");
+    std::fs::write(&cat_path, legacy_cat).unwrap();
+
+    let db_legacy = TrajectDb::open(DbConfig::new(&dir.0))
+        .expect("TrajectDb::open must succeed on legacy negative Int event ts in catalog.json");
+    let resolved2 = db_legacy
+        .branches
+        .resolve_branch_view("exp_ev", "default", &[], &[])
+        .unwrap();
+    assert_eq!(resolved2.spans.len(), 1);
+    assert_eq!(resolved2.spans[0].events[0].timestamp_ns, huge_ts);
+}
+
+#[test]
+fn parser_deep_nested_any_is_linear_and_pgwire_describe_float8_and_greatest() {
+    // 1. 40-deep nested `SELECT 1 = any(1 = any(...))` must parse in linear O(d) time (< 500ms).
+    let mut expr = "x".to_string();
+    for _ in 0..40 {
+        expr = format!("1 = any({expr})");
+    }
+    let deep_sql = format!("SELECT {expr} FROM t");
+    let t0 = std::time::Instant::now();
+    let parsed = trajectdb::query::parser::parse_query(&deep_sql);
+    let elapsed = t0.elapsed();
+    assert!(
+        parsed.is_ok(),
+        "40-deep nested any() should parse cleanly: {:?}",
+        parsed.err()
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "40-deep nested any() took {elapsed:?} (must be linear O(d), not exponential)"
+    );
+
+    // 2. PGwire Describe('S') -> Bind -> Execute on `SELECT id + $1` with client-declared float8
+    //    param (`1.5`) and `SELECT id + GREATEST(1.5, 2.5)` must succeed without type mismatch!
+    let dir = TempDir::new("pg_desc_float_arith");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.query("CREATE TABLE num_arith (id Int64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO num_arith VALUES (10)").unwrap();
+
+    let pg = spawn_pgwire_server_with_config(db, PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut s = pg_connect(&pg.addr);
+
+    // Case A: `SELECT id + $1 FROM num_arith` with client-declared OID 701 (float8) and val "1.5"
+    let mut parse = Vec::new();
+    parse.extend_from_slice(b"f8_stmt\0");
+    parse.extend_from_slice(b"SELECT id + $1 FROM num_arith\0");
+    parse.extend_from_slice(&1u16.to_be_bytes());
+    parse.extend_from_slice(&701u32.to_be_bytes()); // OID_FLOAT8
+    pg_write_msg(&mut s, b'P', &parse);
+    pg_write_msg(&mut s, b'D', b"Sf8_stmt\0");
+    pg_write_msg(&mut s, b'S', &[]);
+    s.flush().unwrap();
+    let mut f8_col_oids = Vec::new();
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        if t == b'T' {
+            f8_col_oids = pg_parse_row_desc(&b).into_iter().map(|(_, oid, _)| oid).collect();
+        } else if t == b'E' {
+            panic!("Describe('S') float8 failed: {}", pg_extract_err_field(&b, b'M'));
+        } else if t == b'Z' {
+            break;
+        }
+    }
+    assert_eq!(f8_col_oids, vec![701u32], "id + $1::float8 must describe as OID 701 (float8)");
+    let r_f8 = pg_exec_one_param(&mut s, "f8_stmt", 0, Some(b"1.5"));
+    assert!(r_f8.error_code.is_none(), "Execute float8 failed: {:?}", r_f8);
+    assert_eq!(pg_cell_text(&r_f8.rows[0][0]).as_deref(), Some("11.5"));
+
+    // Case B: `SELECT id + GREATEST(1.5, 2.5) FROM num_arith` via Describe('S') -> Bind -> Execute
+    let (_, cols_g) = pg_describe_stmt(&mut s, "gr_stmt", "SELECT id + GREATEST(1.5, 2.5) FROM num_arith");
+    assert_eq!(cols_g.len(), 1);
+    let mut bind = Vec::new();
+    bind.push(0);
+    bind.extend_from_slice(b"gr_stmt\0");
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(&mut s, b'B', &bind);
+    let mut exec = vec![0];
+    exec.extend_from_slice(&0i32.to_be_bytes());
+    pg_write_msg(&mut s, b'E', &exec);
+    pg_write_msg(&mut s, b'S', &[]);
+    s.flush().unwrap();
+    let mut got_row = None;
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        if t == b'D' {
+            got_row = Some(pg_parse_data_row(&b));
+        } else if t == b'E' {
+            panic!(
+                "Execute on id + GREATEST(1.5, 2.5) failed: {}",
+                pg_extract_err_field(&b, b'M')
+            );
+        } else if t == b'Z' {
+            break;
+        }
+    }
+    assert_eq!(
+        got_row.as_ref().and_then(|r| pg_cell_text(&r[0])).as_deref(),
+        Some("12.5")
+    );
+}
+
+#[test]
+fn arrow_datetime64_int_ns_scaling_dict_get_non_truncation_and_coord_scores_num() {
+    use std::sync::Arc;
+    use trajectdb::cluster::coordinator::{
+        parse_shard_spec, spawn_coordinator_with_config, CoordinatorConfig,
+    };
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let dir = TempDir::new("arrow_dt64_dict_scores");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    // 1. Stored epoch-nanosecond integer in DateTime64(3) (exact Native TCP storage representation)
+    //    must scale to 1_704_067_200_123 ms (2024-01-01T00:00:00.123Z) in Arrow IPC!
+    db.query("CREATE TABLE dt64_ns_t (id Int64, ts DateTime64(3)) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    let mut row = BTreeMap::new();
+    row.insert("id".to_string(), JsonValue::Int(1));
+    row.insert("ts".to_string(), JsonValue::Int(1_704_067_200_123_000_000));
+    db.custom_tables().insert_rows("dt64_ns_t", vec![row]).unwrap();
+
+    let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let (st_ipc, _, ipc_bytes) = send_http(
+        &srv.addr,
+        "POST",
+        "/api/v1/arrow/query",
+        br#"{"sql":"SELECT id, ts FROM dt64_ns_t"}"#,
+    );
+    assert_eq!(st_ipc, 200, "Arrow IPC failed: {}", String::from_utf8_lossy(&ipc_bytes));
+    let reader = ArrowIpcStreamReader::try_new(Cursor::new(ipc_bytes), None).unwrap();
+    assert!(matches!(
+        reader.schema().field(1).data_type(),
+        DataType::Timestamp(TimeUnit::Millisecond, _)
+    ));
+    let batches: Vec<RecordBatch> = reader.map(|b| b.unwrap()).collect();
+    let ms_val = batches[0]
+        .column(1)
+        .as_primitive::<arrow_array::types::TimestampMillisecondType>()
+        .value(0);
+    assert_eq!(
+        ms_val, 1_704_067_200_123,
+        "epoch-ns Int in DateTime64(3) must export as exact 1704067200123 ms"
+    );
+
+    // 2. dictGetUInt8 / dictGetUInt32 on UInt64 dictionary attributes > 255 / u32::MAX must NOT
+    //    truncate in ClickHouse HTTP FORMAT Native!
+    db.query("CREATE TABLE dict_src (k UInt64, a UInt64, b UInt64) ENGINE = MergeTree() ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO dict_src VALUES (1, 300, 5000000000)").unwrap();
+    db.query(
+        "CREATE DICTIONARY d_nt (k UInt64, a UInt64 DEFAULT 0, b UInt64 DEFAULT 0) \
+         PRIMARY KEY k SOURCE(TRAJECTDB(TABLE 'dict_src')) LAYOUT(HASHED()) LIFETIME(0)",
+    )
+    .unwrap();
+    let (st_nat, _, nat_bytes) = send_http(
+        &srv.addr,
+        "POST",
+        "/?query=SELECT%20dictGetUInt8(%27d_nt%27,%20%27a%27,%201)%20AS%20v8,%20dictGetUInt32(%27d_nt%27,%20%27b%27,%201)%20AS%20v32%20FORMAT%20Native",
+        b"",
+    );
+    assert_eq!(st_nat, 200, "HTTP Native dictGet failed: {}", String::from_utf8_lossy(&nat_bytes));
+    let mut cur = Cursor::new(nat_bytes.as_slice());
+    let ncols = read_varint(&mut cur).unwrap();
+    let nrows = read_varint(&mut cur).unwrap();
+    assert_eq!((ncols, nrows), (2, 1));
+    let c0_name = read_ch_string(&mut cur, 1024).unwrap();
+    let c0_type = read_ch_string(&mut cur, 1024).unwrap();
+    let mut b0 = [0u8; 8];
+    cur.read_exact(&mut b0).unwrap();
+    let v8 = u64::from_le_bytes(b0);
+    let c1_name = read_ch_string(&mut cur, 1024).unwrap();
+    let c1_type = read_ch_string(&mut cur, 1024).unwrap();
+    let mut b1 = [0u8; 8];
+    cur.read_exact(&mut b1).unwrap();
+    let v32 = u64::from_le_bytes(b1);
+    assert_eq!((c0_name.as_str(), c0_type.as_str(), v8), ("v8", "UInt64", 300));
+    assert_eq!(
+        (c1_name.as_str(), c1_type.as_str(), v32),
+        ("v32", "UInt64", 5_000_000_000)
+    );
+
+    // 3. Coordinator `INSERT INTO scores FORMAT JSONEachRow` with numeric `value: 10000000000000000000`
+    //    must store numeric `value_num` (NOT categorical `value_cat`)!
+    let dir_c = TempDir::new("coord_scores_big_num");
+    let mut cfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir_c.0.join("mr_1"));
+    cfg.heartbeat_ms = 25;
+    cfg.election_timeout_ms = 120;
+    let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+    let db_c = Arc::new(TrajectDb::open(DbConfig::new(dir_c.0.join("db_1"))).unwrap());
+    node.add_shard(0, HashMap::new(), Arc::clone(&db_c), None)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if node
+            .shard_status(0)
+            .is_ok_and(|s| s.role == RaftRole::Leader && s.commit_index >= 1)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut topo = HashMap::new();
+    topo.insert(
+        0u32,
+        vec![ShardReplicaEndpoint {
+            node_id: 1,
+            shard_id: 0,
+            raft_addr: node.addr().to_string(),
+            http_addr: node.addr().to_string(),
+        }],
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
+    let ring = parse_shard_spec(&format!("0=http://{}", node.addr())).unwrap();
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .unwrap();
+    let (st_sc, body_sc) = http_raw_post(
+        &coord.addr,
+        "/?query=INSERT%20INTO%20scores%20FORMAT%20JSONEachRow",
+        &[],
+        br#"{"trace_id":"11111111111111111111111111111111","name":"big_metric","value":10000000000000000000}"#,
+    );
+    assert_eq!(st_sc, 200, "coord scores JSONEachRow failed: {body_sc}");
+    let sc_res = db_c
+        .query("SELECT value_num, value_cat FROM scores WHERE name = 'big_metric'")
+        .unwrap();
+    assert_eq!(sc_res.rows.len(), 1);
+    assert!(
+        matches!(sc_res.rows[0][0], JsonValue::Float(f) if f > 9e18),
+        "expected numeric value_num, got {:?}",
+        sc_res.rows[0]
+    );
+    assert_eq!(
+        sc_res.rows[0][1],
+        JsonValue::Null,
+        "numeric score value must not be coerced to categorical value_cat"
+    );
 }

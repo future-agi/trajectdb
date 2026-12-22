@@ -595,14 +595,24 @@ impl SpanEvent {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
-        m.insert("timestamp_ns".into(), JsonValue::Int(self.timestamp_ns as i64));
+        let ts_val = if self.timestamp_ns <= i64::MAX as u64 {
+            JsonValue::Int(self.timestamp_ns as i64)
+        } else {
+            JsonValue::String(self.timestamp_ns.to_string())
+        };
+        m.insert("timestamp_ns".into(), ts_val);
         m.insert("attributes".into(), JsonValue::Object(self.attributes.clone()));
         JsonValue::Object(m)
     }
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
         let name = v.get("name").and_then(|x| x.as_str())?.to_string();
-        let timestamp_ns = v.get("timestamp_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        let timestamp_ns = match v.get("timestamp_ns") {
+            Some(JsonValue::Int(i)) => *i as u64,
+            Some(JsonValue::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+            Some(other) => other.as_u64().unwrap_or(0),
+            None => 0,
+        };
         let attributes = v
             .get("attributes")
             .and_then(|x| x.as_object())
