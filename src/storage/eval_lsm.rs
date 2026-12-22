@@ -95,6 +95,19 @@ fn note_score_entries_buffered(n: u64) {
     }
 }
 
+/// Streaming visit item yielded by [`EvalLsmStore::visit_experiment_scores_for_metric_bounded`].
+///
+/// Live scores matching the requested metric are decoded in full; experiment-tagged scores of
+/// other metrics yield only their `(experiment_id, trace_id)` membership link without decoding
+/// or cloning the score payload.
+pub enum ExperimentScoreVisit<'a> {
+    MetricScore(EvalScore),
+    LinkOnly {
+        experiment_id: &'a str,
+        trace_id: TraceId,
+    },
+}
+
 /// Columnar/indexed pushdown filter for `EvalLsmStore` score queries (`scores` / `eval_results`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EvalScoreFilter {
@@ -4109,6 +4122,482 @@ impl EvalLsmStore {
         }
 
         self.for_each_score_filtered_disk(filter, f)
+    }
+
+    /// Streams experiment-scoped scores for a target `metric` with metric pushdown and
+    /// incremental memory/deadline enforcement during the scan.
+    ///
+    /// Scores matching `metric` are decoded and passed as [`ExperimentScoreVisit::MetricScore`].
+    /// Experiment-tagged scores of other metrics are never decoded or cloned: they yield only
+    /// [`ExperimentScoreVisit::LinkOnly`] via zero-allocation binary header inspection so callers
+    /// can preserve trace-to-experiment membership without materializing unrelated metric rows.
+    /// Both temporary scan scratch buffers and caller-held results reserve memory incrementally
+    /// via `reserve_mem` / `on_visit` and abort immediately when the budget or deadline expires.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_experiment_scores_for_metric_bounded<K, R, L, F>(
+        &self,
+        filter: &EvalScoreFilter,
+        metric: &str,
+        deadline: Option<std::time::Instant>,
+        is_link_known: K,
+        reserve_mem: &R,
+        release_mem: &L,
+        mut on_visit: F,
+    ) -> Result<()>
+    where
+        K: Fn(&str, TraceId) -> bool,
+        R: Fn(usize) -> Result<()>,
+        L: Fn(usize),
+        F: FnMut(ExperimentScoreVisit<'_>) -> Result<()>,
+    {
+        struct ScratchGuard<'a, Rel: Fn(usize)> {
+            reserved: usize,
+            release: &'a Rel,
+        }
+        impl<Rel: Fn(usize)> ScratchGuard<'_, Rel> {
+            fn reserve<Res: Fn(usize) -> Result<()>>(
+                &mut self,
+                bytes: usize,
+                reserve_fn: &Res,
+            ) -> Result<()> {
+                if bytes > 0 {
+                    reserve_fn(bytes)?;
+                    self.reserved = self.reserved.saturating_add(bytes);
+                }
+                Ok(())
+            }
+        }
+        impl<Rel: Fn(usize)> Drop for ScratchGuard<'_, Rel> {
+            fn drop(&mut self) {
+                if self.reserved > 0 {
+                    (self.release)(self.reserved);
+                }
+            }
+        }
+
+        if filter.limit == Some(0) || filter.is_statically_empty() {
+            return Ok(());
+        }
+        if self.all_sources_pruned_by_zonemap(filter) {
+            return Ok(());
+        }
+
+        let expired = || deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
+        let timed_out = || {
+            DbError::Timeout("query exceeded max_query_ms deadline during execution".into())
+        };
+
+        // Use the hot cache only if already warm; never trigger a full-store hot-index rebuild.
+        let cached = self
+            .hot_score_cache
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hot) = cached {
+            let mut visited = 0usize;
+            return hot.try_for_each(filter, |sc| {
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
+                if sc.name == metric {
+                    note_score_rows_decoded_or_cloned(1);
+                    on_visit(ExperimentScoreVisit::MetricScore(sc.clone()))
+                } else {
+                    on_visit(ExperimentScoreVisit::LinkOnly {
+                        experiment_id: &sc.experiment_id,
+                        trace_id: sc.trace_id,
+                    })
+                }
+            });
+        }
+
+        let full_prefix = match filter.trace_id {
+            Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
+            None => SCORE_NS_PREFIX.to_string(),
+        };
+        let mut visited = 0usize;
+
+        if self.is_disjoint_compacted_scores() {
+            let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+            sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+            for idx in sst_order {
+                if expired() {
+                    return Err(timed_out());
+                }
+                let sst = &self.ssts[idx];
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(filter, true)
+                {
+                    continue;
+                }
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        visited += 1;
+                        if visited.is_multiple_of(1024) && expired() {
+                            return Err(timed_out());
+                        }
+                        if entry.deleted || !k.starts_with(&full_prefix) {
+                            return Ok(true);
+                        }
+                        if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                            return Ok(true);
+                        }
+                        if let Some(meta) = extract_score_meta_from_bin(&entry.payload)
+                            && meta.name != metric
+                        {
+                            on_visit(ExperimentScoreVisit::LinkOnly {
+                                experiment_id: meta.experiment_id,
+                                trace_id: meta.trace_id,
+                            })?;
+                            return Ok(true);
+                        }
+                        note_score_rows_decoded_or_cloned(1);
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if score_matches_filter(&sc, filter) {
+                            if sc.name == metric {
+                                on_visit(ExperimentScoreVisit::MetricScore(sc))?;
+                            } else {
+                                on_visit(ExperimentScoreVisit::LinkOnly {
+                                    experiment_id: &sc.experiment_id,
+                                    trace_id: sc.trace_id,
+                                })?;
+                            }
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Overlapping SSTs / active memtable: collect candidate keys ONLY for scores matching
+        // `metric` (charging candidate-key scratch memory incrementally), and resolve non-metric
+        // experiment-to-trace links at most once per unconfirmed `(experiment_id, trace_id)` pair
+        // without decoding payloads or buffering unrelated metric keys.
+        let mut metric_filter = filter.clone();
+        metric_filter.name = Some(metric.to_string());
+        let mut scratch = ScratchGuard {
+            reserved: 0,
+            release: release_mem,
+        };
+        let mut metric_candidate_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut confirmed_links: HashMap<String, HashSet<TraceId>> = HashMap::new();
+
+        let mut handle_raw_entry = |k: &str, entry: &LsmEntry| -> Result<()> {
+            if entry.deleted
+                || !k.starts_with(&full_prefix)
+                || !raw_score_payload_may_match_filter(&entry.payload, filter)
+            {
+                return Ok(());
+            }
+            if let Some(meta) = extract_score_meta_from_bin(&entry.payload)
+                && meta.name != metric
+            {
+                if is_link_known(meta.experiment_id, meta.trace_id)
+                    || confirmed_links
+                        .get(meta.experiment_id)
+                        .is_some_and(|s| s.contains(&meta.trace_id))
+                {
+                    return Ok(());
+                }
+                let Some(raw_key) = k.strip_prefix(SCORE_NS_PREFIX) else {
+                    return Ok(());
+                };
+                if expired() {
+                    return Err(timed_out());
+                }
+                let Some(winner) = self.get_exact_entry(LsmNamespace::Score, raw_key)? else {
+                    return Ok(());
+                };
+                if winner.deleted || !raw_score_payload_may_match_filter(&winner.payload, filter) {
+                    return Ok(());
+                }
+                if let Some(wmeta) = extract_score_meta_from_bin(&winner.payload) {
+                    if wmeta.name == metric {
+                        if !metric_candidate_keys.contains(k) {
+                            scratch.reserve(64 + k.len(), reserve_mem)?;
+                            metric_candidate_keys.insert(k.to_string());
+                        }
+                    } else if !is_link_known(wmeta.experiment_id, wmeta.trace_id) {
+                        let already = confirmed_links
+                            .get(wmeta.experiment_id)
+                            .is_some_and(|s| s.contains(&wmeta.trace_id));
+                        if !already {
+                            scratch.reserve(48 + wmeta.experiment_id.len(), reserve_mem)?;
+                            confirmed_links
+                                .entry(wmeta.experiment_id.to_string())
+                                .or_default()
+                                .insert(wmeta.trace_id);
+                            on_visit(ExperimentScoreVisit::LinkOnly {
+                                experiment_id: wmeta.experiment_id,
+                                trace_id: wmeta.trace_id,
+                            })?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            if !metric_candidate_keys.contains(k) {
+                scratch.reserve(64 + k.len(), reserve_mem)?;
+                metric_candidate_keys.insert(k.to_string());
+            }
+            Ok(())
+        };
+
+        for sst in &self.ssts {
+            if expired() {
+                return Err(timed_out());
+            }
+            if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                continue;
+            }
+            if let Some(ref zm) = sst.score_zm
+                && !zm.may_match(filter, true)
+            {
+                continue;
+            }
+            visit_sst_prefix_streaming(sst, &full_prefix, self.key_ring.as_ref(), |k, entry| {
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
+                handle_raw_entry(&k, &entry)?;
+                Ok(true)
+            })?;
+        }
+        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            if !k.starts_with(&full_prefix) {
+                break;
+            }
+            visited += 1;
+            if visited.is_multiple_of(1024) && expired() {
+                return Err(timed_out());
+            }
+            handle_raw_entry(k, entry)?;
+        }
+
+        note_score_entries_buffered(metric_candidate_keys.len() as u64);
+        for ck in metric_candidate_keys {
+            if expired() {
+                return Err(timed_out());
+            }
+            let Some(raw_key) = ck.strip_prefix(SCORE_NS_PREFIX) else {
+                continue;
+            };
+            let Some(winner) = self.get_exact_entry(LsmNamespace::Score, raw_key)? else {
+                continue;
+            };
+            if winner.deleted || !raw_score_payload_may_match_filter(&winner.payload, &metric_filter)
+            {
+                continue;
+            }
+            note_score_rows_decoded_or_cloned(1);
+            let sc = EvalScore::decode_bin(&winner.payload)?;
+            if score_matches_filter(&sc, &metric_filter) {
+                on_visit(ExperimentScoreVisit::MetricScore(sc))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams live scores for one `trace_id` matching `metric` with incremental memory/deadline
+    /// enforcement during the scan (never materializing an unbounded `Vec<EvalScore>` first).
+    pub fn visit_trace_scores_for_metric_bounded<R, L, F>(
+        &self,
+        trace_id: TraceId,
+        metric: &str,
+        deadline: Option<std::time::Instant>,
+        reserve_mem: &R,
+        release_mem: &L,
+        mut on_score: F,
+    ) -> Result<()>
+    where
+        R: Fn(usize) -> Result<()>,
+        L: Fn(usize),
+        F: FnMut(EvalScore) -> Result<()>,
+    {
+        struct ScratchGuard<'a, Rel: Fn(usize)> {
+            reserved: usize,
+            release: &'a Rel,
+        }
+        impl<Rel: Fn(usize)> ScratchGuard<'_, Rel> {
+            fn reserve<Res: Fn(usize) -> Result<()>>(
+                &mut self,
+                bytes: usize,
+                reserve_fn: &Res,
+            ) -> Result<()> {
+                if bytes > 0 {
+                    reserve_fn(bytes)?;
+                    self.reserved = self.reserved.saturating_add(bytes);
+                }
+                Ok(())
+            }
+        }
+        impl<Rel: Fn(usize)> Drop for ScratchGuard<'_, Rel> {
+            fn drop(&mut self) {
+                if self.reserved > 0 {
+                    (self.release)(self.reserved);
+                }
+            }
+        }
+
+        let filter = EvalScoreFilter {
+            trace_id: Some(trace_id),
+            name: Some(metric.to_string()),
+            ..Default::default()
+        };
+        let expired = || deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
+        let timed_out = || {
+            DbError::Timeout("query exceeded max_query_ms deadline during execution".into())
+        };
+
+        let cached = self
+            .hot_score_cache
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hot) = cached {
+            let mut visited = 0usize;
+            return hot.try_for_each(&filter, |sc| {
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
+                note_score_rows_decoded_or_cloned(1);
+                on_score(sc.clone())
+            });
+        }
+
+        if self.all_sources_pruned_by_zonemap(&filter) {
+            return Ok(());
+        }
+
+        let full_prefix = format!("{SCORE_NS_PREFIX}{}:", trace_id.to_hex());
+        let mut visited = 0usize;
+
+        if self.is_disjoint_compacted_scores() {
+            let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+            sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+            for idx in sst_order {
+                if expired() {
+                    return Err(timed_out());
+                }
+                let sst = &self.ssts[idx];
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(&filter, true)
+                {
+                    continue;
+                }
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        visited += 1;
+                        if visited.is_multiple_of(1024) && expired() {
+                            return Err(timed_out());
+                        }
+                        if entry.deleted || !k.starts_with(&full_prefix) {
+                            return Ok(true);
+                        }
+                        if !raw_score_payload_may_match_filter(&entry.payload, &filter) {
+                            return Ok(true);
+                        }
+                        note_score_rows_decoded_or_cloned(1);
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if score_matches_filter(&sc, &filter) {
+                            on_score(sc)?;
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+
+        let mut scratch = ScratchGuard {
+            reserved: 0,
+            release: release_mem,
+        };
+        let mut candidate_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+
+        for sst in &self.ssts {
+            if expired() {
+                return Err(timed_out());
+            }
+            if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                continue;
+            }
+            if let Some(ref zm) = sst.score_zm
+                && !zm.may_match(&filter, true)
+            {
+                continue;
+            }
+            visit_sst_prefix_streaming(sst, &full_prefix, self.key_ring.as_ref(), |k, entry| {
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
+                if !entry.deleted
+                    && k.starts_with(&full_prefix)
+                    && raw_score_payload_may_match_filter(&entry.payload, &filter)
+                    && !candidate_keys.contains(&k)
+                {
+                    scratch.reserve(64 + k.len(), reserve_mem)?;
+                    candidate_keys.insert(k);
+                }
+                Ok(true)
+            })?;
+        }
+        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            if !k.starts_with(&full_prefix) {
+                break;
+            }
+            visited += 1;
+            if visited.is_multiple_of(1024) && expired() {
+                return Err(timed_out());
+            }
+            if !entry.deleted
+                && raw_score_payload_may_match_filter(&entry.payload, &filter)
+                && !candidate_keys.contains(k)
+            {
+                scratch.reserve(64 + k.len(), reserve_mem)?;
+                candidate_keys.insert(k.clone());
+            }
+        }
+
+        for ck in candidate_keys {
+            if expired() {
+                return Err(timed_out());
+            }
+            let Some(raw_key) = ck.strip_prefix(SCORE_NS_PREFIX) else {
+                continue;
+            };
+            let Some(winner) = self.get_exact_entry(LsmNamespace::Score, raw_key)? else {
+                continue;
+            };
+            if winner.deleted || !raw_score_payload_may_match_filter(&winner.payload, &filter) {
+                continue;
+            }
+            note_score_rows_decoded_or_cloned(1);
+            let sc = EvalScore::decode_bin(&winner.payload)?;
+            if score_matches_filter(&sc, &filter) {
+                on_score(sc)?;
+            }
+        }
+        Ok(())
     }
 
     /// Zero-clone, zero-`RowMap` filtered columnar/indexed score aggregation supporting
@@ -11459,6 +11948,46 @@ impl ScoreHotIndex {
             return false;
         }
         true
+    }
+
+    fn try_for_each<F>(&self, filter: &EvalScoreFilter, mut f: F) -> Result<()>
+    where
+        F: FnMut(&EvalScore) -> Result<()>,
+    {
+        let (cands, target_pid, target_name, target_cfg) = self.resolve_filter(filter);
+        let lim = if filter.desc_created_at {
+            None
+        } else {
+            filter.limit
+        };
+        let mut emitted = 0usize;
+        match cands {
+            HotCandidateIter::Empty => {}
+            HotCandidateIter::Slice(slice) => {
+                for &idx_u32 in slice {
+                    let idx = idx_u32 as usize;
+                    if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                        f(&self.scores[idx])?;
+                        emitted += 1;
+                        if lim == Some(emitted) {
+                            break;
+                        }
+                    }
+                }
+            }
+            HotCandidateIter::All(n) => {
+                for idx in 0..n {
+                    if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                        f(&self.scores[idx])?;
+                        emitted += 1;
+                        if lim == Some(emitted) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn for_each<F>(&self, filter: &EvalScoreFilter, mut f: F)

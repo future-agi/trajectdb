@@ -21116,7 +21116,16 @@ impl CustomTableStore {
                             }
                         }
                         CustomFastAgg::MinExpr(expr) | CustomFastAgg::MaxExpr(expr) => {
-                            if let Some(num) =
+                            if accs[ai].minmax_expr_int_path()
+                                && let Some(d) = eval_ct_agg_expr_memtable_int_dual(
+                                    expr,
+                                    row,
+                                    &state.schema,
+                                    &col_idx_by_low,
+                                )
+                            {
+                                accs[ai].add_int(d.wrapped);
+                            } else if let Some(num) =
                                 eval_ct_agg_expr_memtable(expr, row, &state.schema, &col_idx_by_low)
                             {
                                 accs[ai].add_num(num);
@@ -22445,7 +22454,16 @@ impl CustomTableStore {
                             }
                         }
                         CustomFastAgg::MinExpr(expr) | CustomFastAgg::MaxExpr(expr) => {
-                            if let Some(num) =
+                            if accs[ai].minmax_expr_int_path()
+                                && let Some(d) = eval_ct_agg_expr_memtable_int_dual(
+                                    expr,
+                                    row,
+                                    &state.schema,
+                                    &col_idx_by_low,
+                                )
+                            {
+                                accs[ai].add_int(d.wrapped);
+                            } else if let Some(num) =
                                 eval_ct_agg_expr_memtable(expr, row, &state.schema, &col_idx_by_low)
                             {
                                 accs[ai].add_num(num);
@@ -59659,6 +59677,22 @@ impl CtGlobalAcc {
         !*has_float
     }
 
+    /// For `MIN`/`MAX` over an expression: `true` while rows can be accumulated in exact wrapped
+    /// `Int64` precision (avoiding `Float64` rounding beyond +/-2^53). A statement applied from a
+    /// replicated log keeps the earlier Float64 rule ([`ct_int_expr_legacy`]).
+    #[inline]
+    fn minmax_expr_int_path(&mut self) -> bool {
+        let (CtGlobalAcc::Min { int_val, any, .. } | CtGlobalAcc::Max { int_val, any, .. }) =
+            self
+        else {
+            return false;
+        };
+        if !*any && int_val.is_none() && ct_int_expr_legacy() {
+            return false;
+        }
+        !*any
+    }
+
     #[inline]
     fn add_i128(&mut self, v: i128) {
         match self {
@@ -61579,23 +61613,53 @@ impl TileAcc {
                 }
             }
             BoundAggOp::MinExpr(expr) => {
-                if let Some(num) = expr.eval(views, str_cursors, row)?
-                    && !num.is_nan()
-                    && let TileAcc::Min { val, any, .. } = self
-                    && (!*any || num < *val)
+                if let TileAcc::Min {
+                    int_val, val, any, ..
+                } = self
                 {
-                    *val = num;
-                    *any = true;
+                    let try_int = !*any && (int_val.is_some() || !ct_int_expr_legacy());
+                    if try_int && let Some(iv) = expr.eval_i64_wrapped(views, row) {
+                        *int_val = Some(int_val.map_or(iv, |cur| cur.min(iv)));
+                    } else if let Some(num) = expr.eval(views, str_cursors, row)?
+                        && !num.is_nan()
+                    {
+                        if let Some(iv) = int_val.take() {
+                            let ivf = iv as f64;
+                            if !*any || ivf < *val {
+                                *val = ivf;
+                                *any = true;
+                            }
+                        }
+                        if !*any || num < *val {
+                            *val = num;
+                            *any = true;
+                        }
+                    }
                 }
             }
             BoundAggOp::MaxExpr(expr) => {
-                if let Some(num) = expr.eval(views, str_cursors, row)?
-                    && !num.is_nan()
-                    && let TileAcc::Max { val, any, .. } = self
-                    && (!*any || num > *val)
+                if let TileAcc::Max {
+                    int_val, val, any, ..
+                } = self
                 {
-                    *val = num;
-                    *any = true;
+                    let try_int = !*any && (int_val.is_some() || !ct_int_expr_legacy());
+                    if try_int && let Some(iv) = expr.eval_i64_wrapped(views, row) {
+                        *int_val = Some(int_val.map_or(iv, |cur| cur.max(iv)));
+                    } else if let Some(num) = expr.eval(views, str_cursors, row)?
+                        && !num.is_nan()
+                    {
+                        if let Some(iv) = int_val.take() {
+                            let ivf = iv as f64;
+                            if !*any || ivf > *val {
+                                *val = ivf;
+                                *any = true;
+                            }
+                        }
+                        if !*any || num > *val {
+                            *val = num;
+                            *any = true;
+                        }
+                    }
                 }
             }
             BoundAggOp::AvgByteLen(vidx) => {
@@ -65484,39 +65548,77 @@ where
                                     }
                                 }
                                 BoundAggOp::MinExpr(expr) => {
-                                    if let Some(num) = expr.eval_from_chunk(
-                                        v2s_slice,
-                                        &chunk_vals,
-                                        &chunk_valid,
-                                        li,
-                                    ) && !num.is_nan()
-                                        && let TileAcc::Min {
-                                            ref mut val,
-                                            ref mut any,
-                                            ..
-                                        } = accs[ai]
-                                        && (!*any || num < *val)
+                                    if let TileAcc::Min {
+                                        ref mut int_val,
+                                        ref mut val,
+                                        ref mut any,
+                                        ..
+                                    } = accs[ai]
                                     {
-                                        *val = num;
-                                        *any = true;
+                                        let try_int =
+                                            !*any && (int_val.is_some() || !ct_int_expr_legacy());
+                                        if try_int
+                                            && let Some(iv) =
+                                                expr.eval_i64_wrapped(views, chunk_start + li)
+                                        {
+                                            *int_val =
+                                                Some(int_val.map_or(iv, |cur| cur.min(iv)));
+                                        } else if let Some(num) = expr.eval_from_chunk(
+                                            v2s_slice,
+                                            &chunk_vals,
+                                            &chunk_valid,
+                                            li,
+                                        ) && !num.is_nan()
+                                        {
+                                            if let Some(iv) = int_val.take() {
+                                                let ivf = iv as f64;
+                                                if !*any || ivf < *val {
+                                                    *val = ivf;
+                                                    *any = true;
+                                                }
+                                            }
+                                            if !*any || num < *val {
+                                                *val = num;
+                                                *any = true;
+                                            }
+                                        }
                                     }
                                 }
                                 BoundAggOp::MaxExpr(expr) => {
-                                    if let Some(num) = expr.eval_from_chunk(
-                                        v2s_slice,
-                                        &chunk_vals,
-                                        &chunk_valid,
-                                        li,
-                                    ) && !num.is_nan()
-                                        && let TileAcc::Max {
-                                            ref mut val,
-                                            ref mut any,
-                                            ..
-                                        } = accs[ai]
-                                        && (!*any || num > *val)
+                                    if let TileAcc::Max {
+                                        ref mut int_val,
+                                        ref mut val,
+                                        ref mut any,
+                                        ..
+                                    } = accs[ai]
                                     {
-                                        *val = num;
-                                        *any = true;
+                                        let try_int =
+                                            !*any && (int_val.is_some() || !ct_int_expr_legacy());
+                                        if try_int
+                                            && let Some(iv) =
+                                                expr.eval_i64_wrapped(views, chunk_start + li)
+                                        {
+                                            *int_val =
+                                                Some(int_val.map_or(iv, |cur| cur.max(iv)));
+                                        } else if let Some(num) = expr.eval_from_chunk(
+                                            v2s_slice,
+                                            &chunk_vals,
+                                            &chunk_valid,
+                                            li,
+                                        ) && !num.is_nan()
+                                        {
+                                            if let Some(iv) = int_val.take() {
+                                                let ivf = iv as f64;
+                                                if !*any || ivf > *val {
+                                                    *val = ivf;
+                                                    *any = true;
+                                                }
+                                            }
+                                            if !*any || num > *val {
+                                                *val = num;
+                                                *any = true;
+                                            }
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -76662,7 +76764,14 @@ fn fold_memtable_row_aggs(
                 }
             }
             CustomFastAgg::MinExpr(expr) | CustomFastAgg::MaxExpr(expr) => {
-                if let Some(num) = eval_ct_agg_expr_memtable(expr, row, schema, col_idx_by_low) {
+                if accs[ai].minmax_expr_int_path()
+                    && let Some(d) =
+                        eval_ct_agg_expr_memtable_int_dual(expr, row, schema, col_idx_by_low)
+                {
+                    accs[ai].add_int(d.wrapped);
+                } else if let Some(num) =
+                    eval_ct_agg_expr_memtable(expr, row, schema, col_idx_by_low)
+                {
                     accs[ai].add_num(num);
                 }
             }

@@ -24701,46 +24701,80 @@ impl TrajectDb {
             db.eval_lsm.may_have_experiment_scores()
         };
         // Traces linked to each experiment through its scores of any metric. Only scores of the
-        // requested metric are kept; the others contribute just their trace id.
+        // requested metric are decoded and kept; scores of other metrics contribute only their
+        // trace id via zero-allocation header inspection, and memory is charged incrementally
+        // during the scan.
         let mut linked_a: HashSet<TraceId> = HashSet::new();
         let mut linked_b: HashSet<TraceId> = HashSet::new();
+        let mut span_linked_a: HashSet<TraceId> = HashSet::new();
+        let mut span_linked_b: HashSet<TraceId> = HashSet::new();
+        for s in &tagged_spans {
+            if s.experiment_id == exp_a {
+                span_linked_a.insert(s.trace_id);
+            }
+            if s.experiment_id == exp_b {
+                span_linked_b.insert(s.trace_id);
+            }
+        }
         if may_have_exp_scores {
-            // Budget charged for experiment scores of other metrics, released once dropped.
-            let mut released = 0usize;
-            for eid in [exp_a, exp_b] {
+            let reserve_mem = |bytes: usize| qctx.reserve_memory(bytes);
+            let release_mem = |bytes: usize| qctx.release_memory(bytes);
+            let eids: &[&str] = if exp_a == exp_b {
+                &[exp_a]
+            } else {
+                &[exp_a, exp_b]
+            };
+            for &eid in eids {
                 qctx.check()?;
                 let db = self
                     .inner
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                let exp_scores = db.eval_lsm.query_scores_filtered_until(
+                let known_span_traces = if eid == exp_a {
+                    &span_linked_a
+                } else {
+                    &span_linked_b
+                };
+                let target_links = if eid == exp_a {
+                    &mut linked_a
+                } else {
+                    &mut linked_b
+                };
+                db.eval_lsm.visit_experiment_scores_for_metric_bounded(
                     &crate::storage::eval_lsm::EvalScoreFilter {
                         experiment_id: Some(eid.to_string()),
                         ..Default::default()
                     },
+                    metric,
                     qctx.deadline,
-                )?;
-                drop(db);
-                for sc in exp_scores {
-                    member_traces.insert(sc.trace_id);
-                    if eid == exp_a {
-                        linked_a.insert(sc.trace_id);
-                    } else {
-                        linked_b.insert(sc.trace_id);
-                    }
-                    if seen_keys.insert(sc.lsm_key()) {
-                        let b = Self::eval_score_budget_bytes(&sc);
-                        qctx.reserve_memory(b)?;
-                        if sc.name == metric {
-                            scores.push(sc);
-                        } else {
-                            released += b;
+                    |_exp_id, tid| known_span_traces.contains(&tid),
+                    &reserve_mem,
+                    &release_mem,
+                    |visit| match visit {
+                        crate::storage::eval_lsm::ExperimentScoreVisit::MetricScore(sc) => {
+                            member_traces.insert(sc.trace_id);
+                            if target_links.insert(sc.trace_id) {
+                                qctx.reserve_memory(48)?;
+                            }
+                            if seen_keys.insert(sc.lsm_key()) {
+                                qctx.reserve_memory(Self::eval_score_budget_bytes(&sc))?;
+                                scores.push(sc);
+                            }
+                            Ok(())
                         }
-                    }
-                }
+                        crate::storage::eval_lsm::ExperimentScoreVisit::LinkOnly {
+                            experiment_id: _,
+                            trace_id,
+                        } => {
+                            member_traces.insert(trace_id);
+                            if target_links.insert(trace_id) {
+                                qctx.reserve_memory(48)?;
+                            }
+                            Ok(())
+                        }
+                    },
+                )?;
             }
-            qctx.release_memory(released);
-            qctx.reserve_memory(48 * (linked_a.len() + linked_b.len()))?;
         }
 
         // Load ALL spans (including untagged child spans) of every member trace across
@@ -24752,6 +24786,8 @@ impl TrajectDb {
             .filter(|sc| sc.name == metric)
             .map(|sc| sc.trace_id)
             .collect();
+        let reserve_mem = |bytes: usize| qctx.reserve_memory(bytes);
+        let release_mem = |bytes: usize| qctx.release_memory(bytes);
         for tid in &member_traces {
             if traces_with_metric.contains(tid) {
                 continue;
@@ -24761,20 +24797,20 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let trace_scores = db.eval_lsm.query_scores_filtered(
-                &crate::storage::eval_lsm::EvalScoreFilter {
-                    trace_id: Some(*tid),
-                    name: Some(metric.to_string()),
-                    ..Default::default()
+            db.eval_lsm.visit_trace_scores_for_metric_bounded(
+                *tid,
+                metric,
+                qctx.deadline,
+                &reserve_mem,
+                &release_mem,
+                |sc| {
+                    if seen_keys.insert(sc.lsm_key()) {
+                        qctx.reserve_memory(Self::eval_score_budget_bytes(&sc))?;
+                        scores.push(sc);
+                    }
+                    Ok(())
                 },
             )?;
-            drop(db);
-            for sc in trace_scores {
-                if seen_keys.insert(sc.lsm_key()) {
-                    qctx.reserve_memory(Self::eval_score_budget_bytes(&sc))?;
-                    scores.push(sc);
-                }
-            }
         }
         // With `exp_a == exp_b` every link is in `linked_a`.
         let links_b = if exp_a == exp_b { &linked_a } else { &linked_b };
@@ -24817,45 +24853,69 @@ impl TrajectDb {
             may_have_exp_scores = db.eval_lsm.may_have_experiment_scores();
         }
         // Traces linked to each experiment through its scores of any metric. Only scores of the
-        // requested metric are kept; the others contribute just their trace id.
+        // requested metric are decoded and kept; scores of other metrics contribute only their
+        // trace id via zero-allocation header inspection, and memory is charged incrementally
+        // during the scan.
         let mut score_links: HashMap<String, HashSet<TraceId>> = HashMap::new();
+        let reserve_mem = |bytes: usize| qctx.reserve_memory(bytes);
+        let release_mem = |bytes: usize| qctx.release_memory(bytes);
         if may_have_exp_scores {
             let db = self
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let exp_scores = db.eval_lsm.query_scores_filtered_until(
+            db.eval_lsm.visit_experiment_scores_for_metric_bounded(
                 &crate::storage::eval_lsm::EvalScoreFilter {
                     require_experiment_id: true,
                     ..Default::default()
                 },
+                metric,
                 qctx.deadline,
-            )?;
-            drop(db);
-            // Budget charged for experiment scores of other metrics, released once dropped.
-            let mut released = 0usize;
-            for sc in exp_scores {
-                if !sc.experiment_id.is_empty() {
-                    exp_ids.insert(sc.experiment_id.clone());
-                    score_links
-                        .entry(sc.experiment_id.clone())
-                        .or_default()
-                        .insert(sc.trace_id);
-                }
-                member_traces.insert(sc.trace_id);
-                if seen_keys.insert(sc.lsm_key()) {
-                    let b = Self::eval_score_budget_bytes(&sc);
-                    qctx.reserve_memory(b)?;
-                    if sc.name == metric {
-                        scores.push(sc);
-                    } else {
-                        released += b;
+                |_exp_id, _tid| false,
+                &reserve_mem,
+                &release_mem,
+                |visit| match visit {
+                    crate::storage::eval_lsm::ExperimentScoreVisit::MetricScore(sc) => {
+                        if !sc.experiment_id.is_empty() {
+                            if !exp_ids.contains(&sc.experiment_id) {
+                                exp_ids.insert(sc.experiment_id.clone());
+                            }
+                            if score_links
+                                .entry(sc.experiment_id.clone())
+                                .or_default()
+                                .insert(sc.trace_id)
+                            {
+                                qctx.reserve_memory(48)?;
+                            }
+                        }
+                        member_traces.insert(sc.trace_id);
+                        if seen_keys.insert(sc.lsm_key()) {
+                            qctx.reserve_memory(Self::eval_score_budget_bytes(&sc))?;
+                            scores.push(sc);
+                        }
+                        Ok(())
                     }
-                }
-            }
-            qctx.release_memory(released);
-            let total_links: usize = score_links.values().map(HashSet::len).sum();
-            qctx.reserve_memory(48 * total_links)?;
+                    crate::storage::eval_lsm::ExperimentScoreVisit::LinkOnly {
+                        experiment_id,
+                        trace_id,
+                    } => {
+                        if !experiment_id.is_empty() {
+                            if !exp_ids.contains(experiment_id) {
+                                exp_ids.insert(experiment_id.to_string());
+                            }
+                            if score_links
+                                .entry(experiment_id.to_string())
+                                .or_default()
+                                .insert(trace_id)
+                            {
+                                qctx.reserve_memory(48)?;
+                            }
+                        }
+                        member_traces.insert(trace_id);
+                        Ok(())
+                    }
+                },
+            )?;
         }
         if let Some(ref s3_eng) = self.stateless_s3 {
             for meta in s3_eng.list_active_segments()? {
@@ -24884,20 +24944,20 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let trace_scores = db.eval_lsm.query_scores_filtered(
-                &crate::storage::eval_lsm::EvalScoreFilter {
-                    trace_id: Some(*tid),
-                    name: Some(metric.to_string()),
-                    ..Default::default()
+            db.eval_lsm.visit_trace_scores_for_metric_bounded(
+                *tid,
+                metric,
+                qctx.deadline,
+                &reserve_mem,
+                &release_mem,
+                |sc| {
+                    if seen_keys.insert(sc.lsm_key()) {
+                        qctx.reserve_memory(Self::eval_score_budget_bytes(&sc))?;
+                        scores.push(sc);
+                    }
+                    Ok(())
                 },
             )?;
-            drop(db);
-            for sc in trace_scores {
-                if seen_keys.insert(sc.lsm_key()) {
-                    qctx.reserve_memory(Self::eval_score_budget_bytes(&sc))?;
-                    scores.push(sc);
-                }
-            }
         }
         let mut summaries = Vec::new();
         let empty = HashSet::new();

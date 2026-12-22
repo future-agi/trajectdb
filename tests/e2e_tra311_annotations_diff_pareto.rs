@@ -1045,3 +1045,179 @@ fn tra311_other_metric_scores_release_their_budget_before_spans_load() -> Result
     assert!(!frontier.is_empty());
     Ok(())
 }
+
+/// Experiment diff and Pareto push the metric filter down into experiment-scoped score reads
+/// (skipping decoding/buffering unrelated metrics while preserving trace-to-experiment links)
+/// and enforce `max_query_memory_bytes` incrementally during the scan rather than after walking
+/// and materializing the entire store.
+#[test]
+fn diff_and_pareto_push_metric_filter_and_enforce_scan_budget_incrementally() -> Result<()> {
+    // Part A: 600 unrelated-metric scores (4 KiB rationale each = ~2.5 MiB) on experiments `a`
+    // and `b` must be skipped without decoding or exhausting a 512 KiB budget, while still
+    // preserving trace X's membership link from its `latency_judge` score.
+    let dir_a = TempDir::new("metric_pushdown");
+    let mut cfg_a = DbConfig::new(&dir_a.0);
+    cfg_a.max_query_memory_bytes = 512 * 1024;
+    let db_a = TrajectDb::open(cfg_a)?;
+    for name in ["a", "b"] {
+        db_a.put_experiment(Experiment::from_json(&trajectdb::codec::json::parse(
+            &format!(r#"{{"name":"{name}"}}"#),
+        )?)?)?;
+    }
+    let base_ns = now_unix_nanos();
+    let (spans, mut scores) = membership_fixture(base_ns, 1);
+    for j in 0..450u64 {
+        let exp = if j % 2 == 0 { "a" } else { "b" };
+        let base_byte = if exp == "a" { 0x60u8 } else { 0x70u8 };
+        let tid = TraceId([base_byte + (j % 10) as u8; 16]);
+        let mut sc = make_score(
+            format!("extra_tone_{j}"),
+            tid,
+            "tone",
+            exp,
+            0.3,
+            base_ns + 50_000 + j,
+        );
+        sc.rationale = "x".repeat(4096);
+        scores.push(sc);
+    }
+    db_a.ingest_spans(spans)?;
+    db_a.put_scores(scores)?;
+    db_a.flush()?;
+
+    // Verify on flushed disjoint SSTs, then again with an unflushed memtable (overlapping sources).
+    for stage in ["flushed_disjoint", "unflushed_overlapping"] {
+        if stage == "unflushed_overlapping" {
+            let mem_unrelated: Vec<EvalScore> = (0..100u64)
+                .map(|j| {
+                    let tid = TraceId([0x60 + (j % 10) as u8; 16]);
+                    let mut sc = make_score(
+                        format!("mem_tone_{j}"),
+                        tid,
+                        "tone",
+                        "a",
+                        0.4,
+                        base_ns + 200_000 + j,
+                    );
+                    sc.rationale = "m".repeat(4096);
+                    sc
+                })
+                .collect();
+            db_a.put_scores(mem_unrelated)?;
+        }
+
+        reset_score_rows_decoded_or_cloned_on_this_thread();
+        reset_score_entries_buffered_on_this_thread();
+        let rep = db_a.diff_experiments("a", "b", "correctness")?;
+        let diff_decoded = score_rows_decoded_or_cloned_on_this_thread();
+        let diff_buffered = score_entries_buffered_on_this_thread();
+        assert_eq!(
+            (rep.exp_a.trace_count, rep.exp_a.scored_count),
+            (11, 10),
+            "{stage}: diff trace X must remain linked"
+        );
+        assert_eq!((rep.exp_b.trace_count, rep.exp_b.scored_count), (10, 10), "{stage}");
+        assert!(
+            diff_decoded <= 25,
+            "{stage}: diff decoded {diff_decoded} rows despite 600+ unrelated-metric scores (expected <= 25)"
+        );
+        assert!(
+            diff_buffered <= 25,
+            "{stage}: diff buffered {diff_buffered} keys despite 600+ unrelated-metric scores (expected <= 25)"
+        );
+
+        reset_score_rows_decoded_or_cloned_on_this_thread();
+        reset_score_entries_buffered_on_this_thread();
+        let (summaries, frontier) = db_a.pareto_experiments("correctness")?;
+        let pareto_decoded = score_rows_decoded_or_cloned_on_this_thread();
+        let pareto_buffered = score_entries_buffered_on_this_thread();
+        let mut counts: Vec<(&str, usize, usize)> = summaries
+            .iter()
+            .map(|s| (s.experiment_id.as_str(), s.trace_count, s.scored_count))
+            .collect();
+        counts.sort();
+        assert_eq!(counts, [("a", 11, 10), ("b", 10, 10)], "{stage}: pareto links");
+        assert!(!frontier.is_empty(), "{stage}");
+        assert!(
+            pareto_decoded <= 45,
+            "{stage}: pareto decoded {pareto_decoded} rows despite 600+ unrelated-metric scores (expected <= 45)"
+        );
+        assert!(
+            pareto_buffered <= 25,
+            "{stage}: pareto buffered {pareto_buffered} keys despite 600+ unrelated-metric scores (expected <= 25)"
+        );
+    }
+
+    // Part B: 500 target-metric scores (~2.3 KiB each = ~1.15 MiB total) under a 64 KiB budget
+    // must abort incrementally mid-scan instead of decoding all 500 scores first.
+    let dir_b = TempDir::new("incremental_scan_budget");
+    let mut cfg_b = DbConfig::new(&dir_b.0);
+    cfg_b.max_query_memory_bytes = 64 * 1024;
+    let db_b = TrajectDb::open(cfg_b)?;
+    db_b.put_experiment(Experiment::from_json(&trajectdb::codec::json::parse(
+        r#"{"name":"big"}"#,
+    )?)?)?;
+    let tid_big = TraceId([0x99; 16]);
+    db_b.ingest_spans(vec![make_span(tid_big, 1, "big")])?;
+    let big_scores: Vec<EvalScore> = (0..500u64)
+        .map(|i| {
+            let mut sc = make_score(
+                format!("big_corr_{i}"),
+                tid_big,
+                "correctness",
+                "big",
+                0.8,
+                base_ns + 500_000 + i,
+            );
+            sc.rationale = "b".repeat(2048);
+            sc
+        })
+        .collect();
+    db_b.put_scores(big_scores)?;
+    db_b.flush()?;
+
+    for stage in ["flushed_disjoint", "unflushed_overlapping"] {
+        if stage == "unflushed_overlapping" {
+            let mut extra = make_score(
+                "big_corr_mem".into(),
+                tid_big,
+                "correctness",
+                "big",
+                0.8,
+                base_ns + 900_000,
+            );
+            extra.rationale = "b".repeat(2048);
+            db_b.put_score(extra)?;
+        }
+
+        reset_score_rows_decoded_or_cloned_on_this_thread();
+        let err = db_b
+            .diff_experiments("big", "other", "correctness")
+            .expect_err("diff over 1.15 MiB of matching scores must fail under 64 KiB budget");
+        let decoded_diff = score_rows_decoded_or_cloned_on_this_thread();
+        assert!(
+            err.to_string().contains("max_query_memory_bytes"),
+            "{stage}: unexpected diff error: {err}"
+        );
+        assert!(
+            decoded_diff < 80,
+            "{stage}: diff decoded {decoded_diff} of 500 scores before enforcing 64 KiB budget (expected mid-scan abort < 80)"
+        );
+
+        reset_score_rows_decoded_or_cloned_on_this_thread();
+        let err = db_b
+            .pareto_experiments("correctness")
+            .expect_err("pareto over 1.15 MiB of matching scores must fail under 64 KiB budget");
+        let decoded_pareto = score_rows_decoded_or_cloned_on_this_thread();
+        assert!(
+            err.to_string().contains("max_query_memory_bytes"),
+            "{stage}: unexpected pareto error: {err}"
+        );
+        assert!(
+            decoded_pareto < 80,
+            "{stage}: pareto decoded {decoded_pareto} of 500 scores before enforcing 64 KiB budget (expected mid-scan abort < 80)"
+        );
+    }
+
+    Ok(())
+}
