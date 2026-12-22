@@ -12,8 +12,10 @@
 //! turn, media asset or computer action still names: HNSW can keep that record's vector under the
 //! ID, so the delete paths drop the ID here themselves (`forget`, `forget_erased`). The set and
 //! sidecar are held in memory and filled as updates with an explicit embedding are indexed while
-//! an IVF index is attached; they are not rebuilt after a restart or a remote reattach (the next
-//! IVF build covers those spans again).
+//! an IVF index is attached. On reopen and remote re-attach, excluded span IDs whose current live
+//! LWW winner in local storage still carries a matching-dimension explicit embedding are restored
+//! into the delta (up to `MAX_IVF_DELTA_IDS`), so updated vectors stay searchable until the next
+//! IVF build while deleted spans are never restored.
 //!
 //! Scoring is bounded per search: at most `MAX_IVF_DELTA_IDS` distances, with the query
 //! prepared once and no allocation per ID, keeping only the best `limit` hits.
@@ -38,7 +40,7 @@ pub(super) const TENANT_ATTR_KEYS: [&str; 5] = [
     "tenant_id",
 ];
 
-fn unpack(id: &[u8; 24]) -> (TraceId, SpanId) {
+pub(super) fn unpack(id: &[u8; 24]) -> (TraceId, SpanId) {
     let mut trace = [0u8; 16];
     trace.copy_from_slice(&id[..16]);
     let mut span = [0u8; 8];
@@ -55,6 +57,16 @@ pub(crate) struct DeltaTenantHashes {
 }
 
 impl DeltaTenantHashes {
+    pub(crate) fn from_span(sp: &crate::model::span::Span) -> Self {
+        let mut tags = Self::default();
+        for key in TENANT_ATTR_KEYS {
+            if let Some(val) = sp.attributes.get(key).and_then(|v| v.as_str()) {
+                tags.push_str(val);
+            }
+        }
+        tags
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
