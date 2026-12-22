@@ -264,7 +264,23 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         2
     );
 
-    // 1. Verify Q01 Tier-0 single-term COUNT(*) hits 0 posting Range-GETs!
+    // 1. Verify Q01 Tier-0 single-term COUNT(*) via hasAllTokens hits 0 posting Range-GETs!
+    db.custom_tables()
+        .reset_table_ctidx_io_stats("logs_idx")
+        .unwrap();
+    assert_sql_exact_parity(
+        &db,
+        "SELECT count() FROM {T} WHERE hasAllTokens(Body, ['error'])",
+    );
+    let io_q01 = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
+    assert_eq!(
+        io_q01.range_gets, 0,
+        "Tier-0 pure-alpha Q01 hasAllTokens count_matches must execute with 0 posting Range-GETs: {io_q01:?}"
+    );
+
+    // 1b. Restored Q01 case-sensitive `hasToken`: exact-case parity (seg2 + mem = 3 for 'error',
+    //     seg1 = 2 for 'Error', 0 for 'ERROR') with bounded candidate posting Range-GETs
+    //     (1 posting fetch per matching segment across the 2 indexed segments).
     db.custom_tables()
         .reset_table_ctidx_io_stats("logs_idx")
         .unwrap();
@@ -272,10 +288,36 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         &db,
         "SELECT count() FROM {T} WHERE hasToken(Body, 'error')",
     );
-    let io_q01 = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
+    let io_q01_ht = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
     assert_eq!(
-        io_q01.range_gets, 0,
-        "Tier-0 pure-alpha Q01 count_matches must execute with 0 posting Range-GETs: {io_q01:?}"
+        io_q01_ht.range_gets, 2,
+        "Q01 hasToken must issue exactly 2 candidate posting Range-GETs (1 per indexed segment): {io_q01_ht:?}"
+    );
+    assert!(
+        io_q01_ht.range_bytes > 0 && io_q01_ht.range_bytes <= 64,
+        "Q01 hasToken candidate posting read must be tiny (1..=64 B): {io_q01_ht:?}"
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM logs_idx WHERE hasToken(Body, 'error')")
+            .unwrap()
+            .rows[0][0],
+        JsonValue::Int(3)
+    );
+    assert_sql_exact_parity(
+        &db,
+        "SELECT count() FROM {T} WHERE hasToken(Body, 'Error')",
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM logs_idx WHERE hasToken(Body, 'Error')")
+            .unwrap()
+            .rows[0][0],
+        JsonValue::Int(2)
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM logs_idx WHERE hasToken(Body, 'ERROR')")
+            .unwrap()
+            .rows[0][0],
+        JsonValue::Int(0)
     );
 
     // 2. Verify Q09 (MinShouldMatch), Q13 (Proximity), Q14 (Phrase OR Term), Q19 (Regex),
@@ -347,12 +389,37 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         .unwrap();
     assert_sql_exact_parity(
         &db,
-        "SELECT count() FROM {T} WHERE hasToken(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'",
+        "SELECT count() FROM {T} WHERE hasAllTokens(Body, ['error']) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'",
     );
     let io_q30_compacted = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
     assert_eq!(
         io_q30_compacted.range_gets, 0,
-        "compacted interior-window Q30 must hit Tier-0 df with 0 posting Range-GETs: {io_q30_compacted:?}"
+        "compacted interior-window Q30 hasAllTokens must hit Tier-0 df with 0 posting Range-GETs: {io_q30_compacted:?}"
+    );
+
+    // 3b. Restored compacted Q30 case-sensitive `hasToken`: exact-case parity with bounded
+    //     candidate posting Range-GETs (1 compacted segment) for residual recheck.
+    db.custom_tables()
+        .reset_table_ctidx_io_stats("logs_idx")
+        .unwrap();
+    assert_sql_exact_parity(
+        &db,
+        "SELECT count() FROM {T} WHERE hasToken(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'",
+    );
+    let io_q30_ht = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
+    assert_eq!(
+        io_q30_ht.range_gets, 1,
+        "compacted Q30 hasToken must issue exactly 1 candidate posting Range-GET on 1 compacted segment: {io_q30_ht:?}"
+    );
+    assert!(
+        io_q30_ht.range_bytes > 0 && io_q30_ht.range_bytes <= 64,
+        "compacted Q30 hasToken candidate posting read must be tiny (1..=64 B): {io_q30_ht:?}"
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM logs_idx WHERE hasToken(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'")
+            .unwrap()
+            .rows[0][0],
+        JsonValue::Int(3)
     );
 }
 

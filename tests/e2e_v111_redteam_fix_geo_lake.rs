@@ -668,6 +668,7 @@ fn test_rt4_p0_5_hmac_downgrade_and_ack_peer_seq_verification() {
                     applied_records: 0,
                     conflicts_resolved: 0,
                     violations_blocked: 0,
+                    blocked_tenants: Vec::new(),
                     high_water_seq: ack_seq,
                     ack_timestamp_ns: now_unix_nanos(),
                     error: None,
