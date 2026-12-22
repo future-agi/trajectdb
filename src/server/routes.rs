@@ -7113,13 +7113,91 @@ fn handle_query(
     handle_query_impl(db, req, principal, false, false)
 }
 
+/// Check ClickHouse HTTP `readonly` state (request headers/query params, active `?session_id=`
+/// readonly latch, inline `SETTINGS readonly=...`, and database read-only mode) and return the
+/// prepared SQL text (decompressed, trailing `FORMAT`/`SETTINGS` stripped, `?param_*` substituted)
+/// for a `POST /` SQL request. Returns `Ok(None)` for `INSERT ... FORMAT JSONEachRow/Native` or
+/// non-UTF-8 bodies, and `Err(DbError::PermissionDenied | InvalidArgument)` when read-only mode
+/// or invalid settings forbid a mutating statement.
+pub(crate) fn check_clickhouse_http_readonly_and_extract_sql(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<Option<String>, crate::error::DbError> {
+    use crate::server::ch_http_format::{
+        apply_inline_settings_readonly, check_clickhouse_readonly_sql,
+        parse_request_clickhouse_readonly, resolve_clickhouse_session_key,
+        resolve_effective_readonly, ClickHouseReadOnlyMode,
+    };
+
+    let req_ro = parse_request_clickhouse_readonly(req)
+        .map_err(crate::error::DbError::InvalidArgument)?;
+    let ch_session_key = resolve_clickhouse_session_key(req, &principal.actor);
+    let session_ro = ch_session_key
+        .as_deref()
+        .map(|k| db.ch_http_sessions().get_readonly(k))
+        .unwrap_or(ClickHouseReadOnlyMode::Off);
+    let mut effective_ro = resolve_effective_readonly(req_ro, session_ro)
+        .map_err(|msg| crate::error::DbError::PermissionDenied(msg.to_string()))?;
+
+    let Some((raw_sql, _)) = clickhouse_http_request_sql(req) else {
+        return Ok(None);
+    };
+    let (stripped_sql, _trailing_fmt, trailing_settings) =
+        strip_trailing_clickhouse_format_and_settings(&raw_sql);
+    effective_ro = apply_inline_settings_readonly(effective_ro, &trailing_settings).map_err(
+        |(status, _code, msg)| {
+            if status == 403 {
+                crate::error::DbError::PermissionDenied(msg)
+            } else {
+                crate::error::DbError::InvalidArgument(msg)
+            }
+        },
+    )?;
+
+    let ch_params = extract_clickhouse_query_params(&req.query);
+    let prepared_sql = substitute_clickhouse_params(&stripped_sql, &ch_params)
+        .map_err(crate::error::DbError::InvalidArgument)?;
+
+    if effective_ro.is_active() || db.is_read_only() {
+        if let Err(msg) = check_clickhouse_readonly_sql(&prepared_sql) {
+            return Err(crate::error::DbError::PermissionDenied(msg.to_string()));
+        }
+        return Ok(None);
+    }
+
+    Ok(Some(prepared_sql))
+}
+
+/// Strip only `query=` parameters from a URL query string while preserving session/settings
+/// parameters (`session_id`, `readonly`, `database`, etc.) for replicated apply.
+pub(crate) fn strip_query_sql_param(query: &str) -> String {
+    query
+        .split('&')
+        .filter(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let key = trimmed.split_once('=').map_or(trimmed, |(k, _)| k);
+            !key.eq_ignore_ascii_case("query")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Apply a leader-materialized built-in `INSERT INTO spans/scores` envelope during Multi-Raft
 /// state-machine apply so every Raft voter persists byte-identical rows evaluated once on the
 /// leader. Ignored completely outside replicated apply so untrusted clients can never spoof it.
+///
+/// Enforces read-only / write-privilege checks, `global_query_governor` accounting, SIEM
+/// `sql.query` audit logging, and `X-TrajectDB-Error-Class` error responses.
 fn try_apply_raft_materialized_builtin_insert(
     db: &TrajectDb,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
+    read_only_active: bool,
+    is_clickhouse_readonly: bool,
 ) -> Option<HttpResponse> {
     if !(crate::engine::in_replicated_apply()
         || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
@@ -7129,11 +7207,31 @@ fn try_apply_raft_materialized_builtin_insert(
     let body_str = std::str::from_utf8(&req.body).ok()?;
     let val = json::parse(body_str).ok()?;
     let obj = val.as_object()?;
+    let has_spans = obj.contains_key("_tdb_raft_materialized_spans");
+    let has_scores = obj.contains_key("_tdb_raft_materialized_scores");
+    if !has_spans && !has_scores {
+        return None;
+    }
     let fmt = obj
         .get("_tdb_raft_materialized_format")
         .and_then(|v| v.as_str())
         .unwrap_or("sql_json");
+    let audit_resource = if has_spans {
+        "INSERT INTO spans (replicated)"
+    } else {
+        "INSERT INTO scores (replicated)"
+    };
+    let record_audit = |outcome: &str| {
+        crate::engine::audit::AuditLabels::current(None, None).record(
+            db,
+            "sql.query",
+            audit_resource,
+            outcome,
+            false,
+        );
+    };
     let format_ok = |written: usize| -> HttpResponse {
+        record_audit("allow");
         if fmt == "ch_text" {
             HttpResponse::bytes(
                 200,
@@ -7161,26 +7259,54 @@ fn try_apply_raft_materialized_builtin_insert(
         }
     };
     let format_err = |e: crate::DbError| -> HttpResponse {
-        let status = match &e {
-            crate::DbError::PermissionDenied(_) => 403,
-            crate::DbError::InvalidArgument(_)
-            | crate::DbError::QueryParse(_)
-            | crate::DbError::QueryExec(_)
-            | crate::DbError::Json(_) => 400,
-            crate::DbError::NotFound(_) => 404,
-            crate::DbError::Conflict(_) => 409,
-            crate::DbError::ResourceExhausted(_) => 429,
-            _ => 500,
-        };
+        let (status, err_class) = db_error_http_class(&e);
+        record_audit(if status == 403 { "deny" } else { "error" });
         if fmt == "ch_text" {
-            HttpResponse::bytes(
+            let ch_code = if status == 403 && is_clickhouse_readonly {
+                crate::server::clickhouse_tcp::CH_ERR_READONLY
+            } else if status == 403 {
+                crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED
+            } else {
+                crate::server::clickhouse_tcp::CH_ERR_SYNTAX_ERROR
+            };
+            let mut resp = HttpResponse::bytes(
                 status,
                 "text/plain; charset=utf-8",
-                format!("Code: 62. DB::Exception: {e}\n").into_bytes(),
+                format!("Code: {ch_code}. DB::Exception: {e}\n").into_bytes(),
             )
+            .with_header("X-TrajectDB-Error-Class", err_class);
+            if e.retry_after_ms().is_some() {
+                resp = resp.with_header("Retry-After", retry_after_header_secs(&e).to_string());
+            }
+            resp
         } else {
-            HttpResponse::error_json(status, &e.to_string())
+            query_error_response(&e)
         }
+    };
+
+    if read_only_active || db.is_read_only() {
+        let msg = if is_clickhouse_readonly {
+            "Cannot execute INSERT query in read-only mode (READONLY)"
+        } else {
+            "read-only request: INSERT statements are not permitted"
+        };
+        return Some(format_err(crate::DbError::PermissionDenied(msg.into())));
+    }
+    if !principal.can_write {
+        return Some(format_err(crate::DbError::PermissionDenied(
+            "write denied: caller lacks write privilege".into(),
+        )));
+    }
+
+    let Some(_permit) = global_query_governor()
+        .acquire_for_sql_timeout(audit_resource, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
+    else {
+        record_audit("error");
+        return Some(if fmt == "ch_text" {
+            query_governor_busy_clickhouse(&resolve_clickhouse_query_id(req), "TabSeparated")
+        } else {
+            query_governor_busy_json()
+        });
     };
 
     if let Some(arr) = obj
@@ -7258,8 +7384,9 @@ fn handle_query_impl(
     allow_internal_dremel: bool,
     force_read_only: bool,
 ) -> HttpResponse {
-    if !force_read_only
-        && let Some(resp) = try_apply_raft_materialized_builtin_insert(db, req, principal)
+    let ro_now = force_read_only || request_is_read_only(req) || db.is_read_only();
+    if let Some(resp) =
+        try_apply_raft_materialized_builtin_insert(db, req, principal, ro_now, false)
     {
         return resp;
     }
@@ -10638,9 +10765,6 @@ fn handle_clickhouse_http(
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
-    if let Some(resp) = try_apply_raft_materialized_builtin_insert(db, req, principal) {
-        return resp;
-    }
     use crate::server::ch_http_format::{
         apply_inline_settings_readonly, check_clickhouse_readonly_sql,
         parse_clickhouse_set_statement, parse_request_clickhouse_readonly,
@@ -10691,6 +10815,16 @@ fn handle_clickhouse_http(
     let mut is_clickhouse_readonly = req_ro.explicit_readonly_setting || session_ro.is_active();
     let _session_ro_key_scope = (!request_is_read_only(req) && effective_ro.is_active())
         .then(crate::engine::ReadOnlyKeyMaterialScope::enter);
+
+    if let Some(resp) = try_apply_raft_materialized_builtin_insert(
+        db,
+        req,
+        principal,
+        effective_ro.is_active() || db.is_read_only() || req.method == "GET",
+        is_clickhouse_readonly,
+    ) {
+        return resp;
+    }
 
     let (active_db, has_explicit_db) = match resolve_clickhouse_http_database(req) {
         Ok(v) => v,

@@ -31156,6 +31156,12 @@ impl TrajectDb {
             }
             for key in batch_winners.keys() {
                 if let Some(&t_ver) = db.lww_tombstones.get(key) {
+                    let mut partial_candidates = Vec::new();
+                    if batch_partial_keys.contains(key) {
+                        // Tombstone watermark barrier: prevents any later partial update from
+                        // inheriting pre-delete fields out of older uncompacted segments!
+                        partial_candidates.push((t_ver, true, u128::MAX, Span::default()));
+                    }
                     existing_state.insert(
                         key.clone(),
                         ExistingSpanState {
@@ -31166,7 +31172,7 @@ impl TrajectDb {
                             cold_seg_ids: HashSet::new(),
                             existing_refs: Vec::new(),
                             stored_stamp: None,
-                            partial_candidates: Vec::new(),
+                            partial_candidates,
                         },
                     );
                 }
@@ -35193,7 +35199,10 @@ fn load_trace_spans_from_stores(
     }
     Ok(map
         .into_iter()
-        .filter_map(|(k, merger)| {
+        .filter_map(|(k, mut merger)| {
+            if let Some(&tv) = lww_tombstones.and_then(|t| t.get(&k)) {
+                merger.push(tv, true, u128::MAX, Span::default());
+            }
             let (ver, del, _, sp) = merger.finalize();
             if !del
                 && lww_tombstones
@@ -38297,7 +38306,10 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
     }
     let mut out: Vec<Span> = map
         .into_iter()
-        .filter_map(|(k, merger)| {
+        .filter_map(|(k, mut merger)| {
+            if let Some(&tv) = db.lww_tombstones.get(&k) {
+                merger.push(tv, true, u128::MAX, Span::default());
+            }
             let (ver, del, _, sp) = merger.finalize();
             if !del && db.lww_tombstones.get(&k).is_none_or(|&tv| ver > tv) {
                 Some(sp)
@@ -38657,11 +38669,18 @@ impl TrajectDb {
             return Ok(out);
         }
 
-        let has_lww_local = self.inner.read().is_ok_and(|db| {
-            db.lww_read_dedup_needed.load(Ordering::Acquire)
-                || db.memtable_has_lww_attrs()
-                || !db.lww_tombstones.is_empty()
-        });
+        let (has_lww_local, local_tombstones) = self
+            .inner
+            .read()
+            .map(|db| {
+                (
+                    db.lww_read_dedup_needed.load(Ordering::Acquire)
+                        || db.memtable_has_lww_attrs()
+                        || !db.lww_tombstones.is_empty(),
+                    db.lww_tombstones.clone(),
+                )
+            })
+            .unwrap_or_else(|_| (false, HashMap::new()));
         let early_limit = if has_lww_local { None } else { filter.limit };
 
         'segs: for seg in &segments {
@@ -38740,8 +38759,11 @@ impl TrajectDb {
             }
         }
         let mut out: Vec<Span> = map
-            .into_values()
-            .filter_map(|m| {
+            .into_iter()
+            .filter_map(|(k, mut m)| {
+                if let Some(&tv) = local_tombstones.get(&k) {
+                    m.push(tv, true, u128::MAX, Span::default());
+                }
                 let (_, del, _, sp) = m.finalize();
                 if !del && row_matches(&sp) {
                     Some(sp)

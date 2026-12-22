@@ -5982,7 +5982,7 @@ impl StatelessS3Reader {
             }
             let overlaps_time = min_u64.is_none_or(|lo| seg_meta.max_ts >= lo)
                 && max_u64.is_none_or(|hi| seg_meta.min_ts <= hi);
-            if !overlaps_time && incomplete_partial_count == 0 {
+            if !overlaps_time && incomplete_partial_count == 0 && !seg_meta.has_lww {
                 continue;
             }
             if seg_meta.file_size_bytes > 0
@@ -7003,8 +7003,9 @@ impl StatelessS3ServerEngine {
         for (i, seg) in segments.iter().enumerate().rev() {
             qctx.check()?;
             if !seen.insert(&seg.object_key)
-                || min.is_some_and(|n| seg.max_ts < n)
-                || max.is_some_and(|n| seg.min_ts > n)
+                || (!seg.has_lww
+                    && (min.is_some_and(|n| seg.max_ts < n)
+                        || max.is_some_and(|n| seg.min_ts > n)))
             {
                 continue;
             }
@@ -7022,7 +7023,8 @@ impl StatelessS3ServerEngine {
             } else {
                 None
             };
-            let more = source.visit_query_rows(qctx, (min, max), None, |row, mut sp| {
+            let rg_time = if seg.has_lww { (None, None) } else { (min, max) };
+            let more = source.visit_query_rows(qctx, rg_time, None, |row, mut sp| {
                 if sp.is_lww_deleted() {
                     return Ok(true);
                 }

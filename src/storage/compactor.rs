@@ -2204,6 +2204,15 @@ impl StatelessCompactor {
                 let col_ws = extra_cols.get("workspace_id");
                 let col_raw_sid = extra_cols.get(ATTR_RAW_SPAN_ID);
                 let col_partial_mask = extra_cols.get(crate::model::ids::ATTR_PARTIAL_MASK);
+                // If `ATTR_PARTIAL_MASK` could live in unindexed overflow attributes (segments
+                // exceeding `DEFAULT_MAX_DYNAMIC_PATHS` or truncated attribute indexes), treat
+                // live rows as potential partial-mask carriers so streaming resolution never drops
+                // older fields on overflowed segments.
+                let partial_mask_may_overflow = col_partial_mask.is_none()
+                    && !matches!(
+                        c.seg.has_any_shredded_attr_key(&[crate::model::ids::ATTR_PARTIAL_MASK]),
+                        Ok(Some(false))
+                    );
 
                 let mut live_ord = 0usize;
                 let row_count = trace_ids.len().min(span_ids.len());
@@ -2221,9 +2230,10 @@ impl StatelessCompactor {
                             JsonValue::String(s) if !s.is_empty() => Some(s),
                             _ => None,
                         });
-                    let has_partial = col_partial_mask
-                        .and_then(|col| col.get_row(r))
-                        .is_some_and(|v| matches!(v, JsonValue::String(s) if !s.is_empty()));
+                    let has_partial = partial_mask_may_overflow
+                        || col_partial_mask
+                            .and_then(|col| col.get_row(r))
+                            .is_some_and(|v| matches!(v, JsonValue::String(s) if !s.is_empty()));
                     // Projected columns follow the same precedence and parsing as reads.
                     let ver = crate::model::span::lww_version_from_fields(
                         col_ver.and_then(|col| col.get_row(r)).as_ref(),
@@ -2260,7 +2270,8 @@ impl StatelessCompactor {
         drop(seg_lww_probe);
 
         // Pre-resolve partial-span winners across all selected segments in strictly version-DESC
-        // order so k-way streaming compaction never drops older fields shadowed by partial updates.
+        // order using projected `(trace_id, span_id)` + chunked `read_spans_at_rows` so memory
+        // stays strictly bounded by the partial-update keys rather than full segment size.
         let mut resolved_streaming_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
         if let Some(ref winners) = global_lww_winners {
             let partial_keys: HashSet<SpanLwwKey> = winners
@@ -2269,23 +2280,59 @@ impl StatelessCompactor {
                 .map(|(k, _)| k.clone())
                 .collect();
             if !partial_keys.is_empty() {
+                let partial_id_pairs: HashSet<(TraceId, SpanId)> = partial_keys
+                    .iter()
+                    .map(|k| (k.trace_id, k.span_id))
+                    .collect();
                 let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
                     HashMap::with_capacity(partial_keys.len());
                 for (idx, c) in cursors.iter().enumerate() {
-                    for (live_ord, sp) in c.seg.read_all_spans()?.into_iter().enumerate() {
-                        let rank = seg_base_rank[idx] + live_ord;
-                        let key = sp.lww_key();
-                        if !partial_keys.contains(&key) {
+                    let any_bloom = partial_id_pairs.iter().any(|(tid, sid)| {
+                        c.seg.zonemap.may_match_trace(tid) && c.seg.zonemap.may_match_span(sid)
+                    });
+                    if !any_bloom {
+                        continue;
+                    }
+                    let cols = c
+                        .seg
+                        .read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
+                    let (Some(tids), Some(sids)) =
+                        (cols.trace_ids.as_deref(), cols.span_ids.as_deref())
+                    else {
+                        continue;
+                    };
+                    let row_count = tids.len().min(sids.len());
+                    let mut live_ord = 0usize;
+                    let mut matched: Vec<(u32, usize)> = Vec::new();
+                    for row_idx in 0..row_count {
+                        if c.seg.is_row_deleted(row_idx) {
                             continue;
                         }
-                        let ver = sp.lww_version();
-                        let del = sp.is_lww_deleted();
-                        match mergers.get_mut(&key) {
-                            Some(m) => {
-                                m.push(ver, del, rank as u128, sp);
+                        let cur_ord = live_ord;
+                        live_ord += 1;
+                        if partial_id_pairs.contains(&(tids[row_idx], sids[row_idx])) {
+                            matched.push((row_idx as u32, cur_ord));
+                        }
+                    }
+                    for chunk in matched.chunks(1024) {
+                        let rids: Vec<u32> = chunk.iter().map(|&(r, _)| r).collect();
+                        let spans = c.seg.read_spans_at_rows(&rids)?;
+                        for (&(_, cur_ord), sp) in chunk.iter().zip(spans) {
+                            let key = sp.lww_key();
+                            if !partial_keys.contains(&key) {
+                                continue;
                             }
-                            None => {
-                                mergers.insert(key, SpanLwwMerger::new(ver, del, rank as u128, sp));
+                            let rank = seg_base_rank[idx] + cur_ord;
+                            let ver = sp.lww_version();
+                            let del = sp.is_lww_deleted();
+                            match mergers.get_mut(&key) {
+                                Some(m) => {
+                                    m.push(ver, del, rank as u128, sp);
+                                }
+                                None => {
+                                    mergers
+                                        .insert(key, SpanLwwMerger::new(ver, del, rank as u128, sp));
+                                }
                             }
                         }
                     }

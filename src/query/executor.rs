@@ -6896,6 +6896,62 @@ pub(crate) enum MaterializedBuiltinInsert {
     },
 }
 
+/// Returns `true` when a built-in SQL `INSERT INTO spans/scores` statement would evaluate
+/// non-deterministic values on each replica if replayed as plain SQL (either because a VALUES
+/// expression calls a volatile function or because an auto-generated ID/timestamp column such as
+/// `trace_id`/`span_id`/`start_ns` on `spans` or `score_id`/`created_ns` on `scores` is omitted).
+pub(crate) fn builtin_insert_needs_leader_materialization(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_db: &str,
+) -> bool {
+    let Statement::InsertInto {
+        database,
+        table,
+        columns,
+        values,
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    let database = database.as_deref().unwrap_or(active_db);
+    if resolve_custom_table_name(db, table).is_some()
+        || !database.eq_ignore_ascii_case("default")
+    {
+        return false;
+    }
+    let is_spans = is_builtin_span_insert_table(table);
+    let is_scores = is_builtin_score_insert_table(table);
+    if !is_spans && !is_scores {
+        return false;
+    }
+    if values.is_empty() {
+        return false;
+    }
+    if stmt_contains_volatile_function(stmt) {
+        return true;
+    }
+    let has_col = |aliases: &[&str]| {
+        if columns.is_empty() {
+            return false;
+        }
+        columns
+            .iter()
+            .any(|c| aliases.iter().any(|a| c.eq_ignore_ascii_case(a)))
+    };
+    if is_spans {
+        let has_tid = has_col(&["trace_id"]);
+        let has_sid = has_col(&["span_id", "id"]);
+        let has_start = has_col(&["start_ns", "start_time", "start_time_unix_nano", "timestamp"]);
+        !(has_tid && has_sid && has_start)
+    } else {
+        // Older builds did not support SQL `INSERT INTO scores` and omitted score_id/created_ns
+        // are generated dynamically.
+        true
+    }
+}
+
 /// Evaluate a SQL `INSERT INTO spans/scores` statement ONCE on the Raft leader into concrete,
 /// deterministic serialized rows (materializing `now()`, `now64()`, `rand()`, `generateUUIDv4()`,
 /// random IDs, and wall-clock timestamps once before proposal) so every Raft voter applies
@@ -36702,6 +36758,17 @@ fn execute_select_leaf_inner(
                     .filter_map(|(_, _, _, kept)| kept.map(|sp| *sp))
                     .collect()
             } else {
+                if lww_active
+                    && !dedup.is_empty()
+                    && let Ok(guard) = db.inner.read()
+                    && !guard.lww_tombstones.is_empty()
+                {
+                    for (k, merger) in &mut dedup {
+                        if let Some(&tv) = guard.lww_tombstones.get(k) {
+                            merger.push(tv, true, u128::MAX, Span::default());
+                        }
+                    }
+                }
                 dedup
                     .into_values()
                     .filter_map(|merger| {

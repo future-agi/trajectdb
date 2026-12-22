@@ -583,3 +583,318 @@ fn multiraft_sql_insert_spans_and_scores_determinism_across_three_voters() {
         n.stop();
     }
 }
+
+#[test]
+fn multiraft_clickhouse_http_readonly_session_and_params_enforced_for_builtin_inserts() {
+    let base = TempDirGuard::new("multiraft_ch_readonly");
+    let shard_id = 0u32;
+
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            base.path().join(format!("node_{node_id}_raft")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 240;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn MultiRaftClusterNode"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let db_dir = base.path().join(format!("node_{}_db", node.node_id()));
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = Arc::new(TrajectDb::open(test_db_cfg(&db_dir)).unwrap());
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != node.node_id())
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        node.add_shard(shard_id, peers, Arc::clone(&db), None)
+            .expect("attach shard");
+        dbs.push(db);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let has_leader = nodes.iter().any(|n| {
+            n.shard_status(shard_id)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.commit_index >= 1)
+        });
+        if has_leader {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for leader");
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    let endpoints: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .map(|n| ShardReplicaEndpoint {
+            node_id: n.node_id(),
+            shard_id,
+            raft_addr: n.addr().to_string(),
+            http_addr: n.addr().to_string(),
+        })
+        .collect();
+    let mut shard_map = HashMap::new();
+    shard_map.insert(shard_id, endpoints);
+    let router = ShardLeaderRouter::with_replicas(shard_map, None, "localhost");
+
+    // 1. Latch ClickHouse session `ro_sess` to readonly = 1 across the 3-voter shard.
+    let set_ro = router
+        .propose_local_http_write_quorum(
+            shard_id,
+            "POST".into(),
+            "/".into(),
+            "session_id=ro_sess".into(),
+            b"SET readonly = 1",
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(15),
+        )
+        .expect("SET readonly = 1");
+    assert_eq!(set_ro.http_status, Some(200));
+
+    // Wait for all 3 voters to apply SET readonly = 1.
+    let apply_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if nodes.iter().all(|n| {
+            n.shard_status(shard_id)
+                .is_ok_and(|st| st.last_applied >= set_ro.index)
+        }) {
+            break;
+        }
+        assert!(Instant::now() < apply_deadline);
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let tid = "77777777777777777777777777777777";
+    // 2. Session-readonly INSERT INTO spans must be rejected!
+    let ro_span = router.propose_local_http_write_quorum(
+        shard_id,
+        "POST".into(),
+        "/".into(),
+        "session_id=ro_sess".into(),
+        format!("INSERT INTO spans (trace_id, name) VALUES ('{tid}', 'forbidden_span')").as_bytes(),
+        BTreeMap::new(),
+        None,
+        Duration::from_secs(15),
+    );
+    assert!(
+        ro_span.is_err() || ro_span.as_ref().is_ok_and(|r| r.http_status == Some(403)),
+        "session readonly=1 must reject INSERT INTO spans, got {ro_span:?}"
+    );
+
+    // 3. Session-readonly INSERT INTO scores must be rejected!
+    let ro_score = router.propose_local_http_write_quorum(
+        shard_id,
+        "POST".into(),
+        "/".into(),
+        "session_id=ro_sess".into(),
+        format!("INSERT INTO scores (trace_id, name, value) VALUES ('{tid}', 'forbid', 1.0)")
+            .as_bytes(),
+        BTreeMap::new(),
+        None,
+        Duration::from_secs(15),
+    );
+    assert!(
+        ro_score.is_err() || ro_score.as_ref().is_ok_and(|r| r.http_status == Some(403)),
+        "session readonly=1 must reject INSERT INTO scores, got {ro_score:?}"
+    );
+
+    // 4. Inline `SETTINGS readonly = 1` on a writable session must also be rejected!
+    let inline_ro = router.propose_local_http_write_quorum(
+        shard_id,
+        "POST".into(),
+        "/".into(),
+        String::new(),
+        format!(
+            "INSERT INTO spans (trace_id, name) VALUES ('{tid}', 'inline_ro_span') SETTINGS readonly = 1"
+        )
+        .as_bytes(),
+        BTreeMap::new(),
+        None,
+        Duration::from_secs(15),
+    );
+    assert!(
+        inline_ro.is_err() || inline_ro.as_ref().is_ok_and(|r| r.http_status == Some(403)),
+        "inline SETTINGS readonly = 1 must reject INSERT INTO spans, got {inline_ro:?}"
+    );
+
+    // 5. Writable parameterized ClickHouse POST / with trailing FORMAT succeeds identically on all 3 voters!
+    let ok_param = router
+        .propose_local_http_write_quorum(
+            shard_id,
+            "POST".into(),
+            "/".into(),
+            "param_sname=ch_param_span".into(),
+            format!(
+                "INSERT INTO spans (trace_id, name, start_ns) VALUES ('{tid}', {{sname:String}}, toUnixTimestamp64Nano(now64())) FORMAT JSON"
+            )
+            .as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(15),
+        )
+        .expect("writable parameterized ClickHouse INSERT INTO spans");
+    assert_eq!(ok_param.http_status, Some(200));
+
+    let apply_deadline2 = Instant::now() + Duration::from_secs(10);
+    loop {
+        if nodes.iter().all(|n| {
+            n.shard_status(shard_id)
+                .is_ok_and(|st| st.last_applied >= ok_param.index)
+        }) {
+            break;
+        }
+        assert!(Instant::now() < apply_deadline2);
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let v0_spans = dbs[0]
+        .query("SELECT trace_id, span_id, name, start_ns FROM spans")
+        .unwrap()
+        .rows;
+    assert_eq!(v0_spans.len(), 1, "only the non-readonly parameterized span may exist");
+    assert_eq!(v0_spans[0][2].as_str(), Some("ch_param_span"));
+    for (i, db_i) in dbs.iter().enumerate().skip(1) {
+        let vi_spans = db_i
+            .query("SELECT trace_id, span_id, name, start_ns FROM spans")
+            .unwrap()
+            .rows;
+        assert_eq!(v0_spans, vi_spans, "voter {i} diverged on ClickHouse POST / insert");
+    }
+    for db_i in &dbs {
+        let sc_cnt = db_i.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64();
+        assert_eq!(sc_cnt, Some(0), "readonly score insert must leave zero rows");
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+}
+
+#[test]
+fn stateless_s3_time_windowed_limit_preserves_out_of_window_partial_update() {
+    let s3_dir = TempDirGuard::new("s3_out_of_window_partial");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let s3_cfg = |node: &str| {
+        StatelessS3Config::new("partial-window", s3_dir.path().join(node))
+            .with_manifest_poll_ttl_ms(0)
+    };
+    let tid = "88888888888888888888888888888888";
+    let sid = "9999999999999999";
+
+    // Segment 1: v1 has start_ns strictly inside [1_700_000_000_000_000_000, 1_700_000_010_000_000_000].
+    let v1 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"windowed_llm","model":"gpt-5","start_ns":1700000001000000000,"end_ns":1700000002000000000,"_version":1}}"#
+    ));
+    // Segment 2: partial v2 omits start_ns (gets synthetic wall-clock ~1.79e18 outside the query window!).
+    let v2 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","output_text":"merged_out","_version":2}}"#
+    ));
+
+    let writer =
+        TrajectDb::open_stateless_s3(Arc::clone(&store), s3_cfg("writer"), None).unwrap();
+    writer.ingest_spans_lww(vec![v1]).unwrap();
+    writer.flush().unwrap();
+    writer.ingest_spans_lww(vec![v2]).unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+
+    let reader = TrajectDb::open(
+        test_db_cfg(&s3_dir.path().join("reader_db"))
+            .with_stateless_s3(Arc::clone(&store), s3_cfg("reader"))
+            .with_read_only(true),
+    )
+    .unwrap();
+
+    let bounded = reader
+        .query("SELECT name, model, output_text, status, start_ns FROM spans WHERE start_ns >= 1700000000000000000 AND start_ns <= 1700000010000000000 LIMIT 10")
+        .unwrap();
+    let unbounded = reader
+        .query("SELECT name, model, output_text, status, start_ns FROM spans WHERE start_ns >= 1700000000000000000 AND start_ns <= 1700000010000000000")
+        .unwrap();
+    assert_eq!(
+        bounded.rows.len(),
+        1,
+        "time-windowed LIMIT query must not drop span updated by out-of-window partial v2"
+    );
+    assert_eq!(bounded.rows, unbounded.rows);
+    assert_eq!(bounded.rows[0][0].as_str(), Some("windowed_llm"));
+    assert_eq!(bounded.rows[0][1].as_str(), Some("gpt-5"));
+    assert_eq!(bounded.rows[0][2].as_str(), Some("merged_out"));
+    assert_eq!(bounded.rows[0][3].as_str(), Some("OK"));
+    assert_eq!(bounded.rows[0][4].as_i64(), Some(1_700_000_001_000_000_000));
+}
+
+#[test]
+fn lww_tombstone_watermark_blocks_pre_delete_field_resurrection_on_partial_updates() {
+    let dir = TempDirGuard::new("tombstone_barrier");
+    let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+    let tid = "abababababababababababababababab";
+    let sid = "cdcdcdcdcdcdcdcd";
+
+    // Write v1 with pre-delete fields, then flush to segment 1.
+    let v1 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"pre_delete_name","model":"old_model","start_ns":1700000001000000000,"input_tokens":77,"_version":1}}"#
+    ));
+    db.ingest_spans(vec![v1.clone()]).unwrap();
+    db.flush().unwrap();
+
+    // Tombstone at v2 (deletes v1 and records v2 watermark in lww_tombstones).
+    let v2_del = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+    ));
+    db.ingest_spans_lww(vec![v2_del]).unwrap();
+
+    // Re-append an older uncompacted v1 copy via plain ingest (simulating an uncompacted
+    // segment or out-of-order replay while v2 exists only in `lww_tombstones`), then append
+    // partial v3 and partial v4 after the tombstone.
+    db.ingest_spans(vec![v1]).unwrap();
+    let v3 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}"#
+    ));
+    db.ingest_spans(vec![v3]).unwrap();
+
+    // Read-time SQL dedup + get_trace must honour the v2 watermark barrier and NOT resurrect v1!
+    let pre_v4 = db
+        .query(&format!(
+            "SELECT name, model, input_tokens, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        ))
+        .unwrap();
+    assert_eq!(pre_v4.rows.len(), 1);
+    assert_eq!(pre_v4.rows[0][0].as_str(), Some(""), "v2 tombstone watermark must block v1 name");
+    assert_eq!(pre_v4.rows[0][1].as_str(), Some(""), "v2 tombstone watermark must block v1 model");
+    assert_eq!(pre_v4.rows[0][2].as_i64(), Some(0), "v2 tombstone watermark must block v1 tokens");
+    assert_eq!(pre_v4.rows[0][3].as_str(), Some("OK"));
+
+    // Now ingest partial v4 through ingest_spans_lww -> must merge v3 but NOT cross v2 into v1!
+    let v4 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","output_text":"post_resurrect","_version":4}}"#
+    ));
+    db.ingest_spans_lww(vec![v4]).unwrap();
+
+    let post_v4 = db
+        .query(&format!(
+            "SELECT name, model, input_tokens, status, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        ))
+        .unwrap();
+    assert_eq!(post_v4.rows.len(), 1);
+    assert_eq!(post_v4.rows[0][0].as_str(), Some(""));
+    assert_eq!(post_v4.rows[0][1].as_str(), Some(""));
+    assert_eq!(post_v4.rows[0][2].as_i64(), Some(0));
+    assert_eq!(post_v4.rows[0][3].as_str(), Some("OK"));
+    assert_eq!(post_v4.rows[0][4].as_str(), Some("post_resurrect"));
+
+    let hydrated = db.get_trace_spans_hydrated_by_str(tid).unwrap();
+    assert_eq!(hydrated.len(), 1);
+    let root_sp = &hydrated[0];
+    assert_eq!(root_sp.name, "");
+    assert_eq!(root_sp.model, "");
+    assert_eq!(root_sp.input_tokens, 0);
+    assert_eq!(root_sp.status, SpanStatus::Ok);
+    assert_eq!(root_sp.output_text, "post_resurrect");
+}

@@ -1799,6 +1799,14 @@ pub const MEDIA_IMAGE_OWNER_CAPABILITY: &str = "media_image_owner";
 /// capabilities were recorded lacks it, the leader refuses pushes whose chunks have an owner.
 pub const EDGE_SYNC_OWNER_CAPABILITY: &str = "edge_sync_owner";
 
+/// Capability, advertised like [`MEDIA_IMAGE_OWNER_CAPABILITY`], of a build whose `/api/v1/query`
+/// and ClickHouse HTTP `/` handlers understand leader-materialized built-in `INSERT INTO spans` /
+/// `INSERT INTO scores` envelopes (`_tdb_raft_materialized_spans` / `_tdb_raft_materialized_scores`).
+/// While any peer whose capabilities are known lacks this capability, the leader never emits a
+/// materialized envelope and falls back to legacy SQL replay (refusing volatile expressions before
+/// proposal) so older followers never reject the entry.
+pub const MATERIALIZED_BUILTIN_INSERT_CAPABILITY: &str = "materialized_builtin_insert";
+
 /// Log envelope key, next to `purge_floor_ns`, with which a shard leader on this release marks an
 /// `apply_local_http_write` entry whose raw image or edge-sync chunk owner it resolved after
 /// [`MEDIA_IMAGE_OWNER_CAPABILITY`] or [`EDGE_SYNC_OWNER_CAPABILITY`] passed. Only the leader
@@ -1828,6 +1836,7 @@ pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     ERASURE_HALT_CAPABILITY,
     MEDIA_IMAGE_OWNER_CAPABILITY,
     EDGE_SYNC_OWNER_CAPABILITY,
+    MATERIALIZED_BUILTIN_INSERT_CAPABILITY,
     SEMANTICS_LEVEL_CAPABILITY,
     SNAPSHOT_FORMAT_V3_CAPABILITY,
     STRICT_WRITE_VALUES_CAPABILITY,
@@ -11713,6 +11722,9 @@ impl ShardRaftGroup {
         let mut image_owner = false;
         // Whether the command is an edge-sync push whose chunks have an owner; checked the same way.
         let mut edge_owner = false;
+        // Whether a built-in SQL `INSERT INTO spans/scores` was materialized on the leader into
+        // a `_tdb_raft_materialized_*` envelope; re-checked under the runtime lock before append.
+        let mut materialized_builtin_insert_used = false;
         // A computed value for a `Vector(N)` column that only an apply-time check could verify.
         // The statement is refused below, under the runtime lock, when the entry will not be
         // stamped for strict value checks.
@@ -12148,6 +12160,16 @@ impl ShardRaftGroup {
                     pre_check_apply_level = Some(kms_level);
                 }
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
+                let peers_materialized_insert_support = {
+                    let rt = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    Self::check_no_known_peer_lacks_op_locked(
+                        &rt,
+                        MATERIALIZED_BUILTIN_INSERT_CAPABILITY,
+                    )
+                };
                 if method.eq_ignore_ascii_case("POST")
                     && (path == "/api/v1/query" || path == "/")
                 {
@@ -12156,9 +12178,15 @@ impl ShardRaftGroup {
                             replicated_query_body_sql(&auth_req)
                                 .map(|(s, d)| (s, d, "sql_json"))
                         } else {
-                            replicated_http_write_sql(path, query, &auth_req.body).map(|s| {
-                                (s, crate::query::lexer::SqlDialect::ClickHouse, "ch_text")
-                            })
+                            // Always enforce ClickHouse HTTP readonly (headers, `?session_id=`,
+                            // inline `SETTINGS readonly=...`, and `db.is_read_only()`) and decode
+                            // SQL using the exact same helper as `handle_clickhouse_http`.
+                            crate::server::routes::check_clickhouse_http_readonly_and_extract_sql(
+                                &self.db,
+                                &auth_req,
+                                &verified,
+                            )?
+                            .map(|s| (s, crate::query::lexer::SqlDialect::ClickHouse, "ch_text"))
                         };
                     if let Some((sql_str, dialect, fmt_tag)) = maybe_sql
                         && let Ok(stmt) =
@@ -12185,90 +12213,133 @@ impl ShardRaftGroup {
                                     })
                             })
                             .unwrap_or_else(|| "default".to_string());
-                        let mut qctx = self.db.default_query_ctx(None);
-                        if let Some(br) = auth_req
-                            .headers
-                            .get("x-trajectdb-branch")
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .or_else(|| {
-                                crate::server::routes::parse_query_param(&auth_req.query, "branch")
-                            })
-                            .or_else(|| {
-                                std::str::from_utf8(&auth_req.body)
-                                    .ok()
-                                    .and_then(|s| json::parse(s).ok())
-                                    .and_then(|v| {
-                                        v.get("branch")
-                                            .and_then(|x| x.as_str())
-                                            .map(str::to_string)
-                                    })
-                            })
-                        {
-                            qctx.branch = Some(br);
-                        }
-                        if let Some(mat) =
-                            crate::query::executor::materialize_builtin_insert_for_replication(
+                        if let Err(ref reason) = peers_materialized_insert_support {
+                            if crate::query::executor::builtin_insert_needs_leader_materialization(
                                 &self.db,
                                 &stmt,
                                 &active_db,
-                                verified.resolved_role.as_deref(),
-                                &qctx,
-                            )?
-                        {
-                            let mut env = BTreeMap::new();
-                            env.insert(
-                                "_tdb_raft_materialized_format".into(),
-                                JsonValue::String(fmt_tag.into()),
-                            );
-                            match mat {
-                                crate::query::executor::MaterializedBuiltinInsert::Spans {
-                                    spans,
-                                    branch,
-                                    effective_tenant,
-                                } => {
-                                    writes_spans = writes_spans || !spans.is_empty();
-                                    env.insert(
-                                        "_tdb_raft_materialized_spans".into(),
-                                        JsonValue::Array(
-                                            spans.iter().map(|s| s.to_internal_json()).collect(),
-                                        ),
-                                    );
-                                    if let Some(br) = branch {
+                            ) {
+                                return Err(DbError::ResourceExhausted(format!(
+                                    "shard {} built-in SQL INSERT requiring leader materialization is paused during a rolling upgrade: {reason}; retry after every replica runs this release",
+                                    self.shard_id
+                                )));
+                            }
+                        } else {
+                            let mut qctx = self.db.default_query_ctx(None);
+                            if let Some(br) = auth_req
+                                .headers
+                                .get("x-trajectdb-branch")
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    crate::server::routes::parse_query_param(
+                                        &auth_req.query,
+                                        "branch",
+                                    )
+                                })
+                                .or_else(|| {
+                                    std::str::from_utf8(&auth_req.body)
+                                        .ok()
+                                        .and_then(|s| json::parse(s).ok())
+                                        .and_then(|v| {
+                                            v.get("branch")
+                                                .and_then(|x| x.as_str())
+                                                .map(str::to_string)
+                                        })
+                                })
+                            {
+                                qctx.branch = Some(br);
+                            }
+                            if let Some(mat) =
+                                crate::query::executor::materialize_builtin_insert_for_replication(
+                                    &self.db,
+                                    &stmt,
+                                    &active_db,
+                                    verified.resolved_role.as_deref(),
+                                    &qctx,
+                                )?
+                            {
+                                let mut env = BTreeMap::new();
+                                env.insert(
+                                    "_tdb_raft_materialized_format".into(),
+                                    JsonValue::String(fmt_tag.into()),
+                                );
+                                match mat {
+                                    crate::query::executor::MaterializedBuiltinInsert::Spans {
+                                        mut spans,
+                                        branch,
+                                        effective_tenant,
+                                    } => {
+                                        // Enforce deterministic geo-residency AND leader-once PII
+                                        // redaction on materialized spans (matching `IngestSpanBatch`).
+                                        let propose_level = self
+                                            .runtime
+                                            .lock()
+                                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                                            .effective_apply_level();
+                                        geo_pre_checked_level = Some(propose_level);
+                                        {
+                                            let _level =
+                                                crate::cluster::apply_level::ApplyLevelScope::enter(
+                                                    propose_level,
+                                                );
+                                            self.db.enforce_geo_residency_for_spans(&spans)?;
+                                        }
+                                        if self.db.is_pii_redaction_enabled() {
+                                            for sp in &mut spans {
+                                                let _ = crate::model::pii::redact_span_pii(sp);
+                                            }
+                                        }
+                                        writes_spans = writes_spans || !spans.is_empty();
                                         env.insert(
-                                            "_tdb_raft_materialized_branch".into(),
-                                            JsonValue::String(br),
+                                            "_tdb_raft_materialized_spans".into(),
+                                            JsonValue::Array(
+                                                spans
+                                                    .iter()
+                                                    .map(|s| s.to_internal_json())
+                                                    .collect(),
+                                            ),
+                                        );
+                                        if let Some(br) = branch {
+                                            env.insert(
+                                                "_tdb_raft_materialized_branch".into(),
+                                                JsonValue::String(br),
+                                            );
+                                        }
+                                        env.insert(
+                                            "_tdb_raft_materialized_tenant".into(),
+                                            JsonValue::String(effective_tenant),
                                         );
                                     }
-                                    env.insert(
-                                        "_tdb_raft_materialized_tenant".into(),
-                                        JsonValue::String(effective_tenant),
-                                    );
+                                    crate::query::executor::MaterializedBuiltinInsert::Scores {
+                                        items,
+                                    } => {
+                                        let arr: Vec<JsonValue> = items
+                                            .into_iter()
+                                            .map(|(sc, is_del)| {
+                                                let mut m = BTreeMap::new();
+                                                m.insert("score".into(), sc.to_json());
+                                                m.insert(
+                                                    "is_deleted".into(),
+                                                    JsonValue::Bool(is_del),
+                                                );
+                                                JsonValue::Object(m)
+                                            })
+                                            .collect();
+                                        env.insert(
+                                            "_tdb_raft_materialized_scores".into(),
+                                            JsonValue::Array(arr),
+                                        );
+                                    }
                                 }
-                                crate::query::executor::MaterializedBuiltinInsert::Scores {
-                                    items,
-                                } => {
-                                    let arr: Vec<JsonValue> = items
-                                        .into_iter()
-                                        .map(|(sc, is_del)| {
-                                            let mut m = BTreeMap::new();
-                                            m.insert("score".into(), sc.to_json());
-                                            m.insert("is_deleted".into(), JsonValue::Bool(is_del));
-                                            JsonValue::Object(m)
-                                        })
-                                        .collect();
-                                    env.insert(
-                                        "_tdb_raft_materialized_scores".into(),
-                                        JsonValue::Array(arr),
-                                    );
-                                }
+                                materialized_builtin_insert_body = Some(
+                                    JsonValue::Object(env)
+                                        .to_canonical_string()
+                                        .into_bytes(),
+                                );
+                                materialized_builtin_insert_used = true;
                             }
-                            materialized_builtin_insert_body = Some(
-                                JsonValue::Object(env)
-                                    .to_canonical_string()
-                                    .into_bytes(),
-                            );
                         }
                     }
                 }
@@ -12375,7 +12446,8 @@ impl ShardRaftGroup {
                 if let Some(mat_body) = materialized_builtin_insert_body {
                     *body_b64 = crate::codec::base64::base64_encode(&mat_body);
                     if path == "/" {
-                        query.clear();
+                        // Preserve session_id / readonly / database params while stripping raw SQL `query=`.
+                        *query = crate::server::routes::strip_query_sql_param(query);
                     }
                 } else {
                     let ch_jsoneachrow_body = if method.eq_ignore_ascii_case("POST") && path == "/"
@@ -12542,6 +12614,19 @@ impl ShardRaftGroup {
             {
                 return Err(DbError::ResourceExhausted(format!(
                     "shard {} edge-sync pushes whose chunks have a user_id are paused during a rolling upgrade: {reason}; retry after every replica runs this release",
+                    self.shard_id
+                )));
+            }
+            // Re-check under the runtime lock that no peer downgraded / reported lacking
+            // `MATERIALIZED_BUILTIN_INSERT_CAPABILITY` before appending a materialized envelope.
+            if materialized_builtin_insert_used
+                && let Err(reason) = Self::check_no_known_peer_lacks_op_locked(
+                    &rt,
+                    MATERIALIZED_BUILTIN_INSERT_CAPABILITY,
+                )
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {} materialized built-in SQL INSERT paused during a rolling upgrade: {reason}; retry write",
                     self.shard_id
                 )));
             }
@@ -33054,6 +33139,88 @@ mod tests {
         );
         assert!(err.is_retryable());
         assert!(group.propose_cmd_local(upload("", 4), None).unwrap().is_ok());
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// While every peer advertises [`MATERIALIZED_BUILTIN_INSERT_CAPABILITY`], the leader
+    /// materializes built-in `INSERT INTO spans` (including volatile `now64()`) into a
+    /// `_tdb_raft_materialized_spans` envelope so every voter stores byte-identical rows.
+    /// While any peer lacks that capability during a rolling upgrade, the leader NEVER emits a
+    /// materialized envelope: volatile SQL is refused before proposal, and literal SQL falls back
+    /// to plain SQL replay.
+    #[test]
+    fn leader_gates_materialized_builtin_insert_on_peer_capability_during_rolling_upgrade() {
+        use crate::codec::base64::base64_decode;
+        let admin_token = "mat-insert-admin";
+        let (dir, db, group) = elected_leader_with_admin_key("mat_insert_gate", admin_token);
+        let tid = "55555555555555555555555555555555";
+        let volatile_sql = format!(
+            r#"{{"query":"INSERT INTO spans (trace_id, name, start_ns) VALUES ('{tid}', 'llm_v', toUnixTimestamp64Nano(now64()))"}}"#
+        );
+        let literal_sql = format!(
+            r#"{{"query":"INSERT INTO spans (trace_id, span_id, name, start_ns) VALUES ('{tid}', '6666666666666666', 'llm_lit', 1700000001000000000)"}}"#
+        );
+        let logged_body_str = |idx: u64| -> String {
+            let rt = group.runtime.lock().unwrap();
+            let entry = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == idx)
+                .expect("entry in leader log");
+            let MultiRaftCmd::ApplyLocalHttpWrite { body_b64, .. } =
+                MultiRaftCmd::from_bytes(&entry.command).unwrap()
+            else {
+                panic!("expected ApplyLocalHttpWrite");
+            };
+            String::from_utf8(base64_decode(&body_b64).unwrap()).unwrap()
+        };
+
+        // 1. All peers upgraded -> volatile SQL INSERT INTO spans is materialized on leader.
+        let (mat_idx, _, _) = group
+            .propose_cmd_local(admin_http_post(admin_token, "/api/v1/query", &volatile_sql), None)
+            .unwrap()
+            .unwrap();
+        let mat_logged = logged_body_str(mat_idx);
+        assert!(
+            mat_logged.contains("_tdb_raft_materialized_spans"),
+            "upgraded cluster must materialize built-in SQL INSERT: {mat_logged}"
+        );
+
+        // 2. Peer 3 answers as an older build lacking MATERIALIZED_BUILTIN_INSERT_CAPABILITY.
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let older: Vec<String> = MULTI_RAFT_SUPPORTED_OPS
+                .iter()
+                .filter(|op| **op != MATERIALIZED_BUILTIN_INSERT_CAPABILITY)
+                .map(|s| (*s).to_string())
+                .collect();
+            rt.peer_supported_ops.insert(3, older);
+        }
+
+        // Volatile / omitted-ID SQL must be paused retryably instead of emitting an unrecognized envelope.
+        let err = group
+            .propose_cmd_local(admin_http_post(admin_token, "/api/v1/query", &volatile_sql), None)
+            .unwrap_err();
+        assert!(
+            matches!(&err, DbError::ResourceExhausted(msg) if msg.contains("paused during a rolling upgrade")),
+            "volatile/omitted-ID SQL must be paused when a peer lacks materialized insert capability, got {err:?}"
+        );
+        assert!(err.is_retryable());
+
+        // Literal SQL falls back to plain SQL replay (no materialized envelope in log).
+        let (lit_idx, _, _) = group
+            .propose_cmd_local(admin_http_post(admin_token, "/api/v1/query", &literal_sql), None)
+            .unwrap()
+            .unwrap();
+        let lit_logged = logged_body_str(lit_idx);
+        assert!(
+            !lit_logged.contains("_tdb_raft_materialized_spans"),
+            "legacy follower must receive plain SQL, never a materialized envelope: {lit_logged}"
+        );
+
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
