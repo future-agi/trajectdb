@@ -39101,6 +39101,18 @@ fn execute_select_leaf_inner(
                     )?
                 } else if rls_applies_to_custom {
                     *redact_budget_errs = true;
+                    if !caller_is_admin
+                        && !rls_policies.is_empty()
+                        && !stmt.from_column_aliases.is_empty()
+                        && !schema.allow_extra_columns
+                        && stmt.from_column_aliases.len() != cols.len()
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "table alias specifies {} column alias(es) but table returned {} column(s)",
+                            stmt.from_column_aliases.len(),
+                            cols.len()
+                        )));
+                    }
                     let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
                         &rls_policies
                     } else {
@@ -118140,6 +118152,166 @@ mod tests {
                 .rows,
             vec![vec![JsonValue::String("x".into())]],
             "level-1 replicated DELETE using aliased custom-table RLS must match dev and delete 'acme'"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_table_fixed_schema_aliased_rls_filters_before_budget_and_matches_level1() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let dir = test_temp_dir("custom_table_fixed_schema_aliased_rls");
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+
+            db.query(
+                "CREATE TABLE ct_fixed_rls (tenant String, v String, payload String) \
+                 ENGINE = MergeTree ORDER BY tenant SETTINGS allow_extra_columns = 0",
+            )
+            .unwrap();
+            assert!(
+                !db.custom_tables()
+                    .describe_table("ct_fixed_rls")
+                    .unwrap()
+                    .allow_extra_columns,
+                "SETTINGS allow_extra_columns = 0 must produce a fixed-schema table"
+            );
+
+            let pad = "x".repeat(512);
+            let mut batch = Vec::with_capacity(1_002);
+            for i in 0..1_000i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("acme".into()));
+                row.insert("v".into(), JsonValue::String("other".into()));
+                row.insert("payload".into(), JsonValue::String(format!("h-{i:04}:{pad}")));
+                batch.push(row);
+            }
+            for i in 0..2i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("beta".into()));
+                row.insert("v".into(), JsonValue::String("acme".into()));
+                row.insert("payload".into(), JsonValue::String(format!("ok-{i}")));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("ct_fixed_rls", batch).unwrap();
+            db.custom_tables().flush_table("ct_fixed_rls").unwrap();
+
+            let allowed: std::collections::HashSet<String> = [
+                "ct_fixed_rls".to_string(),
+                "dst_fixed_rls".to_string(),
+            ]
+            .into_iter()
+            .collect();
+            db.create_role(crate::security::RoleDef {
+                role_name: "r_fixed_rls".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: allowed,
+                api_key: None,
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "p_fixed_rls_tenant".into(),
+                table_name: "ct_fixed_rls".into(),
+                role_name: "r_fixed_rls".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.query_as_role(
+                "CREATE TABLE dst_fixed_rls (k String) ENGINE = MergeTree ORDER BY k",
+                Some("r_fixed_rls"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO dst_fixed_rls VALUES ('acme'), ('other')",
+                Some("r_fixed_rls"),
+            )
+            .unwrap();
+        }
+
+        // Reopen with a tight 64 KiB budget: the 1,000 hidden rows (~650 KiB) exceed the budget,
+        // while the 2 visible aliased rows (~300 B) fit easily if filtered in-scan before charging.
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = 64 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let admin_err = db
+            .query("SELECT * FROM ct_fixed_rls")
+            .expect_err("admin full scan over 1,002 rows must exceed 64 KiB budget");
+        assert!(
+            matches!(admin_err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for admin scan, got {admin_err:?}"
+        );
+
+        // Direct query: fixed-schema aliased RLS runs `row_satisfies_rls_aliased` in-scan before
+        // memory reservation, returning the 2 visible rows without tripping the 64 KiB budget.
+        let direct = db
+            .query_as_role(
+                "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                Some("r_fixed_rls"),
+            )
+            .expect("fixed-schema aliased RLS must filter hidden rows before charging budget");
+        assert_eq!(direct.columns, vec!["z", "tenant", "payload"]);
+        assert_eq!(
+            direct.rows,
+            vec![
+                vec![
+                    JsonValue::String("beta".into()),
+                    JsonValue::String("acme".into()),
+                    JsonValue::String("ok-0".into()),
+                ],
+                vec![
+                    JsonValue::String("beta".into()),
+                    JsonValue::String("acme".into()),
+                    JsonValue::String("ok-1".into()),
+                ],
+            ]
+        );
+
+        // Alias-count mismatch on a fixed-schema table fails early with InvalidArgument rather
+        // than charging hidden rows and failing with ResourceExhausted.
+        let mismatch = db.query_as_role(
+            "SELECT * FROM ct_fixed_rls AS x(only_one)",
+            Some("r_fixed_rls"),
+        );
+        assert!(
+            matches!(mismatch, Err(DbError::InvalidArgument(_))),
+            "expected InvalidArgument for fixed-schema alias-count mismatch, got {mismatch:?}"
+        );
+
+        // Level-1 replicated apply produces the exact same visible aliased rows and DML result.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 782, || {
+            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            let l1 = db
+                .query_as_role(
+                    "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                    Some("r_fixed_rls"),
+                )
+                .unwrap();
+            assert_eq!(l1.columns, direct.columns);
+            assert_eq!(l1.rows, direct.rows);
+
+            db.query_as_role(
+                "DELETE FROM dst_fixed_rls WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_fixed_rls AS x(z, tenant, payload)) AS s)",
+                Some("r_fixed_rls"),
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT k FROM dst_fixed_rls ORDER BY k")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("other".into())]],
+            "level-1 replicated DELETE using fixed-schema aliased RLS must delete 'acme'"
         );
 
         drop(db);
