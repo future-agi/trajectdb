@@ -5210,29 +5210,54 @@ impl MaterializedViewCatalog {
     /// activates, so backups, flushes, stateless syncs, and engine-open WAL replay never emit
     /// `\0__tdb_v1:` markers).
     ///
-    /// When transitioning from `true` to `false` (deterministically at apply-level-2 adoption or
-    /// `non_finite_float_v1` activation on every replica), reconciles any in-memory
-    /// `legacy_canonical_def` definitions and `legacy_canonical_groups` states to their canonical
-    /// on-disk (`0.0`) values and clears both markers so un-restarted replicas, restarted replicas,
-    /// and snapshot installers converge identically on all subsequent level-2 writes.
+    /// Whenever `canonical` is `false` (including the deterministic transition at apply-level-2
+    /// adoption or `non_finite_float_v1` activation on every replica, and any recovery re-sync),
+    /// reconciles any in-memory `legacy_canonical_def` definitions (both `where_filter` and every
+    /// aggregate `*If` condition via canonical JSON round-trip) and `legacy_canonical_groups`
+    /// states to their canonical on-disk (`0.0`) values and clears both markers so un-restarted
+    /// replicas, restarted replicas, and snapshot installers converge identically on all
+    /// subsequent level-2 writes.
     pub fn set_canonical_non_finite_encoding(&self, canonical: bool) {
-        let prev = self
-            .canonical_non_finite_state
-            .swap(canonical, AtomicOrdering::AcqRel);
-        if prev && !canonical {
+        self.canonical_non_finite_state
+            .store(canonical, AtomicOrdering::Release);
+        if !canonical {
             self.reconcile_legacy_canonical_views_for_upgrade();
         }
     }
 
     fn reconcile_legacy_canonical_views_for_upgrade(&self) {
+        let needs_reconcile = self
+            .mvs
+            .read()
+            .map(|guard| {
+                guard
+                    .views
+                    .values()
+                    .any(|mv| mv.legacy_canonical_def || !mv.legacy_canonical_groups.is_empty())
+            })
+            .unwrap_or(false);
+        if !needs_reconcile {
+            return;
+        }
         let Ok(mut guard) = self.mvs.write() else {
             return;
         };
         let mut changed_def = false;
         for mv in guard.views.values_mut() {
             if mv.legacy_canonical_def {
-                if let Some(ref mut filter) = mv.def.where_filter {
-                    canonicalize_mv_filter_non_finite_in_place(filter);
+                if let Ok(canonical_def) =
+                    MaterializedViewDef::from_json(&mv.def_to_catalog_json())
+                {
+                    mv.def = canonical_def;
+                } else {
+                    if let Some(ref mut filter) = mv.def.where_filter {
+                        canonicalize_mv_filter_non_finite_in_place(filter);
+                    }
+                    for agg in &mut mv.def.aggregates {
+                        if let Some(ref mut cond) = agg.condition {
+                            canonicalize_mv_filter_non_finite_in_place(cond);
+                        }
+                    }
                 }
                 mv.legacy_canonical_def = false;
                 changed_def = true;

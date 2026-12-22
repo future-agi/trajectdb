@@ -24,6 +24,8 @@ mod e2e_non_finite_float_preservation;
 mod e2e_object_store_timed_publisher;
 #[path = "e2e_optimize_spans_under_lww_updates.rs"]
 mod e2e_optimize_spans_under_lww_updates;
+#[path = "e2e_relational_wal_row_delta.rs"]
+mod e2e_relational_wal_row_delta;
 #[path = "e2e_remote_ctseg_mount_round_trips.rs"]
 mod e2e_remote_ctseg_mount_round_trips;
 #[path = "e2e_remote_ctseg_refresh_parallel.rs"]

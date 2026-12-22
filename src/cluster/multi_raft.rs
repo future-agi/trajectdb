@@ -6336,7 +6336,7 @@ fn is_idempotent_ddl_replay_applied_stmt(
             matches!(err, DbError::NotFound(_))
                 && db.custom_tables().sql_table_name(&name).is_none()
                 && db.inner.read().is_ok_and(|guard| {
-                    matches!(guard.eval_lsm.get_user_table(&name.to_ascii_lowercase()), Ok(None))
+                    matches!(guard.eval_lsm.user_table_exists(&name.to_ascii_lowercase()), Ok(false))
                 })
         }
         Statement::DropDictionary { name, .. } => {
@@ -6706,7 +6706,7 @@ impl Drop for ShardRaftGroup {
 /// `ShardRaftGroup::open` attaches), based strictly on its persisted `apply_level.state` and
 /// `features.state`.
 ///
-/// Standalone opens do not call this and leave `DbConfig::canonical_mv_non_finite_on_open = false`.
+/// Standalone opens do not call this and use `TrajectDb::open` (canonical mode `false`).
 pub fn shard_requires_canonical_mv_non_finite_on_open(
     data_dir: &Path,
     shard_id: u32,
@@ -11486,7 +11486,7 @@ impl ShardRaftGroup {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             Ok(guard.eval_lsm.get_materialized_view(&low)?.is_some()
-                || guard.eval_lsm.get_user_table(&low)?.is_some())
+                || guard.eval_lsm.user_table_exists(&low)?)
         };
 
         match stmt {
@@ -43556,12 +43556,14 @@ mod tests {
         commit_through(&leader, noop_idx);
         assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
 
-        // 1. At apply level 1 (before level-2 adoption): create an MV with `WHERE latency_ms > 1e400`
-        // AND overflow a `SumState` (`1e308 + 1e308 = +inf`) on group `'g'`.
+        // 1. At apply level 1 (before level-2 adoption): create an MV with BOTH `WHERE latency_ms > 1e400`
+        // AND an aggregate `*If` condition `countIfState(latency_ms > 1e400)`, plus overflow a
+        // `SumState` (`1e308 + 1e308 = +inf`) on group `'g'`.
         let mut l1_last = noop_idx;
         for sql in [
             "CREATE MATERIALIZED VIEW mv_l1_def ENGINE = AggregatingMergeTree() ORDER BY model \
-             AS SELECT model, countState() AS c FROM spans WHERE latency_ms > 1e400 GROUP BY model",
+             AS SELECT model, countState() AS c, countIfState(latency_ms > 1e400) AS cif \
+             FROM spans WHERE latency_ms > 1e400 GROUP BY model",
             "CREATE TABLE ct_l1_up (id UInt64, grp String, v Float64) ENGINE = MergeTree ORDER BY id",
             "CREATE MATERIALIZED VIEW mv_l1_sum ENGINE = AggregatingMergeTree() ORDER BY grp \
              AS SELECT grp, sumState(v) AS s FROM ct_l1_up GROUP BY grp",
@@ -43625,12 +43627,14 @@ mod tests {
         commit_through(&leader, adopt_idx);
         assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
 
-        // Also create a brand-new level-2 MV (`mv_l2_def`) and a brand-new level-2 overflow group
-        // (`'h'`) to prove post-adoption level-2 non-finite values DO preserve `+inf`.
+        // Also create a brand-new level-2 MV (`mv_l2_def`, including a `*If` condition) and a
+        // brand-new level-2 overflow group (`'h'`) to prove post-adoption level-2 non-finite
+        // values DO preserve `+inf`.
         let mut l2_last = adopt_idx;
         for sql in [
             "CREATE MATERIALIZED VIEW mv_l2_def ENGINE = AggregatingMergeTree() ORDER BY model \
-             AS SELECT model, countState() AS c FROM spans WHERE latency_ms > 1e400 GROUP BY model",
+             AS SELECT model, countState() AS c, countIfState(latency_ms > 1e400) AS cif \
+             FROM spans WHERE latency_ms > 1e400 GROUP BY model",
             "INSERT INTO ct_l1_up VALUES (3, 'h', 1e308), (4, 'h', 1e308)",
         ] {
             let (idx, _, _) = leader
@@ -43721,6 +43725,19 @@ mod tests {
                 }
                 other => panic!("{label}: unexpected mv_l1_def filter {other:?}"),
             }
+            let l1_cif = l1_def
+                .aggregates
+                .iter()
+                .find(|a| a.alias == "cif")
+                .expect("mv_l1_def cif aggregate");
+            assert!(
+                matches!(
+                    l1_cif.condition.as_ref(),
+                    Some(MvFilter::GreaterThan { field, value }) if field == "latency_ms" && *value == 0.0
+                ),
+                "{label}: level-1 MV *If condition must reconcile/export canonically as 0.0, got {:?}",
+                l1_cif.condition
+            );
             let g_sum = db
                 .query("SELECT grp, sumMerge(s) FROM mv_l1_sum WHERE grp = 'g' GROUP BY grp")
                 .unwrap();
@@ -43729,7 +43746,8 @@ mod tests {
                 Some(0.0),
                 "{label}: level-1 overflowed group 'g' must match restarted replicas (0.0)"
             );
-            // Post-adoption level-2 MV def and group `'h'` MUST preserve `+inf` losslessly.
+            // Post-adoption level-2 MV def (WHERE + *If condition) and group `'h'` MUST preserve
+            // `+inf` losslessly.
             let l2_def = db.mv_catalog().get_mv("mv_l2_def").unwrap().unwrap();
             match l2_def.where_filter.as_ref() {
                 Some(MvFilter::GreaterThan { field, value }) => {
@@ -43741,6 +43759,20 @@ mod tests {
                 }
                 other => panic!("{label}: unexpected mv_l2_def filter {other:?}"),
             }
+            let l2_cif = l2_def
+                .aggregates
+                .iter()
+                .find(|a| a.alias == "cif")
+                .expect("mv_l2_def cif aggregate");
+            assert!(
+                matches!(
+                    l2_cif.condition.as_ref(),
+                    Some(MvFilter::GreaterThan { field, value })
+                        if field == "latency_ms" && value.is_infinite() && value.is_sign_positive()
+                ),
+                "{label}: level-2 MV *If condition must preserve +inf, got {:?}",
+                l2_cif.condition
+            );
             let h_sum = db
                 .query("SELECT grp, sumMerge(s) FROM mv_l1_sum WHERE grp = 'h' GROUP BY grp")
                 .unwrap();
@@ -43936,6 +43968,19 @@ mod tests {
                 ),
                 "{lbl}: mv_l1_def must remain 0.0"
             );
+            let l1_cif = l1_def
+                .aggregates
+                .iter()
+                .find(|a| a.alias == "cif")
+                .expect("mv_l1_def cif");
+            assert!(
+                matches!(
+                    l1_cif.condition.as_ref(),
+                    Some(MvFilter::GreaterThan { field, value }) if field == "latency_ms" && *value == 0.0
+                ),
+                "{lbl}: mv_l1_def *If condition must remain 0.0 after restart, got {:?}",
+                l1_cif.condition
+            );
             let l2_def = db.mv_catalog().get_mv("mv_l2_def").unwrap().unwrap();
             assert!(
                 matches!(
@@ -43944,6 +43989,20 @@ mod tests {
                         if field == "latency_ms" && value.is_infinite() && value.is_sign_positive()
                 ),
                 "{lbl}: mv_l2_def must preserve +inf"
+            );
+            let l2_cif = l2_def
+                .aggregates
+                .iter()
+                .find(|a| a.alias == "cif")
+                .expect("mv_l2_def cif");
+            assert!(
+                matches!(
+                    l2_cif.condition.as_ref(),
+                    Some(MvFilter::GreaterThan { field, value })
+                        if field == "latency_ms" && value.is_infinite() && value.is_sign_positive()
+                ),
+                "{lbl}: mv_l2_def *If condition must preserve +inf after restart, got {:?}",
+                l2_cif.condition
             );
             drop(db);
         }
@@ -51955,6 +52014,106 @@ mod routed_replication_tests {
         );
         stop_pre_a.store(true, Ordering::Release);
         stop_pre_b.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn snapshot_install_does_not_fire_alerts_for_empty_column_rls_spans() -> Result<()> {
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
+        };
+
+        let mk_rule = |name: &str, tenant: &str| {
+            AlertRule::new(
+                name,
+                tenant,
+                "latency_ms",
+                AlertCondition::CusumDrift {
+                    target_mean: 10.0,
+                    slack_k: 0.0,
+                    threshold_h: 5.0,
+                    reset_on_fire: false,
+                },
+                AlertSeverity::Warning,
+                0,
+                AlertSinkConfig::SseBroadcast,
+            )
+        };
+
+        for streamed in [false, true] {
+            let dir = temp_dir(if streamed {
+                "snap_stream_no_alert"
+            } else {
+                "snap_single_no_alert"
+            });
+            let tid = TraceId::new_random();
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "snap_stored_row".into(),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            // Stored snapshot rows have no persisted __trajectdb_rls_scope and no transient override.
+            let span_json = sp.to_internal_json().to_canonical_string();
+
+            let tag = if streamed {
+                SNAPSHOT_STREAM_CHUNK_TAG
+            } else {
+                SNAPSHOT_FORMAT_TAG
+            };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[{span_json}]}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 2,
+                data,
+            };
+
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y")] {
+                db.streaming_alerts
+                    .create_rule(mk_rule(rname, tenant), true)?;
+            }
+            let cfg = ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                Arc::clone(&db),
+            );
+            let follower = ShardRaftGroup::open(cfg)?;
+            let resp = follower.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(
+                resp.success,
+                "streamed={streamed}: snapshot install must succeed"
+            );
+
+            let stored = db.get_trace_spans(&tid)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].rls_tenant_scope(), None);
+            assert!(
+                db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+                "streamed={streamed}: snapshot install must not fire tenant B alerts"
+            );
+            assert!(
+                db.streaming_alerts.alert_history(Some("Y"), 0, 10).is_empty(),
+                "streamed={streamed}: snapshot install must not fire tenant Y alerts"
+            );
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
     }
 
     #[test]
