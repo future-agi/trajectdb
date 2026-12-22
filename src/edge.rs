@@ -4629,7 +4629,7 @@ impl TrajectEdgeDb {
                         Some(agg_item)
                     } else {
                         return Err(qparse(
-                            "ORDER BY in grouped or aggregate query must reference a selected column, alias, GROUP BY column, or aggregate",
+                            "ORDER BY must reference a selected column, GROUP BY column, or aggregate",
                         ));
                     }
                 } else {
@@ -12607,13 +12607,18 @@ enum SqlAgg {
 }
 
 fn parse_sql_agg(name: &str) -> Option<SqlAgg> {
-    match name.to_ascii_uppercase().as_str() {
-        "COUNT" => Some(SqlAgg::Count),
-        "SUM" => Some(SqlAgg::Sum),
-        "AVG" => Some(SqlAgg::Avg),
-        "MIN" => Some(SqlAgg::Min),
-        "MAX" => Some(SqlAgg::Max),
-        _ => None,
+    if name.eq_ignore_ascii_case("COUNT") {
+        Some(SqlAgg::Count)
+    } else if name.eq_ignore_ascii_case("SUM") {
+        Some(SqlAgg::Sum)
+    } else if name.eq_ignore_ascii_case("AVG") {
+        Some(SqlAgg::Avg)
+    } else if name.eq_ignore_ascii_case("MIN") {
+        Some(SqlAgg::Min)
+    } else if name.eq_ignore_ascii_case("MAX") {
+        Some(SqlAgg::Max)
+    } else {
+        None
     }
 }
 

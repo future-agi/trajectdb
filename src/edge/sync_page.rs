@@ -4,12 +4,10 @@ use super::*;
 
 // Leave room for the JSON envelope and worst-case LZ4 overhead in a 32 MiB
 // WAL frame. Track raw chunk bytes separately from serialized wire bytes, and
-// bound per-page section counts and materialized payload/turn budgets to match
+// bound per-page section counts and span/memory materialized budgets to match
 // server ingest limits.
 const PAGE_BYTES: usize = MAX_EDGE_WAL_FRAME_BYTES * 3 / 4;
 const PAGE_MAX_CHUNKS: usize = 4_096;
-const PAGE_MAX_BLOBS: usize = 16_384;
-const PAGE_MAX_MERKLE_NODES: usize = 40_000;
 const PAGE_MAX_SPANS: usize = 10_000;
 const PAGE_MAX_MEMORIES: usize = 4_096;
 const PAGE_MAX_CHUNK_RAW_BYTES: usize = MAX_EDGE_WAL_FRAME_BYTES;
@@ -45,35 +43,29 @@ impl Page {
     // The caller stops at the first item that won't fit, before considering
     // anything that might depend on it. The cursor never counts receiver rows.
     #[inline(never)]
-    fn accepts(&mut self, wire: usize, raw: usize) -> bool {
-        self.accepts_budgeted(wire, raw, 0, 0, 0, usize::MAX)
-    }
-
-    #[inline(never)]
-    fn accepts_budgeted(
+    fn accepts(
         &mut self,
         wire: usize,
         raw: usize,
         mat_bytes: usize,
         mat_turns: usize,
-        section_count: usize,
-        section_cap: usize,
+        cap_hit: bool,
     ) -> bool {
         if self.consumed < self.skip {
             self.consumed += 1;
             return false;
         }
-        let first_on_page = self.consumed == self.skip;
-        let exceeds_hard = self.wire.saturating_add(wire) > PAGE_BYTES
+        let first = self.consumed == self.skip;
+        if self.wire.saturating_add(wire) > PAGE_BYTES
             || self.raw.saturating_add(raw) > PAGE_MAX_CHUNK_RAW_BYTES
             || self.consumed - self.skip >= MAX_SYNC_DELTA_ITEMS
-            || section_count >= section_cap;
-        let exceeds_soft = !first_on_page
-            && (self.mat_bytes.saturating_add(mat_bytes) > PAGE_MATERIALIZED_BYTES
-                || self.mat_turns.saturating_add(mat_turns) > PAGE_MATERIALIZED_TURNS);
-        if exceeds_hard || exceeds_soft {
+            || cap_hit
+            || (!first
+                && (self.mat_bytes.saturating_add(mat_bytes) > PAGE_MATERIALIZED_BYTES
+                    || self.mat_turns.saturating_add(mat_turns) > PAGE_MATERIALIZED_TURNS))
+        {
             self.delta.has_more = true;
-            if !first_on_page {
+            if !first {
                 self.delta.next_cursor = Some(self.consumed);
             }
             return false;
@@ -341,17 +333,29 @@ impl TrajectEdgeDb {
         heapsort_ord(&mut blobs);
         refill_hash_set(&mut known_set, &remote.edge_hashes);
 
+        // Precompute parent-first cumulative chain bytes in `pos_map` (reusing the existing
+        // `HashMap<[u8; 32], usize>` with zero extra container instantiations in WASM).
+        for &(hash, node) in &nodes {
+            let p_bytes = node
+                .parent
+                .and_then(|p| pos_map.get(&p).copied())
+                .unwrap_or(0);
+            let total = p_bytes
+                .saturating_add(self.strings.resolve(node.role_id).len())
+                .saturating_add(node.raw_len as usize)
+                .saturating_add(128);
+            pos_map.insert(hash, total);
+        }
+
         'emit: {
             for &hash in &chunk_keys {
                 let chunk = &self.chunks.chunks[hash];
-                let count = page.delta.chunks.len();
-                if page.accepts_budgeted(
+                if page.accepts(
                     160 + 4 * chunk.compressed.len().div_ceil(3),
                     chunk.raw_len as usize,
                     0,
                     0,
-                    count,
-                    PAGE_MAX_CHUNKS,
+                    page.delta.chunks.len() >= PAGE_MAX_CHUNKS,
                 ) {
                     page.delta.chunks.push(EdgeSyncChunk {
                         hash: hex_encode(hash),
@@ -369,9 +373,7 @@ impl TrajectEdgeDb {
                 } else {
                     192 + 67 * blob.chunk_hashes.len()
                 };
-                let raw_mat = blob.raw_len.min(usize::MAX as u64) as usize;
-                let count = page.delta.blobs.len();
-                if page.accepts_budgeted(cost, 0, raw_mat, 0, count, PAGE_MAX_BLOBS) {
+                if page.accepts(cost, 0, 0, 0, false) {
                     let mut chunk_hashes = Vec::with_capacity(blob.chunk_hashes.len());
                     for h in &blob.chunk_hashes {
                         chunk_hashes.push(hex_encode(h));
@@ -387,16 +389,7 @@ impl TrajectEdgeDb {
             }
             for (hash, node) in nodes {
                 let role = self.strings.resolve(node.role_id);
-                let node_mat = (node.raw_len as usize).saturating_add(role.len());
-                let count = page.delta.merkle_nodes.len();
-                if page.accepts_budgeted(
-                    448 + escaped(role),
-                    0,
-                    node_mat,
-                    0,
-                    count,
-                    PAGE_MAX_MERKLE_NODES,
-                ) {
+                if page.accepts(448 + escaped(role), 0, 0, 0, false) {
                     page.delta.merkle_nodes.push(self.node_to_sync(hash, node));
                 } else if page.delta.has_more {
                     break 'emit;
@@ -431,13 +424,21 @@ impl TrajectEdgeDb {
                 let (mat_turns, prompt_bytes) = match s.prompt_head_hash {
                     Some(head) => (
                         self.merkle_nodes.get(&head).map_or(0, |n| n.depth as usize),
-                        self.prompt_chain_bytes(head, &mut pos_map),
+                        pos_map
+                            .get(&head)
+                            .copied()
+                            .unwrap_or_else(|| self.blob_raw_len(head)),
                     ),
                     None => (0, 0),
                 };
                 mat_bytes = mat_bytes.saturating_add(prompt_bytes);
-                let count = page.delta.spans.len();
-                if page.accepts_budgeted(wire, 0, mat_bytes, mat_turns, count, PAGE_MAX_SPANS) {
+                if page.accepts(
+                    wire,
+                    0,
+                    mat_bytes,
+                    mat_turns,
+                    page.delta.spans.len() >= PAGE_MAX_SPANS,
+                ) {
                     page.delta.spans.push(self.span_to_sync(s));
                 } else if page.delta.has_more {
                     break 'emit;
@@ -452,8 +453,13 @@ impl TrajectEdgeDb {
                 let wire =
                     512 + escaped(id) + escaped(self.strings.resolve(mem.user_id_str)) + 72 * dim;
                 let mat_bytes = self.blob_raw_len(mem.content_blob);
-                let count = page.delta.memories.len();
-                if page.accepts_budgeted(wire, 0, mat_bytes, 0, count, PAGE_MAX_MEMORIES) {
+                if page.accepts(
+                    wire,
+                    0,
+                    mat_bytes,
+                    0,
+                    page.delta.memories.len() >= PAGE_MAX_MEMORIES,
+                ) {
                     page.delta.memories.push(self.memory_to_sync(mem));
                 } else if page.delta.has_more {
                     break 'emit;
@@ -470,6 +476,9 @@ impl TrajectEdgeDb {
                 if page.accepts(
                     80 + escaped(&edge.from_id) + escaped(relation) + escaped(&edge.to_id),
                     0,
+                    0,
+                    0,
+                    false,
                 ) {
                     page.delta.memory_edges.push(EdgeMemoryEdge {
                         from_id: edge.from_id.clone(),
@@ -486,49 +495,12 @@ impl TrajectEdgeDb {
 
     #[inline(never)]
     fn blob_raw_len(&self, h: [u8; 32]) -> usize {
-        if let Some(b) = self.chunks.blobs.get(&h) {
-            b.raw_len.min(usize::MAX as u64) as usize
-        } else if let Some(c) = self.chunks.chunks.get(&h) {
-            c.raw_len as usize
-        } else {
-            0
-        }
-    }
-
-    #[inline(never)]
-    fn prompt_chain_bytes(&self, head: [u8; 32], cache: &mut HashMap<[u8; 32], usize>) -> usize {
-        if let Some(&bytes) = cache.get(&head) {
-            return bytes;
-        }
-        if !self.merkle_nodes.contains_key(&head) {
-            return self.blob_raw_len(head);
-        }
-        let mut stack: Vec<[u8; 32]> = Vec::new();
-        let mut cur = Some(head);
-        let mut acc = 0usize;
-        while let Some(h) = cur {
-            if let Some(&cached) = cache.get(&h) {
-                acc = cached;
-                break;
-            }
-            let Some(node) = self.merkle_nodes.get(&h) else {
-                break;
-            };
-            if stack.len() >= MAX_SYNC_DELTA_ITEMS {
-                break;
-            }
-            stack.push(h);
-            cur = node.parent;
-        }
-        while let Some(h) = stack.pop() {
-            let node = &self.merkle_nodes[&h];
-            acc = acc
-                .saturating_add(self.strings.resolve(node.role_id).len())
-                .saturating_add(node.raw_len as usize)
-                .saturating_add(128);
-            cache.insert(h, acc);
-        }
-        acc
+        self.chunks
+            .blobs
+            .get(&h)
+            .map(|b| b.raw_len.min(usize::MAX as u64) as usize)
+            .or_else(|| self.chunks.chunks.get(&h).map(|c| c.raw_len as usize))
+            .unwrap_or(0)
     }
 
     #[inline(never)]
