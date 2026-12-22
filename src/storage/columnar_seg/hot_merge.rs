@@ -28,11 +28,8 @@ pub(crate) struct HotMergeOutput {
 }
 
 struct MergedRow {
-    ver: u64,
-    deleted: bool,
-    rank: usize,
+    merger: crate::model::span::SpanLwwMerger,
     source: (u64, u32),
-    span: Span,
 }
 
 impl Drop for HotMergeOutput {
@@ -242,28 +239,29 @@ impl HotMergePlan {
                     let del = sp.is_lww_deleted();
                     let rank = next_rank;
                     next_rank += 1;
-                    let candidate = MergedRow {
-                        ver,
-                        deleted: del,
-                        rank,
-                        source: (seg_id, row_u32),
-                        span: sp,
-                    };
+                    let src = (seg_id, row_u32);
                     match merged.entry(key) {
                         std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(candidate);
+                            v.insert(MergedRow {
+                                merger: crate::model::span::SpanLwwMerger::new(
+                                    ver,
+                                    del,
+                                    rank as u128,
+                                    sp,
+                                ),
+                                source: src,
+                            });
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let cur = o.get();
-                            if lww_winner_replaces(cur.ver, cur.deleted, cur.rank, ver, del, rank) {
-                                let replaced = o.insert(candidate);
-                                output.superseded_refs.extend(
-                                    crate::storage::merkle_dag::span_merkle_refs(&replaced.span),
-                                );
-                            } else {
-                                output.superseded_refs.extend(
-                                    crate::storage::merkle_dag::span_merkle_refs(&candidate.span),
-                                );
+                            let cur = o.get_mut();
+                            if cur.merger.push_tracking_refs(
+                                ver,
+                                del,
+                                rank as u128,
+                                sp,
+                                &mut output.superseded_refs,
+                            ) {
+                                cur.source = src;
                             }
                         }
                     }
@@ -275,17 +273,17 @@ impl HotMergePlan {
             }
             let mut entries: Vec<(Span, (u64, u32))> = Vec::with_capacity(merged.len());
             for row in merged.into_values() {
-                if row.deleted {
-                    output.superseded_refs.extend(
-                        crate::storage::merkle_dag::span_merkle_refs(&row.span),
-                    );
+                let (_, del, _, sp) = row
+                    .merger
+                    .finalize_with_superseded_refs(&mut output.superseded_refs);
+                if del {
                     if retain_tombstones {
-                        entries.push((row.span.compact_tombstone_copy(), row.source));
+                        entries.push((sp.compact_tombstone_copy(), row.source));
                     } else {
                         output.dropped_tombstones += 1;
                     }
                 } else {
-                    entries.push((row.span, row.source));
+                    entries.push((sp, row.source));
                 }
             }
             if entries.is_empty() {

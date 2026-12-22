@@ -24,7 +24,7 @@ use crate::codec::json::JsonValue;
 use crate::engine::{span_is_deleted, span_lww_version, ATTR_CDC_JSON_PREFIX, ATTR_CDC_STR_PREFIX};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::{
-    lww_winner_replaces, Span, SpanLwwKey, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID,
+    Span, SpanLwwKey, SpanLwwMerger, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID,
     ATTR_RAW_TRACE_ID,
 };
 
@@ -1130,8 +1130,7 @@ impl StripedSpanMemTable {
         if !has_lww {
             return all;
         }
-        let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, Arc<Span>)> =
-            HashMap::with_capacity(all.len());
+        let mut winners: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::with_capacity(all.len());
         let mut zero_id_spans: Vec<Arc<Span>> = Vec::new();
         for (rank, sp) in all.into_iter().enumerate() {
             let ver = span_lww_version(&sp);
@@ -1143,21 +1142,25 @@ impl StripedSpanMemTable {
                 continue;
             }
             let key = sp.lww_key();
-            match winners.get(&key) {
-                Some(&(ex_ver, ex_del, ex_rank, _)) => {
-                    if lww_winner_replaces(ex_ver, ex_del, ex_rank, ver, del, rank) {
-                        winners.insert(key, (ver, del, rank, sp));
-                    }
+            match winners.get_mut(&key) {
+                Some(merger) => {
+                    merger.push(ver, del, rank as u128, (*sp).clone());
                 }
                 None => {
-                    winners.insert(key, (ver, del, rank, sp));
+                    winners.insert(key, SpanLwwMerger::new(ver, del, rank as u128, (*sp).clone()));
                 }
             }
         }
-        let mut live: Vec<(usize, Arc<Span>)> = winners
+        let mut live: Vec<(u128, Arc<Span>)> = winners
             .into_values()
-            .filter(|(_, del, _, _)| !*del)
-            .map(|(_, _, rank, sp)| (rank, sp))
+            .filter_map(|merger| {
+                let (_, del, rank, sp) = merger.finalize();
+                if del {
+                    None
+                } else {
+                    Some((rank, Arc::new(sp)))
+                }
+            })
             .collect();
         live.sort_unstable_by_key(|(rank, _)| *rank);
         let mut out: Vec<Arc<Span>> = live.into_iter().map(|(_, sp)| sp).collect();

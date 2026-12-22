@@ -23,7 +23,7 @@ use crate::crypto::crc32c::crc32c;
 use crate::error::{DbError, Result};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::{
-    lww_winner_replaces, Span, SpanIdentity, SpanKind, SpanLwwKey, SpanStatus, OTLP_USER_ID_KEYS,
+    Span, SpanIdentity, SpanKind, SpanLwwKey, SpanLwwMerger, SpanStatus, OTLP_USER_ID_KEYS,
 };
 use crate::storage::attr_store::{
     DecodedAttrColumn, ShreddedAttrBlock, DEFAULT_MAX_DYNAMIC_PATHS,
@@ -9318,7 +9318,7 @@ impl ColumnarStore {
                     .collect();
                 ordered_seg_rids.sort_by_key(|&(sid, _, _)| sid);
 
-                let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+                let mut merged: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
                 let mut rank = 0usize;
                 for &(_, seg_idx, ref rids) in &ordered_seg_rids {
                     let seg = &self.segments[seg_idx];
@@ -9330,23 +9330,17 @@ impl ColumnarStore {
                             let v = sp.lww_version();
                             let del = sp.is_lww_deleted();
                             match merged.get_mut(&k) {
-                                Some((ev, edel, erank, esp)) => {
-                                    if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
-                                        let replaced = std::mem::replace(esp, sp);
-                                        superseded_refs.extend(
-                                            crate::storage::merkle_dag::span_merkle_refs(&replaced),
-                                        );
-                                        *ev = v;
-                                        *edel = del;
-                                        *erank = rank;
-                                    } else {
-                                        superseded_refs.extend(
-                                            crate::storage::merkle_dag::span_merkle_refs(&sp),
-                                        );
-                                    }
+                                Some(merger) => {
+                                    merger.push_tracking_refs(
+                                        v,
+                                        del,
+                                        rank as u128,
+                                        sp,
+                                        &mut superseded_refs,
+                                    );
                                 }
                                 None => {
-                                    merged.insert(k, (v, del, rank, sp));
+                                    merged.insert(k, SpanLwwMerger::new(v, del, rank as u128, sp));
                                 }
                             }
                         }
@@ -9368,11 +9362,10 @@ impl ColumnarStore {
                 }
                 let mut spans: Vec<Span> = merged
                     .into_values()
-                    .filter_map(|(_, del, _, sp)| {
+                    .filter_map(|merger| {
+                        let (_, del, _, sp) =
+                            merger.finalize_with_superseded_refs(&mut superseded_refs);
                         if del {
-                            superseded_refs.extend(
-                                crate::storage::merkle_dag::span_merkle_refs(&sp),
-                            );
                             if retain_tombstones {
                                 Some(sp.compact_tombstone_copy())
                             } else {

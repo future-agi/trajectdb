@@ -12147,9 +12147,136 @@ impl ShardRaftGroup {
                 if pre_check_http_write_kms_ddl(&auth_req, kms_level)? {
                     pre_check_apply_level = Some(kms_level);
                 }
-                // A replayed SQL request runs on every replica; refuse volatile functions here
-                // exactly as the `ExecuteDdl` arm does (TRA-290).
+                let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
+                    && (path == "/api/v1/query" || path == "/")
+                {
+                    let maybe_sql: Option<(String, crate::query::lexer::SqlDialect, &str)> =
+                        if path == "/api/v1/query" {
+                            replicated_query_body_sql(&auth_req)
+                                .map(|(s, d)| (s, d, "sql_json"))
+                        } else {
+                            replicated_http_write_sql(path, query, &auth_req.body).map(|s| {
+                                (s, crate::query::lexer::SqlDialect::ClickHouse, "ch_text")
+                            })
+                        };
+                    if let Some((sql_str, dialect, fmt_tag)) = maybe_sql
+                        && let Ok(stmt) =
+                            crate::query::parser::parse_query_with_dialect(&sql_str, dialect)
+                        && matches!(stmt, crate::query::ast::Statement::InsertInto { .. })
+                    {
+                        let active_db = auth_req
+                            .headers
+                            .get("x-clickhouse-database")
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                crate::server::routes::parse_query_param(&auth_req.query, "database")
+                            })
+                            .or_else(|| {
+                                std::str::from_utf8(&auth_req.body)
+                                    .ok()
+                                    .and_then(|s| json::parse(s).ok())
+                                    .and_then(|v| {
+                                        v.get("database")
+                                            .and_then(|x| x.as_str())
+                                            .map(str::to_string)
+                                    })
+                            })
+                            .unwrap_or_else(|| "default".to_string());
+                        let mut qctx = self.db.default_query_ctx(None);
+                        if let Some(br) = auth_req
+                            .headers
+                            .get("x-trajectdb-branch")
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                crate::server::routes::parse_query_param(&auth_req.query, "branch")
+                            })
+                            .or_else(|| {
+                                std::str::from_utf8(&auth_req.body)
+                                    .ok()
+                                    .and_then(|s| json::parse(s).ok())
+                                    .and_then(|v| {
+                                        v.get("branch")
+                                            .and_then(|x| x.as_str())
+                                            .map(str::to_string)
+                                    })
+                            })
+                        {
+                            qctx.branch = Some(br);
+                        }
+                        if let Some(mat) =
+                            crate::query::executor::materialize_builtin_insert_for_replication(
+                                &self.db,
+                                &stmt,
+                                &active_db,
+                                verified.resolved_role.as_deref(),
+                                &qctx,
+                            )?
+                        {
+                            let mut env = BTreeMap::new();
+                            env.insert(
+                                "_tdb_raft_materialized_format".into(),
+                                JsonValue::String(fmt_tag.into()),
+                            );
+                            match mat {
+                                crate::query::executor::MaterializedBuiltinInsert::Spans {
+                                    spans,
+                                    branch,
+                                    effective_tenant,
+                                } => {
+                                    writes_spans = writes_spans || !spans.is_empty();
+                                    env.insert(
+                                        "_tdb_raft_materialized_spans".into(),
+                                        JsonValue::Array(
+                                            spans.iter().map(|s| s.to_internal_json()).collect(),
+                                        ),
+                                    );
+                                    if let Some(br) = branch {
+                                        env.insert(
+                                            "_tdb_raft_materialized_branch".into(),
+                                            JsonValue::String(br),
+                                        );
+                                    }
+                                    env.insert(
+                                        "_tdb_raft_materialized_tenant".into(),
+                                        JsonValue::String(effective_tenant),
+                                    );
+                                }
+                                crate::query::executor::MaterializedBuiltinInsert::Scores {
+                                    items,
+                                } => {
+                                    let arr: Vec<JsonValue> = items
+                                        .into_iter()
+                                        .map(|(sc, is_del)| {
+                                            let mut m = BTreeMap::new();
+                                            m.insert("score".into(), sc.to_json());
+                                            m.insert("is_deleted".into(), JsonValue::Bool(is_del));
+                                            JsonValue::Object(m)
+                                        })
+                                        .collect();
+                                    env.insert(
+                                        "_tdb_raft_materialized_scores".into(),
+                                        JsonValue::Array(arr),
+                                    );
+                                }
+                            }
+                            materialized_builtin_insert_body = Some(
+                                JsonValue::Object(env)
+                                    .to_canonical_string()
+                                    .into_bytes(),
+                            );
+                        }
+                    }
+                }
+                // A replayed SQL request runs on every replica; refuse volatile functions here
+                // exactly as the `ExecuteDdl` arm does (unless built-in spans/scores INSERT rows
+                // were already evaluated once on the leader above).
+                if materialized_builtin_insert_body.is_none()
+                    && method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/query"
                     && replicated_query_body_evaluates_volatile_function(&auth_req)
                 {
@@ -12245,41 +12372,49 @@ impl ShardRaftGroup {
                     )
                 });
                 *principal = Some(ReplicatedPrincipal::from_principal(&verified));
-                let ch_jsoneachrow_body = if method.eq_ignore_ascii_case("POST") && path == "/" {
-                    materialize_ch_jsoneachrow_body(&self.db, query, &auth_req.body)?
+                if let Some(mat_body) = materialized_builtin_insert_body {
+                    *body_b64 = crate::codec::base64::base64_encode(&mat_body);
+                    if path == "/" {
+                        query.clear();
+                    }
                 } else {
-                    None
-                };
-                if let Some(new_body) = ch_jsoneachrow_body {
-                    *body_b64 = crate::codec::base64::base64_encode(&new_body);
-                } else if method.eq_ignore_ascii_case("POST")
-                    && path == "/api/v1/query"
-                    && let Ok(raw_str) = std::str::from_utf8(&auth_req.body)
-                {
-                    // Materialize volatile SQL calls (`now()`, `now64(...)`, `generateUUIDv4()`)
-                    // in INSERT/UPDATE/ALTER-UPDATE payloads once on the leader before proposing,
-                    // skipping quoted text as the replica's dialect lexes it.
-                    let dialect = replicated_request_sql_dialect(&auth_req);
-                    if let Ok(JsonValue::Object(mut obj)) = json::parse(raw_str) {
-                        let mut changed = false;
-                        for key in ["query", "sql"] {
-                            if let Some(JsonValue::String(s)) = obj.get(key) {
-                                let rw = rewrite_volatile_sql_calls_with_dialect(s, dialect);
-                                if rw != *s {
-                                    obj.insert(key.into(), JsonValue::String(rw));
-                                    changed = true;
+                    let ch_jsoneachrow_body = if method.eq_ignore_ascii_case("POST") && path == "/"
+                    {
+                        materialize_ch_jsoneachrow_body(&self.db, query, &auth_req.body)?
+                    } else {
+                        None
+                    };
+                    if let Some(new_body) = ch_jsoneachrow_body {
+                        *body_b64 = crate::codec::base64::base64_encode(&new_body);
+                    } else if method.eq_ignore_ascii_case("POST")
+                        && path == "/api/v1/query"
+                        && let Ok(raw_str) = std::str::from_utf8(&auth_req.body)
+                    {
+                        // Materialize volatile SQL calls (`now()`, `now64(...)`, `generateUUIDv4()`)
+                        // in INSERT/UPDATE/ALTER-UPDATE payloads once on the leader before proposing,
+                        // skipping quoted text as the replica's dialect lexes it.
+                        let dialect = replicated_request_sql_dialect(&auth_req);
+                        if let Ok(JsonValue::Object(mut obj)) = json::parse(raw_str) {
+                            let mut changed = false;
+                            for key in ["query", "sql"] {
+                                if let Some(JsonValue::String(s)) = obj.get(key) {
+                                    let rw = rewrite_volatile_sql_calls_with_dialect(s, dialect);
+                                    if rw != *s {
+                                        obj.insert(key.into(), JsonValue::String(rw));
+                                        changed = true;
+                                    }
                                 }
                             }
-                        }
-                        if changed {
-                            *body_b64 = crate::codec::base64::base64_encode(
-                                JsonValue::Object(obj).to_canonical_string().as_bytes(),
-                            );
-                        }
-                    } else {
-                        let rw = rewrite_volatile_sql_calls_with_dialect(raw_str, dialect);
-                        if rw != raw_str {
-                            *body_b64 = crate::codec::base64::base64_encode(rw.as_bytes());
+                            if changed {
+                                *body_b64 = crate::codec::base64::base64_encode(
+                                    JsonValue::Object(obj).to_canonical_string().as_bytes(),
+                                );
+                            }
+                        } else {
+                            let rw = rewrite_volatile_sql_calls_with_dialect(raw_str, dialect);
+                            if rw != raw_str {
+                                *body_b64 = crate::codec::base64::base64_encode(rw.as_bytes());
+                            }
                         }
                     }
                 }
@@ -20233,6 +20368,36 @@ fn extract_trace_ids_from_local_http_write(
         }
     }
     let clean_path = path.trim_end_matches('/');
+    if (clean_path == "/api/v1/query" || clean_path.is_empty())
+        && !req_body.is_empty()
+        && let Ok(bs) = std::str::from_utf8(req_body)
+        && let Ok(bv) = json::parse(bs)
+    {
+        if let Some(arr) = bv
+            .get("_tdb_raft_materialized_spans")
+            .and_then(|v| v.as_array())
+        {
+            for sp in arr {
+                if let Some(t) = sp.get("trace_id").and_then(|v| v.as_str()) {
+                    push_tid(t);
+                }
+            }
+        }
+        if let Some(arr) = bv
+            .get("_tdb_raft_materialized_scores")
+            .and_then(|v| v.as_array())
+        {
+            for entry in arr {
+                if let Some(t) = entry
+                    .get("score")
+                    .and_then(|s| s.get("trace_id"))
+                    .and_then(|v| v.as_str())
+                {
+                    push_tid(t);
+                }
+            }
+        }
+    }
     let is_span_or_score = matches!(
         clean_path,
         "" | "/v1/traces"

@@ -11681,7 +11681,10 @@ impl TrajectDb {
                         let visible_attr_count = sp
                             .attributes
                             .keys()
-                            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+                            .filter(|k| {
+                                k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE
+                                    && k.as_str() != crate::model::span::ATTR_PARTIAL_MASK
+                            })
                             .count();
                         if visible_attr_count > MAX_SPAN_JSON_PATHS
                             || (jp_budget == 0 && visible_attr_count > 0)
@@ -11695,6 +11698,7 @@ impl TrajectDb {
                                 .iter()
                                 .filter(|(k, _)| {
                                     k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE
+                                        && k.as_str() != crate::model::span::ATTR_PARTIAL_MASK
                                 })
                                 .take(MAX_SPAN_JSON_PATHS)
                             {
@@ -30769,15 +30773,16 @@ impl TrajectDb {
         };
 
         // Phase 1: Collapse duplicate `SpanLwwKey` (tenant_scope + trace_id + span_id + raw_span_id)
-        // within the incoming batch in O(|batch|).
+        // within the incoming batch in O(|batch|) using the canonical version-ordered partial merger.
         // Highest `_version`/`_peerdb_version` wins; at equal version a delete tombstone dominates live,
-        // and later live beats earlier live.
+        // and later live beats earlier live, with omitted fields on partial updates inherited in
+        // strictly descending version order.
         let mut always_insert: Vec<Span> = Vec::new();
-        let mut batch_order: Vec<Option<Span>> = Vec::with_capacity(spans.len());
-        let mut batch_winners: HashMap<SpanLwwKey, (u64, bool, usize)> =
+        let mut batch_mergers: HashMap<SpanLwwKey, (usize, crate::model::span::SpanLwwMerger)> =
             HashMap::with_capacity(spans.len());
+        let mut batch_key_order: Vec<SpanLwwKey> = Vec::with_capacity(spans.len());
 
-        for sp in spans {
+        for (batch_idx, sp) in spans.into_iter().enumerate() {
             let ver = span_lww_version(&sp);
             let del = span_is_deleted(&sp);
             if sp.span_id.is_zero() {
@@ -30787,18 +30792,33 @@ impl TrajectDb {
                 continue;
             }
             let key = sp.lww_key();
-            if let Some(&(prev_ver, prev_del, prev_slot)) = batch_winners.get(&key) {
-                let incoming_wins =
-                    ver > prev_ver || (ver == prev_ver && (del || !prev_del));
-                if incoming_wins {
-                    batch_order[prev_slot] = None;
-                    let slot = batch_order.len();
-                    batch_order.push(Some(sp));
-                    batch_winners.insert(key, (ver, del, slot));
+            let rank = (2u128 << 96) | (batch_idx as u128);
+            match batch_mergers.get_mut(&key) {
+                Some((_, merger)) => {
+                    merger.push(ver, del, rank, sp);
                 }
-            } else {
-                let slot = batch_order.len();
-                batch_order.push(Some(sp));
+                None => {
+                    let slot = batch_key_order.len();
+                    batch_key_order.push(key.clone());
+                    batch_mergers.insert(
+                        key,
+                        (slot, crate::model::span::SpanLwwMerger::new(ver, del, rank, sp)),
+                    );
+                }
+            }
+        }
+
+        let mut batch_order: Vec<Option<Span>> = vec![None; batch_key_order.len()];
+        let mut batch_winners: HashMap<SpanLwwKey, (u64, bool, usize)> =
+            HashMap::with_capacity(batch_key_order.len());
+        let mut batch_partial_keys: HashSet<SpanLwwKey> = HashSet::new();
+        for key in batch_key_order {
+            if let Some((slot, merger)) = batch_mergers.remove(&key) {
+                let (ver, del, _, sp) = merger.finalize();
+                if !del && sp.has_incomplete_partial_mask() {
+                    batch_partial_keys.insert(key.clone());
+                }
+                batch_order[slot] = Some(sp);
                 batch_winners.insert(key, (ver, del, slot));
             }
         }
@@ -31089,6 +31109,11 @@ impl TrajectDb {
             cold_seg_ids: HashSet<u64>,
             existing_refs: Vec<(u64, Vec<Hash256>)>,
             stored_stamp: Option<crate::cluster::geo_replication::LwwStamp>,
+            /// Populated ONLY when the incoming winning span for this key carries an incomplete
+            /// `PartialSpanMask`, carrying `(ver, is_deleted, chronological_rank, span)` across
+            /// memtable and segments so merges are strictly version-ordered and independent of
+            /// flush timing.
+            partial_candidates: Vec<(u64, bool, u128, Span)>,
         }
 
         // Fast `(TraceId, SpanId)` index for Bloom & columnar projected-ID pre-filtering.
@@ -31141,12 +31166,13 @@ impl TrajectDb {
                             cold_seg_ids: HashSet::new(),
                             existing_refs: Vec::new(),
                             stored_stamp: None,
+                            partial_candidates: Vec::new(),
                         },
                     );
                 }
             }
             let matched_mem_spans = db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
-            for sp in &matched_mem_spans {
+            for (mem_idx, sp) in matched_mem_spans.iter().enumerate() {
                 let Some(key) = existing_span_lww_key_for_writer(
                     sp,
                     write_rls_policies,
@@ -31162,6 +31188,7 @@ impl TrajectDb {
                     } else {
                         None
                     };
+                    let need_partial = batch_partial_keys.contains(&key);
                     let entry = existing_state.entry(key).or_insert_with(|| ExistingSpanState {
                         max_ver: 0,
                         is_tombstoned_only: e_del,
@@ -31170,8 +31197,15 @@ impl TrajectDb {
                         cold_seg_ids: HashSet::new(),
                         existing_refs: Vec::new(),
                         stored_stamp: None,
+                        partial_candidates: Vec::new(),
                     });
                     entry.in_memtable = true;
+                    if need_partial {
+                        let mem_rank = (1u128 << 96) | (mem_idx as u128);
+                        entry
+                            .partial_candidates
+                            .push((e_ver, e_del, mem_rank, (**sp).clone()));
+                    }
                     let refs = crate::storage::merkle_dag::span_merkle_refs(sp);
                     if !refs.is_empty() {
                         entry.existing_refs.push((e_ver, refs));
@@ -31267,6 +31301,7 @@ impl TrajectDb {
                 } else {
                     None
                 };
+                let need_partial = batch_partial_keys.contains(&key);
                 let entry = existing_state.entry(key).or_insert_with(|| ExistingSpanState {
                     max_ver: 0,
                     is_tombstoned_only: e_del,
@@ -31275,12 +31310,19 @@ impl TrajectDb {
                     cold_seg_ids: HashSet::new(),
                     existing_refs: Vec::new(),
                     stored_stamp: None,
+                    partial_candidates: Vec::new(),
                 });
                 if !is_cold {
                     let refs = crate::storage::merkle_dag::span_merkle_refs(&sp);
                     if !refs.is_empty() {
                         entry.existing_refs.push((e_ver, refs));
                     }
+                }
+                if need_partial {
+                    let seg_rank = ((seg_id as u128) << 32) | (row_idx as u128);
+                    entry
+                        .partial_candidates
+                        .push((e_ver, e_del, seg_rank, sp));
                 }
                 if e_ver > entry.max_ver {
                     entry.max_ver = e_ver;
@@ -31405,6 +31447,24 @@ impl TrajectDb {
                         }
                     } else if in_ver > ex.max_ver || force_override {
                         // Strictly newer live update (or resurrection over an older tombstone).
+                        // If the incoming span carries an incomplete partial mask, merge older
+                        // candidates in strictly descending `(version, is_deleted, rank)` order
+                        // stopping at any tombstone barrier!
+                        if !ex.is_tombstoned_only
+                            && !ex.partial_candidates.is_empty()
+                            && sp.has_incomplete_partial_mask()
+                        {
+                            let in_rank = (2u128 << 96)
+                                | (batch_winners.get(&key).map(|t| t.2).unwrap_or(0) as u128);
+                            let mut merger =
+                                crate::model::span::SpanLwwMerger::new(in_ver, false, in_rank, sp);
+                            for (cv, cdel, crank, csp) in &ex.partial_candidates {
+                                merger.push(*cv, *cdel, *crank, csp.clone());
+                            }
+                            let (_, _, _, merged_sp) = merger.finalize();
+                            sp = merged_sp;
+                        }
+                        let kept_refs = crate::storage::merkle_dag::span_merkle_refs(&sp);
                         applied_versions.push((key.clone(), in_ver));
                         live_to_insert.push(sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);
@@ -31419,7 +31479,11 @@ impl TrajectDb {
                         }
                         for (old_ver, refs) in &ex.existing_refs {
                             if *old_ver < in_ver || force_override {
-                                superseded_merkle_refs.extend_from_slice(refs);
+                                for h in refs {
+                                    if !kept_refs.contains(h) {
+                                        superseded_merkle_refs.push(*h);
+                                    }
+                                }
                             }
                         }
                     }
@@ -35098,23 +35162,22 @@ fn load_trace_spans_from_stores(
     trace_id: &TraceId,
     lww_tombstones: Option<&HashMap<SpanLwwKey, u64>>,
 ) -> Result<Vec<Span>> {
-    let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
-    let mut rank = 0usize;
+    let mut map: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
+    let mut rank = 0u128;
     let mut consider = |sp: Span| {
         rank += 1;
         let key = sp.lww_key();
         let in_ver = span_lww_version(&sp);
         let in_del = span_is_deleted(&sp);
-        match map.get(&key) {
-            Some(&(ex_ver, ex_del, ex_rank, _)) => {
-                if crate::model::span::lww_winner_replaces(
-                    ex_ver, ex_del, ex_rank, in_ver, in_del, rank,
-                ) {
-                    map.insert(key, (in_ver, in_del, rank, sp));
-                }
+        match map.get_mut(&key) {
+            Some(merger) => {
+                merger.push(in_ver, in_del, rank, sp);
             }
             None => {
-                map.insert(key, (in_ver, in_del, rank, sp));
+                map.insert(
+                    key,
+                    crate::model::span::SpanLwwMerger::new(in_ver, in_del, rank, sp),
+                );
             }
         }
     };
@@ -35130,13 +35193,18 @@ fn load_trace_spans_from_stores(
     }
     Ok(map
         .into_iter()
-        .filter(|(k, (ver, del, _, _))| {
-            !*del
+        .filter_map(|(k, merger)| {
+            let (ver, del, _, sp) = merger.finalize();
+            if !del
                 && lww_tombstones
-                    .and_then(|t| t.get(k))
-                    .is_none_or(|&tv| *ver > tv)
+                    .and_then(|t| t.get(&k))
+                    .is_none_or(|&tv| ver > tv)
+            {
+                Some(sp)
+            } else {
+                None
+            }
         })
-        .map(|(_, (_, _, _, sp))| sp)
         .collect())
 }
 
@@ -38200,23 +38268,22 @@ pub(crate) fn verify_legacy_segment_crcs(
 }
 
 pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result<Vec<Span>> {
-    let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
-    let mut rank = 0usize;
+    let mut map: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
+    let mut rank = 0u128;
     let mut consider = |sp: Span| {
         rank += 1;
         let key = sp.lww_key();
         let in_ver = span_lww_version(&sp);
         let in_del = span_is_deleted(&sp);
-        match map.get(&key) {
-            Some(&(ex_ver, ex_del, ex_rank, _)) => {
-                if crate::model::span::lww_winner_replaces(
-                    ex_ver, ex_del, ex_rank, in_ver, in_del, rank,
-                ) {
-                    map.insert(key, (in_ver, in_del, rank, sp));
-                }
+        match map.get_mut(&key) {
+            Some(merger) => {
+                merger.push(in_ver, in_del, rank, sp);
             }
             None => {
-                map.insert(key, (in_ver, in_del, rank, sp));
+                map.insert(
+                    key,
+                    crate::model::span::SpanLwwMerger::new(in_ver, in_del, rank, sp),
+                );
             }
         }
     };
@@ -38230,10 +38297,14 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
     }
     let mut out: Vec<Span> = map
         .into_iter()
-        .filter(|(k, (ver, del, _, _))| {
-            !*del && db.lww_tombstones.get(k).is_none_or(|&tv| *ver > tv)
+        .filter_map(|(k, merger)| {
+            let (ver, del, _, sp) = merger.finalize();
+            if !del && db.lww_tombstones.get(&k).is_none_or(|&tv| ver > tv) {
+                Some(sp)
+            } else {
+                None
+            }
         })
-        .map(|(_, (_, _, _, sp))| sp)
         .collect();
     out.sort_by_key(|a| (a.start_ns, a.step_index));
     Ok(out)
@@ -38496,7 +38567,8 @@ impl TrajectDb {
         // statement that scans twice is not billed twice.
         let mut retained = crate::query::executor::QueryScratch::new(qctx);
 
-        let mut map: HashMap<SpanLwwKey, Span> = HashMap::new();
+        let mut map: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
+        let mut scan_rank = 0u128;
         let row_matches = |sp: &Span| -> bool {
             if let Some(st) = filter.status
                 && sp.status != st
@@ -38546,30 +38618,82 @@ impl TrajectDb {
                     if row_matches(&sp) {
                         let bytes = crate::storage::stateless_ingest::span_memory_bytes(&sp);
                         retained.reserve(bytes.saturating_add(160))?;
-                        map.insert(sp.lww_key(), sp);
+                        scan_rank += 1;
+                        let key = sp.lww_key();
+                        let ver = span_lww_version(&sp);
+                        let del = span_is_deleted(&sp);
+                        match map.get_mut(&key) {
+                            Some(m) => {
+                                m.push(ver, del, scan_rank, sp);
+                            }
+                            None => {
+                                map.insert(
+                                    key,
+                                    crate::model::span::SpanLwwMerger::new(ver, del, scan_rank, sp),
+                                );
+                            }
+                        }
                     }
                     Ok(filter.limit.is_none_or(|lim| map.len() < lim))
                 })?;
             }
-            let mut out: Vec<Span> = map.into_values().collect();
+            let mut out: Vec<Span> = map
+                .into_values()
+                .filter_map(|m| {
+                    let (_, del, _, sp) = m.finalize();
+                    if !del && row_matches(&sp) {
+                        Some(sp)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             out.sort_by_key(|a| a.start_ns);
+            if let Some(lim) = filter.limit
+                && out.len() > lim
+            {
+                out.truncate(lim);
+            }
             return Ok(out);
         }
+
+        let has_lww_local = self.inner.read().is_ok_and(|db| {
+            db.lww_read_dedup_needed.load(Ordering::Acquire)
+                || db.memtable_has_lww_attrs()
+                || !db.lww_tombstones.is_empty()
+        });
+        let early_limit = if has_lww_local { None } else { filter.limit };
 
         'segs: for seg in &segments {
             qctx.check()?;
             if seg.live_row_count() == 0 {
                 continue;
             }
-            let cont = seg.for_each_row_group(filter.min_start_ns, filter.max_start_ns, |batch| {
+            let rg_min = if has_lww_local { None } else { filter.min_start_ns };
+            let rg_max = if has_lww_local { None } else { filter.max_start_ns };
+            let cont = seg.for_each_row_group(rg_min, rg_max, |batch| {
                 qctx.check()?;
                 for sp in batch {
-                    if !row_matches(&sp) {
+                    if !has_lww_local && !row_matches(&sp) {
                         continue;
                     }
                     retained.reserve(512 + sp.output_text.len())?;
-                    map.insert(sp.lww_key(), sp);
-                    if let Some(lim) = filter.limit
+                    scan_rank += 1;
+                    let key = sp.lww_key();
+                    let ver = span_lww_version(&sp);
+                    let del = span_is_deleted(&sp);
+                    match map.get_mut(&key) {
+                        Some(m) => {
+                            m.push(ver, del, scan_rank, sp);
+                        }
+                        None => {
+                            map.insert(
+                                key,
+                                crate::model::span::SpanLwwMerger::new(ver, del, scan_rank, sp),
+                            );
+                        }
+                    }
+                    if let Some(lim) = early_limit
                         && map.len() >= lim
                     {
                         return Ok(false);
@@ -38581,23 +38705,57 @@ impl TrajectDb {
                 break 'segs;
             }
         }
-        if filter.limit.is_none_or(|lim| map.len() < lim) {
+        if early_limit.is_none_or(|lim| map.len() < lim) {
             for sp in memtable {
                 qctx.check()?;
-                if !row_matches(&sp) {
+                if !has_lww_local && !row_matches(&sp) {
                     continue;
                 }
                 retained.reserve(512 + sp.output_text.len())?;
-                map.insert(sp.lww_key(), (*sp).clone());
-                if let Some(lim) = filter.limit
+                scan_rank += 1;
+                let key = sp.lww_key();
+                let ver = span_lww_version(&sp);
+                let del = span_is_deleted(&sp);
+                match map.get_mut(&key) {
+                    Some(m) => {
+                        m.push(ver, del, scan_rank, (*sp).clone());
+                    }
+                    None => {
+                        map.insert(
+                            key,
+                            crate::model::span::SpanLwwMerger::new(
+                                ver,
+                                del,
+                                scan_rank,
+                                (*sp).clone(),
+                            ),
+                        );
+                    }
+                }
+                if let Some(lim) = early_limit
                     && map.len() >= lim
                 {
                     break;
                 }
             }
         }
-        let mut out: Vec<Span> = map.into_values().collect();
+        let mut out: Vec<Span> = map
+            .into_values()
+            .filter_map(|m| {
+                let (_, del, _, sp) = m.finalize();
+                if !del && row_matches(&sp) {
+                    Some(sp)
+                } else {
+                    None
+                }
+            })
+            .collect();
         out.sort_by_key(|a| a.start_ns);
+        if let Some(lim) = filter.limit
+            && out.len() > lim
+        {
+            out.truncate(lim);
+        }
         Ok(out)
     }
 }
@@ -45048,7 +45206,10 @@ fn index_span_with_handle(
         let visible_attr_count = sp
             .attributes
             .keys()
-            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+            .filter(|k| {
+                k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE
+                    && k.as_str() != crate::model::span::ATTR_PARTIAL_MASK
+            })
             .count();
         if visible_attr_count > 64 {
             ft_complete = false;
@@ -45057,7 +45218,10 @@ fn index_span_with_handle(
         for (k, v) in sp
             .attributes
             .iter()
-            .filter(|(k, _)| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+            .filter(|(k, _)| {
+                k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE
+                    && k.as_str() != crate::model::span::ATTR_PARTIAL_MASK
+            })
             .take(64)
         {
             if jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN {

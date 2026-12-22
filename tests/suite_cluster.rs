@@ -121,5 +121,7 @@ mod e2e_v120_pg_cdc_alien_hardening;
 mod e2e_v180_redteam_cluster_wal;
 #[path = "e2e_v181_lww_dedup_marker_and_replication.rs"]
 mod e2e_v181_lww_dedup_marker_and_replication;
+#[path = "e2e_partial_span_merge_and_raft_sql_insert.rs"]
+mod e2e_partial_span_merge_and_raft_sql_insert;
 #[path = "enterprise_protocols_cdc_rls.rs"]
 mod enterprise_protocols_cdc_rls;

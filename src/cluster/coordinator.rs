@@ -6091,11 +6091,14 @@ fn try_route_sql_insert(
         table,
         columns,
         values,
-        ..
+        branch,
     }) = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect)
     else {
         return None;
     };
+    if branch.is_some() {
+        return None;
+    }
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return Some(HttpResponse::error_json(
             403,
@@ -6107,6 +6110,13 @@ fn try_route_sql_insert(
     if let Err(err) = crate::storage::custom_tables::validate_identifier(&table) {
         return Some(HttpResponse::error_json(400, &err.to_string()));
     }
+    let is_default_db = database
+        .as_deref()
+        .is_none_or(|d| d.eq_ignore_ascii_case("default"));
+    let is_builtin_span =
+        is_default_db && crate::query::executor::is_builtin_span_insert_table(&table);
+    let is_builtin_score =
+        is_default_db && crate::query::executor::is_builtin_score_insert_table(&table);
     let table = match database {
         Some(db) => {
             if let Err(err) = crate::storage::custom_tables::validate_identifier(&db) {
@@ -6125,6 +6135,26 @@ fn try_route_sql_insert(
     }
     let col_names: Vec<String> = if !columns.is_empty() {
         columns
+    } else if is_builtin_span {
+        vec![
+            "trace_id".into(),
+            "span_id".into(),
+            "name".into(),
+            "kind".into(),
+            "model".into(),
+            "output_text".into(),
+            "step_index".into(),
+            "status".into(),
+        ]
+    } else if is_builtin_score {
+        vec![
+            "trace_id".into(),
+            "span_id".into(),
+            "name".into(),
+            "value".into(),
+            "label".into(),
+            "comment".into(),
+        ]
     } else {
         let desc_sql = match describe_insert_sql(&table) {
             Ok(sql) => sql,
@@ -6140,12 +6170,23 @@ fn try_route_sql_insert(
     };
     let mut rows_ndjson = String::new();
     for val_row in &values {
-        if val_row.len() != col_names.len() {
+        if is_builtin_span || is_builtin_score {
+            if val_row.len() > col_names.len() {
+                return Some(insert_values_count_mismatch(col_names.len(), val_row.len()));
+            }
+        } else if val_row.len() != col_names.len() {
             return Some(insert_values_count_mismatch(col_names.len(), val_row.len()));
         }
         let mut obj = BTreeMap::new();
         for (col, expr) in col_names.iter().zip(val_row.iter()) {
-            let Some(jv) = eval_const_insert_expr(expr) else {
+            let evaluated = eval_const_insert_expr(expr).or_else(|| {
+                if is_builtin_span || is_builtin_score {
+                    crate::query::executor::eval_stateless_insert_expr(expr)
+                } else {
+                    None
+                }
+            });
+            let Some(jv) = evaluated else {
                 // Fallback: non-constant expression -> acquire write-epoch snapshot so
                 // `CoordQueryCache` is invalidated and rebalance cutover/dual-write is respected!
                 let (_write_guard, ring, dual) = match state.enter_write_snapshot() {
@@ -17285,6 +17326,9 @@ fn route_clickhouse_jsoneachrow_insert(
                 format!("Code: 497. DB::Exception: {msg}\n").into_bytes(),
             );
         }
+        // Materialize concrete trace_id, span_id, start_ns, and end_ns ONCE before consistent-hash
+        // routing and Multi-Raft proposal so every voter stores byte-identical rows.
+        parsed_spans = crate::cluster::multi_raft::normalize_spans_for_replication(parsed_spans);
         let mut by_shard: BTreeMap<u32, (Vec<String>, bool, Vec<Span>)> = BTreeMap::new();
         for sp in parsed_spans {
             let key = extract_span_partition_key(&sp);

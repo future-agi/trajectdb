@@ -1,0 +1,585 @@
+//! Integration tests for deterministic partial span merges across WAL replication,
+//! compaction, flush timing, and stateless reads, plus deterministic leader-evaluated
+//! Multi-Raft SQL `INSERT INTO spans/scores` and atomic multi-row score inserts.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use trajectdb::cluster::multi_raft::{
+    MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+};
+use trajectdb::cluster::raft::RaftRole;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::model::ids::{SpanId, TraceId, ATTR_PARTIAL_MASK};
+use trajectdb::model::span::{Span, SpanLwwMerger, SpanStatus};
+use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+use trajectdb::storage::stateless_ingest::StatelessS3Config;
+use trajectdb::{DbConfig, TrajectDb};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_partial_merge_raft_insert_{tag}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_db_cfg(dir: &Path) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_cost_estimation = false;
+    cfg.async_secondary_indexing = false;
+    cfg.enable_query_cache = false;
+    cfg.span_memtable_flush_rows = 10_000_000;
+    cfg.span_memtable_flush_bytes = usize::MAX;
+    cfg
+}
+
+fn parse_span(raw: &str) -> Span {
+    let val = json::parse(raw).expect("valid span json");
+    Span::from_json(&val).expect("Span::from_json")
+}
+
+#[test]
+fn partial_span_merge_explicit_clears_roundtrip_and_associativity() {
+    let tid = "11111111111111111111111111111111";
+    let sid = "2222222222222222";
+
+    // Plain non-LWW JSON span must NOT turn on LWW mode or expose internal mask in public JSON.
+    let plain = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"plain_call","start_ns":1000000}}"#
+    ));
+    assert!(
+        !plain.has_lww_attrs(),
+        "partial mask must not activate LWW mode on non-LWW spans"
+    );
+    let pub_json = plain.to_json();
+    assert!(
+        pub_json
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_PARTIAL_MASK))
+            .is_none(),
+        "public to_json() must hide internal partial mask"
+    );
+
+    // Build v1 (full), v2 (explicit numeric/string/attribute clears including comma-containing key),
+    // and v3 (partial status/output update).
+    let v1 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"llm_call","model":"gpt-5","session_id":"sess-42","start_ns":1000000,"input_tokens":120,"cost_usd":0.42,"step_index":3,"output_text":"draft","attributes":{{"tier":"gold","keep":"yes","note,attributes":"comma_val"}},"_version":1}}"#
+    ));
+    let mut v2_val = json::parse(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"","input_tokens":0,"cost_usd":0.0,"step_index":0,"output":"","attributes":{{"tier":null,"note,attributes":null}},"_version":2}}"#
+    ))
+    .unwrap();
+    // Exercise fast owned JSON path to ensure `"output": ""` clear is preserved before take_first_non_null.
+    let v2 = Span::from_json_owned_fast(&mut v2_val, false).expect("from_json_owned_fast");
+    let v3 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","end_ns":5000000,"status":"OK","_version":3}}"#
+    ));
+
+    // Internal JSON round-trip (Multi-Raft / WAL shipping / rebalance) must preserve masks losslessly.
+    let v1_rt = Span::from_internal_json(&v1.to_internal_json()).unwrap();
+    let v2_rt = Span::from_internal_json(&v2.to_internal_json()).unwrap();
+    let v3_rt = Span::from_internal_json(&v3.to_internal_json()).unwrap();
+    assert_eq!(v1.partial_mask(), v1_rt.partial_mask());
+    assert_eq!(v2.partial_mask(), v2_rt.partial_mask());
+    assert_eq!(v3.partial_mask(), v3_rt.partial_mask());
+
+    // Wholesale legacy span (no partial mask) stays mask-free across to_internal_json -> from_internal_json.
+    let wholesale = Span {
+        trace_id: TraceId::parse_flexible(tid).unwrap(),
+        span_id: SpanId::parse_flexible(sid).unwrap(),
+        name: "wholesale".into(),
+        start_ns: 2_000_000,
+        end_ns: 3_000_000,
+        ..Span::default()
+    };
+    let wholesale_rt = Span::from_internal_json(&wholesale.to_internal_json()).unwrap();
+    assert!(wholesale_rt.partial_mask().is_none());
+
+    // Associativity check: (v3 ⊕ v2) ⊕ v1 == v3 ⊕ (v2 ⊕ v1).
+    let mut left = v3_rt.clone();
+    left.merge_partial_from(&v2_rt);
+    left.merge_partial_from(&v1_rt);
+
+    let mut v21 = v2_rt.clone();
+    v21.merge_partial_from(&v1_rt);
+    let mut right = v3_rt.clone();
+    right.merge_partial_from(&v21);
+
+    assert_eq!(left.name, "");
+    assert_eq!(left.model, "gpt-5");
+    assert_eq!(left.session_id, "sess-42");
+    assert_eq!(left.start_ns, 1_000_000);
+    assert_eq!(left.end_ns, 5_000_000);
+    assert_eq!(left.status, SpanStatus::Ok);
+    assert_eq!(left.input_tokens, 0, "explicit numeric clear 0 must survive");
+    assert_eq!(left.cost_usd, 0.0, "explicit float clear 0.0 must survive");
+    assert_eq!(left.step_index, 0, "explicit step_index clear 0 must survive");
+    assert_eq!(left.output_text, "", "fast-path empty output clear must survive");
+    assert_eq!(
+        left.attributes.get("keep").and_then(|v| v.as_str()),
+        Some("yes"),
+        "comma in cleared attr key must not clear unrelated attributes"
+    );
+    assert!(!left.attributes.contains_key("tier"));
+    assert!(!left.attributes.contains_key("note,attributes"));
+
+    assert_eq!(left.name, right.name);
+    assert_eq!(left.model, right.model);
+    assert_eq!(left.start_ns, right.start_ns);
+    assert_eq!(left.end_ns, right.end_ns);
+    assert_eq!(left.input_tokens, right.input_tokens);
+    assert_eq!(left.cost_usd, right.cost_usd);
+    assert_eq!(left.output_text, right.output_text);
+    assert_eq!(left.attributes, right.attributes);
+
+    // Permutation invariance across all 6 scan orders via SpanLwwMerger.
+    let items = [(1u64, &v1_rt), (2u64, &v2_rt), (3u64, &v3_rt)];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for p in perms {
+        let mut m = SpanLwwMerger::new(items[p[0]].0, false, 1, items[p[0]].1.clone());
+        m.push(items[p[1]].0, false, 2, items[p[1]].1.clone());
+        m.push(items[p[2]].0, false, 3, items[p[2]].1.clone());
+        let (ver, del, _, sp) = m.finalize();
+        assert_eq!(ver, 3);
+        assert!(!del);
+        assert_eq!(sp.name, left.name);
+        assert_eq!(sp.model, left.model);
+        assert_eq!(sp.start_ns, left.start_ns);
+        assert_eq!(sp.end_ns, left.end_ns);
+        assert_eq!(sp.input_tokens, 0);
+        assert_eq!(sp.output_text, "");
+        assert_eq!(sp.attributes, left.attributes);
+    }
+}
+
+#[test]
+fn partial_span_merge_converges_across_wal_follower_compaction_repack_and_stateless_s3() {
+    let tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sid = "bbbbbbbbbbbbbbbb";
+
+    let v1 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"llm_call","model":"gpt-5","session_id":"sess-9","start_ns":1700000001000000000,"input_tokens":150,"cost_usd":0.25,"attributes":{{"project_id":"tenant_a","tier":"gold"}},"_version":1}}"#
+    ));
+    let v2 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","input_tokens":0,"cost_usd":0.0,"end_ns":1700000005000000000,"output_text":"done","attributes":{{"project_id":"tenant_a","tier":null}},"_version":2}}"#
+    ));
+    let v3 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","attributes":{{"project_id":"tenant_a"}},"_version":3}}"#
+    ));
+    let other_tenant = parse_span(
+        r#"{"trace_id":"cccccccccccccccccccccccccccccccc","span_id":"dddddddddddddddd","name":"other","start_ns":1700000002000000000,"attributes":{"project_id":"tenant_b"}}"#,
+    );
+
+    // 1. Leader writes v1, v2, v3 across separate mixed-tenant segments, flushes, runs tenant-repack
+    //    compaction, and restarts from disk.
+    let leader_dir = TempDirGuard::new("leader");
+    let follower_dir = TempDirGuard::new("follower");
+    {
+        let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+        let follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+
+        leader.ingest_spans(vec![v1.clone(), other_tenant.clone()]).unwrap();
+        leader.flush().unwrap();
+        leader.ingest_spans(vec![v2.clone()]).unwrap();
+        leader.flush().unwrap();
+        leader.ingest_spans(vec![v3.clone()]).unwrap();
+        leader.flush().unwrap();
+
+        // Replicate all WAL entries to async WAL-shipping follower.
+        let wal_entries = leader.wal_entries_since(0, 10_000).unwrap();
+        follower.apply_replicated_wal_entries(wal_entries).unwrap();
+        follower.flush().unwrap();
+
+        // Trigger mixed-tenant compaction on leader.
+        let _ = leader.compact_tenant_partitioned(10_000);
+
+        let query = format!(
+            "SELECT name, model, session_id, start_ns, end_ns, input_tokens, cost_usd, status, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+        let l_res = leader.query(&query).unwrap();
+        let f_res = follower.query(&query).unwrap();
+        assert_eq!(l_res.rows.len(), 1);
+        assert_eq!(f_res.rows.len(), 1);
+        assert_eq!(l_res.rows, f_res.rows, "leader and WAL follower must agree");
+
+        let row = &l_res.rows[0];
+        assert_eq!(row[0].as_str(), Some("llm_call"));
+        assert_eq!(row[1].as_str(), Some("gpt-5"));
+        assert_eq!(row[2].as_str(), Some("sess-9"));
+        assert_eq!(row[3].as_i64(), Some(1_700_000_001_000_000_000));
+        assert_eq!(row[4].as_i64(), Some(1_700_000_005_000_000_000));
+        assert_eq!(row[5].as_i64(), Some(0), "numeric clear input_tokens=0 must survive compaction");
+        assert_eq!(row[6].as_f64(), Some(0.0), "numeric clear cost_usd=0.0 must survive compaction");
+        assert_eq!(row[7].as_str(), Some("OK"));
+        assert_eq!(row[8].as_str(), Some("done"));
+    }
+
+    // Reopen leader from disk and verify numeric clears + merged fields survive restart.
+    {
+        let reopened = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+        let res = reopened
+            .query(&format!(
+                "SELECT name, model, input_tokens, cost_usd, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][0].as_str(), Some("llm_call"));
+        assert_eq!(res.rows[0][1].as_str(), Some("gpt-5"));
+        assert_eq!(res.rows[0][2].as_i64(), Some(0));
+        assert_eq!(res.rows[0][3].as_f64(), Some(0.0));
+        assert_eq!(res.rows[0][4].as_str(), Some("done"));
+        assert_eq!(res.rows[0][5].as_str(), Some("OK"));
+    }
+
+    // 2. Flush-timing invariance: two nodes apply unversioned R1, R2 then versioned V;
+    //    node A flushes between R1 and R2 while node B keeps both in memtable.
+    let node_a_dir = TempDirGuard::new("flush_a");
+    let node_b_dir = TempDirGuard::new("flush_b");
+    let r1 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"step","output_tokens":10,"end_ns":1700000010000000000}}"#
+    ));
+    let r2 = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","output_tokens":50,"end_ns":1700000020000000000}}"#
+    ));
+    let v_up = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":1}}"#
+    ));
+    let db_a = TrajectDb::open(test_db_cfg(node_a_dir.path())).unwrap();
+    let db_b = TrajectDb::open(test_db_cfg(node_b_dir.path())).unwrap();
+
+    db_a.ingest_spans(vec![r1.clone()]).unwrap();
+    db_a.flush().unwrap();
+    db_a.ingest_spans(vec![r2.clone()]).unwrap();
+    db_a.flush().unwrap();
+    db_a.ingest_spans_lww(vec![v_up.clone()]).unwrap();
+
+    db_b.ingest_spans(vec![r1, r2]).unwrap();
+    db_b.ingest_spans_lww(vec![v_up]).unwrap();
+
+    let qa = db_a
+        .query(&format!(
+            "SELECT name, output_tokens, end_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        ))
+        .unwrap();
+    let qb = db_b
+        .query(&format!(
+            "SELECT name, output_tokens, end_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        ))
+        .unwrap();
+    assert_eq!(qa.rows, qb.rows, "merge result must not depend on flush timing");
+    assert_eq!(qa.rows[0][0].as_str(), Some("step"));
+    assert_eq!(qa.rows[0][1].as_i64(), Some(50));
+    assert_eq!(qa.rows[0][2].as_i64(), Some(1_700_000_020_000_000_000));
+    assert_eq!(qa.rows[0][3].as_str(), Some("OK"));
+
+    // 3. Stateless S3 unbounded vs LIMIT bounded read parity on partial spans.
+    let s3_dir = TempDirGuard::new("s3_partial");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let s3_cfg = |node: &str| {
+        StatelessS3Config::new("partial-test", s3_dir.path().join(node))
+            .with_manifest_poll_ttl_ms(0)
+    };
+    let s3_writer =
+        TrajectDb::open_stateless_s3(Arc::clone(&store), s3_cfg("writer"), None).unwrap();
+    s3_writer.ingest_spans_lww(vec![v1]).unwrap();
+    s3_writer.flush().unwrap();
+    s3_writer.ingest_spans_lww(vec![v2]).unwrap();
+    s3_writer.flush().unwrap();
+    s3_writer.ingest_spans_lww(vec![v3]).unwrap();
+    s3_writer.flush().unwrap();
+
+    let s3_reader = TrajectDb::open(
+        test_db_cfg(&s3_dir.path().join("reader_db"))
+            .with_stateless_s3(Arc::clone(&store), s3_cfg("reader"))
+            .with_read_only(true),
+    )
+    .unwrap();
+
+    let unbounded = s3_reader
+        .query("SELECT name, model, input_tokens, output_text, status FROM spans")
+        .unwrap();
+    let bounded = s3_reader
+        .query("SELECT name, model, input_tokens, output_text, status FROM spans LIMIT 10")
+        .unwrap();
+    assert_eq!(unbounded.rows.len(), 1);
+    assert_eq!(
+        unbounded.rows, bounded.rows,
+        "stateless S3 bounded LIMIT read must return identical merged partial span"
+    );
+    assert_eq!(bounded.rows[0][0].as_str(), Some("llm_call"));
+    assert_eq!(bounded.rows[0][1].as_str(), Some("gpt-5"));
+    assert_eq!(bounded.rows[0][2].as_i64(), Some(0));
+    assert_eq!(bounded.rows[0][3].as_str(), Some("done"));
+    assert_eq!(bounded.rows[0][4].as_str(), Some("OK"));
+}
+
+#[test]
+fn sql_insert_scores_multi_row_error_is_atomic() {
+    let dir = TempDirGuard::new("atomic_scores");
+    let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+    let t1 = "11111111111111111111111111111111";
+    let t2 = "22222222222222222222222222222222";
+    let t3 = "33333333333333333333333333333333";
+
+    // Row 3 has an empty score name -> EvalScore::from_json fails.
+    // Rows 1 and 2 MUST NOT be partially persisted!
+    let err = db.query(&format!(
+        "INSERT INTO scores (trace_id, name, value) VALUES ('{t1}', 'acc_1', 0.9), ('{t2}', 'acc_2', 0.8), ('{t3}', '', 0.5)"
+    ));
+    assert!(err.is_err(), "invalid row 3 must fail multi-row score insert");
+
+    let count_res = db.query("SELECT COUNT(*) FROM scores").unwrap();
+    assert_eq!(
+        count_res.rows[0][0].as_i64(),
+        Some(0),
+        "failed multi-row INSERT INTO scores must leave zero partial rows"
+    );
+
+    // Valid multi-row insert succeeds atomically with all rows visible.
+    let ok = db
+        .query(&format!(
+            "INSERT INTO scores (trace_id, name, value) VALUES ('{t1}', 'acc_1', 0.9), ('{t2}', 'acc_2', 0.8)"
+        ))
+        .unwrap();
+    assert_eq!(ok.rows[0][1].as_i64(), Some(2));
+    let count_after = db.query("SELECT COUNT(*) FROM scores").unwrap();
+    assert_eq!(count_after.rows[0][0].as_i64(), Some(2));
+}
+
+#[test]
+fn multiraft_sql_insert_spans_and_scores_determinism_across_three_voters() {
+    let base = TempDirGuard::new("multiraft_sql_insert");
+    let shard_id = 0u32;
+
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            base.path().join(format!("node_{node_id}_raft")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 240;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn MultiRaftClusterNode"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let db_dir = base.path().join(format!("node_{}_db", node.node_id()));
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = Arc::new(TrajectDb::open(test_db_cfg(&db_dir)).unwrap());
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != node.node_id())
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        node.add_shard(shard_id, peers, Arc::clone(&db), None)
+            .expect("attach shard");
+        dbs.push(db);
+    }
+
+    // Wait for leader election and initial no-op commit across the 3 voters.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let has_leader = nodes.iter().any(|n| {
+            n.shard_status(shard_id)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.commit_index >= 1)
+        });
+        if has_leader {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for 3-voter leader");
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    let endpoints: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .map(|n| ShardReplicaEndpoint {
+            node_id: n.node_id(),
+            shard_id,
+            raft_addr: n.addr().to_string(),
+            http_addr: n.addr().to_string(),
+        })
+        .collect();
+    let mut shard_map = HashMap::new();
+    shard_map.insert(shard_id, endpoints);
+    let router = ShardLeaderRouter::with_replicas(shard_map, None, "localhost");
+
+    let tid_explicit = "44444444444444444444444444444444";
+
+    // 1. SQL INSERT INTO spans with omitted span_id + non-literal lower() + volatile now64().
+    let body1 = JsonValue::Object(BTreeMap::from([(
+        "query".into(),
+        JsonValue::String(format!(
+            "INSERT INTO spans (trace_id, name, start_ns) VALUES ('{tid_explicit}', lower('LLM_GEN'), toUnixTimestamp64Nano(now64()))"
+        )),
+    )]))
+    .to_canonical_string();
+    let r1 = router
+        .propose_local_http_write_quorum(
+            shard_id,
+            "POST".into(),
+            "/api/v1/query".into(),
+            String::new(),
+            body1.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(15),
+        )
+        .expect("propose SQL INSERT INTO spans with now64()");
+    assert_eq!(r1.http_status, Some(200));
+
+    // 2. SQL INSERT INTO spans with omitted trace_id, omitted span_id, omitted start_ns, and concat().
+    let body2 = JsonValue::Object(BTreeMap::from([(
+        "query".into(),
+        JsonValue::String(
+            "INSERT INTO spans (name, model) VALUES (concat('auto_', 'span'), 'gpt-4o')".into(),
+        ),
+    )]))
+    .to_canonical_string();
+    let r2 = router
+        .propose_local_http_write_quorum(
+            shard_id,
+            "POST".into(),
+            "/api/v1/query".into(),
+            String::new(),
+            body2.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(15),
+        )
+        .expect("propose SQL INSERT INTO spans with random ids");
+    assert_eq!(r2.http_status, Some(200));
+
+    // 3. SQL INSERT INTO scores with omitted score_id, omitted created_ns, and volatile rand().
+    let body3 = JsonValue::Object(BTreeMap::from([(
+        "query".into(),
+        JsonValue::String(format!(
+            "INSERT INTO scores (trace_id, name, value) VALUES ('{tid_explicit}', 'acc', rand())"
+        )),
+    )]))
+    .to_canonical_string();
+    let r3 = router
+        .propose_local_http_write_quorum(
+            shard_id,
+            "POST".into(),
+            "/api/v1/query".into(),
+            String::new(),
+            body3.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(15),
+        )
+        .expect("propose SQL INSERT INTO scores with rand()");
+    assert_eq!(r3.http_status, Some(200));
+
+    // 4. Failing multi-row SQL INSERT INTO scores must be rejected atomically before inserting anything.
+    let body4 = JsonValue::Object(BTreeMap::from([(
+        "query".into(),
+        JsonValue::String(format!(
+            "INSERT INTO scores (trace_id, name, value) VALUES ('{tid_explicit}', 'should_not_exist', 0.9), ('{tid_explicit}', '', 0.1)"
+        )),
+    )]))
+    .to_canonical_string();
+    let r4 = router.propose_local_http_write_quorum(
+        shard_id,
+        "POST".into(),
+        "/api/v1/query".into(),
+        String::new(),
+        body4.as_bytes(),
+        BTreeMap::new(),
+        None,
+        Duration::from_secs(15),
+    );
+    assert!(
+        r4.is_err() || r4.as_ref().is_ok_and(|rc| rc.http_status != Some(200)),
+        "invalid multi-row INSERT INTO scores must fail"
+    );
+
+    // Wait for all 3 voters to apply through r3.index.
+    let target_idx = r3.index;
+    let apply_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let all_caught_up = nodes.iter().all(|n| {
+            n.shard_status(shard_id)
+                .is_ok_and(|st| st.last_applied >= target_idx)
+        });
+        if all_caught_up {
+            break;
+        }
+        assert!(
+            Instant::now() < apply_deadline,
+            "timed out waiting for all 3 voters to apply index {target_idx}"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    // Verify all 3 voters hold byte-identical spans (identical generated trace_id, span_id, start_ns, end_ns).
+    let span_sql =
+        "SELECT trace_id, span_id, name, model, start_ns, end_ns FROM spans ORDER BY name, span_id";
+    let voter0_spans = dbs[0].query(span_sql).unwrap().rows;
+    assert_eq!(voter0_spans.len(), 2, "expected 2 spans on voter 0");
+    assert_eq!(voter0_spans[0][2].as_str(), Some("auto_span"));
+    assert_eq!(voter0_spans[0][3].as_str(), Some("gpt-4o"));
+    assert_eq!(voter0_spans[1][0].as_str(), Some(tid_explicit));
+    assert_eq!(voter0_spans[1][2].as_str(), Some("llm_gen"));
+    for (i, db_i) in dbs.iter().enumerate().skip(1) {
+        let vi_spans = db_i.query(span_sql).unwrap().rows;
+        assert_eq!(
+            voter0_spans, vi_spans,
+            "voter {i} spans diverged from voter 0"
+        );
+    }
+
+    // Verify all 3 voters hold byte-identical scores (identical score_id, rand() value, created_ns)
+    // and ZERO rows from the failed multi-row score insert.
+    let score_sql =
+        "SELECT score_id, trace_id, name, value, created_ns FROM scores ORDER BY score_id";
+    let voter0_scores = dbs[0].query(score_sql).unwrap().rows;
+    assert_eq!(
+        voter0_scores.len(),
+        1,
+        "expected exactly 1 score (failed multi-row insert must leave zero rows)"
+    );
+    assert_eq!(voter0_scores[0][1].as_str(), Some(tid_explicit));
+    assert_eq!(voter0_scores[0][2].as_str(), Some("acc"));
+    for (i, db_i) in dbs.iter().enumerate().skip(1) {
+        let vi_scores = db_i.query(score_sql).unwrap().rows;
+        assert_eq!(
+            voter0_scores, vi_scores,
+            "voter {i} scores diverged from voter 0"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+}

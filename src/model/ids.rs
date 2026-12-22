@@ -20,13 +20,17 @@ pub const ATTR_RAW_TRACE_ID: &str = "__trajectdb_raw_trace_id";
 /// Omitted completely (zero overhead) for canonical 16-lowercase-hex OpenTelemetry parent span IDs.
 pub const ATTR_RAW_PARENT_SPAN_ID: &str = "__trajectdb_raw_parent_span_id";
 /// Server-stamped internal attribute key recording the writer's enforced RLS tenant scope
-/// (canonical `col=val[;col2=val2]` sorted by column name, `TRA-13`). Clients can NEVER set or
+/// (canonical `col=val[;col2=val2]` sorted by column name). Clients can NEVER set or
 /// spoof this key; it is stripped/rejected on every ingest entrypoint and hidden from public JSON.
 pub const ATTR_RLS_TENANT_SCOPE: &str = "__trajectdb_rls_scope";
+/// Server-stamped internal attribute key recording the canonical per-field presence bitmask and
+/// explicitly cleared attribute key set for partial span updates. Stripped/rejected on public
+/// client ingest, hidden from public JSON, and preserved verbatim across internal replication hops.
+pub const ATTR_PARTIAL_MASK: &str = "__trajectdb_partial_mask";
 
-/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs or
-/// server-stamped RLS tenant scope) that must be stripped/rejected on client ingest and hidden
-/// from public JSON `attributes` output.
+/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
+/// server-stamped RLS tenant scope, or partial span presence/clear mask) that must be
+/// stripped/rejected on client ingest and hidden from public JSON `attributes` output.
 #[inline]
 pub fn is_internal_raw_id_attr(key: &str) -> bool {
     matches!(
@@ -35,6 +39,7 @@ pub fn is_internal_raw_id_attr(key: &str) -> bool {
             | ATTR_RAW_TRACE_ID
             | ATTR_RAW_PARENT_SPAN_ID
             | ATTR_RLS_TENANT_SCOPE
+            | ATTR_PARTIAL_MASK
     )
 }
 

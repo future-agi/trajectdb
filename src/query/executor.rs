@@ -6624,9 +6624,11 @@ fn confirm_raw_id_active(segs: &[Arc<ColumnarSegment>], memtable: &[Arc<Span>]) 
 /// guarantees cross-tenant LWW isolation AND zero collision between distinct arbitrary raw `span_id`s.
 /// Keeps the highest `(_version / _peerdb_version)`; at equal version a delete tombstone dominates live,
 /// then newest `source_order` (`segment_id`, or `u64::MAX` for memtable) and later row order win.
+/// Partial span updates are merged in strictly descending `(version, is_deleted, source_order, seq)`
+/// order regardless of segment/memtable scan order.
 #[inline]
 fn insert_span_lww(
-    dedup: &mut HashMap<SpanLwwKey, (u64, u64, Span)>,
+    dedup: &mut HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger>,
     source_order: u64,
     sp: Span,
 ) {
@@ -6635,26 +6637,360 @@ fn insert_span_lww(
     let key = sp.lww_key();
     match dedup.entry(key) {
         std::collections::hash_map::Entry::Vacant(e) => {
-            e.insert((new_ver, source_order, sp));
-        }
-        std::collections::hash_map::Entry::Occupied(mut e) => {
-            let (cur_ver, cur_order, cur_sp) = e.get();
-            let cur_del = span_is_lww_deleted(cur_sp);
-            let existing_rank = (*cur_order).min(usize::MAX as u64) as usize;
-            let incoming_rank = source_order.min(usize::MAX as u64) as usize;
-            if crate::model::span::lww_winner_replaces(
-                *cur_ver,
-                cur_del,
-                existing_rank,
+            e.insert(crate::model::span::SpanLwwMerger::new(
                 new_ver,
                 new_del,
-                incoming_rank,
-            ) || (new_ver == *cur_ver && new_del == cur_del && source_order >= *cur_order)
-            {
-                e.insert((new_ver, source_order, sp));
-            }
+                source_order as u128,
+                sp,
+            ));
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            e.get_mut().push(new_ver, new_del, source_order as u128, sp);
         }
     }
+}
+
+/// Returns `true` when `table` names a built-in span table target for SQL `INSERT INTO`.
+#[inline]
+pub(crate) fn is_builtin_span_insert_table(table: &str) -> bool {
+    let clean = table
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`')
+        .to_ascii_lowercase();
+    let base = clean
+        .strip_prefix("default.")
+        .or_else(|| clean.strip_prefix("public."))
+        .unwrap_or(&clean);
+    matches!(
+        base,
+        "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2"
+    )
+}
+
+/// Returns `true` when `table` names a built-in score/annotation table target for SQL `INSERT INTO`.
+#[inline]
+pub(crate) fn is_builtin_score_insert_table(table: &str) -> bool {
+    let clean = table
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`')
+        .to_ascii_lowercase();
+    let base = clean
+        .strip_prefix("default.")
+        .or_else(|| clean.strip_prefix("public."))
+        .unwrap_or(&clean);
+    matches!(
+        base,
+        "scores"
+            | "annotations"
+            | "eval_results"
+            | "tracer_eval_logger"
+            | "tracer_eval_logger_v2"
+            | "model_hub_score"
+    )
+}
+
+/// Returns `true` when `expr` is a pure scalar expression that does not reference table columns,
+/// subqueries, window functions, or DB-resident dictionaries, so a coordinator can evaluate it
+/// once into a concrete JSON value before shard routing and Multi-Raft proposal.
+fn expr_is_stateless_for_insert(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::UnaryNeg(inner) | Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => {
+            expr_is_stateless_for_insert(inner)
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. } => expr_is_stateless_for_insert(inner),
+        Expr::Binary { left, right, .. } => {
+            expr_is_stateless_for_insert(left) && expr_is_stateless_for_insert(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_is_stateless_for_insert(expr)
+                && expr_is_stateless_for_insert(low)
+                && expr_is_stateless_for_insert(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(expr_is_stateless_for_insert)
+                && branches
+                    .iter()
+                    .all(|(c, r)| expr_is_stateless_for_insert(c) && expr_is_stateless_for_insert(r))
+                && else_expr
+                    .as_deref()
+                    .is_none_or(expr_is_stateless_for_insert)
+        }
+        Expr::Function { name, args } => {
+            let low = name.to_ascii_lowercase();
+            if low.starts_with("dictget")
+                || low.starts_with("dicthas")
+                || matches!(
+                    low.as_str(),
+                    "currentuser"
+                        | "current_user"
+                        | "currentdatabase"
+                        | "current_database"
+                        | "bm25_score"
+                )
+            {
+                return false;
+            }
+            args.iter().all(expr_is_stateless_for_insert)
+        }
+        Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Lambda { .. }
+        | Expr::CountDistinct(_)
+        | Expr::Window { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+    }
+}
+
+/// Evaluate a scalar SQL `INSERT ... VALUES` expression once without DB state (handling `now()`,
+/// `now64()`, `toUnixTimestamp64Nano(...)`, `rand()`, `generateUUIDv4()`, `lower(...)`,
+/// `concat(...)`, casts, arithmetic, arrays, etc.). Returns `None` if the expression requires
+/// DB/dictionary state or fails evaluation.
+pub(crate) fn eval_stateless_insert_expr(expr: &Expr) -> Option<JsonValue> {
+    if !expr_is_stateless_for_insert(expr) {
+        return None;
+    }
+    let ctx = EvalContext::default();
+    let empty_row = BTreeMap::new();
+    let val = eval_expr(expr, &empty_row, &ctx);
+    if ctx.take_eval_error().is_some() {
+        return None;
+    }
+    Some(val)
+}
+
+fn eval_builtin_spans_insert_rows(
+    table: &str,
+    columns: &[String],
+    values: &[Vec<Expr>],
+    empty_ctx: &EvalContext,
+    rls_policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) -> Result<Vec<Span>> {
+    let empty_row = BTreeMap::new();
+    let target_cols: Vec<String> = if columns.is_empty() {
+        vec![
+            "trace_id".into(),
+            "span_id".into(),
+            "name".into(),
+            "kind".into(),
+            "model".into(),
+            "output_text".into(),
+            "step_index".into(),
+            "status".into(),
+        ]
+    } else {
+        columns.to_vec()
+    };
+    let mut spans = Vec::with_capacity(values.len());
+    for tuple in values {
+        if tuple.len() > target_cols.len() {
+            return Err(DbError::InvalidArgument(format!(
+                "INSERT INTO {table}: row has {} values for {} columns",
+                tuple.len(),
+                target_cols.len()
+            )));
+        }
+        let mut obj = BTreeMap::new();
+        for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+            let val = eval_expr(expr, &empty_row, empty_ctx);
+            obj.insert(col.to_ascii_lowercase(), val);
+        }
+        if let Some(err) = empty_ctx.take_eval_error() {
+            return Err(err);
+        }
+        if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+            return Err(regex_abort_error(qctx));
+        }
+        if !rls_policies.is_empty() && !row_satisfies_rls(&obj, rls_policies) {
+            return Err(DbError::PermissionDenied(format!(
+                "new row violates row-level security policy for table '{table}'"
+            )));
+        }
+        let span = crate::model::span::Span::from_json(&JsonValue::Object(obj))?;
+        spans.push(span);
+    }
+    Ok(spans)
+}
+
+fn eval_builtin_scores_insert_rows(
+    table: &str,
+    columns: &[String],
+    values: &[Vec<Expr>],
+    empty_ctx: &EvalContext,
+    rls_policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) -> Result<Vec<JsonValue>> {
+    let empty_row = BTreeMap::new();
+    let target_cols: Vec<String> = if columns.is_empty() {
+        vec![
+            "trace_id".into(),
+            "span_id".into(),
+            "name".into(),
+            "value".into(),
+            "label".into(),
+            "comment".into(),
+        ]
+    } else {
+        columns.to_vec()
+    };
+    let mut raw_rows = Vec::with_capacity(values.len());
+    for tuple in values {
+        if tuple.len() > target_cols.len() {
+            return Err(DbError::InvalidArgument(format!(
+                "INSERT INTO {table}: row has {} values for {} columns",
+                tuple.len(),
+                target_cols.len()
+            )));
+        }
+        let mut obj = BTreeMap::new();
+        for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+            let val = eval_expr(expr, &empty_row, empty_ctx);
+            obj.insert(col.to_ascii_lowercase(), val);
+        }
+        if let Some(err) = empty_ctx.take_eval_error() {
+            return Err(err);
+        }
+        if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+            return Err(regex_abort_error(qctx));
+        }
+        if !rls_policies.is_empty() && !row_satisfies_rls(&obj, rls_policies) {
+            return Err(DbError::PermissionDenied(format!(
+                "new row violates row-level security policy for table '{table}'"
+            )));
+        }
+        let jv = JsonValue::Object(obj);
+        // Validate every row up front so a bad row N never leaves rows 1..N-1 persisted.
+        let _ = crate::model::eval::EvalScore::from_json(&jv)?;
+        raw_rows.push(jv);
+    }
+    Ok(raw_rows)
+}
+
+/// Leader-evaluated concrete rows for replicated SQL `INSERT INTO spans/scores` statements.
+pub(crate) enum MaterializedBuiltinInsert {
+    Spans {
+        spans: Vec<Span>,
+        branch: Option<String>,
+        effective_tenant: String,
+    },
+    Scores {
+        items: Vec<(crate::model::eval::EvalScore, bool)>,
+    },
+}
+
+/// Evaluate a SQL `INSERT INTO spans/scores` statement ONCE on the Raft leader into concrete,
+/// deterministic serialized rows (materializing `now()`, `now64()`, `rand()`, `generateUUIDv4()`,
+/// random IDs, and wall-clock timestamps once before proposal) so every Raft voter applies
+/// byte-identical rows. Returns `Ok(None)` when `stmt` is not a built-in span/score insert.
+pub(crate) fn materialize_builtin_insert_for_replication(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_db: &str,
+    active_role: Option<&str>,
+    qctx: &QueryExecutionContext,
+) -> Result<Option<MaterializedBuiltinInsert>> {
+    let Statement::InsertInto {
+        database,
+        table,
+        columns,
+        values,
+        branch,
+    } = stmt
+    else {
+        return Ok(None);
+    };
+    let database = database.as_deref().unwrap_or(active_db);
+    if resolve_custom_table_name(db, table).is_some()
+        || !database.eq_ignore_ascii_case("default")
+    {
+        return Ok(None);
+    }
+    if !is_builtin_span_insert_table(table) && !is_builtin_score_insert_table(table) {
+        return Ok(None);
+    }
+
+    let caller = resolve_caller_identity(db, active_role)?;
+    let rls_policies = check_dml_table_and_rls(db, active_role, table)?;
+    let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+    let empty_ctx = EvalContext {
+        dictionaries: Some(Arc::clone(db.dictionaries())),
+        caller_tenant: caller.tenant_scope.clone(),
+        is_admin: caller.is_admin,
+        is_superuser: caller.is_superuser,
+        dict_access,
+        extras: eval_ctx_extras_from_qctx(qctx),
+        ..EvalContext::default()
+    };
+
+    if is_builtin_span_insert_table(table) {
+        let eff_branch = branch
+            .as_deref()
+            .or(qctx.branch.as_deref())
+            .filter(|br| *br != crate::storage::branching::MAIN_BRANCH)
+            .map(str::to_string);
+        let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let spans = eval_builtin_spans_insert_rows(
+            table,
+            columns,
+            values,
+            &empty_ctx,
+            &rls_policies,
+            qctx,
+        )?;
+        let mut normalized = crate::cluster::multi_raft::normalize_spans_for_replication(spans);
+        db.validate_span_write_scope(&mut normalized, active_role)?;
+        return Ok(Some(MaterializedBuiltinInsert::Spans {
+            spans: normalized,
+            branch: eff_branch,
+            effective_tenant: eff_tenant,
+        }));
+    }
+
+    if branch.is_some() {
+        return Err(DbError::InvalidArgument(format!(
+            "INSERT INTO ... BRANCH is currently supported on 'spans' (got '{table}')"
+        )));
+    }
+    db.check_score_write_rbac(active_role)?;
+    let raw_rows = eval_builtin_scores_insert_rows(
+        table,
+        columns,
+        values,
+        &empty_ctx,
+        &rls_policies,
+        qctx,
+    )?;
+    let mut scores = Vec::with_capacity(raw_rows.len());
+    let mut deleted_flags = Vec::with_capacity(raw_rows.len());
+    for v in &raw_rows {
+        scores.push(crate::model::eval::EvalScore::from_json(v)?);
+        deleted_flags.push(crate::model::eval::is_deleted_score_json(v));
+    }
+    db.validate_score_json_write_scope(&raw_rows, &mut scores, active_role)?;
+    let items: Vec<(crate::model::eval::EvalScore, bool)> =
+        crate::cluster::multi_raft::normalize_scores_lww_for_replication(
+            scores.into_iter().zip(deleted_flags).collect(),
+        );
+    Ok(Some(MaterializedBuiltinInsert::Scores { items }))
 }
 
 /// One key's current last-write-wins winner in a scan that evaluates a pushed-down filter
@@ -8533,47 +8869,18 @@ fn execute_statement_inner_body(
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
             }
-            if table.eq_ignore_ascii_case("spans")
-                || table.eq_ignore_ascii_case("observations")
-                || table.eq_ignore_ascii_case("tracer_observation_span")
-            {
+            if is_builtin_span_insert_table(&table) {
                 let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
                 let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
-                let target_cols: Vec<String> = if columns.is_empty() {
-                    vec![
-                        "trace_id".into(),
-                        "span_id".into(),
-                        "name".into(),
-                        "kind".into(),
-                        "model".into(),
-                        "output_text".into(),
-                        "step_index".into(),
-                        "status".into(),
-                    ]
-                } else {
-                    columns.clone()
-                };
-                let mut spans = Vec::with_capacity(values.len());
-                for tuple in values {
-                    if tuple.len() > target_cols.len() {
-                        return Err(DbError::InvalidArgument(format!(
-                            "INSERT INTO {table}: row has {} values for {} columns",
-                            tuple.len(),
-                            target_cols.len()
-                        )));
-                    }
-                    let mut obj = BTreeMap::new();
-                    for (col, expr) in target_cols.iter().zip(tuple.iter()) {
-                        let val = eval_expr(expr, &empty_row, &empty_ctx);
-                        obj.insert(col.clone(), val);
-                    }
-                    if let Some(err) = empty_ctx.take_eval_error() {
-                        return Err(err);
-                    }
-                    let span = crate::model::span::Span::from_json(&JsonValue::Object(obj))?;
-                    spans.push(span);
-                }
+                let spans = eval_builtin_spans_insert_rows(
+                    &table,
+                    &columns,
+                    &values,
+                    &empty_ctx,
+                    &rls_policies,
+                    qctx,
+                )?;
                 let written = if let Some(br) = eff_branch
                     && br != crate::storage::branching::MAIN_BRANCH
                 {
@@ -8582,6 +8889,27 @@ fn execute_statement_inner_body(
                 } else {
                     db.ingest_spans_dedup_as_role(spans, active_role)?.len()
                 };
+                db.bump_data_generation();
+                return Ok(ok_status_res("INSERT", written as i64, start));
+            }
+            if is_builtin_score_insert_table(&table) {
+                if branch.is_some() {
+                    return Err(DbError::InvalidArgument(format!(
+                        "INSERT INTO ... BRANCH is currently supported on 'spans' (got '{table}')"
+                    )));
+                }
+                let raw_rows = eval_builtin_scores_insert_rows(
+                    &table,
+                    &columns,
+                    &values,
+                    &empty_ctx,
+                    &rls_policies,
+                    qctx,
+                )?;
+                // Atomic multi-row batch persist: all rows were already evaluated, parsed, and
+                // RLS-checked above; `ingest_score_json_as_role` validates RBAC + tenant write
+                // scope across the entire batch before writing any row to WAL/LSM.
+                let written = db.ingest_score_json_as_role(&raw_rows, active_role)?;
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", written as i64, start));
             }
@@ -34130,7 +34458,7 @@ fn execute_select_leaf_inner(
         let active_segs = s3_eng.list_active_segments()?;
         plan.segments_total = active_segs.len();
 
-        let mut dedup: HashMap<SpanLwwKey, (u64, u64, Span)> = HashMap::new();
+        let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
         if let Some(s3_terms) = fst_plan.s3_conjunctive_terms() {
             // Remote `.tidx` FST range GETs -> hydrate matching `(seg, row_ids)` and expand
             // matched traces via `read_trace_spans` whenever LWW/tombstones may exist in other segments!
@@ -34284,8 +34612,10 @@ fn execute_select_leaf_inner(
         }
         loaded_spans = dedup
             .into_values()
-            .map(|(_, _, sp)| sp)
-            .filter(|sp| !span_is_lww_deleted(sp))
+            .filter_map(|merger| {
+                let (_, del, _, sp) = merger.finalize();
+                (!del).then_some(sp)
+            })
             .collect();
         loaded_spans.sort_by_key(|a| a.start_ns);
 
@@ -36170,7 +36500,17 @@ fn execute_select_leaf_inner(
             } else {
                 None
             };
-            let lww_filtered = lww_active && pre_where_core.is_some();
+            let has_partial_spans = lww_active
+                && (memtable_snap.iter().any(|sp| sp.has_incomplete_partial_mask())
+                    || matching_segs.iter().any(|seg| {
+                        !matches!(
+                            seg.has_any_shredded_attr_key(&[crate::model::ids::ATTR_PARTIAL_MASK]),
+                            Ok(Some(false))
+                        )
+                    }));
+            let lww_filtered = lww_active && pre_where_core.is_some() && !has_partial_spans;
+            let defer_pre_where_until_post_merge =
+                lww_active && pre_where_core.is_some() && has_partial_spans;
             // When the WHERE clause constrains `span_id` (or `id`) to an exact canonical 16-hex
             // literal and no raw non-canonical IDs exist, scan only rows with that `span_id`:
             // `Span::lww_key()` includes `span_id`, so no row with a different `span_id` can ever
@@ -36188,7 +36528,7 @@ fn execute_select_leaf_inner(
 
             // Stream row groups lock-free with per-row-group pruning, deadline checks, memory budgets,
             // AND read-time LWW (`_version`/`_peerdb_version` winner + `is_deleted`/`_peerdb_is_deleted` filter)!
-            let mut dedup: HashMap<SpanLwwKey, (u64, u64, Span)> = HashMap::new();
+            let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
             let mut filtered_dedup: HashMap<SpanLwwKey, LwwFilteredWinner> = HashMap::new();
             for seg in &matching_segs {
                 qctx.check()?;
@@ -36261,6 +36601,7 @@ fn execute_select_leaf_inner(
                     }
                 } else if is_span_table
                     && !stmt_uses_bm25
+                    && !defer_pre_where_until_post_merge
                     && let Some(surv_rows) = eval_seg_prefilter_rows(
                         seg,
                         fb_vec_pred.as_ref(),
@@ -36314,7 +36655,7 @@ fn execute_select_leaf_inner(
                                     ))?;
                                     continue;
                                 }
-                                if !keep {
+                                if !defer_pre_where_until_post_merge && !keep {
                                     continue;
                                 }
                                 qctx.reserve_memory(512 + sp.output_text.len())?;
@@ -36338,7 +36679,7 @@ fn execute_select_leaf_inner(
                     continue;
                 }
                 let span: &Span = &sp;
-                let keep = passes_pre_where(span);
+                let keep = defer_pre_where_until_post_merge || passes_pre_where(span);
                 if lww_filtered {
                     qctx.reserve_memory(insert_span_lww_filtered(
                         &mut filtered_dedup,
@@ -36363,8 +36704,16 @@ fn execute_select_leaf_inner(
             } else {
                 dedup
                     .into_values()
-                    .map(|(_, _, sp)| sp)
-                    .filter(|sp| !span_is_lww_deleted(sp))
+                    .filter_map(|merger| {
+                        let (_, del, _, sp) = merger.finalize();
+                        if del {
+                            return None;
+                        }
+                        if defer_pre_where_until_post_merge && !passes_pre_where(&sp) {
+                            return None;
+                        }
+                        Some(sp)
+                    })
                     .collect()
             };
             loaded_spans.sort_by_key(|a| a.start_ns);
@@ -52648,7 +52997,9 @@ fn extract_row_bm25_tokens(row: &RowMap, col_lower: Option<&str>) -> Vec<String>
         if let Some(JsonValue::Object(attrs)) = row.get("attributes") {
             let mut jpaths = Vec::new();
             for (k, v) in attrs {
-                if k == crate::model::span::ATTR_RLS_TENANT_SCOPE {
+                if k == crate::model::span::ATTR_RLS_TENANT_SCOPE
+                    || k == crate::model::span::ATTR_PARTIAL_MASK
+                {
                     continue;
                 }
                 jpaths.clear();
@@ -53108,7 +53459,9 @@ fn accumulate_row_bm25_parsed(
         for_each_span_row_bm25_input(row, |s| chunks.push(s.to_owned()));
         if let Some(JsonValue::Object(attrs)) = row.get("attributes") {
             for (k, v) in attrs {
-                if k == crate::model::span::ATTR_RLS_TENANT_SCOPE {
+                if k == crate::model::span::ATTR_RLS_TENANT_SCOPE
+                    || k == crate::model::span::ATTR_PARTIAL_MASK
+                {
                     continue;
                 }
                 v.flatten_paths(k, &mut jpaths);
@@ -111315,7 +111668,7 @@ fn exact_fulltext_matching_ids_from_snapshot(
     if lww_dedup {
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> = snap.segs.iter().collect();
         sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
-        let mut dedup: HashMap<SpanLwwKey, (u64, u64, Span)> = HashMap::new();
+        let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
         for seg in sorted_segs {
             qctx.check()?;
             let seg_id = seg.zonemap.segment_id;
@@ -111339,8 +111692,9 @@ fn exact_fulltext_matching_ids_from_snapshot(
         }
         let mut acc = parsed.new_accum();
         let mut jpaths: Vec<(String, String)> = Vec::new();
-        for (i, (_, _, mut sp)) in dedup.into_values().enumerate() {
-            if span_is_lww_deleted(&sp) {
+        for (i, merger) in dedup.into_values().enumerate() {
+            let (_, del, _, mut sp) = merger.finalize();
+            if del {
                 continue;
             }
             if (i & 63) == 0 {
@@ -111727,7 +112081,7 @@ fn exact_bm25_full_corpus_topk_offlock(
     if lww_dedup {
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> = segs.iter().collect();
         sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
-        let mut dedup: HashMap<SpanLwwKey, (u64, u64, Span)> = HashMap::new();
+        let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
         for seg in sorted_segs {
             qctx.check()?;
             let seg_id = seg.zonemap.segment_id;
@@ -111748,8 +112102,9 @@ fn exact_bm25_full_corpus_topk_offlock(
         }
         let mut acc = parsed.new_accum();
         let mut jpaths: Vec<(String, String)> = Vec::new();
-        for (_, _, mut sp) in dedup.into_values() {
-            if span_is_lww_deleted(&sp) {
+        for merger in dedup.into_values() {
+            let (_, del, _, mut sp) = merger.finalize();
+            if del {
                 continue;
             }
             qctx.check()?;
@@ -112329,7 +112684,7 @@ fn try_execute_cbo_hybrid_search(
         let track_uncovered = spec.query_vector.is_some();
         let mut uncovered_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
         let live_spans: Vec<Span> = if lww_dedup {
-            let mut dedup: HashMap<SpanLwwKey, (u64, u64, Span)> = HashMap::new();
+            let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
             for seg in sorted_segs {
                 qctx.check()?;
                 segments_scanned.set(segments_scanned.get() + 1);
@@ -112350,7 +112705,10 @@ fn try_execute_cbo_hybrid_search(
             }
             dedup
                 .into_values()
-                .filter_map(|(_, _, sp)| (!span_is_lww_deleted(&sp)).then_some(sp))
+                .filter_map(|merger| {
+                    let (_, del, _, sp) = merger.finalize();
+                    (!del).then_some(sp)
+                })
                 .collect()
         } else {
             let mut raw_live: Vec<Span> = Vec::new();
@@ -112445,7 +112803,7 @@ fn try_execute_cbo_hybrid_search(
         };
 
         let live_spans: Vec<Span> = if lww_dedup {
-            let mut dedup: HashMap<SpanLwwKey, (u64, u64, Span)> = HashMap::new();
+            let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
             for seg in sorted_segs {
                 if !cand_traces
                     .iter()
@@ -112467,7 +112825,10 @@ fn try_execute_cbo_hybrid_search(
             }
             dedup
                 .into_values()
-                .filter_map(|(_, _, sp)| (!span_is_lww_deleted(&sp)).then_some(sp))
+                .filter_map(|merger| {
+                    let (_, del, _, sp) = merger.finalize();
+                    (!del).then_some(sp)
+                })
                 .collect()
         } else {
             let mut raw_live: Vec<Span> = Vec::new();

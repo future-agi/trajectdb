@@ -7113,6 +7113,144 @@ fn handle_query(
     handle_query_impl(db, req, principal, false, false)
 }
 
+/// Apply a leader-materialized built-in `INSERT INTO spans/scores` envelope during Multi-Raft
+/// state-machine apply so every Raft voter persists byte-identical rows evaluated once on the
+/// leader. Ignored completely outside replicated apply so untrusted clients can never spoof it.
+fn try_apply_raft_materialized_builtin_insert(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> Option<HttpResponse> {
+    if !(crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
+    {
+        return None;
+    }
+    let body_str = std::str::from_utf8(&req.body).ok()?;
+    let val = json::parse(body_str).ok()?;
+    let obj = val.as_object()?;
+    let fmt = obj
+        .get("_tdb_raft_materialized_format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("sql_json");
+    let format_ok = |written: usize| -> HttpResponse {
+        if fmt == "ch_text" {
+            HttpResponse::bytes(
+                200,
+                "text/plain; charset=utf-8",
+                format!("OK {written}\n").into_bytes(),
+            )
+        } else {
+            let mut out = BTreeMap::new();
+            out.insert(
+                "columns".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("status".into()),
+                    JsonValue::String("affected_rows".into()),
+                ]),
+            );
+            out.insert("row_count".into(), JsonValue::Int(1));
+            out.insert(
+                "rows".into(),
+                JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                    ("status".into(), JsonValue::String("INSERT".into())),
+                    ("affected_rows".into(), JsonValue::Int(written as i64)),
+                ]))]),
+            );
+            HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+        }
+    };
+    let format_err = |e: crate::DbError| -> HttpResponse {
+        let status = match &e {
+            crate::DbError::PermissionDenied(_) => 403,
+            crate::DbError::InvalidArgument(_)
+            | crate::DbError::QueryParse(_)
+            | crate::DbError::QueryExec(_)
+            | crate::DbError::Json(_) => 400,
+            crate::DbError::NotFound(_) => 404,
+            crate::DbError::Conflict(_) => 409,
+            crate::DbError::ResourceExhausted(_) => 429,
+            _ => 500,
+        };
+        if fmt == "ch_text" {
+            HttpResponse::bytes(
+                status,
+                "text/plain; charset=utf-8",
+                format!("Code: 62. DB::Exception: {e}\n").into_bytes(),
+            )
+        } else {
+            HttpResponse::error_json(status, &e.to_string())
+        }
+    };
+
+    if let Some(arr) = obj
+        .get("_tdb_raft_materialized_spans")
+        .and_then(|v| v.as_array())
+    {
+        let mut spans = Vec::with_capacity(arr.len());
+        for item in arr {
+            match Span::from_internal_json(item) {
+                Ok(sp) => spans.push(sp),
+                Err(e) => return Some(format_err(e)),
+            }
+        }
+        let branch = obj
+            .get("_tdb_raft_materialized_branch")
+            .and_then(|v| v.as_str())
+            .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
+        let eff_tenant = obj
+            .get("_tdb_raft_materialized_tenant")
+            .and_then(|v| v.as_str())
+            .unwrap_or(crate::storage::branching::DEFAULT_TENANT_ID);
+        let res = if let Some(br) = branch {
+            db.write_spans_to_branch_as_role(br, eff_tenant, spans, principal.resolved_role.as_deref())
+                .map(|ids| ids.len())
+        } else {
+            db.ingest_spans_dedup_as_role(spans, principal.resolved_role.as_deref())
+                .map(|ids| ids.len())
+        };
+        return Some(match res {
+            Ok(written) => {
+                db.bump_data_generation();
+                format_ok(written)
+            }
+            Err(e) => format_err(e),
+        });
+    }
+
+    if let Some(arr) = obj
+        .get("_tdb_raft_materialized_scores")
+        .and_then(|v| v.as_array())
+    {
+        let mut items = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let Some(sc_val) = entry.get("score") else {
+                return Some(format_err(crate::DbError::InvalidArgument(
+                    "materialized score entry missing 'score' field".into(),
+                )));
+            };
+            let sc = match crate::model::eval::EvalScore::from_json(sc_val) {
+                Ok(sc) => sc,
+                Err(e) => return Some(format_err(e)),
+            };
+            let is_del = entry
+                .get("is_deleted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            items.push((sc, is_del));
+        }
+        return Some(match db.put_scores_lww_replicated(items) {
+            Ok(written) => {
+                db.bump_data_generation();
+                format_ok(written)
+            }
+            Err(e) => format_err(e),
+        });
+    }
+
+    None
+}
+
 fn handle_query_impl(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -7120,6 +7258,11 @@ fn handle_query_impl(
     allow_internal_dremel: bool,
     force_read_only: bool,
 ) -> HttpResponse {
+    if !force_read_only
+        && let Some(resp) = try_apply_raft_materialized_builtin_insert(db, req, principal)
+    {
+        return resp;
+    }
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
     };
@@ -10495,6 +10638,9 @@ fn handle_clickhouse_http(
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
+    if let Some(resp) = try_apply_raft_materialized_builtin_insert(db, req, principal) {
+        return resp;
+    }
     use crate::server::ch_http_format::{
         apply_inline_settings_readonly, check_clickhouse_readonly_sql,
         parse_clickhouse_set_statement, parse_request_clickhouse_readonly,

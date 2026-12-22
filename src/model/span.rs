@@ -2,15 +2,15 @@
 //! Aligns with OpenTelemetry GenAI, MCP, and OpenInference semantic conventions.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::codec::json::{self, JsonValue};
 use crate::codec::varint;
 use crate::error::{DbError, Result};
 pub use crate::model::ids::{
-    is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE,
+    is_internal_raw_id_attr, ATTR_PARTIAL_MASK, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID,
+    ATTR_RAW_TRACE_ID, ATTR_RLS_TENANT_SCOPE,
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
@@ -137,6 +137,563 @@ pub fn lww_winner_replaces(
     incoming_rank: usize,
 ) -> bool {
     (incoming_ver, incoming_del, incoming_rank) > (existing_ver, existing_del, existing_rank)
+}
+
+#[inline]
+pub fn lww_winner_replaces_u128(
+    existing_ver: u64,
+    existing_del: bool,
+    existing_rank: u128,
+    incoming_ver: u64,
+    incoming_del: bool,
+    incoming_rank: u128,
+) -> bool {
+    (incoming_ver, incoming_del, incoming_rank) > (existing_ver, existing_del, existing_rank)
+}
+
+/// Versioned, deterministic per-field presence bitmask and attribute-clear set for partial span
+/// updates.
+///
+/// Each bit in `present` records whether the corresponding mutable [`Span`] field was explicitly
+/// supplied in the write payload (whether set to a value or explicitly cleared to `0`/`0.0`/`""`/
+/// `null`/`[]`), distinguishing explicit clears from omitted fields. Merging is strictly
+/// associative across arbitrary compaction/replication groupings:
+/// `(v3 ⊕ v2) ⊕ v1 == v3 ⊕ (v2 ⊕ v1)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialSpanMask {
+    pub present: u64,
+    pub clear_all_attrs: bool,
+    pub cleared_attrs: BTreeSet<String>,
+}
+
+impl PartialSpanMask {
+    pub const SCHEMA_VERSION: i64 = 1;
+
+    pub const BIT_PARENT_SPAN_ID: u64 = 1 << 0;
+    pub const BIT_SESSION_ID: u64 = 1 << 1;
+    pub const BIT_CONVERSATION_ID: u64 = 1 << 2;
+    pub const BIT_USER_ID: u64 = 1 << 3;
+    pub const BIT_AGENT_NAME: u64 = 1 << 4;
+    pub const BIT_AGENT_VERSION: u64 = 1 << 5;
+    pub const BIT_GENERATION_ID: u64 = 1 << 6;
+    pub const BIT_ROLLOUT_GROUP_ID: u64 = 1 << 7;
+    pub const BIT_EMBODIMENT_ID: u64 = 1 << 8;
+    pub const BIT_NAME: u64 = 1 << 9;
+    pub const BIT_OPERATION_NAME: u64 = 1 << 10;
+    pub const BIT_KIND: u64 = 1 << 11;
+    pub const BIT_PROVIDER: u64 = 1 << 12;
+    pub const BIT_MODEL: u64 = 1 << 13;
+    pub const BIT_START_NS: u64 = 1 << 14;
+    pub const BIT_END_NS: u64 = 1 << 15;
+    pub const BIT_STATUS: u64 = 1 << 16;
+    pub const BIT_STATUS_MESSAGE: u64 = 1 << 17;
+    pub const BIT_FINISH_REASON: u64 = 1 << 18;
+    pub const BIT_INPUT_TOKENS: u64 = 1 << 19;
+    pub const BIT_OUTPUT_TOKENS: u64 = 1 << 20;
+    pub const BIT_CACHE_READ_TOKENS: u64 = 1 << 21;
+    pub const BIT_CACHE_WRITE_TOKENS: u64 = 1 << 22;
+    pub const BIT_REASONING_TOKENS: u64 = 1 << 23;
+    pub const BIT_COST_USD: u64 = 1 << 24;
+    pub const BIT_STEP_INDEX: u64 = 1 << 25;
+    pub const BIT_TOOL_NAME: u64 = 1 << 26;
+    pub const BIT_TOOL_ARGS: u64 = 1 << 27;
+    pub const BIT_TOOL_RESULT: u64 = 1 << 28;
+    pub const BIT_MCP_METHOD: u64 = 1 << 29;
+    pub const BIT_MCP_RESOURCE_URI: u64 = 1 << 30;
+    pub const BIT_INPUT: u64 = 1 << 31;
+    pub const BIT_OUTPUT_TEXT: u64 = 1 << 32;
+    pub const BIT_EXPERIMENT_ID: u64 = 1 << 33;
+    pub const BIT_DATASET_ITEM_ID: u64 = 1 << 34;
+    pub const BIT_FORKED_FROM_TRACE: u64 = 1 << 35;
+    pub const BIT_FORKED_FROM_STEP: u64 = 1 << 36;
+    pub const BIT_EMBEDDING: u64 = 1 << 37;
+    pub const BIT_TAGS: u64 = 1 << 38;
+    pub const BIT_EVENTS: u64 = 1 << 39;
+    pub const ALL_FIELD_BITS: u64 = (1u64 << 40) - 1;
+
+    /// Full wholesale mask: every field present and all older attributes replaced.
+    #[inline]
+    pub fn full() -> Self {
+        Self {
+            present: Self::ALL_FIELD_BITS,
+            clear_all_attrs: true,
+            cleared_attrs: BTreeSet::new(),
+        }
+    }
+
+    /// Returns `true` when every field bit is set and `clear_all_attrs` is enabled, so no older
+    /// version can contribute any field or attribute.
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        (self.present & Self::ALL_FIELD_BITS) == Self::ALL_FIELD_BITS && self.clear_all_attrs
+    }
+
+    #[inline]
+    pub fn has(&self, bit: u64) -> bool {
+        (self.present & bit) != 0
+    }
+
+    /// Canonical, deterministic JSON string encoding (`BTreeMap` + sorted `BTreeSet` array,
+    /// immune to comma-splitting and hash-seed ordering).
+    pub fn encode(&self) -> String {
+        let mut obj = BTreeMap::new();
+        obj.insert("v".into(), JsonValue::Int(Self::SCHEMA_VERSION));
+        obj.insert(
+            "m".into(),
+            JsonValue::Int((self.present & Self::ALL_FIELD_BITS) as i64),
+        );
+        if self.clear_all_attrs {
+            obj.insert("a".into(), JsonValue::Int(1));
+        } else if !self.cleared_attrs.is_empty() {
+            obj.insert(
+                "c".into(),
+                JsonValue::Array(
+                    self.cleared_attrs
+                        .iter()
+                        .map(|k| JsonValue::String(k.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        JsonValue::Object(obj).to_canonical_string()
+    }
+
+    /// Decode a canonical `ATTR_PARTIAL_MASK` string.
+    pub fn decode(raw: &str) -> Option<Self> {
+        let parsed = json::parse(raw).ok()?;
+        let obj = parsed.as_object()?;
+        let ver = obj.get("v").and_then(|x| x.as_i64())?;
+        if ver != Self::SCHEMA_VERSION {
+            return None;
+        }
+        let present = obj.get("m").and_then(|x| x.as_u64())? & Self::ALL_FIELD_BITS;
+        let clear_all_attrs = obj
+            .get("a")
+            .is_some_and(|x| x.as_i64() == Some(1) || x.as_bool() == Some(true));
+        let mut cleared_attrs = BTreeSet::new();
+        if !clear_all_attrs
+            && let Some(arr) = obj.get("c").and_then(|x| x.as_array())
+        {
+            for item in arr {
+                if let Some(k) = item.as_str()
+                    && !k.is_empty()
+                {
+                    cleared_attrs.insert(k.to_string());
+                }
+            }
+        }
+        Some(Self {
+            present,
+            clear_all_attrs,
+            cleared_attrs,
+        })
+    }
+
+    /// Derive a [`PartialSpanMask`] from the raw client JSON object before any field defaults or
+    /// fast-path key removals occur.
+    pub fn from_json_object(v: &JsonValue) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self::from_json_map(obj))
+    }
+
+    /// Zero-clone counterpart of [`Self::from_json_object`] operating directly on a JSON map.
+    pub fn from_json_map(obj: &BTreeMap<String, JsonValue>) -> Self {
+        let has_any = |keys: &[&str]| keys.iter().any(|k| obj.contains_key(*k));
+        let mut present = 0u64;
+
+        if has_any(&["parent_span_id", "parent_id"]) {
+            present |= Self::BIT_PARENT_SPAN_ID;
+        }
+        if has_any(&["session_id", "trace_session_id"]) {
+            present |= Self::BIT_SESSION_ID;
+        }
+        if has_any(&["conversation_id"]) {
+            present |= Self::BIT_CONVERSATION_ID;
+        }
+        if has_any(&["user_id", "end_user_id"]) {
+            present |= Self::BIT_USER_ID;
+        }
+        if has_any(&["agent_name", "service_name"]) {
+            present |= Self::BIT_AGENT_NAME;
+        }
+        if has_any(&["agent_version"]) {
+            present |= Self::BIT_AGENT_VERSION;
+        }
+        if has_any(&["generation_id"]) {
+            present |= Self::BIT_GENERATION_ID;
+        }
+        if has_any(&["rollout_group_id"]) {
+            present |= Self::BIT_ROLLOUT_GROUP_ID;
+        }
+        if has_any(&["embodiment_id"]) {
+            present |= Self::BIT_EMBODIMENT_ID;
+        }
+        if has_any(&["name"]) {
+            present |= Self::BIT_NAME;
+        }
+        if has_any(&["operation_name"]) {
+            present |= Self::BIT_OPERATION_NAME;
+        }
+        if has_any(&["kind", "observation_type", "type"]) {
+            present |= Self::BIT_KIND;
+        }
+        if has_any(&["provider", "llm_provider"]) {
+            present |= Self::BIT_PROVIDER;
+        }
+        if has_any(&["model", "model_name"]) {
+            present |= Self::BIT_MODEL;
+        }
+        // Treat `start_ns: 0` (unset sentinel) or `start_ns: null` as omitted unless another
+        // start timestamp alias carries a concrete value.
+        let has_explicit_start = ["start_ns", "start_time", "start_time_unix_nano", "timestamp"]
+            .iter()
+            .any(|&k| match obj.get(k) {
+                None | Some(JsonValue::Null) => false,
+                Some(val) if k == "start_ns" && val.as_u64() == Some(0) => false,
+                Some(_) => true,
+            });
+        if has_explicit_start {
+            present |= Self::BIT_START_NS;
+        }
+        let has_explicit_end = [
+            "end_ns",
+            "end_time",
+            "end_time_unix_nano",
+            "latency_ms",
+            "duration_ms",
+        ]
+        .iter()
+        .any(|&k| obj.get(k).is_some_and(|val| !matches!(val, JsonValue::Null)));
+        if has_explicit_end {
+            present |= Self::BIT_END_NS;
+        }
+        if has_any(&["status", "status_code"]) {
+            present |= Self::BIT_STATUS;
+        }
+        if has_any(&["status_message"]) {
+            present |= Self::BIT_STATUS_MESSAGE;
+        }
+        if has_any(&["finish_reason"]) {
+            present |= Self::BIT_FINISH_REASON;
+        }
+        if has_any(&["input_tokens", "prompt_tokens"]) {
+            present |= Self::BIT_INPUT_TOKENS;
+        }
+        if has_any(&["output_tokens", "completion_tokens"]) {
+            present |= Self::BIT_OUTPUT_TOKENS;
+        }
+        if has_any(&["cache_read_tokens"]) {
+            present |= Self::BIT_CACHE_READ_TOKENS;
+        }
+        if has_any(&["cache_write_tokens"]) {
+            present |= Self::BIT_CACHE_WRITE_TOKENS;
+        }
+        if has_any(&["reasoning_tokens"]) {
+            present |= Self::BIT_REASONING_TOKENS;
+        }
+        if has_any(&["cost_usd", "cost", "total_cost"]) {
+            present |= Self::BIT_COST_USD;
+        }
+        if has_any(&["step_index"]) {
+            present |= Self::BIT_STEP_INDEX;
+        }
+        if has_any(&["tool_name"]) {
+            present |= Self::BIT_TOOL_NAME;
+        }
+        if has_any(&["tool_args"]) {
+            present |= Self::BIT_TOOL_ARGS;
+        }
+        if has_any(&["tool_result"]) {
+            present |= Self::BIT_TOOL_RESULT;
+        }
+        if has_any(&["mcp_method"]) {
+            present |= Self::BIT_MCP_METHOD;
+        }
+        if has_any(&["mcp_resource_uri"]) {
+            present |= Self::BIT_MCP_RESOURCE_URI;
+        }
+        if has_any(&["input", "input_text", "input_messages"]) {
+            present |= Self::BIT_INPUT;
+        }
+        if has_any(&["output_text", "output"]) {
+            present |= Self::BIT_OUTPUT_TEXT;
+        }
+        if has_any(&["experiment_id"]) {
+            present |= Self::BIT_EXPERIMENT_ID;
+        }
+        if has_any(&["dataset_item_id"]) {
+            present |= Self::BIT_DATASET_ITEM_ID;
+        }
+        if has_any(&["forked_from_trace"]) {
+            present |= Self::BIT_FORKED_FROM_TRACE;
+        }
+        if has_any(&["forked_from_step"]) {
+            present |= Self::BIT_FORKED_FROM_STEP;
+        }
+        if has_any(&["embedding"]) {
+            present |= Self::BIT_EMBEDDING;
+        }
+        if has_any(&["tags"]) {
+            present |= Self::BIT_TAGS;
+        }
+        if has_any(&["events"]) {
+            present |= Self::BIT_EVENTS;
+        }
+
+        let mut clear_all_attrs = false;
+        let mut cleared_attrs = BTreeSet::new();
+        let is_attr_control_key = |k: &str| {
+            is_internal_raw_id_attr(k)
+                || matches!(
+                    k,
+                    "_version" | "_peerdb_version" | "is_deleted" | "_peerdb_is_deleted"
+                )
+        };
+
+        // Explicit `attributes: {}` or `attributes: null` (and likewise `metadata: {}` / `null`)
+        // signals an explicit clear of all older user attributes.
+        for container_key in ["attributes", "metadata"] {
+            if let Some(val) = obj.get(container_key) {
+                match val {
+                    JsonValue::Null => clear_all_attrs = true,
+                    JsonValue::Object(map) => {
+                        if map.is_empty() {
+                            clear_all_attrs = true;
+                        } else {
+                            for (k, av) in map {
+                                if matches!(av, JsonValue::Null) && !is_attr_control_key(k) {
+                                    cleared_attrs.insert(k.clone());
+                                }
+                            }
+                        }
+                    }
+                    JsonValue::String(s) if container_key == "metadata" => {
+                        if let Ok(JsonValue::Object(map)) = json::parse(s) {
+                            if map.is_empty() {
+                                clear_all_attrs = true;
+                            } else {
+                                for (k, av) in map {
+                                    if matches!(av, JsonValue::Null) && !is_attr_control_key(&k) {
+                                        cleared_attrs.insert(k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for container_key in [
+            "attrs_string",
+            "attrs_number",
+            "attrs_bool",
+            "resource_attrs",
+            "attributes_extra",
+        ] {
+            if let Some(JsonValue::Object(map)) = obj.get(container_key) {
+                for (k, av) in map {
+                    if matches!(av, JsonValue::Null) && !is_attr_control_key(k) {
+                        cleared_attrs.insert(k.clone());
+                    }
+                }
+            }
+        }
+        for (src_key, dst_key) in [
+            ("project_id", "project_id"),
+            ("tracer_project_id", "project_id"),
+            ("tenant_id", "tenant_id"),
+            ("org_id", "org_id"),
+            ("organization_id", "org_id"),
+            ("workspace_id", "workspace_id"),
+            ("customer_id", "customer_id"),
+            ("service_name", "service_name"),
+            ("environment", "environment"),
+            ("prompt_name", "prompt_name"),
+            ("prompt_version", "prompt_version"),
+            ("prompt_version_id", "prompt_version"),
+            ("trace_name", "trace_name"),
+            ("ttft_ms", "ttft_ms"),
+            ("guardrail_triggered", "guardrail_triggered"),
+            ("guardrail_policy", "guardrail_policy"),
+            ("cache_hit", "cache_hit"),
+            ("fallback_used", "fallback_used"),
+        ] {
+            if matches!(obj.get(src_key), Some(JsonValue::Null)) {
+                cleared_attrs.insert(dst_key.to_string());
+            }
+        }
+        if clear_all_attrs {
+            cleared_attrs.clear();
+        }
+        Self {
+            present,
+            clear_all_attrs,
+            cleared_attrs,
+        }
+    }
+}
+
+/// Deterministic, version-ordered, associative LWW + partial-span merger for one [`SpanLwwKey`].
+///
+/// Fast path: when a key has only one version, or when the winning version is a delete tombstone
+/// or a full/wholesale span (no incomplete [`PartialSpanMask`]), zero older spans are retained.
+/// When the winning span is a live partial update, older candidate rows are retained and folded
+/// in strictly descending `(version, is_deleted, rank)` order upon [`Self::finalize`], stopping
+/// at the first delete tombstone barrier or once the merged mask becomes complete.
+#[derive(Debug, Clone)]
+pub struct SpanLwwMerger {
+    best: (u64, bool, u128, u64, Span),
+    older: Vec<(u64, bool, u128, u64, Span)>,
+    next_seq: u64,
+}
+
+impl SpanLwwMerger {
+    #[inline]
+    pub fn new(ver: u64, deleted: bool, rank: u128, span: Span) -> Self {
+        Self {
+            best: (ver, deleted, rank, 0, span),
+            older: Vec::new(),
+            next_seq: 1,
+        }
+    }
+
+    #[inline]
+    pub fn best_ver(&self) -> u64 {
+        self.best.0
+    }
+
+    #[inline]
+    pub fn best_deleted(&self) -> bool {
+        self.best.1
+    }
+
+    #[inline]
+    pub fn best_rank(&self) -> u128 {
+        self.best.2
+    }
+
+    #[inline]
+    pub fn best_span(&self) -> &Span {
+        &self.best.4
+    }
+
+    /// Returns `true` when the current winning span is live and still has an incomplete partial
+    /// mask (so older versions may still backfill omitted fields).
+    #[inline]
+    pub fn needs_older_backfill(&self) -> bool {
+        !self.best.1 && self.best.4.has_incomplete_partial_mask()
+    }
+
+    /// Push another candidate row for the same [`SpanLwwKey`] in arbitrary scan order.
+    /// Returns `true` if this row became the new highest-precedence winner.
+    pub fn push(&mut self, ver: u64, deleted: bool, rank: u128, span: Span) -> bool {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let replaces = (ver, deleted, rank, seq)
+            > (self.best.0, self.best.1, self.best.2, self.best.3);
+        if replaces {
+            let new_needs_backfill = !deleted && span.has_incomplete_partial_mask();
+            let prev = std::mem::replace(&mut self.best, (ver, deleted, rank, seq, span));
+            if new_needs_backfill {
+                self.older.push(prev);
+            } else {
+                self.older.clear();
+            }
+            true
+        } else {
+            if !self.best.1 && self.best.4.has_incomplete_partial_mask() {
+                self.older.push((ver, deleted, rank, seq, span));
+            }
+            false
+        }
+    }
+
+    /// Like [`Self::push`], appending Merkle-DAG hashes of any immediately discarded rows to
+    /// `superseded_refs`. Pair with [`Self::finalize_with_superseded_refs`] for exact Merkle GC.
+    pub fn push_tracking_refs(
+        &mut self,
+        ver: u64,
+        deleted: bool,
+        rank: u128,
+        span: Span,
+        superseded_refs: &mut Vec<Hash256>,
+    ) -> bool {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let replaces = (ver, deleted, rank, seq)
+            > (self.best.0, self.best.1, self.best.2, self.best.3);
+        if replaces {
+            let new_needs_backfill = !deleted && span.has_incomplete_partial_mask();
+            let prev = std::mem::replace(&mut self.best, (ver, deleted, rank, seq, span));
+            if new_needs_backfill {
+                self.older.push(prev);
+            } else {
+                superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&prev.4));
+                for (_, _, _, _, old_sp) in self.older.drain(..) {
+                    superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&old_sp));
+                }
+            }
+            true
+        } else {
+            if !self.best.1 && self.best.4.has_incomplete_partial_mask() {
+                self.older.push((ver, deleted, rank, seq, span));
+            } else {
+                superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&span));
+            }
+            false
+        }
+    }
+
+    /// Finalize into `(winning_version, winning_deleted, winning_rank, merged_span)` with
+    /// strictly version-DESC partial-field resolution independent of input scan order.
+    pub fn finalize(mut self) -> (u64, bool, u128, Span) {
+        if self.best.1 || self.older.is_empty() || !self.best.4.has_incomplete_partial_mask() {
+            return (self.best.0, self.best.1, self.best.2, self.best.4);
+        }
+        self.older.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        for (_, del, _, _, older_sp) in &self.older {
+            if *del {
+                // Tombstone barrier: never resurrect fields from versions at or before a delete.
+                break;
+            }
+            self.best.4.merge_partial_from(older_sp);
+            if !self.best.4.has_incomplete_partial_mask() {
+                break;
+            }
+        }
+        (self.best.0, self.best.1, self.best.2, self.best.4)
+    }
+
+    /// Like [`Self::finalize`], also returning all Merkle-DAG hashes referenced by any input row
+    /// that are NO LONGER referenced by the finalized live span (or all input hashes if deleted).
+    pub fn finalize_with_superseded_refs(
+        self,
+        extra_refs: &mut Vec<Hash256>,
+    ) -> (u64, bool, u128, Span) {
+        let mut all_input_refs = crate::storage::merkle_dag::span_merkle_refs(&self.best.4);
+        for (_, _, _, _, sp) in &self.older {
+            all_input_refs.extend(crate::storage::merkle_dag::span_merkle_refs(sp));
+        }
+        let had_older = !self.older.is_empty();
+        let res = self.finalize();
+        if res.1 {
+            extra_refs.extend(all_input_refs);
+        } else if had_older && !all_input_refs.is_empty() {
+            let kept = crate::storage::merkle_dag::span_merkle_refs(&res.3);
+            for h in all_input_refs {
+                if !kept.contains(&h) {
+                    extra_refs.push(h);
+                }
+            }
+        }
+        res
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1592,28 +2149,34 @@ impl Span {
     }
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
-    /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`]
-    /// and any in-memory [`Self::rls_alert_tenant_override`] that [`Self::to_json`] intentionally
-    /// hides from public API responses.
+    /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`],
+    /// [`ATTR_PARTIAL_MASK`], and any in-memory [`Self::rls_alert_tenant_override`] that
+    /// [`Self::to_json`] intentionally hides from public API responses.
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
         if let JsonValue::Object(ref mut m) = val {
-            if let Some(rls_scope) = self.rls_tenant_scope() {
-                match m.get_mut("attributes") {
-                    Some(JsonValue::Object(attrs)) => {
-                        attrs.insert(
-                            ATTR_RLS_TENANT_SCOPE.into(),
-                            JsonValue::String(rls_scope.to_string()),
-                        );
-                    }
+            let rls_scope = self.rls_tenant_scope().map(str::to_string);
+            let partial_mask = self
+                .attributes
+                .get(ATTR_PARTIAL_MASK)
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if rls_scope.is_some() || partial_mask.is_some() {
+                let attrs = match m.get_mut("attributes") {
+                    Some(JsonValue::Object(attrs)) => attrs,
                     _ => {
-                        let mut attrs = BTreeMap::new();
-                        attrs.insert(
-                            ATTR_RLS_TENANT_SCOPE.into(),
-                            JsonValue::String(rls_scope.to_string()),
-                        );
-                        m.insert("attributes".into(), JsonValue::Object(attrs));
+                        m.insert("attributes".into(), JsonValue::Object(BTreeMap::new()));
+                        match m.get_mut("attributes") {
+                            Some(JsonValue::Object(attrs)) => attrs,
+                            _ => unreachable!(),
+                        }
                     }
+                };
+                if let Some(scope) = rls_scope {
+                    attrs.insert(ATTR_RLS_TENANT_SCOPE.into(), JsonValue::String(scope));
+                }
+                if let Some(mask) = partial_mask {
+                    attrs.insert(ATTR_PARTIAL_MASK.into(), JsonValue::String(mask));
                 }
             }
             self.insert_rls_alert_tenant_override_json(m);
@@ -1622,8 +2185,9 @@ impl Span {
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] and any [`Self::rls_alert_tenant_override`] while public
-    /// [`Self::from_json`] continues to strip or ignore them.
+    /// [`ATTR_RLS_TENANT_SCOPE`], [`ATTR_PARTIAL_MASK`] (present OR absent!), and any
+    /// [`Self::rls_alert_tenant_override`] while public [`Self::from_json`] continues to strip or
+    /// ignore them.
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1632,13 +2196,295 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let partial_mask = v
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_PARTIAL_MASK))
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
         let alert_override = Self::parse_rls_alert_tenant_override_json(v);
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
         }
+        if let Some(mask) = partial_mask {
+            sp.attributes
+                .insert(ATTR_PARTIAL_MASK.into(), JsonValue::String(mask));
+        } else {
+            sp.attributes.remove(ATTR_PARTIAL_MASK);
+        }
         sp.rls_alert_tenant_override = alert_override;
         Ok(sp)
+    }
+
+    /// Decode this span's explicit [`PartialSpanMask`], if present.
+    #[inline]
+    pub fn partial_mask(&self) -> Option<PartialSpanMask> {
+        self.attributes
+            .get(ATTR_PARTIAL_MASK)
+            .and_then(|v| v.as_str())
+            .and_then(PartialSpanMask::decode)
+    }
+
+    /// Returns `true` when this span carries an explicit [`PartialSpanMask`] with at least one
+    /// omitted field or without `clear_all_attrs` set.
+    #[inline]
+    pub fn has_incomplete_partial_mask(&self) -> bool {
+        self.partial_mask().is_some_and(|m| !m.is_complete())
+    }
+
+    /// Stamp or remove [`ATTR_PARTIAL_MASK`] on `self` based on `mask`.
+    pub fn set_partial_mask(&mut self, mask: Option<&PartialSpanMask>) {
+        match mask {
+            Some(m) if !m.is_complete() => {
+                self.attributes
+                    .insert(ATTR_PARTIAL_MASK.into(), JsonValue::String(m.encode()));
+            }
+            _ => {
+                self.attributes.remove(ATTR_PARTIAL_MASK);
+            }
+        }
+    }
+
+    /// Merge omitted fields and attributes from `older` into `self` using explicit presence masks.
+    ///
+    /// - If `self` has NO [`ATTR_PARTIAL_MASK`] (e.g. a legacy wholesale span or struct literal),
+    ///   this is a strict NO-OP (wholesale replacement preserved for backward compatibility).
+    /// - If `self` HAS a [`PartialSpanMask`], ONLY fields whose presence bit is `0` inherit from
+    ///   `older` (if `older`'s mask has that bit set, or `older` is a full span without a mask).
+    ///   Explicit zeros (`0`, `0.0`), empty strings (`""`), `null`s, `SpanKind::Custom`, and
+    ///   `SpanStatus::Unset` have their presence bit set to `1` and are NEVER overwritten!
+    /// - Merged masks record `self.present | older.present`, `self.clear_all || older.clear_all`,
+    ///   and `self.cleared ∪ (older.cleared \ keys(self.attrs))`, making repeated merges strictly
+    ///   associative across partial compaction and arbitrary scan groupings.
+    pub fn merge_partial_from(&mut self, older: &Span) {
+        let Some(mut cur_mask) = self.partial_mask() else {
+            return;
+        };
+        if cur_mask.is_complete() {
+            self.attributes.remove(ATTR_PARTIAL_MASK);
+            return;
+        }
+        let old_mask = older.partial_mask().unwrap_or_else(PartialSpanMask::full);
+
+        macro_rules! inherit_field {
+            ($bit:expr, $field:ident) => {
+                if !cur_mask.has($bit) && old_mask.has($bit) {
+                    self.$field = older.$field.clone();
+                    cur_mask.present |= $bit;
+                }
+            };
+        }
+
+        if !cur_mask.has(PartialSpanMask::BIT_PARENT_SPAN_ID)
+            && old_mask.has(PartialSpanMask::BIT_PARENT_SPAN_ID)
+        {
+            self.parent_span_id = older.parent_span_id;
+            if let Some(raw_pid) = older.attributes.get(ATTR_RAW_PARENT_SPAN_ID) {
+                self.attributes
+                    .insert(ATTR_RAW_PARENT_SPAN_ID.into(), raw_pid.clone());
+            } else {
+                self.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
+            }
+            cur_mask.present |= PartialSpanMask::BIT_PARENT_SPAN_ID;
+        }
+        inherit_field!(PartialSpanMask::BIT_SESSION_ID, session_id);
+        inherit_field!(PartialSpanMask::BIT_CONVERSATION_ID, conversation_id);
+        inherit_field!(PartialSpanMask::BIT_USER_ID, user_id);
+        inherit_field!(PartialSpanMask::BIT_AGENT_NAME, agent_name);
+        inherit_field!(PartialSpanMask::BIT_AGENT_VERSION, agent_version);
+        inherit_field!(PartialSpanMask::BIT_GENERATION_ID, generation_id);
+        inherit_field!(PartialSpanMask::BIT_ROLLOUT_GROUP_ID, rollout_group_id);
+        inherit_field!(PartialSpanMask::BIT_EMBODIMENT_ID, embodiment_id);
+        inherit_field!(PartialSpanMask::BIT_NAME, name);
+        inherit_field!(PartialSpanMask::BIT_OPERATION_NAME, operation_name);
+        if !cur_mask.has(PartialSpanMask::BIT_KIND) && old_mask.has(PartialSpanMask::BIT_KIND) {
+            self.kind = older.kind;
+            cur_mask.present |= PartialSpanMask::BIT_KIND;
+        }
+        inherit_field!(PartialSpanMask::BIT_PROVIDER, provider);
+        inherit_field!(PartialSpanMask::BIT_MODEL, model);
+
+        if !cur_mask.has(PartialSpanMask::BIT_START_NS)
+            && old_mask.has(PartialSpanMask::BIT_START_NS)
+        {
+            self.start_ns = older.start_ns;
+            cur_mask.present |= PartialSpanMask::BIT_START_NS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_END_NS) && old_mask.has(PartialSpanMask::BIT_END_NS) {
+            self.end_ns = older.end_ns;
+            cur_mask.present |= PartialSpanMask::BIT_END_NS;
+        }
+        if cur_mask.has(PartialSpanMask::BIT_START_NS) && cur_mask.has(PartialSpanMask::BIT_END_NS)
+        {
+            if self.end_ns < self.start_ns {
+                self.end_ns = self.start_ns;
+            }
+        } else if cur_mask.has(PartialSpanMask::BIT_END_NS) {
+            // `start_ns` is still omitted (synthetic fallback); keep `start_ns == end_ns` without
+            // setting `BIT_START_NS` so an older span can backfill the real `start_ns`.
+            self.start_ns = self.end_ns;
+        } else if cur_mask.has(PartialSpanMask::BIT_START_NS) {
+            // `end_ns` is still omitted; keep `end_ns == start_ns` without setting `BIT_END_NS`.
+            self.end_ns = self.start_ns;
+        }
+
+        if !cur_mask.has(PartialSpanMask::BIT_STATUS) && old_mask.has(PartialSpanMask::BIT_STATUS) {
+            self.status = older.status;
+            cur_mask.present |= PartialSpanMask::BIT_STATUS;
+        }
+        inherit_field!(PartialSpanMask::BIT_STATUS_MESSAGE, status_message);
+        inherit_field!(PartialSpanMask::BIT_FINISH_REASON, finish_reason);
+
+        if !cur_mask.has(PartialSpanMask::BIT_INPUT_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_INPUT_TOKENS)
+        {
+            self.input_tokens = older.input_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_INPUT_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_OUTPUT_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_OUTPUT_TOKENS)
+        {
+            self.output_tokens = older.output_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_OUTPUT_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_CACHE_READ_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_CACHE_READ_TOKENS)
+        {
+            self.cache_read_tokens = older.cache_read_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_CACHE_READ_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_CACHE_WRITE_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_CACHE_WRITE_TOKENS)
+        {
+            self.cache_write_tokens = older.cache_write_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_CACHE_WRITE_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_REASONING_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_REASONING_TOKENS)
+        {
+            self.reasoning_tokens = older.reasoning_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_REASONING_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_COST_USD)
+            && old_mask.has(PartialSpanMask::BIT_COST_USD)
+        {
+            self.cost_usd = older.cost_usd;
+            cur_mask.present |= PartialSpanMask::BIT_COST_USD;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_STEP_INDEX)
+            && old_mask.has(PartialSpanMask::BIT_STEP_INDEX)
+        {
+            self.step_index = older.step_index;
+            cur_mask.present |= PartialSpanMask::BIT_STEP_INDEX;
+        }
+
+        inherit_field!(PartialSpanMask::BIT_TOOL_NAME, tool_name);
+        if !cur_mask.has(PartialSpanMask::BIT_TOOL_ARGS)
+            && old_mask.has(PartialSpanMask::BIT_TOOL_ARGS)
+        {
+            self.tool_args = older.tool_args.clone();
+            self.tool_args_ref = older.tool_args_ref;
+            if let Some(v) = older.attributes.get("tool_args") {
+                self.attributes
+                    .entry("tool_args".into())
+                    .or_insert_with(|| v.clone());
+            }
+            cur_mask.present |= PartialSpanMask::BIT_TOOL_ARGS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_TOOL_RESULT)
+            && old_mask.has(PartialSpanMask::BIT_TOOL_RESULT)
+        {
+            self.tool_result = older.tool_result.clone();
+            self.tool_result_ref = older.tool_result_ref;
+            if let Some(v) = older.attributes.get("tool_result") {
+                self.attributes
+                    .entry("tool_result".into())
+                    .or_insert_with(|| v.clone());
+            }
+            cur_mask.present |= PartialSpanMask::BIT_TOOL_RESULT;
+        }
+        inherit_field!(PartialSpanMask::BIT_MCP_METHOD, mcp_method);
+        inherit_field!(PartialSpanMask::BIT_MCP_RESOURCE_URI, mcp_resource_uri);
+
+        if !cur_mask.has(PartialSpanMask::BIT_INPUT) && old_mask.has(PartialSpanMask::BIT_INPUT) {
+            self.context_dag_head = older.context_dag_head;
+            self.context_depth = older.context_depth;
+            self.input_messages = older.input_messages.clone();
+            if let Some(v) = older.attributes.get("input") {
+                self.attributes
+                    .entry("input".into())
+                    .or_insert_with(|| v.clone());
+            }
+            cur_mask.present |= PartialSpanMask::BIT_INPUT;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_OUTPUT_TEXT)
+            && old_mask.has(PartialSpanMask::BIT_OUTPUT_TEXT)
+        {
+            self.output_text = older.output_text.clone();
+            self.output_blob_ref = older.output_blob_ref;
+            if let Some(v) = older.attributes.get("output_text") {
+                self.attributes
+                    .entry("output_text".into())
+                    .or_insert_with(|| v.clone());
+            }
+            cur_mask.present |= PartialSpanMask::BIT_OUTPUT_TEXT;
+        }
+        inherit_field!(PartialSpanMask::BIT_EXPERIMENT_ID, experiment_id);
+        inherit_field!(PartialSpanMask::BIT_DATASET_ITEM_ID, dataset_item_id);
+        if !cur_mask.has(PartialSpanMask::BIT_FORKED_FROM_TRACE)
+            && old_mask.has(PartialSpanMask::BIT_FORKED_FROM_TRACE)
+        {
+            self.forked_from_trace = older.forked_from_trace;
+            cur_mask.present |= PartialSpanMask::BIT_FORKED_FROM_TRACE;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_FORKED_FROM_STEP)
+            && old_mask.has(PartialSpanMask::BIT_FORKED_FROM_STEP)
+        {
+            self.forked_from_step = older.forked_from_step;
+            cur_mask.present |= PartialSpanMask::BIT_FORKED_FROM_STEP;
+        }
+        inherit_field!(PartialSpanMask::BIT_EMBEDDING, embedding);
+        inherit_field!(PartialSpanMask::BIT_TAGS, tags);
+        inherit_field!(PartialSpanMask::BIT_EVENTS, events);
+
+        // Merge user attributes associatively while respecting explicit clears and clear-all.
+        let is_attr_control_key = |k: &str| {
+            is_internal_raw_id_attr(k)
+                || matches!(
+                    k,
+                    "_version"
+                        | "_peerdb_version"
+                        | "is_deleted"
+                        | "_peerdb_is_deleted"
+                        | "input"
+                        | "output_text"
+                        | "tool_args"
+                        | "tool_result"
+                )
+        };
+        if !cur_mask.clear_all_attrs {
+            for (k, v) in &older.attributes {
+                if is_attr_control_key(k) {
+                    continue;
+                }
+                if !self.attributes.contains_key(k) && !cur_mask.cleared_attrs.contains(k) {
+                    self.attributes.insert(k.clone(), v.clone());
+                }
+            }
+            if old_mask.clear_all_attrs {
+                cur_mask.clear_all_attrs = true;
+                cur_mask.cleared_attrs.clear();
+            } else {
+                for k in &old_mask.cleared_attrs {
+                    if !self.attributes.contains_key(k) {
+                        cur_mask.cleared_attrs.insert(k.clone());
+                    }
+                }
+            }
+        }
+
+        // Persist updated mask (or drop it once completely materialized).
+        self.set_partial_mask(Some(&cur_mask));
     }
 
     #[allow(clippy::field_reassign_with_default)]
@@ -1718,12 +2564,15 @@ impl Span {
             s.model = x.to_string();
         }
         // Validate even lower-priority aliases before applying any defaults.
-        s.start_ns = parse_span_time(
+        let parsed_start_ns = parse_span_time(
             v,
             &["start_ns", "start_time", "start_time_unix_nano", "timestamp"],
-        )?
-        .unwrap_or_else(crate::model::ids::now_unix_nanos);
-        s.end_ns = parse_span_time(v, &["end_ns", "end_time", "end_time_unix_nano"])?
+        )?;
+        let parsed_end_ns = parse_span_time(v, &["end_ns", "end_time", "end_time_unix_nano"])?;
+        s.start_ns = parsed_start_ns
+            .or(parsed_end_ns)
+            .unwrap_or_else(crate::model::ids::now_unix_nanos);
+        s.end_ns = parsed_end_ns
             .or_else(|| {
                 first_non_null(&["latency_ms", "duration_ms"])
                     .and_then(|x| x.as_f64())
@@ -1938,10 +2787,15 @@ impl Span {
             let deleted = lww_deleted_from_fields(native, peer);
             s.attributes.insert("is_deleted".into(), JsonValue::Bool(deleted));
         }
-        // Defense-in-depth anti-spoofing: strip any client-supplied internal `__trajectdb_raw_*`
+        // Defense-in-depth anti-spoofing: strip any client-supplied internal `__trajectdb_*`
         // keys regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
-        // `resource_attrs`, or `attributes_extra` before stamping authentic non-canonical raw IDs.
-        s.attributes.retain(|k, _| !is_internal_raw_id_attr(k));
+        // `resource_attrs`, or `attributes_extra` before stamping authentic non-canonical raw IDs
+        // and the explicit partial-update presence mask.
+        s.attributes
+            .retain(|k, val| !is_internal_raw_id_attr(k) && !matches!(val, JsonValue::Null));
+        if let Some(mask) = PartialSpanMask::from_json_object(v) {
+            s.set_partial_mask(Some(&mask));
+        }
         // Store lossless original raw IDs ONLY when non-canonical (ZERO overhead for OTel hex!).
         if let Some(raw_tid) = raw_trace_id {
             s.attributes
@@ -1984,6 +2838,11 @@ impl Span {
             return Self::from_json(v);
         };
 
+        // Compute the explicit partial-update presence mask BEFORE moving non-null payload keys
+        // out of `map` so explicit clears like `"output": ""` or `"tool_args": ""` stay recorded
+        // with zero cloning of multi-MB payloads!
+        let precomputed_mask = PartialSpanMask::from_json_map(map);
+
         let moved_output = take_first_non_null(map, &["output_text", "output"]);
         let moved_tool_args = take_first_non_null(map, &["tool_args"]);
         let moved_tool_result = take_first_non_null(map, &["tool_result"]);
@@ -1995,6 +2854,7 @@ impl Span {
         };
 
         let mut s = Self::from_json(v)?;
+        s.set_partial_mask(Some(&precomputed_mask));
 
         if let Some(inp) = moved_input {
             let (raw_input_str, parsed_msgs) = match inp {
