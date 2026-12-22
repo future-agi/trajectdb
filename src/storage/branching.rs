@@ -434,8 +434,8 @@ fn eval_numeric_value(e: &EvalRecord) -> Option<f64> {
         .or_else(|| e.value_bool.map(|b| if b { 1.0 } else { 0.0 }))
 }
 
-fn span_to_catalog_json(span: &SpanRecord) -> JsonValue {
-    let mut obj = match span.to_internal_json() {
+fn span_to_catalog_json(span: &SpanRecord, include_alert_override: bool) -> JsonValue {
+    let mut obj = match span.to_json() {
         JsonValue::Object(m) => m,
         _ => BTreeMap::new(),
     };
@@ -448,6 +448,21 @@ fn span_to_catalog_json(span: &SpanRecord) -> JsonValue {
     if let Some(h) = span.tool_result_ref {
         obj.insert("tool_result_ref".into(), JsonValue::String(h.to_hex()));
     }
+    if include_alert_override {
+        span.insert_rls_alert_tenant_override_json(&mut obj);
+        if let Some(epoch_val) = span.attributes.get(crate::model::ids::ATTR_WRITE_EPOCH) {
+            match obj.get_mut("attributes") {
+                Some(JsonValue::Object(attrs)) => {
+                    attrs.insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val.clone());
+                }
+                _ => {
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val.clone());
+                    obj.insert("attributes".into(), JsonValue::Object(attrs));
+                }
+            }
+        }
+    }
     JsonValue::Object(obj)
 }
 
@@ -459,7 +474,16 @@ fn parse_opt_hash256(v: &JsonValue, key: &str) -> Result<Option<Hash256>> {
 }
 
 fn span_from_catalog_json(v: &JsonValue) -> Result<SpanRecord> {
-    let mut span = Span::from_internal_json(v)?;
+    let mut span = Span::from_json(v)?;
+    span.rls_alert_tenant_override = Span::parse_rls_alert_tenant_override_json(v);
+    if let Some(epoch_val) = v
+        .get("attributes")
+        .and_then(|a| a.get(crate::model::ids::ATTR_WRITE_EPOCH))
+        .cloned()
+    {
+        span.attributes
+            .insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val);
+    }
     span.context_dag_head = parse_opt_hash256(v, "context_dag_head")?;
     if let Some(depth) = v.get("context_depth").and_then(|x| x.as_u64()) {
         span.context_depth = depth as u32;
@@ -871,6 +895,17 @@ impl BranchMeta {
     }
 
     pub fn to_json(&self) -> JsonValue {
+        self.to_json_inner(false)
+    }
+
+    /// On-disk branch catalog serialization (never returned to public HTTP/SQL clients).
+    /// Keeps public `Span::to_json` bytes for persisted attributes/LWW keys and attaches only the
+    /// optional internal alert-tenant override for empty-column policies.
+    fn to_catalog_json(&self) -> JsonValue {
+        self.to_json_inner(true)
+    }
+
+    fn to_json_inner(&self, include_alert_override: bool) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
         m.insert(
@@ -912,7 +947,7 @@ impl BranchMeta {
         if !self.overlay_spans.is_empty() {
             let mut sm = BTreeMap::new();
             for (k, sp) in &self.overlay_spans {
-                sm.insert(k.clone(), span_to_catalog_json(sp));
+                sm.insert(k.clone(), span_to_catalog_json(sp, include_alert_override));
             }
             m.insert("overlay_spans".into(), JsonValue::Object(sm));
         }
@@ -1742,7 +1777,12 @@ impl BranchCatalogInner {
         root.insert("catalog_seq".into(), JsonValue::Int(self.catalog_seq as i64));
         root.insert(
             "branches".into(),
-            JsonValue::Array(self.branches.values().map(BranchMeta::to_json).collect()),
+            JsonValue::Array(
+                self.branches
+                    .values()
+                    .map(BranchMeta::to_catalog_json)
+                    .collect(),
+            ),
         );
         if !self.main_overlays.is_empty() {
             root.insert(
@@ -1750,7 +1790,7 @@ impl BranchCatalogInner {
                 JsonValue::Array(
                     self.main_overlays
                         .values()
-                        .map(BranchMeta::to_json)
+                        .map(BranchMeta::to_catalog_json)
                         .collect(),
                 ),
             );
