@@ -112312,6 +112312,18 @@ fn try_execute_cbo_hybrid_search(
     // Also returns the exact set of `(TraceId, SpanId)` originating from memtable or any segment
     // NOT in `ivf_covered_segs` so the prefilter vector leg ALWAYS scores uncovered spans
     // regardless of corpus size (`TRA-79`).
+    let estimate_span_bytes = |sp: &Span| -> usize {
+        std::mem::size_of::<Span>()
+            .saturating_add(sp.name.len())
+            .saturating_add(sp.output_text.len())
+            .saturating_add(
+                sp.embedding
+                    .as_ref()
+                    .map_or(0, |e| e.len().saturating_mul(std::mem::size_of::<f32>())),
+            )
+            .saturating_add(sp.attributes.len().saturating_mul(64))
+    };
+
     type PrefilterAllowedMap = HashMap<(TraceId, SpanId), (Span, RowMap)>;
     let run_prefilter_scan = |ctx_ref: &EvalContext|
      -> Result<(PrefilterAllowedMap, HashSet<(TraceId, SpanId)>)> {
@@ -112320,6 +112332,7 @@ fn try_execute_cbo_hybrid_search(
         sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
         let track_uncovered = spec.query_vector.is_some();
         let mut uncovered_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        let mut scan_charged = 0usize;
         let live_spans: Vec<Span> = if lww_dedup {
             let mut dedup: HashMap<SpanLwwKey, (u64, u64, Span)> = HashMap::new();
             for seg in sorted_segs {
@@ -112331,14 +112344,26 @@ fn try_execute_cbo_hybrid_search(
                     if seg_uncovered {
                         uncovered_ids.insert((sp.trace_id, sp.span_id));
                     }
+                    let delta = estimate_span_bytes(&sp).saturating_add(96);
+                    let prev_len = dedup.len();
                     insert_span_lww(&mut dedup, seg_id, sp);
+                    if dedup.len() > prev_len {
+                        qctx.reserve_memory(delta)?;
+                        scan_charged = scan_charged.saturating_add(delta);
+                    }
                 }
             }
             for sp in &mem_snap_all {
                 if track_uncovered {
                     uncovered_ids.insert((sp.trace_id, sp.span_id));
                 }
+                let delta = estimate_span_bytes(sp).saturating_add(96);
+                let prev_len = dedup.len();
                 insert_span_lww(&mut dedup, u64::MAX, (**sp).clone());
+                if dedup.len() > prev_len {
+                    qctx.reserve_memory(delta)?;
+                    scan_charged = scan_charged.saturating_add(delta);
+                }
             }
             dedup
                 .into_values()
@@ -112358,6 +112383,9 @@ fn try_execute_cbo_hybrid_search(
                     if seg_uncovered {
                         uncovered_ids.insert((sp.trace_id, sp.span_id));
                     }
+                    let delta = estimate_span_bytes(&sp);
+                    qctx.reserve_memory(delta)?;
+                    scan_charged = scan_charged.saturating_add(delta);
                     raw_live.push(sp);
                 }
             }
@@ -112365,6 +112393,9 @@ fn try_execute_cbo_hybrid_search(
                 if track_uncovered {
                     uncovered_ids.insert((sp.trace_id, sp.span_id));
                 }
+                let delta = estimate_span_bytes(sp);
+                qctx.reserve_memory(delta)?;
+                scan_charged = scan_charged.saturating_add(delta);
                 raw_live.push((**sp).clone());
             }
             raw_live
@@ -112373,15 +112404,25 @@ fn try_execute_cbo_hybrid_search(
             HashMap::with_capacity(live_spans.len().min(4096));
         for mut sp in live_spans {
             qctx.check()?;
-            crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+            let hydrated = crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+            qctx.reserve_memory(hydrated)?;
             let row = span_to_row_with_exts(&sp, &span_exts);
-            if eval_row_passes(&row, ctx_ref) {
-                out.insert((sp.trace_id, sp.span_id), (sp, row));
-            }
+            let row_bytes = estimate_rowmap_bytes(&row);
+            qctx.reserve_memory(row_bytes)?;
+            let passed = eval_row_passes(&row, ctx_ref);
             if let Some(err) = ctx_ref.take_eval_error() {
+                qctx.release_memory(hydrated.saturating_add(row_bytes));
                 return Err(err);
             }
+            if passed {
+                let retained = estimate_span_bytes(&sp).saturating_add(64);
+                qctx.reserve_memory(retained)?;
+                out.insert((sp.trace_id, sp.span_id), (sp, row));
+            } else {
+                qctx.release_memory(hydrated.saturating_add(row_bytes));
+            }
         }
+        qctx.release_memory(scan_charged);
         Ok((out, uncovered_ids))
     };
 
@@ -112485,13 +112526,22 @@ fn try_execute_cbo_hybrid_search(
             HashMap::with_capacity(live_spans.len());
         for mut sp in live_spans {
             qctx.check()?;
-            crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+            let hydrated = crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+            qctx.reserve_memory(hydrated)?;
             let row = span_to_row_with_exts(&sp, &span_exts);
-            if eval_row_passes(&row, ctx_ref) {
-                out.insert((sp.trace_id, sp.span_id), (sp, row));
-            }
+            let row_bytes = estimate_rowmap_bytes(&row);
+            qctx.reserve_memory(row_bytes)?;
+            let passed = eval_row_passes(&row, ctx_ref);
             if let Some(err) = ctx_ref.take_eval_error() {
+                qctx.release_memory(hydrated.saturating_add(row_bytes));
                 return Err(err);
+            }
+            if passed {
+                let retained = estimate_span_bytes(&sp).saturating_add(64);
+                qctx.reserve_memory(retained)?;
+                out.insert((sp.trace_id, sp.span_id), (sp, row));
+            } else {
+                qctx.release_memory(hydrated.saturating_add(row_bytes));
             }
         }
         Ok(out)
@@ -112528,6 +112578,8 @@ fn try_execute_cbo_hybrid_search(
         if allowed_map.is_empty() {
             return Ok(Vec::new());
         }
+        let allowed_ids_bytes = allowed_map.len().saturating_mul(64);
+        qctx.reserve_memory(allowed_ids_bytes)?;
         let allowed_ids: HashSet<(TraceId, SpanId)> = allowed_map.keys().copied().collect();
         let leg_k = allowed_ids.len().max(needed_k.saturating_mul(4));
 
@@ -112712,6 +112764,11 @@ fn try_execute_cbo_hybrid_search(
         }
 
         // 3. Fuse / sort & materialize ordered rows
+        let hits_bytes = bm25_hits
+            .len()
+            .saturating_add(vec_hits.len())
+            .saturating_mul(64);
+        qctx.reserve_memory(hits_bytes)?;
         let mut ordered_ids: Vec<(TraceId, SpanId)> = Vec::new();
         match spec.kind {
             HybridQueryKind::HybridRrf => {
@@ -112801,6 +112858,7 @@ fn try_execute_cbo_hybrid_search(
                 rows_out.push(row);
             }
         }
+        qctx.release_memory(allowed_ids_bytes.saturating_add(hits_bytes));
         Ok(rows_out)
     };
 
@@ -112862,7 +112920,7 @@ fn try_execute_cbo_hybrid_search(
             } else {
                 needed_k.saturating_mul(4).clamp(64, DEFAULT_HYBRID_MAX_OVERFETCH)
             };
-            let mut top_uncovered: Vec<(f32, TraceId, SpanId, Span, RowMap)> =
+            let mut top_uncovered: Vec<(f32, TraceId, SpanId, Span, RowMap, usize)> =
                 Vec::with_capacity(uncovered_cap.min(256));
             let cmp_cand = |a_d: f32, a_t: TraceId, a_s: SpanId, b_d: f32, b_t: TraceId, b_s: SpanId| {
                 let ord = if asc_dist {
@@ -112896,13 +112954,18 @@ fn try_execute_cbo_hybrid_search(
                     {
                         continue;
                     }
-                    crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+                    let hydrated = crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+                    qctx.reserve_memory(hydrated)?;
                     let row = span_to_row_with_exts(&sp, &span_exts);
+                    let row_bytes = estimate_rowmap_bytes(&row);
+                    qctx.reserve_memory(row_bytes)?;
                     let passed = eval_row_passes(&row, ctx);
                     if let Some(err) = ctx.take_eval_error() {
+                        qctx.release_memory(hydrated.saturating_add(row_bytes));
                         return Err(err);
                     }
                     if !passed {
+                        qctx.release_memory(hydrated.saturating_add(row_bytes));
                         continue;
                     }
                     let pos = top_uncovered
@@ -112911,16 +112974,25 @@ fn try_execute_cbo_hybrid_search(
                         })
                         .unwrap_or_else(|i| i);
                     if pos < uncovered_cap {
+                        let retained = estimate_span_bytes(&sp).saturating_add(64);
+                        qctx.reserve_memory(retained)?;
+                        let entry_bytes = hydrated
+                            .saturating_add(row_bytes)
+                            .saturating_add(retained);
                         let tid = sp.trace_id;
                         let sid = sp.span_id;
-                        top_uncovered.insert(pos, (dist, tid, sid, sp, row));
-                        if top_uncovered.len() > uncovered_cap {
-                            top_uncovered.pop();
+                        top_uncovered.insert(pos, (dist, tid, sid, sp, row, entry_bytes));
+                        if top_uncovered.len() > uncovered_cap
+                            && let Some(evicted) = top_uncovered.pop()
+                        {
+                            qctx.release_memory(evicted.5);
                         }
+                    } else {
+                        qctx.release_memory(hydrated.saturating_add(row_bytes));
                     }
                 }
             }
-            for (dist, tid, sid, sp, row) in top_uncovered {
+            for (dist, tid, sid, sp, row, _) in top_uncovered {
                 uncovered_vec_rows.insert((tid, sid), (sp, row, dist));
             }
         }
