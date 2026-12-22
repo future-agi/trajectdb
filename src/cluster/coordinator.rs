@@ -15515,6 +15515,24 @@ pub fn migration_body_has_refused_lww_full_reconcile(body: &[u8]) -> bool {
         .any(|stmt| is_coordinator_refused_lww_full_reconcile(&stmt))
 }
 
+/// `true` when `stmt` is an `ALTER TABLE spans CLEAR COLUMN` (including `spans` aliases).
+fn is_spans_clear_column_ddl(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::{AlterTableAction, Statement};
+    match stmt {
+        Statement::AlterTable { table, actions, .. } => {
+            let bare = table.rsplit('.').next().unwrap_or(table).trim();
+            let is_spans = bare.eq_ignore_ascii_case("spans")
+                || bare.eq_ignore_ascii_case("observations")
+                || bare.eq_ignore_ascii_case("tracer_observation_span");
+            is_spans
+                && actions
+                    .iter()
+                    .any(|a| matches!(a, AlterTableAction::ClearColumn { .. }))
+        }
+        _ => false,
+    }
+}
+
 /// `true` for a schema statement: `CREATE`, `ALTER`, `DROP` or `RENAME` of a table, view,
 /// materialized view, dictionary or database. An `ALTER TABLE` that deletes, updates or clears
 /// rows (`DELETE`, `UPDATE`, `CLEAR COLUMN`) is a row change, not a schema change.
@@ -15666,6 +15684,22 @@ fn broadcast_cluster_ddl(
                 &format!(
                     "schema change refused during a rolling upgrade: shard {sid} {detail}; \
                      upgrade every replica to the same release, then retry"
+                ),
+            ));
+        }
+    }
+    if let Some(ref router) = state.multi_raft_router
+        && shards.len() > 1
+        && crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+            .is_ok_and(|stmt| is_spans_clear_column_ddl(&stmt))
+    {
+        let shard_ids: Vec<u32> = shards.iter().map(|(sid, _)| *sid).collect();
+        if let Err(detail) = router.check_shards_spans_clear_apply_level_uniform(&shard_ids) {
+            return Err(HttpResponse::error_json(
+                503,
+                &format!(
+                    "ALTER TABLE spans CLEAR COLUMN refused while shards span mixed apply levels: \
+                     {detail}; complete apply-level adoption across all shards, then retry"
                 ),
             ));
         }
@@ -36945,6 +36979,7 @@ fn backfill_pass_for_migration(
                     format!("invalid JSON from shard {src_sid} export: {e}"),
                 )
             })?;
+            let src_clear_modes = crate::engine::parse_spans_clear_modes_json(&val);
             let spans = val
                 .get("spans")
                 .and_then(|v| v.as_array())
@@ -36974,12 +37009,20 @@ fn backfill_pass_for_migration(
                     .to_canonical_string()
                     .into_bytes();
                 let imp_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
+                let imp_path = if src_clear_modes.is_empty() {
+                    "/api/v1/internal/shard/import".to_string()
+                } else {
+                    format!(
+                        "/api/v1/internal/shard/import?spans_clear_modes={}",
+                        crate::engine::format_spans_clear_modes_param(&src_clear_modes)
+                    )
+                };
                 let (imp_code, imp_body) = send_shard_write(
                     state,
                     new_shard_id,
                     new_eps,
                     "POST",
-                    "/api/v1/internal/shard/import",
+                    &imp_path,
                     &payload,
                     &imp_hdrs,
                 )
@@ -36990,7 +37033,7 @@ fn backfill_pass_for_migration(
                     )
                 })?;
                 if !(200..300).contains(&imp_code) {
-                    let err_code = if imp_code == 401 || imp_code == 403 {
+                    let err_code = if matches!(imp_code, 401 | 403 | 409) {
                         imp_code
                     } else {
                         502

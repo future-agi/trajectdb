@@ -2407,6 +2407,47 @@ pub fn check_uniform_binary_versions(
     ))
 }
 
+/// Check that every shard participating in `ALTER TABLE spans CLEAR COLUMN` uses the same
+/// clear-column apply semantics (all below `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`, or all at or
+/// above it). Each shard entry provides `(is_leader, reported_apply_level)` from answering
+/// replicas; `0` means the replica predates apply levels and is treated as level 1.
+pub fn check_uniform_spans_clear_apply_levels(
+    shard_reports: &[(u32, Vec<(bool, u32)>)],
+) -> std::result::Result<(), String> {
+    if shard_reports.len() <= 1 {
+        return Ok(());
+    }
+    let mut l1_shards: Vec<u32> = Vec::new();
+    let mut l2_shards: Vec<u32> = Vec::new();
+    for (sid, reports) in shard_reports {
+        if reports.is_empty() {
+            return Err(format!("shard {sid} apply level unavailable"));
+        }
+        let eff_level = reports
+            .iter()
+            .find(|(is_leader, _)| *is_leader)
+            .map(|(_, lvl)| *lvl)
+            .or_else(|| reports.iter().map(|(_, lvl)| *lvl).max())
+            .unwrap_or(0);
+        let eff_level = if eff_level == 0 {
+            crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+        } else {
+            eff_level
+        };
+        if eff_level >= crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH {
+            l2_shards.push(*sid);
+        } else {
+            l1_shards.push(*sid);
+        }
+    }
+    if !l1_shards.is_empty() && !l2_shards.is_empty() {
+        return Err(format!(
+            "level-1 shards {l1_shards:?} and level-2+ shards {l2_shards:?} would apply different CLEAR COLUMN semantics"
+        ));
+    }
+    Ok(())
+}
+
 /// Deterministic command replicated through a shard's Raft consensus log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultiRaftCmd {
@@ -16708,6 +16749,57 @@ impl ShardLeaderRouter {
             check_uniform_binary_versions(&reports).map_err(|detail| (sid, detail))?;
         }
         Ok(())
+    }
+
+    /// Probe every replica of `shard_ids` and refuse `ALTER TABLE spans CLEAR COLUMN` if shards
+    /// span mixed apply levels (some at level 1 timestamp masking, others at level 2+ write-epoch
+    /// masking).
+    pub fn check_shards_spans_clear_apply_level_uniform(
+        &self,
+        shard_ids: &[u32],
+    ) -> std::result::Result<(), String> {
+        if shard_ids.len() <= 1 {
+            return Ok(());
+        }
+        let probes: Vec<(u32, String)> = shard_ids
+            .iter()
+            .flat_map(|&sid| {
+                self.tracker
+                    .replicas(sid)
+                    .into_iter()
+                    .map(move |ep| (sid, ep.raft_addr))
+            })
+            .collect();
+        let answers: Vec<(u32, bool, u32)> = std::thread::scope(|scope| {
+            let transport = &self.transport;
+            let handles: Vec<_> = probes
+                .iter()
+                .map(|(sid, addr)| {
+                    scope.spawn(move || {
+                        transport
+                            .send_status(addr, *sid)
+                            .ok()
+                            .map(|st| (*sid, st.role == RaftRole::Leader, st.apply_level))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        let shard_reports: Vec<(u32, Vec<(bool, u32)>)> = shard_ids
+            .iter()
+            .map(|&sid| {
+                let reps = answers
+                    .iter()
+                    .filter(|(s, _, _)| *s == sid)
+                    .map(|(_, is_leader, lvl)| (*is_leader, *lvl))
+                    .collect();
+                (sid, reps)
+            })
+            .collect();
+        check_uniform_spans_clear_apply_levels(&shard_reports)
     }
 
     /// Probe replicas of `shard_id` via `/status` to discover the active leader and refresh cache.

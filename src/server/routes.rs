@@ -1288,6 +1288,15 @@ fn dispatch_http_route(
                     let arr: Vec<JsonValue> = spans.iter().map(|s| s.to_internal_json()).collect();
                     let mut out = BTreeMap::new();
                     out.insert("count".into(), JsonValue::Int(arr.len() as i64));
+                    if let Ok(modes) = db.spans_clear_modes()
+                        && !modes.is_empty()
+                    {
+                        let mut mm = BTreeMap::new();
+                        for (col, mode) in modes {
+                            mm.insert(col, JsonValue::String(mode.as_str().into()));
+                        }
+                        out.insert("spans_clear_modes".into(), JsonValue::Object(mm));
+                    }
                     out.insert("spans".into(), JsonValue::Array(arr));
                     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
                 }
@@ -4900,7 +4909,17 @@ fn handle_ingest_spans_impl(
                 if parse_query_param(&req.query, "new_span_batch").as_deref() == Some("1") {
                     db.ingest_spans_dedup(spans)
                 } else {
-                    db.import_rebalanced_spans(spans)
+                    let mode_check = match parse_query_param(&req.query, "spans_clear_modes") {
+                        Some(raw) if !raw.trim().is_empty() => {
+                            crate::engine::parse_spans_clear_modes_param(&raw)
+                                .and_then(|src_modes| db.check_rebalance_import_clear_modes(&src_modes))
+                        }
+                        _ => Ok(()),
+                    };
+                    match mode_check {
+                        Ok(()) => db.import_rebalanced_spans(spans),
+                        Err(e) => Err(e),
+                    }
                 };
             // One outcome event per batch as well. The resource names only the span count, never
             // row values. The intent above is the record that the batch was attempted, so a failed

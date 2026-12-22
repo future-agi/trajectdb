@@ -3976,6 +3976,128 @@ fn refresh_primary_manifest_if_newer(
     res
 }
 
+/// Per-column clear mode recorded for a built-in `spans` extension column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpansClearMode {
+    /// Cleared at apply level 1 (`cleared_at_epoch == 0`, `cleared_before_ns.is_some()`).
+    Level1Timestamp,
+    /// Cleared at apply level 2+ (`cleared_at_epoch > 0`).
+    Level2Epoch,
+}
+
+impl SpansClearMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Level1Timestamp => "l1_ts",
+            Self::Level2Epoch => "l2_epoch",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "l1_ts" => Some(Self::Level1Timestamp),
+            "l2_epoch" => Some(Self::Level2Epoch),
+            _ => None,
+        }
+    }
+}
+
+/// Refuse cross-shard rebalancing when any `spans` extension column has mismatched `CLEAR COLUMN`
+/// modes between source and target (`Level1Timestamp` vs `Level2Epoch`), which would otherwise
+/// resurrect cleared values (L1->L2) or hide backdated post-clear rows (L2->L1).
+pub fn check_rebalance_spans_clear_modes_compatible(
+    src_shard_id: Option<u32>,
+    src_modes: &BTreeMap<String, SpansClearMode>,
+    dst_shard_id: Option<u32>,
+    dst_modes: &BTreeMap<String, SpansClearMode>,
+) -> Result<()> {
+    for (col, &src_mode) in src_modes {
+        if let Some(&dst_mode) = dst_modes.get(col)
+            && src_mode != dst_mode
+        {
+            let scope = match (src_shard_id, dst_shard_id) {
+                (Some(s), Some(d)) => format!("from shard {s} to shard {d}"),
+                _ => "between source and target shards".to_string(),
+            };
+            return Err(DbError::Conflict(format!(
+                "cannot rebalance spans {scope}: column '{col}' has mismatched CLEAR COLUMN modes \
+                 ({} vs {}); complete apply-level adoption and align CLEAR COLUMN modes before rebalancing",
+                src_mode.as_str(),
+                dst_mode.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Encode `spans_clear_modes` into an ASCII-safe query parameter (`<hex_col>=<mode>,...`).
+pub fn format_spans_clear_modes_param(modes: &BTreeMap<String, SpansClearMode>) -> String {
+    modes
+        .iter()
+        .map(|(col, mode)| {
+            let mut hex = String::with_capacity(col.len() * 2);
+            for b in col.as_bytes() {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            format!("{hex}={}", mode.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Decode `spans_clear_modes` from the query parameter produced by [`format_spans_clear_modes_param`].
+pub fn parse_spans_clear_modes_param(raw: &str) -> Result<BTreeMap<String, SpansClearMode>> {
+    let mut out = BTreeMap::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(out);
+    }
+    for entry in trimmed.split(',') {
+        let Some((hex_col, mode_str)) = entry.split_once('=') else {
+            return Err(DbError::InvalidArgument(format!(
+                "malformed spans_clear_modes entry '{entry}'"
+            )));
+        };
+        let mode = SpansClearMode::from_wire(mode_str).ok_or_else(|| {
+            DbError::InvalidArgument(format!("unknown spans_clear_modes value '{mode_str}'"))
+        })?;
+        if hex_col.is_empty() || !hex_col.len().is_multiple_of(2) {
+            return Err(DbError::InvalidArgument(format!(
+                "malformed spans_clear_modes column hex '{hex_col}'"
+            )));
+        }
+        let mut bytes = Vec::with_capacity(hex_col.len() / 2);
+        for pair in hex_col.as_bytes().as_chunks::<2>().0 {
+            let s = std::str::from_utf8(pair).map_err(|_| {
+                DbError::InvalidArgument("non-utf8 spans_clear_modes column hex".into())
+            })?;
+            let b = u8::from_str_radix(s, 16).map_err(|_| {
+                DbError::InvalidArgument(format!("invalid hex in spans_clear_modes '{hex_col}'"))
+            })?;
+            bytes.push(b);
+        }
+        let col = String::from_utf8(bytes).map_err(|_| {
+            DbError::InvalidArgument("non-utf8 column name in spans_clear_modes".into())
+        })?;
+        out.insert(col.to_ascii_lowercase(), mode);
+    }
+    Ok(out)
+}
+
+/// Parse `spans_clear_modes` JSON object returned by `GET /api/v1/internal/shard/export`.
+pub fn parse_spans_clear_modes_json(val: &JsonValue) -> BTreeMap<String, SpansClearMode> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.get("spans_clear_modes").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(mode) = v.as_str().and_then(SpansClearMode::from_wire) {
+                out.insert(k.to_ascii_lowercase(), mode);
+            }
+        }
+    }
+    out
+}
+
 impl TrajectDb {
     /// Open or create a TrajectDB instance at `config.data_dir` with full WAL crash recovery
     /// and automatic secondary-index self-healing.
@@ -8350,6 +8472,44 @@ impl TrajectDb {
     /// advanced it yet).
     pub fn span_clear_epoch(&self) -> u64 {
         self.span_clear_epoch.load(Ordering::Acquire)
+    }
+
+    /// Return the clear mode (`Level1Timestamp` vs `Level2Epoch`) of every cleared built-in
+    /// `spans` extension column, keyed by lowercase column name.
+    pub fn spans_clear_modes(&self) -> Result<BTreeMap<String, SpansClearMode>> {
+        let guard = self
+            .builtin_extensions
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out = BTreeMap::new();
+        if let Some(cols) = guard.tables.get("spans") {
+            for ext in cols {
+                let mode = if ext.cleared_at_epoch > 0 {
+                    Some(SpansClearMode::Level2Epoch)
+                } else if ext.cleared_before_ns.is_some() {
+                    Some(SpansClearMode::Level1Timestamp)
+                } else {
+                    None
+                };
+                if let Some(m) = mode {
+                    out.insert(ext.name.to_ascii_lowercase(), m);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Verify that importing rebalanced spans from a source shard with `src_modes` will not mix
+    /// level-1 timestamp and level-2 epoch `CLEAR COLUMN` modes on any `spans` extension column.
+    pub fn check_rebalance_import_clear_modes(
+        &self,
+        src_modes: &BTreeMap<String, SpansClearMode>,
+    ) -> Result<()> {
+        if src_modes.is_empty() {
+            return Ok(());
+        }
+        let dst_modes = self.spans_clear_modes()?;
+        check_rebalance_spans_clear_modes_compatible(None, src_modes, None, &dst_modes)
     }
 
     /// Re-index any live span in the in-memory full-text index that carries a legacy integer
@@ -50999,10 +51159,10 @@ mod tests {
             }
         }
 
-        // Part D: Rebalance digest parity when shards hold distinct level-1 wall-clock
-        // `cleared_before_ns` cutoffs (`Ts < Tt`, `cleared_at_epoch == 0`) or mixed level-2 ->
-        // level-1 history: export does not mask `cleared_at_epoch == 0` columns, so
-        // `PartitionDigest` matches bit-for-bit instead of aborting rebalance.
+        // Part D: Rebalance digest parity when both source and target shards hold distinct level-1
+        // wall-clock `cleared_before_ns` cutoffs (`Ts < Tt`, `cleared_at_epoch == 0`): export does
+        // not mask `cleared_at_epoch == 0` columns, so `PartitionDigest` matches bit-for-bit
+        // instead of aborting rebalance.
         {
             let dir_l1_src = base.join("l1_clock_src");
             let dir_l1_dst = base.join("l1_clock_dst");
@@ -51051,6 +51211,11 @@ mod tests {
             let src_page = transport
                 .export_spans_page(0, &[], "l1-clock-export", 0, 100)
                 .unwrap();
+            assert_eq!(
+                src_page.spans.len(),
+                1,
+                "Part D must export the migrating span non-vacuously"
+            );
             let src_b3 = compute_span_batch_blake3(&src_page.spans);
             {
                 let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
@@ -51061,9 +51226,92 @@ mod tests {
             let dst_page = transport
                 .export_spans_page(1, &[], "l1-clock-verify", 0, 100)
                 .unwrap();
+            assert_eq!(dst_page.spans.len(), 1);
             assert_eq!(
                 src_b3, dst_page.batch_blake3,
                 "level-1 skewed wall-clock CLEAR cutoffs must not cause rebalance digest mismatch"
+            );
+        }
+
+        // Part E: Fail-closed mixed-level CLEAR COLUMN protection:
+        //   (1) L2 source (`c = Level2Epoch`) -> L1 target (`c = Level1Timestamp`) refused (409 / Conflict)
+        //   (2) L1 source (`c = Level1Timestamp`) -> L2 target (`c = Level2Epoch`) refused (409 / Conflict)
+        //   (3) Uniform L1/L1, uniform L2/L2, and L2 -> fresh target (no clear) stay allowed
+        //   (4) Coordinator uniform apply-level gate refuses ALTER TABLE spans CLEAR COLUMN across mixed L1/L2 shards
+        {
+            let dir_m_l1 = base.join("mixed_l1");
+            let dir_m_l2 = base.join("mixed_l2");
+            let dir_m_fresh = base.join("mixed_fresh");
+            let db_l1 = TrajectDb::open(DbConfig::new(&dir_m_l1)).unwrap();
+            let db_l2 = TrajectDb::open(DbConfig::new(&dir_m_l2)).unwrap();
+            let db_fresh = TrajectDb::open(DbConfig::new(&dir_m_fresh)).unwrap();
+            for db in [&db_l1, &db_l2, &db_fresh] {
+                let mut ext_c = BuiltinColumnExtension::new("c", CustomColType::Int64);
+                ext_c.default_value = Some(JsonValue::Int(-1));
+                db.alter_builtin_add_column("spans", ext_c, false, None)
+                    .unwrap();
+            }
+            {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                db_l1
+                    .alter_builtin_clear_column("spans", "c", false, None)
+                    .unwrap();
+            }
+            db_l2
+                .alter_builtin_clear_column("spans", "c", false, None)
+                .unwrap();
+
+            let l1_modes = db_l1.spans_clear_modes().unwrap();
+            let l2_modes = db_l2.spans_clear_modes().unwrap();
+            let fresh_modes = db_fresh.spans_clear_modes().unwrap();
+            assert_eq!(l1_modes.get("c"), Some(&SpansClearMode::Level1Timestamp));
+            assert_eq!(l2_modes.get("c"), Some(&SpansClearMode::Level2Epoch));
+            assert!(fresh_modes.is_empty());
+
+            // L2 -> L1 refused fail-closed.
+            assert!(matches!(
+                db_l1.check_rebalance_import_clear_modes(&l2_modes),
+                Err(DbError::Conflict(_))
+            ));
+            // L1 -> L2 refused fail-closed (prevents resurrection of L1-cleared values).
+            assert!(matches!(
+                db_l2.check_rebalance_import_clear_modes(&l1_modes),
+                Err(DbError::Conflict(_))
+            ));
+            // L2 -> fresh target (no clear history) and uniform L2 -> L2 / L1 -> L1 allowed.
+            db_fresh
+                .check_rebalance_import_clear_modes(&l2_modes)
+                .unwrap();
+            db_l2.check_rebalance_import_clear_modes(&l2_modes).unwrap();
+            db_l1.check_rebalance_import_clear_modes(&l1_modes).unwrap();
+
+            // Wire param round-trip check.
+            let encoded = format_spans_clear_modes_param(&l1_modes);
+            assert_eq!(parse_spans_clear_modes_param(&encoded).unwrap(), l1_modes);
+
+            // Coordinator uniform apply-level gate for `ALTER TABLE spans CLEAR COLUMN`:
+            // uniform L1 and uniform L2+ pass; mixed L1 + L2 shards (including mid-migration
+            // dual_write_target) are refused before any shard applies the CLEAR.
+            assert!(
+                crate::cluster::multi_raft::check_uniform_spans_clear_apply_levels(&[
+                    (0, vec![(true, 1), (false, 1)]),
+                    (1, vec![(true, 1), (false, 1)]),
+                ])
+                .is_ok()
+            );
+            assert!(
+                crate::cluster::multi_raft::check_uniform_spans_clear_apply_levels(&[
+                    (0, vec![(true, 2), (false, 2)]),
+                    (1, vec![(true, 2), (false, 2)]),
+                ])
+                .is_ok()
+            );
+            assert!(
+                crate::cluster::multi_raft::check_uniform_spans_clear_apply_levels(&[
+                    (0, vec![(true, 1), (false, 1)]),
+                    (1, vec![(true, 2), (false, 2)]),
+                ])
+                .is_err()
             );
         }
 

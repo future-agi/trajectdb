@@ -2517,7 +2517,7 @@ fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epo
             path: "/api/v1/internal/shard/import".into(),
             query: String::new(),
             headers: std::collections::HashMap::new(),
-            body: import_payload,
+            body: import_payload.clone(),
         };
         let import_resp = handle_request(&db_high, &import_req);
         assert_eq!(import_resp.status, 201);
@@ -2545,6 +2545,58 @@ fn http_shard_rebalance_export_import_handles_level1_target_and_skewed_clear_epo
         assert_eq!(
             query_count(&db_high, "SELECT c FROM spans WHERE name = 'http_rb_visible'"),
             -1
+        );
+
+        // Mixed-level HTTP rebalance guard:
+        // (1) Export from db_src advertises `spans_clear_modes` (`c: l2_epoch, d: l2_epoch`).
+        let src_modes = trajectdb::engine::parse_spans_clear_modes_json(&export_json);
+        assert_eq!(
+            src_modes.get("c"),
+            Some(&trajectdb::engine::SpansClearMode::Level2Epoch)
+        );
+        // Target cleared at level 1 (`c: l1_ts`) refuses L2 source import with 409 Conflict.
+        let mixed_l1_dir = base.join("mixed_l1_target");
+        let db_mixed_l1 = TrajectDb::open(DbConfig::new(&mixed_l1_dir)).unwrap();
+        db_mixed_l1
+            .query("ALTER TABLE spans ADD COLUMN c Int64 DEFAULT -1")
+            .unwrap();
+        {
+            let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+            db_mixed_l1
+                .query("ALTER TABLE spans CLEAR COLUMN c")
+                .unwrap();
+        }
+        let l2_to_l1_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/internal/shard/import".into(),
+            query: format!(
+                "spans_clear_modes={}",
+                trajectdb::engine::format_spans_clear_modes_param(&src_modes)
+            ),
+            headers: std::collections::HashMap::new(),
+            body: import_payload.clone(),
+        };
+        assert_eq!(
+            handle_request(&db_mixed_l1, &l2_to_l1_req).status,
+            409,
+            "L2->L1 mismatched CLEAR COLUMN modes must be refused with 409 Conflict"
+        );
+        // (2) L1 source (`c: l1_ts`) -> L2 target (`db_high`, `c: l2_epoch`) refused with 409 Conflict.
+        let l1_modes = db_mixed_l1.spans_clear_modes().unwrap();
+        let l1_to_l2_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/internal/shard/import".into(),
+            query: format!(
+                "spans_clear_modes={}",
+                trajectdb::engine::format_spans_clear_modes_param(&l1_modes)
+            ),
+            headers: std::collections::HashMap::new(),
+            body: import_payload,
+        };
+        assert_eq!(
+            handle_request(&db_high, &l1_to_l2_req).status,
+            409,
+            "L1->L2 mismatched CLEAR COLUMN modes must be refused with 409 Conflict"
         );
     }
 

@@ -1680,6 +1680,16 @@ pub trait ShardSplitTransport: Send + Sync {
         limit: usize,
     ) -> Result<ExportedSpanBatch>;
 
+    /// Return the per-column `CLEAR COLUMN` mode (`Level1Timestamp` vs `Level2Epoch`) for all
+    /// cleared built-in `spans` extension columns on `shard_id`.
+    fn spans_clear_modes(
+        &self,
+        _shard_id: u32,
+        _endpoints: &[String],
+    ) -> Result<BTreeMap<String, crate::engine::SpansClearMode>> {
+        Ok(BTreeMap::new())
+    }
+
     /// Release an export snapshot early on completion or abort.
     fn release_export_snapshot(&self, _shard_id: u32, _endpoints: &[String], _export_id: &str) {}
 
@@ -1837,6 +1847,15 @@ impl ShardSplitTransport for InProcessTrajectDbTransport {
             spans,
             batch_blake3,
         })
+    }
+
+    fn spans_clear_modes(
+        &self,
+        shard_id: u32,
+        _endpoints: &[String],
+    ) -> Result<BTreeMap<String, crate::engine::SpansClearMode>> {
+        let db = self.get_shard(shard_id)?;
+        db.spans_clear_modes()
     }
 
     fn release_export_snapshot(&self, shard_id: u32, _endpoints: &[String], export_id: &str) {
@@ -2637,6 +2656,25 @@ impl ShardSplitTransport for HttpShardSplitTransport {
             spans,
             batch_blake3,
         })
+    }
+
+    fn spans_clear_modes(
+        &self,
+        shard_id: u32,
+        endpoints: &[String],
+    ) -> Result<BTreeMap<String, crate::engine::SpansClearMode>> {
+        let export_id = format!("rebal-clear-modes-s{shard_id}");
+        let path = format!("/api/v1/internal/shard/export?offset=0&limit=1&export_id={export_id}");
+        let (code, body) = self.request_any_endpoint(endpoints, "GET", &path, &[], true, true)?;
+        self.release_export_snapshot(shard_id, endpoints, &export_id);
+        if !(200..300).contains(&code) {
+            return Err(DbError::Http(format!(
+                "shard {shard_id} clear-mode probe HTTP {code}: {}",
+                String::from_utf8_lossy(&body)
+            )));
+        }
+        let val = json::parse(&String::from_utf8_lossy(&body))?;
+        Ok(crate::engine::parse_spans_clear_modes_json(&val))
     }
 
     fn release_export_snapshot(&self, _shard_id: u32, endpoints: &[String], export_id: &str) {
@@ -3770,6 +3808,13 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         let rate_start = Instant::now();
         let mut rate_transferred = 0u64;
 
+        // Fail closed before moving spans if any source and target shard have mismatched
+        // `CLEAR COLUMN` modes (level-1 timestamp vs level-2 epoch) on the same column.
+        if let Err(err_msg) = self.verify_spans_clear_modes_compatible(&source_endpoints, &rec) {
+            let aborted = self.abort_and_rollback(rec, err_msg)?;
+            return Ok(self.build_aborted_report(aborted, None, None, started));
+        }
+
         for (src_sid, src_eps) in &source_endpoints {
             let ck_completed = rec
                 .checkpoints
@@ -4385,6 +4430,36 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             .unwrap_or(0)
     }
 
+    fn verify_spans_clear_modes_compatible(
+        &self,
+        source_endpoints: &[(u32, Vec<String>)],
+        rec: &MigrationRecord,
+    ) -> std::result::Result<(), String> {
+        let dst_modes = self
+            .transport
+            .spans_clear_modes(rec.new_shard_id, &rec.new_endpoints)
+            .map_err(|e| {
+                format!(
+                    "target shard {} clear-mode probe failed: {e}",
+                    rec.new_shard_id
+                )
+            })?;
+        for (src_sid, src_eps) in source_endpoints {
+            let src_modes = self
+                .transport
+                .spans_clear_modes(*src_sid, src_eps)
+                .map_err(|e| format!("source shard {src_sid} clear-mode probe failed: {e}"))?;
+            crate::engine::check_rebalance_spans_clear_modes_compatible(
+                Some(*src_sid),
+                &src_modes,
+                Some(rec.new_shard_id),
+                &dst_modes,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::type_complexity, clippy::result_large_err)]
     fn compute_pair_digests(
         &self,
@@ -4397,6 +4472,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         (PartitionDigest, PartitionDigest),
         (String, Option<PartitionDigest>, Option<PartitionDigest>),
     > {
+        if let Err(msg) = self.verify_spans_clear_modes_compatible(source_endpoints, rec) {
+            return Err((msg, None, None));
+        }
         let mut source_parts = Vec::with_capacity(source_endpoints.len());
         for (src_sid, src_eps) in source_endpoints {
             let vid = format!("rebal-e{}-{tag}src-s{src_sid}", rec.rebalance_epoch);
