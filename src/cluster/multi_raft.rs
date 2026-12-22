@@ -4699,10 +4699,18 @@ fn legacy_catalog_chunks_from_parts(
             "stream snapshot carries MV or dictionary parts without their definitions".into(),
         ));
     }
+    let use_internal_floats = snapshot_uses_internal_floats(
+        &template.active_features,
+        template_apply_level.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED),
+    );
     let mut documents: Vec<(Option<String>, Option<String>)> = Vec::new();
     if let Some(defs) = mv_defs {
         let doc =
-            crate::storage::materialized_views::MvStateImport::assemble_document(&defs, &mv_parts)?;
+            crate::storage::materialized_views::MvStateImport::assemble_document_with_internal_floats(
+                &defs,
+                &mv_parts,
+                use_internal_floats,
+            )?;
         documents.push((Some(doc), None));
     }
     drop(mv_parts);
@@ -6069,6 +6077,25 @@ fn classify_local_http_write_response(
                     resp.status,
                     body_str.as_deref().unwrap_or("")
                 )));
+            }
+            "geo_residency_violation"
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                ) =>
+            {
+                // Geo-residency refusals depend on node-local residency policy (not ordered by the
+                // Raft log). On any non-proposing replica (follower), return a fixed Storage-class
+                // error containing no caller-controlled body text so `from_apply_error` ALWAYS
+                // halts apply (even if caller-supplied JSON-RPC `id` or `tenant_id` echoes strings
+                // like `"cross-tenant "` or `"belongs to another tenant"`). On the proposing
+                // leader, record and return the original client refusal reply unchanged.
+                if !is_locally_proposed {
+                    return Err(DbError::Storage(format!(
+                        "Multi-Raft LocalHttpWrite {method} {path} refused by node-local geo residency policy (geo_residency_violation, HTTP {})",
+                        resp.status
+                    )));
+                }
+                return Ok(());
             }
             "not_found" if !is_locally_proposed => {
                 return Err(DbError::NotFound(format!(
@@ -8960,6 +8987,8 @@ impl ShardRaftGroup {
         apply_level: u32,
         import: &mut StreamCatalogImport,
     ) -> Result<()> {
+        let use_internal_floats =
+            snapshot_uses_internal_floats(&part.active_features, apply_level);
         match &part.catalog_part {
             None => {}
             Some(SnapshotCatalogPart::MvDefs(defs)) => {
@@ -8968,9 +8997,12 @@ impl ShardRaftGroup {
                         "stream snapshot carries two MV definition chunks".into(),
                     ));
                 }
-                import.mv = Some(crate::storage::materialized_views::MvStateImport::begin(
-                    defs.as_bytes(),
-                )?);
+                import.mv = Some(
+                    crate::storage::materialized_views::MvStateImport::begin_with_internal_floats(
+                        defs.as_bytes(),
+                        use_internal_floats,
+                    )?,
+                );
             }
             Some(SnapshotCatalogPart::MvPart(p)) => {
                 import
@@ -8981,7 +9013,7 @@ impl ShardRaftGroup {
                             "stream snapshot carries an MV state part before its definitions".into(),
                         )
                     })?
-                    .add_part(p.as_bytes())?;
+                    .add_part_with_internal_floats(p.as_bytes(), use_internal_floats)?;
             }
             Some(SnapshotCatalogPart::DictDefs(defs)) => {
                 if import.dict.is_some() {
@@ -9006,8 +9038,6 @@ impl ShardRaftGroup {
                     .add_part(p.as_bytes())?;
             }
         }
-        let use_internal_floats =
-            snapshot_uses_internal_floats(&part.active_features, apply_level);
         if let Some(ref ct_json) = part.custom_tables_json {
             let remap = self
                 .db
@@ -9050,7 +9080,9 @@ impl ShardRaftGroup {
             self.db.replace_databases_bytes(db_json.as_bytes())?;
         }
         if let Some(ref mv_json) = part.mv_catalog_json {
-            self.db.mv_catalog().import_state_bytes(mv_json.as_bytes())?;
+            self.db
+                .mv_catalog()
+                .import_state_bytes_with_internal_floats(mv_json.as_bytes(), use_internal_floats)?;
             self.db.bump_data_generation();
         }
         if let Some(ref dict_json) = part.dictionaries_json {
@@ -9221,7 +9253,9 @@ impl ShardRaftGroup {
             self.db.replace_databases_bytes(db_json.as_bytes())?;
         }
         if let Some(ref mv_json) = snap.mv_catalog_json {
-            self.db.mv_catalog().import_state_bytes(mv_json.as_bytes())?;
+            self.db
+                .mv_catalog()
+                .import_state_bytes_with_internal_floats(mv_json.as_bytes(), use_internal_floats)?;
             self.db.bump_data_generation();
         }
         if let Some(ref dict_json) = snap.dictionaries_json {
@@ -11947,6 +11981,10 @@ impl ShardRaftGroup {
         // leadership check, so a follower still answers `NotLeader`. Committing it would make
         // every replica fail it at apply, and that failure halts apply instead of being recorded.
         let mut writes_spans = false;
+        // Apply level under which leader geo-residency pre-checks ran; verified against
+        // `stamp_level` under the runtime lock before appending so a concurrent apply-level
+        // adoption cannot stamp level 2 onto an entry pre-checked at level 1.
+        let mut geo_pre_checked_level: Option<u32> = None;
         let mut http_idemp_key: Option<String> = None;
         // Apply level assumed by a level-sensitive pre-check (score RLS strictness or KMS SHRED).
         // Checked under the runtime lock against `rt.effective_apply_level()` before appending so
@@ -12053,7 +12091,17 @@ impl ShardRaftGroup {
                 let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
                 writes_spans = !spans.is_empty();
                 if self.db.is_pii_redaction_enabled() {
-                    self.db.enforce_geo_residency_for_spans(&spans)?;
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
+                    {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                        self.db.enforce_geo_residency_for_spans(&spans)?;
+                    }
                     let mut redacted_any = false;
                     for sp in &mut spans {
                         if crate::model::pii::redact_span_pii(sp) > 0 {
@@ -12315,6 +12363,27 @@ impl ShardRaftGroup {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
                     })?;
+                }
+                // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
+                // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
+                // the Raft log, so disallowed writes are refused without entering the log while
+                // any node-local policy drift on a committed entry still halts followers loudly.
+                {
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                    crate::server::routes::pre_check_local_http_write_geo_residency(
+                        &self.db,
+                        auth_req.method.as_str(),
+                        auth_req.path.as_str(),
+                        &auth_req.body,
+                        &verified,
+                    )?;
                 }
                 // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
                 // apply path keeps the legacy coercion for every replica.
@@ -12753,6 +12822,14 @@ impl ShardRaftGroup {
             // stamped compaction op. Also mark the owner the leader resolved, after its capability
             // check passed above. An owned entry keeps the strict value stamp like any other entry.
             let stamp_level = rt.effective_apply_level();
+            if let Some(checked_level) = geo_pre_checked_level
+                && checked_level < stamp_level
+            {
+                return Err(DbError::Conflict(format!(
+                    "shard {} apply level advanced from {checked_level} to {stamp_level} during proposal; retry write",
+                    self.shard_id
+                )));
+            }
             if let Some(checked_level) = pre_check_apply_level
                 && checked_level != stamp_level
             {
@@ -21313,8 +21390,10 @@ fn compact_snapshot_io(
         chunk_count += 1;
         Ok(())
     };
-    db.mv_catalog()
-        .export_state_parts(SNAPSHOT_STREAM_CATALOG_PART_RAW_BYTES, |part| {
+    db.mv_catalog().export_state_parts_with_internal_floats(
+        SNAPSHOT_STREAM_CATALOG_PART_RAW_BYTES,
+        snapshot_use_internal_floats,
+        |part| {
             write_catalog_part(match part {
                 crate::storage::materialized_views::MvStateExportPart::Defs(s) => {
                     SnapshotCatalogPart::MvDefs(s)
@@ -21323,7 +21402,8 @@ fn compact_snapshot_io(
                     SnapshotCatalogPart::MvPart(s)
                 }
             })
-        })?;
+        },
+    )?;
     db.dictionaries()
         .export_state_parts(SNAPSHOT_STREAM_CATALOG_PART_RAW_BYTES, |part| {
             write_catalog_part(match part {
@@ -42715,6 +42795,466 @@ mod tests {
         drop(follower_b_db);
         drop(leader);
         drop(leader_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_level2_mv_snapshot_preserves_non_finite_while_level1_stays_canonical() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+        };
+        use crate::storage::materialized_views::{MvFilter, MvStateExportPart, MvStateImport};
+
+        let dir = temp_dir("mr_lvl2_mv_nf_snap");
+        let leader_db = span_parts_db(&dir.join("leader"));
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19992".to_string());
+        peers.insert(3u64, "127.0.0.1:19993".to_string());
+
+        // 1. Adopt apply level 2 with all voters advertising full capabilities.
+        let leader_init = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers.clone(),
+                dir.join("leader").join("raft"),
+                leader_db.clone(),
+            );
+            cfg.preserve_downgrade = false;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let rv = leader_init.trigger_election().unwrap().unwrap();
+        assert!(leader_init.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        let noop_idx = leader_init.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader_init, noop_idx);
+        let full_caps = PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: APPLY_LEVEL_MIN,
+            apply_level_max: APPLY_LEVEL_MAX,
+        };
+        leader_init.record_peer_supported_ops(2, full_caps.clone());
+        leader_init.record_peer_supported_ops(3, full_caps.clone());
+        assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
+        let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
+        commit_through(&leader_init, adopt_idx);
+        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        drop(leader_init);
+
+        // 2. Reopen leader at level 2 with preserve_downgrade=true so `non_finite_float_v1`
+        // stays inactive while apply_level == 2.
+        let leader = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers.clone(),
+                dir.join("leader").join("raft"),
+                leader_db.clone(),
+            );
+            cfg.preserve_downgrade = true;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let rv2 = leader.trigger_election().unwrap().unwrap();
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv2.term,
+                vote_granted: true,
+            },
+        ));
+        let noop_idx2 = leader.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader, noop_idx2);
+        leader.record_peer_supported_ops(2, full_caps.clone());
+        leader.record_peer_supported_ops(3, full_caps);
+        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert!(leader.status().unwrap().active_features.is_empty());
+
+        // 3. Create a span MV with `WHERE latency_ms > 1e400` (+inf) and a custom-table MV with
+        // `sumState(v)` holding `+inf`.
+        let stmts = [
+            "CREATE MATERIALIZED VIEW mv_nf_l2 ENGINE = AggregatingMergeTree() ORDER BY model \
+             AS SELECT model, countState() AS c FROM spans WHERE latency_ms > 1e400 GROUP BY model",
+            "CREATE TABLE ct_mv_nf (id UInt64, grp String, v Float64) ENGINE = MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW mv_ct_sum ENGINE = AggregatingMergeTree() ORDER BY grp \
+             AS SELECT grp, sumState(v) AS s FROM ct_mv_nf GROUP BY grp",
+            "INSERT INTO ct_mv_nf VALUES (1, 'g', 1e308), (2, 'g', 1e308)",
+        ];
+        let mut last_idx = noop_idx2;
+        for sql in stmts {
+            let (idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)
+                .unwrap()
+                .unwrap();
+            last_idx = idx;
+            commit_through(&leader, idx);
+        }
+        assert!(leader.status().unwrap().active_features.is_empty());
+
+        let assert_mvs_preserve_inf = |label: &str, db: &TrajectDb| {
+            let def = db
+                .mv_catalog()
+                .get_mv("mv_nf_l2")
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: mv_nf_l2 missing"));
+            match def.where_filter.as_ref() {
+                Some(MvFilter::GreaterThan { field, value }) => {
+                    assert_eq!(field, "latency_ms", "{label}: field");
+                    assert!(
+                        value.is_infinite() && value.is_sign_positive(),
+                        "{label}: mv_nf_l2 filter must preserve +inf, got {value}"
+                    );
+                }
+                other => panic!("{label}: unexpected mv_nf_l2 filter {other:?}"),
+            }
+            let qr = db
+                .query("SELECT grp, sumMerge(s) FROM mv_ct_sum GROUP BY grp")
+                .unwrap();
+            assert_eq!(qr.rows.len(), 1, "{label}: mv_ct_sum row count");
+            let sum_v = qr.rows[0][1]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{label}: sumMerge(s) not float: {:?}", qr.rows[0][1]));
+            assert!(
+                sum_v.is_infinite() && sum_v.is_sign_positive(),
+                "{label}: sumMerge(s) must preserve +inf, got {sum_v}"
+            );
+        };
+        assert_mvs_preserve_inf("leader", &leader_db);
+
+        // 4. Streamed snapshot at level 2 (parts format) must preserve both MV filter +inf and
+        // MV sumState +inf across install AND follower restart.
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        assert!(snap_idx >= last_idx);
+        let (term, manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                rt.node.current_term,
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stream snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let follower_stream_dir = dir.join("follower_stream");
+        let follower_stream_db = span_parts_db(&follower_stream_dir);
+        let mut f_peers = HashMap::new();
+        f_peers.insert(1u64, "127.0.0.1:19991".to_string());
+        f_peers.insert(3u64, "127.0.0.1:19993".to_string());
+        let follower_stream = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            f_peers.clone(),
+            follower_stream_dir.join("raft"),
+            follower_stream_db.clone(),
+        ))
+        .unwrap();
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest.chunk_count;
+            assert!(
+                follower_stream
+                    .handle_install_snapshot_chunk(&req, seq, manifest.chunk_count, is_done)
+                    .unwrap()
+                    .success
+            );
+        }
+        assert_mvs_preserve_inf("follower_stream", &follower_stream_db);
+        drop(follower_stream);
+        drop(follower_stream_db);
+        let reopened_follower_stream = span_parts_db(&follower_stream_dir);
+        assert_mvs_preserve_inf("follower_stream_reopened", &reopened_follower_stream);
+        drop(reopened_follower_stream);
+
+        // 5. Legacy-assembled single-document MV snapshot (for non-v3 followers) and
+        // `ShardSnapshotPayload` at level 2 must also preserve +inf losslessly.
+        let mut l2_defs = String::new();
+        let mut l2_parts = Vec::new();
+        leader_db
+            .mv_catalog()
+            .export_state_parts_with_internal_floats(1024, true, |p| {
+                match p {
+                    MvStateExportPart::Defs(s) => l2_defs = s,
+                    MvStateExportPart::Part(s) => l2_parts.push(s),
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            l2_defs.starts_with(json::INTERNAL_STORAGE_PREFIX),
+            "level-2 MV defs with +inf filter must carry tagged internal prefix"
+        );
+        let assembled_l2 =
+            MvStateImport::assemble_document_with_internal_floats(&l2_defs, &l2_parts, true)
+                .unwrap();
+        let single_payload = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: snap_idx,
+            fencing_term: term,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: Some(
+                String::from_utf8(leader_db.custom_tables().export_state_bytes().unwrap()).unwrap(),
+            ),
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: Some(assembled_l2),
+            dictionaries_json: None,
+        };
+        let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
+        let follower_single_db = span_parts_db(&dir.join("follower_single"));
+        let follower_single = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            f_peers.clone(),
+            dir.join("follower_single").join("raft"),
+            follower_single_db.clone(),
+        ))
+        .unwrap();
+        assert!(
+            follower_single
+                .handle_install_snapshot(&InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: single_bytes,
+                })
+                .unwrap()
+                .success
+        );
+        assert_mvs_preserve_inf("follower_single_l2", &follower_single_db);
+        drop(follower_single);
+        drop(follower_single_db);
+
+        // 6. Level-1 MV export (single doc + parts) must remain strictly canonical RFC-8259 JSON
+        // without `\0__tdb_v1:` or internal sentinel tags, and install as canonical 0.0.
+        let l1_whole = String::from_utf8(
+            leader_db
+                .mv_catalog()
+                .export_state_bytes_with_internal_floats(false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!l1_whole.starts_with(json::INTERNAL_STORAGE_PREFIX));
+        assert!(!l1_whole.contains("__tdb_f64_bits"));
+        json::parse(&l1_whole).expect("level-1 whole MV export must be plain RFC-8259 JSON");
+
+        let mut l1_defs = String::new();
+        let mut l1_parts = Vec::new();
+        leader_db
+            .mv_catalog()
+            .export_state_parts_with_internal_floats(1024, false, |p| {
+                match p {
+                    MvStateExportPart::Defs(s) => l1_defs = s,
+                    MvStateExportPart::Part(s) => l1_parts.push(s),
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(!l1_defs.starts_with(json::INTERNAL_STORAGE_PREFIX));
+        assert!(!l1_defs.contains("__tdb_f64_bits"));
+        json::parse(&l1_defs).expect("level-1 MV defs must be plain RFC-8259 JSON");
+        for part in &l1_parts {
+            assert!(!part.starts_with(json::INTERNAL_STORAGE_PREFIX));
+            assert!(!part.contains("__tdb_f64_bits"));
+            json::parse(part).expect("level-1 MV part must be plain RFC-8259 JSON");
+        }
+        let follower_l1_db = span_parts_db(&dir.join("follower_l1"));
+        let follower_l1 = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            f_peers,
+            dir.join("follower_l1").join("raft"),
+            follower_l1_db.clone(),
+        ))
+        .unwrap();
+        let single_l1 = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: snap_idx,
+            fencing_term: term,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: Some(l1_whole),
+            dictionaries_json: None,
+        };
+        let l1_bytes = single_l1.to_bytes_at_level(Some(APPLY_LEVEL_MIN));
+        assert!(
+            follower_l1
+                .handle_install_snapshot(&InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: l1_bytes,
+                })
+                .unwrap()
+                .success
+        );
+        let l1_def = follower_l1_db.mv_catalog().get_mv("mv_nf_l2").unwrap().unwrap();
+        match l1_def.where_filter.as_ref() {
+            Some(MvFilter::GreaterThan { field, value }) => {
+                assert_eq!(field, "latency_ms");
+                assert_eq!(*value, 0.0, "level-1 canonical snapshot must decode null filter as 0.0");
+            }
+            other => panic!("unexpected level-1 mv_nf_l2 filter {other:?}"),
+        }
+
+        drop(follower_l1);
+        drop(follower_l1_db);
+        drop(leader);
+        drop(leader_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_level1_replicated_mv_ddl_non_finite_writes_canonical_catalog_without_nul_prefix() {
+        use crate::cluster::apply_level::APPLY_LEVEL_MIN;
+        use crate::storage::materialized_views::MvFilter;
+
+        let dir = temp_dir("mr_lvl1_mv_ddl_canonical");
+        let leader_dir = dir.join("leader");
+        let leader_db = span_parts_db(&leader_dir);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19992".to_string());
+        peers.insert(3u64, "127.0.0.1:19993".to_string());
+
+        let leader = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers,
+                leader_dir.join("raft"),
+                leader_db.clone(),
+            );
+            cfg.preserve_downgrade = true;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let rv = leader.trigger_election().unwrap().unwrap();
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        let commit_through = |group: &ShardRaftGroup, target: u64| {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(target);
+            drop(rt);
+            group.apply_committed().unwrap();
+        };
+        let noop_idx = leader.runtime.lock().unwrap().leader_noop_index;
+        commit_through(&leader, noop_idx);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+        assert!(leader.status().unwrap().active_features.is_empty());
+
+        // First MV creates `mv_catalog.json` via `CatalogLog::checkpoint`; second MV appends a
+        // `.ddl` record via `CatalogLog::append`. Neither may emit `\0__tdb_v1:` at level 1.
+        for mv_name in ["mv_l1_first", "mv_l1_second"] {
+            let sql = format!(
+                "CREATE MATERIALIZED VIEW {mv_name} \
+                 ENGINE = AggregatingMergeTree() ORDER BY model \
+                 AS SELECT model, countState() AS c \
+                 FROM spans WHERE latency_ms > 1e400 GROUP BY model"
+            );
+            let (idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql, None), None)
+                .unwrap()
+                .unwrap();
+            commit_through(&leader, idx);
+        }
+
+        let db_data_dir = leader_dir.join("db");
+        let catalog_path = db_data_dir.join("mv_catalog.json");
+        let assert_plain_rfc_json = |path: &Path| {
+            let raw = fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("read {} failed: {e}", path.display()));
+            assert!(
+                !raw.starts_with(json::INTERNAL_STORAGE_PREFIX),
+                "{} must not carry NUL-tagged internal prefix under level-1 preserve_downgrade",
+                path.display()
+            );
+            assert!(
+                !raw.contains("__tdb_f64_bits"),
+                "{} must not contain internal float sentinel under level-1 preserve_downgrade",
+                path.display()
+            );
+            json::parse(&raw)
+                .unwrap_or_else(|e| panic!("{} must parse with plain json::parse: {e}", path.display()));
+        };
+        assert_plain_rfc_json(&catalog_path);
+
+        let states_dir = db_data_dir.join("mv_states");
+        let ddl_files: Vec<PathBuf> = fs::read_dir(&states_dir)
+            .expect("read mv_states")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ddl"))
+            .collect();
+        assert!(
+            !ddl_files.is_empty(),
+            "second level-1 MV must have written a CatalogLog .ddl delta record"
+        );
+        for ddl_path in &ddl_files {
+            assert_plain_rfc_json(ddl_path);
+        }
+
+        // Flushing OUTSIDE `CanonicalizeNonFiniteFloatsScope` folds `.ddl` records into
+        // `mv_catalog.json` and must STILL emit plain canonical JSON without `\0__tdb_v1:`.
+        leader_db.mv_catalog().flush().unwrap();
+        assert_plain_rfc_json(&catalog_path);
+
+        // Reopen cleanly and verify level-1 restart parity (`GreaterThan(0.0)`, matching 1.12.0).
+        drop(leader);
+        drop(leader_db);
+        let reopened = span_parts_db(&leader_dir);
+        for mv_name in ["mv_l1_first", "mv_l1_second"] {
+            let def = reopened
+                .mv_catalog()
+                .get_mv(mv_name)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{mv_name} missing after reopen"));
+            match def.where_filter.as_ref() {
+                Some(MvFilter::GreaterThan { field, value }) => {
+                    assert_eq!(field, "latency_ms");
+                    assert_eq!(
+                        *value, 0.0,
+                        "{mv_name}: level-1 restart must match 1.12.0 canonical 0.0, got {value}"
+                    );
+                }
+                other => panic!("{mv_name}: unexpected filter after reopen: {other:?}"),
+            }
+        }
+
+        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 

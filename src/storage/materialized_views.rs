@@ -2933,6 +2933,31 @@ pub(crate) fn emit_json_array_parts<F>(
     field: &str,
     items: Vec<JsonValue>,
     target_bytes: usize,
+    sink: F,
+) -> Result<()>
+where
+    F: FnMut(String) -> Result<()>,
+{
+    emit_json_array_parts_with_internal_floats(
+        owner_key,
+        owner,
+        field,
+        items,
+        target_bytes,
+        false,
+        sink,
+    )
+}
+
+/// [`emit_json_array_parts`], optionally preserving IEEE-754 non-finite floats using the tagged
+/// internal JSON encoding when `internal_floats` is `true`.
+pub(crate) fn emit_json_array_parts_with_internal_floats<F>(
+    owner_key: &str,
+    owner: &str,
+    field: &str,
+    items: Vec<JsonValue>,
+    target_bytes: usize,
+    internal_floats: bool,
     mut sink: F,
 ) -> Result<()>
 where
@@ -2940,24 +2965,41 @@ where
 {
     let overhead = field.len() + owner_key.len() + owner.len() + 12;
     let budget = target_bytes.max(1024);
-    let wrap = |body: &str| format!("{{\"{field}\":[{body}],\"{owner_key}\":{owner}}}");
+    let wrap = |body: &str, tagged: bool| {
+        if tagged {
+            format!(
+                "{}{{\"{field}\":[{body}],\"{owner_key}\":{owner}}}",
+                json::INTERNAL_STORAGE_PREFIX
+            )
+        } else {
+            format!("{{\"{field}\":[{body}],\"{owner_key}\":{owner}}}")
+        }
+    };
     let mut body = String::new();
     let mut count = 0usize;
+    let mut batch_tagged = false;
     for item in items {
-        let encoded = item.to_canonical_string();
+        let item_needs_internal = internal_floats && item.needs_internal_encoding();
+        let encoded = if internal_floats {
+            item.to_internal_string()
+        } else {
+            item.to_canonical_string()
+        };
         if count > 0 && overhead + body.len() + 1 + encoded.len() > budget {
-            sink(wrap(&body))?;
+            sink(wrap(&body, batch_tagged))?;
             body.clear();
             count = 0;
+            batch_tagged = false;
         }
         if count > 0 {
             body.push(',');
         }
         body.push_str(&encoded);
+        batch_tagged |= item_needs_internal;
         count += 1;
     }
     if count > 0 {
-        sink(wrap(&body))?;
+        sink(wrap(&body, batch_tagged))?;
     }
     Ok(())
 }
@@ -3033,8 +3075,18 @@ pub struct MvStateImport {
 impl MvStateImport {
     /// Start from the definitions document ([`MvStateExportPart::Defs`]).
     pub fn begin(defs: &[u8]) -> Result<Self> {
+        Self::begin_with_internal_floats(defs, false)
+    }
+
+    /// [`Self::begin`], optionally decoding tagged internal non-finite float encodings when
+    /// `internal_floats` is `true`.
+    pub fn begin_with_internal_floats(defs: &[u8], internal_floats: bool) -> Result<Self> {
         let text = std::str::from_utf8(defs).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if internal_floats {
+            json::parse_tagged_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         let mut views = HashMap::new();
         if let Some(arr) = parsed.get("views").and_then(|x| x.as_array()) {
             for item in arr {
@@ -3049,8 +3101,22 @@ impl MvStateImport {
     /// the definitions document lists. Identity history of a view that keeps none is
     /// ignored, as in a whole document.
     pub fn add_part(&mut self, part: &[u8]) -> Result<()> {
+        self.add_part_with_internal_floats(part, false)
+    }
+
+    /// [`Self::add_part`], optionally decoding tagged internal non-finite float encodings when
+    /// `internal_floats` is `true`.
+    pub fn add_part_with_internal_floats(
+        &mut self,
+        part: &[u8],
+        internal_floats: bool,
+    ) -> Result<()> {
         let text = std::str::from_utf8(part).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if internal_floats {
+            json::parse_tagged_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         let name = parsed
             .get("mv")
             .and_then(|x| x.as_str())
@@ -3094,7 +3160,21 @@ impl MvStateImport {
     /// [`MaterializedViewCatalog::import_state_bytes`] reads, for a receiver that does not
     /// accept parts. The result has no size bound; the caller checks it.
     pub fn assemble_document(defs: &str, parts: &[String]) -> Result<String> {
-        let mut root = json::parse(defs)?;
+        Self::assemble_document_with_internal_floats(defs, parts, false)
+    }
+
+    /// [`Self::assemble_document`], preserving tagged internal non-finite float encodings when
+    /// `internal_floats` is `true`.
+    pub fn assemble_document_with_internal_floats(
+        defs: &str,
+        parts: &[String],
+        internal_floats: bool,
+    ) -> Result<String> {
+        let mut root = if internal_floats {
+            json::parse_tagged_internal(defs)?
+        } else {
+            json::parse(defs)?
+        };
         let JsonValue::Object(root_map) = &mut root else {
             return Err(DbError::Corruption("MV definitions document is not an object".into()));
         };
@@ -3111,7 +3191,12 @@ impl MvStateImport {
             index.insert(name.to_string(), i);
         }
         for part in parts {
-            let JsonValue::Object(mut fields) = json::parse(part)? else {
+            let parsed_part = if internal_floats {
+                json::parse_tagged_internal(part)?
+            } else {
+                json::parse(part)?
+            };
+            let JsonValue::Object(mut fields) = parsed_part else {
                 return Err(DbError::Corruption("MV state part is not an object".into()));
             };
             let Some(JsonValue::String(name)) = fields.remove("mv") else {
@@ -3147,7 +3232,11 @@ impl MvStateImport {
                 }
             }
         }
-        Ok(root.to_canonical_string())
+        if internal_floats {
+            Ok(root.to_tagged_internal_string())
+        } else {
+            Ok(root.to_canonical_string())
+        }
     }
 }
 
@@ -3333,6 +3422,27 @@ struct LoadedMv {
     /// rewrite can refuse such an MV before copying any group (`TRA-288`).
     empty_project_live_groups: u64,
     upgrade_snapshot: bool,
+    /// Set when created during level-1 pre-activation Multi-Raft apply. While set, catalog
+    /// persistence canonicalizes non-finite floats in `def.to_json()` to `Null` so neither
+    /// `.ddl` records nor later `flush()` checkpoints emit `\0__tdb_v1:` markers.
+    legacy_canonical_def: bool,
+}
+
+fn canonicalize_json_non_finite_in_place(val: &mut JsonValue) {
+    match val {
+        JsonValue::Float(f) if !f.is_finite() => *val = JsonValue::Null,
+        JsonValue::Array(items) => {
+            for item in items {
+                canonicalize_json_non_finite_in_place(item);
+            }
+        }
+        JsonValue::Object(map) => {
+            for v in map.values_mut() {
+                canonicalize_json_non_finite_in_place(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether `entry` is a live group (unconditional `COUNT` state not 0) whose `key` group value
@@ -3395,7 +3505,16 @@ impl LoadedMv {
             project_key,
             empty_project_live_groups: 0,
             upgrade_snapshot: false,
+            legacy_canonical_def: false,
         }
+    }
+
+    fn def_to_catalog_json(&self) -> JsonValue {
+        let mut val = self.def.to_json();
+        if self.legacy_canonical_def {
+            canonicalize_json_non_finite_in_place(&mut val);
+        }
+        val
     }
 
     fn unconditional_count_agg_idx(&self) -> Option<usize> {
@@ -3893,7 +4012,13 @@ impl LoadedMv {
             // same group and removal records and skip this optional LWW index.
             root.insert("seen_records".into(), encode_seen_chunk(touched_seen));
         }
-        JsonValue::Object(root).to_canonical_string().into_bytes()
+        if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            JsonValue::Object(root).to_canonical_string().into_bytes()
+        } else {
+            JsonValue::Object(root)
+                .to_tagged_internal_string()
+                .into_bytes()
+        }
     }
 
     fn apply_seen_records(&mut self, bytes: &[u8]) -> Result<()> {
@@ -3933,12 +4058,12 @@ impl LoadedMv {
             }
             let text = std::str::from_utf8(&payload[pos..gend])
                 .map_err(|e| DbError::Corruption(e.to_string()))?;
-            let parsed = json::parse(text)?;
+            let parsed = json::parse_tagged_internal(text)?;
             self.apply_wal_groups_json(&parsed)?;
             return self.apply_seen_records(&payload[gend..]);
         }
         let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = json::parse_tagged_internal(text)?;
         self.apply_wal_groups_json(&parsed)?;
         if let Some(value) = parsed.get("seen_records") {
             let encoded = value.as_str()
@@ -4114,7 +4239,13 @@ impl LoadedMv {
         if self.def.source_table == MvSourceTable::Spans {
             root.insert("erasure_aware".into(), JsonValue::Bool(true));
         }
-        let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+        let payload = if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            JsonValue::Object(root).to_canonical_string().into_bytes()
+        } else {
+            JsonValue::Object(root)
+                .to_tagged_internal_string()
+                .into_bytes()
+        };
         let checksum = crc32c(&payload);
 
         // v2 header (28 bytes): [MAGIC:4][version=2:4][checkpoint_wal_seq:8][payload_len:8][crc32c:4]
@@ -4194,7 +4325,7 @@ impl LoadedMv {
             )));
         }
         let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = json::parse_tagged_internal(text)?;
         let mut groups = BTreeMap::new();
         if let Some(arr) = parsed.get("groups").and_then(|x| x.as_array()) {
             for item in arr {
@@ -4821,6 +4952,7 @@ impl MaterializedViewCatalog {
         for mv in guard.views.values() {
             if mv.def.source_table == MvSourceTable::Spans {
                 let mut fresh = LoadedMv::new(mv.def.clone());
+                fresh.legacy_canonical_def = mv.legacy_canonical_def;
                 fresh.wal_seq = mv.wal_seq.max(mv.seen_store.sst_seq()).saturating_add(1);
                 fresh.coverage_valid = false;
                 replacements.push(fresh);
@@ -5159,12 +5291,21 @@ impl MaterializedViewCatalog {
         let path = self.data_dir.join("mv_catalog.json");
         let kr = self.active_master_key_ring();
         if path.try_exists()? {
-            self.catalog_log.append(&loaded.def.name, None, Some(loaded.def.to_json()), kr.as_ref())?;
+            self.catalog_log.append(
+                &loaded.def.name,
+                None,
+                Some(loaded.def_to_catalog_json()),
+                kr.as_ref(),
+            )?;
         } else {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(1));
-            root.insert("views".into(), JsonValue::Array(vec![loaded.def.to_json()]));
-            self.catalog_log.checkpoint(&path, root, MV_CATALOG_AAD, kr.as_ref())?;
+            root.insert(
+                "views".into(),
+                JsonValue::Array(vec![loaded.def_to_catalog_json()]),
+            );
+            self.catalog_log
+                .checkpoint(&path, root, MV_CATALOG_AAD, kr.as_ref())?;
         }
         Ok(())
     }
@@ -5240,6 +5381,8 @@ impl MaterializedViewCatalog {
         drop(guard);
         let is_spans_mv = def.source_table == MvSourceTable::Spans;
         let mut loaded = LoadedMv::new(def);
+        loaded.legacy_canonical_def =
+            crate::cluster::apply_level::canonicalize_non_finite_floats_active();
         if let Some((sid, ridx, step)) = raft_step {
             loaded.record_raft_step(sid, ridx, step);
         }
@@ -6218,6 +6361,16 @@ impl MaterializedViewCatalog {
     /// same form, so an imported view can still retract a value counted before the
     /// transfer (`TRA-310`). Export and import memory grows with that history.
     pub fn export_state_bytes(&self) -> Result<Vec<u8>> {
+        self.export_state_bytes_with_internal_floats(false)
+    }
+
+    /// [`Self::export_state_bytes`], choosing whether non-finite floats use tagged internal
+    /// JSON encoding (`internal_floats == true`, used at Multi-Raft apply level >= 2 or once
+    /// `non_finite_float_v1` activates) or canonical RFC-8259 JSON (`false`).
+    pub fn export_state_bytes_with_internal_floats(
+        &self,
+        internal_floats: bool,
+    ) -> Result<Vec<u8>> {
         let views = self.export_view_entries()?;
         let mut arr = Vec::with_capacity(views.len());
         for view in views {
@@ -6231,7 +6384,12 @@ impl MaterializedViewCatalog {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
         root.insert("views".into(), JsonValue::Array(arr));
-        Ok(JsonValue::Object(root).to_canonical_string().into_bytes())
+        let encoded = if internal_floats {
+            JsonValue::Object(root).to_tagged_internal_string()
+        } else {
+            JsonValue::Object(root).to_canonical_string()
+        };
+        Ok(encoded.into_bytes())
     }
 
     /// Export the state of [`Self::export_state_bytes`] as a definitions document followed by
@@ -6242,7 +6400,21 @@ impl MaterializedViewCatalog {
     /// part holds at most `target_part_bytes` of JSON unless one group or one identity chunk
     /// is larger, which then travels alone. [`MvStateImport`] followed by
     /// [`Self::finish_state_import`] installs exactly what [`Self::import_state_bytes`] would.
-    pub fn export_state_parts<F>(&self, target_part_bytes: usize, mut emit: F) -> Result<()>
+    pub fn export_state_parts<F>(&self, target_part_bytes: usize, emit: F) -> Result<()>
+    where
+        F: FnMut(MvStateExportPart) -> Result<()>,
+    {
+        self.export_state_parts_with_internal_floats(target_part_bytes, false, emit)
+    }
+
+    /// [`Self::export_state_parts`], optionally preserving IEEE-754 non-finite floats using
+    /// tagged internal JSON encoding when `internal_floats` is `true`.
+    pub fn export_state_parts_with_internal_floats<F>(
+        &self,
+        target_part_bytes: usize,
+        internal_floats: bool,
+        mut emit: F,
+    ) -> Result<()>
     where
         F: FnMut(MvStateExportPart) -> Result<()>,
     {
@@ -6259,18 +6431,33 @@ impl MaterializedViewCatalog {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
         root.insert("views".into(), JsonValue::Array(headers));
-        emit(MvStateExportPart::Defs(
-            JsonValue::Object(root).to_canonical_string(),
-        ))?;
+        let defs_str = if internal_floats {
+            JsonValue::Object(root).to_tagged_internal_string()
+        } else {
+            JsonValue::Object(root).to_canonical_string()
+        };
+        emit(MvStateExportPart::Defs(defs_str))?;
         for view in views {
             let owner = JsonValue::String(view.name).to_canonical_string();
-            emit_json_array_parts("mv", &owner, "groups", view.groups, target_part_bytes, |s| {
-                emit(MvStateExportPart::Part(s))
-            })?;
+            emit_json_array_parts_with_internal_floats(
+                "mv",
+                &owner,
+                "groups",
+                view.groups,
+                target_part_bytes,
+                internal_floats,
+                |s| emit(MvStateExportPart::Part(s)),
+            )?;
             if let Some(chunks) = view.seen_chunks {
-                emit_json_array_parts("mv", &owner, "seen_chunks", chunks, target_part_bytes, |s| {
-                    emit(MvStateExportPart::Part(s))
-                })?;
+                emit_json_array_parts_with_internal_floats(
+                    "mv",
+                    &owner,
+                    "seen_chunks",
+                    chunks,
+                    target_part_bytes,
+                    false,
+                    |s| emit(MvStateExportPart::Part(s)),
+                )?;
             }
         }
         Ok(())
@@ -6340,8 +6527,22 @@ impl MaterializedViewCatalog {
     /// `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` rebuilds it, because a later
     /// update could not retract the value it replaces.
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.import_state_bytes_with_internal_floats(bytes, false)
+    }
+
+    /// [`Self::import_state_bytes`], optionally decoding tagged internal non-finite float
+    /// encodings when `internal_floats` is `true`.
+    pub fn import_state_bytes_with_internal_floats(
+        &self,
+        bytes: &[u8],
+        internal_floats: bool,
+    ) -> Result<()> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if internal_floats {
+            json::parse_tagged_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         let mut fresh = HashMap::new();
         if let Some(arr) = parsed.get("views").and_then(|x| x.as_array()) {
             for item in arr {
@@ -6481,16 +6682,19 @@ impl MaterializedViewCatalog {
     }
 
     fn persist_catalog_locked(&self, mvs: &HashMap<String, LoadedMv>) -> Result<()> {
-        let mut sorted: Vec<&MaterializedViewDef> = mvs.values().map(|m| &m.def).collect();
-        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut sorted: Vec<&LoadedMv> = mvs.values().collect();
+        sorted.sort_by(|a, b| a.def.name.cmp(&b.def.name));
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
         root.insert(
             "views".into(),
-            JsonValue::Array(sorted.into_iter().map(|d| d.to_json()).collect()),
+            JsonValue::Array(sorted.into_iter().map(|m| m.def_to_catalog_json()).collect()),
         );
         self.catalog_log.checkpoint(
-            &self.data_dir.join("mv_catalog.json"), root, MV_CATALOG_AAD, self.active_master_key_ring().as_ref(),
+            &self.data_dir.join("mv_catalog.json"),
+            root,
+            MV_CATALOG_AAD,
+            self.active_master_key_ring().as_ref(),
         )
     }
 }

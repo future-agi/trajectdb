@@ -100,7 +100,13 @@ impl CatalogLog {
             row.insert("from".into(), JsonValue::String(from.into()));
         }
         row.insert("entry".into(), entry.unwrap_or(JsonValue::Null));
-        let payload = JsonValue::Object(row).to_tagged_internal_string().into_bytes();
+        let payload = if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            JsonValue::Object(row).to_canonical_string().into_bytes()
+        } else {
+            JsonValue::Object(row)
+                .to_tagged_internal_string()
+                .into_bytes()
+        };
         // Held from taking the sequence until the record is on disk (see `append_lock`).
         let _order = self.lock_appends();
         let seq = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
@@ -245,7 +251,13 @@ impl CatalogLog {
         let _order = self.lock_appends();
         let through = self.sequence.load(Ordering::Acquire);
         root.insert("catalog_seq".into(), JsonValue::Int(through as i64));
-        let payload = JsonValue::Object(root).to_tagged_internal_string().into_bytes();
+        let payload = if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            JsonValue::Object(root).to_canonical_string().into_bytes()
+        } else {
+            JsonValue::Object(root)
+                .to_tagged_internal_string()
+                .into_bytes()
+        };
         let bytes = if let Some(key) = kr.filter(|k| k.has_master_key()) {
             key.encrypt(aad, &payload)?
         } else {
@@ -313,7 +325,13 @@ impl CatalogLog {
         folded.insert("version".into(), JsonValue::Int(2));
         folded.insert("tables".into(), JsonValue::Array(rows.into_values().collect()));
         folded.insert("catalog_seq".into(), JsonValue::Int(through as i64));
-        let payload = JsonValue::Object(folded).to_tagged_internal_string().into_bytes();
+        let payload = if crate::cluster::apply_level::canonicalize_non_finite_floats_active() {
+            JsonValue::Object(folded).to_canonical_string().into_bytes()
+        } else {
+            JsonValue::Object(folded)
+                .to_tagged_internal_string()
+                .into_bytes()
+        };
         let bytes = if let Some(key) = kr.filter(|k| k.has_master_key()) {
             key.encrypt(aad, &payload)?
         } else {
