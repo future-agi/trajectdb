@@ -122,6 +122,7 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 3600
       template:
         metadata:
           labels:
@@ -139,6 +140,7 @@ spec:
           containers:
             - name: gc
               image: ghcr.io/future-agi/trajectdb:v1.12.0
+              imagePullPolicy: IfNotPresent
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -151,9 +153,24 @@ spec:
                     name: trajectdb-s3-creds
               args:
                 - gc
+                - --kms-key-file
+                - /etc/trajectdb/kms/kms-keys
+              resources:
+                requests:
+                  cpu: "500m"
+                  memory: "1Gi"
+                limits:
+                  cpu: "2"
+                  memory: "4Gi"
               volumeMounts:
+                - name: kms
+                  mountPath: /etc/trajectdb/kms
+                  readOnly: true
                 - name: tmp
                   mountPath: /tmp
           volumes:
+            - name: kms
+              secret:
+                secretName: trajectdb-kms
             - name: tmp
               emptyDir: {}

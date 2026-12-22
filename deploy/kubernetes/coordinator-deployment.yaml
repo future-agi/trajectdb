@@ -68,6 +68,8 @@ spec:
             - /etc/trajectdb/raft-tls/tls.key
             - --api-keys-file
             - /etc/trajectdb/auth/api-keys
+            - --kms-key-file
+            - /etc/trajectdb/kms/kms-keys
             - --raft-endpoints
             - "https://trajectdb-raft-0.trajectdb-raft.trajectdb.svc.cluster.local:7001,https://trajectdb-raft-1.trajectdb-raft.trajectdb.svc.cluster.local:7001,https://trajectdb-raft-2.trajectdb-raft.trajectdb.svc.cluster.local:7001"
             - --coordinator-replicas
@@ -115,6 +117,9 @@ spec:
             - name: auth
               mountPath: /etc/trajectdb/auth
               readOnly: true
+            - name: kms
+              mountPath: /etc/trajectdb/kms
+              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -130,6 +135,9 @@ spec:
         - name: auth
           secret:
             secretName: trajectdb-auth
+        - name: kms
+          secret:
+            secretName: trajectdb-kms
         - name: tmp
           emptyDir: {}
 ---

@@ -38,6 +38,8 @@ mod e2e_cluster_bench_node_metrics;
 mod e2e_cluster_bench_require_uncached;
 #[path = "e2e_coordinator_distributed_agg_merge.rs"]
 mod e2e_coordinator_distributed_agg_merge;
+#[path = "e2e_coordinator_limit_by_array_agg_nulls.rs"]
+mod e2e_coordinator_limit_by_array_agg_nulls;
 #[path = "e2e_geo_residency_and_wan_lww_convergence.rs"]
 mod e2e_geo_residency_and_wan_lww_convergence;
 #[path = "e2e_mixed_version_matrix.rs"]
