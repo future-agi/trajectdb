@@ -3965,3 +3965,119 @@ fn u64_preservation_scoped_to_u64_columns_and_regclass_role_visibility() {
         r_admin.rows
     );
 }
+
+#[test]
+fn quantified_regex_delete_aborts_on_cancel_and_deadline_without_mutating_rows() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use trajectdb::error::DbError;
+
+    let heavy_pat = format!("{}b", "a?".repeat(150));
+    let matching_val = format!("{}b", "a".repeat(60_000));
+    let n_rows = 20usize;
+
+    // 1. Deadline abort mid-DELETE with `!~ ALL(...)` MUST return Timeout and leave ALL rows intact.
+    let dir_dl = TempDir::new("qregex_dml_deadline");
+    let mut cfg_dl = DbConfig::new(&dir_dl.0);
+    cfg_dl.auto_sketch_embeddings = false;
+    cfg_dl.max_query_ms = Some(60_000);
+    {
+        let db = TrajectDb::open(cfg_dl.clone()).unwrap();
+        db.query("CREATE TABLE qregex_dl (id Int64, s String) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        let rows_dl: Vec<BTreeMap<String, JsonValue>> = (1..=n_rows as i64)
+            .map(|id| {
+                let mut m = BTreeMap::new();
+                m.insert("id".into(), JsonValue::Int(id));
+                m.insert("s".into(), JsonValue::String(matching_val.clone()));
+                m
+            })
+            .collect();
+        db.insert_custom_rows("qregex_dl", rows_dl).unwrap();
+    }
+    cfg_dl.max_query_ms = Some(150);
+    {
+        let db = TrajectDb::open(cfg_dl.clone()).unwrap();
+        let err_dl = db
+            .query(&format!(
+                "DELETE FROM qregex_dl WHERE s !~ ALL(ARRAY['{heavy_pat}'])"
+            ))
+            .expect_err("DELETE with !~ ALL must abort when max_query_ms deadline trips");
+        let err_dl_low = err_dl.to_string().to_ascii_lowercase();
+        assert!(
+            matches!(err_dl, DbError::Timeout(_))
+                || err_dl_low.contains("deadline")
+                || err_dl_low.contains("timeout"),
+            "expected Timeout/deadline error on DELETE !~ ALL, got: {err_dl:?}"
+        );
+    }
+    cfg_dl.max_query_ms = Some(60_000);
+    {
+        let db = TrajectDb::open(cfg_dl).unwrap();
+        let cnt_dl = db.query("SELECT count() FROM qregex_dl").unwrap();
+        assert_eq!(
+            cnt_dl.rows[0][0],
+            JsonValue::Int(n_rows as i64),
+            "aborted DELETE !~ ALL must NOT delete any rows before returning Timeout"
+        );
+    }
+
+    // 2. Cooperative cancellation mid-DELETE with `!~ ALL(...)` MUST return QueryCancelled and
+    //    leave ALL rows intact, while the uncancelled control deletes only non-matching rows.
+    let dir_c = TempDir::new("qregex_dml_cancel");
+    let mut cfg_c = DbConfig::new(&dir_c.0);
+    cfg_c.auto_sketch_embeddings = false;
+    cfg_c.max_query_ms = None;
+    let db_c = Arc::new(TrajectDb::open(cfg_c).unwrap());
+    db_c.query("CREATE TABLE qregex_c (id Int64, s String) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    let rows_c: Vec<BTreeMap<String, JsonValue>> = (1..=n_rows as i64)
+        .map(|id| {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::Int(id));
+            m.insert("s".into(), JsonValue::String(matching_val.clone()));
+            m
+        })
+        .collect();
+    db_c.insert_custom_rows("qregex_c", rows_c).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let db_bg = Arc::clone(&db_c);
+    let sql_c = format!("DELETE FROM qregex_c WHERE s !~ ALL(ARRAY['{heavy_pat}'])");
+    let handle = std::thread::spawn(move || {
+        db_bg.query_with_cancel(&sql_c, None, "qregex_cancel_sess", Some(cancel_bg))
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    cancel.store(true, Ordering::Release);
+    let err_c = handle
+        .join()
+        .expect("cancel worker panicked")
+        .expect_err("DELETE with !~ ALL must abort when cancel flag trips");
+    assert!(
+        matches!(err_c, DbError::QueryCancelled(_))
+            || err_c.to_string().to_ascii_lowercase().contains("cancel"),
+        "expected QueryCancelled error on DELETE !~ ALL, got: {err_c:?}"
+    );
+    let cnt_c = db_c.query("SELECT count() FROM qregex_c").unwrap();
+    assert_eq!(
+        cnt_c.rows[0][0],
+        JsonValue::Int(n_rows as i64),
+        "cancelled DELETE !~ ALL must NOT delete any rows"
+    );
+
+    // 3. Positive control: uncancelled DELETE !~ ALL removes only non-matching rows.
+    db_c.query("CREATE TABLE qregex_ctrl (id Int64, s String) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db_c.query("INSERT INTO qregex_ctrl VALUES (1, 'keep_one'), (2, 'drop_me'), (3, 'keep_two')")
+        .unwrap();
+    db_c.query("DELETE FROM qregex_ctrl WHERE s !~ ALL(ARRAY['keep'])")
+        .unwrap();
+    let ctrl_res = db_c
+        .query("SELECT id FROM qregex_ctrl ORDER BY id")
+        .unwrap();
+    assert_eq!(
+        ctrl_res.rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]]
+    );
+}

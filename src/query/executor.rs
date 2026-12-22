@@ -111736,12 +111736,16 @@ fn eval_quantified_comparison(
                     let pat = format_cell(elem);
                     match crate::query::regex::LinearRegex::compile(&pat, ci) {
                         Ok(re) => {
+                            let guard = regex_abort_scope(ctx);
                             let hit = re.is_match(&format_cell(lhs));
+                            if regex_abort_tripped(ctx, &guard) {
+                                return JsonValue::Null;
+                            }
                             JsonValue::Bool(if negated { !hit } else { hit })
                         }
                         Err(err) => {
                             ctx.record_eval_error(err);
-                            JsonValue::Null
+                            return JsonValue::Null;
                         }
                     }
                 }
