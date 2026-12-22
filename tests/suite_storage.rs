@@ -36,6 +36,8 @@ mod e2e_span_hydration_errors;
 mod e2e_stateless_custom_insert_durability;
 #[path = "e2e_stateless_retired_segment_queue.rs"]
 mod e2e_stateless_retired_segment_queue;
+#[path = "e2e_stateless_s3_versioned_rollback.rs"]
+mod e2e_stateless_s3_versioned_rollback;
 #[path = "e2e_stateless_vector_insert_defaults_and_unpack.rs"]
 mod e2e_stateless_vector_insert_defaults_and_unpack;
 #[path = "e2e_storage_pack_manifest_and_compression.rs"]

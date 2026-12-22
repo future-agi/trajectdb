@@ -23,19 +23,31 @@ pub const ATTR_RAW_PARENT_SPAN_ID: &str = "__trajectdb_raw_parent_span_id";
 /// (canonical `col=val[;col2=val2]` sorted by column name, `TRA-13`). Clients can NEVER set or
 /// spoof this key; it is stripped/rejected on every ingest entrypoint and hidden from public JSON.
 pub const ATTR_RLS_TENANT_SCOPE: &str = "__trajectdb_rls_scope";
+/// Internal attribute key stamped on WAN-received extended-tenant spans so receiver-initiated
+/// erasures preserve the original WAN tenant and column even when the receiving region has a
+/// different or unset OIDC `tenant_rls_column`. Clients can NEVER set or spoof this key; it is
+/// stripped/rejected on client JSON/OTLP/ClickHouse ingest and coordinator span writes,
+/// preserved across trusted internal replication/rebalance/shard export-import hops, and hidden
+/// from public JSON.
+pub const ATTR_WAN_TENANT_PROVENANCE: &str = "__trajectdb_wan_tenant";
 
-/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs or
-/// server-stamped RLS tenant scope) that must be stripped/rejected on client ingest and hidden
-/// from public JSON `attributes` output.
+/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
+/// server-stamped RLS tenant scope, or WAN tenant provenance at direct/level-2+ execution) that
+/// must be stripped/rejected on client ingest and hidden from public JSON `attributes` output.
+/// During level-1 replicated apply (`legacy_wan_tenant_provenance_active()`, forwarded onto scoped
+/// worker threads and group-commit fallback commits), `ATTR_WAN_TENANT_PROVENANCE` is left
+/// unreserved for mixed-version apply parity with `v1.12.0`.
 #[inline]
 pub fn is_internal_raw_id_attr(key: &str) -> bool {
-    matches!(
-        key,
-        ATTR_RAW_SPAN_ID
-            | ATTR_RAW_TRACE_ID
-            | ATTR_RAW_PARENT_SPAN_ID
-            | ATTR_RLS_TENANT_SCOPE
-    )
+    match key {
+        ATTR_RAW_SPAN_ID | ATTR_RAW_TRACE_ID | ATTR_RAW_PARENT_SPAN_ID | ATTR_RLS_TENANT_SCOPE => {
+            true
+        }
+        ATTR_WAN_TENANT_PROVENANCE => {
+            !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+        }
+        _ => false,
+    }
 }
 
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);

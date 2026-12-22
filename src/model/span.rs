@@ -10,7 +10,7 @@ use crate::codec::varint;
 use crate::error::{DbError, Result};
 pub use crate::model::ids::{
     is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE,
+    ATTR_RLS_TENANT_SCOPE, ATTR_WAN_TENANT_PROVENANCE,
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
@@ -1592,26 +1592,28 @@ impl Span {
     }
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
-    /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`]
-    /// and any in-memory [`Self::rls_alert_tenant_override`] that [`Self::to_json`] intentionally
-    /// hides from public API responses.
+    /// export/import, geo-replication), preserving server-stamped [`ATTR_RLS_TENANT_SCOPE`],
+    /// verbatim [`ATTR_WAN_TENANT_PROVENANCE`], and any in-memory [`Self::rls_alert_tenant_override`]
+    /// that [`Self::to_json`] intentionally hides from public API responses.
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
+        let rls_scope = self.rls_tenant_scope().map(str::to_string);
+        let wan_prov = self.attributes.get(ATTR_WAN_TENANT_PROVENANCE).cloned();
         if let JsonValue::Object(ref mut m) = val {
-            if let Some(rls_scope) = self.rls_tenant_scope() {
-                match m.get_mut("attributes") {
-                    Some(JsonValue::Object(attrs)) => {
-                        attrs.insert(
-                            ATTR_RLS_TENANT_SCOPE.into(),
-                            JsonValue::String(rls_scope.to_string()),
-                        );
+            if rls_scope.is_some() || wan_prov.is_some() {
+                let insert_into = |attrs: &mut BTreeMap<String, JsonValue>| {
+                    if let Some(ref s) = rls_scope {
+                        attrs.insert(ATTR_RLS_TENANT_SCOPE.into(), JsonValue::String(s.clone()));
                     }
+                    if let Some(ref p) = wan_prov {
+                        attrs.insert(ATTR_WAN_TENANT_PROVENANCE.into(), p.clone());
+                    }
+                };
+                match m.get_mut("attributes") {
+                    Some(JsonValue::Object(attrs)) => insert_into(attrs),
                     _ => {
                         let mut attrs = BTreeMap::new();
-                        attrs.insert(
-                            ATTR_RLS_TENANT_SCOPE.into(),
-                            JsonValue::String(rls_scope.to_string()),
-                        );
+                        insert_into(&mut attrs);
                         m.insert("attributes".into(), JsonValue::Object(attrs));
                     }
                 }
@@ -1622,8 +1624,10 @@ impl Span {
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] and any [`Self::rls_alert_tenant_override`] while public
-    /// [`Self::from_json`] continues to strip or ignore them.
+    /// [`ATTR_RLS_TENANT_SCOPE`], verbatim [`ATTR_WAN_TENANT_PROVENANCE`] (including any
+    /// non-string, empty, or padded value emitted by a pre-upgrade peer during mixed-version
+    /// level-1 apply), and any [`Self::rls_alert_tenant_override`] while public [`Self::from_json`]
+    /// continues to strip or ignore them.
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1632,10 +1636,18 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let wan_prov = v
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_WAN_TENANT_PROVENANCE))
+            .cloned();
         let alert_override = Self::parse_rls_alert_tenant_override_json(v);
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
+        }
+        if let Some(prov) = wan_prov {
+            sp.attributes
+                .insert(ATTR_WAN_TENANT_PROVENANCE.into(), prov);
         }
         sp.rls_alert_tenant_override = alert_override;
         Ok(sp)

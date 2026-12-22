@@ -399,7 +399,7 @@ In `--stateless-s3` mode, compute pods hold **no durable state in the local data
 
 | S3 Key Prefix | Contents |
 | :--- | :--- |
-| `<prefix>/stateless_manifests/v{ver:010}.json` + `CURRENT` | Immutable versioned full & delta manifests (full checkpoint every `64` versions by default) |
+| `<prefix>/stateless_manifests/v{ver:010}.json`, `CURRENT`, `ROLLBACK_PIN` | Immutable versioned full & delta manifests (full checkpoint every `64` versions by default), advisory `CURRENT` pointer (probed forward in normal operation), and optional explicit `ROLLBACK_PIN` rollback fence |
 | `<prefix>/stateless_segments/*.tseg`, `*.tidx` | KMS-encrypted columnar micro-segments and FST inverted indexes |
 | `<prefix>/stateless_state/kms_envelopes.json` | Cloud KMS wrapped DEK envelopes |
 | `<prefix>/stateless_state/rbac_state.json` | RBAC roles, grants, and RLS policies |
@@ -419,7 +419,7 @@ In `--stateless-s3` mode, compute pods hold **no durable state in the local data
 1. Provision TrajectDB pods in the DR region pointing `--object-store` at the CRR replica bucket and the DR KMS key/IAM role (`IRSA`).
 2. Confirm pods boot cleanly and pass `/readyz` (compute pods hydrate directly from `stateless_manifests/CURRENT` and `stateless_state/*`).
 3. Run `trajectdb doctor --url ...` and `SELECT COUNT(*) FROM spans` / `SELECT COUNT(*) FROM system.migrations` to verify full hydration.
-4. To roll back to an earlier point in time in S3, restore the previous version of `stateless_manifests/CURRENT` (and matching `stateless_state/*.json` versions) via S3 Versioning before starting DR pods.
+4. To roll back to an earlier point in time in S3, stop all writers, restore the previous version of `stateless_manifests/CURRENT` (and matching `stateless_state/*.json` versions) via S3 Versioning, and write `stateless_manifests/ROLLBACK_PIN` (containing either `CURRENT` or the target manifest version number) before starting DR pods. In normal operation without `ROLLBACK_PIN`, `CURRENT` is an advisory hint and pods probe forward past any lagging `CURRENT` so crash recovery and orphan GC never miss committed manifests. While `ROLLBACK_PIN` is present, all pods serve the pinned manifest version read-only, never jump forward past it or rewrite `CURRENT` forward, and fail closed on writes, compaction, `stateless_state/*` mutations, and orphan GC so no pod or background compactor can jump onto the superseded timeline. Before resuming writes on the same prefix, delete every manifest object numbered above the pinned version (or restore into an isolated prefix) and remove `stateless_manifests/ROLLBACK_PIN` (or call `unpin_stateless_rollback(..., true)`).
 
 ### Object-store primary storage
 

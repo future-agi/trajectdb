@@ -8551,6 +8551,25 @@ fn with_optional_branch_header(
     out
 }
 
+fn strip_client_wan_provenance_attr(v: &mut JsonValue) {
+    if let JsonValue::Object(map) = v {
+        map.remove(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
+        for nested_key in [
+            "attributes",
+            "attrs_string",
+            "attrs_number",
+            "attrs_bool",
+            "attributes_extra",
+            "resource_attrs",
+            "metadata",
+        ] {
+            if let Some(JsonValue::Object(inner)) = map.get_mut(nested_key) {
+                inner.remove(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
+            }
+        }
+    }
+}
+
 fn route_span_write(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -8572,6 +8591,9 @@ fn route_span_write(
     } else {
         vec![val]
     };
+    for item in &mut spans {
+        strip_client_wan_provenance_attr(item);
+    }
     let input_span_count = spans.len();
 
     // Enforce Coordinator `can_write` + tenant write-scope isolation BEFORE routing to
@@ -39494,6 +39516,106 @@ mod lww_scope_tests {
         }
         drop(srvs);
         drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_span_write_strips_client_wan_tenant_provenance_on_open_dev_multiraft() {
+        let wait_until = |what: &str, cond: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !cond() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "coord_strip_wan_prov_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = crate::engine::DbConfig::new(dir.join("n1"));
+        db_cfg.auto_sketch_embeddings = false;
+        db_cfg.async_secondary_indexing = false;
+        let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+        let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+        let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+            1,
+            "127.0.0.1:0",
+            dir.join("raft_n1"),
+        );
+        rcfg.heartbeat_ms = 35;
+        rcfg.election_timeout_ms = 180;
+        let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+        node.add_shard(0, HashMap::new(), db.clone(), None).unwrap();
+        wait_until("single-node leader for shard 0", &|| {
+            node.shard_status(0)
+                .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+        });
+        let replicas = vec![ShardReplicaEndpoint::new(
+            node.node_id(),
+            0,
+            format!("http://{}", srv.addr),
+            node.addr().to_string(),
+        )];
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{}", srv.addr)]);
+        // Open-dev coordinator (no API-key policies, no lww_scope): hits direct Multi-Raft
+        // `from_internal_json` branch in `route_span_write`.
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let tid = "5c0e0000000000000000000000000099";
+        let sid = "5c0e000000000099";
+        let body = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"spoof_prov","start_ns":1760000000000000000,"end_ns":1760000000000500000,"attributes":{{"_tenant":"acme-eu","__trajectdb_wan_tenant":"col:_tenant=acme-eu"}}}}]"#
+        );
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans/batch".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: body.into_bytes(),
+        };
+        let resp = route_span_write(coord.state(), &req, &[]);
+        assert!(
+            (200..300).contains(&resp.status),
+            "HTTP {} {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+        let trace_id = TraceId::parse_flexible(tid).unwrap();
+        wait_until("span applied to shard 0", &|| {
+            db.get_trace_spans(&trace_id)
+                .is_ok_and(|spans| spans.iter().any(|s| s.name == "spoof_prov"))
+        });
+        let stored = db.get_trace_spans(&trace_id).unwrap();
+        let sp = stored.iter().find(|s| s.name == "spoof_prov").unwrap();
+        assert!(
+            !sp.attributes
+                .contains_key(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE),
+            "route_span_write must strip client-supplied __trajectdb_wan_tenant on open-dev/admin direct Multi-Raft writes"
+        );
+        assert_eq!(
+            sp.attributes.get("_tenant").and_then(|v| v.as_str()),
+            Some("acme-eu")
+        );
+
+        drop(coord);
+        node.stop();
+        drop(srv);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

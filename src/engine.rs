@@ -1897,6 +1897,7 @@ struct GroupCommitReq {
     pii_redactions: u64,
     has_lww_attrs: bool,
     already_lww_reconciled: bool,
+    apply_ctx: crate::cluster::apply_level::ApplyContextSnapshot,
     done: GroupCommitDone,
 }
 
@@ -4299,6 +4300,11 @@ impl TrajectDb {
             }
             if let Some(ref boot) = bootstrap_s3
                 && env_path.exists()
+                && crate::storage::stateless_ingest::read_stateless_rollback_pin(
+                    boot.store().as_ref(),
+                    &boot.config().prefix,
+                )?
+                .is_none()
             {
                 let bytes = fs::read(&env_path)?;
                 boot.put_state_object("kms_envelopes.json", &bytes)?;
@@ -12269,6 +12275,7 @@ impl TrajectDb {
         let use_v1_pricing = crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_PER_MODEL_PRICING,
         );
+        let apply_ctx = crate::cluster::apply_level::capture_apply_context();
 
         const MAX_BATCH_JSON_PATHS: usize = 16_384;
         const MAX_SPAN_JSON_PATHS: usize = 32;
@@ -12381,7 +12388,7 @@ impl TrajectDb {
                         let visible_attr_count = sp
                             .attributes
                             .keys()
-                            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+                            .filter(|k| k.as_str() != crate::model::ids::ATTR_RLS_TENANT_SCOPE)
                             .count();
                         if visible_attr_count > MAX_SPAN_JSON_PATHS
                             || (jp_budget == 0 && visible_attr_count > 0)
@@ -12393,9 +12400,7 @@ impl TrajectDb {
                             for (k, v) in sp
                                 .attributes
                                 .iter()
-                                .filter(|(k, _)| {
-                                    k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE
-                                })
+                                .filter(|(k, _)| k.as_str() != crate::model::ids::ATTR_RLS_TENANT_SCOPE)
                                 .take(MAX_SPAN_JSON_PATHS)
                             {
                                 if span_jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN
@@ -12530,26 +12535,28 @@ impl TrajectDb {
                     .into_iter()
                     .map(|chunk| {
                         s.spawn(move || {
-                            let mut c_spans = Vec::with_capacity(chunk.len());
-                            let mut c_ids = Vec::with_capacity(chunk.len());
-                            let mut c_wis =
-                                Vec::with_capacity(if is_stateless { 0 } else { chunk.len() });
-                            let mut c_pii = 0u64;
-                            for sp in chunk {
-                                let (psp, ids, wi, pii) = prep_one(sp, per_span_jp);
-                                c_pii += pii;
-                                if let Some(item) = wi {
-                                    c_wis.push(item);
+                            crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                                let mut c_spans = Vec::with_capacity(chunk.len());
+                                let mut c_ids = Vec::with_capacity(chunk.len());
+                                let mut c_wis =
+                                    Vec::with_capacity(if is_stateless { 0 } else { chunk.len() });
+                                let mut c_pii = 0u64;
+                                for sp in chunk {
+                                    let (psp, ids, wi, pii) = prep_one(sp, per_span_jp);
+                                    c_pii += pii;
+                                    if let Some(item) = wi {
+                                        c_wis.push(item);
+                                    }
+                                    c_ids.push(ids);
+                                    c_spans.push(psp);
                                 }
-                                c_ids.push(ids);
-                                c_spans.push(psp);
-                            }
-                            PrepChunkOut {
-                                spans: c_spans,
-                                ids: c_ids,
-                                work_items: c_wis,
-                                pii_redactions: c_pii,
-                            }
+                                PrepChunkOut {
+                                    spans: c_spans,
+                                    ids: c_ids,
+                                    work_items: c_wis,
+                                    pii_redactions: c_pii,
+                                }
+                            })
                         })
                     })
                     .collect();
@@ -12925,6 +12932,7 @@ impl TrajectDb {
             pii_redactions: local_pii_redactions,
             has_lww_attrs: req_has_lww_attrs,
             already_lww_reconciled,
+            apply_ctx,
             done: done.clone(),
         };
 
@@ -13335,125 +13343,144 @@ impl TrajectDb {
                     continue;
                 }
 
+                let req_apply_ctx = req.apply_ctx;
                 let raw_spans = req.fallback_spans.take().unwrap_or_default();
                 let mut transformed: Vec<Span> = Vec::with_capacity(raw_spans.len());
                 let mut req_bytes = 0usize;
-                for mut sp in raw_spans {
-                    if check_unreconciled_lww
-                        && !mark_lww_unreconciled
-                        && (sp.attributes.contains_key("_version")
-                            || sp.attributes.contains_key("_peerdb_version")
-                            || sp.attributes.contains_key("is_deleted")
-                            || sp.attributes.contains_key("_peerdb_is_deleted"))
-                    {
-                        mark_lww_unreconciled = true;
-                    }
-                    // Merkle-DAG Prefix Deduplication & Content-Addressed Blob Interning (zero per-message fsync!)
-                    if !sp.input_messages.is_empty() {
-                        let (head, depth) = db.merkle.intern_messages(&sp.input_messages)?;
-                        sp.context_dag_head = head;
-                        sp.context_depth = depth;
-                        merkle_touched = true;
-                    }
-                    if !sp.output_text.is_empty() {
-                        sp.output_blob_ref = Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
-                        merkle_touched = true;
-                    }
-                    if !sp.tool_args.is_empty() {
-                        sp.tool_args_ref = Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
-                        merkle_touched = true;
-                    }
-                    if !sp.tool_result.is_empty() {
-                        sp.tool_result_ref = Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
-                        merkle_touched = true;
-                    }
-
-                    for (ak, av) in sp.attributes.iter_mut() {
-                        if inline_identity_attr(ak) {
-                            continue;
-                        }
-                        match av {
-                            JsonValue::String(s)
-                                if s.len() >= ATTR_INTERN_MIN_BYTES
-                                    && !s.starts_with(ATTR_CDC_STR_PREFIX)
-                                    && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
+                crate::cluster::apply_level::with_apply_context(
+                    req_apply_ctx,
+                    || -> Result<()> {
+                        for mut sp in raw_spans {
+                            if check_unreconciled_lww
+                                && !mark_lww_unreconciled
+                                && (sp.attributes.contains_key("_version")
+                                    || sp.attributes.contains_key("_peerdb_version")
+                                    || sp.attributes.contains_key("is_deleted")
+                                    || sp.attributes.contains_key("_peerdb_is_deleted"))
                             {
-                                let info = db.merkle.put_blob_fastcdc_large(s.as_bytes())?;
-                                *av = JsonValue::String(format!(
-                                    "{ATTR_CDC_STR_PREFIX}{}",
-                                    info.blob_hash.to_hex()
-                                ));
+                                mark_lww_unreconciled = true;
+                            }
+                            // Merkle-DAG Prefix Deduplication & Content-Addressed Blob Interning (zero per-message fsync!)
+                            if !sp.input_messages.is_empty() {
+                                let (head, depth) = db.merkle.intern_messages(&sp.input_messages)?;
+                                sp.context_dag_head = head;
+                                sp.context_depth = depth;
                                 merkle_touched = true;
                             }
-                            JsonValue::Object(_) | JsonValue::Array(_) => {
-                                let raw = av.to_canonical_string();
-                                if raw.len() >= ATTR_INTERN_MIN_BYTES {
-                                    let info = db.merkle.put_blob_fastcdc_large(raw.as_bytes())?;
-                                    *av = JsonValue::String(format!(
-                                        "{ATTR_CDC_JSON_PREFIX}{}",
-                                        info.blob_hash.to_hex()
-                                    ));
-                                    merkle_touched = true;
+                            if !sp.output_text.is_empty() {
+                                sp.output_blob_ref =
+                                    Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
+                                merkle_touched = true;
+                            }
+                            if !sp.tool_args.is_empty() {
+                                sp.tool_args_ref =
+                                    Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
+                                merkle_touched = true;
+                            }
+                            if !sp.tool_result.is_empty() {
+                                sp.tool_result_ref =
+                                    Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
+                                merkle_touched = true;
+                            }
+
+                            for (ak, av) in sp.attributes.iter_mut() {
+                                if inline_identity_attr(ak) {
+                                    continue;
+                                }
+                                match av {
+                                    JsonValue::String(s)
+                                        if s.len() >= ATTR_INTERN_MIN_BYTES
+                                            && !s.starts_with(ATTR_CDC_STR_PREFIX)
+                                            && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
+                                    {
+                                        let info =
+                                            db.merkle.put_blob_fastcdc_large(s.as_bytes())?;
+                                        *av = JsonValue::String(format!(
+                                            "{ATTR_CDC_STR_PREFIX}{}",
+                                            info.blob_hash.to_hex()
+                                        ));
+                                        merkle_touched = true;
+                                    }
+                                    JsonValue::Object(_) | JsonValue::Array(_) => {
+                                        let raw = av.to_canonical_string();
+                                        if raw.len() >= ATTR_INTERN_MIN_BYTES {
+                                            let info =
+                                                db.merkle.put_blob_fastcdc_large(raw.as_bytes())?;
+                                            *av = JsonValue::String(format!(
+                                                "{ATTR_CDC_JSON_PREFIX}{}",
+                                                info.blob_hash.to_hex()
+                                            ));
+                                            merkle_touched = true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            _ => {}
-                        }
-                    }
 
-                    sp.input_messages.clear();
-                    sp.output_text.clear();
-                    sp.tool_args.clear();
-                    sp.tool_result.clear();
+                            sp.input_messages.clear();
+                            sp.output_text.clear();
+                            sp.tool_args.clear();
+                            sp.tool_result.clear();
 
-                    // Stage cached in-memory CDC triggers (published ONLY AFTER Merkle + WAL commit!)
-                    if !db.cached_triggers.is_empty() {
-                        for trig in &db.cached_triggers {
-                            if trig.table_name == "spans" {
-                                let matched = match trig.field_name.to_ascii_lowercase().as_str() {
-                                    "status" => sp
-                                        .status
-                                        .as_str()
-                                        .eq_ignore_ascii_case(&trig.expected_value),
-                                    "kind" => sp
-                                        .kind
-                                        .as_str()
-                                        .eq_ignore_ascii_case(&trig.expected_value),
-                                    "model" => sp.model == trig.expected_value,
-                                    "tool_name" => sp.tool_name == trig.expected_value,
-                                    "user_id" => sp.user_id == trig.expected_value,
-                                    _ => false,
-                                };
-                                if matched {
-                                    // Names are JSON-escaped; the output is unchanged for
-                                    // names that need no escaping.
-                                    let mut trigger = String::new();
-                                    crate::codec::json::write_escaped_str(
-                                        &trig.trigger_name,
-                                        &mut trigger,
-                                    );
-                                    let mut tool = String::new();
-                                    crate::codec::json::write_escaped_str(&sp.tool_name, &mut tool);
-                                    pending_cdc.push((
-                                        trig.notify_channel.clone(),
-                                        format!(
-                                            r#"{{"trigger":{},"trace_id":"{}","span_id":"{}","status":"{}","tool":{}}}"#,
-                                            trigger,
-                                            sp.trace_id.to_hex(),
-                                            sp.span_id.to_hex(),
-                                            sp.status.as_str(),
-                                            tool
-                                        ),
-                                    ));
+                            // Stage cached in-memory CDC triggers (published ONLY AFTER Merkle + WAL commit!)
+                            if !db.cached_triggers.is_empty() {
+                                for trig in &db.cached_triggers {
+                                    if trig.table_name == "spans" {
+                                        let matched = match trig
+                                            .field_name
+                                            .to_ascii_lowercase()
+                                            .as_str()
+                                        {
+                                            "status" => sp
+                                                .status
+                                                .as_str()
+                                                .eq_ignore_ascii_case(&trig.expected_value),
+                                            "kind" => sp
+                                                .kind
+                                                .as_str()
+                                                .eq_ignore_ascii_case(&trig.expected_value),
+                                            "model" => sp.model == trig.expected_value,
+                                            "tool_name" => sp.tool_name == trig.expected_value,
+                                            "user_id" => sp.user_id == trig.expected_value,
+                                            _ => false,
+                                        };
+                                        if matched {
+                                            // Names are JSON-escaped; the output is unchanged for
+                                            // names that need no escaping.
+                                            let mut trigger = String::new();
+                                            crate::codec::json::write_escaped_str(
+                                                &trig.trigger_name,
+                                                &mut trigger,
+                                            );
+                                            let mut tool = String::new();
+                                            crate::codec::json::write_escaped_str(
+                                                &sp.tool_name,
+                                                &mut tool,
+                                            );
+                                            pending_cdc.push((
+                                                trig.notify_channel.clone(),
+                                                format!(
+                                                    r#"{{"trigger":{},"trace_id":"{}","span_id":"{}","status":"{}","tool":{}}}"#,
+                                                    trigger,
+                                                    sp.trace_id.to_hex(),
+                                                    sp.span_id.to_hex(),
+                                                    sp.status.as_str(),
+                                                    tool
+                                                ),
+                                            ));
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
 
-                    let enc = sp.encode_bin();
-                    req_bytes = req_bytes.saturating_add(enc.len());
-                    encoded_bins.push(enc);
-                    transformed.push(sp);
-                }
+                            let enc = sp.encode_bin();
+                            req_bytes = req_bytes.saturating_add(enc.len());
+                            encoded_bins.push(enc);
+                            transformed.push(sp);
+                        }
+                        Ok(())
+                    },
+                )?;
                 let req_count = transformed.len();
                 per_req_meta.push((req_count, req_bytes, Some(transformed)));
             }
@@ -19010,6 +19037,7 @@ impl TrajectDb {
         verify_legacy_segment_crcs(&db.columnar.segments)?;
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = self.wan_feed_enabled();
+        let wan_oidc_col = wan_feed_on.then(|| self.configured_oidc_tenant_col()).flatten();
         let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
         let target = SpanUserMatch::purge(user_id);
         let mut ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
@@ -19060,13 +19088,20 @@ impl TrajectDb {
                 if target.matches(sp) {
                     ivf_excluded_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
                     if wan_feed_on
-                        && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                        && let Some(t) =
+                            WanSpanDeleteTarget::from_span_with_oidc(sp, wan_oidc_col.as_deref())
                     {
                         wan_targets.push(t);
                     }
                 }
             }
-            let plan = plan_user_segment_deletes(&db.columnar, target, &mut ivf_excluded_ids, wan_feed_on.then_some(&mut wan_targets))?;
+            let plan = plan_user_segment_deletes(
+                &db.columnar,
+                target,
+                &mut ivf_excluded_ids,
+                wan_feed_on.then_some(&mut wan_targets),
+                wan_oidc_col.as_deref(),
+            )?;
             (remote_removed, plan, eval_plan, None, false)
         } else {
             let mem_spans = db.span_memtable.snapshot_all();
@@ -19074,13 +19109,20 @@ impl TrajectDb {
                 if target.matches(sp) {
                     ivf_excluded_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
                     if wan_feed_on
-                        && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                        && let Some(t) =
+                            WanSpanDeleteTarget::from_span_with_oidc(sp, wan_oidc_col.as_deref())
                     {
                         wan_targets.push(t);
                     }
                 }
             }
-            let plan = plan_user_segment_deletes(&db.columnar, target, &mut ivf_excluded_ids, wan_feed_on.then_some(&mut wan_targets))?;
+            let plan = plan_user_segment_deletes(
+                &db.columnar,
+                target,
+                &mut ivf_excluded_ids,
+                wan_feed_on.then_some(&mut wan_targets),
+                wan_oidc_col.as_deref(),
+            )?;
             let (merkle_links, purge_target) = if include_trace_linked {
                 // Level >= 2 / direct execution ALWAYS resolves the exact same logical link set
                 // independent of `score_bound` or physical SST compaction layout.
@@ -19492,6 +19534,7 @@ impl TrajectDb {
         }
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = self.wan_feed_enabled();
+        let wan_oidc_col = wan_feed_on.then(|| self.configured_oidc_tenant_col()).flatten();
         if self.stateless_s3.is_some() {
             let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
             let removed = self.begin_span_erasure(&db, |span| {
@@ -19509,7 +19552,8 @@ impl TrajectDb {
                 };
                 if matched
                     && wan_feed_on
-                    && let Some(t) = WanSpanDeleteTarget::from_span(span)
+                    && let Some(t) =
+                        WanSpanDeleteTarget::from_span_with_oidc(span, wan_oidc_col.as_deref())
                 {
                     wan_targets.push(t);
                 }
@@ -19598,6 +19642,7 @@ impl TrajectDb {
                 SpanUserMatch::column(&simple_uid),
                 &mut ivf_excluded_ids,
                 wan_feed_on.then_some(&mut wan_targets),
+                wan_oidc_col.as_deref(),
             )?;
             log_span_delete(&mut db, &delete_user_selector(&simple_uid))?;
             record_ivf_exclusions_durable(
@@ -19625,7 +19670,12 @@ impl TrajectDb {
             ivf_excluded_traces.insert(tid);
             wan_scrub_trace = Some(tid);
             if wan_feed_on {
-                collect_wan_targets_for_traces(&db.columnar, &set, &mut wan_targets)?;
+                collect_wan_targets_for_traces(
+                    &db.columnar,
+                    &set,
+                    wan_oidc_col.as_deref(),
+                    &mut wan_targets,
+                )?;
             }
             let mut payload = [DELETE_TRACE; 17];
             payload[1..].copy_from_slice(&tid.0);
@@ -19693,7 +19743,10 @@ impl TrajectDb {
                             if wan_feed_on {
                                 seg.visit_live_span_bytes(|_, row| {
                                     let sp = Span::decode_bin(row)?;
-                                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                                    if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                        &sp,
+                                        wan_oidc_col.as_deref(),
+                                    ) {
                                         wan_targets.push(t);
                                     }
                                     Ok(())
@@ -19718,7 +19771,10 @@ impl TrajectDb {
                                 plan.ids.insert(*span_row_id(row)?);
                                 if wan_feed_on {
                                     let sp = Span::decode_bin(row)?;
-                                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                                    if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                        &sp,
+                                        wan_oidc_col.as_deref(),
+                                    ) {
                                         wan_targets.push(t);
                                     }
                                 }
@@ -19757,7 +19813,10 @@ impl TrajectDb {
                             }
                             plan.add_row(pack_ivf_id(sp.trace_id, sp.span_id), row);
                             if wan_feed_on
-                                && let Some(t) = WanSpanDeleteTarget::from_span(&sp)
+                                && let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                    &sp,
+                                    wan_oidc_col.as_deref(),
+                                )
                             {
                                 wan_targets.push(t);
                             }
@@ -20213,6 +20272,7 @@ impl TrajectDb {
         let wal_payload = encode_gdpr_wal_payload(ver, &hex, &logged_tombstones)?;
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = snapshot_keys.is_none() && self.wan_feed_enabled();
+        let wan_oidc_col = wan_feed_on.then(|| self.configured_oidc_tenant_col()).flatten();
         let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
         self.begin_span_view_rebuild(&db)?;
         let mut wal_records: Vec<(WalRecordType, &[u8])> =
@@ -20237,7 +20297,8 @@ impl TrajectDb {
                 let matched = sp.trace_id == *trace_id;
                 if matched
                     && wan_feed_on
-                    && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                    && let Some(t) =
+                        WanSpanDeleteTarget::from_span_with_oidc(sp, wan_oidc_col.as_deref())
                 {
                     wan_targets.push(t);
                 }
@@ -20253,11 +20314,18 @@ impl TrajectDb {
         tset.insert(*trace_id);
         if wan_feed_on {
             for sp in db.span_memtable.spans_for_trace(trace_id) {
-                if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                if let Some(t) =
+                    WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col.as_deref())
+                {
                     wan_targets.push(t);
                 }
             }
-            collect_wan_targets_for_traces(&db.columnar, &tset, &mut wan_targets)?;
+            collect_wan_targets_for_traces(
+                &db.columnar,
+                &tset,
+                wan_oidc_col.as_deref(),
+                &mut wan_targets,
+            )?;
         }
         record_ivf_exclusions_durable(
             &db.config.data_dir,
@@ -24163,6 +24231,25 @@ impl TrajectDb {
                                     pii_redacted = true;
                                 }
                             }
+                            let original_row = if !pii_redacted
+                                && let Some(encoded) = jv.get(REPLICATED_SPAN_ROW)
+                            {
+                                let row = crate::codec::base64::base64_decode(
+                                    encoded.as_str().ok_or_else(|| {
+                                        DbError::Corruption("invalid replicated span row".into())
+                                    })?,
+                                )?;
+                                let original = Span::decode_bin(&row)?;
+                                Some((original, row))
+                            } else {
+                                None
+                            };
+                            let leader_offloaded_wan_prov =
+                                original_row.as_ref().is_some_and(|(orig, _)| {
+                                    orig.attributes
+                                        .get(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE)
+                                        .is_some_and(attr_contains_forged_cdc_prefix)
+                                });
                             sp.context_dag_head = None;
                             sp.context_depth = 0;
                             sp.output_blob_ref = None;
@@ -24192,7 +24279,14 @@ impl TrajectDb {
                                 merkle_touched = true;
                             }
                             for (ak, av) in sp.attributes.iter_mut() {
-                                if inline_identity_attr(ak) {
+                                // Match the leader's Merkle offload decision for
+                                // `ATTR_WAN_TENANT_PROVENANCE` so v1.12.0/level-1 offloaded
+                                // values re-intern to the exact leader CDC ref while level-2
+                                // inline values stay inline.
+                                if inline_identity_attr(ak)
+                                    && !(ak == crate::model::ids::ATTR_WAN_TENANT_PROVENANCE
+                                        && leader_offloaded_wan_prov)
+                                {
                                     continue;
                                 }
                                 match av {
@@ -24227,15 +24321,7 @@ impl TrajectDb {
                             if merkle_touched {
                                 db.merkle.flush_local_batch(true)?;
                             }
-                            if !pii_redacted
-                                && let Some(encoded) = jv.get(REPLICATED_SPAN_ROW)
-                            {
-                                let row = crate::codec::base64::base64_decode(
-                                    encoded.as_str().ok_or_else(|| {
-                                        DbError::Corruption("invalid replicated span row".into())
-                                    })?,
-                                )?;
-                                let original = Span::decode_bin(&row)?;
+                            if let Some((original, row)) = original_row {
                                 verify_replicated_refs(&original, &sp)?;
                                 Some((original, row))
                             } else {
@@ -25985,8 +26071,14 @@ impl TrajectDb {
                 .indexes
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let ft_wan_hidden =
+                !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                    && idx
+                        .fulltext
+                        .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
             let ft_is_complete = idx.fulltext_complete
                 && !lww_dedup
+                && !ft_wan_hidden
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows;
             if ft_is_complete {
                 Some(idx.fulltext.search(query, eff_limit))
@@ -26992,8 +27084,14 @@ impl TrajectDb {
                 .indexes
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let ft_wan_hidden =
+                !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                    && idx
+                        .fulltext
+                        .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
             let ft_is_complete = idx.fulltext_complete
                 && !lww_dedup
+                && !ft_wan_hidden
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows;
             let b = if ft_is_complete {
                 Some(idx.fulltext.search(query, fetch))
@@ -30427,6 +30525,7 @@ impl TrajectDb {
             out
         } else {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let per_worker: Vec<Result<Vec<SegRebuildRow>>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(seg_workers);
                 for _ in 0..seg_workers {
@@ -30434,15 +30533,17 @@ impl TrajectDb {
                     let next_ref = &next_idx;
                     let f_ref = &rebuild_one;
                     handles.push(scope.spawn(move || -> Result<Vec<SegRebuildRow>> {
-                        let mut local = Vec::new();
-                        loop {
-                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= segs_ref.len() {
-                                break;
+                        crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if i >= segs_ref.len() {
+                                    break;
+                                }
+                                local.push(f_ref(&segs_ref[i])?);
                             }
-                            local.push(f_ref(&segs_ref[i])?);
-                        }
-                        Ok(local)
+                            Ok(local)
+                        })
                     }));
                 }
                 handles
@@ -31504,7 +31605,7 @@ impl TrajectDb {
     ///
     /// Returns the total number of applied LWW mutations (live inserts/updates + applied tombstones).
     pub fn ingest_spans_lww(&self, spans: Vec<Span>) -> Result<usize> {
-        let res = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned, None);
         // Changes staged before a failed later step are committed: queue them either way.
         self.flush_wan_lww_feed();
         let (live_ids, deleted_applied) = res?;
@@ -31581,7 +31682,12 @@ impl TrajectDb {
     ) -> Result<usize> {
         self.validate_span_write_scope(&mut spans, role)?;
         let write_policies = self.resolve_span_write_rls_policies(role)?;
-        let res = self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(
+            spans,
+            &write_policies,
+            SpanWriteSource::Versioned,
+            None,
+        );
         self.flush_wan_lww_feed();
         let (live_ids, deleted_applied) = res?;
         Ok(live_ids.len() + deleted_applied)
@@ -31596,7 +31702,8 @@ impl TrajectDb {
         // WAN peers where they were first written; queueing them again with new stamps could
         // bring back rows a peer has since deleted.
         let _no_wan_feed = crate::cluster::geo_replication::WanFeedSuppressGuard::new();
-        let (live_ids, _) = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned)?;
+        let (live_ids, _) =
+            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned, None)?;
         Ok(live_ids)
     }
 
@@ -31607,7 +31714,8 @@ impl TrajectDb {
     /// level-1 `ApplyLevelScope` so pre-adoption level-1 tombstone rows in a snapshot never seed
     /// the durable store (durable tombstones are reconciled explicitly from snapshot metadata).
     pub(crate) fn import_stored_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
-        let (live_ids, _) = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow)?;
+        let (live_ids, _) =
+            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
         Ok(live_ids)
     }
 
@@ -31620,7 +31728,12 @@ impl TrajectDb {
     ) -> Result<Vec<(TraceId, SpanId)>> {
         self.validate_span_write_scope(&mut spans, role)?;
         let write_policies = self.resolve_span_write_rls_policies(role)?;
-        let res = self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(
+            spans,
+            &write_policies,
+            SpanWriteSource::Versioned,
+            None,
+        );
         self.flush_wan_lww_feed();
         let (live_ids, _) = res?;
         Ok(live_ids)
@@ -31650,7 +31763,7 @@ impl TrajectDb {
     pub fn ingest_spans_lww_in_scope(&self, mut spans: Vec<Span>, lww_scope: &str) -> Result<usize> {
         let policies = parse_lww_scope(lww_scope)?;
         stamp_span_lww_scope(&mut spans, &policies)?;
-        let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned, None);
         // Changes staged before a failed later step are committed: queue them either way.
         self.flush_wan_lww_feed();
         let (live_ids, deleted_applied) = res?;
@@ -31667,7 +31780,7 @@ impl TrajectDb {
     ) -> Result<Vec<(TraceId, SpanId)>> {
         let policies = parse_lww_scope(lww_scope)?;
         stamp_span_lww_scope(&mut spans, &policies)?;
-        let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned, None);
         self.flush_wan_lww_feed();
         let (live_ids, _) = res?;
         Ok(live_ids)
@@ -31992,6 +32105,7 @@ impl TrajectDb {
         dedup_guard: &std::sync::MutexGuard<'_, ()>,
         spans: Vec<Span>,
         proven_winners: &HashSet<SpanLwwKey>,
+        wan_tenants: &[String],
     ) -> Result<LwwIngestOutcome> {
         self.ingest_spans_lww_with_guard(
             dedup_guard,
@@ -31999,6 +32113,7 @@ impl TrajectDb {
             &[],
             SpanWriteSource::Versioned,
             Some(proven_winners),
+            Some(wan_tenants),
         )
     }
 
@@ -32007,10 +32122,17 @@ impl TrajectDb {
         spans: Vec<Span>,
         write_rls_policies: &[RlsPolicy],
         source: SpanWriteSource,
+        wan_tenants: Option<&[String]>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         let guard = self.lock_dedup_import()?;
-        let out =
-            self.ingest_spans_lww_with_guard(&guard, spans, write_rls_policies, source, None)?;
+        let out = self.ingest_spans_lww_with_guard(
+            &guard,
+            spans,
+            write_rls_policies,
+            source,
+            None,
+            wan_tenants,
+        )?;
         drop(guard);
         out.finish_stateless_rollup_publish(self);
         Ok((out.live_ids, out.applied_tombstones))
@@ -32023,6 +32145,7 @@ impl TrajectDb {
         write_rls_policies: &[RlsPolicy],
         source: SpanWriteSource,
         wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
+        wan_tenants: Option<&[String]>,
     ) -> Result<LwwIngestOutcome> {
         use crate::storage::columnar_seg::ColMask;
 
@@ -32035,7 +32158,7 @@ impl TrajectDb {
         // v1.11.0 Fail-Closed Cross-Region Geo-Residency Enforcement BEFORE PII redaction
         // or any LWW mutation, matching `ingest_spans_internal` so geo-residency inspects raw
         // tenant values before redaction.
-        self.enforce_geo_residency_for_spans(&spans)?;
+        self.enforce_geo_residency_for_spans_with_wan_tenants(&spans, wan_tenants)?;
         // Single-point span PII redaction BEFORE LWW dedup, WAL, stateless S3, memtable,
         // tombstones, MVs, rollups, alerts, or secondary/FST indexing (`TRA-59`).
         if self.ingest_flags.enable_pii_redaction {
@@ -36216,6 +36339,7 @@ fn plan_user_segment_deletes<'a>(
     target: SpanUserMatch<'a>,
     out: &mut HashSet<[u8; 24]>,
     mut wan_targets: Option<&mut Vec<WanSpanDeleteTarget>>,
+    wan_oidc_col: Option<&str>,
 ) -> Result<UserSegmentDeletes<'a>> {
     use crate::storage::columnar_seg::ColMask;
     let mut plan = UserSegmentDeletes {
@@ -36260,7 +36384,7 @@ fn plan_user_segment_deletes<'a>(
                 && !matching.is_empty()
             {
                 for sp in seg.read_spans_at_rows(&matching)? {
-                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                    if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col) {
                         out_wan.push(t);
                     }
                 }
@@ -36279,7 +36403,8 @@ fn plan_user_segment_deletes<'a>(
                     matching.push(row as u32);
                     out.insert(pack_ivf_id(sp.trace_id, sp.span_id));
                     if let Some(out_wan) = wan_targets.as_deref_mut()
-                        && let Some(t) = WanSpanDeleteTarget::from_span(&sp)
+                        && let Some(t) =
+                            WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col)
                     {
                         out_wan.push(t);
                     }
@@ -36310,6 +36435,7 @@ fn plan_user_segment_deletes<'a>(
 fn collect_wan_targets_for_traces(
     columnar: &ColumnarStore,
     target_set: &HashSet<TraceId>,
+    wan_oidc_col: Option<&str>,
     out: &mut Vec<WanSpanDeleteTarget>,
 ) -> Result<()> {
     use crate::storage::columnar_seg::ColMask;
@@ -36335,7 +36461,7 @@ fn collect_wan_targets_for_traces(
         }
         if !matching.is_empty() {
             for sp in seg.read_spans_at_rows(&matching)? {
-                if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col) {
                     out.push(t);
                 }
             }
@@ -44166,8 +44292,12 @@ impl TrajectDb {
         }
         if branch.trim() == MAIN_BRANCH {
             let write_policies = self.resolve_span_write_rls_policies(role)?;
-            let (live_ids, _) =
-                self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned)?;
+            let (live_ids, _) = self.ingest_spans_lww_inner(
+                spans,
+                &write_policies,
+                SpanWriteSource::Versioned,
+                None,
+            )?;
             return Ok(live_ids);
         }
         // On-disk branch overlays reload through public `Span::from_json`, which strips
@@ -44667,7 +44797,12 @@ impl TrajectDb {
                 }
             }
             if !lww_spans.is_empty() {
-                let _ = self.ingest_spans_lww_inner(lww_spans, &[], SpanWriteSource::Versioned)?;
+                let _ = self.ingest_spans_lww_inner(
+                    lww_spans,
+                    &[],
+                    SpanWriteSource::Versioned,
+                    None,
+                )?;
             }
             if !applied.upserted_evals.is_empty() {
                 self.put_scores(applied.upserted_evals)?;
@@ -47093,7 +47228,7 @@ fn index_span_with_handle(
         let visible_attr_count = sp
             .attributes
             .keys()
-            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+            .filter(|k| k.as_str() != crate::model::ids::ATTR_RLS_TENANT_SCOPE)
             .count();
         if visible_attr_count > 64 {
             ft_complete = false;
@@ -47102,7 +47237,7 @@ fn index_span_with_handle(
         for (k, v) in sp
             .attributes
             .iter()
-            .filter(|(k, _)| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+            .filter(|(k, _)| k.as_str() != crate::model::ids::ATTR_RLS_TENANT_SCOPE)
             .take(64)
         {
             if jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN {
@@ -48971,7 +49106,7 @@ impl TrajectDb {
         if !spans.is_empty() {
             // The broker can discard the entire batch after acknowledgement.
             // Even with asynchronous HTTP ingest, wait for S3 segment + manifest CAS.
-            self.ingest_spans_lww_inner(spans.to_vec(), &[], SpanWriteSource::Stream)?;
+            self.ingest_spans_lww_inner(spans.to_vec(), &[], SpanWriteSource::Stream, None)?;
             if self.stateless_s3.is_none() {
                 self.sync_wal()?;
             }
@@ -50342,7 +50477,7 @@ impl TrajectDb {
         }
     }
 
-    fn configured_oidc_tenant_col(&self) -> Option<String> {
+    pub(crate) fn configured_oidc_tenant_col(&self) -> Option<String> {
         self.oidc
             .config_snapshot()
             .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
@@ -50527,22 +50662,75 @@ impl TrajectDb {
     /// both `JsonValue::String` and `JsonValue::Int`, canonicalized to lowercase, and
     /// invoking `enforce_geo_residency_for_tenants` unconditionally (`[RT5-P0-4]`).
     pub(crate) fn enforce_geo_residency_for_spans(&self, spans: &[Span]) -> Result<()> {
+        self.enforce_geo_residency_for_spans_with_wan_tenants(spans, None)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_spans_with_wan_tenants(
+        &self,
+        spans: &[Span],
+        wan_tenants: Option<&[String]>,
+    ) -> Result<()> {
         if !self.geo_residency_enforcement_active() {
             return Ok(());
         }
         let oidc_col = self.configured_oidc_tenant_col();
         let mut tenants: Vec<String> = Vec::with_capacity(spans.len());
-        for sp in spans {
-            let before = tenants.len();
-            extract_geo_tenants_from_map(&sp.attributes, oidc_col.as_deref(), &mut tenants);
-            if tenants.len() == before
-                && oidc_col.as_deref() == Some("user_id")
-                && !sp.user_id.trim().is_empty()
-            {
-                tenants.push(sp.user_id.trim().to_ascii_lowercase());
+        if let Some(wan_tenants) = wan_tenants {
+            let local_region = self.local_region.as_ref();
+            let reg = self
+                .geo_residency
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for (idx, sp) in spans.iter().enumerate() {
+                let before = tenants.len();
+                extract_geo_tenants_from_map(&sp.attributes, None, &mut tenants);
+                if let Some(wt) = wan_tenants.get(idx) {
+                    let canon = wt.trim().to_ascii_lowercase();
+                    if !canon.is_empty() {
+                        tenants.push(canon);
+                    }
+                }
+                if let Some(region) = local_region
+                    && let Some(col) = oidc_col.as_deref()
+                {
+                    let mut aux = Vec::new();
+                    if col.eq_ignore_ascii_case("user_id") {
+                        let u = sp.user_id.trim();
+                        if !u.is_empty() {
+                            aux.push(u.to_ascii_lowercase());
+                        }
+                    } else if !matches!(
+                        col,
+                        "org_id" | "tenant_id" | "project_id" | "workspace_id"
+                    ) {
+                        extract_geo_tenants_for_single_col(&sp.attributes, col, &mut aux);
+                    }
+                    for cand in aux {
+                        if reg.check_explicit_write_denial(&cand, region) {
+                            tenants.push(cand);
+                        }
+                    }
+                }
+                if tenants.len() == before {
+                    tenants.push(String::new());
+                }
             }
-            if tenants.len() == before {
-                tenants.push(String::new());
+            drop(reg);
+        } else {
+            for sp in spans {
+                let before = tenants.len();
+                extract_geo_tenants_from_map(&sp.attributes, oidc_col.as_deref(), &mut tenants);
+                if tenants.len() == before
+                    && oidc_col
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("user_id"))
+                    && !sp.user_id.trim().is_empty()
+                {
+                    tenants.push(sp.user_id.trim().to_ascii_lowercase());
+                }
+                if tenants.len() == before {
+                    tenants.push(String::new());
+                }
             }
         }
         self.enforce_geo_residency_for_tenants(&tenants)
@@ -50694,6 +50882,7 @@ impl TrajectDb {
             for p in reg.list_policies()? {
                 let _ = mesh.stream().registry().upsert_policy(p);
             }
+            mesh.stream().refresh_held_unregistered_state();
         }
         let mut g = self
             .wan_mesh
@@ -50784,6 +50973,14 @@ impl TrajectDb {
             m.insert(
                 "total_pending_batches".into(),
                 JsonValue::Int(total_pending_batches as i64),
+            );
+            m.insert(
+                "enqueue_dropped_records".into(),
+                JsonValue::Int(mesh.stream().enqueue_dropped_records() as i64),
+            );
+            m.insert(
+                "inbound_records_quarantined".into(),
+                JsonValue::Int(mesh.stream().inbound_records_quarantined() as i64),
             );
             m.insert(
                 "peers".into(),
@@ -51256,6 +51453,30 @@ fn extract_geo_tenants_from_map(
             "org_id" | "tenant_id" | "project_id" | "workspace_id"
         ) || oidc_col.is_some_and(|c| k_low == c);
         if !is_tenant_key {
+            continue;
+        }
+        match v {
+            JsonValue::String(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(t.to_ascii_lowercase());
+                }
+            }
+            JsonValue::Int(i) => {
+                out.push(i.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_geo_tenants_for_single_col(
+    map: &BTreeMap<String, JsonValue>,
+    col: &str,
+    out: &mut Vec<String>,
+) {
+    for (k, v) in map {
+        if !k.trim().eq_ignore_ascii_case(col) {
             continue;
         }
         match v {
@@ -58638,6 +58859,767 @@ mod tests {
 
         drop(_held);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_level_1_forwards_to_group_commit_fallback() {
+        use crate::cluster::apply_level::{
+            capture_apply_context, ApplyLevelScope, APPLY_LEVEL_UNSTAMPED,
+            LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::model::ids::ATTR_WAN_TENANT_PROVENANCE;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_gc_fallback_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // `CompressionProfile::Fast` disables solid blocks (`use_solid_blocks() == false`),
+        // forcing every span batch with Merkle-eligible payloads onto `commit_group_batch`'s
+        // fallback path (`pre_merkle = None`).
+        let mut cfg = DbConfig::new(&dir);
+        cfg.compression_profile = CompressionProfile::Fast;
+        let db = TrajectDb::open(cfg).unwrap();
+        assert!(
+            !db.inner.read().unwrap().merkle.use_solid_blocks(),
+            "Fast profile must disable solid blocks to exercise group-commit fallback"
+        );
+
+        let big_val = "g".repeat(3000);
+        let make_span = |tid_hex: &str, sid_hex: &str, name: &str| -> Span {
+            let mut sp = Span {
+                trace_id: TraceId::parse_flexible(tid_hex).unwrap(),
+                span_id: SpanId::from_hex(sid_hex).unwrap(),
+                name: name.to_string(),
+                start_ns: 1_760_000_000_000_000_000,
+                end_ns: 1_760_000_000_000_500_000,
+                ..Span::default()
+            };
+            sp.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String(big_val.clone()),
+            );
+            sp
+        };
+
+        // 1. End-to-end `Fast` profile ingest at level 1 vs level 2.
+        let tid_l1_e2e = "5c0e0000000000000000000000000501";
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            db.ingest_spans(vec![make_span(tid_l1_e2e, "5c0e000000090001", "gc_l1_e2e")])
+                .unwrap();
+        }
+        let sp_l1_e2e = &db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l1_e2e).unwrap())
+            .unwrap()[0];
+        let v_l1 = sp_l1_e2e
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .expect("level-1 Fast fallback must retain __trajectdb_wan_tenant");
+        assert!(
+            v_l1.starts_with(ATTR_CDC_STR_PREFIX),
+            "level-1 Fast fallback must offload >=2048B __trajectdb_wan_tenant to {ATTR_CDC_STR_PREFIX}"
+        );
+
+        let tid_l2_e2e = "5c0e0000000000000000000000000502";
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            db.ingest_spans(vec![make_span(tid_l2_e2e, "5c0e000000090002", "gc_l2_e2e")])
+                .unwrap();
+        }
+        let sp_l2_e2e = &db
+            .get_trace_spans(&TraceId::parse_flexible(tid_l2_e2e).unwrap())
+            .unwrap()[0];
+        assert_eq!(
+            sp_l2_e2e
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str()),
+            Some(big_val.as_str()),
+            "level-2 Fast fallback must keep __trajectdb_wan_tenant inline"
+        );
+
+        // 2. Cross-thread coalesced `commit_group_batch` in BOTH directions:
+        //    (a) Direct leader committing [level-1 follower, direct follower]
+        //    (b) Level-1 leader committing [level-1 follower, direct follower]
+        let ctx_l1 = {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            capture_apply_context()
+        };
+        let ctx_direct = capture_apply_context();
+
+        let make_req =
+            |sp: Span, ctx: crate::cluster::apply_level::ApplyContextSnapshot| GroupCommitReq {
+                fallback_spans: Some(vec![sp]),
+                span_count: 1,
+                pre_merkle: None,
+                work_items: Vec::new(),
+                pii_redactions: 0,
+                has_lww_attrs: false,
+                already_lww_reconciled: false,
+                apply_ctx: ctx,
+                done: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
+            };
+
+        // (a) Direct leader commits a coalesced level-1 follower alongside a direct follower.
+        let mut batch_a = vec![
+            make_req(
+                make_span(
+                    "5c0e0000000000000000000000000503",
+                    "5c0e000000090003",
+                    "coal_direct_leader_l1_follower",
+                ),
+                ctx_l1,
+            ),
+            make_req(
+                make_span(
+                    "5c0e0000000000000000000000000504",
+                    "5c0e000000090004",
+                    "coal_direct_leader_direct_follower",
+                ),
+                ctx_direct,
+            ),
+        ];
+        let acks_a = db.commit_group_batch(&mut batch_a, false).unwrap();
+        let a_l1_val = acks_a[0].fallback_spans.as_ref().unwrap()[0]
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            a_l1_val.starts_with(ATTR_CDC_STR_PREFIX),
+            "direct group-commit leader must offload coalesced level-1 follower's __trajectdb_wan_tenant"
+        );
+        let a_direct_val = acks_a[1].fallback_spans.as_ref().unwrap()[0]
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(
+            a_direct_val,
+            big_val.as_str(),
+            "direct group-commit leader must keep direct follower's __trajectdb_wan_tenant inline"
+        );
+
+        // (b) Level-1 leader commits a coalesced level-1 follower alongside a direct follower.
+        let mut batch_b = vec![
+            make_req(
+                make_span(
+                    "5c0e0000000000000000000000000505",
+                    "5c0e000000090005",
+                    "coal_l1_leader_l1_follower",
+                ),
+                ctx_l1,
+            ),
+            make_req(
+                make_span(
+                    "5c0e0000000000000000000000000506",
+                    "5c0e000000090006",
+                    "coal_l1_leader_direct_follower",
+                ),
+                ctx_direct,
+            ),
+        ];
+        let acks_b = {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            db.commit_group_batch(&mut batch_b, false).unwrap()
+        };
+        let b_l1_val = acks_b[0].fallback_spans.as_ref().unwrap()[0]
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            b_l1_val.starts_with(ATTR_CDC_STR_PREFIX),
+            "level-1 group-commit leader must offload level-1 follower's __trajectdb_wan_tenant"
+        );
+        let b_direct_val = acks_b[1].fallback_spans.as_ref().unwrap()[0]
+            .attributes
+            .get(ATTR_WAN_TENANT_PROVENANCE)
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(
+            b_direct_val,
+            big_val.as_str(),
+            "level-1 group-commit leader must not leak level-1 override into coalesced direct follower"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_wal_follower_replication_and_fst_query_safety() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::model::ids::ATTR_WAN_TENANT_PROVENANCE;
+
+        let base = std::env::temp_dir().join(format!(
+            "wan_prov_wal_repl_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let leader_dir = base.join("leader");
+        let follower_dir = base.join("follower");
+        fs::create_dir_all(&leader_dir).unwrap();
+        fs::create_dir_all(&follower_dir).unwrap();
+
+        let leader = TrajectDb::open(DbConfig::new(&leader_dir)).unwrap();
+        let follower = TrajectDb::open(DbConfig::new(&follower_dir)).unwrap();
+
+        let big_str = format!("prefix_unique_needle_xyz_{}", "w".repeat(3000));
+        let mut big_obj_map = BTreeMap::new();
+        big_obj_map.insert("blob".to_string(), JsonValue::String("j".repeat(3000)));
+        let big_obj = JsonValue::Object(big_obj_map);
+
+        // 1. Level-1 / v1.12.0 leader rows with >=2048B string and JSON object in
+        //    `__trajectdb_wan_tenant` (offloaded to `__tdb_cdc__:` / `__tdb_cdc_json__:`).
+        let tid_l1_str = TraceId::parse_flexible("5c0e0000000000000000000000000601").unwrap();
+        let tid_l1_json = TraceId::parse_flexible("5c0e0000000000000000000000000602").unwrap();
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let mut sp_str = Span {
+                trace_id: tid_l1_str,
+                span_id: SpanId::from_hex("5c0e0000000a0001").unwrap(),
+                name: "wal_repl_l1_str".into(),
+                start_ns: 1_760_000_000_000_000_001,
+                end_ns: 1_760_000_000_000_500_001,
+                ..Span::default()
+            };
+            sp_str.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String(big_str.clone()),
+            );
+            let mut sp_json = Span {
+                trace_id: tid_l1_json,
+                span_id: SpanId::from_hex("5c0e0000000a0002").unwrap(),
+                name: "wal_repl_l1_json".into(),
+                start_ns: 1_760_000_000_000_000_002,
+                end_ns: 1_760_000_000_000_500_002,
+                ..Span::default()
+            };
+            sp_json
+                .attributes
+                .insert(ATTR_WAN_TENANT_PROVENANCE.to_string(), big_obj.clone());
+            leader.ingest_spans(vec![sp_str, sp_json]).unwrap();
+        }
+
+        // 2. Level-2 leader row keeping a >=2048B `__trajectdb_wan_tenant` inline alongside an
+        //    offloaded `output_text` so `hydrated_wal_page` emits a `TDBHSPAN` frame with
+        //    `REPLICATED_SPAN_ROW`.
+        let tid_l2_inline = TraceId::parse_flexible("5c0e0000000000000000000000000603").unwrap();
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+            let mut sp_l2 = Span {
+                trace_id: tid_l2_inline,
+                span_id: SpanId::from_hex("5c0e0000000a0003").unwrap(),
+                name: "wal_repl_l2_inline".into(),
+                start_ns: 1_760_000_000_000_000_003,
+                end_ns: 1_760_000_000_000_500_003,
+                output_text: "o".repeat(3000),
+                ..Span::default()
+            };
+            sp_l2.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String(big_str.clone()),
+            );
+            leader.ingest_spans(vec![sp_l2]).unwrap();
+        }
+
+        let wal_entries = leader.wal_entries_since(0, 1000).unwrap();
+        assert_eq!(wal_entries.len(), 3);
+        assert!(
+            wal_entries
+                .iter()
+                .all(|e| e.payload.starts_with(REPLICATED_HYDRATED_SPAN_MAGIC)),
+            "all 3 leader WAL entries must be TDBHSPAN hydrated frames"
+        );
+
+        // 3. Apply on an unscoped follower (no ApplyLevelScope, no ReplicatedApplyGuard):
+        //    must succeed with zero Corruption for both v1.12.0/level-1 offloaded and level-2
+        //    inline rows!
+        let applied = follower.apply_replicated_wal_entries(wal_entries).unwrap();
+        assert_eq!(applied, 3);
+
+        let f_l1_str = &follower.get_trace_spans(&tid_l1_str).unwrap()[0];
+        let l_l1_str = &leader.get_trace_spans(&tid_l1_str).unwrap()[0];
+        assert_eq!(
+            f_l1_str.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+            l_l1_str.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+            "follower must store exact leader CDC ref for v1.12.0/level-1 offloaded string"
+        );
+        assert!(
+            f_l1_str
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with(ATTR_CDC_STR_PREFIX))
+        );
+        let f_l1_str_hydrated = &follower.get_trace_spans_hydrated(&tid_l1_str).unwrap()[0];
+        assert_eq!(
+            f_l1_str_hydrated
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str()),
+            Some(big_str.as_str()),
+            "follower Merkle store must hydrate the re-interned __trajectdb_wan_tenant string"
+        );
+
+        let f_l1_json = &follower.get_trace_spans(&tid_l1_json).unwrap()[0];
+        let l_l1_json = &leader.get_trace_spans(&tid_l1_json).unwrap()[0];
+        assert_eq!(
+            f_l1_json.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+            l_l1_json.attributes.get(ATTR_WAN_TENANT_PROVENANCE),
+            "follower must store exact leader CDC JSON ref for v1.12.0/level-1 offloaded object"
+        );
+        assert!(
+            f_l1_json
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with(ATTR_CDC_JSON_PREFIX))
+        );
+
+        let f_l2_inline = &follower.get_trace_spans(&tid_l2_inline).unwrap()[0];
+        assert_eq!(
+            f_l2_inline
+                .attributes
+                .get(ATTR_WAN_TENANT_PROVENANCE)
+                .and_then(|v| v.as_str()),
+            Some(big_str.as_str()),
+            "follower must preserve level-2 inline __trajectdb_wan_tenant inline"
+        );
+
+        // 4. Flush follower outside any apply scope (just like background `BgFlushJob` /
+        //    compaction); `.tidx` indexes `__trajectdb_wan_tenant` uniformly across flush
+        //    threads, so level-1 SQL LIKE filters on `attributes.__trajectdb_wan_tenant` and
+        //    `JSONExtractString` never false-negative prune the flushed segment.
+        follower.flush().unwrap();
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let cnt_dotted = follower
+                .query(
+                    "SELECT count() FROM spans WHERE attributes.__trajectdb_wan_tenant LIKE '%prefix_unique_needle_xyz%'",
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                cnt_dotted, 2,
+                "level-1 dotted-attr LIKE on background-flushed segment must not be pruned by FST"
+            );
+            let cnt_json_extract = follower
+                .query(
+                    "SELECT count() FROM spans WHERE JSONExtractString(attributes, '__trajectdb_wan_tenant') LIKE '%prefix_unique_needle_xyz%'",
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                cnt_json_extract, 2,
+                "level-1 JSONExtractString LIKE on background-flushed segment must not be pruned by FST"
+            );
+        }
+
+        drop(follower);
+        drop(leader);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_level_1_fst_no_false_negative_for_keyless_and_nested_paths() {
+        use crate::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_UNSTAMPED};
+        use crate::model::ids::ATTR_WAN_TENANT_PROVENANCE;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_lvl1_fst_keyless_nested_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let mut nested_map = BTreeMap::new();
+        nested_map.insert(
+            "nested_leaf".to_string(),
+            JsonValue::String("acme_nested_tok".to_string()),
+        );
+
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let mut sp_flat = Span {
+                trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000701").unwrap(),
+                span_id: SpanId::from_hex("5c0e0000000b0001").unwrap(),
+                name: "keyless_span".into(),
+                start_ns: 1_760_000_000_000_000_001,
+                end_ns: 1_760_000_000_000_500_001,
+                ..Span::default()
+            };
+            sp_flat.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String("acme_keyless_tok".to_string()),
+            );
+
+            let mut sp_nested = Span {
+                trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000702").unwrap(),
+                span_id: SpanId::from_hex("5c0e0000000b0002").unwrap(),
+                name: "nested_span".into(),
+                start_ns: 1_760_000_000_000_000_002,
+                end_ns: 1_760_000_000_000_500_002,
+                ..Span::default()
+            };
+            sp_nested.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::Object(nested_map),
+            );
+            db.ingest_spans(vec![sp_flat, sp_nested]).unwrap();
+        }
+
+        // Flush OUTSIDE any apply scope (just like BgFlushJob / compaction / rebuild); `.tidx`
+        // indexes `__trajectdb_wan_tenant` uniformly across flush threads so level-1 FST queries
+        // never depend on which thread flushed a segment.
+        db.flush().unwrap();
+
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            for (label, sql) in [
+                (
+                    "SEARCH_TEXT",
+                    "SELECT count() FROM spans WHERE SEARCH_TEXT('acme_keyless_tok')",
+                ),
+                (
+                    "PHRASE_SEARCH(1-arg)",
+                    "SELECT count() FROM spans WHERE PHRASE_SEARCH('acme_keyless_tok')",
+                ),
+                (
+                    "ANY_ATTR_CONTAINS",
+                    "SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('acme_keyless_tok')",
+                ),
+                (
+                    "nested dotted path",
+                    "SELECT count() FROM spans WHERE attributes.__trajectdb_wan_tenant.nested_leaf LIKE '%acme_nested_tok%'",
+                ),
+                (
+                    "nested JSONExtractString",
+                    "SELECT count() FROM spans WHERE JSONExtractString(attributes, '__trajectdb_wan_tenant.nested_leaf') LIKE '%acme_nested_tok%'",
+                ),
+                (
+                    "multi-arg JSONExtractRaw root+key",
+                    "SELECT count() FROM spans WHERE JSONExtractRaw(attributes, '', '__trajectdb_wan_tenant') LIKE '%acme_keyless_tok%'",
+                ),
+                (
+                    "root JSONExtractRaw($)",
+                    "SELECT count() FROM spans WHERE JSONExtractRaw(attributes, '$') LIKE '%acme_keyless_tok%'",
+                ),
+                (
+                    "multi-arg JSONExtractString($, key)",
+                    "SELECT count() FROM spans WHERE JSONExtractString(attributes, '$', '__trajectdb_wan_tenant') LIKE '%acme_keyless_tok%'",
+                ),
+                (
+                    "multi-arg JSONExtractString($., key, nested)",
+                    "SELECT count() FROM spans WHERE JSONExtractString(attributes, '$.', '__trajectdb_wan_tenant', 'nested_leaf') LIKE '%acme_nested_tok%'",
+                ),
+            ] {
+                let cnt = db.query(sql).unwrap().rows[0][0].as_i64().unwrap();
+                assert_eq!(
+                    cnt, 1,
+                    "level-1 {label} on background-flushed segment must return 1 (got {cnt})"
+                );
+            }
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_direct_pass0_fst_count_never_counts_hidden_attribute() {
+        use crate::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_UNSTAMPED};
+        use crate::model::ids::ATTR_WAN_TENANT_PROVENANCE;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_pass0_direct_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // Ingest under level 1 and flush so `.tidx` indexes `__trajectdb_wan_tenant` and all its
+        // tokens uniformly (matching `v1.12.0` and all flush threads).
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            let mut sp_single = Span {
+                trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000801").unwrap(),
+                span_id: SpanId::from_hex("5c0e0000000c0001").unwrap(),
+                name: "legacy_wan_single".into(),
+                start_ns: 1_760_000_000_000_000_001,
+                end_ns: 1_760_000_000_000_500_001,
+                ..Span::default()
+            };
+            sp_single.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String("acme_only_wan".to_string()),
+            );
+
+            let mut sp_multi = Span {
+                trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000802").unwrap(),
+                span_id: SpanId::from_hex("5c0e0000000c0002").unwrap(),
+                name: "legacy_wan_multi".into(),
+                start_ns: 1_760_000_000_000_000_002,
+                end_ns: 1_760_000_000_000_500_002,
+                ..Span::default()
+            };
+            sp_multi.attributes.insert(
+                ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                JsonValue::String("col:_tenant=multi_tok_wan".to_string()),
+            );
+
+            db.ingest_spans(vec![sp_single, sp_multi]).unwrap();
+            db.flush().unwrap();
+        }
+
+        // Positive control in a clean direct/level-2 segment with a visible attribute.
+        let mut sp_vis = Span {
+            trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000803").unwrap(),
+            span_id: SpanId::from_hex("5c0e0000000c0003").unwrap(),
+            name: "visible_span".into(),
+            start_ns: 1_760_000_000_000_000_003,
+            end_ns: 1_760_000_000_000_500_003,
+            ..Span::default()
+        };
+        sp_vis.attributes.insert(
+            "env".to_string(),
+            JsonValue::String("visible_prod_tok".to_string()),
+        );
+        db.ingest_spans(vec![sp_vis]).unwrap();
+        db.flush().unwrap();
+
+        // At direct execution, `__trajectdb_wan_tenant` is hidden. Pass-0 `count()` must agree
+        // with `SELECT *` (0) for single-token values, multi-token values, and key-name substrings!
+        for (label, sql) in [
+            (
+                "ANY_ATTR_CONTAINS(acme_only_wan)",
+                "SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('acme_only_wan')",
+            ),
+            (
+                "SEARCH_TEXT(acme_only_wan)",
+                "SELECT count() FROM spans WHERE SEARCH_TEXT('acme_only_wan')",
+            ),
+            (
+                "ANY_ATTR_CONTAINS(multi_tok_wan)",
+                "SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('multi_tok_wan')",
+            ),
+            (
+                "SEARCH_TEXT(multi_tok_wan)",
+                "SELECT count() FROM spans WHERE SEARCH_TEXT('multi_tok_wan')",
+            ),
+            (
+                "ANY_ATTR_CONTAINS(wan_tenant)",
+                "SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('wan_tenant')",
+            ),
+            (
+                "SEARCH_TEXT(wan_tenant)",
+                "SELECT count() FROM spans WHERE SEARCH_TEXT('wan_tenant')",
+            ),
+        ] {
+            let cnt = db.query(sql).unwrap().rows[0][0].as_i64().unwrap();
+            assert_eq!(
+                cnt, 0,
+                "direct Pass-0 {label} must not count hidden __trajectdb_wan_tenant (got {cnt})"
+            );
+        }
+        assert!(
+            db.query("SELECT * FROM spans WHERE ANY_ATTR_CONTAINS('acme_only_wan')")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('visible_prod_tok')")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap(),
+            1,
+            "visible attribute in clean segment must still return count() == 1"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_tenant_provenance_fulltext_matches_and_bm25_parity_across_rebuilds() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_UNSTAMPED, LEVEL_WAN_TENANT_PROVENANCE,
+        };
+        use crate::model::ids::{ATTR_RAW_SPAN_ID, ATTR_WAN_TENANT_PROVENANCE};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wan_prov_ft_matches_bm25_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let assert_queries = |db: &TrajectDb, stage: &str| {
+            // Level 1: `__trajectdb_wan_tenant` and `__trajectdb_raw_span_id` remain searchable
+            // via the complete in-memory `FullTextIndex` both before and after rebuilds, matching
+            // `v1.12.0`/`dev` identically.
+            {
+                let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+                let wan_cnt = db
+                    .query("SELECT count() FROM spans WHERE MATCHES 'zelkova99wan'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    wan_cnt, 1,
+                    "{stage}: level-1 MATCHES on __trajectdb_wan_tenant must return 1"
+                );
+                let raw_cnt = db
+                    .query("SELECT count() FROM spans WHERE MATCHES 'quasar88raw'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    raw_cnt, 1,
+                    "{stage}: level-1 MATCHES on __trajectdb_raw_span_id must preserve base fast-path parity"
+                );
+            }
+
+            // Direct and level 2: `__trajectdb_wan_tenant` is hidden across SQL `MATCHES`,
+            // `BM25_SCORE`, `search_fulltext`, and `search_hybrid` (zero leak from `idx.fulltext`).
+            let check_hidden = |mode: &str| {
+                let m_cnt = db
+                    .query("SELECT count() FROM spans WHERE MATCHES 'zelkova99wan'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    m_cnt, 0,
+                    "{stage} ({mode}): MATCHES must not expose hidden __trajectdb_wan_tenant"
+                );
+                let bm25_rows = db
+                    .query("SELECT span_id FROM spans WHERE BM25_SCORE('zelkova99wan') > 0 ORDER BY BM25_SCORE('zelkova99wan') DESC LIMIT 10")
+                    .unwrap()
+                    .rows
+                    .len();
+                assert_eq!(
+                    bm25_rows, 0,
+                    "{stage} ({mode}): BM25_SCORE must not expose hidden __trajectdb_wan_tenant"
+                );
+                assert!(
+                    db.search_fulltext("zelkova99wan", 10).unwrap().is_empty(),
+                    "{stage} ({mode}): search_fulltext must not expose hidden __trajectdb_wan_tenant"
+                );
+                let hyb = db.search_hybrid("zelkova99wan", 10).unwrap();
+                assert!(
+                    hyb.iter().all(|h| h.bm25_rank.is_none()),
+                    "{stage} ({mode}): search_hybrid BM25 leg must not match hidden __trajectdb_wan_tenant (got {hyb:?})"
+                );
+                let vis_cnt = db
+                    .query("SELECT count() FROM spans WHERE MATCHES 'cobalt77vis'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    vis_cnt, 1,
+                    "{stage} ({mode}): visible attribute MATCHES must still return 1"
+                );
+            };
+
+            check_hidden("direct");
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_WAN_TENANT_PROVENANCE);
+                check_hidden("level-2");
+            }
+        };
+
+        let open_cfg = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg
+        };
+
+        {
+            let db = TrajectDb::open(open_cfg()).unwrap();
+            {
+                let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+                let mut sp_wan = Span {
+                    trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000901").unwrap(),
+                    span_id: SpanId::from_hex("5c0e0000000d0001").unwrap(),
+                    name: "alpha".into(),
+                    start_ns: 1_760_000_000_000_000_001,
+                    end_ns: 1_760_000_000_000_500_001,
+                    ..Span::default()
+                };
+                sp_wan.attributes.insert(
+                    ATTR_WAN_TENANT_PROVENANCE.to_string(),
+                    JsonValue::String("zelkova99wan".to_string()),
+                );
+
+                let mut sp_raw = Span {
+                    trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000902").unwrap(),
+                    span_id: SpanId::from_hex("5c0e0000000d0002").unwrap(),
+                    name: "beta".into(),
+                    start_ns: 1_760_000_000_000_000_002,
+                    end_ns: 1_760_000_000_000_500_002,
+                    ..Span::default()
+                };
+                sp_raw.attributes.insert(
+                    ATTR_RAW_SPAN_ID.to_string(),
+                    JsonValue::String("quasar88raw".to_string()),
+                );
+
+                let mut sp_vis = Span {
+                    trace_id: TraceId::parse_flexible("5c0e0000000000000000000000000903").unwrap(),
+                    span_id: SpanId::from_hex("5c0e0000000d0003").unwrap(),
+                    name: "gamma".into(),
+                    start_ns: 1_760_000_000_000_000_003,
+                    end_ns: 1_760_000_000_000_500_003,
+                    ..Span::default()
+                };
+                sp_vis.attributes.insert(
+                    "env".to_string(),
+                    JsonValue::String("cobalt77vis".to_string()),
+                );
+                db.ingest_spans(vec![sp_wan, sp_raw, sp_vis]).unwrap();
+            }
+
+            assert_queries(&db, "in-memory after level-1 ingest");
+            db.flush().unwrap();
+            assert_queries(&db, "after flush");
+        }
+
+        // Remove persisted `indexes/fulltext.tidx` before reopening outside any apply scope so
+        // open-time secondary-index rebuild (`index_span_with_handle`) actually runs with
+        // `fulltext_complete = true`, then also run `VACUUM` to verify maintenance rebuild parity.
+        let _ = fs::remove_file(dir.join("indexes").join("fulltext.tidx"));
+        {
+            let reopened = TrajectDb::open(open_cfg()).unwrap();
+            assert_queries(&reopened, "after reopen open-time rebuild");
+            reopened.query("VACUUM").unwrap();
+            assert_queries(&reopened, "after VACUUM secondary rebuild");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

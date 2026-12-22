@@ -112,6 +112,8 @@ mod e2e_v111_geo_wan_replication;
 mod e2e_v111_redteam_fix_shuffle_split_helm;
 #[path = "e2e_v111_shard_split_rebalance.rs"]
 mod e2e_v111_shard_split_rebalance;
+#[path = "e2e_wan_geo_default_allow_and_policy_backfill.rs"]
+mod e2e_wan_geo_default_allow_and_policy_backfill;
 #[cfg(feature = "full")]
 #[path = "e2e_v111_sql_engine_coordinator_integration.rs"]
 mod e2e_v111_sql_engine_coordinator_integration;

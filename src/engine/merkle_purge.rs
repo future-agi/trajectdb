@@ -953,6 +953,9 @@ impl TrajectDb {
         // Unlike SQL DELETE, this scan also visits superseded revisions and
         // tombstones, so a user present only in hidden rows is still erased.
         let targets = db.merkle.compaction_targets(None)?;
+        let wan_oidc_col = wan_targets
+            .as_ref()
+            .and_then(|_| self.configured_oidc_tenant_col());
         let mut purge = PayloadPurge::default();
         let count = s3.delete_spans_matching(
             |sp| {
@@ -960,7 +963,10 @@ impl TrajectDb {
                 if erase
                     && let Some(out) = wan_targets.as_deref_mut()
                     && let Some(t) =
-                        crate::cluster::geo_replication::WanSpanDeleteTarget::from_span(sp)
+                        crate::cluster::geo_replication::WanSpanDeleteTarget::from_span_with_oidc(
+                            sp,
+                            wan_oidc_col.as_deref(),
+                        )
                 {
                     out.push(t);
                 }
