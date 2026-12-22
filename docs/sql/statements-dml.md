@@ -223,6 +223,23 @@ WHERE run_id = '550e8400-e29b-41d4-a716-446655440000';
 !!! warning "RLS Write Protection"
     If an `UPDATE` modifies a tenant-scoped column (e.g., `project_id`) to a value outside the caller's Row-Level Security policy, the entire statement is rejected with `PermissionDenied` before any rows are mutated.
 
+### Repairing Legacy Duplicate Primary Keys (Relational Tables)
+
+Relational tables created before primary-key type normalization may contain duplicate rows whose primary keys normalize to the same value (for example, `1`, `1.0`, and `'1'` in an `INT PRIMARY KEY` column). Non-key `UPDATE` statements on those tables continue to succeed, while `UPDATE` statements that change another row's primary key to an occupied key are rejected.
+
+To deduplicate an existing table and keep the earliest row (`MIN(_rowid)`) per normalized primary key, run:
+
+<!-- illustrative -->
+```text
+DELETE FROM t
+WHERE _rowid NOT IN (
+    SELECT MIN(_rowid) FROM t GROUP BY CAST(id AS INT)
+);
+UPDATE t SET id = CAST(id AS INT);
+```
+
+Replace `t`, `id`, and `INT` with the target table name, primary-key column, and declared primary-key type.
+
 ---
 
 ## `DELETE FROM` & `ALTER TABLE ... DELETE WHERE`
@@ -370,7 +387,7 @@ Export queryable tables or import legacy session relational tables in `CSV`, `JS
 -- Export any table (including .ctseg custom tables) to CSV/JSONL/TSV
 COPY customer_eval_runs TO '/mnt/exports/eval_runs.csv' (FORMAT CSV);
 
--- Import into a legacy session relational table (NOT a .ctseg custom table)
+-- Import into a relational or custom `.ctseg` table
 COPY eval_rubrics FROM '/mnt/imports/eval_rubrics.jsonl' FORMAT JSONL;
 ```
 
@@ -436,7 +453,7 @@ A replayed write can create duplicates after cache expiry or process restart. Ch
 
 ## Not supported
 
-`INSERT ... SELECT` and `COPY FROM` into custom tables are unavailable. Use the JSONEachRow backfill above.
+`INSERT ... SELECT` is unavailable. Use `COPY TO`/`COPY FROM` or the `JSONEachRow` backfill above.
 
 ## See Also
 

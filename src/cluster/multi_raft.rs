@@ -7846,6 +7846,9 @@ impl ShardRaftGroup {
         };
         cfg.db.set_multi_raft_apply_level(active_apply_level)?;
         cfg.db.note_raft_apply_level(cfg.shard_id, active_apply_level)?;
+        cfg.db
+            .custom_tables()
+            .set_shard_apply_level(cfg.shard_id, active_apply_level);
 
         let fencing_guard = Arc::new(FencingGuard::open(Some(
             persist_dir.join("fencing_guard.json"),
@@ -9618,6 +9621,9 @@ impl ShardRaftGroup {
                         self.shard_id,
                         Some(rt.active_apply_level),
                     );
+                    self.db
+                        .custom_tables()
+                        .set_shard_apply_level(self.shard_id, rt.active_apply_level);
                     rt.persisted_applied_index =
                         rt.persisted_applied_index.max(req.last_included_index);
                     rt.applied_terms
@@ -10113,6 +10119,9 @@ impl ShardRaftGroup {
                     self.shard_id,
                     Some(rt.active_apply_level),
                 );
+                self.db
+                    .custom_tables()
+                    .set_shard_apply_level(self.shard_id, rt.active_apply_level);
                 rt.persisted_applied_index =
                     rt.persisted_applied_index.max(req.last_included_index);
                 rt.applied_terms
@@ -11585,6 +11594,9 @@ impl ShardRaftGroup {
                 &rt.active_features,
                 rt.active_apply_level,
             );
+            self.db
+                .custom_tables()
+                .set_shard_apply_level(self.shard_id, rt.active_apply_level);
             rt.active_apply_level
         };
         self.db.set_multi_raft_apply_level(effective_level)?;
@@ -24468,6 +24480,7 @@ fn snapshot_stream_chunk_file_name(seq: usize) -> String {
 fn stream_custom_table_snapshot_section(
     store: &crate::storage::custom_tables::CustomTableStore,
     shard_id: u32,
+    snapshot_apply_level: u32,
     target_chunk_bytes: usize,
     use_internal_floats: bool,
     tmp_dir: &Path,
@@ -24478,8 +24491,9 @@ fn stream_custom_table_snapshot_section(
     let first_seq = *chunk_count;
     let mut attempt = 1u32;
     loop {
-        let res = store.stream_snapshot_chunks_with_internal_floats(
+        let res = store.stream_snapshot_chunks_at_level_with_internal_floats(
             target_chunk_bytes,
+            snapshot_apply_level,
             use_internal_floats,
             |chunk_json| {
                 write(chunk_json, *chunk_count)?;
@@ -24864,6 +24878,7 @@ fn compact_snapshot_io(
     stream_custom_table_snapshot_section(
         db.custom_tables(),
         shard_id,
+        snapshot_apply_level,
         SNAPSHOT_STREAM_CUSTOM_CHUNK_RAW_BYTES,
         snapshot_use_internal_floats,
         &tmp_dir,
@@ -26334,6 +26349,7 @@ mod tests {
         stream_custom_table_snapshot_section(
             &store,
             7,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
             64 * 1024,
             false,
             &staging,
@@ -26394,6 +26410,7 @@ mod tests {
         let res = stream_custom_table_snapshot_section(
             &store,
             7,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
             64 * 1024,
             false,
             &staging,
@@ -61409,6 +61426,567 @@ mod routed_replication_tests {
         let scores = db.query("SELECT score_id FROM scores").unwrap();
         assert_eq!(scores.rows.len(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_custom_table_non_finite_and_evolved_coercion_follow_snapshot_apply_level()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+            LEVEL_RELATIONAL_TYPE_COERCION,
+        };
+
+        for level in [APPLY_LEVEL_MIN, LEVEL_RELATIONAL_TYPE_COERCION] {
+            let dir = temp_dir(&format!("snap_nf_lvl_{level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+            if level > APPLY_LEVEL_MIN {
+                let persist_dir = leader_dir.join("multi_raft").join("shard_7");
+                fs::create_dir_all(&persist_dir)?;
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(level),
+                )?;
+            }
+
+            let leader_db = Arc::new(TrajectDb::open(DbConfig::new(leader_dir.join("db")))?);
+            // 1. Custom table with IEEE NaN / +/-Infinity stored in a flushed .ctseg segment.
+            leader_db.query(
+                "CREATE TABLE nf_ct (id Int64, x Nullable(Float64)) ENGINE = MergeTree ORDER BY id",
+            )?;
+            leader_db.query(
+                "INSERT INTO nf_ct VALUES (1, 'NaN'), (2, 'Infinity'), (3, '-Infinity'), (4, 1.5)",
+            )?;
+            leader_db.custom_tables().flush_table("nf_ct")?;
+
+            // 2. Evolved custom table: old flushed segment stores String `'NaN'`, schema evolved
+            //    to `Float64` so snapshot export exercises `read_segment_rows_evolved` -> `coerce_value`.
+            leader_db.query(
+                "CREATE TABLE evo_ct (id Int64, raw String) ENGINE = MergeTree ORDER BY id",
+            )?;
+            leader_db.query("INSERT INTO evo_ct VALUES (1, 'NaN'), (2, '3.25')")?;
+            leader_db.custom_tables().flush_table("evo_ct")?;
+            leader_db.query("ALTER TABLE evo_ct MODIFY COLUMN raw Float64")?;
+
+            // `export_state_bytes` has no apply-level header and must always omit
+            // `non_finite_floats` (matching earlier releases).
+            let exported_state = String::from_utf8(leader_db.custom_tables().export_state_bytes()?)
+                .expect("utf8 export_state_bytes");
+            assert!(
+                !exported_state.contains("non_finite_floats"),
+                "export_state_bytes must not emit non_finite_floats at level {level}"
+            );
+
+            let mut lcfg = ShardRaftConfig::new(
+                7,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &leader_dir,
+                Arc::clone(&leader_db),
+            );
+            lcfg.preserve_downgrade = level < LEVEL_RELATIONAL_TYPE_COERCION;
+            let leader = ShardRaftGroup::open(lcfg)?;
+            assert_eq!(leader.apply_level(), level);
+            assert!(leader.trigger_election()?.is_none());
+            let snap_idx = leader.force_compact_snapshot()?;
+            assert!(snap_idx >= 1);
+
+            let manifest = {
+                let rt = leader.runtime.lock().unwrap();
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("compaction writes a stream manifest")
+            };
+            let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+            let mut chunks = Vec::with_capacity(manifest.chunk_count);
+            let mut saw_non_finite_side_list = false;
+            let mut saw_evo_chunk = false;
+            for seq in 0..manifest.chunk_count {
+                let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin")))?;
+                let bytes =
+                    decrypt_snapshot_chunk_from_disk(7, manifest.applied_index, seq, &disk, None)?;
+                let chunk = SnapshotStreamChunk::try_from_bytes(&bytes, 7)?
+                    .expect("stream snapshot chunk");
+                if let Some(ct_json) = chunk.custom_tables_chunk_json.as_deref() {
+                    if ct_json.contains("non_finite_floats") {
+                        saw_non_finite_side_list = true;
+                    }
+                    if ct_json.contains(r#""table":"evo_ct","rows""#) {
+                        saw_evo_chunk = true;
+                        if level < LEVEL_RELATIONAL_TYPE_COERCION {
+                            // Level-1 legacy coercion leaves `'NaN'` as a string (never float/null).
+                            assert!(
+                                ct_json.contains(r#""raw":"NaN""#),
+                                "level-1 snapshot must coerce evolved String 'NaN' with legacy rules: {ct_json}"
+                            );
+                        } else {
+                            assert!(
+                                ct_json.contains("non_finite_floats"),
+                                "level-2 snapshot must coerce evolved String 'NaN' to Float NaN and emit side list: {ct_json}"
+                            );
+                        }
+                    }
+                }
+                chunks.push(bytes);
+            }
+            assert!(saw_evo_chunk, "expected evo_ct rows chunk at level {level}");
+            assert_eq!(
+                saw_non_finite_side_list,
+                level >= LEVEL_RELATIONAL_TYPE_COERCION,
+                "non_finite_floats presence mismatch at level {level}"
+            );
+
+            // Install every chunk onto a fresh follower and query its hydrated DB.
+            let follower_db = Arc::new(TrajectDb::open(DbConfig::new(follower_dir.join("db")))?);
+            let fcfg = ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &follower_dir,
+                Arc::clone(&follower_db),
+            );
+            let follower = ShardRaftGroup::open(fcfg)?;
+            let term = follower.runtime.lock().unwrap().node.current_term + 1;
+            let total = chunks.len();
+            for (seq, data) in chunks.into_iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term,
+                    leader_id: 1,
+                    last_included_index: manifest.applied_index,
+                    last_included_term: term,
+                    data,
+                };
+                let resp = follower.handle_install_snapshot_chunk(
+                    &req,
+                    seq,
+                    total,
+                    seq + 1 == total,
+                )?;
+                assert!(resp.success, "follower failed chunk {seq} at level {level}");
+            }
+            assert_eq!(follower.apply_level(), level);
+
+            let nf_rows = follower_db
+                .query("SELECT id, x FROM nf_ct ORDER BY id")?
+                .rows;
+            assert_eq!(nf_rows.len(), 4);
+
+            if level < LEVEL_RELATIONAL_TYPE_COERCION {
+                assert_eq!(nf_rows[0][1], JsonValue::Null, "level-1 follower sees NULL for NaN");
+                assert_eq!(nf_rows[1][1], JsonValue::Null, "level-1 follower sees NULL for +Inf");
+                assert_eq!(nf_rows[2][1], JsonValue::Null, "level-1 follower sees NULL for -Inf");
+                assert_eq!(nf_rows[3][1], JsonValue::Float(1.5));
+                // Inside a level-1 entry, the follower returns the legacy String('NaN') preserved
+                // by the level-1 snapshot; once the shard adopts level 2, read-time coercion
+                // aligns it with the leader's Float(NaN).
+                with_raft_apply_entry_for_test(7, 40, || {
+                    let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    let evo_lvl1 = follower_db
+                        .query("SELECT id, raw FROM evo_ct ORDER BY id")
+                        .unwrap()
+                        .rows;
+                    assert_eq!(evo_lvl1.len(), 2);
+                    assert_eq!(
+                        evo_lvl1[0][1],
+                        JsonValue::String("NaN".into()),
+                        "level-1 follower must return legacy String('NaN') in level-1 apply"
+                    );
+                    assert_eq!(evo_lvl1[1][1], JsonValue::Float(3.25));
+                });
+                with_raft_apply_entry_for_test(7, 41, || {
+                    let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                        LEVEL_RELATIONAL_TYPE_COERCION,
+                    );
+                    let evo_lvl2 = follower_db
+                        .query("SELECT id, raw FROM evo_ct ORDER BY id")
+                        .unwrap()
+                        .rows;
+                    assert!(
+                        matches!(evo_lvl2[0][1], JsonValue::Float(f) if f.is_nan()),
+                        "after level-2 adoption, level-1-snapshot follower must coerce String('NaN') to Float(NaN): {:?}",
+                        evo_lvl2[0]
+                    );
+                });
+            } else {
+                let evo_rows = follower_db
+                    .query("SELECT id, raw FROM evo_ct ORDER BY id")?
+                    .rows;
+                assert_eq!(evo_rows.len(), 2);
+                assert!(
+                    matches!(nf_rows[0][1], JsonValue::Float(f) if f.is_nan()),
+                    "level-2 follower must restore NaN: {:?}",
+                    nf_rows[0]
+                );
+                assert_eq!(nf_rows[1][1], JsonValue::Float(f64::INFINITY));
+                assert_eq!(nf_rows[2][1], JsonValue::Float(f64::NEG_INFINITY));
+                assert_eq!(nf_rows[3][1], JsonValue::Float(1.5));
+                assert!(
+                    matches!(evo_rows[0][1], JsonValue::Float(f) if f.is_nan()),
+                    "level-2 follower must restore evolved NaN: {:?}",
+                    evo_rows[0]
+                );
+                assert_eq!(evo_rows[1][1], JsonValue::Float(3.25));
+            }
+
+            drop(follower);
+            drop(leader);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn level1_shard_node_local_compaction_and_tde_rewrite_preserve_legacy_evolved_coercion()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+            LEVEL_RELATIONAL_TYPE_COERCION, encode_apply_level_state,
+        };
+        use crate::crypto::aead::derive_key_from_secret;
+        use crate::storage::custom_tables::CompactionOptions;
+
+        // 1. Live level-1 Multi-Raft shard: node-local layout-only compaction and TDE upgrade
+        //    rewrite run outside any Raft entry on separate still-evolved tables (`evo_cmp` and
+        //    `evo_tde`), and must keep legacy level-1 coercion at level 1 while matching
+        //    uncompacted peers and level-1 snapshot followers after level-2 adoption.
+        let dir = temp_dir("lvl1_node_local_compact_tde");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut lcfg = ShardRaftConfig::new(
+            7,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &dir,
+            Arc::clone(&db),
+        );
+        lcfg.preserve_downgrade = true;
+        let group = ShardRaftGroup::open(lcfg)?;
+        assert_eq!(group.apply_level(), APPLY_LEVEL_MIN);
+
+        let seed_evolved = |db: &TrajectDb, tbl: &str| -> Result<()> {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, raw String, amt String, arr Array(Float64)) ENGINE = MergeTree ORDER BY id"
+            ))?;
+            // Two separate flushed segments force `compact_snapshot` onto the evolved row path.
+            // Insert under level-1 apply so `arr` (Array(Float64)) stores legacy String('NaN'/'Infinity').
+            with_raft_apply_entry_for_test(7, 45, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                db.query(&format!(
+                    "INSERT INTO {tbl} VALUES (1, 'NaN', '12345678901234567890.123456', ['NaN', 'Infinity'])"
+                ))
+                .unwrap();
+                db.custom_tables().flush_table(tbl).unwrap();
+                db.query(&format!(
+                    "INSERT INTO {tbl} VALUES (2, 'Infinity', '2.5', ['-Infinity']), (3, '-Infinity', '3.5', ['1.25'])"
+                ))
+                .unwrap();
+                db.custom_tables().flush_table(tbl).unwrap();
+            });
+            db.query(&format!("ALTER TABLE {tbl} MODIFY COLUMN raw Float64"))?;
+            db.query(&format!("ALTER TABLE {tbl} MODIFY COLUMN amt Decimal(38, 6)"))?;
+            Ok(())
+        };
+
+        // Four tables/replicas covering all paths:
+        // - `evo_cmp`: rewritten by level-1 node-local `compact_table_with(layout_only)`
+        // - `evo_tde`: still-evolved until `upgrade_to_tde_key_ring` (independently discriminating!)
+        // - `evo_uncompacted` (on a peer DB): never compacted, keeps original evolved segments
+        // - follower DB: installs a level-1 snapshot from the leader
+        seed_evolved(&db, "evo_cmp")?;
+        seed_evolved(&db, "evo_tde")?;
+
+        let peer_dir = dir.join("peer");
+        let peer_db = Arc::new(TrajectDb::open(DbConfig::new(peer_dir.join("db")))?);
+        seed_evolved(&peer_db, "evo_cmp")?;
+
+        // Snapshot at level 1 BEFORE node-local rewrites so the follower catches up via a
+        // level-1 snapshot whose `import_snapshot_chunk_bytes` writes non-evolved Float64/Decimal
+        // segments holding legacy values.
+        assert!(group.trigger_election()?.is_none());
+        let snap_idx = group.force_compact_snapshot()?;
+        assert!(snap_idx >= 1);
+        let manifest = {
+            let rt = group.runtime.lock().unwrap();
+            SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                .expect("compaction writes a stream manifest")
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let follower_dir = dir.join("follower");
+        let follower_db = Arc::new(TrajectDb::open(DbConfig::new(follower_dir.join("db")))?);
+        let fcfg = ShardRaftConfig::new(
+            7,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &follower_dir,
+            Arc::clone(&follower_db),
+        );
+        let follower = ShardRaftGroup::open(fcfg)?;
+        let fterm = follower.runtime.lock().unwrap().node.current_term + 1;
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin")))?;
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(7, manifest.applied_index, seq, &disk, None)?;
+            let req = InstallSnapshotReq {
+                term: fterm,
+                leader_id: 1,
+                last_included_index: manifest.applied_index,
+                last_included_term: fterm,
+                data: bytes,
+            };
+            let resp = follower.handle_install_snapshot_chunk(
+                &req,
+                seq,
+                manifest.chunk_count,
+                seq + 1 == manifest.chunk_count,
+            )?;
+            assert!(resp.success);
+        }
+
+        // Node-local layout-only compaction outside any Raft entry on `evo_cmp` ONLY (`evo_tde`
+        // stays uncompacted with 2 evolved segments so the TDE stage below is discriminating!).
+        db.custom_tables()
+            .compact_table_with("evo_cmp", CompactionOptions::layout_only())?;
+
+        // TDE upgrade rewrite outside any Raft entry while `evo_tde` still has evolved segments.
+        let master = derive_key_from_secret("lvl1-tde-upgrade-test");
+        db.custom_tables()
+            .upgrade_to_tde_key_ring(|| Ok(KeyRing::new(1, master)))?;
+
+        let assert_level1_parity = |target_db: &TrajectDb, tbl: &str, stage: &str| {
+            with_raft_apply_entry_for_test(7, 50, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                let rows = target_db
+                    .query(&format!("SELECT id, raw, amt, arr FROM {tbl} ORDER BY id"))
+                    .unwrap()
+                    .rows;
+                assert_eq!(rows.len(), 3, "{stage}");
+                assert_eq!(rows[0][1], JsonValue::String("NaN".into()), "{stage}");
+                assert_eq!(rows[1][1], JsonValue::String("Infinity".into()), "{stage}");
+                assert_eq!(rows[2][1], JsonValue::String("-Infinity".into()), "{stage}");
+                assert!(
+                    matches!(rows[0][2], JsonValue::Float(_)),
+                    "{stage}: level-1 must return legacy Decimal Float, got {:?}",
+                    rows[0]
+                );
+                assert_eq!(
+                    rows[0][3],
+                    JsonValue::Array(vec![
+                        JsonValue::String("NaN".into()),
+                        JsonValue::String("Infinity".into()),
+                    ]),
+                    "{stage}: level-1 nested Array(Float64) must keep legacy strings"
+                );
+                assert_eq!(
+                    rows[1][3],
+                    JsonValue::Array(vec![JsonValue::String("-Infinity".into())]),
+                    "{stage}: level-1 nested Array(Float64) row 2"
+                );
+                let filt_gt = target_db
+                    .query(&format!("SELECT id FROM {tbl} WHERE raw > 0 ORDER BY id"))
+                    .unwrap()
+                    .rows;
+                assert_eq!(
+                    filt_gt,
+                    vec![vec![JsonValue::Int(2)]],
+                    "{stage}: level-1 WHERE raw > 0 must agree across all replicas"
+                );
+            });
+        };
+
+        let assert_level2_parity = |target_db: &TrajectDb, tbl: &str, stage: &str| {
+            with_raft_apply_entry_for_test(7, 51, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                let rows = target_db
+                    .query(&format!("SELECT id, raw, amt, arr FROM {tbl} ORDER BY id"))
+                    .unwrap()
+                    .rows;
+                assert_eq!(rows.len(), 3, "{stage}");
+                assert!(
+                    matches!(rows[0][1], JsonValue::Float(f) if f.is_nan()),
+                    "{stage}: level-2 must read Float(NaN), got {:?}",
+                    rows[0]
+                );
+                assert_eq!(rows[1][1], JsonValue::Float(f64::INFINITY), "{stage}");
+                assert_eq!(rows[2][1], JsonValue::Float(f64::NEG_INFINITY), "{stage}");
+                assert!(
+                    matches!(rows[0][2], JsonValue::Float(_)),
+                    "{stage}: evolved Decimal must stay consistent across all replicas after adoption, got {:?}",
+                    rows[0]
+                );
+                match &rows[0][3] {
+                    JsonValue::Array(a) => {
+                        assert_eq!(a.len(), 2, "{stage}: nested Array(Float64) len");
+                        assert!(
+                            matches!(a[0], JsonValue::Float(f) if f.is_nan()),
+                            "{stage}: level-2 nested Array(Float64) must coerce 'NaN' to Float(NaN), got {:?}",
+                            a[0]
+                        );
+                        assert_eq!(
+                            a[1],
+                            JsonValue::Float(f64::INFINITY),
+                            "{stage}: level-2 nested Array(Float64) must coerce 'Infinity' to Float(Inf)"
+                        );
+                    }
+                    other => panic!("{stage}: unexpected arr row 1: {other:?}"),
+                }
+                assert_eq!(
+                    rows[1][3],
+                    JsonValue::Array(vec![JsonValue::Float(f64::NEG_INFINITY)]),
+                    "{stage}: level-2 nested Array(Float64) row 2"
+                );
+                // Predicate filters at level 2 must also coerce non-evolved String('Infinity') /
+                // String('-Infinity') / String('NaN') segments identically to uncompacted evolved
+                // segments (+Infinity > 0, -Infinity < 0, NaN neither > 0 nor < 0, all non-null).
+                let filt_gt = target_db
+                    .query(&format!("SELECT id FROM {tbl} WHERE raw > 0 ORDER BY id"))
+                    .unwrap()
+                    .rows;
+                assert_eq!(
+                    filt_gt,
+                    vec![vec![JsonValue::Int(2)]],
+                    "{stage}: level-2 WHERE raw > 0 must match +Infinity row 2"
+                );
+                let filt_lt = target_db
+                    .query(&format!("SELECT id FROM {tbl} WHERE raw < 0 ORDER BY id"))
+                    .unwrap()
+                    .rows;
+                assert_eq!(
+                    filt_lt,
+                    vec![vec![JsonValue::Int(3)]],
+                    "{stage}: level-2 WHERE raw < 0 must match -Infinity row 3"
+                );
+                let filt_non_null = target_db
+                    .query(&format!("SELECT id FROM {tbl} WHERE raw IS NOT NULL ORDER BY id"))
+                    .unwrap()
+                    .rows;
+                assert_eq!(
+                    filt_non_null,
+                    vec![
+                        vec![JsonValue::Int(1)],
+                        vec![JsonValue::Int(2)],
+                        vec![JsonValue::Int(3)],
+                    ],
+                    "{stage}: level-2 WHERE raw IS NOT NULL"
+                );
+            });
+        };
+
+        // At level 1: ALL FOUR paths (uncompacted peer, compacted replica, TDE-rewritten table,
+        // and level-1 snapshot follower) return identical legacy values.
+        assert_level1_parity(&peer_db, "evo_cmp", "uncompacted peer");
+        assert_level1_parity(&db, "evo_cmp", "level-1 compacted replica");
+        assert_level1_parity(&db, "evo_tde", "level-1 TDE-rewritten table");
+        assert_level1_parity(&follower_db, "evo_cmp", "level-1 snapshot follower");
+
+        // After adopting level 2: ALL FOUR paths return identical level-2 values (zero divergence!).
+        group.record_active_apply_level(LEVEL_RELATIONAL_TYPE_COERCION)?;
+        follower.record_active_apply_level(LEVEL_RELATIONAL_TYPE_COERCION)?;
+        assert_level2_parity(&peer_db, "evo_cmp", "uncompacted peer after level-2 adoption");
+        assert_level2_parity(&db, "evo_cmp", "level-1 compacted replica after level-2 adoption");
+        assert_level2_parity(&db, "evo_tde", "level-1 TDE-rewritten table after level-2 adoption");
+        assert_level2_parity(
+            &follower_db,
+            "evo_cmp",
+            "level-1 snapshot follower after level-2 adoption",
+        );
+
+        // Fresh level-2 write into a Decimal(38, 6) column still preserves exact >15-digit precision.
+        with_raft_apply_entry_for_test(7, 52, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            db.query("CREATE TABLE dec_l2 (id Int64, amt Decimal(38, 6)) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO dec_l2 VALUES (1, '12345678901234567890.123456')")
+                .unwrap();
+            db.custom_tables().flush_table("dec_l2").unwrap();
+            let rows = db.query("SELECT id, amt FROM dec_l2").unwrap().rows;
+            assert_eq!(
+                rows,
+                vec![vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("12345678901234567890.123456".into()),
+                ]]
+            );
+        });
+
+        drop(follower);
+        drop(follower_db);
+        drop(peer_db);
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Offline CLI data-dir compaction (no ShardRaftGroup open): inspect persisted
+        //    `<data_dir>/multi_raft/shard_*/apply_level.state` to keep level-1 semantics on a
+        //    level-1 shard while applying level-2 coercion once every shard adopted level 2.
+        for level in [APPLY_LEVEL_MIN, LEVEL_RELATIONAL_TYPE_COERCION] {
+            let off_dir = temp_dir(&format!("offline_compact_lvl_{level}"));
+            let shard_dir = off_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&shard_dir)?;
+            fs::write(
+                shard_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )?;
+
+            let off_db = TrajectDb::open(DbConfig::new(&off_dir))?;
+            off_db.custom_tables().set_multi_raft_member(true);
+            off_db.query(
+                "CREATE TABLE evo_off (id Int64, raw String) ENGINE = MergeTree ORDER BY id",
+            )?;
+            off_db.query("INSERT INTO evo_off VALUES (1, 'NaN')")?;
+            off_db.custom_tables().flush_table("evo_off")?;
+            off_db.query("INSERT INTO evo_off VALUES (2, '3.5')")?;
+            off_db.custom_tables().flush_table("evo_off")?;
+            off_db.query("ALTER TABLE evo_off MODIFY COLUMN raw Float64")?;
+
+            off_db
+                .custom_tables()
+                .compact_table_with("evo_off", CompactionOptions::layout_only())?;
+
+            with_raft_apply_entry_for_test(0, 51, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                let rows = off_db
+                    .query("SELECT id, raw FROM evo_off ORDER BY id")
+                    .unwrap()
+                    .rows;
+                assert_eq!(rows.len(), 2);
+                if level < LEVEL_RELATIONAL_TYPE_COERCION {
+                    assert_eq!(
+                        rows[0][1],
+                        JsonValue::String("NaN".into()),
+                        "offline level-1 compaction must preserve legacy String('NaN')"
+                    );
+                } else {
+                    assert!(
+                        matches!(rows[0][1], JsonValue::Float(f) if f.is_nan()),
+                        "offline level-2 compaction must persist Float(NaN), got {:?}",
+                        rows[0]
+                    );
+                }
+                assert_eq!(rows[1][1], JsonValue::Float(3.5));
+            });
+
+            // Even after offline level-1 compaction, once the shard adopts level 2, reads coerce
+            // the baked String('NaN') to Float(NaN) identically to every other replica.
+            with_raft_apply_entry_for_test(0, 52, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                let rows = off_db
+                    .query("SELECT id, raw FROM evo_off ORDER BY id")
+                    .unwrap()
+                    .rows;
+                assert!(
+                    matches!(rows[0][1], JsonValue::Float(f) if f.is_nan()),
+                    "level-2 read after offline compaction must see Float(NaN), got {:?}",
+                    rows[0]
+                );
+            });
+
+            drop(off_db);
+            let _ = fs::remove_dir_all(&off_dir);
+        }
+
+        Ok(())
     }
 
     #[test]

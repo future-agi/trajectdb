@@ -1605,6 +1605,11 @@ const COL_ENC_MAP_SHREDDED: u8 = 14;
 /// v1.13.0 Native 16-byte binary `u128` + 1-bit empty bitmap + per-tile dictionary/Zstd codec
 /// for strictly 32-byte lowercase ASCII hex string columns (e.g., W3C/OTel `TraceId`)!
 const COL_ENC_HEX32_TILED: u8 = 15;
+/// Length-prefixed JSON lines with a per-row flag (`0x00` canonical JSON, `0x01` canonical JSON
+/// plus `non_finite_floats` side list) for columns holding non-finite IEEE floats (`NaN`,
+/// `±Infinity`) inside containers or mixed blocks at apply level 2+. Finite and level-1 blocks
+/// continue to emit `COL_ENC_JSON_LINES` / `COL_ENC_MAP_SHREDDED` unchanged.
+const COL_ENC_JSON_LINES_NF: u8 = 16;
 /// Hard per-tile uncompressed safety cap for `COL_ENC_HEX32_TILED` (max valid 32,768-row tile is
 /// ~600 KiB; 1 MiB cap blocks crafted OOM allocations before Zstd runs!).
 const MAX_HEX32_TILE_RAW_BYTES: usize = 1024 * 1024;
@@ -5625,46 +5630,32 @@ impl CustomColType {
     /// so LWW dedup keys, comparisons, and `MODIFY COLUMN` schema-on-read behave
     /// deterministically (e.g. `1` vs `"1"` on `Int64`/`UInt64`/`String` columns).
     pub fn coerce_value(&self, val: &JsonValue) -> JsonValue {
+        self.coerce_value_inner(val, true)
+    }
+
+    /// Coerce a value read from a historical `.ctseg` column whose segment type differs from the
+    /// current schema type (`ALTER TABLE MODIFY COLUMN`). Keeps `Decimal` read-time evolution on
+    /// the legacy `f64` path so replicas with uncompacted evolved segments never diverge after
+    /// level-2 adoption from replicas whose evolved segments were baked by earlier builds or
+    /// level-1 snapshots/compactions, while write-time `INSERT`/`UPDATE`/`COPY` into `Decimal`
+    /// columns uses [`Self::coerce_value`] and preserves exact precision.
+    fn coerce_value_for_segment_evolution(&self, val: &JsonValue) -> JsonValue {
+        self.coerce_value_inner(val, false)
+    }
+
+    fn coerce_value_inner(&self, val: &JsonValue, exact_decimal: bool) -> JsonValue {
         if matches!(val, JsonValue::Null) {
             return JsonValue::Null;
         }
         match self {
             CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-                inner.coerce_value(val)
+                inner.coerce_value_inner(val, exact_decimal)
             }
             CustomColType::Dynamic => val.clone(),
-            CustomColType::Variant(types) => {
-                // Keep values matching a native variant type cleanly; coerce if needed.
-                for ty in types {
-                    match (ty, val) {
-                        (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
-                        | (CustomColType::Bool, JsonValue::Bool(_))
-                        | (
-                            CustomColType::Int8
-                            | CustomColType::Int16
-                            | CustomColType::Int32
-                            | CustomColType::Int64
-                            | CustomColType::UInt8
-                            | CustomColType::UInt16
-                            | CustomColType::UInt32
-                            | CustomColType::UInt64,
-                            JsonValue::Int(_),
-                        )
-                        | (
-                            CustomColType::Float32
-                            | CustomColType::Float64
-                            | CustomColType::Decimal { .. },
-                            JsonValue::Float(_),
-                        )
-                        | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
-                        | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_)) => {
-                            return ty.coerce_value(val);
-                        }
-                        _ => {}
-                    }
-                }
-                val.clone()
-            }
+            CustomColType::Variant(types) => match variant_matching_member(types, val) {
+                Some(ty) => ty.coerce_value_inner(val, exact_decimal),
+                None => val.clone(),
+            },
             CustomColType::Json => match val {
                 JsonValue::String(s) => {
                     let trimmed = s.trim();
@@ -5805,23 +5796,62 @@ impl CustomColType {
                 }
                 other => other.clone(),
             },
-            CustomColType::Float32 => match coerce_f64(val) {
+            CustomColType::Float32 => match coerce_f64_with_specials(val) {
                 JsonValue::Float(f) => JsonValue::Float((f as f32) as f64),
                 other => other,
             },
-            CustomColType::Float64 => coerce_f64(val),
-            CustomColType::Decimal { scale, .. } => match coerce_f64(val) {
-                JsonValue::Float(f) if f.is_finite() => {
-                    if *scale <= 12 {
-                        let factor = 10f64.powi(*scale as i32);
-                        let rounded = (f * factor).round() / factor;
-                        JsonValue::Float(if rounded.is_finite() { rounded } else { f })
-                    } else {
-                        JsonValue::Float(f)
+            CustomColType::Float64 => coerce_f64_with_specials(val),
+            CustomColType::Decimal { scale, .. } => {
+                if exact_decimal
+                    && !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                {
+                    match val {
+                        JsonValue::Int(i) if i.unsigned_abs() > (1u64 << 53) => {
+                            return JsonValue::Int(*i);
+                        }
+                        JsonValue::String(s) => {
+                            let trimmed = s.trim();
+                            let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+                            let valid_dec = !trimmed.contains(['e', 'E'])
+                                && match body.split_once('.') {
+                                    Some((int_p, frac_p)) => {
+                                        (!int_p.is_empty() || !frac_p.is_empty())
+                                            && int_p.bytes().all(|b| b.is_ascii_digit())
+                                            && frac_p.bytes().all(|b| b.is_ascii_digit())
+                                    }
+                                    None => {
+                                        !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit())
+                                    }
+                                };
+                            if valid_dec {
+                                let sig_digits =
+                                    body.bytes().filter(|b| b.is_ascii_digit()).count();
+                                if sig_digits > 15 {
+                                    if !trimmed.contains('.')
+                                        && let Ok(i) = trimmed.parse::<i64>()
+                                    {
+                                        return JsonValue::Int(i);
+                                    }
+                                    return JsonValue::String(trimmed.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                other => other,
-            },
+                match coerce_f64(val) {
+                    JsonValue::Float(f) if f.is_finite() => {
+                        if *scale <= 12 {
+                            let factor = 10f64.powi(*scale as i32);
+                            let rounded = (f * factor).round() / factor;
+                            JsonValue::Float(if rounded.is_finite() { rounded } else { f })
+                        } else {
+                            JsonValue::Float(f)
+                        }
+                    }
+                    other => other,
+                }
+            }
             CustomColType::Bool => match val {
                 JsonValue::Bool(b) => JsonValue::Bool(*b),
                 JsonValue::Int(i) => JsonValue::Bool(*i != 0),
@@ -5834,9 +5864,12 @@ impl CustomColType {
                 other => other.clone(),
             },
             CustomColType::Array(inner) => match val {
-                JsonValue::Array(items) => {
-                    JsonValue::Array(items.iter().map(|i| inner.coerce_value(i)).collect())
-                }
+                JsonValue::Array(items) => JsonValue::Array(
+                    items
+                        .iter()
+                        .map(|i| inner.coerce_value_inner(i, exact_decimal))
+                        .collect(),
+                ),
                 JsonValue::String(s) => {
                     let trimmed = s.trim();
                     if trimmed.starts_with('[')
@@ -5844,7 +5877,10 @@ impl CustomColType {
                         && let Ok(JsonValue::Array(items)) = json::parse(trimmed)
                     {
                         return JsonValue::Array(
-                            items.iter().map(|i| inner.coerce_value(i)).collect(),
+                            items
+                                .iter()
+                                .map(|i| inner.coerce_value_inner(i, exact_decimal))
+                                .collect(),
                         );
                     }
                     val.clone()
@@ -5857,7 +5893,7 @@ impl CustomColType {
                         .iter()
                         .enumerate()
                         .map(|(idx, item)| match elem_types.get(idx) {
-                            Some(ty) => ty.coerce_value(item),
+                            Some(ty) => ty.coerce_value_inner(item, exact_decimal),
                             None => item.clone(),
                         })
                         .collect(),
@@ -5873,7 +5909,7 @@ impl CustomColType {
                                 .iter()
                                 .enumerate()
                                 .map(|(idx, item)| match elem_types.get(idx) {
-                                    Some(ty) => ty.coerce_value(item),
+                                    Some(ty) => ty.coerce_value_inner(item, exact_decimal),
                                     None => item.clone(),
                                 })
                                 .collect(),
@@ -5886,7 +5922,7 @@ impl CustomColType {
             CustomColType::Map(_, vty) => match val {
                 JsonValue::Object(map) => JsonValue::Object(
                     map.iter()
-                        .map(|(k, v)| (k.clone(), vty.coerce_value(v)))
+                        .map(|(k, v)| (k.clone(), vty.coerce_value_inner(v, exact_decimal)))
                         .collect(),
                 ),
                 JsonValue::String(s) => {
@@ -5897,7 +5933,7 @@ impl CustomColType {
                     {
                         return JsonValue::Object(
                             map.iter()
-                                .map(|(k, v)| (k.clone(), vty.coerce_value(v)))
+                                .map(|(k, v)| (k.clone(), vty.coerce_value_inner(v, exact_decimal)))
                                 .collect(),
                         );
                     }
@@ -6166,6 +6202,280 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
             .unwrap_or_else(|| val.clone()),
         other => other.clone(),
     }
+}
+
+/// Select the first `Variant` member that matches `val`'s native JSON kind.
+/// Shared by write-side `coerce_value_inner` and read-side level-2 float-string coercion
+/// so `Variant` container dispatch cannot diverge between memtables, predicates, and segments.
+#[inline]
+fn variant_matching_member<'a>(
+    types: &'a [CustomColType],
+    val: &JsonValue,
+) -> Option<&'a CustomColType> {
+    types.iter().find(|ty| {
+        matches!(
+            (ty, val),
+            (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
+                | (CustomColType::Bool, JsonValue::Bool(_))
+                | (
+                    CustomColType::Int8
+                        | CustomColType::Int16
+                        | CustomColType::Int32
+                        | CustomColType::Int64
+                        | CustomColType::UInt8
+                        | CustomColType::UInt16
+                        | CustomColType::UInt32
+                        | CustomColType::UInt64,
+                    JsonValue::Int(_),
+                )
+                | (
+                    CustomColType::Float32
+                        | CustomColType::Float64
+                        | CustomColType::Decimal { .. },
+                    JsonValue::Float(_),
+                )
+                | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
+                | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
+        )
+    })
+}
+
+#[inline]
+fn contains_ieee_float_col(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner)
+        | CustomColType::LowCardinality(inner)
+        | CustomColType::Array(inner) => contains_ieee_float_col(inner),
+        CustomColType::Map(kty, vty) => {
+            contains_ieee_float_col(kty) || contains_ieee_float_col(vty)
+        }
+        CustomColType::Tuple(elems) => elems.iter().any(contains_ieee_float_col),
+        CustomColType::Variant(types) => types.iter().any(|t| {
+            matches!(
+                t,
+                CustomColType::Array(_) | CustomColType::Tuple(_) | CustomColType::Map(_, _)
+            ) && contains_ieee_float_col(t)
+        }),
+        CustomColType::Float32 | CustomColType::Float64 => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn order_by_col_may_coerce_ieee_float(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner)
+        | CustomColType::LowCardinality(inner)
+        | CustomColType::Array(inner) => order_by_col_may_coerce_ieee_float(inner),
+        CustomColType::Map(kty, vty) => {
+            order_by_col_may_coerce_ieee_float(kty) || order_by_col_may_coerce_ieee_float(vty)
+        }
+        CustomColType::Tuple(elems) | CustomColType::Variant(elems) => {
+            elems.iter().any(order_by_col_may_coerce_ieee_float)
+        }
+        CustomColType::Float32 | CustomColType::Float64 => true,
+        _ => false,
+    }
+}
+
+fn sanitize_non_finite_floats_to_null(val: &mut JsonValue) {
+    match val {
+        JsonValue::Float(f) if !f.is_finite() => *val = JsonValue::Null,
+        JsonValue::Array(items) => {
+            for item in items {
+                sanitize_non_finite_floats_to_null(item);
+            }
+        }
+        JsonValue::Object(map) => {
+            for item in map.values_mut() {
+                sanitize_non_finite_floats_to_null(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn val_has_string_in_ieee_float_leaf(ty: &CustomColType, val: &JsonValue) -> bool {
+    match (ty, val) {
+        (_, JsonValue::Null) => false,
+        (CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner), v) => {
+            val_has_string_in_ieee_float_leaf(inner, v)
+        }
+        (CustomColType::Float32 | CustomColType::Float64, JsonValue::String(_)) => true,
+        (CustomColType::Array(inner), JsonValue::Array(items)) => items
+            .iter()
+            .any(|item| val_has_string_in_ieee_float_leaf(inner, item)),
+        (CustomColType::Array(_), JsonValue::String(_)) => true,
+        (CustomColType::Tuple(elems), JsonValue::Array(items)) => items
+            .iter()
+            .enumerate()
+            .any(|(i, item)| {
+                elems
+                    .get(i)
+                    .is_some_and(|t| val_has_string_in_ieee_float_leaf(t, item))
+            }),
+        (CustomColType::Tuple(_), JsonValue::String(_)) => true,
+        (CustomColType::Map(_, vty), JsonValue::Object(map)) => map
+            .values()
+            .any(|v| val_has_string_in_ieee_float_leaf(vty, v)),
+        (CustomColType::Map(_, _), JsonValue::String(_)) => true,
+        (CustomColType::Variant(types), v @ (JsonValue::Array(_) | JsonValue::Object(_))) => {
+            variant_matching_member(types, v)
+                .is_some_and(|member| val_has_string_in_ieee_float_leaf(member, v))
+        }
+        _ => false,
+    }
+}
+
+/// Coerce ONLY `JsonValue::String` values at `Float32`/`Float64` leaves (top-level, inside
+/// `Array`/`Map`/`Tuple`, or inside a `Variant`'s matched container member) under level-2 IEEE
+/// special rules, leaving all other leaves (such as exact `Decimal` strings and `Variant`
+/// `JsonValue::String` members) untouched.
+fn coerce_ieee_float_strings_only(ty: &CustomColType, val: JsonValue) -> JsonValue {
+    match (ty, val) {
+        (_, JsonValue::Null) => JsonValue::Null,
+        (CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner), v) => {
+            coerce_ieee_float_strings_only(inner, v)
+        }
+        (CustomColType::Float32, v @ JsonValue::String(_)) => match coerce_f64_with_specials(&v) {
+            JsonValue::Float(f) => JsonValue::Float((f as f32) as f64),
+            other => other,
+        },
+        (CustomColType::Float64, v @ JsonValue::String(_)) => coerce_f64_with_specials(&v),
+        (CustomColType::Array(inner), JsonValue::Array(items)) => JsonValue::Array(
+            items
+                .into_iter()
+                .map(|item| coerce_ieee_float_strings_only(inner, item))
+                .collect(),
+        ),
+        (CustomColType::Array(inner), v @ JsonValue::String(_)) => {
+            if let JsonValue::String(ref s) = v {
+                let trimmed = s.trim();
+                if trimmed.starts_with('[')
+                    && trimmed.ends_with(']')
+                    && let Ok(JsonValue::Array(items)) = json::parse(trimmed)
+                {
+                    return JsonValue::Array(
+                        items
+                            .into_iter()
+                            .map(|item| coerce_ieee_float_strings_only(inner, item))
+                            .collect(),
+                    );
+                }
+            }
+            v
+        }
+        (CustomColType::Tuple(elems), JsonValue::Array(items)) => JsonValue::Array(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| match elems.get(i) {
+                    Some(t) => coerce_ieee_float_strings_only(t, item),
+                    None => item,
+                })
+                .collect(),
+        ),
+        (CustomColType::Tuple(elems), v @ JsonValue::String(_)) => {
+            if let JsonValue::String(ref s) = v {
+                let trimmed = s.trim();
+                if trimmed.starts_with('[')
+                    && trimmed.ends_with(']')
+                    && let Ok(JsonValue::Array(items)) = json::parse(trimmed)
+                {
+                    return JsonValue::Array(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, item)| match elems.get(i) {
+                                Some(t) => coerce_ieee_float_strings_only(t, item),
+                                None => item,
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            v
+        }
+        (CustomColType::Map(_, vty), JsonValue::Object(map)) => JsonValue::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, coerce_ieee_float_strings_only(vty, v)))
+                .collect(),
+        ),
+        (CustomColType::Map(_, vty), v @ JsonValue::String(_)) => {
+            if let JsonValue::String(ref s) = v {
+                let trimmed = s.trim();
+                if trimmed.starts_with('{')
+                    && trimmed.ends_with('}')
+                    && let Ok(JsonValue::Object(map)) = json::parse(trimmed)
+                {
+                    return JsonValue::Object(
+                        map.into_iter()
+                            .map(|(k, v)| (k, coerce_ieee_float_strings_only(vty, v)))
+                            .collect(),
+                    );
+                }
+            }
+            v
+        }
+        (CustomColType::Variant(types), v @ (JsonValue::Array(_) | JsonValue::Object(_))) => {
+            match variant_matching_member(types, &v) {
+                Some(member) => coerce_ieee_float_strings_only(member, v),
+                None => v,
+            }
+        }
+        (_, other) => other,
+    }
+}
+
+#[inline]
+fn raw_block_may_hold_string_values(raw: &[u8]) -> bool {
+    !matches!(
+        raw.first().copied(),
+        Some(
+            COL_ENC_INT64
+                | COL_ENC_FLOAT64
+                | COL_ENC_BOOL
+                | COL_ENC_U64_SEQ
+                | COL_ENC_INT64_BP128
+                | COL_ENC_U64_SEQ_BP128
+                | COL_ENC_FLOAT64_ALP
+        )
+    )
+}
+
+#[inline]
+fn coerce_segment_read_value(
+    col_type: &CustomColType,
+    raw_val: JsonValue,
+    needs_coerce: bool,
+) -> JsonValue {
+    if needs_coerce {
+        col_type.coerce_value_for_segment_evolution(&raw_val)
+    } else if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+        && contains_ieee_float_col(col_type)
+        && val_has_string_in_ieee_float_leaf(col_type, &raw_val)
+    {
+        // Level-2 read-time coercion of legacy String("NaN"/"Infinity"/"-Infinity") baked into
+        // non-evolved Float32/Float64 columns (including nested Array/Map/Tuple leaves)
+        // by earlier builds or level-1 rewrites/snapshots/inserts.
+        coerce_ieee_float_strings_only(col_type, raw_val)
+    } else {
+        raw_val
+    }
+}
+
+fn coerce_f64_with_specials(val: &JsonValue) -> JsonValue {
+    if let JsonValue::String(s) = val
+        && !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+    {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nan" => return JsonValue::Float(f64::NAN),
+            "inf" | "+inf" | "infinity" | "+infinity" => return JsonValue::Float(f64::INFINITY),
+            "-inf" | "-infinity" => return JsonValue::Float(f64::NEG_INFINITY),
+            _ => {}
+        }
+    }
+    coerce_f64(val)
 }
 
 fn coerce_enum_i8(val: &JsonValue, entries: &[(String, i8)]) -> JsonValue {
@@ -10363,11 +10673,28 @@ struct StoredRow {
 }
 
 impl StoredRow {
-    fn to_json(&self) -> JsonValue {
+    fn non_finite_encode_enabled() -> bool {
+        crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    fn to_json_with_non_finite(&self, encode_non_finite: bool) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("seq".into(), JsonValue::Int(self.write_seq as i64));
-        m.insert("data".into(), JsonValue::Object((*self.data).clone()));
+        let data_val = JsonValue::Object((*self.data).clone());
+        if encode_non_finite {
+            let non_finite = crate::codec::json::collect_non_finite_floats(&data_val);
+            if !non_finite.is_empty() {
+                m.insert("non_finite_floats".into(), JsonValue::Array(non_finite));
+            }
+        }
+        m.insert("data".into(), data_val);
         JsonValue::Object(m)
+    }
+
+    fn to_json(&self) -> JsonValue {
+        self.to_json_with_non_finite(Self::non_finite_encode_enabled())
     }
 
     fn from_json(v: &JsonValue) -> Result<Self> {
@@ -10376,15 +10703,26 @@ impl StoredRow {
             .or_else(|| v.get("write_seq"))
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
-        let data = match v.get("data") {
-            Some(JsonValue::Object(m)) => Arc::new(m.clone()),
+        let mut data_val = match v.get("data") {
+            Some(obj @ JsonValue::Object(_)) => obj.clone(),
             _ => {
                 return Err(DbError::Corruption(
                     "stored custom table row missing object data".into(),
                 ));
             }
         };
-        Ok(Self { write_seq, data })
+        if let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array()) {
+            crate::codec::json::restore_non_finite_floats(&mut data_val, nf);
+        }
+        let JsonValue::Object(m) = data_val else {
+            return Err(DbError::Corruption(
+                "stored custom table row missing object data".into(),
+            ));
+        };
+        Ok(Self {
+            write_seq,
+            data: Arc::new(m),
+        })
     }
 }
 
@@ -10992,6 +11330,10 @@ struct TableManifest {
     next_seg_id: u64,
     flushed_through_seq: u64,
     clean_deduped: bool,
+    /// `true` when `clean_deduped` was established under apply-level-2+ relational coercion
+    /// (or on an empty table). Omitted from JSON when `false` so level-1 / earlier-release
+    /// manifests stay byte-identical and load conservatively as `false`.
+    clean_deduped_level2: bool,
     /// Highest Multi-Raft log index durably applied per `shard_id` to this table (`TRA-63`).
     applied_raft_indices: BTreeMap<u32, u64>,
     /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this table (`TRA-396`).
@@ -11062,6 +11404,9 @@ impl TableManifest {
             JsonValue::Int(self.flushed_through_seq as i64),
         );
         m.insert("clean_deduped".into(), JsonValue::Bool(self.clean_deduped));
+        if self.clean_deduped && self.clean_deduped_level2 {
+            m.insert("clean_deduped_l2".into(), JsonValue::Bool(true));
+        }
         if !self.applied_raft_indices.is_empty() {
             let mut rm = BTreeMap::new();
             for (&sid, &idx) in &self.applied_raft_indices {
@@ -11155,6 +11500,10 @@ impl TableManifest {
             .get("clean_deduped")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let clean_deduped_level2 = clean_deduped
+            && v.get("clean_deduped_l2")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
         let mut applied_raft_indices = BTreeMap::new();
         let mut applied_raft_steps = BTreeMap::new();
         if let Some(obj) = v.get("applied_raft_steps").and_then(|x| x.as_object()) {
@@ -11224,6 +11573,7 @@ impl TableManifest {
             next_seg_id: next_seg_id.max(1),
             flushed_through_seq: flushed_through_seq.max(1),
             clean_deduped,
+            clean_deduped_level2,
             applied_raft_indices,
             applied_raft_steps,
             applied_op_ids,
@@ -11259,6 +11609,7 @@ struct TableState {
     /// flush, so it is set `true` only once such a record is durable.
     catalog_records_flush: bool,
     clean_deduped: bool,
+    clean_deduped_level2: bool,
     applied_raft_indices: BTreeMap<u32, u64>,
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     applied_op_ids: HashMap<String, usize>,
@@ -11303,6 +11654,7 @@ impl TableState {
             .iter()
             .map(|c| (c.name.clone(), c.col_type.clone()))
             .collect();
+        let segments_empty = segments.is_empty();
         let effective_clean = if !schema.engine.has_final_merge_semantics()
             && schema.order_by.is_empty()
         {
@@ -11310,7 +11662,7 @@ impl TableState {
         } else if !memtable.is_empty() {
             false
         } else {
-            clean_deduped || segments.is_empty()
+            clean_deduped || segments_empty
         };
         Self {
             retired_files: Vec::new(),
@@ -11328,6 +11680,7 @@ impl TableState {
             flushed_through_seq: flushed_through_seq.max(1),
             catalog_records_flush: false,
             clean_deduped: effective_clean,
+            clean_deduped_level2: effective_clean && segments_empty,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: HashMap::new(),
@@ -11406,6 +11759,38 @@ impl TableState {
             .or_insert(raft_index);
     }
 
+    fn order_by_has_ieee_float(&self) -> bool {
+        self.schema.order_by.iter().any(|col| {
+            self.col_types
+                .get(col)
+                .is_some_and(order_by_col_may_coerce_ieee_float)
+        })
+    }
+
+    /// `true` when `clean_deduped` is valid under the current thread's apply level.
+    ///
+    /// A table compacted at apply level 1 (or by an earlier release) may retain distinct legacy
+    /// non-finite float string spellings (e.g. `"NaN"` vs `"nan"`, `" Infinity "` vs `"+inf"`) in
+    /// an `ORDER BY` float/container column while setting `clean_deduped = true`. Once apply
+    /// level 2 is active, read-time coercion maps those spellings to the same canonical key, so
+    /// readers must continue running `FINAL` (and must not assume level-2 primary sort order)
+    /// until the table is compacted under level-2 coercion.
+    fn clean_deduped_for_current_level(&self) -> bool {
+        if !self.clean_deduped {
+            return false;
+        }
+        if self.segments.is_empty() {
+            return true;
+        }
+        if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && !self.clean_deduped_level2
+            && self.order_by_has_ieee_float()
+        {
+            return false;
+        }
+        true
+    }
+
     fn manifest_with_raft_step(&self, raft_step: Option<(u32, u64, u32)>) -> TableManifest {
         let mut applied_raft_indices = self.applied_raft_indices.clone();
         let mut applied_raft_steps = self.applied_raft_steps.clone();
@@ -11428,6 +11813,7 @@ impl TableState {
             next_seg_id: self.next_seg_id,
             flushed_through_seq: self.flushed_through_seq,
             clean_deduped: self.clean_deduped,
+            clean_deduped_level2: self.clean_deduped && self.clean_deduped_level2,
             applied_raft_indices,
             applied_raft_steps,
             applied_op_ids: self.applied_op_ids_vec(),
@@ -11659,6 +12045,11 @@ pub struct CustomTableStore {
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
     /// cannot remove rows the other replicas keep. See [`Self::set_multi_raft_member`].
     multi_raft_member: std::sync::atomic::AtomicBool,
+    /// Highest active apply level registered by each Multi-Raft shard attached to this store
+    /// (monotonic per shard). Used by node-local maintenance rewrites (`compact_snapshot`,
+    /// `upgrade_to_tde_key_ring`) running outside a Raft entry so a level-1 shard never persists
+    /// level-2 coercion of evolved columns ahead of its peers.
+    shard_apply_levels: RwLock<BTreeMap<u32, u32>>,
     tables: ct_registry::Registry,
     /// `tables.write_count()` covered by the last object-store publish (`TRA-392`).
     published_writes: AtomicU64,
@@ -12486,6 +12877,7 @@ impl CustomTableStore {
                 mut next_seg_id,
                 manifest_flushed_seq,
                 mut manifest_clean_deduped,
+                mut manifest_clean_deduped_level2,
                 corrupt_segments,
                 mut applied_raft_indices,
                 mut applied_raft_steps,
@@ -12523,11 +12915,13 @@ impl CustomTableStore {
                     segments.push(meta);
                 }
                 manifest_clean_deduped = false;
+                manifest_clean_deduped_level2 = false;
                 let manifest = TableManifest {
                     active_seg_ids: segments.iter().map(|s| s.seg_id).collect(),
                     next_seg_id,
                     flushed_through_seq,
                     clean_deduped: false,
+                    clean_deduped_level2: false,
                     applied_raft_indices: applied_raft_indices.clone(),
                     applied_raft_steps: applied_raft_steps.clone(),
                     applied_op_ids: applied_op_ids_list.clone(),
@@ -12612,6 +13006,8 @@ impl CustomTableStore {
                 wal_frames,
                 wal_bytes,
             );
+            st.clean_deduped_level2 =
+                st.clean_deduped && (st.segments.is_empty() || manifest_clean_deduped_level2);
             st.applied_raft_indices = applied_raft_indices;
             st.applied_raft_steps = applied_raft_steps;
             // Only the catalog value counts: a table flushed by an older binary has a manifest
@@ -12645,6 +13041,7 @@ impl CustomTableStore {
             retired_named_keys: RwLock::new(retired_named_keys),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
+            shard_apply_levels: RwLock::new(BTreeMap::new()),
             catalog_log,
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
@@ -13292,6 +13689,7 @@ impl CustomTableStore {
             retired_named_keys: RwLock::new(HashSet::new()),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
+            shard_apply_levels: RwLock::new(BTreeMap::new()),
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
             corrupt_unavailable_tables: RwLock::new(HashMap::new()),
@@ -13901,6 +14299,7 @@ impl CustomTableStore {
         struct TdeTableSnap {
             version: TdeTableVersion,
             clean_deduped: bool,
+            clean_deduped_level2: bool,
             rows: Vec<StoredRow>,
         }
         struct TdeStagedTable {
@@ -13910,7 +14309,6 @@ impl CustomTableStore {
 
         let start_kr_gen = self.key_ring_gen.load(AtomicOrdering::Acquire);
         let old_kr = self.key_ring_clone();
-
         // Phase 1: Read every existing table under `ddl` (`maintenance.read()`), keeping
         // store-wide `tables.write()` unheld across segment reads.
         let mut ddl = Some(self.tables.ddl()?);
@@ -13926,12 +14324,17 @@ impl CustomTableStore {
             let Some(snap) = slot.snapshot()? else {
                 continue;
             };
-            let rows = read_all_rows_evolved_locked(&snap, true, old_kr.as_ref())?;
+            let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(&snap);
+            let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || read_all_rows_evolved_locked(&snap, true, old_kr.as_ref()),
+            )?;
             snapshots.push((
                 tname.clone(),
                 TdeTableSnap {
                     version: TdeTableVersion::of(&snap),
                     clean_deduped: snap.clean_deduped,
+                    clean_deduped_level2: snap.clean_deduped_level2,
                     rows,
                 },
             ));
@@ -13942,7 +14345,6 @@ impl CustomTableStore {
         }
 
         let ring = enable_master()?;
-
         let run_uid = generate_table_uuid();
         let stage_cleanup = TempDirCleanup::new(
             self.root_dir
@@ -13958,22 +14360,25 @@ impl CustomTableStore {
         let stage_table = |tname: &str,
                            state_base: &TableState,
                            rows: &[StoredRow],
-                           was_clean: bool|
+                           was_clean: bool,
+                           was_clean_l2: bool|
          -> Result<TdeStagedTable> {
             let stage_dir = stage_cleanup.path().join(tname);
             let stage_wal = stage_cleanup.path().join(format!("{tname}.wal"));
             remove_dir_if_exists(&stage_dir)?;
             remove_file_if_exists(&stage_wal)?;
             let mut staged_state = state_base.clone();
-            self.replace_all_data_in_dir_with_keyring(
+            self.replace_all_data_in_dir_with_keyring_cancellable(
                 tname,
                 &stage_dir,
                 false,
                 &mut staged_state,
                 rows,
                 was_clean,
+                was_clean_l2,
                 None,
                 Some(&ring),
+                None,
             )?;
             init_wal_file(&stage_wal)?;
             relocate_table_segments(&mut staged_state, &self.table_dir(tname));
@@ -14004,15 +14409,25 @@ impl CustomTableStore {
             let Some(cur) = slot.snapshot()? else {
                 continue;
             };
-            let (rows, was_clean) = if TdeTableVersion::of(&cur) != snap_info.version {
-                let fresh_rows = read_all_rows_evolved_locked(&cur, true, old_kr.as_ref())?;
-                (fresh_rows, cur.clean_deduped)
+            let (rows, was_clean, was_clean_l2) = if TdeTableVersion::of(&cur) != snap_info.version
+            {
+                let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(&cur);
+                let fresh_rows =
+                    crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                        legacy_coercion,
+                        || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                    )?;
+                (fresh_rows, cur.clean_deduped, cur.clean_deduped_level2)
             } else {
-                (snap_info.rows, snap_info.clean_deduped)
+                (
+                    snap_info.rows,
+                    snap_info.clean_deduped,
+                    snap_info.clean_deduped_level2,
+                )
             };
             let state_base = (*cur).clone();
             drop(cur);
-            let entry = stage_table(&tname, &state_base, &rows, was_clean)?;
+            let entry = stage_table(&tname, &state_base, &rows, was_clean, was_clean_l2)?;
             staged.insert(tname, entry);
         }
         #[cfg(test)]
@@ -14146,11 +14561,19 @@ impl CustomTableStore {
                         let Some(cur) = slot.snapshot()? else {
                             continue;
                         };
-                        let fresh_rows = read_all_rows_evolved_locked(&cur, true, old_kr.as_ref())?;
+                        let legacy_coercion =
+                            self.node_local_legacy_relational_coercion_for_table(&cur);
+                        let fresh_rows =
+                            crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                                legacy_coercion,
+                                || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                            )?;
                         let was_clean = cur.clean_deduped;
+                        let was_clean_l2 = cur.clean_deduped_level2;
                         let state_base = (*cur).clone();
                         drop(cur);
-                        let entry = stage_table(&tname, &state_base, &fresh_rows, was_clean)?;
+                        let entry =
+                            stage_table(&tname, &state_base, &fresh_rows, was_clean, was_clean_l2)?;
                         staged.insert(tname, entry);
                     }
                 }
@@ -15008,7 +15431,14 @@ impl CustomTableStore {
         }
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
-        let coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        let mut coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+            for row in &mut coerced_rows {
+                for v in row.values_mut() {
+                    sanitize_non_finite_floats_to_null(v);
+                }
+            }
+        }
         let mut next_seq = state.next_seq;
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
@@ -15061,6 +15491,7 @@ impl CustomTableStore {
                 }
                 if state.schema.engine.has_final_merge_semantics() || !state.schema.order_by.is_empty() {
                     state.clean_deduped = false;
+                    state.clean_deduped_level2 = false;
                 }
                 state.wal_frames += 1;
                 state.wal_bytes = state.wal_bytes.saturating_add(written_bytes);
@@ -15112,7 +15543,14 @@ impl CustomTableStore {
         let kr = self.key_ring_clone();
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
-        let coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        let mut coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+            for row in &mut coerced_rows {
+                for v in row.values_mut() {
+                    sanitize_non_finite_floats_to_null(v);
+                }
+            }
+        }
         let mut next_seq = state.next_seq;
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
@@ -15135,6 +15573,7 @@ impl CustomTableStore {
         }
         if state.schema.engine.has_final_merge_semantics() || !state.schema.order_by.is_empty() {
             state.clean_deduped = false;
+            state.clean_deduped_level2 = false;
         }
         let memtable_max = self.memtable_max_rows.load(AtomicOrdering::Relaxed).max(1);
         if state.memtable.len() >= memtable_max {
@@ -15878,6 +16317,11 @@ impl CustomTableStore {
             // MergeTree segment is strictly sorted by `schema.order_by`: preserve `clean_deduped`!
             state.clean_deduped && state.memtable.is_empty()
         };
+        let new_clean_deduped_l2 = if state.schema.engine.has_final_merge_semantics() {
+            false
+        } else {
+            state.clean_deduped_level2 && state.memtable.is_empty()
+        };
         let new_flushed_through_seq = if state.memtable.is_empty() {
             state.flushed_through_seq.max(end_seq)
         } else {
@@ -15891,6 +16335,7 @@ impl CustomTableStore {
             next_seg_id: state.next_seg_id,
             flushed_through_seq: new_flushed_through_seq,
             clean_deduped: new_clean_deduped,
+            clean_deduped_level2: new_clean_deduped_l2,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
@@ -15908,6 +16353,7 @@ impl CustomTableStore {
         state.segments.sort_by_key(|s| s.seg_id);
         state.flushed_through_seq = new_flushed_through_seq;
         state.clean_deduped = new_clean_deduped;
+        state.clean_deduped_level2 = new_clean_deduped_l2;
         self.record_flushed_rows_in_catalog(state);
         Ok(seg_id)
     }
@@ -16245,6 +16691,7 @@ impl CustomTableStore {
                 state.segments.iter().map(|s| s.seg_id).collect();
             active_seg_ids.push(seg_id);
             let columnar_clean = state.clean_deduped && state.schema.order_by.is_empty();
+            let columnar_clean_l2 = state.clean_deduped_level2 && state.schema.order_by.is_empty();
             let mut new_manifest = state.manifest_with_raft_step(raft_step);
             new_manifest.active_seg_ids = active_seg_ids;
             new_manifest.next_seg_id = next_seg_id;
@@ -16252,6 +16699,7 @@ impl CustomTableStore {
             new_manifest.clean_deduped = columnar_clean;
             new_manifest.temporal_zm_modes =
                 collect_temporal_zm_modes(state.segments.iter().chain(std::iter::once(&meta)));
+            new_manifest.clean_deduped_level2 = columnar_clean_l2;
             if let Err(err) =
                 write_table_manifest(&table_dir, &state.schema.name, &new_manifest, write_kr.as_ref())
             {
@@ -16267,6 +16715,7 @@ impl CustomTableStore {
             state.next_seq = end_seq;
             state.flushed_through_seq = end_seq;
             state.clean_deduped = columnar_clean;
+            state.clean_deduped_level2 = columnar_clean_l2;
             self.record_flushed_rows_in_catalog(state);
             return Ok(Some(count));
         }
@@ -16560,7 +17009,7 @@ impl CustomTableStore {
 
         let is_final_merge = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         let order_by_set: HashSet<&str> =
             state.schema.order_by.iter().map(|s| s.as_str()).collect();
 
@@ -16897,7 +17346,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
 
         let total_segs = state.segments.len() as u64;
         let mut pruned_segs = 0u64;
@@ -17556,7 +18005,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
 
         let order_col_idx = find_schema_col_index(&state.schema, order_col);
         let order_tkind = order_col_idx.map_or(CtTemporalKind::None, |idx| {
@@ -17857,7 +18306,7 @@ impl CustomTableStore {
         // `seg_ord_col_is_level2_monotonic` (requiring `CanonicalNs` or single-tier non-negative
         // `RawTicks`) plus an adjacent-row boundary tie check on `CanonicalNs` so raw tie-break
         // ordering is never truncated while keeping Q73 sorted-tail tile pruning intact.
-        let sorted_tail_pin_col_idx: Option<Option<usize>> = if state.clean_deduped
+        let sorted_tail_pin_col_idx: Option<Option<usize>> = if state.clean_deduped_for_current_level()
             && !state.schema.order_by.is_empty()
         {
             if state.schema.order_by[0].eq_ignore_ascii_case(&ord_def.name) {
@@ -19873,7 +20322,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
 
         let mut ord_col_indices: Vec<Option<usize>> = Vec::with_capacity(order_by.len());
         let mut ord_temporal_kinds: Vec<CtTemporalKind> = Vec::with_capacity(order_by.len());
@@ -20152,7 +20601,7 @@ impl CustomTableStore {
         type SavedOrdColBlocks = Vec<(u32, Arc<Vec<u8>>)>;
         let mut saved_ord_blocks: HashMap<usize, SavedOrdColBlocks> = HashMap::new();
         let total_cand_segs = candidate_segs.len();
-        let ord0_is_primary_sorted = state.clean_deduped
+        let ord0_is_primary_sorted = state.clean_deduped_for_current_level()
             && !state.schema.order_by.is_empty()
             && state.schema.order_by[0].eq_ignore_ascii_case(&ord0_def.name);
 
@@ -21421,7 +21870,7 @@ impl CustomTableStore {
         check_state_healthy(state)?;
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -21580,7 +22029,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -23404,7 +23853,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -24595,7 +25044,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -24686,7 +25135,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -24807,7 +25256,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -24998,7 +25447,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -25305,7 +25754,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -25410,45 +25859,66 @@ impl CustomTableStore {
                     let dt_legacy = legacy_ct_temporal_apply();
                     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
                     let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
+                    let apply_ctx = crate::cluster::apply_level::capture_apply_context();
                     let hastoken_legacy =
                         crate::cluster::apply_level::hastoken_legacy_for_current_thread();
+                    let legacy_array_temporal =
+                        crate::query::executor::array_temporal_norm_legacy_to_pin();
+                    let qcheck_opt = crate::query::executor::active_query_check_to_pin();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
-                                with_ct_datetime64_legacy(dt_legacy, || {
-                                    crate::cluster::apply_level::with_non_finite_float_legacy(
-                                        nf_legacy,
-                                        || {
-                                            crate::cluster::apply_level::with_inherited_hastoken_legacy(
-                                                hastoken_legacy,
-                                                || {
-                                                    with_ct_worker_cap_pin(cap_pin, || {
-                                                        crate::cluster::apply_level::with_forwarded_apply_level(
-                                                            fwd_level,
-                                                            || -> Result<Vec<usize>> {
-                                                                let mut b_file = seg.open_reader()?;
-                                                                let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
-                                                                    HashMap::new();
-                                                                filter_segment_surviving_rows_plan(
-                                                                    &mut b_file,
-                                                                    seg,
-                                                                    schema_ref,
-                                                                    b_preds,
-                                                                    b_plan_ref,
-                                                                    &empty_keep,
-                                                                    &mut b_cache,
-                                                                    None,
-                                                                    None,
-                                                                    kr_ref,
-                                                                    bc_ref,
-                                                                )
-                                                            },
-                                                        )
-                                                    })
-                                                },
-                                            )
-                                        },
+                                let run_b = || -> Result<Vec<usize>> {
+                                    let mut b_file = seg.open_reader()?;
+                                    let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+                                    filter_segment_surviving_rows_plan(
+                                        &mut b_file,
+                                        seg,
+                                        schema_ref,
+                                        b_preds,
+                                        b_plan_ref,
+                                        &empty_keep,
+                                        &mut b_cache,
+                                        None,
+                                        None,
+                                        kr_ref,
+                                        bc_ref,
                                     )
+                                };
+                                let run_qcheck = || match qcheck_opt.as_ref() {
+                                    Some(qc) => crate::query::executor::with_pinned_active_query_check(
+                                        qc, run_b,
+                                    ),
+                                    None => run_b(),
+                                };
+                                let run_arr = || {
+                                    if legacy_array_temporal {
+                                        crate::query::executor::with_pinned_array_temporal_norm_legacy(
+                                            run_qcheck,
+                                        )
+                                    } else {
+                                        run_qcheck()
+                                    }
+                                };
+                                crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                                    with_ct_datetime64_legacy(dt_legacy, || {
+                                        crate::cluster::apply_level::with_non_finite_float_legacy(
+                                            nf_legacy,
+                                            || {
+                                                crate::cluster::apply_level::with_inherited_hastoken_legacy(
+                                                    hastoken_legacy,
+                                                    || {
+                                                        with_ct_worker_cap_pin(cap_pin, || {
+                                                            crate::cluster::apply_level::with_forwarded_apply_level(
+                                                                fwd_level,
+                                                                run_arr,
+                                                            )
+                                                        })
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    })
                                 })
                             });
                             let a_out = (|| -> Result<Vec<usize>> {
@@ -25958,7 +26428,7 @@ impl CustomTableStore {
         if !state.memtable.is_empty() {
             return Ok(None);
         }
-        if state.schema.engine.has_final_merge_semantics() && !state.clean_deduped {
+        if state.schema.engine.has_final_merge_semantics() && !state.clean_deduped_for_current_level() {
             return Ok(None);
         }
         let Some(col_idx) = find_schema_col_index(&state.schema, col_name) else {
@@ -26072,7 +26542,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(None);
         }
@@ -26579,7 +27049,7 @@ impl CustomTableStore {
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         if need_lww {
             return Ok(false);
         }
@@ -29293,14 +29763,19 @@ impl CustomTableStore {
                         let new_id = next_seg_id;
                         next_seg_id = next_seg_id.saturating_add(1);
                         let new_path = ctseg_path_in(&table_dir, new_id);
-                        let meta = match write_ctseg_file_with_profile(
-                            &new_path,
-                            new_id,
-                            &state.schema,
-                            &out_rows,
-                            next_seq,
-                            kr.as_ref(),
-                            self.compression_profile(),
+                        let meta = match crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                            self.node_local_legacy_relational_coercion_for_table(state),
+                            || {
+                                write_ctseg_file_with_profile(
+                                    &new_path,
+                                    new_id,
+                                    &state.schema,
+                                    &out_rows,
+                                    next_seq,
+                                    kr.as_ref(),
+                                    self.compression_profile(),
+                                )
+                            },
                         ) {
                             Ok(m) => m,
                             Err(err) => {
@@ -29330,6 +29805,7 @@ impl CustomTableStore {
                 new_manifest.flushed_through_seq = next_seq;
                 new_manifest.clean_deduped = upd_clean;
                 new_manifest.temporal_zm_modes = collect_temporal_zm_modes(new_segments.iter());
+                new_manifest.clean_deduped_level2 = upd_clean;
                 if let Err(err) =
                     write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
                 {
@@ -29347,6 +29823,7 @@ impl CustomTableStore {
                 state.next_seq = next_seq;
                 state.flushed_through_seq = next_seq;
                 state.clean_deduped = upd_clean;
+                state.clean_deduped_level2 = upd_clean;
                 self.block_cache.invalidate_table(table);
                 state.retired_files.extend(old_paths_to_remove);
                 updated_count
@@ -29483,11 +29960,13 @@ impl CustomTableStore {
         };
 
         let keep_clean = state.clean_deduped || surviving.is_empty();
-        self.replace_all_data_locked_with_raft_step(
+        let keep_clean_l2 = state.clean_deduped_level2 || surviving.is_empty();
+        self.replace_all_data_locked_with_raft_step_and_l2(
             table,
             state,
             &surviving,
             keep_clean,
+            keep_clean_l2,
             raft_step,
         )?;
         if surviving.is_empty() {
@@ -29710,6 +30189,7 @@ impl CustomTableStore {
                 schema, Vec::new(), Vec::new(), 1, state.next_seq,
                 state.flushed_through_seq, state.clean_deduped, 0, WAL_HEADER_LEN as u64,
             );
+            st.clean_deduped_level2 = state.clean_deduped_level2;
             st.applied_raft_indices = state.applied_raft_indices.clone();
             st.applied_raft_steps = state.applied_raft_steps.clone();
             let rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
@@ -29721,6 +30201,7 @@ impl CustomTableStore {
                     &mut st,
                     &rows,
                     state.clean_deduped,
+                    state.clean_deduped_level2,
                     None,
                 )
                 .and_then(|()| sync_dir_entries(&self.root_dir))
@@ -29956,6 +30437,7 @@ impl CustomTableStore {
         state.segments.clear();
         state.flushed_through_seq = state.next_seq;
         state.clean_deduped = true;
+        state.clean_deduped_level2 = true;
         state.wal_frames = 0;
         state.wal_bytes = WAL_HEADER_LEN as u64;
 
@@ -30005,6 +30487,113 @@ impl CustomTableStore {
     pub fn is_multi_raft_member(&self) -> bool {
         self.multi_raft_member
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Record the active apply level of a Multi-Raft shard hosted on this store (monotonic per
+    /// shard). Called by `ShardRaftGroup` on open, level adoption, and snapshot install.
+    pub fn set_shard_apply_level(&self, shard_id: u32, level: u32) {
+        if let Ok(mut levels) = self.shard_apply_levels.write() {
+            levels
+                .entry(shard_id)
+                .and_modify(|cur| *cur = (*cur).max(level))
+                .or_insert(level);
+        }
+    }
+
+    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        if let Ok(levels) = self.shard_apply_levels.read()
+            && let Some(&lvl) = levels.get(&shard_id)
+        {
+            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+        }
+        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+            return false;
+        }
+        if let Some(state_path) = multi_raft_dir.map(|p| {
+            p.join(format!("shard_{shard_id}"))
+                .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
+        }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
+        {
+            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+        }
+        true
+    }
+
+    /// Returns `true` when a node-local maintenance rewrite (`flush_state_locked`,
+    /// `compact_table_inner`, `replace_all_data_in_dir_locked`, `upgrade_to_tde_key_ring`) on
+    /// `state` must use level-1 legacy coercion and encodings.
+    ///
+    /// When `state` records owning Multi-Raft shard(s) in `applied_raft_indices` /
+    /// `applied_raft_steps`, checks ONLY those shard(s) so a level-1 sibling shard hosted on the
+    /// same store never downgrades a level-2 shard's flush, compaction, or TDE rewrite.
+    fn node_local_legacy_relational_coercion_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| self.shard_apply_level_is_legacy(sid));
+        }
+        if state
+            .memtable
+            .iter()
+            .any(|r| r.data.values().any(json_value_has_non_finite_float))
+        {
+            return false;
+        }
+        self.node_local_legacy_relational_coercion_store_wide()
+    }
+
+    fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
+        if let Ok(levels) = self.shard_apply_levels.read()
+            && !levels.is_empty()
+        {
+            return levels
+                .values()
+                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+        }
+        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+            return false;
+        }
+        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
+            return true;
+        };
+        let Ok(entries) = fs::read_dir(&mr_dir) else {
+            return true;
+        };
+        let mut saw_shard = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("shard_") {
+                continue;
+            }
+            saw_shard = true;
+            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                Ok(Some(lvl))
+                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
+                _ => return true,
+            }
+        }
+        !saw_shard
     }
 
     /// Compact `table` with explicit TTL and delete-row options.
@@ -30222,6 +30811,8 @@ impl CustomTableStore {
                         && state.schema.dropped_col_ids.is_empty())
                 {
                     state.clean_deduped = true;
+                    state.clean_deduped_level2 = state.segments.is_empty()
+                        || !self.node_local_legacy_relational_coercion_for_table(state);
                     return Ok(CustomTableCompactionReport {
                         ttl_skipped,
                         ..CustomTableCompactionReport::unchanged(table_name, rows_before)
@@ -30238,6 +30829,8 @@ impl CustomTableStore {
                     && state.schema.dropped_col_ids.is_empty()
                 {
                     state.clean_deduped = true;
+                    state.clean_deduped_level2 = state.segments.is_empty()
+                        || !self.node_local_legacy_relational_coercion_for_table(state);
                     return Ok(CustomTableCompactionReport {
                         ttl_skipped,
                         ..CustomTableCompactionReport::unchanged(table_name, rows_before)
@@ -30298,13 +30891,19 @@ impl CustomTableStore {
         validate_table_read_access(state, required_compact_cols.as_ref(), kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
         check_shutdown()?;
-        let all_rows = read_all_rows_evolved_projected_locked_cancellable(
-            state,
-            required_compact_cols.as_ref(),
-            true,
-            true,
-            kr.as_ref(),
-            shutdown_cancel,
+        let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+            legacy_coercion,
+            || {
+                read_all_rows_evolved_projected_locked_cancellable(
+                    state,
+                    required_compact_cols.as_ref(),
+                    true,
+                    true,
+                    kr.as_ref(),
+                    shutdown_cancel,
+                )
+            },
         )?;
         check_shutdown()?;
         let rows_read = all_rows.len();
@@ -30316,12 +30915,17 @@ impl CustomTableStore {
         };
         let (mut compacted, engine_dropped, mut delete_rows_kept) =
             if state.schema.engine.has_final_merge_semantics() {
-                resolve_engine_final_for_compaction_cancellable(
-                    &all_rows,
-                    &state.schema,
-                    &state.col_types,
-                    opts.keep_delete_rows,
-                    shutdown_cancel,
+                crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                    legacy_coercion,
+                    || {
+                        resolve_engine_final_for_compaction_cancellable(
+                            &all_rows,
+                            &state.schema,
+                            &state.col_types,
+                            opts.keep_delete_rows,
+                            shutdown_cancel,
+                        )
+                    },
                 )?
             } else {
                 (all_rows, 0, 0)
@@ -30366,11 +30970,14 @@ impl CustomTableStore {
 
         // Kept delete rows must still be resolved by `FINAL` reads, so the output is marked
         // deduplicated only when it holds none (`clean_deduped` lets readers skip resolution).
-        self.replace_all_data_locked_with_raft_step_cancellable(
+        let mark_clean = delete_rows_kept == 0;
+        let mark_clean_l2 = mark_clean && !legacy_coercion;
+        self.replace_all_data_locked_with_raft_step_and_l2_cancellable(
             table,
             state,
             &compacted,
-            delete_rows_kept == 0,
+            mark_clean,
+            mark_clean_l2,
             raft_step,
             shutdown_cancel,
         )?;
@@ -30881,6 +31488,8 @@ impl CustomTableStore {
                         && !needs_seg_id_or_idx
                     {
                         state.clean_deduped = true;
+                        state.clean_deduped_level2 =
+                            !self.node_local_legacy_relational_coercion_for_table(state);
                         return Ok(true);
                     }
                 } else {
@@ -31685,31 +32294,44 @@ impl CustomTableStore {
             Ok(Some((entry, comp, col_pgm)))
         };
 
-        let merged_cols: Vec<(CtsegColEntry, Vec<u8>, Option<CtsegPgmIndex>)> =
-            if cols_slice.len() >= 2 {
-                let cap_workers = if total_rows >= 2_000_000 { 4 } else { cols_slice.len() };
-                let workers = ct_worker_count().min(cols_slice.len()).min(cap_workers);
-                let results = run_scoped_map(workers, cols_slice.len(), |idx| {
-                    merge_one_col(&cols_slice[idx])
-                });
-                let mut out = Vec::with_capacity(cols_slice.len());
-                for item in results {
-                    let Some(triple) = item? else {
-                        return Ok(false);
-                    };
-                    out.push(triple);
-                }
-                out
-            } else {
-                let mut out = Vec::with_capacity(cols_slice.len());
-                for col in cols_slice {
-                    let Some(triple) = merge_one_col(col)? else {
-                        return Ok(false);
-                    };
-                    out.push(triple);
-                }
-                out
-            };
+        let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let merged_cols: Option<Vec<MergedColOut>> =
+            crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || -> Result<Option<Vec<MergedColOut>>> {
+                    if cols_slice.len() >= 2 {
+                        let cap_workers = if total_rows >= 2_000_000 {
+                            4
+                        } else {
+                            cols_slice.len()
+                        };
+                        let workers = ct_worker_count().min(cols_slice.len()).min(cap_workers);
+                        let results = run_scoped_map(workers, cols_slice.len(), |idx| {
+                            merge_one_col(&cols_slice[idx])
+                        });
+                        let mut out = Vec::with_capacity(cols_slice.len());
+                        for item in results {
+                            let Some(triple) = item? else {
+                                return Ok(None);
+                            };
+                            out.push(triple);
+                        }
+                        Ok(Some(out))
+                    } else {
+                        let mut out = Vec::with_capacity(cols_slice.len());
+                        for col in cols_slice {
+                            let Some(triple) = merge_one_col(col)? else {
+                                return Ok(None);
+                            };
+                            out.push(triple);
+                        }
+                        Ok(Some(out))
+                    }
+                },
+            )?;
+        let Some(merged_cols) = merged_cols else {
+            return Ok(false);
+        };
 
         check_shutdown()?;
         let table_dir = self.table_dir(table);
@@ -31755,11 +32377,13 @@ impl CustomTableStore {
             return Err(err);
         }
 
+        let clean_l2 = all_order_keys_sorted && !legacy_coercion;
         let new_manifest = TableManifest {
             active_seg_ids: vec![seg_id],
             next_seg_id,
             flushed_through_seq: next_write_seq,
             clean_deduped: all_order_keys_sorted,
+            clean_deduped_level2: clean_l2,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
@@ -31777,6 +32401,7 @@ impl CustomTableStore {
         state.next_seq = next_write_seq;
         state.flushed_through_seq = next_write_seq;
         state.clean_deduped = all_order_keys_sorted;
+        state.clean_deduped_level2 = clean_l2;
         if state.defer_wal_reset {
             state.wal_reset_pending = true;
         } else {
@@ -32549,7 +33174,12 @@ impl CustomTableStore {
         let kr = self.key_ring_clone();
         for name in names {
             let st = &guard[name];
-            let all_rows = read_all_rows_evolved_locked(st, true, kr.as_ref())?;
+            // Keep the unversioned state-object encoding identical to earlier builds (legacy
+            // segment-evolution coercion and no `non_finite_floats` side list).
+            let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                true,
+                || read_all_rows_evolved_locked(st, true, kr.as_ref()),
+            )?;
             let mut obj = BTreeMap::new();
             obj.insert("schema".into(), st.schema.to_json());
             obj.insert("next_seq".into(), JsonValue::Int(st.next_seq as i64));
@@ -32566,7 +33196,12 @@ impl CustomTableStore {
             }
             obj.insert(
                 "rows".into(),
-                JsonValue::Array(all_rows.iter().map(|r| r.to_json()).collect()),
+                JsonValue::Array(
+                    all_rows
+                        .iter()
+                        .map(|r| r.to_json_with_non_finite(false))
+                        .collect(),
+                ),
             );
             entries.push(JsonValue::Object(obj));
         }
@@ -32872,7 +33507,12 @@ impl CustomTableStore {
     where
         F: FnMut(String) -> Result<()>,
     {
-        self.stream_snapshot_chunks_with_internal_floats(target_chunk_bytes, true, emit)
+        self.stream_snapshot_chunks_at_level_with_internal_floats(
+            target_chunk_bytes,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
+            true,
+            emit,
+        )
     }
 
     /// [`Self::stream_snapshot_chunks`], choosing whether non-finite floats use lossless internal
@@ -32881,11 +33521,55 @@ impl CustomTableStore {
         &self,
         target_chunk_bytes: usize,
         use_internal_floats: bool,
+        emit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String) -> Result<()>,
+    {
+        self.stream_snapshot_chunks_at_level_with_internal_floats(
+            target_chunk_bytes,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
+            use_internal_floats,
+            emit,
+        )
+    }
+
+    /// Stream custom-table snapshot chunks using the row encoding and segment-evolution coercion
+    /// rules of `snapshot_apply_level`. Below `LEVEL_RELATIONAL_TYPE_COERCION`, evolved segments
+    /// are coerced under level-1 rules and rows omit the `non_finite_floats` side list so
+    /// level-1 snapshots match earlier builds identically.
+    pub fn stream_snapshot_chunks_at_level<F>(
+        &self,
+        target_chunk_bytes: usize,
+        snapshot_apply_level: u32,
+        emit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String) -> Result<()>,
+    {
+        let use_internal_floats =
+            snapshot_apply_level >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+        self.stream_snapshot_chunks_at_level_with_internal_floats(
+            target_chunk_bytes,
+            snapshot_apply_level,
+            use_internal_floats,
+            emit,
+        )
+    }
+
+    pub fn stream_snapshot_chunks_at_level_with_internal_floats<F>(
+        &self,
+        target_chunk_bytes: usize,
+        snapshot_apply_level: u32,
+        use_internal_floats: bool,
         mut emit: F,
     ) -> Result<()>
     where
         F: FnMut(String) -> Result<()>,
     {
+        let encode_non_finite =
+            snapshot_apply_level >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+        let legacy_coercion = !encode_non_finite;
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && !unavail.is_empty()
         {
@@ -33021,7 +33705,7 @@ impl CustomTableStore {
             let mut cur_count = 0usize;
 
             let mut push_row = |row: &StoredRow| -> Result<()> {
-                let row_json = row.to_json();
+                let row_json = row.to_json_with_non_finite(encode_non_finite);
                 let row_str = if use_internal_floats {
                     row_json.to_internal_string()
                 } else {
@@ -33050,7 +33734,10 @@ impl CustomTableStore {
 
             for seg in &st.segments {
                 let seg_rows =
-                    read_segment_rows_evolved(seg, &st.schema, None, true, kr.as_ref())?;
+                    crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                        legacy_coercion,
+                        || read_segment_rows_evolved(seg, &st.schema, None, true, kr.as_ref()),
+                    )?;
                 self.check_snapshot_export_pin(&st, name, cancel_generation)?;
                 for r in &seg_rows {
                     push_row(r)?;
@@ -33058,7 +33745,10 @@ impl CustomTableStore {
                 drop(seg_rows);
             }
             for mr in &st.memtable {
-                let r = materialize_memtable_row(mr, &st.schema, None);
+                let r = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                    legacy_coercion,
+                    || materialize_memtable_row(mr, &st.schema, None),
+                );
                 push_row(&r)?;
             }
             if cur_count > 0 {
@@ -33390,6 +34080,7 @@ impl CustomTableStore {
                 next_seg_id,
                 flushed_through_seq: next_seq,
                 clean_deduped: clean_snap,
+                clean_deduped_level2: clean_snap,
                 applied_raft_indices: state.applied_raft_indices.clone(),
                 applied_raft_steps: state.applied_raft_steps.clone(),
                 applied_op_ids: state.applied_op_ids_vec(),
@@ -33408,6 +34099,7 @@ impl CustomTableStore {
             state.next_seq = next_seq;
             state.flushed_through_seq = next_seq;
             state.clean_deduped = clean_snap;
+            state.clean_deduped_level2 = clean_snap;
             self.block_cache.clear();
         }
         Ok(id_remap)
@@ -33487,106 +34179,122 @@ impl CustomTableStore {
         let mut new_metas = Vec::new();
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
+        let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
-        if let Some(ref spec) = part_spec {
-            let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
-            let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
-            for row in &state.memtable {
-                let b = spec.bucket_for_json(row.data.get(pcol_name).unwrap_or(&JsonValue::Null));
-                buckets.entry(b).or_default().push(row.clone());
-            }
-            let num_buckets = buckets.len();
-            for (b_idx, (_, mut b_rows)) in buckets.into_iter().enumerate() {
-                if !state.schema.order_by.is_empty()
-                    && !state.schema.engine.has_final_merge_semantics()
-                {
-                    sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
-                }
-                let b_total = b_rows.len();
-                let mut offset = 0usize;
-                while offset < b_total {
-                    let end =
-                        next_ctseg_chunk_end(&b_rows, offset, chunk_size, MAX_CTSEG_RAW_BYTES);
-                    let slice = &b_rows[offset..end];
-                    let chunk_next_seq = if b_idx + 1 == num_buckets && end == b_total {
-                        state.next_seq
-                    } else {
-                        slice
-                            .iter()
-                            .map(|r| r.write_seq)
-                            .max()
-                            .unwrap_or(0)
-                            .saturating_add(1)
-                    };
-                    let seg_id = next_seg_id;
-                    next_seg_id = next_seg_id.saturating_add(1);
-                    let seg_path = ctseg_path_in(&table_dir, seg_id);
-                    let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                        &seg_path,
-                        seg_id,
-                        &state.schema,
-                        slice,
-                        chunk_next_seq,
-                        kr.as_ref(),
-                        self.compression_profile(),
-                        &retired_keys,
-                    ) {
-                        Ok(m) => m,
-                        Err(err) => {
-                            for p in &written_paths {
-                                remove_ctseg_and_sidecars(p);
-                            }
-                            return Err(err);
-                        }
-                    };
-                    written_paths.push(seg_path);
-                    new_metas.push(meta);
-                    offset = end;
-                }
-            }
-        } else {
-            let total = state.memtable.len();
-            let mut offset = 0usize;
-            while offset < total {
-                let end =
-                    next_ctseg_chunk_end(&state.memtable, offset, chunk_size, MAX_CTSEG_RAW_BYTES);
-                let slice = &state.memtable[offset..end];
-                let chunk_next_seq = if end == total {
-                    state.next_seq
-                } else {
-                    slice
-                        .iter()
-                        .map(|r| r.write_seq)
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                };
-                let seg_id = next_seg_id;
-                next_seg_id = next_seg_id.saturating_add(1);
-                let seg_path = ctseg_path_in(&table_dir, seg_id);
-                let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                    &seg_path,
-                    seg_id,
-                    &state.schema,
-                    slice,
-                    chunk_next_seq,
-                    kr.as_ref(),
-                    self.compression_profile(),
-                    &retired_keys,
-                ) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        for p in &written_paths {
-                            remove_ctseg_and_sidecars(p);
-                        }
-                        return Err(err);
+        crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+            legacy_coercion,
+            || -> Result<()> {
+                if let Some(ref spec) = part_spec {
+                    let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
+                    let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
+                    for row in &state.memtable {
+                        let b = spec
+                            .bucket_for_json(row.data.get(pcol_name).unwrap_or(&JsonValue::Null));
+                        buckets.entry(b).or_default().push(row.clone());
                     }
-                };
-                written_paths.push(seg_path);
-                new_metas.push(meta);
-                offset = end;
-            }
-        }
+                    let num_buckets = buckets.len();
+                    for (b_idx, (_, mut b_rows)) in buckets.into_iter().enumerate() {
+                        if !state.schema.order_by.is_empty()
+                            && !state.schema.engine.has_final_merge_semantics()
+                        {
+                            sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
+                        }
+                        let b_total = b_rows.len();
+                        let mut offset = 0usize;
+                        while offset < b_total {
+                            let end = next_ctseg_chunk_end(
+                                &b_rows,
+                                offset,
+                                chunk_size,
+                                MAX_CTSEG_RAW_BYTES,
+                            );
+                            let slice = &b_rows[offset..end];
+                            let chunk_next_seq = if b_idx + 1 == num_buckets && end == b_total {
+                                state.next_seq
+                            } else {
+                                slice
+                                    .iter()
+                                    .map(|r| r.write_seq)
+                                    .max()
+                                    .unwrap_or(0)
+                                    .saturating_add(1)
+                            };
+                            let seg_id = next_seg_id;
+                            next_seg_id = next_seg_id.saturating_add(1);
+                            let seg_path = ctseg_path_in(&table_dir, seg_id);
+                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                &seg_path,
+                                seg_id,
+                                &state.schema,
+                                slice,
+                                chunk_next_seq,
+                                kr.as_ref(),
+                                self.compression_profile(),
+                                &retired_keys,
+                            ) {
+                                Ok(m) => m,
+                                Err(err) => {
+                                    for p in &written_paths {
+                                        remove_ctseg_and_sidecars(p);
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                            written_paths.push(seg_path);
+                            new_metas.push(meta);
+                            offset = end;
+                        }
+                    }
+                } else {
+                    let total = state.memtable.len();
+                    let mut offset = 0usize;
+                    while offset < total {
+                        let end = next_ctseg_chunk_end(
+                            &state.memtable,
+                            offset,
+                            chunk_size,
+                            MAX_CTSEG_RAW_BYTES,
+                        );
+                        let slice = &state.memtable[offset..end];
+                        let chunk_next_seq = if end == total {
+                            state.next_seq
+                        } else {
+                            slice
+                                .iter()
+                                .map(|r| r.write_seq)
+                                .max()
+                                .unwrap_or(0)
+                                .saturating_add(1)
+                        };
+                        let seg_id = next_seg_id;
+                        next_seg_id = next_seg_id.saturating_add(1);
+                        let seg_path = ctseg_path_in(&table_dir, seg_id);
+                        let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                            &seg_path,
+                            seg_id,
+                            &state.schema,
+                            slice,
+                            chunk_next_seq,
+                            kr.as_ref(),
+                            self.compression_profile(),
+                            &retired_keys,
+                        ) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                for p in &written_paths {
+                                    remove_ctseg_and_sidecars(p);
+                                }
+                                return Err(err);
+                            }
+                        };
+                        written_paths.push(seg_path);
+                        new_metas.push(meta);
+                        offset = end;
+                    }
+                }
+                Ok(())
+            },
+        )?;
 
         // Persist manifest BEFORE mutating in-memory `segments` / `flushed_through_seq` / `memtable`.
         let flush_clean =
@@ -33601,6 +34309,7 @@ impl CustomTableStore {
             next_seg_id,
             flushed_through_seq: state.next_seq,
             clean_deduped: flush_clean,
+            clean_deduped_level2: flush_clean,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
@@ -33621,6 +34330,7 @@ impl CustomTableStore {
         state.next_seg_id = next_seg_id;
         state.flushed_through_seq = state.next_seq;
         state.clean_deduped = flush_clean;
+        state.clean_deduped_level2 = flush_clean;
         state.memtable.clear();
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
@@ -33722,6 +34432,25 @@ impl CustomTableStore {
     /// Atomically replace all segments + memtable of `table` with `rows` in a
     /// single new `.ctseg` (or 0 segments if `rows` is empty), update manifest,
     /// remove old `.ctseg` files, and reset `.wal`.
+    fn replace_all_data_locked_with_l2(
+        &self,
+        table: &str,
+        state: &mut TableState,
+        rows: &[StoredRow],
+        mark_clean_deduped: bool,
+        mark_clean_deduped_level2: bool,
+    ) -> Result<()> {
+        self.replace_all_data_locked_with_raft_step_and_l2_cancellable(
+            table,
+            state,
+            rows,
+            mark_clean_deduped,
+            mark_clean_deduped_level2,
+            None,
+            None,
+        )
+    }
+
     fn replace_all_data_locked_with_raft_step(
         &self,
         table: &str,
@@ -33730,22 +34459,24 @@ impl CustomTableStore {
         mark_clean_deduped: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
-        self.replace_all_data_locked_with_raft_step_cancellable(
+        self.replace_all_data_locked_with_raft_step_and_l2_cancellable(
             table,
             state,
             rows,
             mark_clean_deduped,
+            false,
             raft_step,
             None,
         )
     }
 
-    fn replace_all_data_locked_with_raft_step_cancellable(
+    fn replace_all_data_locked_with_raft_step_and_l2_cancellable(
         &self,
         table: &str,
         state: &mut TableState,
         rows: &[StoredRow],
         mark_clean_deduped: bool,
+        mark_clean_deduped_level2: bool,
         raft_step: Option<(u32, u64, u32)>,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
@@ -33757,6 +34488,7 @@ impl CustomTableStore {
             state,
             rows,
             mark_clean_deduped,
+            mark_clean_deduped_level2,
             raft_step,
             shutdown_cancel,
         )
@@ -33775,6 +34507,7 @@ impl CustomTableStore {
         state: &mut TableState,
         rows: &[StoredRow],
         mark_clean_deduped: bool,
+        mark_clean_deduped_level2: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
         self.replace_all_data_in_dir_locked_cancellable(
@@ -33784,6 +34517,7 @@ impl CustomTableStore {
             state,
             rows,
             mark_clean_deduped,
+            mark_clean_deduped_level2,
             raft_step,
             None,
         )
@@ -33798,7 +34532,37 @@ impl CustomTableStore {
         state: &mut TableState,
         rows: &[StoredRow],
         mark_clean_deduped: bool,
+        mark_clean_deduped_level2: bool,
         raft_step: Option<(u32, u64, u32)>,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let kr = self.key_ring_clone();
+        self.replace_all_data_in_dir_with_keyring_cancellable(
+            table,
+            table_dir,
+            reset_wal_and_snap,
+            state,
+            rows,
+            mark_clean_deduped,
+            mark_clean_deduped_level2,
+            raft_step,
+            kr.as_ref(),
+            shutdown_cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_all_data_in_dir_with_keyring_cancellable(
+        &self,
+        table: &str,
+        table_dir: &Path,
+        reset_wal_and_snap: bool,
+        state: &mut TableState,
+        rows: &[StoredRow],
+        mark_clean_deduped: bool,
+        mark_clean_deduped_level2: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        kr: Option<&KeyRing>,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         let check_shutdown = |written: &[PathBuf]| -> Result<()> {
@@ -33816,31 +34580,6 @@ impl CustomTableStore {
             Ok(())
         };
         check_shutdown(&[])?;
-        let kr = self.key_ring_clone();
-        self.replace_all_data_in_dir_with_keyring(
-            table,
-            table_dir,
-            reset_wal_and_snap,
-            state,
-            rows,
-            mark_clean_deduped,
-            raft_step,
-            kr.as_ref(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn replace_all_data_in_dir_with_keyring(
-        &self,
-        table: &str,
-        table_dir: &Path,
-        reset_wal_and_snap: bool,
-        state: &mut TableState,
-        rows: &[StoredRow],
-        mark_clean_deduped: bool,
-        raft_step: Option<(u32, u64, u32)>,
-        kr: Option<&KeyRing>,
-    ) -> Result<()> {
         let retired_keys = if crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
         ) {
@@ -33859,105 +34598,124 @@ impl CustomTableStore {
         let mut next_seg_id = state.next_seg_id;
         let mut written_paths: Vec<PathBuf> = Vec::new();
         if !rows.is_empty() {
+            let legacy_coercion = if state.applied_raft_indices.is_empty()
+                && state.applied_raft_steps.is_empty()
+                && rows
+                    .iter()
+                    .any(|r| r.data.values().any(json_value_has_non_finite_float))
+                && !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            {
+                false
+            } else {
+                self.node_local_legacy_relational_coercion_for_table(state)
+            };
             let chunk_raw_budget = if mark_clean_deduped {
                 COMPACT_CTSEG_MAX_RAW_BYTES
             } else {
                 MAX_CTSEG_RAW_BYTES
             };
-            if let Some(spec) = parse_time_partition_spec(&state.schema) {
-                let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
-                let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
-                for (ridx, row) in rows.iter().enumerate() {
-                    if (ridx & 1023) == 0 {
-                        check_shutdown(&written_paths)?;
-                    }
-                    let b =
-                        spec.bucket_for_json(row.data.get(pcol_name).unwrap_or(&JsonValue::Null));
-                    buckets.entry(b).or_default().push(row.clone());
-                }
-                for (_, mut b_rows) in buckets {
-                    check_shutdown(&written_paths)?;
-                    if !state.schema.order_by.is_empty()
-                        && !state.schema.engine.has_final_merge_semantics()
-                        && let Err(err) = sort_stored_rows_by_order_by_cancellable(
-                            &mut b_rows,
-                            &state.schema,
-                            shutdown_cancel,
-                        )
-                    {
-                        for p in &written_paths {
-                            remove_ctseg_and_sidecars(p);
+            crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || -> Result<()> {
+                    if let Some(spec) = parse_time_partition_spec(&state.schema) {
+                        let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
+                        let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
+                        for (ridx, row) in rows.iter().enumerate() {
+                            if (ridx & 1023) == 0 {
+                                check_shutdown(&written_paths)?;
+                            }
+                            let b = spec.bucket_for_json(
+                                row.data.get(pcol_name).unwrap_or(&JsonValue::Null),
+                            );
+                            buckets.entry(b).or_default().push(row.clone());
                         }
-                        return Err(err);
-                    }
-                    let mut offset = 0usize;
-                    while offset < b_rows.len() {
-                        check_shutdown(&written_paths)?;
-                        let end = next_ctseg_chunk_end(
-                            &b_rows,
-                            offset,
-                            b_rows.len(),
-                            chunk_raw_budget,
-                        );
-                        let slice = &b_rows[offset..end];
-                        let seg_id = next_seg_id;
-                        next_seg_id = next_seg_id.saturating_add(1);
-                        let seg_path = ctseg_path_in(&table_dir, seg_id);
-                        let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                            &seg_path,
-                            seg_id,
-                            &state.schema,
-                            slice,
-                            state.next_seq,
-                            kr,
-                            self.compression_profile(),
-                            &retired_keys,
-                        ) {
-                            Ok(m) => m,
-                            Err(err) => {
+                        for (_, mut b_rows) in buckets {
+                            check_shutdown(&written_paths)?;
+                            if !state.schema.order_by.is_empty()
+                                && !state.schema.engine.has_final_merge_semantics()
+                                && let Err(err) = sort_stored_rows_by_order_by_cancellable(
+                                    &mut b_rows,
+                                    &state.schema,
+                                    shutdown_cancel,
+                                )
+                            {
                                 for p in &written_paths {
                                     remove_ctseg_and_sidecars(p);
                                 }
                                 return Err(err);
                             }
-                        };
-                        written_paths.push(seg_path);
-                        new_segments.push(meta);
-                        offset = end;
-                    }
-                }
-            } else {
-                let mut offset = 0usize;
-                while offset < rows.len() {
-                    check_shutdown(&written_paths)?;
-                    let end = next_ctseg_chunk_end(rows, offset, rows.len(), chunk_raw_budget);
-                    let slice = &rows[offset..end];
-                    let seg_id = next_seg_id;
-                    next_seg_id = next_seg_id.saturating_add(1);
-                    let seg_path = ctseg_path_in(&table_dir, seg_id);
-                    let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                        &seg_path,
-                        seg_id,
-                        &state.schema,
-                        slice,
-                        state.next_seq,
-                        kr,
-                        self.compression_profile(),
-                        &retired_keys,
-                    ) {
-                        Ok(m) => m,
-                        Err(err) => {
-                            for p in &written_paths {
-                                remove_ctseg_and_sidecars(p);
+                            let mut offset = 0usize;
+                            while offset < b_rows.len() {
+                                check_shutdown(&written_paths)?;
+                                let end = next_ctseg_chunk_end(
+                                    &b_rows,
+                                    offset,
+                                    b_rows.len(),
+                                    chunk_raw_budget,
+                                );
+                                let slice = &b_rows[offset..end];
+                                let seg_id = next_seg_id;
+                                next_seg_id = next_seg_id.saturating_add(1);
+                                let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                    &seg_path,
+                                    seg_id,
+                                    &state.schema,
+                                    slice,
+                                    state.next_seq,
+                                    kr,
+                                    self.compression_profile(),
+                                    &retired_keys,
+                                ) {
+                                    Ok(m) => m,
+                                    Err(err) => {
+                                        for p in &written_paths {
+                                            remove_ctseg_and_sidecars(p);
+                                        }
+                                        return Err(err);
+                                    }
+                                };
+                                written_paths.push(seg_path);
+                                new_segments.push(meta);
+                                offset = end;
                             }
-                            return Err(err);
                         }
-                    };
-                    written_paths.push(seg_path);
-                    new_segments.push(meta);
-                    offset = end;
-                }
-            }
+                    } else {
+                        let mut offset = 0usize;
+                        while offset < rows.len() {
+                            check_shutdown(&written_paths)?;
+                            let end =
+                                next_ctseg_chunk_end(rows, offset, rows.len(), chunk_raw_budget);
+                            let slice = &rows[offset..end];
+                            let seg_id = next_seg_id;
+                            next_seg_id = next_seg_id.saturating_add(1);
+                            let seg_path = ctseg_path_in(&table_dir, seg_id);
+                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                &seg_path,
+                                seg_id,
+                                &state.schema,
+                                slice,
+                                state.next_seq,
+                                kr,
+                                self.compression_profile(),
+                                &retired_keys,
+                            ) {
+                                Ok(m) => m,
+                                Err(err) => {
+                                    for p in &written_paths {
+                                        remove_ctseg_and_sidecars(p);
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                            written_paths.push(seg_path);
+                            new_segments.push(meta);
+                            offset = end;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
         }
         check_shutdown(&written_paths)?;
 
@@ -33965,12 +34723,17 @@ impl CustomTableStore {
             (!state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty())
                 || mark_clean_deduped
                 || new_segments.is_empty();
+        let effective_clean_l2 =
+            (!state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty())
+                || (effective_clean && mark_clean_deduped_level2)
+                || new_segments.is_empty();
         let mut new_manifest = state.manifest_with_raft_step(raft_step);
         new_manifest.active_seg_ids = new_segments.iter().map(|s| s.seg_id).collect();
         new_manifest.next_seg_id = next_seg_id;
         new_manifest.flushed_through_seq = state.next_seq;
         new_manifest.clean_deduped = effective_clean;
         new_manifest.temporal_zm_modes = collect_temporal_zm_modes(new_segments.iter());
+        new_manifest.clean_deduped_level2 = effective_clean_l2;
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr)
         {
@@ -33991,6 +34754,7 @@ impl CustomTableStore {
         state.shredded_memtable_col_ids.clear();
         state.flushed_through_seq = state.next_seq;
         state.clean_deduped = effective_clean;
+        state.clean_deduped_level2 = effective_clean_l2;
 
         state.retired_files.extend(old_paths);
         if reset_wal_and_snap {
@@ -35929,6 +36693,7 @@ fn load_table_segments(
     u64,
     u64,
     bool,
+    bool,
     Vec<String>,
     BTreeMap<u32, u64>,
     BTreeMap<u32, (u64, u32)>,
@@ -35940,6 +36705,7 @@ fn load_table_segments(
             Vec::new(),
             1,
             1,
+            true,
             true,
             Vec::new(),
             BTreeMap::new(),
@@ -35973,6 +36739,7 @@ fn load_table_segments(
     let mut max_seg_id = 0u64;
     let mut flushed_seq = 1u64;
     let mut clean_deduped = false;
+    let mut clean_deduped_level2 = false;
     let mut applied_raft_indices = BTreeMap::new();
     let mut applied_raft_steps = BTreeMap::new();
     let mut applied_op_ids = Vec::new();
@@ -35981,6 +36748,7 @@ fn load_table_segments(
         flushed_seq = m.flushed_through_seq;
         max_seg_id = m.next_seg_id.saturating_sub(1);
         clean_deduped = m.clean_deduped;
+        clean_deduped_level2 = m.clean_deduped_level2;
         applied_raft_indices = m.applied_raft_indices;
         applied_raft_steps = m.applied_raft_steps;
         applied_op_ids = m.applied_op_ids;
@@ -36070,6 +36838,7 @@ fn load_table_segments(
         max_seg_id.saturating_add(1).max(1),
         flushed_seq,
         clean_deduped,
+        clean_deduped_level2,
         corrupt_segments,
         applied_raft_indices,
         applied_raft_steps,
@@ -36687,6 +37456,7 @@ mod local_segment_open_tests {
             next_seg_id: ids.iter().copied().max().unwrap_or(0) + 1,
             flushed_through_seq: 1,
             clean_deduped: false,
+            clean_deduped_level2: false,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: Vec::new(),
@@ -37417,6 +38187,83 @@ fn compute_zone_map(
     (zm, non_null, zm_mode)
 }
 
+fn json_value_has_non_finite_float(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Float(f) => !f.is_finite(),
+        JsonValue::Array(arr) => arr.iter().any(json_value_has_non_finite_float),
+        JsonValue::Object(map) => map.values().any(json_value_has_non_finite_float),
+        _ => false,
+    }
+}
+
+fn encode_json_lines_nf_row(buf: &mut Vec<u8>, v: &JsonValue) {
+    if matches!(v, JsonValue::Null) {
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        return;
+    }
+    let s = v.to_canonical_string();
+    let sb = s.as_bytes();
+    if !json_value_has_non_finite_float(v) {
+        let rec_len = 1usize + sb.len();
+        buf.extend_from_slice(&(rec_len as u32).to_le_bytes());
+        buf.push(0u8);
+        buf.extend_from_slice(sb);
+    } else {
+        let nf = JsonValue::Array(crate::codec::json::collect_non_finite_floats(v))
+            .to_canonical_string();
+        let nfb = nf.as_bytes();
+        let rec_len = 1usize + 4 + sb.len() + nfb.len();
+        buf.extend_from_slice(&(rec_len as u32).to_le_bytes());
+        buf.push(1u8);
+        buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(sb);
+        buf.extend_from_slice(nfb);
+    }
+}
+
+fn decode_json_lines_nf_row(rec: &[u8]) -> Result<JsonValue> {
+    if rec.is_empty() {
+        return Err(DbError::Corruption(
+            "empty COL_ENC_JSON_LINES_NF record".into(),
+        ));
+    }
+    match rec[0] {
+        0 => {
+            let s = std::str::from_utf8(&rec[1..])
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            json::parse(s)
+        }
+        1 => {
+            if rec.len() < 5 {
+                return Err(DbError::Corruption(
+                    "truncated COL_ENC_JSON_LINES_NF header".into(),
+                ));
+            }
+            let json_len = u32::from_le_bytes(rec[1..5].try_into().unwrap()) as usize;
+            let Some(json_end) = 5usize.checked_add(json_len).filter(|&e| e <= rec.len()) else {
+                return Err(DbError::Corruption(
+                    "truncated COL_ENC_JSON_LINES_NF json payload".into(),
+                ));
+            };
+            let s = std::str::from_utf8(&rec[5..json_end])
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            let nf_s = std::str::from_utf8(&rec[json_end..])
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            let mut val = json::parse(s)?;
+            let JsonValue::Array(entries) = json::parse(nf_s)? else {
+                return Err(DbError::Corruption(
+                    "invalid COL_ENC_JSON_LINES_NF side list".into(),
+                ));
+            };
+            crate::codec::json::restore_non_finite_floats(&mut val, &entries);
+            Ok(val)
+        }
+        other => Err(DbError::Corruption(format!(
+            "unknown COL_ENC_JSON_LINES_NF row flag {other}"
+        ))),
+    }
+}
+
 fn encode_json_column_with_profile(
     values: &[&JsonValue],
     profile: CompressionProfile,
@@ -37518,27 +38365,42 @@ fn encode_json_column_with_profile(
         );
     }
 
+    let allow_nf = !crate::cluster::apply_level::legacy_relational_type_coercion_active();
+
     let all_obj_or_null = values
         .iter()
         .all(|v| matches!(v, JsonValue::Null | JsonValue::Object(_)));
     if all_obj_or_null
         && values.iter().any(|v| matches!(v, JsonValue::Object(_)))
-        && let Some(shredded) = encode_map_shredded_column(values, profile)
+        && let Some(shredded) = encode_map_shredded_column(values, profile, allow_nf)
     {
         return shredded;
     }
 
     // General lossless fallback (JSON, Dynamic, Map, Array, mixed types, u64 > i64::MAX).
     let mut buf = Vec::with_capacity(1 + n * 16);
-    buf.push(COL_ENC_JSON_LINES);
-    for v in values {
-        if matches!(v, JsonValue::Null) {
-            buf.extend_from_slice(&0u32.to_le_bytes());
-        } else {
-            let s = v.to_tagged_internal_string();
-            let b = s.as_bytes();
-            buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            buf.extend_from_slice(b);
+    if allow_nf && values.iter().any(|v| json_value_has_non_finite_float(v)) {
+        buf.push(COL_ENC_JSON_LINES_NF);
+        for v in values {
+            encode_json_lines_nf_row(&mut buf, v);
+        }
+    } else {
+        buf.push(COL_ENC_JSON_LINES);
+        let allow_internal_tag =
+            allow_nf && !crate::cluster::apply_level::canonicalize_non_finite_floats_active();
+        for v in values {
+            if matches!(v, JsonValue::Null) {
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                let s = if allow_internal_tag {
+                    v.to_tagged_internal_string()
+                } else {
+                    v.to_canonical_string()
+                };
+                let b = s.as_bytes();
+                buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                buf.extend_from_slice(b);
+            }
         }
     }
     buf
@@ -38138,6 +39000,7 @@ fn compact_map_shredded_blocks(
 fn encode_map_shredded_column(
     values: &[&JsonValue],
     profile: CompressionProfile,
+    reject_non_finite: bool,
 ) -> Option<Vec<u8>> {
     const MAX_MAP_SHREDDED_KEYS: usize = 262_144;
     const MAX_TILE_RAW_BYTES: usize = 64 * 1024 * 1024;
@@ -38163,6 +39026,9 @@ fn encode_map_shredded_column(
                 for (k, mv) in map {
                     if !matches!(mv, JsonValue::String(_)) {
                         all_values_str = false;
+                        if reject_non_finite && json_value_has_non_finite_float(mv) {
+                            return None;
+                        }
                     }
                     if key_set.insert(k.as_str()) && key_set.len() > MAX_MAP_SHREDDED_KEYS {
                         return None;
@@ -42360,16 +43226,39 @@ fn encode_u64_seq_column(seqs: &[u64]) -> Vec<u8> {
 }
 
 fn encode_extra_column(extras: &[BTreeMap<String, JsonValue>]) -> Vec<u8> {
+    let allow_nf = !crate::cluster::apply_level::legacy_relational_type_coercion_active();
+    let has_nf = allow_nf
+        && extras
+            .iter()
+            .any(|m| m.values().any(json_value_has_non_finite_float));
     let mut buf = Vec::with_capacity(1 + extras.len() * 8);
-    buf.push(COL_ENC_JSON_LINES);
-    for m in extras {
-        if m.is_empty() {
-            buf.extend_from_slice(&0u32.to_le_bytes());
-        } else {
-            let s = JsonValue::Object(m.clone()).to_tagged_internal_string();
-            let b = s.as_bytes();
-            buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            buf.extend_from_slice(b);
+    if has_nf {
+        buf.push(COL_ENC_JSON_LINES_NF);
+        for m in extras {
+            if m.is_empty() {
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                encode_json_lines_nf_row(&mut buf, &JsonValue::Object(m.clone()));
+            }
+        }
+    } else {
+        buf.push(COL_ENC_JSON_LINES);
+        let allow_internal_tag =
+            allow_nf && !crate::cluster::apply_level::canonicalize_non_finite_floats_active();
+        for m in extras {
+            if m.is_empty() {
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                let obj = JsonValue::Object(m.clone());
+                let s = if allow_internal_tag {
+                    obj.to_tagged_internal_string()
+                } else {
+                    obj.to_canonical_string()
+                };
+                let b = s.as_bytes();
+                buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                buf.extend_from_slice(b);
+            }
         }
     }
     buf
@@ -42657,7 +43546,8 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                 Ok(DecodedColumn::Json(out))
             }
         }
-        COL_ENC_JSON_LINES => {
+        COL_ENC_JSON_LINES | COL_ENC_JSON_LINES_NF => {
+            let is_nf = tag == COL_ENC_JSON_LINES_NF;
             let mut pos = 0usize;
             if is_extra {
                 let mut out = Vec::with_capacity(row_count);
@@ -42674,9 +43564,13 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                         if pos + len > body.len() {
                             return Err(DbError::Corruption("truncated extra column bytes".into()));
                         }
-                        let s = std::str::from_utf8(&body[pos..pos + len])
-                            .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        let val = json::parse_tagged_internal(s)?;
+                        let val = if is_nf {
+                            decode_json_lines_nf_row(&body[pos..pos + len])?
+                        } else {
+                            let s = std::str::from_utf8(&body[pos..pos + len])
+                                .map_err(|e| DbError::Corruption(e.to_string()))?;
+                            json::parse_tagged_internal(s)?
+                        };
                         match val {
                             JsonValue::Object(m) => out.push(m),
                             _ => out.push(BTreeMap::new()),
@@ -42700,9 +43594,14 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                         if pos + len > body.len() {
                             return Err(DbError::Corruption("truncated json column bytes".into()));
                         }
-                        let s = std::str::from_utf8(&body[pos..pos + len])
-                            .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        out.push(json::parse_tagged_internal(s)?);
+                        let val = if is_nf {
+                            decode_json_lines_nf_row(&body[pos..pos + len])?
+                        } else {
+                            let s = std::str::from_utf8(&body[pos..pos + len])
+                                .map_err(|e| DbError::Corruption(e.to_string()))?;
+                            json::parse_tagged_internal(s)?
+                        };
+                        out.push(val);
                         pos += len;
                     }
                 }
@@ -50290,6 +51189,22 @@ impl<'a> CtBlockView<'a> {
         if raw.is_empty() {
             return Err(DbError::Corruption("empty .ctseg column block".into()));
         }
+        // At apply level 2, decline fast columnar views for any Float32/Float64 (or nested
+        // float container) column whose block is stored in a string/JSON encoding (e.g., an
+        // all-string DICT_STR/STRING block baked at level 1 or by earlier builds), so callers
+        // (`load_typed_columns_filtered_impl`, `filter_segment_surviving_rows_plan`, fast scans,
+        // aggregates) fall back to the row path where `coerce_segment_read_value` coerces
+        // `String("NaN"/"Infinity"/"-Infinity")` to IEEE floats.
+        if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && raw_block_may_hold_string_values(raw)
+            && schema
+                .columns
+                .iter()
+                .find(|c| c.col_id == col_id)
+                .is_some_and(|c| contains_ieee_float_col(&c.col_type))
+        {
+            return Ok(None);
+        }
         let tag = raw[0];
         if !matches!(tag, COL_ENC_INT64_BP128 | COL_ENC_DICT_STR_FDBP) {
             return Self::parse(raw, row_count);
@@ -57570,7 +58485,7 @@ fn decode_column_block_selected(
     if surviving.is_empty() {
         return Ok(match tag {
             COL_ENC_U64_SEQ | COL_ENC_U64_SEQ_BP128 => DecodedColumn::U64(Vec::new()),
-            COL_ENC_JSON_LINES | COL_ENC_MAP_SHREDDED if is_extra => {
+            COL_ENC_JSON_LINES | COL_ENC_JSON_LINES_NF | COL_ENC_MAP_SHREDDED if is_extra => {
                 DecodedColumn::Extra(Vec::new())
             }
             _ => DecodedColumn::Json(Vec::new()),
@@ -57970,7 +58885,8 @@ fn decode_column_block_selected(
                 Ok(DecodedColumn::Json(out))
             }
         }
-        COL_ENC_JSON_LINES => {
+        COL_ENC_JSON_LINES | COL_ENC_JSON_LINES_NF => {
+            let is_nf = tag == COL_ENC_JSON_LINES_NF;
             let mut pos = 0usize;
             let mut si = 0usize;
             if is_extra {
@@ -57994,9 +58910,13 @@ fn decode_column_block_selected(
                             return Err(DbError::Corruption("truncated extra column bytes".into()));
                         }
                         if want {
-                            let s = std::str::from_utf8(&body[pos..pos + len])
-                                .map_err(|e| DbError::Corruption(e.to_string()))?;
-                            let val = json::parse_tagged_internal(s)?;
+                            let val = if is_nf {
+                                decode_json_lines_nf_row(&body[pos..pos + len])?
+                            } else {
+                                let s = std::str::from_utf8(&body[pos..pos + len])
+                                    .map_err(|e| DbError::Corruption(e.to_string()))?;
+                                json::parse_tagged_internal(s)?
+                            };
                             match val {
                                 JsonValue::Object(m) => out.push(m),
                                 _ => out.push(BTreeMap::new()),
@@ -58027,9 +58947,14 @@ fn decode_column_block_selected(
                             return Err(DbError::Corruption("truncated json column bytes".into()));
                         }
                         if want {
-                            let s = std::str::from_utf8(&body[pos..pos + len])
-                                .map_err(|e| DbError::Corruption(e.to_string()))?;
-                            out.push(json::parse_tagged_internal(s)?);
+                            let val = if is_nf {
+                                decode_json_lines_nf_row(&body[pos..pos + len])?
+                            } else {
+                                let s = std::str::from_utf8(&body[pos..pos + len])
+                                    .map_err(|e| DbError::Corruption(e.to_string()))?;
+                                json::parse_tagged_internal(s)?
+                            };
+                            out.push(val);
                         }
                         pos += len;
                     }
@@ -58868,7 +59793,7 @@ fn filter_raw_block_into_surviving(
             *surviving = Some(next);
             Ok(true)
         }
-        COL_ENC_JSON_LINES | COL_ENC_MAP_SHREDDED => Ok(false),
+        COL_ENC_JSON_LINES | COL_ENC_JSON_LINES_NF | COL_ENC_MAP_SHREDDED => Ok(false),
         other => Err(DbError::Corruption(format!(
             "unknown .ctseg column encoding tag {other}"
         ))),
@@ -58960,6 +59885,7 @@ fn filter_json_lines_block(
         *surviving = Some(next);
         return Ok(());
     }
+    let is_nf = raw.first().copied() == Some(COL_ENC_JSON_LINES_NF);
     let body = &raw[1..];
     let mut pos = 0usize;
     let mut next = Vec::new();
@@ -58977,10 +59903,14 @@ fn filter_json_lines_block(
                 if pos + len > body.len() {
                     return Err(DbError::Corruption("truncated json column bytes".into()));
                 }
-                let s = std::str::from_utf8(&body[pos..pos + len])
-                    .map_err(|e| DbError::Corruption(e.to_string()))?;
+                let val = if is_nf {
+                    decode_json_lines_nf_row(&body[pos..pos + len])?
+                } else {
+                    let s = std::str::from_utf8(&body[pos..pos + len])
+                        .map_err(|e| DbError::Corruption(e.to_string()))?;
+                    json::parse_tagged_internal(s)?
+                };
                 pos += len;
-                let val = json::parse_tagged_internal(s)?;
                 if ops.iter().all(|op| op.matches_json(&val)) {
                     next.push(i);
                     if early_limit == Some(next.len()) {
@@ -59012,9 +59942,13 @@ fn filter_json_lines_block(
                     return Err(DbError::Corruption("truncated json column bytes".into()));
                 }
                 if active {
-                    let s = std::str::from_utf8(&body[pos..pos + len])
-                        .map_err(|e| DbError::Corruption(e.to_string()))?;
-                    let val = json::parse_tagged_internal(s)?;
+                    let val = if is_nf {
+                        decode_json_lines_nf_row(&body[pos..pos + len])?
+                    } else {
+                        let s = std::str::from_utf8(&body[pos..pos + len])
+                            .map_err(|e| DbError::Corruption(e.to_string()))?;
+                        json::parse_tagged_internal(s)?
+                    };
                     if ops.iter().all(|op| op.matches_json(&val)) {
                         next.push(i);
                         if early_limit == Some(next.len()) {
@@ -59134,7 +60068,42 @@ fn filter_segment_surviving_rows(
                                 owned_tmp.as_slice()
                             }
                         };
-                        if !filter_raw_block_into_surviving(
+                        if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                            && contains_ieee_float_col(&col_def.col_type)
+                            && raw_block_may_hold_string_values(raw_slice)
+                        {
+                            let active_indices: Vec<usize> = match surviving.take() {
+                                Some(v) => v,
+                                None => (0..row_count).collect(),
+                            };
+                            if active_indices.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            let vals: Vec<JsonValue> = match decode_column_block_selected(
+                                raw_slice,
+                                row_count,
+                                &active_indices,
+                                false,
+                            )? {
+                                DecodedColumn::Json(v) => v,
+                                _ => vec![JsonValue::Null; active_indices.len()],
+                            };
+                            let mut next = Vec::with_capacity(active_indices.len());
+                            for (k, &row_idx) in active_indices.iter().enumerate() {
+                                let effective = coerce_segment_read_value(
+                                    &col_def.col_type,
+                                    vals[k].clone(),
+                                    false,
+                                );
+                                if group.ops.iter().all(|op| op.matches_json(&effective)) {
+                                    next.push(row_idx);
+                                    if group_limit == Some(next.len()) {
+                                        break;
+                                    }
+                                }
+                            }
+                            surviving = Some(next);
+                        } else if !filter_raw_block_into_surviving(
                             raw_slice,
                             row_count,
                             &group.ops,
@@ -59229,7 +60198,7 @@ fn filter_segment_surviving_rows(
                             let effective = if cleared_cutoff.is_some_and(|c| wseq < c) {
                                 col_def.materialize_default()
                             } else {
-                                col_def.col_type.coerce_value(&vals[k])
+                                col_def.col_type.coerce_value_for_segment_evolution(&vals[k])
                             };
                             if group.ops.iter().all(|op| op.matches_json(&effective)) {
                                 next.push(row_idx);
@@ -59339,7 +60308,7 @@ fn filter_segment_surviving_rows(
                         let effective = if cleared_cutoff.is_some_and(|c| wseq < c) {
                             col_def.materialize_default()
                         } else if let Some(promoted) = extras[k].get(&col_def.name) {
-                            col_def.col_type.coerce_value(promoted)
+                            col_def.col_type.coerce_value_for_segment_evolution(promoted)
                         } else {
                             col_def.materialize_default()
                         };
@@ -62474,6 +63443,13 @@ fn filter_segment_surviving_rows_plan(
                 all_viewable = false;
                 break;
             };
+            if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                && contains_ieee_float_col(&schema.columns[ci].col_type)
+                && raw_block_may_hold_string_values(raw_bytes)
+            {
+                all_viewable = false;
+                break;
+            }
             match CtBlockView::parse_cached(
                 raw_bytes,
                 row_count,
@@ -63286,15 +64262,12 @@ fn read_segment_rows_selected_ctx(
                 }
                 if let Some((vals, needs_coerce)) = json_cols.get_mut(&col.col_id) {
                     let raw_val = std::mem::replace(&mut vals[k], JsonValue::Null);
-                    let final_val = if *needs_coerce {
-                        col.col_type.coerce_value(&raw_val)
-                    } else {
-                        raw_val
-                    };
+                    let final_val =
+                        coerce_segment_read_value(&col.col_type, raw_val, *needs_coerce);
                     row.insert(col.name.clone(), final_val);
                     extra_map.remove(&col.name);
                 } else if let Some(promoted) = extra_map.remove(&col.name) {
-                    let coerced = col.col_type.coerce_value(&promoted);
+                    let coerced = col.col_type.coerce_value_for_segment_evolution(&promoted);
                     row.insert(col.name.clone(), coerced);
                 } else {
                     row.insert(col.name.clone(), col.materialize_default());
@@ -63361,7 +64334,17 @@ fn memtable_row_resolve_target<'a>(
             if cleared {
                 std::borrow::Cow::Owned(col_def.materialize_default())
             } else if let Some(val) = mr.data.get(&col_def.name) {
-                std::borrow::Cow::Borrowed(val)
+                if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                    && contains_ieee_float_col(&col_def.col_type)
+                    && val_has_string_in_ieee_float_leaf(&col_def.col_type, val)
+                {
+                    std::borrow::Cow::Owned(coerce_ieee_float_strings_only(
+                        &col_def.col_type,
+                        val.clone(),
+                    ))
+                } else {
+                    std::borrow::Cow::Borrowed(val)
+                }
             } else {
                 std::borrow::Cow::Owned(col_def.materialize_default())
             }
@@ -70350,30 +71333,36 @@ fn execute_segment_ctidx_agg(
         let dt_legacy = legacy_ct_temporal_apply();
         let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
         let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
+        let apply_ctx = crate::cluster::apply_level::capture_apply_context();
         let (doc_ids_res, prefetch_res): (Result<Vec<u32>>, Result<()>) =
             std::thread::scope(|scope| {
                 let prefetch_handle = scope.spawn(|| -> Result<()> {
-                    with_ct_datetime64_legacy(dt_legacy, || {
-                        crate::cluster::apply_level::with_non_finite_float_legacy(nf_legacy, || {
-                            with_ct_worker_cap_pin(cap_pin, || {
-                                crate::cluster::apply_level::with_forwarded_apply_level(
-                                    fwd_level,
-                                    || -> Result<()> {
-                                        let mut pfile = seg.open_reader()?;
-                                        read_ctseg_raw_blocks_selective(
-                                            &mut pfile,
-                                            seg,
-                                            &prefetch_cids,
-                                            None,
-                                            row_count,
-                                            &mut prefetched_blocks,
-                                            schema,
-                                            key_ring,
-                                            block_cache,
+                    crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                        with_ct_datetime64_legacy(dt_legacy, || {
+                            crate::cluster::apply_level::with_non_finite_float_legacy(
+                                nf_legacy,
+                                || {
+                                    with_ct_worker_cap_pin(cap_pin, || {
+                                        crate::cluster::apply_level::with_forwarded_apply_level(
+                                            fwd_level,
+                                            || -> Result<()> {
+                                                let mut pfile = seg.open_reader()?;
+                                                read_ctseg_raw_blocks_selective(
+                                                    &mut pfile,
+                                                    seg,
+                                                    &prefetch_cids,
+                                                    None,
+                                                    row_count,
+                                                    &mut prefetched_blocks,
+                                                    schema,
+                                                    key_ring,
+                                                    block_cache,
+                                                )
+                                            },
                                         )
-                                    },
-                                )
-                            })
+                                    })
+                                },
+                            )
                         })
                     })
                 });
@@ -102695,8 +103684,22 @@ impl CtTypedCol {
                     vals.push(0.0);
                     ct_push_null_bit(nulls, row_idx, true);
                     true
-                } else if let Some(f) = val.and_then(JsonValue::as_f64) {
-                    vals.push(f);
+                } else if crate::cluster::apply_level::legacy_relational_type_coercion_active() {
+                    if let Some(f) = val.and_then(JsonValue::as_f64) {
+                        vals.push(f);
+                        ct_push_null_bit(nulls, row_idx, false);
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(JsonValue::Float(f)) = val {
+                    vals.push(*f);
+                    ct_push_null_bit(nulls, row_idx, false);
+                    true
+                } else if let Some(JsonValue::Int(i)) = val
+                    && i.unsigned_abs() <= (1u64 << 53)
+                {
+                    vals.push(*i as f64);
                     ct_push_null_bit(nulls, row_idx, false);
                     true
                 } else {
@@ -104327,7 +105330,19 @@ fn materialize_memtable_row_owned(
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
 ) -> CustomRow {
-    if required_names.is_none() && schema.col_cleared_before_seq.is_empty() {
+    let has_level2_float_str =
+        !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && schema.columns.iter().any(|c| {
+                contains_ieee_float_col(&c.col_type)
+                    && mr
+                        .data
+                        .get(&c.name)
+                        .is_some_and(|v| val_has_string_in_ieee_float_leaf(&c.col_type, v))
+            });
+    if required_names.is_none()
+        && schema.col_cleared_before_seq.is_empty()
+        && !has_level2_float_str
+    {
         return (*mr.data).clone();
     }
     let mut row = CustomRow::new();
@@ -106988,15 +108003,11 @@ fn read_segment_rows_evolved_with_extra(
                     .get_mut(i)
                     .map(|slot| std::mem::replace(slot, JsonValue::Null))
                     .unwrap_or(JsonValue::Null);
-                let final_val = if *needs_coerce {
-                    col.col_type.coerce_value(&raw_val)
-                } else {
-                    raw_val
-                };
+                let final_val = coerce_segment_read_value(&col.col_type, raw_val, *needs_coerce);
                 row.insert(col.name.clone(), final_val);
                 extra_map.remove(&col.name);
             } else if let Some(promoted) = extra_map.remove(&col.name) {
-                let coerced = col.col_type.coerce_value(&promoted);
+                let coerced = col.col_type.coerce_value_for_segment_evolution(&promoted);
                 row.insert(col.name.clone(), coerced);
             } else {
                 row.insert(col.name.clone(), col.materialize_default());
@@ -107041,7 +108052,19 @@ fn materialize_memtable_row_with_extra(
     required_names: Option<&HashSet<String>>,
     preserve_extra_columns: bool,
 ) -> StoredRow {
-    if required_names.is_none() && schema.col_cleared_before_seq.is_empty() {
+    let has_level2_float_str =
+        !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+            && schema.columns.iter().any(|c| {
+                contains_ieee_float_col(&c.col_type)
+                    && mr
+                        .data
+                        .get(&c.name)
+                        .is_some_and(|v| val_has_string_in_ieee_float_leaf(&c.col_type, v))
+            });
+    if required_names.is_none()
+        && schema.col_cleared_before_seq.is_empty()
+        && !has_level2_float_str
+    {
         return mr.clone();
     }
     let mut row = CustomRow::new();
@@ -107208,7 +108231,7 @@ impl PinnedCustomTable {
 
         let is_final_merge = apply_final
             && state.schema.engine.has_final_merge_semantics()
-            && !(state.clean_deduped && state.memtable.is_empty());
+            && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
         let mut combined = read_all_rows_evolved_locked(state, is_final_merge, kr)?;
         if is_final_merge {
             combined = resolve_engine_final(&combined, &state.schema, &state.col_types).0;
@@ -107402,11 +108425,56 @@ fn row_version(row: &CustomRow, version_col: Option<&str>) -> VersionKey {
     VersionKey::from_value(val)
 }
 
+fn write_order_by_key_part(v: &JsonValue, out: &mut String) {
+    match v {
+        JsonValue::Float(f) if !f.is_finite() => {
+            if f.is_nan() {
+                out.push_str("\0nan");
+            } else if f.is_sign_positive() {
+                out.push_str("\0+inf");
+            } else {
+                out.push_str("\0-inf");
+            }
+        }
+        JsonValue::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_order_by_key_part(item, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            out.push('{');
+            for (i, (k, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json::write_escaped_str(k, out);
+                out.push(':');
+                write_order_by_key_part(val, out);
+            }
+            out.push('}');
+        }
+        other => other.write_compact(out),
+    }
+}
+
+fn json_value_to_order_by_key_part(v: &JsonValue) -> String {
+    let mut out = String::new();
+    write_order_by_key_part(v, &mut out);
+    out
+}
+
 fn order_by_key_canonical(
     row: &CustomRow,
     order_by: &[String],
     col_types: &HashMap<String, CustomColType>,
 ) -> String {
+    let preserve_non_finite =
+        !crate::cluster::apply_level::legacy_relational_type_coercion_active();
     let mut parts = Vec::with_capacity(order_by.len());
     for col in order_by {
         let raw = row.get(col).unwrap_or(&JsonValue::Null);
@@ -107414,7 +108482,11 @@ fn order_by_key_canonical(
             Some(ct) => ct.coerce_value(raw),
             None => raw.clone(),
         };
-        parts.push(normalized.to_canonical_string());
+        if preserve_non_finite {
+            parts.push(json_value_to_order_by_key_part(&normalized));
+        } else {
+            parts.push(normalized.to_canonical_string());
+        }
     }
     parts.join("\x1f")
 }
@@ -109543,6 +110615,89 @@ fn wal_named_col_aad(table_name: &str, col_id: u32, write_seq: u64, key_name: &s
     format!("ctwal:v1:{table_name}:{col_id}:{write_seq}:named:{key_name}").into_bytes()
 }
 
+/// Non-JSON magic prefix byte sealed inside the AEAD plaintext of a `NamedKey` WAL column value
+/// when (and ONLY when) `StoredRow::non_finite_encode_enabled()` is true and the value contains
+/// at least one non-finite IEEE float (`NaN`, `+/-Infinity`). Valid canonical JSON never starts
+/// with `0x02`, so level-1 WAL frames and literal user JSON/Map/Dynamic objects (even objects
+/// containing the sentinel key names) never trigger tag decoding and always round-trip verbatim.
+const WAL_NAMED_NON_FINITE_MAGIC: u8 = 0x02;
+const WAL_NAMED_NON_FINITE_F64_KEY: &str = "__tdb_non_finite_f64__";
+const WAL_NAMED_NON_FINITE_VAL_KEY: &str = "__tdb_non_finite_val__";
+
+fn encode_wal_named_col_plaintext(val: &JsonValue) -> Vec<u8> {
+    if let JsonValue::Float(f) = val
+        && !f.is_finite()
+    {
+        let tag = if f.is_nan() {
+            "NaN"
+        } else if *f == f64::INFINITY {
+            "Infinity"
+        } else {
+            "-Infinity"
+        };
+        let mut m = BTreeMap::new();
+        m.insert(
+            WAL_NAMED_NON_FINITE_F64_KEY.into(),
+            JsonValue::String(tag.into()),
+        );
+        let body = JsonValue::Object(m).to_canonical_string();
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(WAL_NAMED_NON_FINITE_MAGIC);
+        out.extend_from_slice(body.as_bytes());
+        return out;
+    }
+    let nf = crate::codec::json::collect_non_finite_floats(val);
+    if !nf.is_empty() {
+        let mut m = BTreeMap::new();
+        m.insert(WAL_NAMED_NON_FINITE_VAL_KEY.into(), val.clone());
+        m.insert("non_finite_floats".into(), JsonValue::Array(nf));
+        let body = JsonValue::Object(m).to_canonical_string();
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(WAL_NAMED_NON_FINITE_MAGIC);
+        out.extend_from_slice(body.as_bytes());
+        return out;
+    }
+    val.to_canonical_string().into_bytes()
+}
+
+fn decode_wal_named_col_plaintext(pt: &[u8]) -> Result<JsonValue> {
+    if let Some(rest) = pt.strip_prefix(&[WAL_NAMED_NON_FINITE_MAGIC]) {
+        let body_str =
+            std::str::from_utf8(rest).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let mut parsed = json::parse(body_str)?;
+        if let JsonValue::Object(ref mut m) = parsed {
+            if m.len() == 1
+                && let Some(JsonValue::String(tag)) = m.get(WAL_NAMED_NON_FINITE_F64_KEY)
+            {
+                return match tag.as_str() {
+                    "NaN" => Ok(JsonValue::Float(f64::NAN)),
+                    "Infinity" => Ok(JsonValue::Float(f64::INFINITY)),
+                    "-Infinity" => Ok(JsonValue::Float(f64::NEG_INFINITY)),
+                    other => Err(DbError::Corruption(format!(
+                        "invalid tagged non-finite float marker '{other}' in WAL"
+                    ))),
+                };
+            }
+            if m.len() == 2
+                && m.contains_key(WAL_NAMED_NON_FINITE_VAL_KEY)
+                && let Some(JsonValue::Array(nf)) = m.get("non_finite_floats")
+                && !nf.is_empty()
+            {
+                let nf = nf.clone();
+                if let Some(mut inner) = m.remove(WAL_NAMED_NON_FINITE_VAL_KEY) {
+                    crate::codec::json::restore_non_finite_floats(&mut inner, &nf);
+                    return Ok(inner);
+                }
+            }
+        }
+        return Err(DbError::Corruption(
+            "malformed tagged non-finite WAL NamedKey plaintext envelope".into(),
+        ));
+    }
+    let pt_str = std::str::from_utf8(pt).map_err(|e| DbError::Corruption(e.to_string()))?;
+    json::parse_tagged_internal(pt_str)
+}
+
 fn encode_wal_batch_rows_json(
     table_name: &str,
     schema: &CustomTableSchema,
@@ -109580,6 +110735,7 @@ fn encode_wal_batch_rows_json(
             "cannot write WAL for table '{table_name}' with ENCRYPTED columns without KMS KeyRing"
         ))
     })?;
+    let encode_non_finite = StoredRow::non_finite_encode_enabled();
     let mut sealed_rows = Vec::with_capacity(batch.len());
     for (idx_in_batch, r) in batch.iter().enumerate() {
         let mut row_data = (*r.data).clone();
@@ -109587,7 +110743,11 @@ fn encode_wal_batch_rows_json(
             // Seal EVERY NamedKey column (including explicit/omitted `null`) so an attacker
             // can never strip a NamedKey field from a WAL frame to silently turn PII into NULL!
             let val = row_data.get(col_name).unwrap_or(&JsonValue::Null);
-            let pt = val.to_tagged_internal_string().into_bytes();
+            let pt = if encode_non_finite {
+                encode_wal_named_col_plaintext(val)
+            } else {
+                val.to_canonical_string().into_bytes()
+            };
             let aad = wal_named_col_aad(table_name, col_id, r.write_seq, key_name);
             let ct = kr.encrypt_named(key_name, &aad, &pt)?;
             let mut env = BTreeMap::new();
@@ -109598,9 +110758,19 @@ fn encode_wal_batch_rows_json(
             env.insert("ct".into(), JsonValue::String(base64_encode(&ct)));
             row_data.insert(col_name.to_string(), JsonValue::Object(env));
         }
+        // Collect `non_finite_floats` strictly AFTER sealing all NamedKey columns so encrypted
+        // values never appear in plaintext WAL metadata while non-NamedKey float specials still
+        // survive WAL replay identically to `.ctseg` flush.
+        let data_val = JsonValue::Object(row_data);
         let mut outer = BTreeMap::new();
         outer.insert("seq".into(), JsonValue::Int(r.write_seq as i64));
-        outer.insert("data".into(), JsonValue::Object(row_data));
+        if encode_non_finite {
+            let non_finite = crate::codec::json::collect_non_finite_floats(&data_val);
+            if !non_finite.is_empty() {
+                outer.insert("non_finite_floats".into(), JsonValue::Array(non_finite));
+            }
+        }
+        outer.insert("data".into(), data_val);
         if idx_in_batch == 0 {
             if let Some((sid, ridx, step)) = raft_step {
                 outer.insert("raft_shard".into(), JsonValue::Int(sid as i64));
@@ -109772,9 +110942,7 @@ fn decode_wal_frame_rows(
                 let ct = base64_decode(ct_b64)?;
                 let aad = wal_named_col_aad(table_name, col_id, sr.write_seq, key_name);
                 let pt = kr.decrypt_named(key_name, &aad, &ct)?;
-                let pt_str =
-                    std::str::from_utf8(&pt).map_err(|e| DbError::Corruption(e.to_string()))?;
-                let unsealed_val = json::parse_tagged_internal(pt_str)?;
+                let unsealed_val = decode_wal_named_col_plaintext(&pt)?;
                 row_data.insert(col_name.to_string(), unsealed_val);
                 changed = true;
             }
@@ -126183,5 +127351,2752 @@ mod maintenance_io_concurrency_tests {
         )
         .expect_err("AggregatingMergeTree compaction collapse must abort on shutdown");
         assert!(matches!(err, DbError::Unavailable { reason: "server_shutdown", .. }));
+    }
+
+    #[test]
+    fn named_key_encrypted_table_preserves_non_finite_floats_across_wal_replay_and_flush() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+        use crate::crypto::aead::derive_key_from_secret;
+
+        for use_master in [false, true] {
+            let tag = if use_master {
+                "named_key_nf_wal_master"
+            } else {
+                "named_key_nf_wal_sealed"
+            };
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_{tag}_{}",
+                generate_table_uuid()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let kr = if use_master {
+                KeyRing::new(1, derive_key_from_secret("named-nf-master"))
+            } else {
+                KeyRing::new_named_vault_only()
+            };
+            kr.register_named_key("pii", derive_key_from_secret("named-nf-pii"))
+                .unwrap();
+
+            let schema = CustomTableSchema::new(
+                "t_enc_nf",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("f_pub", CustomColType::Float64),
+                    CustomColDef::new("f_pii", CustomColType::Float64)
+                        .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                    CustomColDef::new("f32_pii", CustomColType::Float32)
+                        .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                    CustomColDef::new("s_pii", CustomColType::String)
+                        .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+
+            let make_rows = || {
+                let mk = |id: i64, f_pub: f64, f_pii: f64, s_pii: &str| -> CustomRow {
+                    let mut m = BTreeMap::new();
+                    m.insert("id".into(), JsonValue::Int(id));
+                    m.insert("f_pub".into(), JsonValue::Float(f_pub));
+                    m.insert("f_pii".into(), JsonValue::Float(f_pii));
+                    m.insert("f32_pii".into(), JsonValue::Float((f_pii as f32) as f64));
+                    m.insert("s_pii".into(), JsonValue::String(s_pii.into()));
+                    m
+                };
+                vec![
+                    mk(1, f64::NAN, f64::NAN, "NaN"),
+                    mk(2, f64::INFINITY, f64::INFINITY, "Infinity"),
+                    mk(3, f64::NEG_INFINITY, f64::NEG_INFINITY, "-Infinity"),
+                    mk(4, 2.5, 3.5, "ok"),
+                ]
+            };
+
+            let assert_rows = |store: &CustomTableStore, tbl: &str, stage: &str| {
+                let mut rows = store.scan_rows(tbl, false).unwrap();
+                rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+                assert_eq!(rows.len(), 4, "{stage}");
+                for col in ["f_pub", "f_pii", "f32_pii"] {
+                    assert!(
+                        matches!(rows[0].get(col), Some(JsonValue::Float(f)) if f.is_nan()),
+                        "{stage}: row 1 {col} expected NaN, got {:?}",
+                        rows[0].get(col)
+                    );
+                    assert_eq!(
+                        rows[1].get(col),
+                        Some(&JsonValue::Float(f64::INFINITY)),
+                        "{stage}: row 2 {col}"
+                    );
+                    assert_eq!(
+                        rows[2].get(col),
+                        Some(&JsonValue::Float(f64::NEG_INFINITY)),
+                        "{stage}: row 3 {col}"
+                    );
+                }
+                assert_eq!(rows[3].get("f_pub"), Some(&JsonValue::Float(2.5)), "{stage}");
+                assert_eq!(rows[3].get("f_pii"), Some(&JsonValue::Float(3.5)), "{stage}");
+                assert_eq!(rows[3].get("f32_pii"), Some(&JsonValue::Float(3.5)), "{stage}");
+                // String values spelled "NaN"/"Infinity"/"-Infinity" must stay Strings (no collision).
+                assert_eq!(rows[0].get("s_pii"), Some(&JsonValue::String("NaN".into())), "{stage}");
+                assert_eq!(
+                    rows[1].get("s_pii"),
+                    Some(&JsonValue::String("Infinity".into())),
+                    "{stage}"
+                );
+                assert_eq!(
+                    rows[2].get("s_pii"),
+                    Some(&JsonValue::String("-Infinity".into())),
+                    "{stage}"
+                );
+                assert_eq!(rows[3].get("s_pii"), Some(&JsonValue::String("ok".into())), "{stage}");
+            };
+
+            // 1. Level-2 replicated apply writes to WAL (memtable not flushed yet).
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            store.create_table(schema.clone(), false).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 91, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                store.insert_rows("t_enc_nf", make_rows()).unwrap();
+            });
+            assert_rows(&store, "t_enc_nf", "memtable before reopen");
+
+            // Sealed-columns WAL (no master key) must keep NamedKey columns encrypted and never
+            // list them in the plaintext `non_finite_floats` side list.
+            if !use_master {
+                let wal_raw = fs::read(store.wal_path("t_enc_nf")).unwrap();
+                let wal_lossy = String::from_utf8_lossy(&wal_raw);
+                assert!(
+                    wal_lossy.contains("non_finite_floats"),
+                    "sealed WAL must carry non_finite_floats for non-NamedKey columns"
+                );
+                assert!(
+                    !wal_lossy.contains(WAL_NAMED_NON_FINITE_F64_KEY),
+                    "NamedKey non-finite marker must stay inside ciphertext"
+                );
+                assert!(
+                    !wal_lossy.contains(r#"["f_pii"]"#) && !wal_lossy.contains(r#"["f32_pii"]"#),
+                    "NamedKey columns must not appear in plaintext non_finite_floats side list"
+                );
+            }
+
+            // 2. Restart BEFORE flush: WAL replay must restore NaN / +/-Inf identically on both
+            //    non-encrypted and NamedKey-encrypted columns.
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            assert_rows(&store, "t_enc_nf", "after WAL replay before flush");
+
+            // 3. Flush to .ctseg and restart again: .ctseg path must match WAL replay identically.
+            store.flush_table("t_enc_nf").unwrap();
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            assert_rows(&store, "t_enc_nf", "after flush and reopen");
+
+            // 4. Level-1 replicated apply in a NamedKey table must still omit the side list and
+            //    tagged plaintext so level-1 WAL replay matches earlier releases (NULL).
+            let mut lvl1_schema = schema.clone();
+            lvl1_schema.name = "t_enc_nf_lvl1".into();
+            store.create_table(lvl1_schema, false).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 92, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                store.insert_rows("t_enc_nf_lvl1", make_rows()).unwrap();
+            });
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            let mut lvl1_rows = store.scan_rows("t_enc_nf_lvl1", false).unwrap();
+            lvl1_rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            for row in lvl1_rows.iter().take(3) {
+                assert_eq!(row.get("f_pub"), Some(&JsonValue::Null));
+                assert_eq!(row.get("f_pii"), Some(&JsonValue::Null));
+            }
+            assert_eq!(lvl1_rows[3].get("f_pub"), Some(&JsonValue::Float(2.5)));
+            assert_eq!(lvl1_rows[3].get("f_pii"), Some(&JsonValue::Float(3.5)));
+
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn named_key_wal_literal_tag_object_never_collides_at_level1_or_level2() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+        use crate::crypto::aead::derive_key_from_secret;
+
+        for use_master in [false, true] {
+            let tag = if use_master {
+                "named_key_tag_nocollide_master"
+            } else {
+                "named_key_tag_nocollide_sealed"
+            };
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_{tag}_{}",
+                generate_table_uuid()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let kr = if use_master {
+                KeyRing::new(1, derive_key_from_secret("named-nocollide-master"))
+            } else {
+                KeyRing::new_named_vault_only()
+            };
+            kr.register_named_key("pii", derive_key_from_secret("named-nocollide-pii"))
+                .unwrap();
+
+            let make_schema = |name: &str| {
+                CustomTableSchema::new(
+                    name,
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("j_pii", CustomColType::Json)
+                            .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                        CustomColDef::new(
+                            "m_pii",
+                            CustomColType::Map(
+                                Box::new(CustomColType::String),
+                                Box::new(CustomColType::String),
+                            ),
+                        )
+                        .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                        CustomColDef::new("f_pii", CustomColType::Float64)
+                            .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                )
+            };
+
+            let crafted_inf = json::parse(r#"{"__tdb_non_finite_f64__":"Infinity"}"#).unwrap();
+            let crafted_nan = json::parse(r#"{"__tdb_non_finite_f64__":"NaN"}"#).unwrap();
+            let crafted_nested = json::parse(
+                r#"{"__tdb_non_finite_val__":null,"non_finite_floats":[[[],"NaN"]]}"#,
+            )
+            .unwrap();
+            let crafted_map = json::parse(r#"{"__tdb_non_finite_f64__":"-Infinity"}"#).unwrap();
+
+            let make_rows = || -> Vec<CustomRow> {
+                let mut r1 = BTreeMap::new();
+                r1.insert("id".into(), JsonValue::Int(1));
+                r1.insert("j_pii".into(), crafted_inf.clone());
+                r1.insert("m_pii".into(), crafted_map.clone());
+                r1.insert("f_pii".into(), JsonValue::Float(f64::NAN));
+                let mut r2 = BTreeMap::new();
+                r2.insert("id".into(), JsonValue::Int(2));
+                r2.insert("j_pii".into(), crafted_nan.clone());
+                r2.insert("m_pii".into(), crafted_map.clone());
+                r2.insert("f_pii".into(), JsonValue::Float(f64::INFINITY));
+                let mut r3 = BTreeMap::new();
+                r3.insert("id".into(), JsonValue::Int(3));
+                r3.insert("j_pii".into(), crafted_nested.clone());
+                r3.insert("m_pii".into(), crafted_map.clone());
+                r3.insert("f_pii".into(), JsonValue::Float(1.25));
+                vec![r1, r2, r3]
+            };
+
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            store.create_table(make_schema("t_lvl1"), false).unwrap();
+            store.create_table(make_schema("t_lvl2"), false).unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 101, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                store.insert_rows("t_lvl1", make_rows()).unwrap();
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 102, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                store.insert_rows("t_lvl2", make_rows()).unwrap();
+            });
+
+            let check_table = |store: &CustomTableStore, tbl: &str, expect_nf_float: bool, stage: &str| {
+                let mut rows = store.scan_rows(tbl, false).unwrap();
+                rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+                assert_eq!(rows.len(), 3, "{tbl} {stage}");
+                assert_eq!(rows[0].get("j_pii"), Some(&crafted_inf), "{tbl} {stage} row 1 j_pii");
+                assert_eq!(rows[1].get("j_pii"), Some(&crafted_nan), "{tbl} {stage} row 2 j_pii");
+                assert_eq!(rows[2].get("j_pii"), Some(&crafted_nested), "{tbl} {stage} row 3 j_pii");
+                for row in &rows {
+                    assert_eq!(row.get("m_pii"), Some(&crafted_map), "{tbl} {stage} m_pii");
+                }
+                if expect_nf_float {
+                    assert!(
+                        matches!(rows[0].get("f_pii"), Some(JsonValue::Float(f)) if f.is_nan()),
+                        "{tbl} {stage}: expected NaN"
+                    );
+                    assert_eq!(rows[1].get("f_pii"), Some(&JsonValue::Float(f64::INFINITY)), "{tbl} {stage}");
+                } else {
+                    assert_eq!(rows[0].get("f_pii"), Some(&JsonValue::Null), "{tbl} {stage}");
+                    assert_eq!(rows[1].get("f_pii"), Some(&JsonValue::Null), "{tbl} {stage}");
+                }
+                assert_eq!(rows[2].get("f_pii"), Some(&JsonValue::Float(1.25)), "{tbl} {stage}");
+            };
+
+            // Reopen BEFORE flush: WAL replay must keep crafted objects verbatim at both levels.
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            check_table(&store, "t_lvl1", false, "wal replay before flush");
+            check_table(&store, "t_lvl2", true, "wal replay before flush");
+
+            // Flush to .ctseg and reopen: must match WAL replay identically.
+            store.flush_table("t_lvl1").unwrap();
+            store.flush_table("t_lvl2").unwrap();
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            check_table(&store, "t_lvl1", false, "after flush and reopen");
+            check_table(&store, "t_lvl2", true, "after flush and reopen");
+
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn level1_replicated_remote_self_join_side_b_uses_legacy_evolved_coercion() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION,
+            legacy_relational_type_coercion_active,
+        };
+        use crate::storage::object_store::InMemoryObjectStore;
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        type WorkerObs = (ThreadId, bool, bool, JsonValue);
+        struct SpyObjectStore {
+            inner: InMemoryObjectStore,
+            obs: Mutex<Vec<WorkerObs>>,
+        }
+        impl SpyObjectStore {
+            fn record(&self) {
+                let entry = (
+                    std::thread::current().id(),
+                    legacy_relational_type_coercion_active(),
+                    crate::query::executor::array_temporal_norm_legacy_to_pin(),
+                    CustomColType::Float64.coerce_value(&JsonValue::String("NaN".into())),
+                );
+                self.obs.lock().unwrap().push(entry);
+            }
+            fn take_obs(&self) -> Vec<WorkerObs> {
+                std::mem::take(&mut *self.obs.lock().unwrap())
+            }
+        }
+        impl ObjectStore for SpyObjectStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.record();
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.record();
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_remote_self_join_lvl1_{}",
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "sj_evo",
+            vec![
+                CustomColDef::new("k", CustomColType::String),
+                CustomColDef::new("svc_a", CustomColType::String),
+                CustomColDef::new("svc_b", CustomColType::String),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["k".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let mk = |k: &str, a: &str, b: &str| -> CustomRow {
+            let mut m = BTreeMap::new();
+            m.insert("k".into(), JsonValue::String(k.into()));
+            m.insert("svc_a".into(), JsonValue::String(a.into()));
+            m.insert("svc_b".into(), JsonValue::String(b.into()));
+            m
+        };
+        store
+            .insert_rows(
+                "sj_evo",
+                vec![
+                    mk("k1", "alpha", "beta"),
+                    mk("k2", "alpha", "gamma"),
+                    mk("k3", "delta", "beta"),
+                ],
+            )
+            .unwrap();
+        store.flush_table("sj_evo").unwrap();
+
+        // Back the flushed segment with `SpyObjectStore` so `seg.is_remote()` is true and
+        // `execute_self_join_distinct_str_keys` spawns Side B in `std::thread::scope`.
+        let spy = Arc::new(SpyObjectStore {
+            inner: InMemoryObjectStore::new(),
+            obs: Mutex::new(Vec::new()),
+        });
+        let obj_store: Arc<dyn ObjectStore> = spy.clone();
+        {
+            let lease = store.tables.lease("sj_evo", false).unwrap();
+            let mut state = lease.edit("sj_evo").unwrap();
+            assert_eq!(state.segments.len(), 1);
+            let seg = &mut state.segments[0];
+            let local_path = match &seg.source {
+                CtsegSource::Local(p) => p.clone(),
+                CtsegSource::Remote { .. } => panic!("expected local segment before remote swap"),
+            };
+            let bytes = fs::read(&local_path).unwrap();
+            let key = "ct/sj_evo/seg_1.ctseg".to_string();
+            obj_store.put(&key, &bytes).unwrap();
+            seg.source = CtsegSource::Remote {
+                store: Arc::clone(&obj_store),
+                object_key: key,
+            };
+            assert!(seg.is_remote());
+        }
+
+        let caller_tid = std::thread::current().id();
+        let a_preds = vec![CtColPred::EqStr("svc_a".into(), "alpha".into())];
+        let b_preds = vec![CtColPred::EqStr("svc_b".into(), "beta".into())];
+
+        // Level 1: Side B spawned worker thread MUST observe legacy relational coercion,
+        // legacy array-temporal normalization, and legacy Float64('NaN') -> String("NaN").
+        store.block_cache.clear();
+        let _ = spy.take_obs();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 103, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            let cnt = store
+                .execute_self_join_distinct_str_keys("sj_evo", false, &a_preds, &b_preds, "k", true)
+                .unwrap();
+            assert_eq!(cnt, Some(1));
+        });
+        let lvl1_obs = spy.take_obs();
+        let lvl1_worker_obs: Vec<&WorkerObs> =
+            lvl1_obs.iter().filter(|(tid, ..)| *tid != caller_tid).collect();
+        assert!(
+            !lvl1_worker_obs.is_empty(),
+            "expected Side B to execute on a distinct std::thread::scope worker thread"
+        );
+        for (tid, got_rel_legacy, got_arr_legacy, coerced_nan) in lvl1_worker_obs {
+            assert!(
+                *got_rel_legacy,
+                "Side B worker {tid:?} must inherit legacy_relational_type_coercion_active at level 1"
+            );
+            assert!(
+                *got_arr_legacy,
+                "Side B worker {tid:?} must inherit array_temporal_norm_legacy at level 1"
+            );
+            assert_eq!(
+                *coerced_nan,
+                JsonValue::String("NaN".into()),
+                "Side B worker {tid:?} must keep legacy String('NaN') coercion at level 1"
+            );
+        }
+
+        // Level 2: Side B spawned worker thread observes level-2 coercion (`Float(NaN)`).
+        store.block_cache.clear();
+        let _ = spy.take_obs();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 104, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let cnt = store
+                .execute_self_join_distinct_str_keys("sj_evo", false, &a_preds, &b_preds, "k", true)
+                .unwrap();
+            assert_eq!(cnt, Some(1));
+        });
+        let lvl2_obs = spy.take_obs();
+        let lvl2_worker_obs: Vec<&WorkerObs> =
+            lvl2_obs.iter().filter(|(tid, ..)| *tid != caller_tid).collect();
+        assert!(
+            !lvl2_worker_obs.is_empty(),
+            "expected Side B to execute on a distinct std::thread::scope worker thread at level 2"
+        );
+        for (tid, got_rel_legacy, got_arr_legacy, coerced_nan) in lvl2_worker_obs {
+            assert!(
+                !*got_rel_legacy,
+                "Side B worker {tid:?} must disable legacy_relational_type_coercion_active at level 2"
+            );
+            assert!(
+                !*got_arr_legacy,
+                "Side B worker {tid:?} must disable array_temporal_norm_legacy at level 2"
+            );
+            assert!(
+                matches!(coerced_nan, JsonValue::Float(f) if f.is_nan()),
+                "Side B worker {tid:?} must coerce 'NaN' to Float(NaN) at level 2, got {coerced_nan:?}"
+            );
+        }
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_typed_path_memtable_owned_and_promoted_decimal_filter_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_lvl2_typed_mem_promo_{}",
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CustomTableStore::open(&dir).unwrap();
+
+        // 1. All-non-finite single Float64 segment (all-string DICT_STR/STRING block) + unflushed
+        //    level-1 memtable row (`materialize_memtable_row_owned` unprojected scan).
+        let f_schema = CustomTableSchema::new(
+            "all_nf_f64",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("raw", CustomColType::Float64),
+                CustomColDef::new(
+                    "arr",
+                    CustomColType::Array(Box::new(CustomColType::Float64)),
+                ),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(f_schema, false).unwrap();
+        let mk_f = |id: i64, raw: &str, arr: &[&str]| -> CustomRow {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::Int(id));
+            m.insert("raw".into(), JsonValue::String(raw.into()));
+            m.insert(
+                "arr".into(),
+                JsonValue::Array(arr.iter().map(|s| JsonValue::String((*s).into())).collect()),
+            );
+            m
+        };
+        // Insert at level 1 -> stores String("NaN") and [String("NaN"), String("Infinity")]!
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 201, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            store
+                .insert_rows(
+                    "all_nf_f64",
+                    vec![
+                        mk_f(1, "NaN", &["NaN", "Infinity"]),
+                        mk_f(2, "Infinity", &["-Infinity"]),
+                    ],
+                )
+                .unwrap();
+        });
+        // Flush rows 1 & 2 into a single all-string Float64 segment, then insert row 3 at level 1
+        // and leave it UNFLUSHED in the memtable.
+        store.flush_table("all_nf_f64").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 202, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            store
+                .insert_rows("all_nf_f64", vec![mk_f(3, "NaN", &["NaN"])])
+                .unwrap();
+        });
+
+        // At level 1: unprojected scan (`materialize_memtable_row_owned` + segment) returns legacy strings.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 203, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            let mut rows = store
+                .read_rows_filtered("all_nf_f64", &[], None, None)
+                .unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].get("raw"), Some(&JsonValue::String("NaN".into())));
+            assert_eq!(rows[2].get("raw"), Some(&JsonValue::String("NaN".into())));
+            assert_eq!(
+                rows[0].get("arr"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String("Infinity".into()),
+                ]))
+            );
+            assert_eq!(
+                rows[2].get("arr"),
+                Some(&JsonValue::Array(vec![JsonValue::String("NaN".into())]))
+            );
+        });
+
+        // At level 2: BOTH flushed all-string Float64 segment AND unflushed memtable row coerce
+        // identically on unprojected `SELECT *` AND `load_typed_columns_filtered` declines the
+        // all-string Float64 block (returning None so callers fall back to the row path).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 204, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let mut rows = store
+                .read_rows_filtered("all_nf_f64", &[], None, None)
+                .unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 3);
+            assert!(
+                matches!(rows[0].get("raw"), Some(JsonValue::Float(f)) if f.is_nan()),
+                "flushed all-string Float64 segment must read Float(NaN): {:?}",
+                rows[0]
+            );
+            assert_eq!(rows[1].get("raw"), Some(&JsonValue::Float(f64::INFINITY)));
+            assert!(
+                matches!(rows[2].get("raw"), Some(JsonValue::Float(f)) if f.is_nan()),
+                "unflushed memtable row must match flushed segment via materialize_memtable_row_owned: {:?}",
+                rows[2]
+            );
+            for (idx, row) in rows.iter().enumerate() {
+                match row.get("arr") {
+                    Some(JsonValue::Array(a)) => match idx {
+                        0 => {
+                            assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan()));
+                            assert_eq!(a[1], JsonValue::Float(f64::INFINITY));
+                        }
+                        1 => assert_eq!(a[0], JsonValue::Float(f64::NEG_INFINITY)),
+                        2 => assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan())),
+                        _ => unreachable!(),
+                    },
+                    other => panic!("unexpected arr at row {idx}: {other:?}"),
+                }
+            }
+        });
+
+        // Flush row 3 so the table has empty memtable (single-segment / multi-segment typed path),
+        // then verify `load_typed_columns_filtered` declines the all-string Float64 block at level 2.
+        store.flush_table("all_nf_f64").unwrap();
+        store.compact_table("all_nf_f64").unwrap();
+        // Also test a freshly-flushed all-string single Float64 segment (1 segment, empty memtable).
+        let single_schema = CustomTableSchema::new(
+            "single_all_str_f64",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("raw", CustomColType::Float64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(single_schema, false).unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 205, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            let mut r1 = BTreeMap::new();
+            r1.insert("id".into(), JsonValue::Int(1));
+            r1.insert("raw".into(), JsonValue::String("NaN".into()));
+            let mut r2 = BTreeMap::new();
+            r2.insert("id".into(), JsonValue::Int(2));
+            r2.insert("raw".into(), JsonValue::String("Infinity".into()));
+            store.insert_rows("single_all_str_f64", vec![r1, r2]).unwrap();
+        });
+        store.flush_table("single_all_str_f64").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 206, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let typed = store
+                .load_typed_columns_filtered(
+                    "single_all_str_f64",
+                    false,
+                    &[],
+                    &["id".into(), "raw".into()],
+                )
+                .unwrap();
+            assert!(
+                typed.is_none(),
+                "level-2 load_typed_columns_filtered must decline all-string Float64 block so row path coerces to Float(NaN)"
+            );
+            let mut rows = store
+                .read_rows_filtered("single_all_str_f64", &[], None, None)
+                .unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert!(matches!(rows[0].get("raw"), Some(JsonValue::Float(f)) if f.is_nan()));
+            assert_eq!(rows[1].get("raw"), Some(&JsonValue::Float(f64::INFINITY)));
+        });
+
+        // 2. Promoted-extra Decimal column: WHERE filter must evaluate the exact same f64 value
+        //    as the read path (and match after compaction) at level 2!
+        let mut p_schema = CustomTableSchema::new(
+            "promo_dec",
+            vec![CustomColDef::new("id", CustomColType::Int64)],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        p_schema.allow_extra_columns = true;
+        store.create_table(p_schema, false).unwrap();
+        let big_str = "12345678901234567890.123456";
+        let mut pr = BTreeMap::new();
+        pr.insert("id".into(), JsonValue::Int(1));
+        pr.insert("amt".into(), JsonValue::String(big_str.into()));
+        store.insert_rows("promo_dec", vec![pr]).unwrap();
+        store.flush_table("promo_dec").unwrap();
+        // Promote `amt` from `__extra` to declared `Decimal(38, 6)`!
+        store
+            .add_column(
+                "promo_dec",
+                CustomColDef::new(
+                    "amt",
+                    CustomColType::Decimal {
+                        precision: 38,
+                        scale: 6,
+                    },
+                ),
+                AddColumnPosition::Last,
+                false,
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        let assert_promo_consistent = |stage: &str| {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 207, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                let all = store
+                    .read_rows_filtered("promo_dec", &[], None, None)
+                    .unwrap();
+                assert_eq!(all.len(), 1, "{stage}");
+                assert!(
+                    matches!(all[0].get("amt"), Some(JsonValue::Float(_))),
+                    "{stage}: promoted Decimal read must return legacy Float, got {:?}",
+                    all[0].get("amt")
+                );
+                // EqStr(big_str) must NOT match because promoted filter uses the same f64
+                // evolution coercion as read (never exact String)!
+                let by_str = store
+                    .read_rows_filtered(
+                        "promo_dec",
+                        &[CtColPred::EqStr("amt".into(), big_str.into())],
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert!(
+                    by_str.is_empty(),
+                    "{stage}: promoted Decimal filter must match read value (Float, not String), got {by_str:?}"
+                );
+                let by_num = store
+                    .read_rows_filtered(
+                        "promo_dec",
+                        &[CtColPred::GtNum("amt".into(), 1.0e19)],
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(by_num.len(), 1, "{stage}: numeric filter must match promoted Decimal Float");
+            });
+        };
+        assert_promo_consistent("before compaction (promoted __extra)");
+        // Add a second segment and compact so the promotion is baked into a declared column block.
+        let mut pr2 = BTreeMap::new();
+        pr2.insert("id".into(), JsonValue::Int(2));
+        pr2.insert("amt".into(), JsonValue::Float(1.0));
+        store.insert_rows("promo_dec", vec![pr2]).unwrap();
+        store.flush_table("promo_dec").unwrap();
+        store.compact_table("promo_dec").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 208, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let by_str = store
+                .read_rows_filtered(
+                    "promo_dec",
+                    &[CtColPred::EqStr("amt".into(), big_str.into())],
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                by_str.is_empty(),
+                "after compaction, promoted Decimal filter must still match before-compaction result"
+            );
+            let by_num = store
+                .read_rows_filtered(
+                    "promo_dec",
+                    &[CtColPred::GtNum("amt".into(), 1.0e19)],
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(by_num.len(), 1);
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_string_members_and_memtable_predicate_pushdown_match_flushed_segments() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_variant_and_memtable_pred_{}",
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CustomTableStore::open(&dir).unwrap();
+
+        // 1. `Variant(String, Float64)` holding String("123") and String("NaN"):
+        //    MUST stay String before flush AND after flush at both level 1 and level 2 (and direct).
+        let v_schema = CustomTableSchema::new(
+            "var_str_f64",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new(
+                    "v",
+                    CustomColType::Variant(vec![CustomColType::String, CustomColType::Float64]),
+                ),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(v_schema, false).unwrap();
+        let mk_v = |id: i64, val: JsonValue| -> CustomRow {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::Int(id));
+            m.insert("v".into(), val);
+            m
+        };
+        store
+            .insert_rows(
+                "var_str_f64",
+                vec![
+                    mk_v(1, JsonValue::String("123".into())),
+                    mk_v(2, JsonValue::String("NaN".into())),
+                    mk_v(3, JsonValue::Float(4.5)),
+                ],
+            )
+            .unwrap();
+
+        let assert_variant_strings = |stage: &str| {
+            let check = |label: &str| {
+                let mut rows = store
+                    .read_rows_filtered("var_str_f64", &[], None, None)
+                    .unwrap();
+                rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+                assert_eq!(rows.len(), 3, "{stage} ({label})");
+                assert_eq!(
+                    rows[0].get("v"),
+                    Some(&JsonValue::String("123".into())),
+                    "{stage} ({label}): Variant String('123') must stay String"
+                );
+                assert_eq!(
+                    rows[1].get("v"),
+                    Some(&JsonValue::String("NaN".into())),
+                    "{stage} ({label}): Variant String('NaN') must stay String"
+                );
+                assert_eq!(
+                    rows[2].get("v"),
+                    Some(&JsonValue::Float(4.5)),
+                    "{stage} ({label})"
+                );
+            };
+            check("direct");
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 210, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                check("level-1");
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 211, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                check("level-2");
+            });
+        };
+        assert_variant_strings("before flush (memtable)");
+        store.flush_table("var_str_f64").unwrap();
+        assert_variant_strings("after flush (.ctseg)");
+
+        // 2. Level-2 predicate pushdown parity between unflushed memtable and flushed `.ctseg`
+        //    for padded (`' Infinity '`, `' -Infinity '`, `' NaN '`) AND unpadded (`'NaN'`,
+        //    `'infinity'`) legacy strings written into `Float64` at level 1.
+        let mk_f_table = |name: &str| {
+            let schema = CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("raw", CustomColType::Float64),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 212, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                let rows = [
+                    (1, " NaN "),
+                    (2, " Infinity "),
+                    (3, " -Infinity "),
+                    (4, "NaN"),
+                    (5, "infinity"),
+                ]
+                .into_iter()
+                .map(|(id, s)| {
+                    let mut m = BTreeMap::new();
+                    m.insert("id".into(), JsonValue::Int(id));
+                    m.insert("raw".into(), JsonValue::String(s.into()));
+                    m
+                })
+                .collect();
+                store.insert_rows(name, rows).unwrap();
+            });
+        };
+        mk_f_table("pred_memtable");
+        mk_f_table("pred_flushed");
+        store.flush_table("pred_flushed").unwrap();
+
+        let ids_matching = |tbl: &str, preds: &[CtColPred]| -> Vec<i64> {
+            let mut ids: Vec<i64> = store
+                .read_rows_filtered(tbl, preds, None, None)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.get("id").and_then(JsonValue::as_i64))
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        // At level 2: unflushed memtable and flushed `.ctseg` MUST return identical row IDs for
+        // GtNum, LtNum, IsNotNull, EqStr("NaN"), EqStr("infinity"), and NotEqStr("NaN").
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 213, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let cases: &[(&str, Vec<CtColPred>, Vec<i64>)] = &[
+                ("GtNum(0)", vec![CtColPred::GtNum("raw".into(), 0.0)], vec![2, 5]),
+                ("LtNum(0)", vec![CtColPred::LtNum("raw".into(), 0.0)], vec![3]),
+                (
+                    "IsNotNull",
+                    vec![CtColPred::IsNotNull("raw".into())],
+                    vec![1, 2, 3, 4, 5],
+                ),
+                (
+                    "EqStr(NaN)",
+                    vec![CtColPred::EqStr("raw".into(), "NaN".into())],
+                    vec![],
+                ),
+                (
+                    "EqStr(infinity)",
+                    vec![CtColPred::EqStr("raw".into(), "infinity".into())],
+                    vec![2, 5],
+                ),
+                (
+                    "NotEqStr(NaN)",
+                    vec![CtColPred::NotEqStr("raw".into(), "NaN".into())],
+                    vec![1, 2, 3, 4, 5],
+                ),
+            ];
+            for (label, preds, expected) in cases {
+                let got_mem = ids_matching("pred_memtable", preds);
+                let got_seg = ids_matching("pred_flushed", preds);
+                assert_eq!(
+                    got_mem, *expected,
+                    "level-2 memtable predicate {label} mismatch"
+                );
+                assert_eq!(
+                    got_seg, *expected,
+                    "level-2 flushed predicate {label} mismatch"
+                );
+                assert_eq!(
+                    got_mem, got_seg,
+                    "level-2 memtable vs flushed mismatch on {label}"
+                );
+            }
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_float_containers_match_across_memtable_projection_clear_and_flush() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_variant_containers_{}_{}",
+            std::process::id(),
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        let make_table = |name: &str, include_sibling_float: bool| {
+            let mut cols = vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("note", CustomColType::String),
+            ];
+            if include_sibling_float {
+                cols.push(CustomColDef::new("raw_f", CustomColType::Float64));
+            }
+            cols.extend(vec![
+                CustomColDef::new(
+                    "vs",
+                    CustomColType::Variant(vec![CustomColType::String, CustomColType::Float64]),
+                ),
+                CustomColDef::new(
+                    "va",
+                    CustomColType::Variant(vec![
+                        CustomColType::String,
+                        CustomColType::Array(Box::new(CustomColType::Float64)),
+                    ]),
+                ),
+                CustomColDef::new(
+                    "vt",
+                    CustomColType::Variant(vec![
+                        CustomColType::String,
+                        CustomColType::Tuple(vec![
+                            CustomColType::String,
+                            CustomColType::Float64,
+                        ]),
+                    ]),
+                ),
+                CustomColDef::new(
+                    "vm",
+                    CustomColType::Variant(vec![
+                        CustomColType::String,
+                        CustomColType::Map(
+                            Box::new(CustomColType::String),
+                            Box::new(CustomColType::Float64),
+                        ),
+                    ]),
+                ),
+                CustomColDef::new(
+                    "va_str_first",
+                    CustomColType::Variant(vec![
+                        CustomColType::Array(Box::new(CustomColType::String)),
+                        CustomColType::Array(Box::new(CustomColType::Float64)),
+                    ]),
+                ),
+                CustomColDef::new(
+                    "vm_json_first",
+                    CustomColType::Variant(vec![
+                        CustomColType::Json,
+                        CustomColType::Map(
+                            Box::new(CustomColType::String),
+                            Box::new(CustomColType::Float64),
+                        ),
+                    ]),
+                ),
+            ]);
+            let schema = CustomTableSchema::new(
+                name,
+                cols,
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 220, || {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                let mut r1 = BTreeMap::new();
+                r1.insert("id".into(), JsonValue::Int(1));
+                r1.insert("note".into(), JsonValue::String("keep".into()));
+                if include_sibling_float {
+                    r1.insert("raw_f".into(), JsonValue::String("NaN".into()));
+                }
+                r1.insert("vs".into(), JsonValue::String("NaN".into()));
+                r1.insert(
+                    "va".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::String("NaN".into()),
+                        JsonValue::String(" Infinity ".into()),
+                    ]),
+                );
+                r1.insert(
+                    "vt".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::String("123".into()),
+                        JsonValue::String(" -Infinity ".into()),
+                    ]),
+                );
+                let mut m1 = BTreeMap::new();
+                m1.insert("k".into(), JsonValue::String("-Infinity".into()));
+                r1.insert("vm".into(), JsonValue::Object(m1.clone()));
+                r1.insert(
+                    "va_str_first".into(),
+                    JsonValue::Array(vec![JsonValue::String("NaN".into())]),
+                );
+                r1.insert("vm_json_first".into(), JsonValue::Object(m1));
+
+                let mut r2 = BTreeMap::new();
+                r2.insert("id".into(), JsonValue::Int(2));
+                r2.insert("note".into(), JsonValue::String("keep2".into()));
+                if include_sibling_float {
+                    r2.insert("raw_f".into(), JsonValue::Float(1.5));
+                }
+                r2.insert("vs".into(), JsonValue::String("123".into()));
+                r2.insert("va".into(), JsonValue::String("[\"NaN\"]".into()));
+                r2.insert("vt".into(), JsonValue::String("[\"NaN\"]".into()));
+                r2.insert("vm".into(), JsonValue::String("{\"k\":\"NaN\"}".into()));
+                r2.insert(
+                    "va_str_first".into(),
+                    JsonValue::Array(vec![JsonValue::String("123".into())]),
+                );
+                let mut m2 = BTreeMap::new();
+                m2.insert("k".into(), JsonValue::String("NaN".into()));
+                r2.insert("vm_json_first".into(), JsonValue::Object(m2));
+
+                store.insert_rows(name, vec![r1, r2]).unwrap();
+            });
+        };
+
+        make_table("vc_only_mem", false);
+        make_table("vc_only_flushed", false);
+        store.flush_table("vc_only_flushed").unwrap();
+        make_table("vc_mem", true);
+        make_table("vc_mem_cleared", true);
+        store
+            .clear_column("vc_mem_cleared", "note", false, None, true, None)
+            .unwrap();
+        make_table("vc_flushed", true);
+        store.flush_table("vc_flushed").unwrap();
+
+        let proj: Vec<String> = vec![
+            "id".into(),
+            "vs".into(),
+            "va".into(),
+            "vt".into(),
+            "vm".into(),
+            "va_str_first".into(),
+            "vm_json_first".into(),
+        ];
+
+        let check_level1 = |tbl: &str, needed: Option<&[String]>, tag: &str| {
+            let mut rows = store.read_rows_filtered(tbl, &[], needed, None).unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 2, "{tag}");
+            assert_eq!(rows[0].get("vs"), Some(&JsonValue::String("NaN".into())), "{tag}");
+            assert_eq!(
+                rows[0].get("va"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String(" Infinity ".into()),
+                ])),
+                "{tag}"
+            );
+            assert_eq!(
+                rows[0].get("vt"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("123".into()),
+                    JsonValue::String(" -Infinity ".into()),
+                ])),
+                "{tag}"
+            );
+            let mut exp_m = BTreeMap::new();
+            exp_m.insert("k".into(), JsonValue::String("-Infinity".into()));
+            assert_eq!(rows[0].get("vm"), Some(&JsonValue::Object(exp_m.clone())), "{tag}");
+            assert_eq!(
+                rows[0].get("va_str_first"),
+                Some(&JsonValue::Array(vec![JsonValue::String("NaN".into())])),
+                "{tag}"
+            );
+            assert_eq!(rows[0].get("vm_json_first"), Some(&JsonValue::Object(exp_m)), "{tag}");
+            assert_eq!(rows[1].get("vs"), Some(&JsonValue::String("123".into())), "{tag}");
+            assert_eq!(rows[1].get("va"), Some(&JsonValue::String("[\"NaN\"]".into())), "{tag}");
+        };
+
+        let check_level2 = |tbl: &str, needed: Option<&[String]>, tag: &str| {
+            let mut rows = store.read_rows_filtered(tbl, &[], needed, None).unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 2, "{tag}");
+            assert_eq!(
+                rows[0].get("vs"),
+                Some(&JsonValue::String("NaN".into())),
+                "{tag}: Variant(String, Float64) must keep String('NaN')"
+            );
+            match rows[0].get("va") {
+                Some(JsonValue::Array(items)) => {
+                    assert_eq!(items.len(), 2, "{tag}");
+                    assert!(
+                        matches!(items[0], JsonValue::Float(f) if f.is_nan()),
+                        "{tag}: va[0] expected Float(NaN), got {:?}",
+                        items[0]
+                    );
+                    assert!(
+                        matches!(items[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_positive()),
+                        "{tag}: va[1] expected Float(+inf), got {:?}",
+                        items[1]
+                    );
+                }
+                other => panic!("{tag}: expected Array for va, got {other:?}"),
+            }
+            match rows[0].get("vt") {
+                Some(JsonValue::Array(items)) => {
+                    assert_eq!(items.len(), 2, "{tag}");
+                    assert_eq!(items[0], JsonValue::String("123".into()), "{tag}");
+                    assert!(
+                        matches!(items[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_negative()),
+                        "{tag}: vt[1] expected Float(-inf), got {:?}",
+                        items[1]
+                    );
+                }
+                other => panic!("{tag}: expected Array for vt, got {other:?}"),
+            }
+            match rows[0].get("vm") {
+                Some(JsonValue::Object(map)) => {
+                    assert!(
+                        matches!(map.get("k"), Some(JsonValue::Float(f)) if f.is_infinite() && f.is_sign_negative()),
+                        "{tag}: vm['k'] expected Float(-inf), got {:?}",
+                        map.get("k")
+                    );
+                }
+                other => panic!("{tag}: expected Object for vm, got {other:?}"),
+            }
+            assert_eq!(
+                rows[0].get("va_str_first"),
+                Some(&JsonValue::Array(vec![JsonValue::String("NaN".into())])),
+                "{tag}: Variant(Array(String), Array(Float64)) must pick Array(String)"
+            );
+            let mut exp_json = BTreeMap::new();
+            exp_json.insert("k".into(), JsonValue::String("-Infinity".into()));
+            assert_eq!(
+                rows[0].get("vm_json_first"),
+                Some(&JsonValue::Object(exp_json)),
+                "{tag}: Variant(Json, Map(String, Float64)) must pick Json"
+            );
+            assert_eq!(
+                rows[1].get("vs"),
+                Some(&JsonValue::String("123".into())),
+                "{tag}: Variant(String, Float64) row 2 must keep String('123')"
+            );
+            assert_eq!(
+                rows[1].get("va"),
+                Some(&JsonValue::String("[\"NaN\"]".into())),
+                "{tag}: Variant(String, Array(Float64)) String value must stay String"
+            );
+            assert_eq!(
+                rows[1].get("vt"),
+                Some(&JsonValue::String("[\"NaN\"]".into())),
+                "{tag}"
+            );
+            assert_eq!(
+                rows[1].get("vm"),
+                Some(&JsonValue::String("{\"k\":\"NaN\"}".into())),
+                "{tag}"
+            );
+        };
+
+        // Level 1: all paths return legacy strings identically.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 221, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            for tbl in [
+                "vc_only_mem",
+                "vc_only_flushed",
+                "vc_mem",
+                "vc_mem_cleared",
+                "vc_flushed",
+            ] {
+                check_level1(tbl, None, &format!("lvl1 {tbl} unprojected"));
+                check_level1(tbl, Some(&proj), &format!("lvl1 {tbl} projected"));
+            }
+        });
+
+        // Level 2: unprojected memtable (with and without sibling Float column), projected
+        // memtable, cleared-col memtable, flushed `.ctseg`, and predicate pushdown ALL agree 100%.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 222, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            for tbl in [
+                "vc_only_mem",
+                "vc_only_flushed",
+                "vc_mem",
+                "vc_mem_cleared",
+                "vc_flushed",
+            ] {
+                check_level2(tbl, None, &format!("lvl2 {tbl} unprojected"));
+                check_level2(tbl, Some(&proj), &format!("lvl2 {tbl} projected"));
+            }
+            // Predicate pushdown parity on Variant columns between memtable and flushed segment.
+            let ids_for = |tbl: &str, preds: &[CtColPred]| -> Vec<i64> {
+                let mut ids: Vec<i64> = store
+                    .read_rows_filtered(tbl, preds, None, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|r| r.get("id").and_then(JsonValue::as_i64))
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
+            for (label, preds, expected) in [
+                ("vs=NaN", vec![CtColPred::EqStr("vs".into(), "NaN".into())], vec![1]),
+                ("vs=123", vec![CtColPred::EqStr("vs".into(), "123".into())], vec![2]),
+                (
+                    "va=str_arr",
+                    vec![CtColPred::EqStr("va".into(), "[\"NaN\"]".into())],
+                    vec![2],
+                ),
+            ] {
+                let m = ids_for("vc_mem", &preds);
+                let mc = ids_for("vc_mem_cleared", &preds);
+                let f = ids_for("vc_flushed", &preds);
+                assert_eq!(m, expected, "lvl2 memtable predicate {label}");
+                assert_eq!(mc, expected, "lvl2 cleared memtable predicate {label}");
+                assert_eq!(f, expected, "lvl2 flushed predicate {label}");
+            }
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_ctseg_preserves_non_finite_floats_in_containers_and_mixed_blocks() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lvl2_ctseg_nf_containers_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_rows(1024);
+
+        let make_schema = |name: &str, engine: CustomTableEngine| -> CustomTableSchema {
+            let mut schema = CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("arr", CustomColType::Array(Box::new(CustomColType::Float64))),
+                    CustomColDef::new(
+                        "arr2",
+                        CustomColType::Array(Box::new(CustomColType::Array(Box::new(
+                            CustomColType::Float64,
+                        )))),
+                    ),
+                    CustomColDef::new(
+                        "mp",
+                        CustomColType::Map(
+                            Box::new(CustomColType::String),
+                            Box::new(CustomColType::Float64),
+                        ),
+                    ),
+                    CustomColDef::new(
+                        "tup",
+                        CustomColType::Tuple(vec![CustomColType::String, CustomColType::Float64]),
+                    ),
+                    CustomColDef::new(
+                        "va",
+                        CustomColType::Variant(vec![
+                            CustomColType::String,
+                            CustomColType::Array(Box::new(CustomColType::Float64)),
+                        ]),
+                    ),
+                    CustomColDef::new(
+                        "vm",
+                        CustomColType::Variant(vec![
+                            CustomColType::String,
+                            CustomColType::Map(
+                                Box::new(CustomColType::String),
+                                Box::new(CustomColType::Float64),
+                            ),
+                        ]),
+                    ),
+                    CustomColDef::new(
+                        "mixed_f",
+                        CustomColType::Nullable(Box::new(CustomColType::Float64)),
+                    ),
+                ],
+                engine,
+                vec!["id".into()],
+            );
+            schema.allow_extra_columns = true;
+            schema
+        };
+
+        let row_batch_1 = || -> Vec<BTreeMap<String, JsonValue>> {
+            let mut m1 = BTreeMap::new();
+            m1.insert("nan_k".into(), JsonValue::String("NaN".into()));
+            m1.insert("pinf_k".into(), JsonValue::String("Infinity".into()));
+            m1.insert("ninf_k".into(), JsonValue::String("-Infinity".into()));
+            m1.insert("fin_k".into(), JsonValue::Float(1.5));
+
+            let mut vm1 = BTreeMap::new();
+            vm1.insert("x".into(), JsonValue::String("-Infinity".into()));
+
+            let mut ext1 = BTreeMap::new();
+            ext1.insert(
+                "nested".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Float(f64::NAN),
+                    JsonValue::Null,
+                    JsonValue::String("NaN".into()),
+                    JsonValue::Float(f64::INFINITY),
+                ]),
+            );
+
+            let mut r1 = BTreeMap::new();
+            r1.insert("id".into(), JsonValue::Int(1));
+            r1.insert(
+                "arr".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String("Infinity".into()),
+                    JsonValue::String("-Infinity".into()),
+                    JsonValue::Null,
+                    JsonValue::Float(2.25),
+                ]),
+            );
+            r1.insert(
+                "arr2".into(),
+                JsonValue::Array(vec![JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String("-Infinity".into()),
+                ])]),
+            );
+            r1.insert("mp".into(), JsonValue::Object(m1));
+            r1.insert(
+                "tup".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String("Infinity".into()),
+                ]),
+            );
+            r1.insert(
+                "va".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String("-Infinity".into()),
+                ]),
+            );
+            r1.insert("vm".into(), JsonValue::Object(vm1));
+            r1.insert("mixed_f".into(), JsonValue::String("NaN".into()));
+            r1.insert("extra_payload".into(), JsonValue::Object(ext1));
+            vec![r1]
+        };
+
+        let row_batch_2 = || -> Vec<BTreeMap<String, JsonValue>> {
+            let mut m2 = BTreeMap::new();
+            m2.insert("fin_k".into(), JsonValue::Float(3.5));
+
+            let mut r2 = BTreeMap::new();
+            r2.insert("id".into(), JsonValue::Int(2));
+            r2.insert("arr".into(), JsonValue::Array(vec![JsonValue::Float(4.5)]));
+            r2.insert(
+                "arr2".into(),
+                JsonValue::Array(vec![JsonValue::Array(vec![JsonValue::Float(5.5)])]),
+            );
+            r2.insert("mp".into(), JsonValue::Object(m2));
+            r2.insert(
+                "tup".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("ok".into()),
+                    JsonValue::Float(6.5),
+                ]),
+            );
+            r2.insert("va".into(), JsonValue::String("[\"NaN\"]".into()));
+            r2.insert("vm".into(), JsonValue::String("{\"x\":\"NaN\"}".into()));
+            r2.insert("mixed_f".into(), JsonValue::String("keep_str".into()));
+            vec![r2]
+        };
+
+        for (name, eng) in [
+            ("nf_mem", CustomTableEngine::MergeTree),
+            ("nf_flush", CustomTableEngine::MergeTree),
+            ("nf_col_compact", CustomTableEngine::MergeTree),
+            (
+                "nf_row_compact",
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: None,
+                    is_deleted_col: None,
+                },
+            ),
+            ("nf_finite_only", CustomTableEngine::MergeTree),
+        ] {
+            store.create_table(make_schema(name, eng), false).unwrap();
+        }
+
+        // Insert under apply level 2: write-time coercion produces Float(NaN / ±Inf) in memtable.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 301, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            for tbl in ["nf_mem", "nf_flush", "nf_col_compact", "nf_row_compact"] {
+                store.insert_rows(tbl, row_batch_1()).unwrap();
+            }
+            // Flush batch 1 separately for compaction tables so they have 2 segments to merge.
+            store.flush_table("nf_col_compact").unwrap();
+            store.flush_table("nf_row_compact").unwrap();
+
+            for tbl in ["nf_mem", "nf_flush", "nf_col_compact", "nf_row_compact"] {
+                store.insert_rows(tbl, row_batch_2()).unwrap();
+            }
+            store.flush_table("nf_flush").unwrap();
+            store.flush_table("nf_col_compact").unwrap();
+            store.flush_table("nf_row_compact").unwrap();
+
+            store.compact_table("nf_col_compact").unwrap();
+            store.compact_table("nf_row_compact").unwrap();
+
+            // Finite-only table at level 2 must NOT use COL_ENC_JSON_LINES_NF.
+            store.insert_rows("nf_finite_only", row_batch_2()).unwrap();
+            store.flush_table("nf_finite_only").unwrap();
+        });
+
+        // Verify raw `.ctseg` encoding tags on disk:
+        // - nf_flush uses COL_ENC_JSON_LINES_NF for container/mixed/extra columns containing specials
+        // - nf_finite_only uses ZERO COL_ENC_JSON_LINES_NF blocks (100% unchanged format)
+        {
+            let kr = store.key_ring_clone();
+            let check_tags = |tbl: &str| -> HashMap<String, u8> {
+                let g = store.tables.get(tbl).unwrap();
+                assert!(!g.segments.is_empty(), "{tbl} must have flushed segments");
+                let seg = &g.segments[0];
+                let file_bytes = fs::read(&seg.path).unwrap();
+                let mut tags = HashMap::new();
+                for ent in seg.cols_by_id.values() {
+                    let raw = decompress_ctseg_slice_verified(
+                        seg,
+                        ent,
+                        &file_bytes,
+                        &g.schema,
+                        kr.as_ref(),
+                    )
+                    .unwrap();
+                    tags.insert(ent.col_name.clone(), raw[0]);
+                }
+                tags
+            };
+            let nf_tags = check_tags("nf_flush");
+            for col in ["arr", "arr2", "mp", "tup", "va", "vm", "mixed_f", "__extra"] {
+                assert_eq!(
+                    nf_tags.get(col).copied(),
+                    Some(COL_ENC_JSON_LINES_NF),
+                    "nf_flush column '{col}' expected COL_ENC_JSON_LINES_NF"
+                );
+            }
+            let fin_tags = check_tags("nf_finite_only");
+            for (col, &tag) in &fin_tags {
+                assert_ne!(
+                    tag, COL_ENC_JSON_LINES_NF,
+                    "finite-only level-2 column '{col}' must not emit COL_ENC_JSON_LINES_NF"
+                );
+            }
+            assert_eq!(
+                fin_tags.get("arr").copied(),
+                Some(COL_ENC_JSON_LINES),
+                "finite-only Array column must keep COL_ENC_JSON_LINES"
+            );
+            assert_eq!(
+                fin_tags.get("mp").copied(),
+                Some(COL_ENC_MAP_SHREDDED),
+                "finite-only Map column must keep COL_ENC_MAP_SHREDDED"
+            );
+        }
+
+        let assert_nf_rows =
+            |st: &CustomTableStore, tbl: &str, proj: Option<&[String]>, tag: &str| {
+            let mut rows = st.read_rows_filtered(tbl, &[], proj, None).unwrap();
+            rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+            assert_eq!(rows.len(), 2, "{tag}: expected 2 rows");
+
+            // Row 1: NaN, +Inf, -Inf preserved losslessly (NEVER NULL!), literal null stays Null,
+            // literal String("NaN") stays String("NaN").
+            match rows[0].get("arr") {
+                Some(JsonValue::Array(a)) => {
+                    assert_eq!(a.len(), 5, "{tag}: arr len");
+                    assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan()), "{tag}: arr[0]={:?}", a[0]);
+                    assert!(matches!(a[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_positive()), "{tag}: arr[1]={:?}", a[1]);
+                    assert!(matches!(a[2], JsonValue::Float(f) if f.is_infinite() && f.is_sign_negative()), "{tag}: arr[2]={:?}", a[2]);
+                    assert_eq!(a[3], JsonValue::Null, "{tag}: literal null in arr[3]");
+                    assert_eq!(a[4], JsonValue::Float(2.25), "{tag}: finite arr[4]");
+                }
+                other => panic!("{tag}: expected Array for arr, got {other:?}"),
+            }
+            match rows[0].get("arr2") {
+                Some(JsonValue::Array(outer)) => match &outer[0] {
+                    JsonValue::Array(inner) => {
+                        assert!(matches!(inner[0], JsonValue::Float(f) if f.is_nan()), "{tag}: arr2[0][0]={:?}", inner[0]);
+                        assert!(matches!(inner[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_negative()), "{tag}: arr2[0][1]={:?}", inner[1]);
+                    }
+                    other => panic!("{tag}: arr2 inner {other:?}"),
+                },
+                other => panic!("{tag}: arr2 {other:?}"),
+            }
+            match rows[0].get("mp") {
+                Some(JsonValue::Object(m)) => {
+                    assert!(matches!(m.get("nan_k"), Some(JsonValue::Float(f)) if f.is_nan()), "{tag}: mp[nan_k]={:?}", m.get("nan_k"));
+                    assert!(matches!(m.get("pinf_k"), Some(JsonValue::Float(f)) if f.is_infinite() && f.is_sign_positive()), "{tag}: mp[pinf_k]={:?}", m.get("pinf_k"));
+                    assert!(matches!(m.get("ninf_k"), Some(JsonValue::Float(f)) if f.is_infinite() && f.is_sign_negative()), "{tag}: mp[ninf_k]={:?}", m.get("ninf_k"));
+                    assert_eq!(m.get("fin_k"), Some(&JsonValue::Float(1.5)), "{tag}: mp[fin_k]");
+                }
+                other => panic!("{tag}: mp {other:?}"),
+            }
+            match rows[0].get("tup") {
+                Some(JsonValue::Array(t)) => {
+                    assert_eq!(t[0], JsonValue::String("NaN".into()), "{tag}: tup[0] string");
+                    assert!(matches!(t[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_positive()), "{tag}: tup[1]={:?}", t[1]);
+                }
+                other => panic!("{tag}: tup {other:?}"),
+            }
+            match rows[0].get("va") {
+                Some(JsonValue::Array(a)) => {
+                    assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan()), "{tag}: va[0]={:?}", a[0]);
+                    assert!(matches!(a[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_negative()), "{tag}: va[1]={:?}", a[1]);
+                }
+                other => panic!("{tag}: va {other:?}"),
+            }
+            match rows[0].get("vm") {
+                Some(JsonValue::Object(m)) => {
+                    assert!(matches!(m.get("x"), Some(JsonValue::Float(f)) if f.is_infinite() && f.is_sign_negative()), "{tag}: vm[x]={:?}", m.get("x"));
+                }
+                other => panic!("{tag}: vm {other:?}"),
+            }
+            assert!(
+                matches!(rows[0].get("mixed_f"), Some(JsonValue::Float(f)) if f.is_nan()),
+                "{tag}: mixed_f row 1 expected Float(NaN), got {:?}",
+                rows[0].get("mixed_f")
+            );
+            if proj.is_none() {
+                match rows[0].get("extra_payload") {
+                    Some(JsonValue::Object(ext)) => match ext.get("nested") {
+                        Some(JsonValue::Array(a)) => {
+                            assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan()), "{tag}: extra[0]={:?}", a[0]);
+                            assert_eq!(a[1], JsonValue::Null, "{tag}: extra[1]");
+                            assert_eq!(a[2], JsonValue::String("NaN".into()), "{tag}: extra[2]");
+                            assert!(matches!(a[3], JsonValue::Float(f) if f.is_infinite() && f.is_sign_positive()), "{tag}: extra[3]={:?}", a[3]);
+                        }
+                        other => panic!("{tag}: extra nested {other:?}"),
+                    },
+                    other => panic!("{tag}: extra_payload {other:?}"),
+                }
+            }
+
+            // Row 2: String members of Variant & non-numeric string in mixed_f stay intact.
+            assert_eq!(rows[1].get("va"), Some(&JsonValue::String("[\"NaN\"]".into())), "{tag}");
+            assert_eq!(rows[1].get("vm"), Some(&JsonValue::String("{\"x\":\"NaN\"}".into())), "{tag}");
+            assert_eq!(rows[1].get("mixed_f"), Some(&JsonValue::String("keep_str".into())), "{tag}");
+        };
+
+        let proj: Vec<String> = ["id", "arr", "arr2", "mp", "tup", "va", "vm", "mixed_f"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        for tbl in ["nf_mem", "nf_flush", "nf_col_compact", "nf_row_compact"] {
+            assert_nf_rows(&store, tbl, None, &format!("{tbl} unprojected"));
+            assert_nf_rows(&store, tbl, Some(&proj), &format!("{tbl} projected"));
+            // Selective row decode + raw-block predicate filter on COL_ENC_JSON_LINES_NF!
+            let sel = store
+                .read_rows_filtered(
+                    tbl,
+                    &[CtColPred::EqNum("id".into(), 1.0)],
+                    Some(&proj),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(sel.len(), 1, "{tbl}: selective id=1");
+            assert!(matches!(
+                sel[0].get("mixed_f"),
+                Some(JsonValue::Float(f)) if f.is_nan()
+            ));
+            let va_str = store
+                .read_rows_filtered(
+                    tbl,
+                    &[CtColPred::EqStr("va".into(), "[\"NaN\"]".into())],
+                    Some(&proj),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(va_str.len(), 1, "{tbl}: EqStr predicate on va");
+            assert_eq!(va_str[0].get("id"), Some(&JsonValue::Int(2)));
+        }
+
+        // Reopen store from disk and verify `.ctseg` persistence + TDE upgrade rewrite!
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        for tbl in ["nf_mem", "nf_flush", "nf_col_compact", "nf_row_compact"] {
+            assert_nf_rows(&reopened, tbl, None, &format!("reopened {tbl}"));
+        }
+        let kr = KeyRing::new(
+            1,
+            crate::crypto::aead::derive_key_from_secret("nf-ctseg-tde-test"),
+        );
+        reopened
+            .upgrade_to_tde_key_ring(|| Ok(kr.clone()))
+            .unwrap();
+        for tbl in ["nf_flush", "nf_col_compact", "nf_row_compact"] {
+            assert_nf_rows(&reopened, tbl, None, &format!("tde {tbl}"));
+        }
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_compaction_of_legacy_level1_container_specials_preserves_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lvl2_compact_legacy_lvl1_specials_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_rows(1024);
+
+        let make_schema = |name: &str, engine: CustomTableEngine| -> CustomTableSchema {
+            CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("arr", CustomColType::Array(Box::new(CustomColType::Float64))),
+                    CustomColDef::new(
+                        "mp",
+                        CustomColType::Map(
+                            Box::new(CustomColType::String),
+                            Box::new(CustomColType::Float64),
+                        ),
+                    ),
+                    CustomColDef::new(
+                        "tup",
+                        CustomColType::Tuple(vec![CustomColType::String, CustomColType::Float64]),
+                    ),
+                    CustomColDef::new(
+                        "va",
+                        CustomColType::Variant(vec![
+                            CustomColType::String,
+                            CustomColType::Array(Box::new(CustomColType::Float64)),
+                        ]),
+                    ),
+                ],
+                engine,
+                vec!["id".into()],
+            )
+        };
+
+        let legacy_row = |id: i64| -> BTreeMap<String, JsonValue> {
+            let mut mp = BTreeMap::new();
+            mp.insert("k".into(), JsonValue::String("-Infinity".into()));
+            let mut r = BTreeMap::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r.insert(
+                "arr".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String("Infinity".into()),
+                ]),
+            );
+            r.insert("mp".into(), JsonValue::Object(mp));
+            r.insert(
+                "tup".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("tag".into()),
+                    JsonValue::String("NaN".into()),
+                ]),
+            );
+            r.insert(
+                "va".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::String("-Infinity".into()),
+                ]),
+            );
+            r
+        };
+
+        for (name, eng) in [
+            ("leg_mem", CustomTableEngine::MergeTree),
+            ("leg_uncompacted", CustomTableEngine::MergeTree),
+            ("leg_col_compact", CustomTableEngine::MergeTree),
+            (
+                "leg_row_compact",
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: None,
+                    is_deleted_col: None,
+                },
+            ),
+            (
+                "leg_lvl1_compact",
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: None,
+                    is_deleted_col: None,
+                },
+            ),
+        ] {
+            store.create_table(make_schema(name, eng), false).unwrap();
+        }
+
+        // Write and flush under apply level 1: legacy strings stay raw, zero tag-16 blocks emitted.
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION - 1);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 401, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            for tbl in [
+                "leg_mem",
+                "leg_uncompacted",
+                "leg_col_compact",
+                "leg_row_compact",
+                "leg_lvl1_compact",
+            ] {
+                store.insert_rows(tbl, vec![legacy_row(1)]).unwrap();
+            }
+            for tbl in [
+                "leg_uncompacted",
+                "leg_col_compact",
+                "leg_row_compact",
+                "leg_lvl1_compact",
+            ] {
+                store.flush_table(tbl).unwrap();
+            }
+            for tbl in [
+                "leg_mem",
+                "leg_uncompacted",
+                "leg_col_compact",
+                "leg_row_compact",
+                "leg_lvl1_compact",
+            ] {
+                store.insert_rows(tbl, vec![legacy_row(2)]).unwrap();
+            }
+            for tbl in [
+                "leg_uncompacted",
+                "leg_col_compact",
+                "leg_row_compact",
+                "leg_lvl1_compact",
+            ] {
+                store.flush_table(tbl).unwrap();
+            }
+        });
+        // Node-local compaction while shard is still at level 1 must also keep legacy encoding.
+        store.compact_table("leg_lvl1_compact").unwrap();
+
+        // Level-1 segments must never carry COL_ENC_JSON_LINES_NF.
+        {
+            let kr = store.key_ring_clone();
+            for tbl in [
+                "leg_uncompacted",
+                "leg_col_compact",
+                "leg_row_compact",
+                "leg_lvl1_compact",
+            ] {
+                let g = store.tables.get(tbl).unwrap();
+                for seg in &g.segments {
+                    let file_bytes = fs::read(&seg.path).unwrap();
+                    for ent in seg.cols_by_id.values() {
+                        let raw = decompress_ctseg_slice_verified(
+                            seg,
+                            ent,
+                            &file_bytes,
+                            &g.schema,
+                            kr.as_ref(),
+                        )
+                        .unwrap();
+                        assert_ne!(
+                            raw[0], COL_ENC_JSON_LINES_NF,
+                            "level-1 segment in {tbl} col '{}' must never emit tag 16",
+                            ent.col_name
+                        );
+                    }
+                }
+            }
+        }
+
+        // Upgrade shard to apply level 2, then compact `leg_col_compact` (columnar) and
+        // `leg_row_compact` (row-based `read_all_rows_evolved_locked` -> coerces to Float(NaN/±Inf)
+        // and rewrites `.ctseg` with `COL_ENC_JSON_LINES_NF`), leaving `leg_mem`,
+        // `leg_uncompacted`, and `leg_lvl1_compact` untouched.
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+        store.compact_table("leg_col_compact").unwrap();
+        store.compact_table("leg_row_compact").unwrap();
+
+        let proj: Vec<String> = ["id", "arr", "mp", "tup", "va"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 402, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            for tbl in [
+                "leg_mem",
+                "leg_uncompacted",
+                "leg_col_compact",
+                "leg_row_compact",
+                "leg_lvl1_compact",
+            ] {
+                for p in [None, Some(proj.as_slice())] {
+                    let mut rows = store.read_rows_filtered(tbl, &[], p, None).unwrap();
+                    rows.sort_by_key(|r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(-1));
+                    assert_eq!(rows.len(), 2, "{tbl} p={p:?}");
+                    for row in &rows {
+                        match row.get("arr") {
+                            Some(JsonValue::Array(a)) => {
+                                assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan()), "{tbl}: arr[0]={:?}", a[0]);
+                                assert!(matches!(a[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_positive()), "{tbl}: arr[1]={:?}", a[1]);
+                            }
+                            other => panic!("{tbl}: arr={other:?}"),
+                        }
+                        match row.get("mp") {
+                            Some(JsonValue::Object(m)) => {
+                                assert!(matches!(m.get("k"), Some(JsonValue::Float(f)) if f.is_infinite() && f.is_sign_negative()), "{tbl}: mp[k]={:?}", m.get("k"));
+                            }
+                            other => panic!("{tbl}: mp={other:?}"),
+                        }
+                        match row.get("tup") {
+                            Some(JsonValue::Array(t)) => {
+                                assert_eq!(t[0], JsonValue::String("tag".into()), "{tbl}: tup[0]");
+                                assert!(matches!(t[1], JsonValue::Float(f) if f.is_nan()), "{tbl}: tup[1]={:?}", t[1]);
+                            }
+                            other => panic!("{tbl}: tup={other:?}"),
+                        }
+                        match row.get("va") {
+                            Some(JsonValue::Array(a)) => {
+                                assert!(matches!(a[0], JsonValue::Float(f) if f.is_nan()), "{tbl}: va[0]={:?}", a[0]);
+                                assert!(matches!(a[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_negative()), "{tbl}: va[1]={:?}", a[1]);
+                            }
+                            other => panic!("{tbl}: va={other:?}"),
+                        }
+                    }
+                }
+            }
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_order_by_key_canonical_keeps_non_finite_floats_and_null_distinct() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        // 1. Direct canonical key checks across scalars, containers, Variant, and level-1 parity.
+        let mut col_types = HashMap::new();
+        col_types.insert(
+            "x".to_string(),
+            CustomColType::Nullable(Box::new(CustomColType::Float64)),
+        );
+        col_types.insert(
+            "arr".to_string(),
+            CustomColType::Array(Box::new(CustomColType::Nullable(Box::new(
+                CustomColType::Float64,
+            )))),
+        );
+        col_types.insert(
+            "mp".to_string(),
+            CustomColType::Map(
+                Box::new(CustomColType::String),
+                Box::new(CustomColType::Nullable(Box::new(CustomColType::Float64))),
+            ),
+        );
+        col_types.insert(
+            "v".to_string(),
+            CustomColType::Variant(vec![CustomColType::String, CustomColType::Float64]),
+        );
+
+        let key_of = |col: &str, val: JsonValue| -> String {
+            let mut row = BTreeMap::new();
+            row.insert(col.to_string(), val);
+            order_by_key_canonical(&row, &[col.to_string()], &col_types)
+        };
+
+        let k_nan = key_of("x", JsonValue::Float(f64::NAN));
+        let k_neg_nan = key_of("x", JsonValue::Float(-f64::NAN));
+        let k_payload_nan = key_of("x", JsonValue::Float(f64::from_bits(0x7ff8_0000_0000_0042)));
+        let k_legacy_nan = key_of("x", JsonValue::String("NaN".into()));
+        let k_pos_inf = key_of("x", JsonValue::Float(f64::INFINITY));
+        let k_neg_inf = key_of("x", JsonValue::Float(f64::NEG_INFINITY));
+        let k_null = key_of("x", JsonValue::Null);
+        assert_eq!(k_nan, k_neg_nan);
+        assert_eq!(k_nan, k_payload_nan);
+        assert_eq!(k_nan, k_legacy_nan);
+        let distinct_scalar: HashSet<&str> = [
+            k_nan.as_str(),
+            k_pos_inf.as_str(),
+            k_neg_inf.as_str(),
+            k_null.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(distinct_scalar.len(), 4);
+
+        // Variant string values (including raw "\0nan") never collide with non-finite floats.
+        let kv_nan = key_of("v", JsonValue::Float(f64::NAN));
+        let kv_str_nan = key_of("v", JsonValue::String("NaN".into()));
+        let kv_str_nul = key_of("v", JsonValue::String("\0nan".into()));
+        assert_ne!(kv_nan, kv_str_nan);
+        assert_ne!(kv_nan, kv_str_nul);
+
+        // Nested Array and Map keys stay pairwise distinct across NaN / +Inf / -Inf / NULL.
+        let arr_keys: HashSet<String> = [
+            key_of("arr", JsonValue::Array(vec![JsonValue::Float(f64::NAN)])),
+            key_of("arr", JsonValue::Array(vec![JsonValue::Float(f64::INFINITY)])),
+            key_of("arr", JsonValue::Array(vec![JsonValue::Float(f64::NEG_INFINITY)])),
+            key_of("arr", JsonValue::Array(vec![JsonValue::Null])),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(arr_keys.len(), 4);
+
+        let map_key = |v: JsonValue| -> String {
+            let mut m = BTreeMap::new();
+            m.insert("k".to_string(), v);
+            key_of("mp", JsonValue::Object(m))
+        };
+        let map_keys: HashSet<String> = [
+            map_key(JsonValue::Float(f64::NAN)),
+            map_key(JsonValue::Float(f64::INFINITY)),
+            map_key(JsonValue::Float(f64::NEG_INFINITY)),
+            map_key(JsonValue::Null),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(map_keys.len(), 4);
+
+        // Level-1 parity: legacy coercion keeps strings intact and uses to_canonical_string.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 501, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            assert_eq!(key_of("x", JsonValue::String("NaN".into())), "\"NaN\"");
+            assert_eq!(
+                key_of("x", JsonValue::String("Infinity".into())),
+                "\"Infinity\""
+            );
+        });
+
+        // 2. End-to-end ReplacingMergeTree + SummingMergeTree across memtable, flush, FINAL,
+        //    compaction, legacy level-1 upgrade, and RMT DELETE.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lvl2_order_by_nf_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_rows(1024);
+
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "rmt_f64",
+                    vec![
+                        CustomColDef::new("x", CustomColType::Float64),
+                        CustomColDef::new("ver", CustomColType::Int64),
+                        CustomColDef::new("tag", CustomColType::String),
+                    ],
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col: Some("ver".into()),
+                        is_deleted_col: None,
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "rmt_nf64",
+                    vec![
+                        CustomColDef::new(
+                            "x",
+                            CustomColType::Nullable(Box::new(CustomColType::Float64)),
+                        ),
+                        CustomColDef::new("ver", CustomColType::Int64),
+                        CustomColDef::new("tag", CustomColType::String),
+                    ],
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col: Some("ver".into()),
+                        is_deleted_col: None,
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "sum_nf64",
+                    vec![
+                        CustomColDef::new(
+                            "x",
+                            CustomColType::Nullable(Box::new(CustomColType::Float64)),
+                        ),
+                        CustomColDef::new("v", CustomColType::Int64),
+                    ],
+                    CustomTableEngine::SummingMergeTree {
+                        cols: vec!["v".into()],
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+
+        let rmt_row = |x: JsonValue, ver: i64, tag: &str| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), x);
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("tag".into(), JsonValue::String(tag.into()));
+            r
+        };
+        let sum_row = |x: JsonValue, v: i64| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), x);
+            r.insert("v".into(), JsonValue::Int(v));
+            r
+        };
+
+        // Seed `rmt_f64` with legacy level-1 strings first, then adopt level 2 and insert a
+        // newer NaN version to prove existing v1.12 data stays distinct and upgrades cleanly.
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION - 1);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 502, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            store
+                .insert_rows(
+                    "rmt_f64",
+                    vec![
+                        rmt_row(JsonValue::String("NaN".into()), 1, "nan_v1"),
+                        rmt_row(JsonValue::String("Infinity".into()), 1, "pos_inf_v1"),
+                        rmt_row(JsonValue::String("-Infinity".into()), 1, "neg_inf_v1"),
+                    ],
+                )
+                .unwrap();
+            store.flush_table("rmt_f64").unwrap();
+        });
+
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+        store
+            .insert_rows(
+                "rmt_f64",
+                vec![rmt_row(JsonValue::Float(-f64::NAN), 2, "nan_v2")],
+            )
+            .unwrap();
+
+        // Populate `rmt_nf64` with NaN (v1 + v2), +Inf, -Inf, and NULL.
+        store
+            .insert_rows(
+                "rmt_nf64",
+                vec![
+                    rmt_row(JsonValue::Float(f64::NAN), 1, "nan_v1"),
+                    rmt_row(JsonValue::Float(f64::INFINITY), 1, "pos_inf_v1"),
+                    rmt_row(JsonValue::Float(f64::NEG_INFINITY), 1, "neg_inf_v1"),
+                    rmt_row(JsonValue::Null, 1, "null_v1"),
+                    rmt_row(JsonValue::Float(f64::NAN), 2, "nan_v2"),
+                ],
+            )
+            .unwrap();
+
+        // Populate `sum_nf64` with two NaN rows, two +Inf rows, one -Inf row, one NULL row.
+        store
+            .insert_rows(
+                "sum_nf64",
+                vec![
+                    sum_row(JsonValue::Float(f64::NAN), 10),
+                    sum_row(JsonValue::Float(f64::INFINITY), 20),
+                    sum_row(JsonValue::Float(f64::NEG_INFINITY), 7),
+                    sum_row(JsonValue::Null, 9),
+                    sum_row(JsonValue::Float(-f64::NAN), 5),
+                    sum_row(JsonValue::Float(f64::INFINITY), 3),
+                ],
+            )
+            .unwrap();
+
+        let classify = |v: Option<&JsonValue>| -> &'static str {
+            match v {
+                None | Some(JsonValue::Null) => "null",
+                Some(JsonValue::Float(f)) if f.is_nan() => "nan",
+                Some(JsonValue::Float(f)) if *f == f64::INFINITY => "+inf",
+                Some(JsonValue::Float(f)) if *f == f64::NEG_INFINITY => "-inf",
+                other => panic!("unexpected key value: {other:?}"),
+            }
+        };
+
+        let assert_rmt_state = |tbl: &str, expected: &[(&str, &str)], phase: &str| {
+            let rows = store.scan_rows(tbl, true).unwrap();
+            let actual: BTreeMap<&str, &str> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        classify(r.get("x")),
+                        r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                    )
+                })
+                .collect();
+            let exp: BTreeMap<&str, &str> = expected.iter().copied().collect();
+            assert_eq!(actual, exp, "{tbl} ({phase}) rows={rows:?}");
+        };
+
+        let assert_sum_state = |phase: &str| {
+            let rows = store.scan_rows("sum_nf64", true).unwrap();
+            let actual: BTreeMap<&str, i64> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        classify(r.get("x")),
+                        r.get("v").and_then(JsonValue::as_i64).unwrap(),
+                    )
+                })
+                .collect();
+            let exp: BTreeMap<&str, i64> = [
+                ("nan", 15),
+                ("+inf", 23),
+                ("-inf", 7),
+                ("null", 9),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(actual, exp, "sum_nf64 ({phase}) rows={rows:?}");
+        };
+
+        // Memtable FINAL
+        assert_rmt_state(
+            "rmt_f64",
+            &[("nan", "nan_v2"), ("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "memtable FINAL",
+        );
+        assert_rmt_state(
+            "rmt_nf64",
+            &[
+                ("nan", "nan_v2"),
+                ("+inf", "pos_inf_v1"),
+                ("-inf", "neg_inf_v1"),
+                ("null", "null_v1"),
+            ],
+            "memtable FINAL",
+        );
+        assert_sum_state("memtable FINAL");
+
+        // Flush -> FINAL
+        for tbl in ["rmt_f64", "rmt_nf64", "sum_nf64"] {
+            store.flush_table(tbl).unwrap();
+        }
+        assert_rmt_state(
+            "rmt_f64",
+            &[("nan", "nan_v2"), ("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "flushed FINAL",
+        );
+        assert_rmt_state(
+            "rmt_nf64",
+            &[
+                ("nan", "nan_v2"),
+                ("+inf", "pos_inf_v1"),
+                ("-inf", "neg_inf_v1"),
+                ("null", "null_v1"),
+            ],
+            "flushed FINAL",
+        );
+        assert_sum_state("flushed FINAL");
+
+        // Compaction -> FINAL
+        for tbl in ["rmt_f64", "rmt_nf64", "sum_nf64"] {
+            store.compact_table(tbl).unwrap();
+        }
+        assert_rmt_state(
+            "rmt_f64",
+            &[("nan", "nan_v2"), ("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "compacted FINAL",
+        );
+        assert_rmt_state(
+            "rmt_nf64",
+            &[
+                ("nan", "nan_v2"),
+                ("+inf", "pos_inf_v1"),
+                ("-inf", "neg_inf_v1"),
+                ("null", "null_v1"),
+            ],
+            "compacted FINAL",
+        );
+        assert_sum_state("compacted FINAL");
+
+        // RMT DELETE targeting ONLY NULL on `rmt_nf64` must leave NaN / +Inf / -Inf intact.
+        let deleted_null = store
+            .delete_where("rmt_nf64", |row| {
+                matches!(row.get("x"), None | Some(JsonValue::Null))
+            })
+            .unwrap();
+        assert_eq!(deleted_null, 1);
+        assert_rmt_state(
+            "rmt_nf64",
+            &[("nan", "nan_v2"), ("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "after DELETE NULL",
+        );
+
+        // RMT DELETE targeting ONLY NaN on `rmt_nf64` must leave +Inf / -Inf intact.
+        let deleted_nan = store
+            .delete_where("rmt_nf64", |row| {
+                matches!(row.get("x"), Some(JsonValue::Float(f)) if f.is_nan())
+            })
+            .unwrap();
+        assert_eq!(deleted_nan, 1);
+        assert_rmt_state(
+            "rmt_nf64",
+            &[("+inf", "pos_inf_v1"), ("-inf", "neg_inf_v1")],
+            "after DELETE NaN",
+        );
+
+        // RMT DELETE targeting ONLY +Inf on `rmt_f64` must leave NaN (v2) and -Inf intact.
+        let deleted_pos_inf = store
+            .delete_where("rmt_f64", |row| {
+                matches!(row.get("x"), Some(JsonValue::Float(f)) if *f == f64::INFINITY)
+            })
+            .unwrap();
+        assert_eq!(deleted_pos_inf, 1);
+        assert_rmt_state(
+            "rmt_f64",
+            &[("nan", "nan_v2"), ("-inf", "neg_inf_v1")],
+            "after DELETE +Inf",
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_clean_deduped_from_level1_compaction_matches_uncompacted_final_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lvl2_clean_deduped_parity_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_rows(1024);
+
+        let make_rmt = |name: &str| {
+            CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("x", CustomColType::Float64),
+                    CustomColDef::new("ver", CustomColType::Int64),
+                    CustomColDef::new("tag", CustomColType::String),
+                ],
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: Some("ver".into()),
+                    is_deleted_col: None,
+                },
+                vec!["x".into()],
+            )
+        };
+        let make_sum = |name: &str| {
+            CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("x", CustomColType::Float64),
+                    CustomColDef::new("v", CustomColType::Int64),
+                ],
+                CustomTableEngine::SummingMergeTree {
+                    cols: vec!["v".into()],
+                },
+                vec!["x".into()],
+            )
+        };
+
+        for tbl in ["rmt_compacted_l1", "rmt_uncompacted_l1"] {
+            store.create_table(make_rmt(tbl), false).unwrap();
+        }
+        for tbl in ["sum_compacted_l1", "sum_uncompacted_l1"] {
+            store.create_table(make_sum(tbl), false).unwrap();
+        }
+
+        let rmt_row = |x: &str, ver: i64, tag: &str| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), JsonValue::String(x.into()));
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("tag".into(), JsonValue::String(tag.into()));
+            r
+        };
+        let sum_row = |x: &str, v: i64| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), JsonValue::String(x.into()));
+            r.insert("v".into(), JsonValue::Int(v));
+            r
+        };
+
+        // At apply level 1, insert distinct raw spellings for NaN / +Inf / -Inf, plus verify
+        // level-1 memtable normalizes raw Float(NaN) to Null (matching WAL replay).
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION - 1);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 601, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            for tbl in ["rmt_compacted_l1", "rmt_uncompacted_l1"] {
+                store
+                    .insert_rows(
+                        tbl,
+                        vec![
+                            rmt_row("NaN", 1, "nan_v1"),
+                            rmt_row("nan", 2, "nan_v2"),
+                            rmt_row(" NaN ", 3, "nan_v3"),
+                            rmt_row(" Infinity ", 1, "pinf_v1"),
+                            rmt_row("+inf", 2, "pinf_v2"),
+                            rmt_row("-Infinity", 1, "ninf_v1"),
+                            rmt_row("-inf", 2, "ninf_v2"),
+                        ],
+                    )
+                    .unwrap();
+                store.flush_table(tbl).unwrap();
+            }
+            for tbl in ["sum_compacted_l1", "sum_uncompacted_l1"] {
+                store
+                    .insert_rows(
+                        tbl,
+                        vec![
+                            sum_row("NaN", 10),
+                            sum_row("nan", 5),
+                            sum_row(" Infinity ", 20),
+                            sum_row("+inf", 7),
+                        ],
+                    )
+                    .unwrap();
+                store.flush_table(tbl).unwrap();
+            }
+        });
+
+        // Node-local compaction while shard 0 is still at level 1: keeps legacy raw-string keys
+        // apart, sets `clean_deduped = true`, and MUST NOT set `clean_deduped_level2`.
+        store.compact_table("rmt_compacted_l1").unwrap();
+        store.compact_table("sum_compacted_l1").unwrap();
+        {
+            let g = store.tables.get("rmt_compacted_l1").unwrap();
+            assert!(g.clean_deduped);
+            assert!(!g.clean_deduped_level2);
+        }
+        let manifest_text = fs::read_to_string(
+            dir.join("custom_tables")
+                .join("rmt_compacted_l1")
+                .join("manifest.json"),
+        )
+        .unwrap();
+        assert!(
+            !manifest_text.contains("clean_deduped_l2"),
+            "level-1 compaction must not write clean_deduped_l2: {manifest_text}"
+        );
+
+        // Under level 1, both compacted and uncompacted replicas keep all 7 distinct raw strings.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 602, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            assert_eq!(store.scan_rows("rmt_compacted_l1", true).unwrap().len(), 7);
+            assert_eq!(store.scan_rows("rmt_uncompacted_l1", true).unwrap().len(), 7);
+        });
+
+        // Reopen from disk to prove `clean_deduped = true, clean_deduped_level2 = false` survives
+        // restart before level-2 adoption.
+        drop(store);
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+
+        let classify = |v: Option<&JsonValue>| -> &'static str {
+            match v {
+                Some(JsonValue::Float(f)) if f.is_nan() => "nan",
+                Some(JsonValue::Float(f)) if *f == f64::INFINITY => "+inf",
+                Some(JsonValue::Float(f)) if *f == f64::NEG_INFINITY => "-inf",
+                other => panic!("unexpected key value at level 2: {other:?}"),
+            }
+        };
+
+        let assert_rmt_parity = |store: &CustomTableStore, phase: &str| {
+            let exp: BTreeMap<&str, &str> = [
+                ("nan", "nan_v3"),
+                ("+inf", "pinf_v2"),
+                ("-inf", "ninf_v2"),
+            ]
+            .into_iter()
+            .collect();
+            for tbl in ["rmt_compacted_l1", "rmt_uncompacted_l1"] {
+                let rows_scan = store.scan_rows(tbl, true).unwrap();
+                let actual_scan: BTreeMap<&str, &str> = rows_scan
+                    .iter()
+                    .map(|r| {
+                        (
+                            classify(r.get("x")),
+                            r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual_scan, exp, "{tbl} scan_rows ({phase})");
+
+                let rows_filt = store.read_rows_filtered(tbl, &[], None, None).unwrap();
+                let actual_filt: BTreeMap<&str, &str> = rows_filt
+                    .iter()
+                    .map(|r| {
+                        (
+                            classify(r.get("x")),
+                            r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual_filt, exp, "{tbl} read_rows_filtered ({phase})");
+
+                let pinned = store.pin_table(tbl).unwrap();
+                let rows_pin = pinned.scan_rows(true).unwrap();
+                let actual_pin: BTreeMap<&str, &str> = rows_pin
+                    .iter()
+                    .map(|r| {
+                        (
+                            classify(r.get("x")),
+                            r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual_pin, exp, "{tbl} pinned ({phase})");
+            }
+        };
+
+        let assert_sum_parity = |store: &CustomTableStore, phase: &str| {
+            let exp: BTreeMap<&str, i64> = [("nan", 15), ("+inf", 27)].into_iter().collect();
+            for tbl in ["sum_compacted_l1", "sum_uncompacted_l1"] {
+                let rows = store.scan_rows(tbl, true).unwrap();
+                let actual: BTreeMap<&str, i64> = rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            classify(r.get("x")),
+                            r.get("v").and_then(JsonValue::as_i64).unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual, exp, "{tbl} ({phase})");
+            }
+        };
+
+        // At level 2, the level-1-compacted replica MUST match the uncompacted replica across
+        // scan_rows, read_rows_filtered, and PinnedCustomTable (both RMT and SummingMergeTree).
+        assert_rmt_parity(&store, "after level-2 adoption before level-2 compact");
+        assert_sum_parity(&store, "after level-2 adoption before level-2 compact");
+
+        // After a level-2 compaction, `clean_deduped_level2` becomes `true`, persists across
+        // reopen, and results remain identical.
+        store.compact_table("rmt_compacted_l1").unwrap();
+        store.compact_table("sum_compacted_l1").unwrap();
+        {
+            let g = store.tables.get("rmt_compacted_l1").unwrap();
+            assert!(g.clean_deduped);
+            assert!(g.clean_deduped_level2);
+        }
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        reopened.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+        {
+            let g = reopened.tables.get("rmt_compacted_l1").unwrap();
+            assert!(g.clean_deduped);
+            assert!(g.clean_deduped_level2);
+        }
+        assert_rmt_parity(&reopened, "after level-2 compact + reopen");
+        assert_sum_parity(&reopened, "after level-2 compact + reopen");
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_shard_node_local_compaction_and_flush_isolated_from_level1_sibling_shard() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_STATE_FILE, ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION,
+            encode_apply_level_state,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "tdb_lvl2_multi_shard_iso_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let mr_dir = root.join("multi_raft");
+        fs::create_dir_all(mr_dir.join("shard_0")).unwrap();
+        fs::create_dir_all(mr_dir.join("shard_1")).unwrap();
+        fs::write(
+            mr_dir.join("shard_0").join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_RELATIONAL_TYPE_COERCION),
+        )
+        .unwrap();
+        fs::write(
+            mr_dir.join("shard_1").join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_RELATIONAL_TYPE_COERCION - 1),
+        )
+        .unwrap();
+
+        let store = CustomTableStore::open(&root).unwrap();
+        store.set_memtable_max_rows(1024);
+        // Host BOTH shard 0 (level 2) and shard 1 (still level 1) on the same store!
+        store.set_shard_apply_level(0, LEVEL_RELATIONAL_TYPE_COERCION);
+        store.set_shard_apply_level(1, LEVEL_RELATIONAL_TYPE_COERCION - 1);
+
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "shard0_rmt",
+                    vec![
+                        CustomColDef::new(
+                            "x",
+                            CustomColType::Nullable(Box::new(CustomColType::Float64)),
+                        ),
+                        CustomColDef::new("ver", CustomColType::Int64),
+                        CustomColDef::new("tag", CustomColType::String),
+                        CustomColDef::new(
+                            "arr",
+                            CustomColType::Array(Box::new(CustomColType::Float64)),
+                        ),
+                    ],
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col: Some("ver".into()),
+                        is_deleted_col: None,
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "shard1_rmt",
+                    vec![
+                        CustomColDef::new("x", CustomColType::Float64),
+                        CustomColDef::new("ver", CustomColType::Int64),
+                        CustomColDef::new("tag", CustomColType::String),
+                        CustomColDef::new(
+                            "arr",
+                            CustomColType::Array(Box::new(CustomColType::Float64)),
+                        ),
+                    ],
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col: Some("ver".into()),
+                        is_deleted_col: None,
+                    },
+                    vec!["x".into()],
+                ),
+                false,
+            )
+            .unwrap();
+
+        let row0 = |x: JsonValue, ver: i64, tag: &str| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), x);
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("tag".into(), JsonValue::String(tag.into()));
+            r.insert(
+                "arr".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Float(f64::NAN),
+                    JsonValue::Float(f64::NEG_INFINITY),
+                ]),
+            );
+            r
+        };
+        let row1 = |x: &str, ver: i64, tag: &str| -> BTreeMap<String, JsonValue> {
+            let mut r = BTreeMap::new();
+            r.insert("x".into(), JsonValue::String(x.into()));
+            r.insert("ver".into(), JsonValue::Int(ver));
+            r.insert("tag".into(), JsonValue::String(tag.into()));
+            r.insert(
+                "arr".into(),
+                JsonValue::Array(vec![JsonValue::String("NaN".into())]),
+            );
+            r
+        };
+
+        // Write `shard0_rmt` under shard 0's level-2 Raft apply.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 701, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            store
+                .insert_rows(
+                    "shard0_rmt",
+                    vec![
+                        row0(JsonValue::Float(f64::NAN), 1, "nan_v1"),
+                        row0(JsonValue::Float(f64::INFINITY), 1, "pinf_v1"),
+                        row0(JsonValue::Float(f64::NEG_INFINITY), 1, "ninf_v1"),
+                        row0(JsonValue::Null, 1, "null_v1"),
+                        row0(JsonValue::Float(-f64::NAN), 2, "nan_v2"),
+                    ],
+                )
+                .unwrap();
+        });
+
+        // Write `shard1_rmt` under shard 1's level-1 Raft apply.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(1, 701, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            store
+                .insert_rows(
+                    "shard1_rmt",
+                    vec![row1("NaN", 1, "s1_v1"), row1("nan", 2, "s1_v2")],
+                )
+                .unwrap();
+        });
+
+        // Node-local flush AND node-local compaction outside any Raft apply!
+        store.flush_table("shard0_rmt").unwrap();
+        store.flush_table("shard1_rmt").unwrap();
+        store.compact_table("shard0_rmt").unwrap();
+        store.compact_table("shard1_rmt").unwrap();
+
+        let classify = |v: Option<&JsonValue>| -> &'static str {
+            match v {
+                None | Some(JsonValue::Null) => "null",
+                Some(JsonValue::Float(f)) if f.is_nan() => "nan",
+                Some(JsonValue::Float(f)) if *f == f64::INFINITY => "+inf",
+                Some(JsonValue::Float(f)) if *f == f64::NEG_INFINITY => "-inf",
+                other => panic!("unexpected key value: {other:?}"),
+            }
+        };
+
+        let assert_shard0 = |st: &CustomTableStore, phase: &str| {
+            let rows = st.scan_rows("shard0_rmt", true).unwrap();
+            let actual: BTreeMap<&str, &str> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        classify(r.get("x")),
+                        r.get("tag").and_then(JsonValue::as_str).unwrap(),
+                    )
+                })
+                .collect();
+            let exp: BTreeMap<&str, &str> = [
+                ("nan", "nan_v2"),
+                ("+inf", "pinf_v1"),
+                ("-inf", "ninf_v1"),
+                ("null", "null_v1"),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(actual, exp, "shard0_rmt ({phase}) rows={rows:?}");
+            for row in &rows {
+                match row.get("arr") {
+                    Some(JsonValue::Array(a)) => {
+                        assert!(
+                            matches!(a[0], JsonValue::Float(f) if f.is_nan()),
+                            "shard0_rmt ({phase}) arr[0]={:?}",
+                            a[0]
+                        );
+                        assert!(
+                            matches!(a[1], JsonValue::Float(f) if f.is_infinite() && f.is_sign_negative()),
+                            "shard0_rmt ({phase}) arr[1]={:?}",
+                            a[1]
+                        );
+                    }
+                    other => panic!("shard0_rmt ({phase}) arr={other:?}"),
+                }
+            }
+        };
+
+        // Shard 0 must keep all 4 keys distinct AND preserve tag-16 container floats!
+        assert_shard0(&store, "live node-local flush+compact");
+        {
+            let g = store.tables.get("shard0_rmt").unwrap();
+            assert!(g.clean_deduped && g.clean_deduped_level2);
+            let g1 = store.tables.get("shard1_rmt").unwrap();
+            assert!(g1.clean_deduped && !g1.clean_deduped_level2);
+            let kr = store.key_ring_clone();
+            for seg in &g1.segments {
+                let bytes = fs::read(&seg.path).unwrap();
+                for ent in seg.cols_by_id.values() {
+                    let raw = decompress_ctseg_slice_verified(
+                        seg,
+                        ent,
+                        &bytes,
+                        &g1.schema,
+                        kr.as_ref(),
+                    )
+                    .unwrap();
+                    assert_ne!(
+                        raw[0], COL_ENC_JSON_LINES_NF,
+                        "level-1 shard1_rmt must never emit tag 16"
+                    );
+                }
+            }
+        }
+        // Shard 1 must preserve legacy level-1 grouping ("NaN" and "nan" stay separate at level 1).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(1, 702, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            let rows1 = store.scan_rows("shard1_rmt", true).unwrap();
+            assert_eq!(rows1.len(), 2, "shard1_rmt must keep level-1 raw spellings");
+        });
+
+        // Reopen offline (empty in-memory `shard_apply_levels`, reading on-disk
+        // `multi_raft/shard_<id>/apply_level.state`), run another compaction + TDE upgrade,
+        // and verify shard 0 stays completely isolated from level-1 shard 1!
+        drop(store);
+        let offline = CustomTableStore::open(&root).unwrap();
+        offline.compact_table("shard0_rmt").unwrap();
+        offline.compact_table("shard1_rmt").unwrap();
+        assert_shard0(&offline, "offline compact");
+        let kr = KeyRing::new(
+            1,
+            crate::crypto::aead::derive_key_from_secret("multi-shard-tde-iso"),
+        );
+        offline.upgrade_to_tde_key_ring(|| Ok(kr.clone())).unwrap();
+        assert_shard0(&offline, "after TDE upgrade");
+        {
+            let g0 = offline.tables.get("shard0_rmt").unwrap();
+            assert!(g0.clean_deduped && g0.clean_deduped_level2);
+            let g1 = offline.tables.get("shard1_rmt").unwrap();
+            assert!(g1.clean_deduped && !g1.clean_deduped_level2);
+        }
+
+        drop(offline);
+        let _ = fs::remove_dir_all(&root);
     }
 }

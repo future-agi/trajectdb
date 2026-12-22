@@ -23568,12 +23568,16 @@ impl TrajectDb {
             let mut table_seen_rids: HashMap<String, HashSet<i64>> = HashMap::new();
             let mut finalized: Vec<UserTableDeltaOp> = Vec::with_capacity(tx.deltas.len());
 
-            let collect_pks = |pk_cols: &[String], row: &BTreeMap<String, JsonValue>| {
+            let coerce_enabled = crate::storage::relations::relational_type_coercion_enabled();
+            let collect_pks = |pk_cols: &[ColumnDef], row: &BTreeMap<String, JsonValue>| {
                 let mut out = Vec::with_capacity(pk_cols.len());
                 for pk in pk_cols {
-                    let val = row.get(pk).unwrap_or(&JsonValue::Null);
-                    if let Some(key) = PkKey::from_json(val) {
-                        out.push((pk.clone(), key));
+                    let val = row.get(&pk.name).unwrap_or(&JsonValue::Null);
+                    if coerce_enabled {
+                        let key = PkKey::from_normalized_col(pk, val, "");
+                        out.push((pk.name.clone(), key));
+                    } else if let Some(key) = PkKey::from_json(val) {
+                        out.push((pk.name.clone(), key));
                     }
                 }
                 out
@@ -23704,15 +23708,17 @@ impl TrajectDb {
                         } else {
                             None
                         };
-                        let pk_cols: Vec<String> = created_tables
+                        let pk_cols: Vec<ColumnDef> = created_tables
                             .get(&table)
                             .map(|cols| {
                                 cols.iter()
                                     .filter(|c| c.primary_key)
-                                    .map(|c| c.name.clone())
+                                    .cloned()
                                     .collect()
                             })
-                            .unwrap_or_else(|| committed.map(|c| c.pk_cols()).unwrap_or_default());
+                            .unwrap_or_else(|| {
+                                committed.map(|c| c.pk_col_defs()).unwrap_or_default()
+                            });
                         let ignore_committed =
                             !uses_committed || truncated_tables.contains(&table);
                         let live_len = table_live_len.entry(table.clone()).or_insert_with(|| {
@@ -23760,29 +23766,42 @@ impl TrajectDb {
                             }
                             if !pk_cols.is_empty() {
                                 for pk in &pk_cols {
-                                    let val = row.get(pk).unwrap_or(&JsonValue::Null);
-                                    if let Some(pk_key) = PkKey::from_json(val) {
+                                    let val = row.get(&pk.name).unwrap_or(&JsonValue::Null);
+                                    let pk_key_opt = if coerce_enabled {
+                                        Some(PkKey::from_normalized_col(pk, val, &table))
+                                    } else {
+                                        PkKey::from_json(val)
+                                    };
+                                    if let Some(pk_key) = pk_key_opt {
                                         let base = if ignore_committed {
                                             0
+                                        } else if coerce_enabled {
+                                            committed
+                                                .map_or(0, |c| c.norm_pk_count(&pk.name, &pk_key))
                                         } else {
-                                            committed.map_or(0, |c| c.pk_count(pk, &pk_key))
+                                            committed.map_or(0, |c| c.pk_count(&pk.name, &pk_key))
                                         };
                                         let rem = removed_pks
                                             .get(&table)
-                                            .and_then(|tm| tm.get(pk))
+                                            .and_then(|tm| tm.get(&pk.name))
                                             .and_then(|cm| cm.get(&pk_key))
                                             .copied()
                                             .unwrap_or(0);
                                         let add = added_pks
                                             .get(&table)
-                                            .and_then(|tm| tm.get(pk))
+                                            .and_then(|tm| tm.get(&pk.name))
                                             .and_then(|cm| cm.get(&pk_key))
                                             .copied()
                                             .unwrap_or(0);
                                         if base.saturating_sub(rem).saturating_add(add) > 0 {
-                                            return Err(DbError::InvalidArgument(format!(
-                                                "UNIQUE / PRIMARY KEY constraint violated on '{table}.{pk}' = {}",
+                                            let display = if coerce_enabled {
+                                                crate::storage::relations::format_relational_val_for_err(val)
+                                            } else {
                                                 val.to_canonical_string()
+                                            };
+                                            return Err(DbError::InvalidArgument(format!(
+                                                "UNIQUE / PRIMARY KEY constraint violated on '{table}.{}' = {display}",
+                                                pk.name
                                             )));
                                         }
                                     }
@@ -23817,17 +23836,110 @@ impl TrajectDb {
                         } else {
                             None
                         };
-                        let pk_cols: Vec<String> = created_tables
+                        let pk_cols: Vec<ColumnDef> = created_tables
                             .get(&table)
                             .map(|cols| {
                                 cols.iter()
                                     .filter(|c| c.primary_key)
-                                    .map(|c| c.name.clone())
+                                    .cloned()
                                     .collect()
                             })
-                            .unwrap_or_else(|| committed.map(|c| c.pk_cols()).unwrap_or_default());
+                            .unwrap_or_else(|| {
+                                committed.map(|c| c.pk_col_defs()).unwrap_or_default()
+                            });
                         let ignore_committed =
                             !uses_committed || truncated_tables.contains(&table);
+                        if coerce_enabled && !pk_cols.is_empty() && !rows.is_empty() {
+                            for pk in &pk_cols {
+                                let mut vacated_counts: HashMap<PkKey, usize> = HashMap::new();
+                                let mut pk_changed: Vec<(PkKey, String)> = Vec::new();
+                                for upd in &rows {
+                                    let old_key = if let Some(prev_pks) =
+                                        tx_row_pks.get(&(table.clone(), upd.target))
+                                    {
+                                        prev_pks
+                                            .iter()
+                                            .find(|(c, _)| c == &pk.name)
+                                            .map(|(_, k)| k.clone())
+                                    } else {
+                                        match upd.target {
+                                            TxRowKey::Committed(uid) if !ignore_committed => {
+                                                let comm = committed.ok_or_else(|| {
+                                                    DbError::NotFound(format!(
+                                                        "table '{table}' not found"
+                                                    ))
+                                                })?;
+                                                let orig_idx = comm.uid_pos(uid).ok_or_else(|| {
+                                                    DbError::InvalidArgument(format!(
+                                                        "serialization conflict on '{table}': target row was concurrently deleted before COMMIT"
+                                                    ))
+                                                })?;
+                                                let orig_val = comm.table.rows[orig_idx]
+                                                    .get(&pk.name)
+                                                    .unwrap_or(&JsonValue::Null);
+                                                Some(PkKey::from_normalized_col(
+                                                    pk, orig_val, &table,
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    let new_val = upd
+                                        .row
+                                        .get(&pk.name)
+                                        .unwrap_or(&JsonValue::Null);
+                                    let new_norm = crate::storage::relations::coerce_relational_value(
+                                        pk, new_val, &table,
+                                    )
+                                    .unwrap_or_else(|_| new_val.clone());
+                                    let new_key = PkKey::from_json_with_nan(&new_norm);
+                                    if old_key.as_ref() != Some(&new_key) {
+                                        if let Some(ok) = old_key {
+                                            *vacated_counts.entry(ok).or_insert(0) += 1;
+                                        }
+                                        pk_changed.push((
+                                            new_key,
+                                            crate::storage::relations::format_relational_val_for_err(
+                                                &new_norm,
+                                            ),
+                                        ));
+                                    }
+                                }
+                                let mut claimed_new_keys: HashSet<PkKey> =
+                                    HashSet::with_capacity(pk_changed.len());
+                                for (new_key, display) in pk_changed {
+                                    let base = if ignore_committed {
+                                        0
+                                    } else {
+                                        committed
+                                            .map_or(0, |c| c.norm_pk_count(&pk.name, &new_key))
+                                    };
+                                    let rem = removed_pks
+                                        .get(&table)
+                                        .and_then(|tm| tm.get(&pk.name))
+                                        .and_then(|cm| cm.get(&new_key))
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let add = added_pks
+                                        .get(&table)
+                                        .and_then(|tm| tm.get(&pk.name))
+                                        .and_then(|cm| cm.get(&new_key))
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let existing = base.saturating_sub(rem).saturating_add(add);
+                                    let vacated =
+                                        vacated_counts.get(&new_key).copied().unwrap_or(0);
+                                    if existing.saturating_sub(vacated) > 0
+                                        || !claimed_new_keys.insert(new_key)
+                                    {
+                                        return Err(DbError::InvalidArgument(format!(
+                                            "UNIQUE / PRIMARY KEY constraint violated on '{table}.{}' = {display}",
+                                            pk.name
+                                        )));
+                                    }
+                                }
+                            }
+                        }
                         let deleted_orig = table_deleted_orig
                             .get(&table)
                             .map(Vec::as_slice)
@@ -23981,15 +24093,17 @@ impl TrajectDb {
                         } else {
                             None
                         };
-                        let pk_cols: Vec<String> = created_tables
+                        let pk_cols: Vec<ColumnDef> = created_tables
                             .get(&table)
                             .map(|cols| {
                                 cols.iter()
                                     .filter(|c| c.primary_key)
-                                    .map(|c| c.name.clone())
+                                    .cloned()
                                     .collect()
                             })
-                            .unwrap_or_else(|| committed.map(|c| c.pk_cols()).unwrap_or_default());
+                            .unwrap_or_else(|| {
+                                committed.map(|c| c.pk_col_defs()).unwrap_or_default()
+                            });
                         let ignore_committed =
                             !uses_committed || truncated_tables.contains(&table);
                         let deleted_orig_slice = table_deleted_orig
@@ -24496,6 +24610,7 @@ impl TrajectDb {
         &self,
         session_id: &str,
         name: &str,
+        assigned_cols: &[&str],
         prepare: P,
         mut update_row: F,
     ) -> Result<usize>
@@ -24509,6 +24624,7 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = name.to_ascii_lowercase();
+        let coerce_enabled = crate::storage::relations::relational_type_coercion_enabled();
         let affected = if db.active_txs.contains_key(session_id) {
             if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
                 return Err(DbError::PermissionDenied(
@@ -24519,13 +24635,23 @@ impl TrajectDb {
                 .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
             let state = prepare(&effective.columns)?;
             let mut updates: Vec<TxUpdateEntry> = Vec::new();
+            let mut old_indices: Vec<usize> = Vec::new();
             for (idx, row) in effective.rows.iter().enumerate() {
                 if let Some(mut next_row) = update_row(&state, row)? {
+                    if coerce_enabled {
+                        crate::storage::relations::coerce_assigned_columns(
+                            &effective.columns,
+                            assigned_cols,
+                            &effective.name,
+                            &mut next_row,
+                        )?;
+                    }
                     let orig_rid = row.get("_rowid").and_then(|v| v.as_i64()).unwrap_or(0);
                     let rowid_modified = next_row.get("_rowid") != row.get("_rowid");
                     if !next_row.contains_key("_rowid") {
                         next_row.insert("_rowid".into(), JsonValue::Int(orig_rid));
                     }
+                    old_indices.push(idx);
                     updates.push(TxUpdateEntry {
                         target: row_keys[idx],
                         orig_rid,
@@ -24557,6 +24683,23 @@ impl TrajectDb {
                 let tx = active_txs
                     .get_mut(session_id)
                     .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+                if coerce_enabled {
+                    let pairs: Vec<_> = old_indices
+                        .iter()
+                        .zip(updates.iter())
+                        .map(|(&idx, upd)| (&effective.rows[idx], &upd.row))
+                        .collect();
+                    let existing_ov = tx.overlays.get(&key);
+                    crate::storage::relations::validate_update_pk_constraints(
+                        &effective.columns,
+                        &effective.name,
+                        &pairs,
+                        |col_name, pk_key| match existing_ov {
+                            Some(ov) => ov.effective_norm_pk_count(col_name, pk_key, committed),
+                            None => committed.map_or(0, |c| c.norm_pk_count(col_name, pk_key)),
+                        },
+                    )?;
+                }
                 let ov = tx
                     .overlays
                     .entry(key.clone())
@@ -24580,6 +24723,14 @@ impl TrajectDb {
                 let mut need_positions = false;
                 for (idx, row) in live.table.rows.iter().enumerate() {
                     if let Some(mut next_row) = update_row(&state, row)? {
+                        if coerce_enabled {
+                            crate::storage::relations::coerce_assigned_columns(
+                                &live.table.columns,
+                                assigned_cols,
+                                &live.table.name,
+                                &mut next_row,
+                            )?;
+                        }
                         let rid_opt = row.get("_rowid").and_then(|v| v.as_i64());
                         let rid = rid_opt.unwrap_or(0);
                         if !next_row.contains_key("_rowid") {
@@ -24594,6 +24745,19 @@ impl TrajectDb {
                         positions.push(idx);
                         updates.push((rid, next_row));
                     }
+                }
+                if coerce_enabled && !updates.is_empty() {
+                    let pairs: Vec<_> = positions
+                        .iter()
+                        .zip(updates.iter())
+                        .map(|(&idx, (_, new_row))| (&live.table.rows[idx], new_row))
+                        .collect();
+                    crate::storage::relations::validate_update_pk_constraints(
+                        &live.table.columns,
+                        &live.table.name,
+                        &pairs,
+                        |col_name, pk_key| live.norm_pk_count(col_name, pk_key),
+                    )?;
                 }
                 (updates, need_positions.then_some(positions))
             };

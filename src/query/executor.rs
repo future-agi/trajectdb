@@ -36,7 +36,10 @@ use crate::query::expr_vm::{compile_expr, VmColumnBatch, VmType, VM_BATCH_SIZE};
 use crate::query::morsel::{ParallelMorselHashJoin, UNMATCHED_ROW_SENTINEL};
 use crate::query::namespace::implicit_alias;
 use crate::query::planner::{build_select_plan, row_group_may_match, segment_may_match, PushdownHints};
-use crate::security::{read_copy_file_cancellable, write_copy_file, RlsPolicy, RoleDef};
+use crate::security::{
+    read_copy_file_legacy_cancellable, read_copy_file_with_schema, validate_copy_path,
+    write_copy_file, CopyColKind, RlsPolicy, RoleDef,
+};
 use crate::storage::columnar_seg::ColumnarSegment;
 use crate::storage::custom_tables::{
     AddColumnPosition, ColumnEncryption, CtAggExpr, CtColCmpOp, CtColPred, CtIntSet, CtRlsScope,
@@ -9892,14 +9895,32 @@ fn execute_statement_inner_body(
                             )?;
                         }
                         let mut stmt_now_ns: Option<i128> = None;
+                        let assigned_cols: Vec<&str> =
+                            assignments.iter().map(|(c, _)| c.as_str()).collect();
+                        let assigned_names: Vec<String> =
+                            assignments.iter().map(|(c, _)| c.clone()).collect();
                         let updated = db.update_user_table_in(
                             session_id,
                             &table,
+                            &assigned_cols,
                             move |cols| {
                                 prepare_relational_comparisons(&mut where_clause, cols)?;
-                                Ok((where_clause, cols.to_vec()))
+                                let canon_cols: Vec<String> = assigned_names
+                                    .into_iter()
+                                    .map(|col| {
+                                        if crate::storage::relations::relational_type_coercion_enabled() {
+                                            cols.iter()
+                                                .find(|c| c.name.eq_ignore_ascii_case(&col))
+                                                .map(|c| c.name.clone())
+                                                .unwrap_or(col)
+                                        } else {
+                                            col
+                                        }
+                                    })
+                                    .collect();
+                                Ok((where_clause, cols.to_vec(), canon_cols))
                             },
-                            |(wc, cols), row| {
+                            |(wc, cols, canon_cols), row| {
                                 if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies)
                                 {
                                     return Ok(None);
@@ -9918,7 +9939,7 @@ fn execute_statement_inner_body(
                                 let allow_wall_clock =
                                     crate::cluster::apply_level::forwarded_apply_level().is_none();
                                 let mut next_row = row.clone();
-                                for (col, expr) in &assignments {
+                                for ((col, expr), canon_col) in assignments.iter().zip(canon_cols) {
                                     let mut val = eval_expr_temp(expr, row, &ctx);
                                     if let Some(err) = ctx.take_eval_error() {
                                         return Err(err);
@@ -9938,7 +9959,7 @@ fn execute_statement_inner_body(
                                     {
                                         val = norm;
                                     }
-                                    next_row.insert(col.clone(), val);
+                                    next_row.insert(canon_col.clone(), val);
                                 }
                                 if !rls_policies.is_empty()
                                     && !row_satisfies_rls(&next_row, &rls_policies)
@@ -10483,14 +10504,30 @@ fn execute_statement_inner_body(
             }
             qctx.check()?;
             let mut stmt_now_ns: Option<i128> = None;
+            let assigned_cols: Vec<&str> = assignments.iter().map(|(c, _)| c.as_str()).collect();
+            let assigned_names: Vec<String> = assignments.iter().map(|(c, _)| c.clone()).collect();
             let updated = match db.update_user_table_in(
                 session_id,
                 &table,
+                &assigned_cols,
                 move |cols| {
                     prepare_user_predicate(&mut where_clause, cols)?;
-                    Ok((where_clause, cols.to_vec()))
+                    let canon_cols: Vec<String> = assigned_names
+                        .into_iter()
+                        .map(|col| {
+                            if crate::storage::relations::relational_type_coercion_enabled() {
+                                cols.iter()
+                                    .find(|c| c.name.eq_ignore_ascii_case(&col))
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or(col)
+                            } else {
+                                col
+                            }
+                        })
+                        .collect();
+                    Ok((where_clause, cols.to_vec(), canon_cols))
                 },
-                |(wc, cols), row| {
+                |(wc, cols, canon_cols), row| {
                     if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
                         return Ok(None);
                     }
@@ -10508,7 +10545,7 @@ fn execute_statement_inner_body(
                     let allow_wall_clock =
                         crate::cluster::apply_level::forwarded_apply_level().is_none();
                     let mut next_row = row.clone();
-                    for (col, expr) in &assignments {
+                    for ((col, expr), canon_col) in assignments.iter().zip(canon_cols) {
                         let mut val = eval_expr_temp(expr, row, &ctx);
                         if let Some(err) = ctx.take_eval_error() {
                             return Err(err);
@@ -10528,7 +10565,7 @@ fn execute_statement_inner_body(
                         {
                             val = norm;
                         }
-                        next_row.insert(col.clone(), val);
+                        next_row.insert(canon_col.clone(), val);
                     }
                     if !rls_policies.is_empty() && !row_satisfies_rls(&next_row, &rls_policies) {
                         return Err(DbError::InvalidArgument(format!(
@@ -11236,10 +11273,74 @@ fn execute_statement_inner_body(
                 qctx.check_shutdown_or_cancel()
             };
             check()?;
+            let in_replicated = crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+            let schema_typed = !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_COPY_SCHEMA_TYPED,
+            );
+            if in_replicated && schema_typed {
+                return Err(DbError::InvalidArgument(
+                    "COPY FROM is not allowed inside replicated apply; load rows via INSERT or a direct statement".into(),
+                ));
+            }
             let allowed_dir = db.copy_allowed_dir()?;
-            let imported_rows = read_copy_file_cancellable(&path, &allowed_dir, &format, check)?;
-            let count =
-                db.insert_into_table_in_cancellable(session_id, &table, imported_rows, check)?;
+            validate_copy_path(std::path::Path::new(&path), &allowed_dir)?;
+            let count = if !schema_typed {
+                let imported_rows =
+                    read_copy_file_legacy_cancellable(&path, &allowed_dir, &format, check)?;
+                let n = db.insert_into_table_in_cancellable(
+                    session_id,
+                    &table,
+                    imported_rows,
+                    check,
+                )?;
+                db.bump_data_generation();
+                n
+            } else if let Some(actual_name) = resolve_custom_table_name(db, &table) {
+                let schema = db.custom_tables().describe_table(&actual_name)?;
+                let col_schema: Vec<(String, CopyColKind)> = schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), custom_col_type_to_copy_kind(&c.col_type)))
+                    .collect();
+                let imported_rows =
+                    read_copy_file_with_schema(&path, &allowed_dir, &format, &col_schema)?;
+                check()?;
+                let n = db.insert_custom_rows_as_role_in(
+                    &actual_name,
+                    qctx.active_database.as_deref(),
+                    imported_rows,
+                    active_role,
+                )?;
+                db.bump_data_generation();
+                n
+            } else {
+                let loaded_table = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    load_effective_table_in(&guard, session_id, &table.to_ascii_lowercase())?
+                };
+                let tbl = loaded_table.ok_or_else(|| {
+                    DbError::NotFound(format!("table '{table}' not found"))
+                })?;
+                let col_schema: Vec<(String, CopyColKind)> = tbl
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), CopyColKind::from_type_str(&c.col_type)))
+                    .collect();
+                let imported_rows =
+                    read_copy_file_with_schema(&path, &allowed_dir, &format, &col_schema)?;
+                let n = db.insert_into_table_in_cancellable(
+                    session_id,
+                    &table,
+                    imported_rows,
+                    check,
+                )?;
+                db.bump_data_generation();
+                n
+            };
             Ok(QueryResult {
                 columns: vec!["table".into(), "format".into(), "rows_imported".into()],
                 rows: vec![vec![
@@ -24962,7 +25063,13 @@ fn resolve_table_ref_known_cols(
             if let Ok(Some(ut_cols)) = guard.eval_lsm.get_user_table_columns(&low)
                 && !ut_cols.is_empty()
             {
-                return Some(ut_cols.into_iter().map(|c| c.name).collect());
+                let mut cols: Vec<String> = ut_cols.into_iter().map(|c| c.name).collect();
+                if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+                    && !cols.iter().any(|c| c.eq_ignore_ascii_case("_rowid"))
+                {
+                    cols.push("_rowid".to_string());
+                }
+                return Some(cols);
             }
         }
         None
@@ -35164,6 +35271,31 @@ fn execute_select_leaf_boxed(
         res
     };
     Ok(Box::new(res?))
+}
+
+fn custom_col_type_to_copy_kind(ct: &CustomColType) -> CopyColKind {
+    match unwrap_custom_col_type(ct) {
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64
+        | CustomColType::Int128
+        | CustomColType::UInt8
+        | CustomColType::UInt16
+        | CustomColType::UInt32
+        | CustomColType::UInt64
+        | CustomColType::UInt128 => CopyColKind::Int,
+        CustomColType::Float32 | CustomColType::Float64 => CopyColKind::Float,
+        CustomColType::Decimal { .. } => CopyColKind::Numeric,
+        CustomColType::Bool => CopyColKind::Bool,
+        CustomColType::Array(_)
+        | CustomColType::Map(_, _)
+        | CustomColType::Tuple(_)
+        | CustomColType::Json
+        | CustomColType::Dynamic
+        | CustomColType::Vector(_) => CopyColKind::Json,
+        _ => CopyColKind::Text,
+    }
 }
 
 fn numeric_type_name(name: &str) -> bool {
@@ -49939,30 +50071,75 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
                 let elem_v = eval_expr(&args[1], row, ctx);
-                let target_s = format_cell(&elem_v).to_lowercase();
-                JsonValue::Bool(json_array_contains(&arr_v, &target_s))
+                if array_temporal_normalization_enabled() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
+                } else {
+                    let target_s = format_cell(&elem_v).to_lowercase();
+                    JsonValue::Bool(json_array_contains(&arr_v, &target_s))
+                }
             }
             "HAS_ANY" | "HASANY" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
-                let hit = args[1..].iter().any(|a| {
-                    let tv = format_cell(&eval_expr(a, row, ctx)).to_lowercase();
-                    json_array_contains(&arr_v, &tv)
-                });
-                JsonValue::Bool(hit)
+                if array_temporal_normalization_enabled() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let hit = if args.len() == 2 {
+                        let second = eval_expr(&args[1], row, ctx);
+                        if let JsonValue::Array(needles) = second {
+                            needles
+                                .iter()
+                                .any(|n| json_array_contains_value(&arr_v, n, kind))
+                        } else {
+                            json_array_contains_value(&arr_v, &second, kind)
+                        }
+                    } else {
+                        args[1..].iter().any(|a| {
+                            let tv = eval_expr(a, row, ctx);
+                            json_array_contains_value(&arr_v, &tv, kind)
+                        })
+                    };
+                    JsonValue::Bool(hit)
+                } else {
+                    let hit = args[1..].iter().any(|a| {
+                        let tv = format_cell(&eval_expr(a, row, ctx)).to_lowercase();
+                        json_array_contains(&arr_v, &tv)
+                    });
+                    JsonValue::Bool(hit)
+                }
             }
             "HAS_ALL" | "HASALL" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
-                let hit = args[1..].iter().all(|a| {
-                    let tv = format_cell(&eval_expr(a, row, ctx)).to_lowercase();
-                    json_array_contains(&arr_v, &tv)
-                });
-                JsonValue::Bool(hit)
+                if array_temporal_normalization_enabled() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let hit = if args.len() == 2 {
+                        let second = eval_expr(&args[1], row, ctx);
+                        if let JsonValue::Array(needles) = second {
+                            needles
+                                .iter()
+                                .all(|n| json_array_contains_value(&arr_v, n, kind))
+                        } else {
+                            json_array_contains_value(&arr_v, &second, kind)
+                        }
+                    } else {
+                        args[1..].iter().all(|a| {
+                            let tv = eval_expr(a, row, ctx);
+                            json_array_contains_value(&arr_v, &tv, kind)
+                        })
+                    };
+                    JsonValue::Bool(hit)
+                } else {
+                    let hit = args[1..].iter().all(|a| {
+                        let tv = format_cell(&eval_expr(a, row, ctx)).to_lowercase();
+                        json_array_contains(&arr_v, &tv)
+                    });
+                    JsonValue::Bool(hit)
+                }
             }
             "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" => {
                 let Some(arg) = args.first() else {
@@ -51363,11 +51540,22 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if ctx.has_eval_error() {
                     return JsonValue::Int(0);
                 }
+                let use_temporal = array_temporal_normalization_enabled();
+                let kind = if use_temporal {
+                    array_elem_temporal_kind(&args[0], &args[1..2], ctx)
+                } else {
+                    ArrayTemporalKind::None
+                };
                 for (i, el) in items.iter().enumerate() {
                     if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
                         return JsonValue::Int(0);
                     }
-                    if compare_json_total(el, &target) == Ordering::Equal {
+                    let matched = if use_temporal {
+                        array_elem_equals_strict(el, &target, kind)
+                    } else {
+                        compare_json_total(el, &target) == Ordering::Equal
+                    };
+                    if matched {
                         return JsonValue::Int((i + 1) as i64);
                     }
                 }
@@ -51387,12 +51575,23 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if ctx.has_eval_error() {
                     return JsonValue::Int(0);
                 }
+                let use_temporal = array_temporal_normalization_enabled();
+                let kind = if use_temporal {
+                    array_elem_temporal_kind(&args[0], &args[1..2], ctx)
+                } else {
+                    ArrayTemporalKind::None
+                };
                 let mut cnt = 0i64;
                 for (i, el) in items.iter().enumerate() {
                     if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
                         return JsonValue::Int(0);
                     }
-                    if compare_json_total(el, &target) == Ordering::Equal {
+                    let matched = if use_temporal {
+                        array_elem_equals_strict(el, &target, kind)
+                    } else {
+                        compare_json_total(el, &target) == Ordering::Equal
+                    };
+                    if matched {
                         cnt += 1;
                     }
                 }
@@ -57753,6 +57952,200 @@ fn compute_width_bucket(v: f64, lo: f64, hi: f64, nb: i64) -> i64 {
     }
     let frac = (v - lo) / (hi - lo);
     ((frac * nb as f64).floor() as i64 + 1).clamp(1, nb)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayTemporalKind {
+    None,
+    Date,
+    DateTime,
+}
+
+thread_local! {
+    /// Dedicated per-thread flag disabling temporal normalization in array membership and search
+    /// functions (`has`, `hasAll`, `hasAny`, `indexOf`, `countEqual`) on pool workers dispatched
+    /// from a replicated apply below `LEVEL_ARRAY_TEMPORAL_NORMALIZATION`.
+    static WORKER_LEGACY_ARRAY_TEMPORAL_NORM: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn array_temporal_norm_legacy_to_pin() -> bool {
+    WORKER_LEGACY_ARRAY_TEMPORAL_NORM.with(|c| c.get())
+        || crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_ARRAY_TEMPORAL_NORMALIZATION,
+        )
+}
+
+pub(crate) fn with_pinned_array_temporal_norm_legacy<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_ARRAY_TEMPORAL_NORM.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_LEGACY_ARRAY_TEMPORAL_NORM.with(|c| c.replace(true)));
+    f()
+}
+
+fn array_temporal_normalization_enabled() -> bool {
+    !array_temporal_norm_legacy_to_pin()
+}
+
+fn expr_temporal_kind(expr: &Expr) -> Option<ArrayTemporalKind> {
+    match expr {
+        Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
+            "TODATE" | "TODATE32" | "TODAY" | "YESTERDAY" | "TOSTARTOFDAY" => {
+                Some(ArrayTemporalKind::Date)
+            }
+            "TODATETIME" | "TODATETIME64" | "NOW" | "NOW64" => Some(ArrayTemporalKind::DateTime),
+            "ARRAY" => args.iter().find_map(expr_temporal_kind),
+            _ => None,
+        },
+        Expr::Cast { target_type, .. } => {
+            let ct = CustomColType::parse_ch_type(target_type).ok()?;
+            match unwrap_custom_col_type(&ct) {
+                CustomColType::Date | CustomColType::Date32 => Some(ArrayTemporalKind::Date),
+                CustomColType::DateTime(_)
+                | CustomColType::DateTime64(_)
+                | CustomColType::DateTime64Tz(_, _) => Some(ArrayTemporalKind::DateTime),
+                CustomColType::Array(inner) => match unwrap_custom_col_type(inner) {
+                    CustomColType::Date | CustomColType::Date32 => Some(ArrayTemporalKind::Date),
+                    CustomColType::DateTime(_)
+                    | CustomColType::DateTime64(_)
+                    | CustomColType::DateTime64Tz(_, _) => Some(ArrayTemporalKind::DateTime),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn array_elem_temporal_kind(
+    arr_expr: &Expr,
+    needle_exprs: &[Expr],
+    ctx: &EvalContext,
+) -> ArrayTemporalKind {
+    if let Some(arr_ty) = resolve_subscript_expr_type(arr_expr, ctx)
+        && let CustomColType::Array(elem_ty) = unwrap_custom_col_type(&arr_ty)
+    {
+        match unwrap_custom_col_type(elem_ty) {
+            CustomColType::Date | CustomColType::Date32 => return ArrayTemporalKind::Date,
+            CustomColType::DateTime(_)
+            | CustomColType::DateTime64(_)
+            | CustomColType::DateTime64Tz(_, _) => return ArrayTemporalKind::DateTime,
+            _ => {}
+        }
+    }
+    for expr in needle_exprs {
+        if let Some(k) = expr_temporal_kind(expr) {
+            return k;
+        }
+    }
+    ArrayTemporalKind::None
+}
+
+fn normalize_temporal_value_ns(v: &JsonValue, kind: ArrayTemporalKind) -> Option<i64> {
+    if kind == ArrayTemporalKind::None {
+        return None;
+    }
+    match v {
+        JsonValue::Int(i) => match kind {
+            ArrayTemporalKind::Date => {
+                let abs_i = i.unsigned_abs();
+                if abs_i >= 1_000_000_000_000 {
+                    Some(trunc_ns_fixed(*i, 86_400_000_000_000))
+                } else if abs_i >= 100_000_000 {
+                    Some(i.div_euclid(86_400).saturating_mul(86_400_000_000_000))
+                } else {
+                    Some(i.saturating_mul(86_400_000_000_000))
+                }
+            }
+            ArrayTemporalKind::DateTime => Some(scale_epoch_int_to_ns(*i)),
+            ArrayTemporalKind::None => None,
+        },
+        JsonValue::String(s) if looks_like_iso_datetime(s) => {
+            let ns = value_to_unix_ns(v)?;
+            match kind {
+                ArrayTemporalKind::Date => Some(trunc_ns_fixed(ns, 86_400_000_000_000)),
+                ArrayTemporalKind::DateTime => Some(ns),
+                ArrayTemporalKind::None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn temporal_values_equal(a: &JsonValue, b: &JsonValue, kind: ArrayTemporalKind) -> Option<bool> {
+    if kind != ArrayTemporalKind::None {
+        if let (Some(an), Some(bn)) = (
+            normalize_temporal_value_ns(a, kind),
+            normalize_temporal_value_ns(b, kind),
+        ) {
+            return Some(an == bn);
+        }
+        return None;
+    }
+    match (a, b) {
+        (JsonValue::Int(i), JsonValue::String(s)) | (JsonValue::String(s), JsonValue::Int(i))
+            if looks_like_iso_datetime(s) =>
+        {
+            let s_ns = value_to_unix_ns(&JsonValue::String(s.clone()))?;
+            let i_ns = scale_epoch_int_to_ns(*i);
+            Some(i_ns == s_ns)
+        }
+        _ => None,
+    }
+}
+
+fn array_elem_equals_strict(item: &JsonValue, target: &JsonValue, kind: ArrayTemporalKind) -> bool {
+    if let Some(eq) = temporal_values_equal(item, target, kind) {
+        return eq;
+    }
+    compare_json_total(item, target) == Ordering::Equal
+}
+
+fn array_elem_equals_has(
+    item: &JsonValue,
+    target: &JsonValue,
+    target_low: &str,
+    kind: ArrayTemporalKind,
+) -> bool {
+    if let Some(eq) = temporal_values_equal(item, target, kind) {
+        return eq;
+    }
+    format_cell(item).to_lowercase() == target_low
+}
+
+fn json_array_contains_value(
+    arr_v: &JsonValue,
+    target: &JsonValue,
+    kind: ArrayTemporalKind,
+) -> bool {
+    let target_low = format_cell(target).to_lowercase();
+    match arr_v {
+        JsonValue::Array(items) => items
+            .iter()
+            .any(|it| array_elem_equals_has(it, target, &target_low, kind)),
+        JsonValue::String(s) => {
+            if let Ok(JsonValue::Array(items)) = crate::codec::json::parse(s) {
+                return items
+                    .iter()
+                    .any(|it| array_elem_equals_has(it, target, &target_low, kind));
+            }
+            s.split(',').any(|p| {
+                let cleaned = p.trim().trim_matches('"');
+                if let Some(eq) =
+                    temporal_values_equal(&JsonValue::String(cleaned.to_string()), target, kind)
+                {
+                    return eq;
+                }
+                cleaned.to_lowercase() == target_low
+            })
+        }
+        _ => false,
+    }
 }
 
 fn json_array_contains(arr_v: &JsonValue, target_low: &str) -> bool {
@@ -84090,14 +84483,17 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
         if parallel_leaves.len() >= 2 {
             // Spawned loaders resolve the custom-table worker cap, dedicated DateTime64 legacy
-            // flag, dedicated non-finite float legacy flag, forwarded apply level, and apply-level
-            // context like this thread does, and also propagate named-key encrypted column read
-            // tracking so cache-bypass headers are never lost on parallel star-join dimension loads.
+            // flag, dedicated non-finite float legacy flag, forwarded apply level, dedicated
+            // apply-level worker flags (`apply_ctx`, including `legacy_relational_type_coercion`,
+            // plus `legacy_array_temporal`) like this thread does, and also propagate named-key
+            // encrypted column read tracking so cache-bypass headers are never lost on parallel
+            // star-join dimension loads.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
             let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
             let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
             let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
+            let legacy_array_temporal = array_temporal_norm_legacy_to_pin();
             let join_legacy = join_exact_int_agg_legacy();
             let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
@@ -84107,48 +84503,69 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
+                                let run_load = || {
+                                    crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                        cap_pin,
+                                        || {
+                                            if legacy_array_temporal {
+                                                with_pinned_array_temporal_norm_legacy(|| {
+                                                    load_fn(u, &u_preds)
+                                                })
+                                            } else {
+                                                load_fn(u, &u_preds)
+                                            }
+                                        },
+                                    )
+                                };
                                 let (loaded, saw_enc) =
                                     crate::cluster::apply_level::with_apply_context(
                                         apply_ctx,
                                         || {
-                                            crate::storage::custom_tables::with_ct_datetime64_legacy(
-                                                dt_legacy,
-                                                || {
-                                                    crate::cluster::apply_level::with_non_finite_float_legacy(
-                                                        nf_legacy,
-                                                        || {
-                                                            crate::cluster::apply_level::with_forwarded_apply_level(
-                                                                fwd_level,
-                                                                || {
-                                                                    with_join_exact_int_agg_legacy(
-                                                                        join_legacy,
-                                                                        || {
-                                                                            if track_enc {
-                                                                                crate::storage::custom_tables::track_named_encrypted_col_reads(
-                                                                                    || {
+                                            let run_load = || {
+                                                crate::storage::custom_tables::with_ct_datetime64_legacy(
+                                                    dt_legacy,
+                                                    || {
+                                                        crate::cluster::apply_level::with_non_finite_float_legacy(
+                                                            nf_legacy,
+                                                            || {
+                                                                crate::cluster::apply_level::with_forwarded_apply_level(
+                                                                    fwd_level,
+                                                                    || {
+                                                                        with_join_exact_int_agg_legacy(
+                                                                            join_legacy,
+                                                                            || {
+                                                                                if track_enc {
+                                                                                    crate::storage::custom_tables::track_named_encrypted_col_reads(
+                                                                                        || {
+                                                                                            crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                                                                cap_pin,
+                                                                                                || load_fn(u, &u_preds),
+                                                                                            )
+                                                                                        },
+                                                                                    )
+                                                                                } else {
+                                                                                    (
                                                                                         crate::storage::custom_tables::with_ct_worker_cap_pin(
                                                                                             cap_pin,
                                                                                             || load_fn(u, &u_preds),
-                                                                                        )
-                                                                                    },
-                                                                                )
-                                                                            } else {
-                                                                                (
-                                                                                    crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                                                                        cap_pin,
-                                                                                        || load_fn(u, &u_preds),
-                                                                                    ),
-                                                                                    false,
-                                                                                )
-                                                                            }
-                                                                        },
-                                                                    )
-                                                                },
-                                                            )
-                                                        },
-                                                    )
-                                                },
-                                            )
+                                                                                        ),
+                                                                                        false,
+                                                                                    )
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
+                                                    },
+                                                )
+                                            };
+                                            if legacy_array_temporal {
+                                                with_pinned_array_temporal_norm_legacy(run_load)
+                                            } else {
+                                                run_load()
+                                            }
                                         },
                                     );
                                 (u, loaded, saw_enc)
@@ -122372,7 +122789,64 @@ mod tests {
             vec![vec![JsonValue::Int(1)]],
             "direct query on flushed String created_at > updated_at must compare chronologically"
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn array_temporal_normalization_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ARRAY_TEMPORAL_NORMALIZATION};
+
+        let dir = test_temp_dir("apply_level_array_temporal");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE arr_dates (id Int64, d Array(Date)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO arr_dates VALUES (1, ['2024-01-01', '2024-01-02'])")
+            .unwrap();
+
+        let eval_has = || {
+            db.query("SELECT has(d, toDate('2024-01-02')) FROM arr_dates")
+                .unwrap()
+                .rows[0][0]
+                .clone()
+        };
+
+        assert_eq!(eval_has(), JsonValue::Bool(true), "direct query normalizes temporal array");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            assert_eq!(eval_has(), JsonValue::Bool(false), "unstamped entry keeps legacy comparison");
+            {
+                let _below = ApplyLevelScope::enter(LEVEL_ARRAY_TEMPORAL_NORMALIZATION - 1);
+                assert_eq!(eval_has(), JsonValue::Bool(false), "below adopting level");
+                // Prove a distinct ScopedWorkerPool helper thread receives the legacy flag.
+                let caller_tid = std::thread::current().id();
+                let pool = crate::query::morsel::ScopedWorkerPool::global();
+                assert!(pool.worker_count() >= 1);
+                let barrier = std::sync::Barrier::new(2);
+                let helper_saw_legacy = std::sync::atomic::AtomicBool::new(false);
+                let helper_distinct = std::sync::atomic::AtomicBool::new(false);
+                pool.run_scoped_limited(2, 2, |_| {
+                    let tid = std::thread::current().id();
+                    if tid != caller_tid {
+                        helper_distinct.store(true, std::sync::atomic::Ordering::Relaxed);
+                        helper_saw_legacy.store(
+                            !array_temporal_normalization_enabled(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    barrier.wait();
+                });
+                assert!(helper_distinct.load(std::sync::atomic::Ordering::Relaxed));
+                assert!(helper_saw_legacy.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            {
+                let _adopted = ApplyLevelScope::enter(LEVEL_ARRAY_TEMPORAL_NORMALIZATION);
+                assert_eq!(eval_has(), JsonValue::Bool(true), "at adopting level");
+            }
+        });
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(eval_has(), JsonValue::Bool(false), "migration outside Raft keeps legacy comparison");
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -123332,6 +123806,518 @@ mod tests {
     }
 
     #[test]
+    fn legacy_duplicate_pk_updates_collision_guard_and_repair_e2e() {
+        let dir = test_temp_dir("legacy_dup_pk_e2e");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE t (id INT PRIMARY KEY, note TEXT)")
+            .unwrap();
+
+        // Seed legacy duplicate primary keys (1, 1.0, '1') plus distinct row 2 under legacy apply.
+        {
+            let _legacy = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query("INSERT INTO t VALUES (1, 'a')").unwrap();
+            db.query("INSERT INTO t VALUES (1.0, 'b')").unwrap();
+            db.query("INSERT INTO t VALUES ('1', 'c')").unwrap();
+            db.query("INSERT INTO t VALUES (2, 'd')").unwrap();
+        }
+        assert_eq!(db.query("SELECT COUNT(*) FROM t").unwrap().rows[0][0], JsonValue::Int(4));
+
+        // Non-PK UPDATE targeting one legacy duplicate by non-key column must succeed.
+        db.query("UPDATE t SET note = 'b2' WHERE note = 'b'").unwrap();
+        // Non-PK UPDATE matching all three legacy duplicates via WHERE id = 1 must succeed.
+        db.query("UPDATE t SET note = 'x' WHERE id = 1").unwrap();
+        let id1_notes = db.query("SELECT note FROM t WHERE id = 1").unwrap().rows;
+        assert_eq!(
+            id1_notes,
+            vec![
+                vec![JsonValue::String("x".into())],
+                vec![JsonValue::String("x".into())],
+                vec![JsonValue::String("x".into())],
+            ]
+        );
+        // Unfiltered non-PK UPDATE across the entire table must succeed.
+        db.query("UPDATE t SET note = 'all'").unwrap();
+        let all_notes = db.query("SELECT note FROM t").unwrap().rows;
+        assert_eq!(all_notes.len(), 4);
+        assert!(all_notes.iter().all(|r| r[0] == JsonValue::String("all".into())));
+
+        // Changing another row's PK to 1 must still fail, both single-row and multi-row.
+        assert!(
+            db.query("UPDATE t SET id = 1 WHERE id = 2").is_err(),
+            "PK-changing UPDATE of row 2 to occupied key 1 must fail"
+        );
+        assert!(
+            db.query("UPDATE t SET id = 1").is_err(),
+            "unfiltered UPDATE collapsing row 2 onto occupied key 1 must fail"
+        );
+
+        // Clean table multi-row UPDATE collapsing two distinct PKs must also fail.
+        db.query("CREATE TABLE clean_t (id INT PRIMARY KEY, note TEXT)")
+            .unwrap();
+        db.query("INSERT INTO clean_t VALUES (5, 'five'), (6, 'six')")
+            .unwrap();
+        assert!(db.query("UPDATE clean_t SET id = 5").is_err());
+        assert!(db.query("UPDATE clean_t SET id = 5 WHERE id IN (5, 6)").is_err());
+
+        // Documented repair statement leaves exactly one row per normalized primary key.
+        db.query(
+            "DELETE FROM t WHERE _rowid NOT IN (SELECT MIN(_rowid) FROM t GROUP BY CAST(id AS INT))",
+        )
+        .unwrap();
+        db.query("UPDATE t SET id = CAST(id AS INT)").unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM t ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_untouched_columns_preserved_on_relational_update_e2e() {
+        let dir = test_temp_dir("legacy_untouched_cols_e2e");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE t (id INT PRIMARY KEY, v INT, note TEXT, tag TEXT)")
+            .unwrap();
+
+        {
+            let _legacy = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query("INSERT INTO t VALUES (1, 'abc', 'x', 5)").unwrap();
+            db.query("INSERT INTO t VALUES (2, 1.5, 'x', 6)").unwrap();
+            db.query("INSERT INTO t VALUES (3, 1099511627776, 'x', 7)")
+                .unwrap();
+        }
+
+        // Updating only `note` must succeed for all three legacy rows and preserve untouched
+        // `v` and `tag` values verbatim.
+        for id in [1, 2, 3] {
+            db.query(&format!("UPDATE t SET note = 'y' WHERE id = {id}"))
+                .unwrap();
+        }
+        let rows = db
+            .query("SELECT id, v, note, tag FROM t ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("abc".into()),
+                    JsonValue::String("y".into()),
+                    JsonValue::Int(5),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::Float(1.5),
+                    JsonValue::String("y".into()),
+                    JsonValue::Int(6),
+                ],
+                vec![
+                    JsonValue::Int(3),
+                    JsonValue::Int(1_099_511_627_776),
+                    JsonValue::String("y".into()),
+                    JsonValue::Int(7),
+                ],
+            ]
+        );
+
+        // Explicitly assigning an invalid or overflowing value to `v` must still be refused.
+        assert!(db.query("UPDATE t SET v = 'bad' WHERE id = 1").is_err());
+        assert!(db.query("UPDATE t SET v = 1099511627776 WHERE id = 1").is_err());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_from_parsing_and_custom_target_follow_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_COPY_SCHEMA_TYPED};
+
+        let dir = test_temp_dir("apply_level_copy_from");
+        let exports_dir = dir.join("exports");
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        let mut cfg = DbConfig::new(&dir);
+        cfg.copy_allowed_dir = Some(exports_dir.clone());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let legacy_csv = exports_dir.join("seed.csv");
+        std::fs::write(&legacy_csv, "id,s,n\n1,007,\n\n2,true,5\n").unwrap();
+        let strict_csv = exports_dir.join("strict.csv");
+        std::fs::write(&strict_csv, "id,s,n\n1,007,\n2,true,5\n").unwrap();
+        let mt_csv = exports_dir.join("mt.csv");
+        std::fs::write(&mt_csv, "id,s\n1,007\n").unwrap();
+
+        db.query("CREATE TABLE mt (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+
+        let expected_legacy = vec![
+            vec![JsonValue::Int(1), JsonValue::Int(7), JsonValue::Null],
+            vec![JsonValue::Int(2), JsonValue::Bool(true), JsonValue::Int(5)],
+        ];
+        let expected_strict = vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::String("007".into()),
+                JsonValue::Null,
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::String("true".into()),
+                JsonValue::Int(5),
+            ],
+        ];
+
+        // 1. Inside Multi-Raft apply at level 1: legacy type inference, blank line skipped,
+        //    and COPY into MergeTree table returns NotFound.
+        db.query("CREATE TABLE t_lvl1 (id INT PRIMARY KEY, s TEXT, n INT)")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            let _below = ApplyLevelScope::enter(LEVEL_COPY_SCHEMA_TYPED - 1);
+            db.query(&format!(
+                "COPY t_lvl1 FROM '{}' (FORMAT CSV)",
+                legacy_csv.display()
+            ))
+            .unwrap();
+            let err = db
+                .query(&format!("COPY mt FROM '{}' (FORMAT CSV)", mt_csv.display()))
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::NotFound(_)),
+                "level-1 COPY into custom table must return NotFound, got {err:?}"
+            );
+        });
+        assert_eq!(
+            db.query("SELECT id, s, n FROM t_lvl1 ORDER BY id")
+                .unwrap()
+                .rows,
+            expected_legacy
+        );
+
+        // 2. Under ReplicatedApplyGuard::enter(0) (migration replay): same legacy behavior.
+        db.query("CREATE TABLE t_mig (id INT PRIMARY KEY, s TEXT, n INT)")
+            .unwrap();
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query(&format!(
+                "COPY t_mig FROM '{}' (FORMAT CSV)",
+                legacy_csv.display()
+            ))
+            .unwrap();
+            let err = db
+                .query(&format!("COPY mt FROM '{}' (FORMAT CSV)", mt_csv.display()))
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::NotFound(_)),
+                "migration COPY into custom table must return NotFound, got {err:?}"
+            );
+        }
+        assert_eq!(
+            db.query("SELECT id, s, n FROM t_mig ORDER BY id")
+                .unwrap()
+                .rows,
+            expected_legacy
+        );
+
+        // 3. Inside Multi-Raft apply at level 2: COPY FROM is refused deterministically (without
+        //    reading node-local files) for both relational and custom tables.
+        db.query("CREATE TABLE t_lvl2 (id INT PRIMARY KEY, s TEXT, n INT)")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _adopted = ApplyLevelScope::enter(LEVEL_COPY_SCHEMA_TYPED);
+            let err_rel = db
+                .query(&format!(
+                    "COPY t_lvl2 FROM '{}' (FORMAT CSV)",
+                    strict_csv.display()
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(err_rel, DbError::InvalidArgument(_)),
+                "level-2 replicated COPY into relational table must return InvalidArgument, got {err_rel:?}"
+            );
+            let err_mt = db
+                .query(&format!("COPY mt FROM '{}' (FORMAT CSV)", mt_csv.display()))
+                .unwrap_err();
+            assert!(
+                matches!(err_mt, DbError::InvalidArgument(_)),
+                "level-2 replicated COPY into custom table must return InvalidArgument, got {err_mt:?}"
+            );
+            // Must refuse even when the path does not exist on this replica.
+            let err_missing = db
+                .query("COPY mt FROM '/nonexistent/replica_local_file.csv' (FORMAT CSV)")
+                .unwrap_err();
+            assert!(
+                matches!(err_missing, DbError::InvalidArgument(_)),
+                "level-2 replicated COPY must refuse before touching filesystem, got {err_missing:?}"
+            );
+        });
+        assert!(
+            db.query("SELECT id, s, n FROM t_lvl2").unwrap().rows.is_empty()
+        );
+        assert!(db.query("SELECT id, s FROM mt").unwrap().rows.is_empty());
+
+        // 4. Direct statement: schema-typed parsing and custom-table COPY FROM succeed.
+        db.query("CREATE TABLE t_direct (id INT PRIMARY KEY, s TEXT, n INT)")
+            .unwrap();
+        assert!(
+            db.query(&format!(
+                "COPY t_direct FROM '{}' (FORMAT CSV)",
+                legacy_csv.display()
+            ))
+            .is_err()
+        );
+        db.query(&format!(
+            "COPY t_direct FROM '{}' (FORMAT CSV)",
+            strict_csv.display()
+        ))
+        .unwrap();
+        db.query(&format!("COPY mt FROM '{}' (FORMAT CSV)", mt_csv.display()))
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT id, s, n FROM t_direct ORDER BY id")
+                .unwrap()
+                .rows,
+            expected_strict
+        );
+        assert_eq!(
+            db.query("SELECT id, s FROM mt ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("007".into())]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_from_non_finite_floats_follow_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = test_temp_dir("apply_level_copy_non_finite");
+        let exports_dir = dir.join("exports");
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        let nf_csv = exports_dir.join("nf.csv");
+        std::fs::write(&nf_csv, "id,x\n1,NaN\n2,inf\n3,-inf\n4,1.5\n").unwrap();
+
+        let open_db = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.copy_allowed_dir = Some(exports_dir.clone());
+            TrajectDb::open(cfg).unwrap()
+        };
+        let db = open_db();
+
+        db.query("CREATE TABLE nf_lvl1 (id INT PRIMARY KEY, x FLOAT)")
+            .unwrap();
+        db.query("CREATE TABLE nf_unstamped (id INT PRIMARY KEY, x FLOAT)")
+            .unwrap();
+        db.query("CREATE TABLE nf_lvl2 (id INT PRIMARY KEY, x FLOAT)")
+            .unwrap();
+        db.query("CREATE TABLE nf_direct (id INT PRIMARY KEY, x FLOAT)")
+            .unwrap();
+
+        // 1. Level-1 stamped and unstamped Multi-Raft apply: matches earlier releases
+        //    (NaN/+inf/-inf serialize as NULL).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
+            db.query(&format!(
+                "COPY nf_unstamped FROM '{}' (FORMAT CSV)",
+                nf_csv.display()
+            ))
+            .unwrap();
+            let _below = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            db.query(&format!(
+                "COPY nf_lvl1 FROM '{}' (FORMAT CSV)",
+                nf_csv.display()
+            ))
+            .unwrap();
+        });
+        for tbl in ["nf_lvl1", "nf_unstamped"] {
+            assert_eq!(
+                db.query(&format!("SELECT id, x FROM {tbl} ORDER BY id"))
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Null],
+                    vec![JsonValue::Int(2), JsonValue::Null],
+                    vec![JsonValue::Int(3), JsonValue::Null],
+                    vec![JsonValue::Int(4), JsonValue::Float(1.5)],
+                ],
+                "{tbl}"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT COUNT(*) FROM {tbl} WHERE x IS NULL"))
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(3)]],
+                "{tbl}"
+            );
+        }
+
+        // 2. Level-2 replicated apply (via INSERT, since COPY FROM is refused inside level-2
+        //    replicated apply) and direct COPY FROM: preserve IEEE NaN/+Infinity/-Infinity.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 54, || {
+            let _adopted = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            assert!(
+                db.query(&format!(
+                    "COPY nf_lvl2 FROM '{}' (FORMAT CSV)",
+                    nf_csv.display()
+                ))
+                .is_err(),
+                "level-2 replicated COPY FROM must be refused"
+            );
+            db.query("INSERT INTO nf_lvl2 VALUES (1, 'NaN'), (2, 'inf'), (3, '-inf'), (4, 1.5)")
+                .unwrap();
+        });
+        db.query(&format!(
+            "COPY nf_direct FROM '{}' (FORMAT CSV)",
+            nf_csv.display()
+        ))
+        .unwrap();
+
+        drop(db);
+        let db = open_db();
+        for tbl in ["nf_lvl1", "nf_unstamped"] {
+            assert_eq!(
+                db.query(&format!("SELECT COUNT(*) FROM {tbl} WHERE x IS NULL"))
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(3)]],
+                "{tbl}"
+            );
+        }
+        for tbl in ["nf_lvl2", "nf_direct"] {
+            let rows = db
+                .query(&format!("SELECT id, x FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 4, "{tbl}");
+            assert!(matches!(rows[0][1], JsonValue::Float(f) if f.is_nan()), "{tbl}: {:?}", rows[0]);
+            assert_eq!(rows[1][1], JsonValue::Float(f64::INFINITY), "{tbl}");
+            assert_eq!(rows[2][1], JsonValue::Float(f64::NEG_INFINITY), "{tbl}");
+            assert_eq!(rows[3][1], JsonValue::Float(1.5), "{tbl}");
+            assert_eq!(
+                db.query(&format!("SELECT COUNT(*) FROM {tbl} WHERE x IS NULL"))
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(0)]],
+                "{tbl}"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level1_replicated_scan_evolved_custom_table_forwards_coercion_to_pool_workers() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION,
+            legacy_relational_type_coercion_active,
+        };
+        use crate::storage::custom_tables::{CustomColType, with_ct_worker_cap_for_test};
+
+        let dir = test_temp_dir("level1_evolved_ct_pool_workers");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE evo_pool (id Int64, raw String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        // Flush 8 separate segments so `read_rows_filtered_with_final` fans out across
+        // `ScopedWorkerPool` helpers via `run_scoped_map`.
+        for seg_idx in 0..8i64 {
+            db.query(&format!(
+                "INSERT INTO evo_pool VALUES ({}, 'NaN'), ({}, '3.5')",
+                seg_idx * 2 + 1,
+                seg_idx * 2 + 2
+            ))
+            .unwrap();
+            db.custom_tables().flush_table("evo_pool").unwrap();
+        }
+        // Evolve `raw` from String -> Float64 so every segment scan calls `coerce_value`!
+        db.query("ALTER TABLE evo_pool MODIFY COLUMN raw Float64")
+            .unwrap();
+
+        let caller_tid = std::thread::current().id();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 95, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            // 1. Direct barrier proof that BOTH calling thread and a distinct ScopedWorkerPool
+            //    helper thread observe legacy coercion for Float64 specials and high-precision
+            //    Decimal strings (and `relations::relational_type_coercion_enabled() == false`).
+            let barrier = std::sync::Barrier::new(2);
+            let dec_ty = CustomColType::Decimal {
+                precision: 38,
+                scale: 6,
+            };
+            let big_dec = JsonValue::String("12345678901234567890.123456".into());
+            let nan_str = JsonValue::String("NaN".into());
+            let results = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                (
+                    std::thread::current().id(),
+                    legacy_relational_type_coercion_active(),
+                    crate::storage::relations::relational_type_coercion_enabled(),
+                    CustomColType::Float64.coerce_value(&nan_str),
+                    dec_ty.coerce_value(&big_dec),
+                )
+            });
+            assert!(
+                results.iter().any(|(tid, ..)| *tid != caller_tid),
+                "expected at least one task on a distinct ScopedWorkerPool worker"
+            );
+            for (tid, got_legacy, rel_enabled, coerced_nan, coerced_dec) in results {
+                assert!(got_legacy, "thread {tid:?} must see legacy relational coercion");
+                assert!(
+                    !rel_enabled,
+                    "thread {tid:?} must disable relational_type_coercion_enabled"
+                );
+                assert_eq!(
+                    coerced_nan, nan_str,
+                    "thread {tid:?} must keep legacy String 'NaN' under level 1"
+                );
+                assert!(
+                    matches!(coerced_dec, JsonValue::Float(_)),
+                    "thread {tid:?} must use legacy Float coercion for Decimal under level 1, got {coerced_dec:?}"
+                );
+            }
+
+            // 2. End-to-end multi-segment SQL scan across pool workers at level 1: EVERY evolved
+            //    segment must return legacy String `'NaN'` (never level-2 Float(NaN)).
+            let rows_lvl1 = with_ct_worker_cap_for_test(4, || {
+                db.query("SELECT id, raw FROM evo_pool ORDER BY id")
+                    .unwrap()
+                    .rows
+            });
+            assert_eq!(rows_lvl1.len(), 16);
+            for seg_idx in 0..8usize {
+                assert_eq!(
+                    rows_lvl1[seg_idx * 2][1],
+                    JsonValue::String("NaN".into()),
+                    "level-1 segment {seg_idx} must use legacy coercion even on pool workers"
+                );
+                assert_eq!(rows_lvl1[seg_idx * 2 + 1][1], JsonValue::Float(3.5));
+            }
+        });
+
+        // 3. Same parallel scan at level 2 must coerce every segment's `'NaN'` to IEEE Float NaN.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 96, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            let rows_lvl2 = with_ct_worker_cap_for_test(4, || {
+                db.query("SELECT id, raw FROM evo_pool ORDER BY id")
+                    .unwrap()
+                    .rows
+            });
+            assert_eq!(rows_lvl2.len(), 16);
+            for seg_idx in 0..8usize {
+                assert!(
+                    matches!(rows_lvl2[seg_idx * 2][1], JsonValue::Float(f) if f.is_nan()),
+                    "level-2 segment {seg_idx} must coerce 'NaN' to Float(NaN), got {:?}",
+                    rows_lvl2[seg_idx * 2]
+                );
+                assert_eq!(rows_lvl2[seg_idx * 2 + 1][1], JsonValue::Float(3.5));
+            }
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn vj_bool_expr_empty_in_list_handles_null_across_all_evaluators() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
         use crate::storage::custom_tables::{CtJoinTileBatch, CtJoinTileCol, CtTypedCol, CtTypedColumnarTable};
@@ -123705,6 +124691,67 @@ mod tests {
             let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
             assert_level1_sql();
         });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_node_migration_preserves_stored_non_finite_floats() {
+        let dir = test_temp_dir("single_node_migration_non_finite");
+        let open_db = || TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let db = open_db();
+
+        db.query("CREATE TABLE nf_mig_keep (id INT PRIMARY KEY, x FLOAT NOT NULL)")
+            .unwrap();
+        db.query("INSERT INTO nf_mig_keep VALUES (1, 'NaN'), (2, 'Infinity')")
+            .unwrap();
+
+        // A single-node migration enters ReplicatedApplyGuard via query_in_session_replicated_apply.
+        // Reading and writing the table during a migration must preserve existing NaN/Infinity rows.
+        assert_eq!(
+            db.query_in_session_replicated_apply(
+                "SELECT COUNT(*) FROM nf_mig_keep WHERE x IS NULL",
+                None,
+                "mig_read",
+            )
+            .unwrap()
+            .rows,
+            vec![vec![JsonValue::Int(0)]]
+        );
+        db.query_in_session_replicated_apply(
+            "INSERT INTO nf_mig_keep VALUES (3, 1.0)",
+            None,
+            "mig_write",
+        )
+        .unwrap();
+
+        let check_rows = |db: &TrajectDb, stage: &str| {
+            let rows = db
+                .query("SELECT id, x FROM nf_mig_keep ORDER BY id")
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 3, "{stage}");
+            assert!(
+                matches!(rows[0][1], JsonValue::Float(f) if f.is_nan()),
+                "{stage}: expected NaN in row 1, got {:?}",
+                rows[0]
+            );
+            assert_eq!(rows[1][1], JsonValue::Float(f64::INFINITY), "{stage}");
+            assert_eq!(rows[2][1], JsonValue::Float(1.0), "{stage}");
+            assert_eq!(
+                db.query("SELECT COUNT(*) FROM nf_mig_keep WHERE x IS NULL")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(0)]],
+                "{stage}"
+            );
+        };
+        check_rows(&db, "after migration before reopen");
+
+        drop(db);
+        let db = open_db();
+        check_rows(&db, "after reopen");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -592,7 +592,7 @@ impl ShredSubcolBuf {
                 let mut non_null = 0u32;
                 let mut min_v = f64::INFINITY;
                 let mut max_v = f64::NEG_INFINITY;
-                let mut any_finite = false;
+                let mut all_finite = true;
                 let mut has_nulls = false;
                 let mut last_non_null = 0.0f64;
                 for (i, v) in vals.iter_mut().enumerate() {
@@ -604,17 +604,18 @@ impl ShredSubcolBuf {
                         last_non_null = x;
                         non_null += 1;
                         if x.is_finite() {
-                            any_finite = true;
                             if x < min_v {
                                 min_v = x;
                             }
                             if x > max_v {
                                 max_v = x;
                             }
+                        } else {
+                            all_finite = false;
                         }
                     }
                 }
-                let zm = if any_finite {
+                let zm = if non_null > 0 && all_finite {
                     Some(ZoneMapRange::Float {
                         min: min_v,
                         max: max_v,
@@ -2444,6 +2445,11 @@ impl CustomTableStore {
         } else {
             state.clean_deduped && state.memtable.is_empty()
         };
+        let new_clean_deduped_l2 = if state.schema.engine.has_final_merge_semantics() {
+            false
+        } else {
+            state.clean_deduped_level2 && state.memtable.is_empty()
+        };
         let new_flushed_through_seq = if state.memtable.is_empty() {
             state.flushed_through_seq.max(end_seq)
         } else {
@@ -2457,6 +2463,7 @@ impl CustomTableStore {
             next_seg_id: state.next_seg_id,
             flushed_through_seq: new_flushed_through_seq,
             clean_deduped: new_clean_deduped,
+            clean_deduped_level2: new_clean_deduped_l2,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
@@ -2474,6 +2481,7 @@ impl CustomTableStore {
         state.segments.sort_by_key(|s| s.seg_id);
         state.flushed_through_seq = new_flushed_through_seq;
         state.clean_deduped = new_clean_deduped;
+        state.clean_deduped_level2 = new_clean_deduped_l2;
         Ok(seg_id)
     }
 

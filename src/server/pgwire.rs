@@ -75,8 +75,12 @@ const OID_VARCHAR: u32 = 1043;
 const OID_DATE: u32 = 1082;
 const OID_TIME: u32 = 1083;
 const OID_TIMESTAMP: u32 = 1114;
+const OID_TIMESTAMP_ARRAY: u32 = 1115;
+const OID_DATE_ARRAY: u32 = 1182;
 const OID_TIMESTAMPTZ: u32 = 1184;
+const OID_TIMESTAMPTZ_ARRAY: u32 = 1185;
 const OID_INTERVAL: u32 = 1186;
+const OID_NUMERIC_ARRAY: u32 = 1231;
 const OID_NUMERIC: u32 = 1700;
 const OID_REGCLASS: u32 = 2205;
 const OID_UUID: u32 = 2950;
@@ -459,7 +463,7 @@ fn read_exact_incremental_deadline(
 
 /// Carry Decimal display scale alongside the OID across Describe, Bind and
 /// Execute, even when clients skip the portal description.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PgResultType {
     oid: u32,
     scale: Option<u8>,
@@ -617,11 +621,18 @@ impl Portal {
     /// Describe('P') sends this portal's own RowDescription before any DataRow, and the
     /// client decodes the portal with it. When Describe('S') could not predict the executed
     /// shape (`SELECT *` over a JOIN that is not only custom tables, MINE, RECALL, rows with
-    /// undeclared columns, ...), the executed shape replaces the statement description here.
-    /// The caller passes OIDs typed for the executed columns when `join_star_differs` holds.
-    /// An empty `SELECT *` over a JOIN keeps the announced description. Execute without
-    /// Describe('P') still refuses a changed shape.
-    fn describe_columns(&mut self, columns: Vec<String>, oids: Vec<PgResultType>, no_rows: bool) {
+    /// undeclared columns, or rows whose values are incompatible with the statically planned
+    /// OID), the executed shape replaces the statement description here.
+    /// The caller passes OIDs typed for the executed columns when `join_star_differs` or
+    /// `retyped` holds. An empty `SELECT *` over a JOIN keeps the announced description.
+    /// Execute without Describe('P') still refuses a changed shape.
+    fn describe_columns(
+        &mut self,
+        columns: Vec<String>,
+        oids: Vec<PgResultType>,
+        no_rows: bool,
+        retyped: bool,
+    ) {
         let star_differs = self.join_star_differs(&columns);
         if star_differs
             && no_rows
@@ -630,7 +641,7 @@ impl Portal {
             self.columns = shape.names.clone();
             return;
         }
-        if star_differs || self.col_types.len() != columns.len() {
+        if star_differs || retyped || self.col_types.len() != columns.len() {
             self.col_types = oids;
         }
         self.columns = columns;
@@ -1516,11 +1527,22 @@ fn handle_pg_session(
                                         }) => {
                                             // A result of the announced width was typed with the
                                             // announced OIDs. When a JOIN star returned other names,
-                                            // those OIDs belong to other columns: type it again.
-                                            let col_types = if !rows.is_empty()
+                                            // or when any executed row is incompatible with the
+                                            // statically planned OID (e.g. jagged or empty-inner
+                                            // nested arrays), re-infer from the executed rows before
+                                            // sending RowDescription.
+                                            let needs_retype = !rows.is_empty()
                                                 && portal.col_types.len() == columns.len()
-                                                && portal.join_star_differs(&columns)
-                                            {
+                                                && (portal.join_star_differs(&columns)
+                                                    || col_types.iter().enumerate().any(|(ci, ty)| {
+                                                        rows.iter()
+                                                            .filter_map(|r| r.get(ci))
+                                                            .filter(|v| !matches!(v, JsonValue::Null))
+                                                            .any(|v| {
+                                                                !pg_value_compatible_with_oid(v, ty.oid)
+                                                            })
+                                                    }));
+                                            let col_types = if needs_retype {
                                                 infer_result_column_types_with_schema_in_database(
                                                     &db,
                                                     eval_sql,
@@ -1536,6 +1558,7 @@ fn handle_pg_session(
                                                 columns,
                                                 col_types,
                                                 rows.is_empty(),
+                                                needs_retype,
                                             );
                                             portal.executed = true;
                                             portal.returns_rows = true;
@@ -2744,7 +2767,7 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
         }
     }
     for tbl in target_tables {
-        if let Some(schema) = resolve_table_pg_columns(db, &tbl, &access) {
+        if let Some(schema) = resolve_table_pg_columns(db, &tbl, &access, false) {
             for (name, ty) in schema {
                 let oid = ty.oid;
                 let name = name.to_ascii_lowercase();
@@ -2813,7 +2836,7 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
     }
     if kw(0, "INSERT")
         && kw(1, "INTO")
-        && let Some(schema) = resolve_table_pg_columns(db, tok(2), &access)
+        && let Some(schema) = resolve_table_pg_columns(db, tok(2), &access, false)
     {
         let mut order = Vec::new();
         let mut j = 3;
@@ -3096,7 +3119,9 @@ fn format_pg_timestamp_text(pg_micros: i64, with_tz: bool) -> String {
     if rem_micros == 0 {
         format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}{tz}")
     } else {
-        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{rem_micros:06}{tz}")
+        let frac_full = format!("{rem_micros:06}");
+        let frac = frac_full.trim_end_matches('0');
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac}{tz}")
     }
 }
 
@@ -3287,6 +3312,10 @@ fn is_pg_array_oid(oid: u32) -> bool {
             | OID_FLOAT4_ARRAY
             | OID_FLOAT8_ARRAY
             | OID_OID_ARRAY
+            | OID_TIMESTAMP_ARRAY
+            | OID_DATE_ARRAY
+            | OID_TIMESTAMPTZ_ARRAY
+            | OID_NUMERIC_ARRAY
             | OID_UUID_ARRAY
             | OID_JSONB_ARRAY
     )
@@ -3344,11 +3373,58 @@ fn pg_array_elem_oid(array_oid: u32) -> u32 {
         OID_FLOAT4_ARRAY => OID_FLOAT4,
         OID_FLOAT8_ARRAY => OID_FLOAT8,
         OID_OID_ARRAY => OID_OID,
+        OID_TIMESTAMP_ARRAY => OID_TIMESTAMP,
+        OID_DATE_ARRAY => OID_DATE,
+        OID_TIMESTAMPTZ_ARRAY => OID_TIMESTAMPTZ,
+        OID_NUMERIC_ARRAY => OID_NUMERIC,
         OID_UUID_ARRAY => OID_UUID,
         OID_JSONB_ARRAY => OID_JSONB,
         OID_VARCHAR_ARRAY => OID_VARCHAR,
         _ => OID_TEXT,
     }
+}
+
+fn pg_scalar_or_array_to_array_oid(inner_oid: u32) -> (&'static str, u32) {
+    if is_pg_array_oid(inner_oid) {
+        return (pg_typname_by_oid(inner_oid), inner_oid);
+    }
+    match inner_oid {
+        OID_BOOL => ("_bool", OID_BOOL_ARRAY),
+        OID_INT2 => ("_int2", OID_INT2_ARRAY),
+        OID_INT4 => ("_int4", OID_INT4_ARRAY),
+        OID_INT8 => ("_int8", OID_INT8_ARRAY),
+        OID_FLOAT4 => ("_float4", OID_FLOAT4_ARRAY),
+        OID_FLOAT8 => ("_float8", OID_FLOAT8_ARRAY),
+        OID_VARCHAR => ("_varchar", OID_VARCHAR_ARRAY),
+        OID_OID => ("_oid", OID_OID_ARRAY),
+        OID_TIMESTAMP => ("_timestamp", OID_TIMESTAMP_ARRAY),
+        OID_DATE => ("_date", OID_DATE_ARRAY),
+        OID_TIMESTAMPTZ => ("_timestamptz", OID_TIMESTAMPTZ_ARRAY),
+        OID_NUMERIC => ("_numeric", OID_NUMERIC_ARRAY),
+        OID_UUID => ("_uuid", OID_UUID_ARRAY),
+        OID_JSONB => ("_jsonb", OID_JSONB_ARRAY),
+        _ => ("_text", OID_TEXT_ARRAY),
+    }
+}
+
+fn fold_nd_array_sql_literal(elems: &[String], dims: &[usize]) -> String {
+    if dims.len() <= 1 {
+        return format!("ARRAY[{}]", elems.join(", "));
+    }
+    let outer = dims[0];
+    let rest = &dims[1..];
+    let chunk_size: usize = rest.iter().product();
+    let mut parts = Vec::with_capacity(outer);
+    if chunk_size == 0 {
+        for _ in 0..outer {
+            parts.push(fold_nd_array_sql_literal(&[], rest));
+        }
+    } else {
+        for chunk in elems.chunks(chunk_size) {
+            parts.push(fold_nd_array_sql_literal(chunk, rest));
+        }
+    }
+    format!("ARRAY[{}]", parts.join(", "))
 }
 
 fn decode_pg_binary_array_to_sql_literal(
@@ -3389,7 +3465,7 @@ fn decode_pg_binary_array_to_sql_literal(
             ),
         ));
     }
-    if !(0..=4).contains(&ndim) {
+    if !(0..=6).contains(&ndim) {
         return Err((
             "22P02",
             format!("invalid binary array dimensions ndim={ndim}"),
@@ -3399,6 +3475,7 @@ fn decode_pg_binary_array_to_sql_literal(
         return Ok("ARRAY[]".into());
     }
     let mut pos = 12usize;
+    let mut dims = Vec::with_capacity(ndim as usize);
     let mut total_elems: usize = 1;
     for _ in 0..ndim {
         if pos + 8 > raw.len() {
@@ -3413,6 +3490,7 @@ fn decode_pg_binary_array_to_sql_literal(
                 format!("invalid negative binary array dimension {dim}"),
             ));
         }
+        dims.push(dim as usize);
         total_elems = total_elems
             .checked_mul(dim as usize)
             .ok_or_else(|| ("22P02", "binary array element count overflow".to_string()))?;
@@ -3456,7 +3534,7 @@ fn decode_pg_binary_array_to_sql_literal(
             )?);
         }
     }
-    Ok(format!("ARRAY[{}]", elems.join(", ")))
+    Ok(fold_nd_array_sql_literal(&elems, &dims))
 }
 
 fn parse_pg_text_array_to_sql_literal(
@@ -3482,9 +3560,61 @@ fn parse_pg_text_array_to_sql_literal(
     let mut cur = String::new();
     let mut in_dq = false;
     let mut was_dq = false;
+    let mut brace_depth = 0usize;
+    let mut sub_in_dq = false;
     let mut chars = inner.chars().peekable();
+    let decode_item = |val: &str,
+                       was_quoted: bool,
+                       remaining: &mut usize|
+     -> std::result::Result<String, (&'static str, String)> {
+        let trimmed = val.trim();
+        if !was_quoted
+            && trimmed.starts_with('{')
+            && trimmed.ends_with('}')
+            && let Some(nested) =
+                parse_pg_text_array_to_sql_literal(trimmed, array_oid, depth + 1, remaining)?
+        {
+            return Ok(nested);
+        }
+        if *remaining == 0 {
+            return Err((
+                "22P02",
+                format!("array element count exceeds limit {MAX_PG_ARRAY_TOTAL_ELEMS}"),
+            ));
+        }
+        *remaining -= 1;
+        if !was_quoted && trimmed.eq_ignore_ascii_case("NULL") {
+            Ok("NULL".into())
+        } else {
+            decode_pg_param_to_sql_literal(
+                val.as_bytes(),
+                0,
+                elem_oid,
+                depth + 1,
+                remaining,
+            )
+        }
+    };
     while let Some(ch) = chars.next() {
-        if in_dq {
+        if brace_depth > 0 {
+            cur.push(ch);
+            if sub_in_dq {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if ch == '"' {
+                    sub_in_dq = false;
+                }
+            } else {
+                match ch {
+                    '"' => sub_in_dq = true,
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth -= 1,
+                    _ => {}
+                }
+            }
+        } else if in_dq {
             if ch == '\\' {
                 if let Some(next) = chars.next() {
                     cur.push(next);
@@ -3500,50 +3630,23 @@ fn parse_pg_text_array_to_sql_literal(
                     in_dq = true;
                     was_dq = true;
                 }
+                '{' if !was_dq && cur.trim().is_empty() => {
+                    brace_depth = 1;
+                    cur.push('{');
+                }
                 ',' => {
-                    if *remaining_elems == 0 {
-                        return Err((
-                            "22P02",
-                            format!("array element count exceeds limit {MAX_PG_ARRAY_TOTAL_ELEMS}"),
-                        ));
-                    }
-                    *remaining_elems -= 1;
                     let val = std::mem::take(&mut cur);
-                    if !was_dq && val.eq_ignore_ascii_case("NULL") {
-                        elems.push("NULL".into());
-                    } else {
-                        elems.push(decode_pg_param_to_sql_literal(
-                            val.as_bytes(),
-                            0,
-                            elem_oid,
-                            depth + 1,
-                            remaining_elems,
-                        )?);
-                    }
+                    elems.push(decode_item(&val, was_dq, remaining_elems)?);
                     was_dq = false;
                 }
                 _ => cur.push(ch),
             }
         }
     }
-    if *remaining_elems == 0 {
-        return Err((
-            "22P02",
-            format!("array element count exceeds limit {MAX_PG_ARRAY_TOTAL_ELEMS}"),
-        ));
+    if in_dq || brace_depth != 0 {
+        return Err(("22P02", "unterminated text array parameter".into()));
     }
-    *remaining_elems -= 1;
-    if !was_dq && cur.eq_ignore_ascii_case("NULL") {
-        elems.push("NULL".into());
-    } else {
-        elems.push(decode_pg_param_to_sql_literal(
-            cur.as_bytes(),
-            0,
-            elem_oid,
-            depth + 1,
-            remaining_elems,
-        )?);
-    }
+    elems.push(decode_item(&cur, was_dq, remaining_elems)?);
     Ok(Some(format!("ARRAY[{}]", elems.join(", "))))
 }
 
@@ -7813,20 +7916,14 @@ fn ch_or_sql_type_to_pg(raw_dtype: &str) -> (&'static str, &'static str, u32) {
     }
     let low = s.to_ascii_lowercase();
     if let Some(inner) = strip_ci_wrapper(s, "Array").or_else(|| low.strip_suffix("[]").map(|x| x.trim())) {
+        // Encode Array(Tuple(...)) as 1-D jsonb[] so tuple elements are never flattened as N-D
+        // text[][] or rejected as mixed-depth arrays.
+        if is_tuple_sql_type(inner) {
+            return ("ARRAY", "_jsonb", OID_JSONB_ARRAY);
+        }
         let (_, _, elem_oid) = ch_or_sql_type_to_pg(inner);
-        return match elem_oid {
-            OID_BOOL => ("ARRAY", "_bool", OID_BOOL_ARRAY),
-            OID_INT2 => ("ARRAY", "_int2", OID_INT2_ARRAY),
-            OID_INT4 => ("ARRAY", "_int4", OID_INT4_ARRAY),
-            OID_INT8 => ("ARRAY", "_int8", OID_INT8_ARRAY),
-            OID_FLOAT4 => ("ARRAY", "_float4", OID_FLOAT4_ARRAY),
-            OID_FLOAT8 => ("ARRAY", "_float8", OID_FLOAT8_ARRAY),
-            OID_VARCHAR => ("ARRAY", "_varchar", OID_VARCHAR_ARRAY),
-            OID_OID => ("ARRAY", "_oid", OID_OID_ARRAY),
-            OID_UUID => ("ARRAY", "_uuid", OID_UUID_ARRAY),
-            OID_JSONB => ("ARRAY", "_jsonb", OID_JSONB_ARRAY),
-            _ => ("ARRAY", "_text", OID_TEXT_ARRAY),
-        };
+        let (udt, arr_oid) = pg_scalar_or_array_to_array_oid(elem_oid);
+        return ("ARRAY", udt, arr_oid);
     }
     if low.starts_with("decimal") || low.starts_with("numeric") {
         return ("numeric", "numeric", OID_NUMERIC);
@@ -7899,6 +7996,82 @@ fn strip_ci_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+fn is_tuple_sql_type(raw: &str) -> bool {
+    let mut s = raw.trim();
+    while let Some(inner) = strip_ci_wrapper(s, "Nullable")
+        .or_else(|| strip_ci_wrapper(s, "LowCardinality"))
+        .or_else(|| strip_ci_wrapper(s, "Array"))
+    {
+        s = inner.trim();
+    }
+    let low = s.to_ascii_lowercase();
+    low.starts_with("tuple(") || low == "tuple"
+}
+
+fn is_tuple_col_type(ct: &crate::storage::custom_tables::CustomColType) -> bool {
+    use crate::storage::custom_tables::CustomColType;
+    match ct {
+        CustomColType::Nullable(inner)
+        | CustomColType::LowCardinality(inner)
+        | CustomColType::Array(inner) => is_tuple_col_type(inner),
+        CustomColType::Tuple(_) => true,
+        _ => false,
+    }
+}
+
+fn is_nested_array_sql_type(raw: &str) -> bool {
+    let mut s = raw.trim();
+    let mut depth = 0usize;
+    loop {
+        if let Some(inner) = strip_ci_wrapper(s, "Nullable")
+            .or_else(|| strip_ci_wrapper(s, "LowCardinality"))
+        {
+            s = inner.trim();
+        } else if let Some(inner) = strip_ci_wrapper(s, "Array") {
+            if is_tuple_sql_type(inner) {
+                return false;
+            }
+            depth += 1;
+            if depth >= 2 {
+                return true;
+            }
+            s = inner.trim();
+        } else if let Some(inner) = s.strip_suffix("[]") {
+            let trimmed = inner.trim();
+            if is_tuple_sql_type(trimmed) {
+                return false;
+            }
+            depth += 1;
+            if depth >= 2 {
+                return true;
+            }
+            s = trimmed;
+        } else {
+            return false;
+        }
+    }
+}
+
+fn is_nested_array_col_type(ct: &crate::storage::custom_tables::CustomColType) -> bool {
+    use crate::storage::custom_tables::CustomColType;
+    fn inner_has_array(ct: &CustomColType) -> bool {
+        match ct {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                inner_has_array(inner)
+            }
+            CustomColType::Array(_) | CustomColType::Vector(_) => true,
+            _ => false,
+        }
+    }
+    match ct {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            is_nested_array_col_type(inner)
+        }
+        CustomColType::Array(inner) => !is_tuple_col_type(inner) && inner_has_array(inner),
+        _ => false,
+    }
+}
+
 fn custom_col_type_to_pg(ct: &crate::storage::custom_tables::CustomColType) -> (&'static str, &'static str, u32, bool) {
     use crate::storage::custom_tables::CustomColType;
     match ct {
@@ -7932,18 +8105,11 @@ fn custom_col_type_to_pg(ct: &crate::storage::custom_tables::CustomColType) -> (
         }
         CustomColType::FixedString(_) => ("character", "bpchar", OID_BPCHAR, false),
         CustomColType::Array(inner) => {
+            if is_tuple_col_type(inner) {
+                return ("ARRAY", "_jsonb", OID_JSONB_ARRAY, false);
+            }
             let (_, _, elem_oid, _) = custom_col_type_to_pg(inner);
-            let (udt, oid) = match elem_oid {
-                OID_BOOL => ("_bool", OID_BOOL_ARRAY),
-                OID_INT2 => ("_int2", OID_INT2_ARRAY),
-                OID_INT4 => ("_int4", OID_INT4_ARRAY),
-                OID_INT8 => ("_int8", OID_INT8_ARRAY),
-                OID_FLOAT4 => ("_float4", OID_FLOAT4_ARRAY),
-                OID_FLOAT8 => ("_float8", OID_FLOAT8_ARRAY),
-                OID_UUID => ("_uuid", OID_UUID_ARRAY),
-                OID_JSONB => ("_jsonb", OID_JSONB_ARRAY),
-                _ => ("_text", OID_TEXT_ARRAY),
-            };
+            let (udt, oid) = pg_scalar_or_array_to_array_oid(elem_oid);
             ("ARRAY", udt, oid, false)
         }
         CustomColType::Vector(_) => ("ARRAY", "_float4", OID_FLOAT4_ARRAY, false),
@@ -7978,11 +8144,15 @@ fn pg_format_type_by_oid(oid: u32) -> &'static str {
         OID_BPCHAR => "character",
         OID_VARCHAR => "character varying",
         OID_DATE => "date",
+        OID_DATE_ARRAY => "date[]",
         OID_TIME => "time without time zone",
         OID_TIMESTAMP => "timestamp without time zone",
+        OID_TIMESTAMP_ARRAY => "timestamp without time zone[]",
         OID_TIMESTAMPTZ => "timestamp with time zone",
+        OID_TIMESTAMPTZ_ARRAY => "timestamp with time zone[]",
         OID_INTERVAL => "interval",
         OID_NUMERIC => "numeric",
+        OID_NUMERIC_ARRAY => "numeric[]",
         OID_REGCLASS => "regclass",
         OID_UUID => "uuid",
         OID_UUID_ARRAY => "uuid[]",
@@ -8019,11 +8189,15 @@ fn pg_typname_by_oid(oid: u32) -> &'static str {
         OID_BPCHAR => "bpchar",
         OID_VARCHAR => "varchar",
         OID_DATE => "date",
+        OID_DATE_ARRAY => "_date",
         OID_TIME => "time",
         OID_TIMESTAMP => "timestamp",
+        OID_TIMESTAMP_ARRAY => "_timestamp",
         OID_TIMESTAMPTZ => "timestamptz",
+        OID_TIMESTAMPTZ_ARRAY => "_timestamptz",
         OID_INTERVAL => "interval",
         OID_NUMERIC => "numeric",
+        OID_NUMERIC_ARRAY => "_numeric",
         OID_REGCLASS => "regclass",
         OID_UUID => "uuid",
         OID_UUID_ARRAY => "_uuid",
@@ -8745,11 +8919,11 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
                 in_dq = !in_dq;
                 cur.push(ch);
             }
-            '(' if !in_sq && !in_dq => {
+            '(' | '[' if !in_sq && !in_dq => {
                 depth += 1;
                 cur.push(ch);
             }
-            ')' if !in_sq && !in_dq => {
+            ')' | ']' if !in_sq && !in_dq => {
                 depth = depth.saturating_sub(1);
                 cur.push(ch);
             }
@@ -8821,11 +8995,11 @@ fn strip_pg_type_cast(raw: &str) -> (&str, Option<&str>) {
                     in_dq = !in_dq;
                     i += 1;
                 }
-                b'(' if !in_sq && !in_dq => {
+                b'(' | b'[' if !in_sq && !in_dq => {
                     depth += 1;
                     i += 1;
                 }
-                b')' if !in_sq && !in_dq => {
+                b')' | b']' if !in_sq && !in_dq => {
                     depth = depth.saturating_sub(1);
                     i += 1;
                 }
@@ -12261,6 +12435,7 @@ struct PgCatalogCol {
     scale: Option<u8>,
     is_nullable: bool,
     default_expr: Option<String>,
+    is_nested_array: bool,
 }
 
 /// Extract an integer OID literal (`col = '16384'`, `col = 16384`, or `col = '16384'::pg_catalog.oid`)
@@ -12412,6 +12587,7 @@ fn collect_pg_catalog_relations(
                         scale: None,
                         is_nullable: true,
                         default_expr: None,
+                        is_nested_array: is_nested_array_sql_type(dtype),
                     }
                 })
                 .collect();
@@ -12435,6 +12611,7 @@ fn collect_pg_catalog_relations(
                         scale: numeric_column_scale(&ext.col_type),
                         is_nullable: nullable,
                         default_expr,
+                        is_nested_array: is_nested_array_col_type(&ext.col_type),
                     });
                 }
             }
@@ -12465,6 +12642,7 @@ fn collect_pg_catalog_relations(
                         scale,
                         is_nullable: true,
                         default_expr: None,
+                        is_nested_array: is_nested_array_sql_type(&dtype),
                     }
                 })
                 .collect();
@@ -12505,6 +12683,7 @@ fn collect_pg_catalog_relations(
                             scale: numeric_column_scale(&col.col_type),
                             is_nullable: nullable,
                             default_expr,
+                            is_nested_array: is_nested_array_col_type(&col.col_type),
                         }
                     })
                     .collect();
@@ -12534,6 +12713,7 @@ fn collect_pg_catalog_relations(
                         scale: None,
                         is_nullable: true,
                         default_expr: None,
+                        is_nested_array: false,
                     });
                 }
                 for agg in &mv.aggregates {
@@ -12545,6 +12725,7 @@ fn collect_pg_catalog_relations(
                         scale: None,
                         is_nullable: true,
                         default_expr: None,
+                        is_nested_array: false,
                     });
                 }
                 rels.push(PgCatalogRelation {
@@ -13467,12 +13648,12 @@ fn build_pg_type_catalog_rows() -> Vec<Vec<JsonValue>> {
         ty(OID_FLOAT8, "float8", 8, true, "N", true, 0, OID_FLOAT8_ARRAY, "float8in", "float8out"),
         ty(OID_BPCHAR, "bpchar", -1, false, "S", false, 0, 1014, "bpcharin", "bpcharout"),
         ty(OID_VARCHAR, "varchar", -1, false, "S", false, 0, OID_VARCHAR_ARRAY, "varcharin", "varcharout"),
-        ty(OID_DATE, "date", 4, true, "D", false, 0, 1182, "date_in", "date_out"),
+        ty(OID_DATE, "date", 4, true, "D", false, 0, OID_DATE_ARRAY, "date_in", "date_out"),
         ty(OID_TIME, "time", 8, true, "D", false, 0, 1183, "time_in", "time_out"),
-        ty(OID_TIMESTAMP, "timestamp", 8, true, "D", false, 0, 1115, "timestamp_in", "timestamp_out"),
-        ty(OID_TIMESTAMPTZ, "timestamptz", 8, true, "D", true, 0, 1185, "timestamptz_in", "timestamptz_out"),
+        ty(OID_TIMESTAMP, "timestamp", 8, true, "D", false, 0, OID_TIMESTAMP_ARRAY, "timestamp_in", "timestamp_out"),
+        ty(OID_TIMESTAMPTZ, "timestamptz", 8, true, "D", true, 0, OID_TIMESTAMPTZ_ARRAY, "timestamptz_in", "timestamptz_out"),
         ty(OID_INTERVAL, "interval", 16, false, "T", true, 0, 1187, "interval_in", "interval_out"),
-        ty(OID_NUMERIC, "numeric", -1, false, "N", false, 0, 1231, "numeric_in", "numeric_out"),
+        ty(OID_NUMERIC, "numeric", -1, false, "N", false, 0, OID_NUMERIC_ARRAY, "numeric_in", "numeric_out"),
         ty(OID_REGCLASS, "regclass", 4, true, "N", false, 0, 2210, "regclassin", "regclassout"),
         ty(OID_UUID, "uuid", 16, false, "U", false, 0, OID_UUID_ARRAY, "uuid_in", "uuid_out"),
         ty(OID_JSONB, "jsonb", -1, false, "U", false, 0, OID_JSONB_ARRAY, "jsonb_in", "jsonb_out"),
@@ -13485,6 +13666,10 @@ fn build_pg_type_catalog_rows() -> Vec<Vec<JsonValue>> {
         ty(OID_FLOAT4_ARRAY, "_float4", -1, false, "A", false, OID_FLOAT4, 0, "array_in", "array_out"),
         ty(OID_FLOAT8_ARRAY, "_float8", -1, false, "A", false, OID_FLOAT8, 0, "array_in", "array_out"),
         ty(OID_OID_ARRAY, "_oid", -1, false, "A", false, OID_OID, 0, "array_in", "array_out"),
+        ty(OID_TIMESTAMP_ARRAY, "_timestamp", -1, false, "A", false, OID_TIMESTAMP, 0, "array_in", "array_out"),
+        ty(OID_DATE_ARRAY, "_date", -1, false, "A", false, OID_DATE, 0, "array_in", "array_out"),
+        ty(OID_TIMESTAMPTZ_ARRAY, "_timestamptz", -1, false, "A", false, OID_TIMESTAMPTZ, 0, "array_in", "array_out"),
+        ty(OID_NUMERIC_ARRAY, "_numeric", -1, false, "A", false, OID_NUMERIC, 0, "array_in", "array_out"),
         ty(OID_UUID_ARRAY, "_uuid", -1, false, "A", false, OID_UUID, 0, "array_in", "array_out"),
         ty(OID_JSONB_ARRAY, "_jsonb", -1, false, "A", false, OID_JSONB, 0, "array_in", "array_out"),
     ];
@@ -13573,8 +13758,15 @@ fn compute_command_tag(up: &str, qr: &QueryResult) -> String {
         "CREATE POLICY".into()
     } else if up.starts_with("CREATE INDEX") {
         "CREATE INDEX".into()
-    } else if up.starts_with("COPY ") {
-        format!("COPY {affected}")
+    } else if pg_starts_with_kw(up, "COPY").is_some() {
+        let copy_rows = qr
+            .columns
+            .iter()
+            .position(|c| c == "rows_exported" || c == "rows_imported")
+            .and_then(|idx| qr.rows.first().and_then(|r| r.get(idx)))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(affected);
+        format!("COPY {copy_rows}")
     } else {
         format!("SELECT {count}")
     }
@@ -13611,11 +13803,71 @@ fn infer_col_oid_by_name(name: &str) -> u32 {
     }
 }
 
+fn check_pg_array_shape_compatible(
+    values: &[JsonValue],
+    allow_nested: bool,
+    depth: usize,
+    elem_oid: u32,
+) -> std::result::Result<([usize; 6], usize), ()> {
+    if depth > 6 {
+        return Err(());
+    }
+    if values.is_empty() {
+        return Ok(([0; 6], 0));
+    }
+    let has_nested = allow_nested && values.iter().any(|v| matches!(v, JsonValue::Array(_)));
+    if !has_nested {
+        for v in values {
+            if !matches!(v, JsonValue::Null) && !pg_value_compatible_with_oid(v, elem_oid) {
+                return Err(());
+            }
+        }
+        let mut dims = [0; 6];
+        dims[0] = values.len();
+        return Ok((dims, 1));
+    }
+    let mut expected_sub: Option<([usize; 6], usize)> = None;
+    for item in values {
+        let JsonValue::Array(sub) = item else {
+            return Err(());
+        };
+        let (sub_dims, sub_ndim) =
+            check_pg_array_shape_compatible(sub, allow_nested, depth + 1, elem_oid)?;
+        let eff = if sub_ndim == 0 {
+            ([0; 6], 1)
+        } else {
+            (sub_dims, sub_ndim)
+        };
+        if let Some(exp) = expected_sub {
+            if exp != eff {
+                return Err(());
+            }
+        } else {
+            expected_sub = Some(eff);
+        }
+    }
+    let (sub_dims, sub_ndim) = expected_sub.unwrap_or(([0; 6], 0));
+    if 1 + sub_ndim > 6 {
+        return Err(());
+    }
+    let mut dims = [0; 6];
+    dims[0] = values.len();
+    dims[1..1 + sub_ndim].copy_from_slice(&sub_dims[..sub_ndim]);
+    let ndim = 1 + sub_ndim;
+    if depth == 1 && dims[..ndim].contains(&0) {
+        return Err(());
+    }
+    Ok((dims, ndim))
+}
+
 fn pg_value_compatible_with_oid(val: &JsonValue, oid: u32) -> bool {
     match (oid, val) {
         (_, JsonValue::Null) => true,
-        (oid, JsonValue::Array(items)) if is_pg_array_oid(oid) => items
-            .iter().all(|v| pg_value_compatible_with_oid(v, pg_array_elem_oid(oid))),
+        (oid, JsonValue::Array(items)) if is_pg_array_oid(oid) => {
+            let elem_oid = pg_array_elem_oid(oid);
+            let allow_nested = elem_oid != OID_JSONB;
+            check_pg_array_shape_compatible(items, allow_nested, 1, elem_oid).is_ok()
+        }
         (OID_BOOL, JsonValue::Bool(_)) => true,
         (OID_INT2, JsonValue::Int(i)) => i16::try_from(*i).is_ok(),
         (OID_INT4, JsonValue::Int(i)) => i32::try_from(*i).is_ok(),
@@ -13644,8 +13896,15 @@ fn resolve_table_pg_columns(
     db: &TrajectDb,
     table_raw: &str,
     catalog_access: &PgCatalogAccess,
+    for_prepared_describe: bool,
 ) -> Option<Vec<(String, PgResultType)>> {
-    resolve_table_pg_columns_in_database(db, table_raw, None, catalog_access)
+    resolve_table_pg_columns_in_database(
+        db,
+        table_raw,
+        None,
+        catalog_access,
+        for_prepared_describe,
+    )
 }
 
 fn resolve_table_pg_columns_in_database(
@@ -13653,6 +13912,7 @@ fn resolve_table_pg_columns_in_database(
     table_raw: &str,
     active_database: Option<&str>,
     catalog_access: &PgCatalogAccess,
+    for_prepared_describe: bool,
 ) -> Option<Vec<(String, PgResultType)>> {
     let low = table_raw.trim().trim_matches('"').to_ascii_lowercase();
     let short = low.rsplit('.').next().unwrap_or(&low);
@@ -13674,16 +13934,40 @@ fn resolve_table_pg_columns_in_database(
         return Some(
             cols.into_iter()
                 .map(|(cname, dtype)| {
-                    let (_, _, oid) = ch_or_sql_type_to_pg(&dtype);
-                    let scale = PgResultType::from_cast(&dtype).scale;
-                    (cname, PgResultType { oid, scale })
+                    if for_prepared_describe && is_nested_array_sql_type(&dtype) {
+                        (cname, OID_JSONB.into())
+                    } else {
+                        let (_, _, oid) = ch_or_sql_type_to_pg(&dtype);
+                        let scale = PgResultType::from_cast(&dtype).scale;
+                        (cname, PgResultType { oid, scale })
+                    }
                 })
                 .collect(),
         );
     }
 
-    // Live TrajectDB tables (built-in, user, custom, MVs)
+    // Live TrajectDB tables (built-in, user, custom, MVs).
+    // ClickHouse `Array(Array(T))` columns may hold jagged or empty-inner arrays, which
+    // PostgreSQL's binary N-D array format cannot represent. For `Describe('S')` (before rows
+    // are seen, when clients like pgx/asyncpg/pgjdbc cache OIDs and Execute without
+    // Describe('P')), advertise JSONB so every row encodes cleanly in text and binary modes.
     let rels = collect_pg_catalog_relations(db, catalog_access);
+    let map_cols = |r: PgCatalogRelation| -> Vec<(String, PgResultType)> {
+        r.columns
+            .into_iter()
+            .map(|c| {
+                let ty = if for_prepared_describe && c.is_nested_array {
+                    OID_JSONB.into()
+                } else {
+                    PgResultType {
+                        oid: c.oid,
+                        scale: c.scale,
+                    }
+                };
+                (c.name, ty)
+            })
+            .collect()
+    };
     if let Some(adb) = active_database.filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("default"))
         && !low.contains('.')
     {
@@ -13691,16 +13975,11 @@ fn resolve_table_pg_columns_in_database(
         return rels
             .into_iter()
             .find(|r| r.name.eq_ignore_ascii_case(&qualified))
-            .map(|r| {
-                r.columns
-                    .into_iter()
-                    .map(|c| (c.name, PgResultType { oid: c.oid, scale: c.scale }))
-                    .collect()
-            });
+            .map(map_cols);
     }
     rels.into_iter()
         .find(|r| r.name.eq_ignore_ascii_case(&low) || r.name.eq_ignore_ascii_case(short))
-        .map(|r| r.columns.into_iter().map(|c| (c.name, PgResultType { oid: c.oid, scale: c.scale })).collect())
+        .map(map_cols)
 }
 
 fn virtual_pg_columns(low: &str, short: &str) -> Option<Vec<(String, u32)>> {
@@ -13829,6 +14108,7 @@ fn infer_result_column_types_with_schema_in_database(
         role,
         active_database,
         false,
+        false,
         Some(&mut star_names),
     )
     .map(|(_, types, known)| (types, known))
@@ -13843,19 +14123,13 @@ fn infer_result_column_types_with_schema_in_database(
                 .iter()
                 .filter_map(|r| r.get(ci))
                 .find(|v| !matches!(v, JsonValue::Null));
-            let values_compatible = |oid: u32| -> bool {
-                if oid == OID_INT8 {
-                    rows.iter()
-                        .filter_map(|r| r.get(ci))
-                        .filter(|v| !matches!(v, JsonValue::Null))
-                        .all(|v| pg_value_compatible_with_oid(v, oid))
-                } else {
-                    first_non_null.is_none_or(|v| pg_value_compatible_with_oid(v, oid))
-                }
-            };
             if let Some((soid, is_known)) = schema_info
                 && is_known
-                && values_compatible(soid.oid)
+                && rows
+                    .iter()
+                    .filter_map(|r| r.get(ci))
+                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .all(|v| pg_value_compatible_with_oid(v, soid.oid))
             {
                 return soid;
             }
@@ -14029,6 +14303,7 @@ fn projected_pg_type(
     expr: &crate::query::ast::Expr,
     columns: &HashMap<String, PgResultType>,
     qual_columns: &HashMap<String, PgResultType>,
+    for_prepared_describe: bool,
 ) -> Option<PgResultType> {
     use crate::query::ast::{BinOp, Expr, Literal};
     match expr {
@@ -14037,14 +14312,18 @@ fn projected_pg_type(
             expr: inner,
             target_type,
         } => {
+            if for_prepared_describe && is_nested_array_sql_type(target_type) {
+                return Some(OID_JSONB.into());
+            }
             let mut ty = PgResultType::from_cast(target_type);
             // `eval_cast_value` always returns UTC nanoseconds for non-numeric string literals
             // and temporal column/expression inputs, including values near the epoch (< 1e15 ns).
             if matches!(ty.oid, OID_TIMESTAMP | OID_TIMESTAMPTZ)
                 && (matches!(inner.as_ref(), Expr::Literal(Literal::Str(s)) if s.trim().parse::<i64>().is_err())
-                    || projected_pg_type(inner, columns, qual_columns).is_some_and(|it| {
-                        matches!(it.oid, OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_DATE)
-                    }))
+                    || projected_pg_type(inner, columns, qual_columns, for_prepared_describe)
+                        .is_some_and(|it| {
+                            matches!(it.oid, OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_DATE)
+                        }))
             {
                 ty.scale = Some(9);
             }
@@ -14055,7 +14334,9 @@ fn projected_pg_type(
         Expr::Literal(Literal::Bool(_)) => Some(OID_BOOL.into()),
         Expr::Literal(Literal::Str(_)) => Some(OID_TEXT.into()),
         Expr::Literal(Literal::Null) => None,
-        Expr::UnaryNeg(value) => projected_pg_type(value, columns, qual_columns),
+        Expr::UnaryNeg(value) => {
+            projected_pg_type(value, columns, qual_columns, for_prepared_describe)
+        }
         Expr::IsNull { .. }
         | Expr::Not(_)
         | Expr::Between { .. }
@@ -14073,10 +14354,17 @@ fn projected_pg_type(
         } => {
             let mut branch_types: Vec<Option<PgResultType>> = branches
                 .iter()
-                .map(|(_, then_expr)| projected_pg_type(then_expr, columns, qual_columns))
+                .map(|(_, then_expr)| {
+                    projected_pg_type(then_expr, columns, qual_columns, for_prepared_describe)
+                })
                 .collect();
             if let Some(el) = else_expr {
-                branch_types.push(projected_pg_type(el, columns, qual_columns));
+                branch_types.push(projected_pg_type(
+                    el,
+                    columns,
+                    qual_columns,
+                    for_prepared_describe,
+                ));
             }
             merge_pg_branch_types(branch_types)
         }
@@ -14084,7 +14372,7 @@ fn projected_pg_type(
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => Some(OID_INT8.into()),
             "SUM" => match args
                 .first()
-                .and_then(|a| projected_pg_type(a, columns, qual_columns))
+                .and_then(|a| projected_pg_type(a, columns, qual_columns, for_prepared_describe))
             {
                 Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_BOOL) => {
                     Some(OID_INT8.into())
@@ -14097,7 +14385,7 @@ fn projected_pg_type(
             },
             "AVG" | "PERCENT_RANK" | "CUME_DIST" => Some(OID_FLOAT8.into()),
             "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" | "LAG" | "LEAD" | "MIN" | "MAX" => {
-                projected_pg_type(args.first()?, columns, qual_columns)
+                projected_pg_type(args.first()?, columns, qual_columns, for_prepared_describe)
             }
             _ => None,
         },
@@ -14106,37 +14394,76 @@ fn projected_pg_type(
             | "MINMERGE" | "MAXMERGE" | "ANY" | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF"
             | "ANY_IF" | "ANYLASTIF" | "ANY_LAST_IF" | "ARGMIN" | "ARG_MIN" | "ARGMAX"
             | "ARG_MAX" | "ARGMINIF" | "ARG_MIN_IF" | "ARGMAXIF" | "ARG_MAX_IF" | "NULLIF" => {
-                projected_pg_type(args.first()?, columns, qual_columns)
+                projected_pg_type(args.first()?, columns, qual_columns, for_prepared_describe)
             }
             // Preserve v1.12.0 COALESCE/IFNULL typing (first argument type, so FLOAT4/NUMERIC/TIMESTAMPTZ stay intact),
             // while merging temporal/NULL branches so heterogeneous DateTime precisions and COALESCE(NULL, ts) keep temporal scaling.
-            "COALESCE" | "IFNULL" => merge_conditional_temporal_pg_types(
-                args.iter()
-                    .map(|a| projected_pg_type(a, columns, qual_columns)),
-            )
+            "COALESCE" | "IFNULL" => merge_conditional_temporal_pg_types(args.iter().map(|a| {
+                projected_pg_type(a, columns, qual_columns, for_prepared_describe)
+            }))
             .or_else(|| {
-                args.first()
-                    .and_then(|a| projected_pg_type(a, columns, qual_columns))
+                args.first().and_then(|a| {
+                    projected_pg_type(a, columns, qual_columns, for_prepared_describe)
+                })
             }),
             "IF" if args.len() >= 3 => merge_pg_branch_types([
-                projected_pg_type(&args[1], columns, qual_columns),
-                projected_pg_type(&args[2], columns, qual_columns),
+                projected_pg_type(&args[1], columns, qual_columns, for_prepared_describe),
+                projected_pg_type(&args[2], columns, qual_columns, for_prepared_describe),
             ]),
             "MULTIIF" if args.len() >= 3 && args.len() % 2 == 1 => {
                 let mut branch_types = Vec::with_capacity(args.len() / 2 + 1);
                 let mut i = 1;
                 while i + 1 < args.len() {
-                    branch_types.push(projected_pg_type(&args[i], columns, qual_columns));
+                    branch_types.push(projected_pg_type(
+                        &args[i],
+                        columns,
+                        qual_columns,
+                        for_prepared_describe,
+                    ));
                     i += 2;
                 }
-                branch_types.push(projected_pg_type(args.last()?, columns, qual_columns));
+                branch_types.push(projected_pg_type(
+                    args.last()?,
+                    columns,
+                    qual_columns,
+                    for_prepared_describe,
+                ));
                 merge_pg_branch_types(branch_types)
+            }
+            "TODATE" | "TODATE32" | "TODAY" | "YESTERDAY" => Some(OID_DATE.into()),
+            "NOW" | "NOW64" | "TODATETIME" | "TODATETIME64" => Some(OID_TIMESTAMPTZ.into()),
+            "ARRAY" => {
+                let mut elem_oid: Option<u32> = None;
+                for arg in args {
+                    if matches!(arg, Expr::Literal(Literal::Null)) {
+                        continue;
+                    }
+                    let arg_ty = projected_pg_type(arg, columns, for_prepared_describe)?;
+                    match elem_oid {
+                        None => elem_oid = Some(arg_ty.oid),
+                        Some(cur) if cur == arg_ty.oid => {}
+                        Some(_) => return None,
+                    }
+                }
+                let inner_oid = elem_oid?;
+                let has_array_arg = args.iter().any(|a| {
+                    matches!(a, Expr::Function { name, .. } if name.eq_ignore_ascii_case("ARRAY"))
+                });
+                if for_prepared_describe
+                    && (is_pg_array_oid(inner_oid) || (inner_oid == OID_JSONB && has_array_arg))
+                {
+                    return Some(OID_JSONB.into());
+                }
+                let (_, arr_oid) = pg_scalar_or_array_to_array_oid(inner_oid);
+                Some(arr_oid.into())
             }
             "SUM" | "SUMIF" | "SUM_IF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
             | "SUM_DISTINCT" | "SUM_DISTINCT_IF" | "SUMARRAY" | "SUMMERGE" => {
                 match args
                     .first()
-                    .and_then(|a| projected_pg_type(a, columns, qual_columns))
+                    .and_then(|a| {
+                        projected_pg_type(a, columns, qual_columns, for_prepared_describe)
+                    })
                 {
                     Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_BOOL) => {
                         Some(OID_INT8.into())
@@ -14150,7 +14477,7 @@ fn projected_pg_type(
             }
             "ABS" => match args
                 .first()
-                .and_then(|a| projected_pg_type(a, columns, qual_columns))
+                .and_then(|a| projected_pg_type(a, columns, qual_columns, for_prepared_describe))
             {
                 Some(ty) if matches!(ty.oid, OID_INT2 | OID_INT4 | OID_INT8) => {
                     Some(OID_INT8.into())
@@ -14390,8 +14717,9 @@ fn projected_pg_type(
             match op {
                 BinOp::Div => OID_FLOAT8,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                    let lhs = projected_pg_type(left, columns, qual_columns)?;
-                    let rhs = projected_pg_type(right, columns, qual_columns)?;
+                    let lhs = projected_pg_type(left, columns, qual_columns, for_prepared_describe)?;
+                    let rhs =
+                        projected_pg_type(right, columns, qual_columns, for_prepared_describe)?;
                     if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
                         && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
                     {
@@ -14437,6 +14765,7 @@ fn describe_join_star_columns(
     db: &TrajectDb,
     select: &crate::query::ast::SelectStmt,
     catalog_access: &PgCatalogAccess,
+    for_prepared_describe: bool,
 ) -> Option<Vec<(String, PgResultType)>> {
     use crate::query::ast::{JoinKind, TableRef};
     // The executor reorders a chain of two or more inner joins by estimated cost
@@ -14489,9 +14818,14 @@ fn describe_join_star_columns(
                 .columns
                 .iter()
                 .map(|c| {
-                    let oid = custom_col_type_to_pg(&c.col_type).2;
-                    let scale = numeric_column_scale(&c.col_type);
-                    (c.name.clone(), PgResultType { oid, scale })
+                    let ty = if for_prepared_describe && is_nested_array_col_type(&c.col_type) {
+                        OID_JSONB.into()
+                    } else {
+                        let oid = custom_col_type_to_pg(&c.col_type).2;
+                        let scale = numeric_column_scale(&c.col_type);
+                        PgResultType { oid, scale }
+                    };
+                    (c.name.clone(), ty)
                 })
                 .collect(),
         )
@@ -14672,6 +15006,7 @@ fn describe_prepared_statement_in_database_with_params(
         active_database,
         param_oids,
         expand_join_star,
+        true,
         join_star_out,
     )
     .map(|(cols, oids, _)| (cols, oids))
@@ -14831,6 +15166,7 @@ fn describe_statement_columns_detailed(
     role: Option<&str>,
     active_database: Option<&str>,
     expand_join_star: bool,
+    for_prepared_describe: bool,
     join_star_out: Option<&mut Option<JoinStarShape>>,
 ) -> Option<(Vec<String>, Vec<PgResultType>, Vec<bool>)> {
     describe_statement_columns_detailed_with_params(
@@ -15004,9 +15340,13 @@ fn describe_statement_columns_detailed_with_params(
     let mut table_schemas: Vec<(String, Vec<(String, PgResultType)>)> = Vec::new();
     let mut col_oid_map: HashMap<String, PgResultType> = HashMap::new();
     for tbl in &from_tables {
-        if let Some(tcols) =
-            resolve_table_pg_columns_in_database(db, tbl, active_database, &catalog_access)
-        {
+        if let Some(tcols) = resolve_table_pg_columns_in_database(
+            db,
+            tbl,
+            active_database,
+            &catalog_access,
+            for_prepared_describe,
+        ) {
             for (cname, oid) in &tcols {
                 col_oid_map.entry(cname.to_ascii_lowercase()).or_insert(*oid);
             }
@@ -15071,7 +15411,7 @@ fn describe_statement_columns_detailed_with_params(
             has_join = !select.joins.is_empty();
             register_select_qual_cols(&select, &mut qual_col_oid_map);
             let join_star = if expand_join_star {
-                describe_join_star_columns(db, &select, &catalog_access)
+                describe_join_star_columns(db, &select, &catalog_access, for_prepared_describe)
             } else {
                 None
             };
@@ -15107,7 +15447,8 @@ fn describe_statement_columns_detailed_with_params(
                 register_select_qual_cols(&select, &mut qual_col_oid_map);
             }
             if join_star.is_none() && has_star && expand_join_star {
-                join_star = describe_join_star_columns(db, &select, &catalog_access);
+                join_star =
+                    describe_join_star_columns(db, &select, &catalog_access, for_prepared_describe);
             }
             if projections.is_empty() && used_null_params {
                 projections = select.projections;
@@ -15243,7 +15584,12 @@ fn describe_statement_columns_detailed_with_params(
                 } else {
                     base_name
                 };
-                (cname, pg_cast_type_to_oid(target_ty), true)
+                let oid = if for_prepared_describe && is_nested_array_sql_type(target_ty) {
+                    OID_JSONB
+                } else {
+                    pg_cast_type_to_oid(target_ty)
+                };
+                (cname, oid, true)
             } else if expr_up == "TRUE" || expr_up == "FALSE" {
                 ("bool".into(), OID_BOOL, true)
             } else if expr_clean.parse::<i64>().is_ok() {
@@ -15286,12 +15632,19 @@ fn describe_statement_columns_detailed_with_params(
 
         let projected = match projections.get(index) {
             Some(SelectItem::Expr { expr, .. }) => {
-                projected_pg_type(expr, &col_oid_map, &qual_col_oid_map)
+                projected_pg_type(expr, &col_oid_map, &qual_col_oid_map, for_prepared_describe)
             }
             _ => None,
         };
         let col_match = lookup_pg_column_type(expr_clean, &col_oid_map, &qual_col_oid_map);
-        let (final_type, final_known) = match (cast_opt.map(PgResultType::from_cast), projected) {
+        let cast_ty = cast_opt.map(|cast| {
+            if for_prepared_describe && is_nested_array_sql_type(cast) {
+                OID_JSONB.into()
+            } else {
+                PgResultType::from_cast(cast)
+            }
+        });
+        let (final_type, final_known) = match (cast_ty, projected) {
             (Some(mut ct), Some(pt)) if ct.oid == pt.oid && ct.scale.is_none() => {
                 ct.scale = pt.scale;
                 (ct, true)
@@ -15666,6 +16019,55 @@ fn encode_pg_numeric_cell(
     Ok(())
 }
 
+fn analyze_pg_array_shape(
+    values: &[JsonValue],
+    allow_nested: bool,
+    depth: usize,
+) -> std::result::Result<(Vec<usize>, Vec<&JsonValue>), &'static str> {
+    if depth > 6 {
+        return Err("multidimensional array exceeds PostgreSQL maximum of 6 dimensions");
+    }
+    if values.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let has_nested = allow_nested && values.iter().any(|v| matches!(v, JsonValue::Array(_)));
+    if !has_nested {
+        return Ok((vec![values.len()], values.iter().collect()));
+    }
+    let mut expected_sub_dims: Option<Vec<usize>> = None;
+    let mut leaves = Vec::new();
+    for item in values {
+        let JsonValue::Array(sub) = item else {
+            return Err("cannot encode mixed-depth array in PostgreSQL binary format");
+        };
+        let (sub_dims, sub_leaves) = analyze_pg_array_shape(sub, allow_nested, depth + 1)?;
+        let effective_sub_dims = if sub_dims.is_empty() {
+            vec![0]
+        } else {
+            sub_dims
+        };
+        if let Some(ref exp) = expected_sub_dims {
+            if *exp != effective_sub_dims {
+                return Err(
+                    "cannot encode jagged multidimensional array in PostgreSQL binary format",
+                );
+            }
+        } else {
+            expected_sub_dims = Some(effective_sub_dims);
+        }
+        leaves.extend(sub_leaves);
+    }
+    let mut dims = Vec::with_capacity(1 + expected_sub_dims.as_ref().map_or(0, Vec::len));
+    dims.push(values.len());
+    if let Some(sub_dims) = expected_sub_dims {
+        dims.extend(sub_dims);
+    }
+    if depth == 1 && dims.contains(&0) {
+        return Err("cannot encode empty inner array in PostgreSQL binary format");
+    }
+    Ok((dims, leaves))
+}
+
 fn encode_pg_binary_cell(out: &mut Vec<u8>, oid: u32, val: &JsonValue) -> std::io::Result<()> {
     match oid {
         o if is_pg_array_oid(o) => {
@@ -15673,17 +16075,28 @@ fn encode_pg_binary_cell(out: &mut Vec<u8>, oid: u32, val: &JsonValue) -> std::i
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "expected an array")
             })?;
             let elem_oid = pg_array_elem_oid(o);
+            let allow_nested = elem_oid != OID_JSONB;
+            let (dims, leaves) = analyze_pg_array_shape(values, allow_nested, 1)
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?;
             let start = out.len();
             out.extend_from_slice(&0i32.to_be_bytes());
-            let nonempty = !values.is_empty();
-            let has_null = values.iter().any(|v| matches!(v, JsonValue::Null));
-            out.extend_from_slice(&i32::from(nonempty).to_be_bytes());
-            out.extend_from_slice(&i32::from(has_null).to_be_bytes());
-            out.extend_from_slice(&elem_oid.to_be_bytes());
-            if nonempty {
-                out.extend_from_slice(&(values.len() as i32).to_be_bytes());
-                out.extend_from_slice(&1i32.to_be_bytes());
-                for item in values {
+            if leaves.is_empty() {
+                out.extend_from_slice(&0i32.to_be_bytes());
+                out.extend_from_slice(&0i32.to_be_bytes());
+                out.extend_from_slice(&elem_oid.to_be_bytes());
+            } else {
+                let has_null = leaves.iter().any(|v| matches!(v, JsonValue::Null));
+                out.extend_from_slice(&(dims.len() as i32).to_be_bytes());
+                out.extend_from_slice(&i32::from(has_null).to_be_bytes());
+                out.extend_from_slice(&elem_oid.to_be_bytes());
+                for dim in &dims {
+                    let dim_i32 = i32::try_from(*dim).map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "array dim too large")
+                    })?;
+                    out.extend_from_slice(&dim_i32.to_be_bytes());
+                    out.extend_from_slice(&1i32.to_be_bytes());
+                }
+                for item in leaves {
                     if matches!(item, JsonValue::Null) {
                         out.extend_from_slice(&(-1i32).to_be_bytes());
                     } else {
@@ -15694,7 +16107,7 @@ fn encode_pg_binary_cell(out: &mut Vec<u8>, oid: u32, val: &JsonValue) -> std::i
             let len = i32::try_from(out.len() - start - 4).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "array too large")
             })?;
-            out[start..start+4].copy_from_slice(&len.to_be_bytes());
+            out[start..start + 4].copy_from_slice(&len.to_be_bytes());
             return Ok(());
         }
         OID_BOOL => {
@@ -15897,13 +16310,7 @@ fn send_data_row(
             }
             other if fmt == 1 => encode_pg_binary_cell(&mut b, oid, other)?,
             JsonValue::Array(values) if is_pg_array_oid(oid) => {
-                let items = values.iter().map(|v| match v {
-                    JsonValue::Null => "NULL".to_string(),
-                    JsonValue::Float(f) if oid == OID_FLOAT4_ARRAY => (*f as f32).to_string(),
-                    JsonValue::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
-                    value => format_text_cell(value),
-                }).collect::<Vec<_>>();
-                let text = format!("{{{}}}", items.join(","));
+                let text = format_pg_text_array(values, pg_array_elem_oid(oid));
                 b.extend_from_slice(&(text.len() as i32).to_be_bytes());
                 b.extend_from_slice(text.as_bytes());
             }
@@ -15940,7 +16347,7 @@ fn send_data_row(
                 b.extend_from_slice(s.as_bytes());
             }
             other => {
-                let s = format_text_cell(other);
+                let s = format_pg_text_cell(other, oid);
                 b.extend_from_slice(&(s.len() as i32).to_be_bytes());
                 b.extend_from_slice(s.as_bytes());
             }
@@ -15963,6 +16370,88 @@ fn sanitize_public_json(v: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
         return std::borrow::Cow::Owned(JsonValue::Object(cleaned));
     }
     std::borrow::Cow::Borrowed(v)
+}
+
+fn format_pg_text_cell(v: &JsonValue, oid: u32) -> String {
+    match oid {
+        OID_DATE => parse_pg_date_to_pg_days(v)
+            .map(format_pg_date_days)
+            .unwrap_or_else(|| format_text_cell(v)),
+        OID_TIMESTAMP => parse_pg_timestamp_to_pg_micros(v)
+            .map(|m| format_pg_timestamp_wire_text(m, false))
+            .unwrap_or_else(|| format_text_cell(v)),
+        OID_TIMESTAMPTZ => parse_pg_timestamp_to_pg_micros(v)
+            .map(|m| format_pg_timestamp_wire_text(m, true))
+            .unwrap_or_else(|| format_text_cell(v)),
+        OID_FLOAT4 => match v {
+            JsonValue::Float(f) => {
+                if f.is_nan() {
+                    "NaN".into()
+                } else if *f == f64::INFINITY {
+                    "Infinity".into()
+                } else if *f == f64::NEG_INFINITY {
+                    "-Infinity".into()
+                } else {
+                    (*f as f32).to_string()
+                }
+            }
+            _ => format_text_cell(v),
+        },
+        OID_FLOAT8 => match v {
+            JsonValue::Float(f) => {
+                if f.is_nan() {
+                    "NaN".into()
+                } else if *f == f64::INFINITY {
+                    "Infinity".into()
+                } else if *f == f64::NEG_INFINITY {
+                    "-Infinity".into()
+                } else {
+                    format!("{f}")
+                }
+            }
+            _ => format_text_cell(v),
+        },
+        _ => format_text_cell(v),
+    }
+}
+
+fn pg_text_array_elem_needs_quotes(s: &str) -> bool {
+    s.is_empty()
+        || s.eq_ignore_ascii_case("NULL")
+        || s.bytes().any(|b| {
+            b.is_ascii_whitespace() || matches!(b, b',' | b'{' | b'}' | b'"' | b'\\')
+        })
+}
+
+fn format_pg_text_array_elem(v: &JsonValue, elem_oid: u32) -> String {
+    match v {
+        JsonValue::Null => "NULL".to_string(),
+        JsonValue::Array(sub) if elem_oid != OID_JSONB => format_pg_text_array(sub, elem_oid),
+        value => {
+            let formatted = format_pg_text_cell(value, elem_oid);
+            let needs_quotes = match elem_oid {
+                OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_CHAR | OID_JSONB
+                | OID_JSON => true,
+                _ => pg_text_array_elem_needs_quotes(&formatted),
+            };
+            if needs_quotes {
+                format!(
+                    "\"{}\"",
+                    formatted.replace('\\', "\\\\").replace('"', "\\\"")
+                )
+            } else {
+                formatted
+            }
+        }
+    }
+}
+
+fn format_pg_text_array(values: &[JsonValue], elem_oid: u32) -> String {
+    let items: Vec<String> = values
+        .iter()
+        .map(|v| format_pg_text_array_elem(v, elem_oid))
+        .collect();
+    format!("{{{}}}", items.join(","))
 }
 
 fn format_text_cell(v: &JsonValue) -> String {
@@ -16901,6 +17390,36 @@ fn tra227_compatible_binary_cells_match_the_advertised_type() {
 }
 
 #[test]
+fn pgwire_array_of_tuple_encodes_as_1d_jsonb_array() {
+    use crate::storage::custom_tables::CustomColType;
+    let ty = CustomColType::Array(Box::new(CustomColType::Tuple(vec![
+        CustomColType::Int64,
+        CustomColType::String,
+    ])));
+    let (_, udt, oid, _) = custom_col_type_to_pg(&ty);
+    assert_eq!((udt, oid), ("_jsonb", OID_JSONB_ARRAY));
+    assert_eq!(ch_or_sql_type_to_pg("Array(Tuple(Int64, Array(Int64)))").2, OID_JSONB_ARRAY);
+    assert_eq!(ch_or_sql_type_to_pg("Tuple(Int64, String)").2, OID_TEXT);
+
+    let val = JsonValue::Array(vec![
+        JsonValue::Array(vec![JsonValue::Int(1), JsonValue::String("a".into())]),
+        JsonValue::Null,
+        JsonValue::Array(vec![
+            JsonValue::Int(2),
+            JsonValue::Array(vec![JsonValue::Int(3), JsonValue::Int(4)]),
+        ]),
+    ]);
+    assert!(pg_value_compatible_with_oid(&val, OID_JSONB_ARRAY));
+    let mut cell = Vec::new();
+    encode_pg_binary_cell(&mut cell, OID_JSONB_ARRAY, &val).unwrap();
+    // Header: byte_len (4) + ndim=1 (4) + has_null=1 (4) + elem_oid=OID_JSONB (4) + dim=3 (4) + lb=1 (4)
+    assert_eq!(i32::from_be_bytes(cell[4..8].try_into().unwrap()), 1);
+    assert_eq!(i32::from_be_bytes(cell[8..12].try_into().unwrap()), 1);
+    assert_eq!(u32::from_be_bytes(cell[12..16].try_into().unwrap()), OID_JSONB);
+    assert_eq!(i32::from_be_bytes(cell[16..20].try_into().unwrap()), 3);
+}
+
+#[test]
 fn tra225_announced_parameter_types_decode_in_binary() {
     // Every type ParameterDescription can announce has a binary decoder in Bind; a type
     // without one is announced as text and its binary payload is refused, never re-read as text.
@@ -17188,6 +17707,65 @@ fn pgwire_bound_negative_numeric_parses_in_execute_settings_and_rollout_forest()
 }
 
 #[test]
+fn pgwire_describe_portal_applies_retype_and_nested_array_describe_stmt_uses_jsonb() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_retype_{}",
+        crate::SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE nd_desc (id Int64, mat Array(Array(Int64))) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE leg_retype (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    {
+        let _legacy = crate::engine::ReplicatedApplyGuard::enter(0);
+        db.query("INSERT INTO leg_retype (id, v) VALUES (1, 'abc')")
+            .unwrap();
+    }
+
+    // 1. Describe('S') advertises JSONB (3802) for nested Array(Array(Int64)) so Execute
+    //    without Describe('P') can encode rectangular, jagged, and empty-inner rows in binary.
+    let (_, oids) = describe_prepared_statement(&db, "SELECT mat FROM nd_desc", None, None)
+        .expect("Describe('S') must describe SELECT mat");
+    assert_eq!(oids, vec![OID_JSONB.into()]);
+
+    // 2. Portal::describe_columns replaces col_types when Describe('P') retyped incompatible rows
+    //    even if column width matches Describe('S') and there is no join-star difference.
+    let (stmt_cols, stmt_oids) =
+        describe_prepared_statement(&db, "SELECT v FROM leg_retype WHERE id = 1", None, None)
+            .expect("Describe('S') must describe SELECT v");
+    assert_eq!(stmt_oids, vec![OID_INT8.into()]);
+    let qr = db.query("SELECT v FROM leg_retype WHERE id = 1").unwrap();
+    let retyped = infer_result_column_types_with_schema(
+        &db,
+        "SELECT v FROM leg_retype WHERE id = 1",
+        None,
+        &qr.columns,
+        &qr.rows,
+    );
+    assert_eq!(retyped, vec![OID_TEXT.into()]);
+
+    let mut portal = Portal {
+        bound_sql: "SELECT v FROM leg_retype WHERE id = 1".into(),
+        result_formats: vec![1],
+        executed: false,
+        columns: stmt_cols,
+        col_types: stmt_oids,
+        rows: Vec::new(),
+        cursor_pos: 0,
+        command_tag: String::new(),
+        param_updates: Vec::new(),
+        returns_rows: false,
+        join_star: None,
+    };
+    portal.describe_columns(qr.columns, retyped, qr.rows.is_empty(), true);
+    assert_eq!(portal.col_types, vec![OID_TEXT.into()]);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn describe_limit_placeholder_does_not_type_select_param_as_int8() {
     let dir = std::env::temp_dir().join(format!(
         "tdb_pgwire_limit_param_desc_{}_{}",
@@ -17207,6 +17785,7 @@ fn describe_limit_placeholder_does_not_type_select_param_as_int8() {
         None,
         None,
         false,
+        false,
         None,
     )
     .expect("describe SELECT $1 LIMIT $2");
@@ -17222,6 +17801,7 @@ fn describe_limit_placeholder_does_not_type_select_param_as_int8() {
         None,
         None,
         false,
+        false,
         None,
     )
     .expect("describe SELECT qty * $1 LIMIT $2");
@@ -17236,6 +17816,7 @@ fn describe_limit_placeholder_does_not_type_select_param_as_int8() {
         "SELECT price * qty FROM t WHERE id = $1",
         None,
         None,
+        false,
         false,
         None,
     )
@@ -17267,8 +17848,9 @@ fn describe_limit_placeholder_does_not_type_select_param_as_int8() {
             "LIMIT $1 count(*) * price",
         ),
     ] {
-        let (_, types, _) = describe_statement_columns_detailed(&db, sql, None, None, false, None)
-            .unwrap_or_else(|| panic!("describe {label}"));
+        let (_, types, _) =
+            describe_statement_columns_detailed(&db, sql, None, None, false, false, None)
+                .unwrap_or_else(|| panic!("describe {label}"));
         assert_eq!(types.len(), 1, "{label}");
         assert_eq!(types[0].oid, expected_oid, "{label}");
     }

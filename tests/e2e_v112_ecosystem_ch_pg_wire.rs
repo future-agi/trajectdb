@@ -1452,7 +1452,7 @@ fn test_v112_pgwire_binary_describe_gucs_transactions_catalog_and_drain() {
     assert_eq!(cell_str(&p_res.rows[0][0]).as_deref(), Some("12345678-1234-5678-9abc-def012345678"));
     assert_eq!(cell_str(&p_res.rows[0][1]).as_deref(), Some("100000"));
     assert_eq!(cell_str(&p_res.rows[0][2]).as_deref(), Some("2025-01-15"));
-    assert_eq!(cell_str(&p_res.rows[0][3]).as_deref(), Some("2025-01-15T12:30:00.500000Z"));
+    assert_eq!(cell_str(&p_res.rows[0][3]).as_deref(), Some("2025-01-15 12:30:00.5+00"));
     assert_eq!(cell_str(&p_res.rows[0][4]).as_deref(), Some("{\"tag\":\"bin\"}"));
 
     // Binary PG `_text` array parameter in catalog `= ANY($1)`!

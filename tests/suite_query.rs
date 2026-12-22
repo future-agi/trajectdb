@@ -16,6 +16,8 @@ mod e2e_hastoken_and_flush;
 mod e2e_ivf_delta_tenant_isolation;
 #[path = "e2e_join_exact_integer_aggregates.rs"]
 mod e2e_join_exact_integer_aggregates;
+#[path = "e2e_pgwire_copy_relations_ndarrays_dates.rs"]
+mod e2e_pgwire_copy_relations_ndarrays_dates;
 #[path = "e2e_query_limits_cancel_and_arrayjoin_count.rs"]
 mod e2e_query_limits_cancel_and_arrayjoin_count;
 #[path = "e2e_quoted_keyword_identifiers.rs"]

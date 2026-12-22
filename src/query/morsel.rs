@@ -316,19 +316,27 @@ impl ScopedWorkerPool {
         }
 
         // Helper threads do not share the caller's thread-locals. Carry over any active
-        // custom-table worker cap pin, apply-level / replicated-apply state, and active query
-        // cancel/deadline probe so nested `ct_worker_count()` and
-        // `apply_level::replicated_apply_below(...)` checks on worker threads agree with the
-        // caller and parallel segment/tile workers observe the same limits as the caller thread.
-        // In the default direct-query configuration none is active and `f` runs unwrapped.
+        // custom-table worker cap pin, dedicated apply-level worker flags (including
+        // `legacy_relational_type_coercion` via `ApplyContextSnapshot` and
+        // `legacy_array_temporal`), and active query cancel/deadline probe so nested
+        // `ct_worker_count()` and per-feature apply-level checks on worker threads agree with
+        // the caller without carrying whole-context state. In the default direct-query
+        // configuration none is active and `f` runs unwrapped.
         let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
         let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+        let legacy_array_temporal = crate::query::executor::array_temporal_norm_legacy_to_pin();
         let qcheck_opt = crate::query::executor::active_query_check_to_pin();
         let regex_hook = crate::query::regex::current_abort_hook();
-        if cap.is_none() && !apply_ctx.is_active() && qcheck_opt.is_none() && regex_hook.is_none() {
-            return self.dispatch_to_helpers(eff_workers, num_tasks, f);
+        if cap.is_none()
+            && !apply_ctx.is_active()
+            && !legacy_array_temporal
+            && qcheck_opt.is_none()
+            && regex_hook.is_none()
+        {
+            self.dispatch_to_helpers(eff_workers, num_tasks, f);
+            return;
         }
-        let wrapped = |task_idx: usize| {
+        self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
             let _regex_guard = regex_hook.as_ref().map(|(dl, cancel, tripped)| {
                 crate::query::regex::install_abort_shared(
                     *dl,
@@ -336,61 +344,31 @@ impl ScopedWorkerPool {
                     Arc::clone(tripped),
                 )
             });
-            f(task_idx)
-        };
-        let f = &wrapped;
-        match (cap, apply_ctx.is_active(), qcheck_opt) {
-            (None, false, None) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
-            (Some(cap), false, None) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
-                })
-            }
-            (None, true, None) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                crate::cluster::apply_level::with_apply_context(apply_ctx, || f(task_idx))
-            }),
-            (Some(cap), true, None) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
-                        crate::cluster::apply_level::with_apply_context(apply_ctx, || f(task_idx))
-                    })
-                })
-            }
-            (None, false, Some(ref qcheck)) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+            let run_qcheck = || match qcheck_opt.as_ref() {
+                Some(qcheck) => {
                     crate::query::executor::with_pinned_active_query_check(qcheck, || f(task_idx))
-                })
+                }
+                None => f(task_idx),
+            };
+            let run_arr = || {
+                if legacy_array_temporal {
+                    crate::query::executor::with_pinned_array_temporal_norm_legacy(run_qcheck)
+                } else {
+                    run_qcheck()
+                }
+            };
+            let run_apply = || {
+                if apply_ctx.is_active() {
+                    crate::cluster::apply_level::with_apply_context(apply_ctx, run_arr)
+                } else {
+                    run_arr()
+                }
+            };
+            match cap {
+                Some(c) => crate::storage::custom_tables::with_pinned_ct_worker_cap(c, run_apply),
+                None => run_apply(),
             }
-            (Some(cap), false, Some(ref qcheck)) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
-                        crate::query::executor::with_pinned_active_query_check(qcheck, || {
-                            f(task_idx)
-                        })
-                    })
-                })
-            }
-            (None, true, Some(ref qcheck)) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::cluster::apply_level::with_apply_context(apply_ctx, || {
-                        crate::query::executor::with_pinned_active_query_check(qcheck, || {
-                            f(task_idx)
-                        })
-                    })
-                })
-            }
-            (Some(cap), true, Some(ref qcheck)) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
-                        crate::cluster::apply_level::with_apply_context(apply_ctx, || {
-                            crate::query::executor::with_pinned_active_query_check(qcheck, || {
-                                f(task_idx)
-                            })
-                        })
-                    })
-                })
-            }
-        }
+        });
     }
 
     /// Run all tasks on the caller thread plus up to `eff_workers - 1` pool helpers
