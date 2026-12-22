@@ -1,0 +1,1619 @@
+//! End-to-end regression tests for collision-free `pg-mirror` CDC metadata column handling.
+//!
+//! Covers:
+//! 1. Initial snapshot + live WAL INSERT/UPDATE/DELETE + checkpoint warm restart + parity checks
+//!    when a mirrored source table defines columns matching PeerDB (`_peerdb_version`,
+//!    `_peerdb_is_deleted`, `_peerdb_synced_at`) or Native (`_version`, `is_deleted`, `_synced_at`)
+//!    metadata column names, alongside a normal control table in the same mirror.
+//! 2. Mid-stream `ALTER TABLE ... ADD COLUMN` introducing a source column colliding with active
+//!    CDC metadata columns, verifying online in-place relocation before adding the source column.
+//! 3. Live PostgreSQL logical-replication end-to-end verification (snapshot, WAL DML, PK changes,
+//!    iterative fallback when `__trajectdb_cdc_version` also exists, deep parity, drift healing,
+//!    warm restart, Native mode, and mid-stream DDL) whenever local PostgreSQL binaries are installed.
+
+use super::postgres_fixture;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use trajectdb::codec::json::JsonValue;
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::model::ids::now_unix_nanos;
+use trajectdb::streaming::pg_cdc::{
+    LocalTrajectDbSink, PgCdcCompatColumns, PgCdcSink, PgMirrorCheckpoint, PgMirrorConfig,
+    PgMirrorRunner, PgTlsMode,
+};
+use trajectdb::streaming::NetworkEndpointPolicy;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!(
+        "tdb_pg_meta_collision_{label}_{}_{}_{}",
+        std::process::id(),
+        seq,
+        now_unix_nanos()
+    ));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn free_tcp_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out after {timeout:?} waiting for: {desc}");
+}
+
+// ============================================================================
+// PostgreSQL Wire v3 & `pgoutput` Frame Helpers for Deterministic Mock Tests
+// ============================================================================
+
+fn pg_msg(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(tag);
+    out.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn pg_auth_ok() -> Vec<u8> {
+    pg_msg(b'R', &0u32.to_be_bytes())
+}
+
+fn pg_ready() -> Vec<u8> {
+    pg_msg(b'Z', b"I")
+}
+
+fn pg_command_complete(tag: &str) -> Vec<u8> {
+    let mut b = tag.as_bytes().to_vec();
+    b.push(0);
+    pg_msg(b'C', &b)
+}
+
+fn pg_row_desc(cols: &[&str]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+    for c in cols {
+        b.extend_from_slice(c.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&25u32.to_be_bytes());
+        b.extend_from_slice(&(-1i16).to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+    }
+    pg_msg(b'T', &b)
+}
+
+fn pg_data_row(vals: &[Option<&str>]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(vals.len() as u16).to_be_bytes());
+    for v in vals {
+        match v {
+            None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(s) => {
+                b.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                b.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    pg_msg(b'D', &b)
+}
+
+fn pg_copy_out_response(num_cols: u16) -> Vec<u8> {
+    let mut b = vec![0u8];
+    b.extend_from_slice(&num_cols.to_be_bytes());
+    for _ in 0..num_cols {
+        b.extend_from_slice(&0u16.to_be_bytes());
+    }
+    pg_msg(b'H', &b)
+}
+
+fn pg_copy_both_response() -> Vec<u8> {
+    pg_msg(b'W', &[0u8, 0u8, 0u8])
+}
+
+fn pg_copy_data(payload: &[u8]) -> Vec<u8> {
+    pg_msg(b'd', payload)
+}
+
+fn pg_copy_done() -> Vec<u8> {
+    pg_msg(b'c', &[])
+}
+
+fn pg_xlog_data(wal_start: u64, wal_end: u64, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(25 + payload.len());
+    body.push(b'w');
+    body.extend_from_slice(&wal_start.to_be_bytes());
+    body.extend_from_slice(&wal_end.to_be_bytes());
+    body.extend_from_slice(&0i64.to_be_bytes());
+    body.extend_from_slice(payload);
+    pg_copy_data(&body)
+}
+
+fn pgoutput_begin(final_lsn: u64, ts_us: i64, xid: u32) -> Vec<u8> {
+    let mut out = vec![b'B'];
+    out.extend_from_slice(&final_lsn.to_be_bytes());
+    out.extend_from_slice(&ts_us.to_be_bytes());
+    out.extend_from_slice(&xid.to_be_bytes());
+    out
+}
+
+fn pgoutput_commit(commit_lsn: u64, end_lsn: u64, ts_us: i64) -> Vec<u8> {
+    let mut out = vec![b'C', 0u8];
+    out.extend_from_slice(&commit_lsn.to_be_bytes());
+    out.extend_from_slice(&end_lsn.to_be_bytes());
+    out.extend_from_slice(&ts_us.to_be_bytes());
+    out
+}
+
+fn pgoutput_relation(
+    rel_id: u32,
+    namespace: &str,
+    name: &str,
+    cols: &[(bool, &str, u32)],
+) -> Vec<u8> {
+    let mut out = vec![b'R'];
+    out.extend_from_slice(&rel_id.to_be_bytes());
+    out.extend_from_slice(namespace.as_bytes());
+    out.push(0);
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    out.push(b'd');
+    out.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+    for &(is_key, col_name, type_oid) in cols {
+        out.push(u8::from(is_key));
+        out.extend_from_slice(col_name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&type_oid.to_be_bytes());
+        out.extend_from_slice(&(-1i32).to_be_bytes());
+    }
+    out
+}
+
+fn push_tuple(out: &mut Vec<u8>, vals: &[Option<&str>]) {
+    out.extend_from_slice(&(vals.len() as u16).to_be_bytes());
+    for v in vals {
+        match v {
+            None => out.push(b'n'),
+            Some(s) => {
+                out.push(b't');
+                out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+}
+
+fn pgoutput_insert(rel_id: u32, vals: &[Option<&str>]) -> Vec<u8> {
+    let mut out = vec![b'I'];
+    out.extend_from_slice(&rel_id.to_be_bytes());
+    out.push(b'N');
+    push_tuple(&mut out, vals);
+    out
+}
+
+fn pgoutput_update(rel_id: u32, vals: &[Option<&str>]) -> Vec<u8> {
+    let mut out = vec![b'U'];
+    out.extend_from_slice(&rel_id.to_be_bytes());
+    out.push(b'N');
+    push_tuple(&mut out, vals);
+    out
+}
+
+fn pgoutput_delete(rel_id: u32, key_vals: &[Option<&str>]) -> Vec<u8> {
+    let mut out = vec![b'D'];
+    out.extend_from_slice(&rel_id.to_be_bytes());
+    out.push(b'K');
+    push_tuple(&mut out, key_vals);
+    out
+}
+
+fn read_pg_startup(stream: &mut TcpStream) -> Option<bool> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).ok()?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if !(4..=65536).contains(&len) {
+        return None;
+    }
+    let mut body = vec![0u8; len - 4];
+    stream.read_exact(&mut body).ok()?;
+    let text = String::from_utf8_lossy(&body);
+    Some(text.contains("replication"))
+}
+
+fn read_pg_query(stream: &mut TcpStream) -> Option<String> {
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr).ok()?;
+    let tag = hdr[0];
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if !(4..=1024 * 1024).contains(&len) {
+        return None;
+    }
+    let mut body = vec![0u8; len - 4];
+    if !body.is_empty() {
+        stream.read_exact(&mut body).ok()?;
+    }
+    if tag == b'X' {
+        return None;
+    }
+    if tag != b'Q' {
+        return Some(String::new());
+    }
+    while body.last() == Some(&0) {
+        body.pop();
+    }
+    Some(String::from_utf8_lossy(&body).to_string())
+}
+
+fn write_query_result(stream: &mut TcpStream, cols: &[&str], rows: &[Vec<Option<&str>>]) {
+    let _ = stream.write_all(&pg_row_desc(cols));
+    for r in rows {
+        let _ = stream.write_all(&pg_data_row(r));
+    }
+    let _ = stream.write_all(&pg_command_complete("SELECT"));
+    let _ = stream.write_all(&pg_ready());
+    let _ = stream.flush();
+}
+
+#[derive(Clone)]
+struct MockTableSpec {
+    name: String,
+    pk_col: String,
+    /// `(name, oid_str, nullable_str, attnum_str)`
+    cols: Vec<(String, String, String, String)>,
+    /// Current live COPY rows (TSV lines without trailing `\n`) for snapshot + parity queries.
+    copy_rows: Vec<String>,
+}
+
+struct MockPgState {
+    tables: BTreeMap<String, MockTableSpec>,
+    wal_queue: VecDeque<Vec<Vec<u8>>>,
+    slot_created: AtomicBool,
+    pub_lsn: String,
+}
+
+fn spawn_mock_pg(
+    state: Arc<Mutex<MockPgState>>,
+    stop: Arc<AtomicBool>,
+) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let st = Arc::clone(&state);
+                    let stop_c = Arc::clone(&stop);
+                    workers.push(thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        if read_pg_startup(&mut stream).is_none() {
+                            return;
+                        }
+                        let _ = stream.write_all(&pg_auth_ok());
+                        let _ = stream.write_all(&pg_ready());
+                        let _ = stream.flush();
+
+                        while !stop_c.load(Ordering::Acquire) {
+                            let q = match read_pg_query(&mut stream) {
+                                Some(q) if q.is_empty() => continue,
+                                Some(q) => q,
+                                None => break,
+                            };
+                            if q.starts_with("SHOW wal_level") {
+                                write_query_result(
+                                    &mut stream,
+                                    &["wal_level"],
+                                    &[vec![Some("logical")]],
+                                );
+                            } else if q.starts_with("IDENTIFY_SYSTEM") {
+                                let lsn = st.lock().unwrap().pub_lsn.clone();
+                                write_query_result(
+                                    &mut stream,
+                                    &["systemid", "timeline", "xlogpos", "dbname"],
+                                    &[vec![
+                                        Some("999000111"),
+                                        Some("1"),
+                                        Some(lsn.as_str()),
+                                        Some("postgres"),
+                                    ]],
+                                );
+                            } else if q.starts_with("CREATE_REPLICATION_SLOT") {
+                                st.lock().unwrap().slot_created.store(true, Ordering::Release);
+                                write_query_result(
+                                    &mut stream,
+                                    &["slot_name", "consistent_point", "snapshot_name", "output_plugin"],
+                                    &[vec![
+                                        Some("s"),
+                                        Some("0/100"),
+                                        Some("00000001-00000001-1"),
+                                        Some("pgoutput"),
+                                    ]],
+                                );
+                            } else if q.starts_with("START_REPLICATION") {
+                                let _ = stream.write_all(&pg_copy_both_response());
+                                let _ = stream.flush();
+                                let frames: Vec<Vec<u8>> = {
+                                    let mut g = st.lock().unwrap();
+                                    g.wal_queue.pop_front().unwrap_or_default()
+                                };
+                                for f in frames {
+                                    if stream.write_all(&f).is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush();
+                                }
+                                // Keep socket alive until test signals shutdown so the runner can
+                                // flush batches and send StandbyStatusUpdate cleanly.
+                                let mut drain = [0u8; 512];
+                                while !stop_c.load(Ordering::Acquire) {
+                                    match stream.read(&mut drain) {
+                                        Ok(0) => break,
+                                        Ok(_) => {}
+                                        Err(ref e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                                let _ = stream.write_all(&pg_copy_done());
+                                let _ = stream.flush();
+                                break;
+                            } else if q.contains("FROM pg_replication_slots") {
+                                let created =
+                                    st.lock().unwrap().slot_created.load(Ordering::Acquire);
+                                if created {
+                                    write_query_result(
+                                        &mut stream,
+                                        &["slot_name"],
+                                        &[vec![Some("s")]],
+                                    );
+                                } else {
+                                    write_query_result(&mut stream, &["slot_name"], &[]);
+                                }
+                            } else if q.contains("FROM pg_publication WHERE") {
+                                write_query_result(
+                                    &mut stream,
+                                    &["pubname", "oid"],
+                                    &[vec![Some("p"), Some("16384")]],
+                                );
+                            } else if q.contains("FROM pg_publication_tables") {
+                                let g = st.lock().unwrap();
+                                let rows: Vec<Vec<Option<String>>> = g
+                                    .tables
+                                    .keys()
+                                    .map(|t| {
+                                        vec![
+                                            Some("public".to_string()),
+                                            Some(t.clone()),
+                                            None,
+                                            None,
+                                        ]
+                                    })
+                                    .collect();
+                                let _ = stream.write_all(&pg_row_desc(&[
+                                    "schemaname",
+                                    "tablename",
+                                    "attnames",
+                                    "rowfilter",
+                                ]));
+                                for r in &rows {
+                                    let refs: Vec<Option<&str>> =
+                                        r.iter().map(|o| o.as_deref()).collect();
+                                    let _ = stream.write_all(&pg_data_row(&refs));
+                                }
+                                let _ = stream.write_all(&pg_command_complete("SELECT"));
+                                let _ = stream.write_all(&pg_ready());
+                                let _ = stream.flush();
+                            } else if q.contains("FROM pg_publication_rel") {
+                                let g = st.lock().unwrap();
+                                if q.contains("AND c.relname = '") {
+                                    let matched = g
+                                        .tables
+                                        .keys()
+                                        .enumerate()
+                                        .find(|(_, t)| q.contains(&format!("c.relname = '{t}'")));
+                                    if let Some((idx, _)) = matched {
+                                        let tok = format!("16384:{}:r:{}", 20000 + idx, 30000 + idx);
+                                        write_query_result(
+                                            &mut stream,
+                                            &["token"],
+                                            &[vec![Some(tok.as_str())]],
+                                        );
+                                    } else {
+                                        write_query_result(&mut stream, &["token"], &[]);
+                                    }
+                                } else {
+                                    let _ = stream.write_all(&pg_row_desc(&[
+                                        "oid",
+                                        "schemaname",
+                                        "tablename",
+                                        "token",
+                                    ]));
+                                    for (idx, t) in g.tables.keys().enumerate() {
+                                        let tok = format!("16384:{}:r:{}", 20000 + idx, 30000 + idx);
+                                        let _ = stream.write_all(&pg_data_row(&[
+                                            Some("16384"),
+                                            Some("public"),
+                                            Some(t.as_str()),
+                                            Some(tok.as_str()),
+                                        ]));
+                                    }
+                                    let _ = stream.write_all(&pg_command_complete("SELECT"));
+                                    let _ = stream.write_all(&pg_ready());
+                                    let _ = stream.flush();
+                                }
+                            } else if q.contains("FROM pg_attribute") {
+                                let g = st.lock().unwrap();
+                                let matched = g
+                                    .tables
+                                    .values()
+                                    .find(|t| q.contains(&format!("c.relname = '{}'", t.name)));
+                                if let Some(spec) = matched {
+                                    if q.contains("a.attgenerated") && q.contains("a.atttypid") {
+                                        let _ = stream.write_all(&pg_row_desc(&[
+                                            "attname",
+                                            "atttypid",
+                                            "nullable",
+                                            "atttypmod",
+                                            "attnum",
+                                            "attgenerated",
+                                        ]));
+                                        for (cname, oid, null_s, attnum) in &spec.cols {
+                                            let _ = stream.write_all(&pg_data_row(&[
+                                                Some(cname.as_str()),
+                                                Some(oid.as_str()),
+                                                Some(null_s.as_str()),
+                                                Some("-1"),
+                                                Some(attnum.as_str()),
+                                                Some(""),
+                                            ]));
+                                        }
+                                        let _ = stream.write_all(&pg_command_complete("SELECT"));
+                                        let _ = stream.write_all(&pg_ready());
+                                        let _ = stream.flush();
+                                    } else if q.contains("a.attnum::bigint") {
+                                        let _ = stream
+                                            .write_all(&pg_row_desc(&["attname", "attnum"]));
+                                        for (cname, _, _, attnum) in &spec.cols {
+                                            let _ = stream.write_all(&pg_data_row(&[
+                                                Some(cname.as_str()),
+                                                Some(attnum.as_str()),
+                                            ]));
+                                        }
+                                        let _ = stream.write_all(&pg_command_complete("SELECT"));
+                                        let _ = stream.write_all(&pg_ready());
+                                        let _ = stream.flush();
+                                    } else {
+                                        let _ = stream.write_all(&pg_row_desc(&["attname"]));
+                                        for (cname, _, _, _) in &spec.cols {
+                                            let _ = stream.write_all(&pg_data_row(&[Some(
+                                                cname.as_str(),
+                                            )]));
+                                        }
+                                        let _ = stream.write_all(&pg_command_complete("SELECT"));
+                                        let _ = stream.write_all(&pg_ready());
+                                        let _ = stream.flush();
+                                    }
+                                } else {
+                                    write_query_result(&mut stream, &["attname"], &[]);
+                                }
+                            } else if q.contains("c.relreplident::text") {
+                                write_query_result(
+                                    &mut stream,
+                                    &["relreplident"],
+                                    &[vec![Some("d")]],
+                                );
+                            } else if q.contains("FROM pg_index") {
+                                let g = st.lock().unwrap();
+                                let matched = g
+                                    .tables
+                                    .values()
+                                    .find(|t| q.contains(&format!("c.relname = '{}'", t.name)));
+                                if let Some(spec) = matched {
+                                    if q.contains("i.indisprimary") {
+                                        write_query_result(
+                                            &mut stream,
+                                            &["attname"],
+                                            &[vec![Some(spec.pk_col.as_str())]],
+                                        );
+                                    } else {
+                                        write_query_result(&mut stream, &["attname"], &[]);
+                                    }
+                                } else {
+                                    write_query_result(&mut stream, &["attname"], &[]);
+                                }
+                            } else if q.contains("SELECT COUNT(*)") {
+                                let g = st.lock().unwrap();
+                                let matched = g
+                                    .tables
+                                    .values()
+                                    .find(|t| q.contains(&format!("\"{}\"", t.name)));
+                                let cnt_s = matched
+                                    .map(|m| m.copy_rows.len().to_string())
+                                    .unwrap_or_else(|| "0".to_string());
+                                write_query_result(
+                                    &mut stream,
+                                    &["count"],
+                                    &[vec![Some(cnt_s.as_str())]],
+                                );
+                            } else if q.contains("pg_current_wal_lsn()") {
+                                let lsn = st.lock().unwrap().pub_lsn.clone();
+                                write_query_result(
+                                    &mut stream,
+                                    &["lsn"],
+                                    &[vec![Some(lsn.as_str())]],
+                                );
+                            } else if q.starts_with("COPY ") {
+                                let g = st.lock().unwrap();
+                                let matched = g
+                                    .tables
+                                    .values()
+                                    .find(|t| q.contains(&format!("\"public\".\"{}\"", t.name)));
+                                if let Some(spec) = matched {
+                                    let ncols = spec.cols.len() as u16;
+                                    let _ = stream.write_all(&pg_copy_out_response(ncols));
+                                    for line in &spec.copy_rows {
+                                        let mut bytes = line.as_bytes().to_vec();
+                                        bytes.push(b'\n');
+                                        let _ = stream.write_all(&pg_copy_data(&bytes));
+                                    }
+                                    let _ = stream.write_all(&pg_copy_done());
+                                    let _ = stream.write_all(&pg_command_complete("COPY"));
+                                    let _ = stream.write_all(&pg_ready());
+                                    let _ = stream.flush();
+                                } else {
+                                    let _ = stream.write_all(&pg_copy_out_response(1));
+                                    let _ = stream.write_all(&pg_copy_done());
+                                    let _ = stream.write_all(&pg_command_complete("COPY 0"));
+                                    let _ = stream.write_all(&pg_ready());
+                                    let _ = stream.flush();
+                                }
+                            } else {
+                                let _ = stream.write_all(&pg_command_complete("OK"));
+                                let _ = stream.write_all(&pg_ready());
+                                let _ = stream.flush();
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+    (port, handle)
+}
+
+fn make_mock_cfg(
+    port: u16,
+    ck_path: PathBuf,
+    tables: Vec<String>,
+    compat: PgCdcCompatColumns,
+) -> PgMirrorConfig {
+    let mut cfg = PgMirrorConfig::new(
+        "127.0.0.1",
+        port,
+        "postgres",
+        "postgres",
+        "pw",
+        "s",
+        "p",
+        ck_path,
+    );
+    cfg.pg_tls_mode = PgTlsMode::Disable;
+    cfg.network_policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: true,
+    };
+    cfg.tables = tables;
+    cfg.compat_columns = compat;
+    cfg.flush_max_rows = 1;
+    cfg.flush_interval = Duration::from_millis(20);
+    cfg.socket_timeout = Duration::from_secs(5);
+    cfg.reconnect_base_delay = Duration::from_millis(50);
+    cfg.reconnect_max_delay = Duration::from_millis(100);
+    cfg
+}
+
+/// Verifies snapshot, live WAL INSERT/UPDATE/DELETE, warm checkpoint restart, control table
+/// isolation, and count + deep parity in BOTH PeerDB and Native compatibility modes when a
+/// published source table defines columns matching the mode's default metadata names.
+#[test]
+fn test_pg_mirror_metadata_collision_snapshot_wal_resume_and_control_table_peerdb_and_native() {
+    let cases = [
+        (
+            "peerdb",
+            PgCdcCompatColumns::PeerDb,
+            "_peerdb_version",
+            "_peerdb_is_deleted",
+            "_peerdb_synced_at",
+            101i64,
+            102i64,
+            103i64,
+            104i64,
+        ),
+        (
+            "native",
+            PgCdcCompatColumns::Native,
+            "_version",
+            "is_deleted",
+            "_synced_at",
+            201i64,
+            202i64,
+            203i64,
+            204i64,
+        ),
+    ];
+
+    for (mode_label, compat, ver_src, del_src, sync_src, k1, k2, k3, k4) in cases {
+        let dir = temp_dir(mode_label);
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        let ck_path = dir.join("mirror.pgcd");
+
+        let k1_s = k1.to_string();
+        let k2_s = k2.to_string();
+        let k3_s = k3.to_string();
+        let k4_s = k4.to_string();
+
+        // Session 1 WAL:
+        // - INSERT k3 into public.t with source del_src = 1 (must stay live under FINAL!)
+        // - UPDATE k2 in public.t (flipping source del_src 1 -> 0 and updating payload)
+        // - DELETE k1 from public.t (must tombstone k1 under FINAL!)
+        // - UPDATE id=1 in public.control ('control-ok' -> 'control-v2')
+        let rel_t = pgoutput_relation(
+            101,
+            "public",
+            "t",
+            &[
+                (true, ver_src, 20),
+                (false, del_src, 20),
+                (false, sync_src, 25),
+                (false, "payload", 25),
+            ],
+        );
+        let rel_ctrl = pgoutput_relation(
+            102,
+            "public",
+            "control",
+            &[(true, "id", 23), (false, "payload", 25)],
+        );
+        let wal_session1 = vec![
+            pg_xlog_data(0x110, 0x200, &pgoutput_begin(0x200, 1_000_000, 50)),
+            pg_xlog_data(0x120, 0x200, &rel_t),
+            pg_xlog_data(0x130, 0x200, &rel_ctrl),
+            pg_xlog_data(
+                0x140,
+                0x200,
+                &pgoutput_insert(
+                    101,
+                    &[
+                        Some(k3_s.as_str()),
+                        Some("1"),
+                        Some("source-time-3"),
+                        Some("payload-3"),
+                    ],
+                ),
+            ),
+            pg_xlog_data(
+                0x150,
+                0x200,
+                &pgoutput_update(
+                    101,
+                    &[
+                        Some(k2_s.as_str()),
+                        Some("0"),
+                        Some("source-time-2-upd"),
+                        Some("payload-2-updated"),
+                    ],
+                ),
+            ),
+            pg_xlog_data(
+                0x160,
+                0x200,
+                &pgoutput_delete(101, &[Some(k1_s.as_str()), None, None, None]),
+            ),
+            pg_xlog_data(
+                0x170,
+                0x200,
+                &pgoutput_update(102, &[Some("1"), Some("control-v2")]),
+            ),
+            pg_xlog_data(0x200, 0x200, &pgoutput_commit(0x200, 0x200, 1_000_000)),
+        ];
+
+        // Session 2 WAL (after warm restart from PGCD01 checkpoint):
+        // - INSERT k4 into public.t with source del_src = 1
+        let wal_session2 = vec![
+            pg_xlog_data(0x210, 0x300, &pgoutput_begin(0x300, 2_000_000, 51)),
+            pg_xlog_data(0x220, 0x300, &rel_t),
+            pg_xlog_data(
+                0x240,
+                0x300,
+                &pgoutput_insert(
+                    101,
+                    &[
+                        Some(k4_s.as_str()),
+                        Some("1"),
+                        Some("source-time-4"),
+                        Some("payload-4"),
+                    ],
+                ),
+            ),
+            pg_xlog_data(0x300, 0x300, &pgoutput_commit(0x300, 0x300, 2_000_000)),
+        ];
+
+        let mut tables = BTreeMap::new();
+        tables.insert(
+            "t".to_string(),
+            MockTableSpec {
+                name: "t".to_string(),
+                pk_col: ver_src.to_string(),
+                cols: vec![
+                    (ver_src.into(), "20".into(), "f".into(), "1".into()),
+                    (del_src.into(), "20".into(), "t".into(), "2".into()),
+                    (sync_src.into(), "25".into(), "t".into(), "3".into()),
+                    ("payload".into(), "25".into(), "t".into(), "4".into()),
+                ],
+                copy_rows: vec![
+                    format!("{k1}\t0\tsource-time-1\tpayload-1"),
+                    format!("{k2}\t1\tsource-time-2\tpayload-2"),
+                ],
+            },
+        );
+        tables.insert(
+            "control".to_string(),
+            MockTableSpec {
+                name: "control".to_string(),
+                pk_col: "id".to_string(),
+                cols: vec![
+                    ("id".into(), "23".into(), "f".into(), "1".into()),
+                    ("payload".into(), "25".into(), "t".into(), "2".into()),
+                ],
+                copy_rows: vec!["1\tcontrol-ok".to_string()],
+            },
+        );
+
+        let pg_state = Arc::new(Mutex::new(MockPgState {
+            tables,
+            wal_queue: VecDeque::new(),
+            slot_created: AtomicBool::new(false),
+            pub_lsn: "0/100".to_string(),
+        }));
+        let pg_stop = Arc::new(AtomicBool::new(false));
+        let (port, pg_srv) = spawn_mock_pg(Arc::clone(&pg_state), Arc::clone(&pg_stop));
+
+        // Phase 1: Initial snapshot ONLY (session 0 sends no WAL frames).
+        let cfg = make_mock_cfg(
+            port,
+            ck_path.clone(),
+            vec!["public.t".into(), "public.control".into()],
+            compat,
+        );
+        let runner = Arc::new(PgMirrorRunner::new(cfg.clone(), Arc::clone(&sink)).unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let r_clone = Arc::clone(&runner);
+        let s_clone = Arc::clone(&shutdown);
+        let t1 = thread::spawn(move || r_clone.run_until_shutdown(s_clone));
+
+        wait_until(Duration::from_secs(10), "initial snapshot complete", || {
+            runner.metrics().snapshot_complete.load(Ordering::Acquire)
+        });
+        shutdown.store(true, Ordering::Release);
+        t1.join().unwrap().unwrap();
+
+        // AC2: BOTH source rows k1 and k2 (including source del_src = 1) must be present intact!
+        let q_t = format!(
+            "SELECT `{ver_src}`, `{del_src}`, `{sync_src}`, `payload` FROM `t` FINAL ORDER BY `{ver_src}`"
+        );
+        let res_t = db.query(&q_t).unwrap();
+        assert_eq!(
+            res_t.rows,
+            vec![
+                vec![
+                    JsonValue::Int(k1),
+                    JsonValue::Int(0),
+                    JsonValue::String("source-time-1".into()),
+                    JsonValue::String("payload-1".into()),
+                ],
+                vec![
+                    JsonValue::Int(k2),
+                    JsonValue::Int(1),
+                    JsonValue::String("source-time-2".into()),
+                    JsonValue::String("payload-2".into()),
+                ],
+            ],
+            "{mode_label}: initial snapshot must preserve both colliding source rows intact"
+        );
+
+        // AC3: Control table in the same mirror returns `1|control-ok` under FINAL.
+        let res_ctrl = db
+            .query("SELECT `id`, `payload` FROM `control` FINAL ORDER BY `id`")
+            .unwrap();
+        assert_eq!(
+            res_ctrl.rows,
+            vec![vec![
+                JsonValue::Int(1),
+                JsonValue::String("control-ok".into()),
+            ]],
+            "{mode_label}: control table must mirror cleanly alongside colliding table"
+        );
+
+        // Verify checkpoint recorded per-table internal metadata cols for public.t only.
+        let ck = PgMirrorCheckpoint::load(&ck_path, None, None)
+            .unwrap()
+            .expect("checkpoint saved");
+        assert!(ck.table_metadata_cols.contains_key("public.t"));
+        assert!(!ck.table_metadata_cols.contains_key("public.control"));
+        assert_eq!(
+            ck.metadata_cols_for("public.t", compat).is_deleted_col,
+            "__trajectdb_cdc_is_deleted"
+        );
+        assert_eq!(
+            ck.metadata_cols_for("public.control", compat).is_deleted_col,
+            compat.is_deleted_col()
+        );
+
+        // Verify parity checks pass right after initial snapshot (even with source del_src = 1!).
+        let count_reports = runner.verify_parity().unwrap();
+        assert_eq!(count_reports.len(), 2);
+        for rep in &count_reports {
+            assert!(rep.matched, "{mode_label}: count parity mismatch: {rep:?}");
+        }
+        let deep_reports = runner.verify_parity_deep().unwrap();
+        assert_eq!(deep_reports.len(), 2);
+        for rep in &deep_reports {
+            assert!(rep.matched, "{mode_label}: deep parity mismatch: {rep:?}");
+        }
+
+        // Phase 2: Warm restart + streaming WAL INSERT / UPDATE / DELETE on t + UPDATE on control.
+        pg_state.lock().unwrap().wal_queue.push_back(wal_session1);
+        let runner2 = Arc::new(PgMirrorRunner::new(cfg.clone(), Arc::clone(&sink)).unwrap());
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let r2 = Arc::clone(&runner2);
+        let s2 = Arc::clone(&shutdown2);
+        let t2 = thread::spawn(move || r2.run_until_shutdown(s2));
+
+        wait_until(Duration::from_secs(10), "WAL session 1 committed", || {
+            runner2
+                .metrics()
+                .confirmed_flush_lsn
+                .load(Ordering::Acquire)
+                >= 0x200
+        });
+        shutdown2.store(true, Ordering::Release);
+        t2.join().unwrap().unwrap();
+
+        let res_t_wal = db.query(&q_t).unwrap();
+        assert_eq!(
+            res_t_wal.rows,
+            vec![
+                vec![
+                    JsonValue::Int(k2),
+                    JsonValue::Int(0),
+                    JsonValue::String("source-time-2-upd".into()),
+                    JsonValue::String("payload-2-updated".into()),
+                ],
+                vec![
+                    JsonValue::Int(k3),
+                    JsonValue::Int(1),
+                    JsonValue::String("source-time-3".into()),
+                    JsonValue::String("payload-3".into()),
+                ],
+            ],
+            "{mode_label}: WAL INSERT/UPDATE/DELETE must work cleanly without touching source cols"
+        );
+        let res_ctrl_wal = db
+            .query("SELECT `id`, `payload` FROM `control` FINAL ORDER BY `id`")
+            .unwrap();
+        assert_eq!(
+            res_ctrl_wal.rows,
+            vec![vec![
+                JsonValue::Int(1),
+                JsonValue::String("control-v2".into()),
+            ]]
+        );
+
+        // Phase 3: Second warm restart from saved checkpoint + further WAL INSERT (k4).
+        pg_state.lock().unwrap().wal_queue.push_back(wal_session2);
+        let runner3 = Arc::new(PgMirrorRunner::new(cfg.clone(), Arc::clone(&sink)).unwrap());
+        let shutdown3 = Arc::new(AtomicBool::new(false));
+        let r3 = Arc::clone(&runner3);
+        let s3 = Arc::clone(&shutdown3);
+        let t3 = thread::spawn(move || r3.run_until_shutdown(s3));
+
+        wait_until(Duration::from_secs(10), "WAL session 2 committed", || {
+            runner3
+                .metrics()
+                .confirmed_flush_lsn
+                .load(Ordering::Acquire)
+                >= 0x300
+        });
+        shutdown3.store(true, Ordering::Release);
+        t3.join().unwrap().unwrap();
+
+        // Update mock PG live rows to match post-WAL state and re-verify deep parity!
+        {
+            let mut g = pg_state.lock().unwrap();
+            g.pub_lsn = "0/300".to_string();
+            g.tables.get_mut("t").unwrap().copy_rows = vec![
+                format!("{k2}\t0\tsource-time-2-upd\tpayload-2-updated"),
+                format!("{k3}\t1\tsource-time-3\tpayload-3"),
+                format!("{k4}\t1\tsource-time-4\tpayload-4"),
+            ];
+            g.tables.get_mut("control").unwrap().copy_rows = vec!["1\tcontrol-v2".to_string()];
+        }
+        let deep_post_restart = runner3.verify_parity_deep().unwrap();
+        for rep in &deep_post_restart {
+            assert!(
+                rep.matched,
+                "{mode_label}: post-restart deep parity mismatch: {rep:?}"
+            );
+        }
+
+        pg_stop.store(true, Ordering::Release);
+        pg_srv.join().unwrap();
+        drop(runner);
+        drop(runner2);
+        drop(runner3);
+        drop(sink);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Verifies that adding a source column whose name collides with the active CDC metadata columns
+/// mid-stream relocates the destination table's metadata columns in place, preserves prior rows
+/// (`NULL` for the newly added column), and stores subsequent source values and deletes cleanly.
+#[test]
+fn test_pg_mirror_midstream_add_colliding_metadata_column_relocates_in_place() {
+    let dir = temp_dir("midstream_add");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = dir.join("mirror.pgcd");
+
+    let rel_after_add = pgoutput_relation(
+        201,
+        "public",
+        "s",
+        &[
+            (true, "id", 20),
+            (false, "payload", 25),
+            (false, "_peerdb_version", 20),
+        ],
+    );
+    let wal_frames = vec![
+        pg_xlog_data(0x110, 0x200, &pgoutput_begin(0x200, 1_000_000, 60)),
+        pg_xlog_data(0x120, 0x200, &rel_after_add),
+        pg_xlog_data(
+            0x130,
+            0x200,
+            &pgoutput_insert(201, &[Some("3"), Some("s-3"), Some("777")]),
+        ),
+        pg_xlog_data(
+            0x140,
+            0x200,
+            &pgoutput_update(201, &[Some("2"), Some("s-2-upd"), Some("888")]),
+        ),
+        pg_xlog_data(0x200, 0x200, &pgoutput_commit(0x200, 0x200, 1_000_000)),
+        // Follow-up tx deleting row 1 to prove ReplacingMergeTree delete tracking still works.
+        pg_xlog_data(0x210, 0x260, &pgoutput_begin(0x260, 2_000_000, 61)),
+        pg_xlog_data(
+            0x220,
+            0x260,
+            &pgoutput_delete(201, &[Some("1"), None, None]),
+        ),
+        pg_xlog_data(0x260, 0x260, &pgoutput_commit(0x260, 0x260, 2_000_000)),
+    ];
+
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        "s".to_string(),
+        MockTableSpec {
+            name: "s".to_string(),
+            pk_col: "id".to_string(),
+            cols: vec![
+                ("id".into(), "20".into(), "f".into(), "1".into()),
+                ("payload".into(), "25".into(), "t".into(), "2".into()),
+            ],
+            copy_rows: vec!["1\ts-1".to_string(), "2\ts-2".to_string()],
+        },
+    );
+
+    let pg_state = Arc::new(Mutex::new(MockPgState {
+        tables,
+        wal_queue: VecDeque::from([wal_frames]),
+        slot_created: AtomicBool::new(false),
+        pub_lsn: "0/260".to_string(),
+    }));
+    let pg_stop = Arc::new(AtomicBool::new(false));
+    let (port, pg_srv) = spawn_mock_pg(Arc::clone(&pg_state), Arc::clone(&pg_stop));
+
+    let cfg = make_mock_cfg(
+        port,
+        ck_path.clone(),
+        vec!["public.s".into()],
+        PgCdcCompatColumns::PeerDb,
+    );
+    let runner = Arc::new(PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let r = Arc::clone(&runner);
+    let s = Arc::clone(&shutdown);
+    let t = thread::spawn(move || r.run_until_shutdown(s));
+
+    wait_until(Duration::from_secs(10), "midstream add + delete applied", || {
+        runner.metrics().confirmed_flush_lsn.load(Ordering::Acquire) >= 0x260
+    });
+    shutdown.store(true, Ordering::Release);
+    t.join().unwrap().unwrap();
+
+    let res = db
+        .query("SELECT `id`, `payload`, `_peerdb_version` FROM `s` FINAL ORDER BY `id`")
+        .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                JsonValue::Int(2),
+                JsonValue::String("s-2-upd".into()),
+                JsonValue::Int(888),
+            ],
+            vec![
+                JsonValue::Int(3),
+                JsonValue::String("s-3".into()),
+                JsonValue::Int(777),
+            ],
+        ],
+        "mid-stream colliding column must relocate metadata and preserve exact source values & deletes"
+    );
+
+    let ck = PgMirrorCheckpoint::load(&ck_path, None, None)
+        .unwrap()
+        .expect("checkpoint saved");
+    assert_eq!(
+        ck.metadata_cols_for("public.s", PgCdcCompatColumns::PeerDb)
+            .version_col,
+        "__trajectdb_cdc_version"
+    );
+
+    pg_stop.store(true, Ordering::Release);
+    pg_srv.join().unwrap();
+    drop(runner);
+    drop(sink);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Live PostgreSQL End-to-End Test (Runs Automatically When PG Is Installed)
+// ============================================================================
+
+fn require_live_pg() -> bool {
+    crate::require::strict_var(crate::require::Capability::LivePg).is_some()
+}
+
+fn find_pg_bin(name: &str) -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(format!("/usr/lib/postgresql/17/bin/{name}")),
+        PathBuf::from(format!("/usr/lib/postgresql/16/bin/{name}")),
+        PathBuf::from(format!("/usr/lib/postgresql/15/bin/{name}")),
+        PathBuf::from(format!("/opt/homebrew/opt/postgresql@17/bin/{name}")),
+        PathBuf::from(format!("/opt/homebrew/bin/{name}")),
+        PathBuf::from(format!("/usr/bin/{name}")),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return Some(c);
+        }
+    }
+    Command::new("which")
+        .arg(name)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+}
+
+struct LivePostgresGuard {
+    pgdata: PathBuf,
+    port: u16,
+    user: String,
+    password: String,
+    psql_bin: PathBuf,
+    pg_ctl_bin: PathBuf,
+    child: Option<Child>,
+}
+
+impl LivePostgresGuard {
+    fn try_spawn(root: &Path) -> Option<Self> {
+        let initdb = find_pg_bin("initdb");
+        let postgres = find_pg_bin("postgres");
+        let psql = find_pg_bin("psql");
+        let pg_ctl = find_pg_bin("pg_ctl");
+        let (Some(initdb), Some(postgres), Some(psql), Some(pg_ctl)) =
+            (initdb, postgres, psql, pg_ctl)
+        else {
+            if require_live_pg() {
+                panic!("TDB_REQUIRE_LIVE_PG=1 is set but PostgreSQL binaries were not found");
+            }
+            return None;
+        };
+
+        let pgdata = root.join("pgdata");
+        let pwfile = root.join("pgpass.txt");
+        let password = "pg_meta_collision_pw".to_string();
+        let user = "pgmirror_user".to_string();
+        fs::write(&pwfile, format!("{password}\n")).unwrap();
+
+        let init_out = Command::new(&initdb)
+            .args([
+                "-D",
+                pgdata.to_str().unwrap(),
+                "-U",
+                &user,
+                "--pwfile",
+                pwfile.to_str().unwrap(),
+                "-A",
+                "scram-sha-256",
+                "--no-locale",
+                "-E",
+                "UTF8",
+            ])
+            .output()
+            .expect("run initdb");
+        assert!(
+            init_out.status.success(),
+            "initdb failed: {}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+
+        let port = free_tcp_port();
+        let sock_dir = root.join("pgsock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let child = Command::new(&postgres)
+            .args([
+                "-D",
+                pgdata.to_str().unwrap(),
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &port.to_string(),
+                "-k",
+                sock_dir.to_str().unwrap(),
+                "-c",
+                "wal_level=logical",
+                "-c",
+                "max_replication_slots=10",
+                "-c",
+                "max_wal_senders=10",
+                "-c",
+                "listen_addresses=127.0.0.1",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn postgres");
+
+        let guard = Self {
+            pgdata,
+            port,
+            user,
+            password,
+            psql_bin: psql,
+            pg_ctl_bin: pg_ctl,
+            child: Some(child),
+        };
+        wait_until(Duration::from_secs(15), "postgres accepting connections", || {
+            guard.exec_sql("SELECT 1").is_ok()
+        });
+        Some(guard)
+    }
+
+    fn exec_sql(&self, sql: &str) -> Result<String, String> {
+        let out = Command::new(&self.psql_bin)
+            .env("PGPASSWORD", &self.password)
+            .args([
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &self.port.to_string(),
+                "-U",
+                &self.user,
+                "-d",
+                "postgres",
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-t",
+                "-A",
+                "-c",
+                sql,
+            ])
+            .output()
+            .map_err(|e| format!("psql spawn failed: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).to_string())
+        }
+    }
+}
+
+impl Drop for LivePostgresGuard {
+    fn drop(&mut self) {
+        if let Some(ref mut ch) = self.child {
+            postgres_fixture::stop(ch, &self.pg_ctl_bin, &self.pgdata);
+        }
+    }
+}
+
+#[test]
+fn test_live_pg_mirror_metadata_column_collision_snapshot_wal_parity_heal_and_midstream_ddl() {
+    let root = temp_dir("live_pg");
+    let Some(pg) = LivePostgresGuard::try_spawn(&root) else {
+        eprintln!("skipping live PostgreSQL metadata collision test: PostgreSQL binaries not installed");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    };
+
+    // 1. PeerDB mode: colliding table `public.t`, control table `public.control`, double-colliding
+    //    table `public.double_collide` (contains both `_peerdb_version` and `__trajectdb_cdc_version`),
+    //    and non-colliding table `public.s` that later adds `_peerdb_version` mid-stream!
+    pg.exec_sql(
+        "CREATE TABLE public.t(\
+            _peerdb_version bigint PRIMARY KEY, \
+            _peerdb_is_deleted bigint, \
+            _peerdb_synced_at text, \
+            payload text\
+         ); \
+         INSERT INTO public.t VALUES \
+            (101, 0, 'source-time-1', 'payload-1'), \
+            (102, 1, 'source-time-2', 'payload-2'); \
+         CREATE TABLE public.control(id integer PRIMARY KEY, payload text); \
+         INSERT INTO public.control VALUES (1, 'control-ok'); \
+         CREATE TABLE public.double_collide(\
+            _peerdb_version bigint PRIMARY KEY, \
+            __trajectdb_cdc_version text, \
+            payload text\
+         ); \
+         INSERT INTO public.double_collide VALUES (1, 'user-internal', 'dc-1'); \
+         CREATE TABLE public.s(id bigint PRIMARY KEY, payload text); \
+         INSERT INTO public.s VALUES (1, 's-1'), (2, 's-2'); \
+         CREATE PUBLICATION p_peerdb FOR TABLE public.t, public.control, public.double_collide, public.s;",
+    )
+    .unwrap();
+
+    let db = Arc::new(TrajectDb::open(DbConfig::new(root.join("db_peerdb"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = root.join("peerdb.pgcd");
+    let mut cfg = PgMirrorConfig::new(
+        "127.0.0.1",
+        pg.port,
+        "postgres",
+        &pg.user,
+        &pg.password,
+        "slot_peerdb",
+        "p_peerdb",
+        ck_path.clone(),
+    );
+    cfg.pg_tls_mode = PgTlsMode::Disable;
+    cfg.network_policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: true,
+    };
+    cfg.tables = vec![
+        "public.t".into(),
+        "public.control".into(),
+        "public.double_collide".into(),
+        "public.s".into(),
+    ];
+    cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+    cfg.flush_max_rows = 1;
+    cfg.flush_interval = Duration::from_millis(25);
+
+    let runner = Arc::new(PgMirrorRunner::new(cfg.clone(), Arc::clone(&sink)).unwrap());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let r = Arc::clone(&runner);
+    let s = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || r.run_until_shutdown(s));
+
+    wait_until(Duration::from_secs(20), "live snapshot complete", || {
+        runner.metrics().snapshot_complete.load(Ordering::Acquire)
+    });
+
+    // Verify initial snapshot for public.t, public.control, and public.double_collide!
+    let snap_t = db
+        .query("SELECT `_peerdb_version`, `_peerdb_is_deleted`, `_peerdb_synced_at`, `payload` FROM `t` FINAL ORDER BY `_peerdb_version`")
+        .unwrap();
+    assert_eq!(
+        snap_t.rows,
+        vec![
+            vec![
+                JsonValue::Int(101),
+                JsonValue::Int(0),
+                JsonValue::String("source-time-1".into()),
+                JsonValue::String("payload-1".into()),
+            ],
+            vec![
+                JsonValue::Int(102),
+                JsonValue::Int(1),
+                JsonValue::String("source-time-2".into()),
+                JsonValue::String("payload-2".into()),
+            ],
+        ]
+    );
+    let snap_ctrl = db
+        .query("SELECT `id`, `payload` FROM `control` FINAL ORDER BY `id`")
+        .unwrap();
+    assert_eq!(
+        snap_ctrl.rows,
+        vec![vec![
+            JsonValue::Int(1),
+            JsonValue::String("control-ok".into()),
+        ]]
+    );
+    let snap_dc = db
+        .query("SELECT `_peerdb_version`, `__trajectdb_cdc_version`, `payload` FROM `double_collide` FINAL ORDER BY `_peerdb_version`")
+        .unwrap();
+    assert_eq!(
+        snap_dc.rows,
+        vec![vec![
+            JsonValue::Int(1),
+            JsonValue::String("user-internal".into()),
+            JsonValue::String("dc-1".into()),
+        ]]
+    );
+
+    // Live WAL DML: UPDATE + INSERT + DELETE + PK-change on public.t, UPDATE on control,
+    // and mid-stream ALTER TABLE public.s ADD COLUMN _peerdb_version + INSERT!
+    pg.exec_sql(
+        "UPDATE public.t SET _peerdb_is_deleted = 0, payload = 'payload-2-upd' WHERE _peerdb_version = 102; \
+         INSERT INTO public.t VALUES (103, 1, 'source-time-3', 'payload-3'); \
+         DELETE FROM public.t WHERE _peerdb_version = 101; \
+         UPDATE public.control SET payload = 'control-wal' WHERE id = 1; \
+         ALTER TABLE public.s ADD COLUMN _peerdb_version bigint; \
+         INSERT INTO public.s VALUES (3, 's-3', 777);",
+    )
+    .unwrap();
+
+    wait_until(Duration::from_secs(20), "live WAL + midstream DDL applied", || {
+        db.query("SELECT `id`, `_peerdb_version` FROM `s` FINAL WHERE `id` = 3")
+            .ok()
+            .is_some_and(|r| r.rows.len() == 1 && r.rows[0][1] == JsonValue::Int(777))
+    });
+
+    let wal_t = db
+        .query("SELECT `_peerdb_version`, `_peerdb_is_deleted`, `_peerdb_synced_at`, `payload` FROM `t` FINAL ORDER BY `_peerdb_version`")
+        .unwrap();
+    assert_eq!(
+        wal_t.rows,
+        vec![
+            vec![
+                JsonValue::Int(102),
+                JsonValue::Int(0),
+                JsonValue::String("source-time-2".into()),
+                JsonValue::String("payload-2-upd".into()),
+            ],
+            vec![
+                JsonValue::Int(103),
+                JsonValue::Int(1),
+                JsonValue::String("source-time-3".into()),
+                JsonValue::String("payload-3".into()),
+            ],
+        ]
+    );
+    let wal_s = db
+        .query("SELECT `id`, `payload`, `_peerdb_version` FROM `s` FINAL ORDER BY `id`")
+        .unwrap();
+    assert_eq!(
+        wal_s.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::String("s-1".into()), JsonValue::Null],
+            vec![JsonValue::Int(2), JsonValue::String("s-2".into()), JsonValue::Null],
+            vec![JsonValue::Int(3), JsonValue::String("s-3".into()), JsonValue::Int(777)],
+        ]
+    );
+
+    // Stop mirror, verify parity & deep parity, test heal_table_drift on colliding table, then warm restart!
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+
+    for rep in runner.verify_parity().unwrap() {
+        assert!(rep.matched, "live count parity mismatch: {rep:?}");
+    }
+    for rep in runner.verify_parity_deep().unwrap() {
+        assert!(rep.matched, "live deep parity mismatch: {rep:?}");
+    }
+
+    // Inject synthetic drift on `t` (corrupt payload of 103 via direct insert at checkpoint version)
+    // and verify deep parity catches it AND heal_table_drift repairs it without corrupting source cols!
+    let ck_now = PgMirrorCheckpoint::load(&ck_path, None, None)
+        .unwrap()
+        .unwrap();
+    let t_meta_cols = ck_now.metadata_cols_for("public.t", PgCdcCompatColumns::PeerDb);
+    let mut drift_row: BTreeMap<String, JsonValue> = BTreeMap::new();
+    drift_row.insert("_peerdb_version".into(), JsonValue::Int(103));
+    drift_row.insert("_peerdb_is_deleted".into(), JsonValue::Int(1));
+    drift_row.insert(
+        "_peerdb_synced_at".into(),
+        JsonValue::String("source-time-3".into()),
+    );
+    drift_row.insert("payload".into(), JsonValue::String("corrupted".into()));
+    drift_row.insert(
+        t_meta_cols.version_col.clone(),
+        JsonValue::Int(ck_now.confirmed_flush_lsn as i64),
+    );
+    drift_row.insert(t_meta_cols.is_deleted_col.clone(), JsonValue::Int(0));
+    drift_row.insert(
+        t_meta_cols.synced_at_col.clone(),
+        JsonValue::String("2026-01-01 00:00:00.000".into()),
+    );
+    sink.insert_rows("t", vec![drift_row], "inject-drift-103")
+        .unwrap();
+
+    let drifted_reports = runner.verify_parity_deep().unwrap();
+    let t_rep = drifted_reports
+        .iter()
+        .find(|r| r.pg_table == "t")
+        .expect("t report");
+    assert!(!t_rep.matched, "deep parity must detect synthetic drift on t");
+    let healed = runner.heal_table_drift(t_rep).unwrap();
+    assert_eq!(healed, 1);
+    for rep in runner.verify_parity_deep().unwrap() {
+        assert!(rep.matched, "post-heal deep parity mismatch: {rep:?}");
+    }
+
+    // Warm restart from saved checkpoint + further WAL update on `public.t` and `public.s`!
+    let runner2 = Arc::new(PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap());
+    let shutdown2 = Arc::new(AtomicBool::new(false));
+    let r2 = Arc::clone(&runner2);
+    let s2 = Arc::clone(&shutdown2);
+    let handle2 = thread::spawn(move || r2.run_until_shutdown(s2));
+
+    pg.exec_sql(
+        "UPDATE public.t SET _peerdb_version = 202, payload = 'pk-changed' WHERE _peerdb_version = 102; \
+         INSERT INTO public.s VALUES (4, 's-4', 999);",
+    )
+    .unwrap();
+    wait_until(Duration::from_secs(20), "warm-restart WAL applied", || {
+        db.query("SELECT `id`, `_peerdb_version` FROM `s` FINAL WHERE `id` = 4")
+            .ok()
+            .is_some_and(|r| r.rows.len() == 1 && r.rows[0][1] == JsonValue::Int(999))
+    });
+    shutdown2.store(true, Ordering::Release);
+    handle2.join().unwrap().unwrap();
+
+    let after_pk_change = db
+        .query("SELECT `_peerdb_version`, `_peerdb_is_deleted`, `payload` FROM `t` FINAL ORDER BY `_peerdb_version`")
+        .unwrap();
+    assert_eq!(
+        after_pk_change.rows,
+        vec![
+            vec![
+                JsonValue::Int(103),
+                JsonValue::Int(1),
+                JsonValue::String("payload-3".into()),
+            ],
+            vec![
+                JsonValue::Int(202),
+                JsonValue::Int(0),
+                JsonValue::String("pk-changed".into()),
+            ],
+        ]
+    );
+
+    // 2. Native mode live verification (`_version`, `is_deleted`, `_synced_at` source columns).
+    pg.exec_sql(
+        "CREATE TABLE public.n(\
+            _version bigint PRIMARY KEY, \
+            is_deleted bigint, \
+            _synced_at text, \
+            payload text\
+         ); \
+         INSERT INTO public.n VALUES \
+            (1, 0, 'nt-1', 'np-1'), \
+            (2, 1, 'nt-2', 'np-2'); \
+         CREATE PUBLICATION p_native FOR TABLE public.n, public.control;",
+    )
+    .unwrap();
+
+    let db_native = Arc::new(TrajectDb::open(DbConfig::new(root.join("db_native"))).unwrap());
+    let sink_native: Arc<dyn PgCdcSink> =
+        Arc::new(LocalTrajectDbSink::new(Arc::clone(&db_native)));
+    let mut cfg_native = PgMirrorConfig::new(
+        "127.0.0.1",
+        pg.port,
+        "postgres",
+        &pg.user,
+        &pg.password,
+        "slot_native",
+        "p_native",
+        root.join("native.pgcd"),
+    );
+    cfg_native.pg_tls_mode = PgTlsMode::Disable;
+    cfg_native.network_policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: true,
+    };
+    cfg_native.tables = vec!["public.n".into(), "public.control".into()];
+    cfg_native.compat_columns = PgCdcCompatColumns::Native;
+    cfg_native.flush_max_rows = 1;
+    cfg_native.flush_interval = Duration::from_millis(25);
+
+    let runner_native =
+        Arc::new(PgMirrorRunner::new(cfg_native, Arc::clone(&sink_native)).unwrap());
+    let shutdown_native = Arc::new(AtomicBool::new(false));
+    let rn = Arc::clone(&runner_native);
+    let sn = Arc::clone(&shutdown_native);
+    let handle_native = thread::spawn(move || rn.run_until_shutdown(sn));
+
+    wait_until(Duration::from_secs(20), "native snapshot complete", || {
+        runner_native
+            .metrics()
+            .snapshot_complete
+            .load(Ordering::Acquire)
+    });
+    shutdown_native.store(true, Ordering::Release);
+    handle_native.join().unwrap().unwrap();
+
+    let native_rows = db_native
+        .query("SELECT `_version`, `is_deleted`, `_synced_at`, `payload` FROM `n` FINAL ORDER BY `_version`")
+        .unwrap();
+    assert_eq!(
+        native_rows.rows,
+        vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::Int(0),
+                JsonValue::String("nt-1".into()),
+                JsonValue::String("np-1".into()),
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::Int(1),
+                JsonValue::String("nt-2".into()),
+                JsonValue::String("np-2".into()),
+            ],
+        ]
+    );
+    for rep in runner_native.verify_parity_deep().unwrap() {
+        assert!(rep.matched, "native live deep parity mismatch: {rep:?}");
+    }
+
+    drop(runner);
+    drop(runner2);
+    drop(runner_native);
+    drop(sink);
+    drop(sink_native);
+    drop(db);
+    drop(db_native);
+    drop(pg);
+    let _ = fs::remove_dir_all(&root);
+}
