@@ -7306,19 +7306,13 @@ pub(crate) fn format_safe_stmt_for_audit(
 ) -> String {
     match stmt {
         crate::query::ast::Statement::Explain(inner) => {
-            format!("EXPLAIN {}", format_safe_stmt_for_audit(inner, raw_sql))
+            crate::engine::explain_wrapped_log_text("EXPLAIN ", inner, raw_sql, format_safe_stmt_for_audit(inner, raw_sql))
         }
         crate::query::ast::Statement::ExplainAnalyze(inner) => {
-            format!(
-                "EXPLAIN ANALYZE {}",
-                format_safe_stmt_for_audit(inner, raw_sql)
-            )
+            crate::engine::explain_wrapped_log_text("EXPLAIN ANALYZE ", inner, raw_sql, format_safe_stmt_for_audit(inner, raw_sql))
         }
         crate::query::ast::Statement::ExplainEstimate(inner) => {
-            format!(
-                "EXPLAIN ESTIMATE {}",
-                format_safe_stmt_for_audit(inner, raw_sql)
-            )
+            crate::engine::explain_wrapped_log_text("EXPLAIN ESTIMATE ", inner, raw_sql, format_safe_stmt_for_audit(inner, raw_sql))
         }
         crate::query::ast::Statement::CreateContinuousAlert {
             name,
@@ -18544,16 +18538,7 @@ fn extract_principal_tenant_scopes(
                     if v.is_empty() {
                         continue;
                     }
-                    if matches!(
-                        c.as_str(),
-                        "tenant_id"
-                            | "project_id"
-                            | "org_id"
-                            | "workspace_id"
-                            | "customer_id"
-                            | "user_id"
-                    ) || oidc_col.is_some_and(|oc| oc == c.as_str())
-                    {
+                    if crate::model::span::rls_tenant_column_priority(&c, oidc_col).is_some() {
                         if !out.iter().any(|e| e == v) {
                             out.push(v.to_string());
                         }
@@ -18582,14 +18567,11 @@ fn extract_principal_tenant_scopes(
 }
 
 
-/// Fail-closed tenant resolution for v1.9.0 HTTP & MCP endpoints.
-/// Never trusts a body/query `tenant_id` over an authenticated non-superuser's scoped tenant,
-/// recognizes default OIDC `user_id` / `customer_id` / configured `tenant_rls_column`, and
-/// fails closed whenever a non-admin role lacks a tenant scope in a multi-tenant deployment!
-fn resolve_v190_tenant_filter(
+fn resolve_v190_tenant_filter_inner(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
     requested_tenant: Option<&str>,
+    include_span_aliases: bool,
 ) -> crate::error::Result<Option<String>> {
     let req_clean: Option<String> = match requested_tenant {
         Some(raw) => {
@@ -18614,11 +18596,19 @@ fn resolve_v190_tenant_filter(
         ));
     }
 
-    let resolved = crate::query::executor::resolve_merkle_tenant_scope(
-        db,
-        req_clean.as_deref(),
-        principal.resolved_role.as_deref(),
-    )?;
+    let resolved = if include_span_aliases {
+        crate::query::executor::resolve_alert_tenant_scope(
+            db,
+            req_clean.as_deref(),
+            principal.resolved_role.as_deref(),
+        )?
+    } else {
+        crate::query::executor::resolve_merkle_tenant_scope(
+            db,
+            req_clean.as_deref(),
+            principal.resolved_role.as_deref(),
+        )?
+    };
 
     let oidc_col = db
         .oidc_verifier()
@@ -18639,8 +18629,8 @@ fn resolve_v190_tenant_filter(
             }
             return Ok(Some(p_tenants[0].clone()));
         }
-        // RT2-06 / RT4-P0-3: Fail closed whenever a non-superuser/non-admin caller has no
-        // resolved tenant scope in a multi-tenant deployment (`!principal.unscoped_single_tenant`)!
+        // Fail closed whenever a non-superuser/non-admin caller has no resolved tenant scope in a
+        // multi-tenant deployment (`!principal.unscoped_single_tenant`).
         if !principal.is_admin && !principal.unscoped_single_tenant {
             return Err(crate::error::DbError::PermissionDenied(
                 "forbidden: caller lacks an authorized tenant RLS scope in a multi-tenant deployment"
@@ -18652,6 +18642,18 @@ fn resolve_v190_tenant_filter(
     Ok(resolved)
 }
 
+/// Fail-closed tenant resolution for v1.9.0 HTTP & MCP endpoints.
+/// Never trusts a body/query `tenant_id` over an authenticated non-superuser's scoped tenant,
+/// recognizes default OIDC `user_id` / `customer_id` / configured `tenant_rls_column`, and
+/// fails closed whenever a non-admin role lacks a tenant scope in a multi-tenant deployment!
+fn resolve_v190_tenant_filter(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    requested_tenant: Option<&str>,
+) -> crate::error::Result<Option<String>> {
+    resolve_v190_tenant_filter_inner(db, principal, requested_tenant, false)
+}
+
 fn resolve_v190_tenant_required(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
@@ -18659,6 +18661,27 @@ fn resolve_v190_tenant_required(
 ) -> crate::error::Result<String> {
     Ok(
         resolve_v190_tenant_filter(db, principal, requested_tenant)?
+            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string()),
+    )
+}
+
+/// Fail-closed tenant resolution for continuous-alert HTTP & MCP endpoints, aligned with the
+/// span write policy table set (`*`, `spans`, `observations`, `tracer_observation_span`).
+fn resolve_alert_v190_tenant_filter(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    requested_tenant: Option<&str>,
+) -> crate::error::Result<Option<String>> {
+    resolve_v190_tenant_filter_inner(db, principal, requested_tenant, true)
+}
+
+fn resolve_alert_v190_tenant_required(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    requested_tenant: Option<&str>,
+) -> crate::error::Result<String> {
+    Ok(
+        resolve_alert_v190_tenant_filter(db, principal, requested_tenant)?
             .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string()),
     )
 }
@@ -19901,7 +19924,7 @@ fn exec_create_continuous_alert_json(
         }
         GLOBAL_TENANT_SCOPE.to_string()
     } else {
-        resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?
+        resolve_alert_v190_tenant_required(db, principal, req_tenant.as_deref())?
     };
 
     let metric = val
@@ -20005,7 +20028,7 @@ fn exec_list_continuous_alerts_json(
     req_tenant: Option<&str>,
     principal: &AuthenticatedPrincipal,
 ) -> crate::error::Result<JsonValue> {
-    let eff_tenant = resolve_v190_tenant_filter(db, principal, req_tenant)?;
+    let eff_tenant = resolve_alert_v190_tenant_filter(db, principal, req_tenant)?;
     let rules = db.list_continuous_alerts(eff_tenant.as_deref());
     let redact_webhooks = !principal.is_admin;
     let mut out = BTreeMap::new();
@@ -20056,7 +20079,7 @@ fn exec_drop_continuous_alert_json(
         }
         GLOBAL_TENANT_SCOPE.to_string()
     } else {
-        resolve_v190_tenant_required(db, principal, req_tenant)?
+        resolve_alert_v190_tenant_required(db, principal, req_tenant)?
     };
     let removed = db.drop_continuous_alert(clean_name, &eff_tenant, principal.is_superuser)?;
     if !removed && !if_exists {
@@ -20082,7 +20105,7 @@ fn exec_alert_history_json(
     limit: usize,
     principal: &AuthenticatedPrincipal,
 ) -> crate::error::Result<JsonValue> {
-    let eff_tenant = resolve_v190_tenant_filter(db, principal, req_tenant)?;
+    let eff_tenant = resolve_alert_v190_tenant_filter(db, principal, req_tenant)?;
     let events = if since_seq > 0 {
         db.streaming_alerts
             .alert_history(eff_tenant.as_deref(), since_seq, limit)
@@ -20214,7 +20237,7 @@ fn handle_alert_sse_stream(
 ) -> HttpResponse {
     let req_tenant = parse_query_param(&req.query, "tenant")
         .or_else(|| parse_query_param(&req.query, "tenant_id"));
-    let eff_tenant = match resolve_v190_tenant_filter(db, principal, req_tenant.as_deref()) {
+    let eff_tenant = match resolve_alert_v190_tenant_filter(db, principal, req_tenant.as_deref()) {
         Ok(t) => t,
         Err(e) => return db_err_to_http_resp(e),
     };
