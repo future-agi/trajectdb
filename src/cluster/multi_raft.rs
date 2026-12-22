@@ -25526,6 +25526,224 @@ mod tests {
         Ok(())
     }
 
+    /// Replicated `CREATE ROLLUP VIEW` registers the view, pins its snapshot, persists its
+    /// rebuild mark, and returns immediately while backfilling on a background worker thread so
+    /// subsequent Multi-Raft log entries apply without stalling. Once the background fill ends,
+    /// rollup totals match the base `spans` table exactly.
+    #[test]
+    fn replicated_create_rollup_view_does_not_stall_apply_and_matches_base_table() -> Result<()> {
+        use crate::cluster::apply_level::APPLY_LEVEL_MAX;
+        let dir = temp_dir("repl_rollup_nonblocking");
+        let group = purge_test_group(&dir)?;
+        let db = &group.db;
+        let base_ns = 1_760_000_040_000_001_000u64;
+        let mk_span = |idx: u64, ver: i64, cost: f64| {
+            let mut tb = [0u8; 16];
+            tb[..8].copy_from_slice(&(idx + 1).to_be_bytes());
+            let mut attrs = BTreeMap::new();
+            attrs.insert("_version".into(), JsonValue::Int(ver));
+            Span {
+                trace_id: TraceId(tb),
+                span_id: SpanId((idx + 1).to_be_bytes()),
+                name: "llm".into(),
+                model: "m1".into(),
+                start_ns: base_ns,
+                end_ns: base_ns + 50_000_000,
+                cost_usd: cost,
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+
+        // Pre-populate 10 spans before creating the rollup view.
+        let initial: Vec<Span> = (0..10).map(|i| mk_span(i, 1, 2.0)).collect();
+        db.ingest_spans_lww(initial)?;
+
+        let (cut_released, resume) = db.pause_next_rollup_create();
+        let create_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)"
+                .to_string(),
+            caller_role: None,
+        };
+        let create_entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: create_cmd.to_log_bytes(APPLY_LEVEL_MAX),
+        };
+        let outcome = group.apply_single_entry(&create_entry, true)?;
+        assert!(outcome.apply_error.is_none());
+
+        // Background fill paused after cut — proving `apply_single_entry` did NOT stall!
+        cut_released
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("background fill reached pause point");
+
+        // Subsequent Multi-Raft span ingest applies immediately while background fill is paused.
+        let live_spans = vec![mk_span(100, 1, 5.0), mk_span(0, 2, 4.0)];
+        let ingest_cmd = MultiRaftCmd::from_spans(1, &live_spans);
+        let ingest_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: ingest_cmd.to_log_bytes(APPLY_LEVEL_MAX),
+        };
+        let ingest_outcome = group.apply_single_entry(&ingest_entry, true)?;
+        assert!(ingest_outcome.apply_error.is_none());
+
+        // Direct read while background fill is still paused refuses partial totals.
+        let direct_err = db
+            .query("SELECT * FROM rollup('per_min')")
+            .expect_err("direct read while background fill runs must refuse partial totals");
+        assert!(
+            direct_err.to_string().contains("being filled"),
+            "unexpected error: {direct_err}"
+        );
+
+        resume.send(()).unwrap();
+        db.wait_for_pending_rollup_backfills();
+
+        // 9 unchanged spans @ 2.0 + span 0 updated to 4.0 + span 100 @ 5.0 = 11 spans, sum 27.0.
+        let base = db.query("SELECT count(), sum(cost_usd) FROM spans WHERE model = 'm1'")?;
+        let rollup = db.query("SELECT model, count, sum_cost_usd FROM rollup('per_min')")?;
+        assert_eq!(base.rows[0][0].as_i64(), Some(11));
+        assert_eq!(rollup.rows.len(), 1);
+        assert_eq!(rollup.rows[0][1].as_i64(), Some(11));
+        let base_sum = base.rows[0][1].as_f64().unwrap();
+        let rollup_sum = rollup.rows[0][2].as_f64().unwrap();
+        assert!((base_sum - 27.0).abs() < 1e-9, "base_sum={base_sum}");
+        assert!((rollup_sum - 27.0).abs() < 1e-9, "rollup_sum={rollup_sum}");
+
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Replicated `SEARCH_TEXT` on offloaded chat messages matches field values only at
+    /// `LEVEL_SEARCH_TEXT_VALUE_SCAN` (parity with direct SQL, never matching JSON key names
+    /// like `role` or `content`), while level-1 entries preserve the earlier stored-JSON scan
+    /// for mixed-version rolling upgrades.
+    #[test]
+    fn replicated_search_text_offloaded_messages_parity_at_level_2_and_legacy_at_level_1()
+    -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_UNSTAMPED, LEVEL_SEARCH_TEXT_VALUE_SCAN};
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let seed_group = |label: &str| -> Result<(PathBuf, Arc<ShardRaftGroup>, String, String)> {
+            let dir = temp_dir(label);
+            let group = purge_test_group(&dir)?;
+            let sp_plain = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "chat_plain".into(),
+                kind: crate::model::span::SpanKind::Llm,
+                model: "m1".into(),
+                start_ns: base_ns,
+                end_ns: base_ns + 500,
+                input_messages: vec![
+                    crate::model::span::ChatMessage::new("system", "Be brief"),
+                    crate::model::span::ChatMessage::new("user", "ordinary greeting"),
+                ],
+                ..Span::default()
+            };
+            let sp_match = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "chat_match".into(),
+                kind: crate::model::span::SpanKind::Llm,
+                model: "m1".into(),
+                start_ns: base_ns + 1_000,
+                end_ns: base_ns + 1_500,
+                input_messages: vec![crate::model::span::ChatMessage::new(
+                    "user",
+                    "the role of content in replies",
+                )],
+                ..Span::default()
+            };
+            let sid_plain = sp_plain.span_id.to_hex();
+            let sid_match = sp_match.span_id.to_hex();
+            group.db.ingest_spans(vec![sp_plain, sp_match])?;
+            Ok((dir, group, sid_plain, sid_match))
+        };
+
+        let del_role = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE SEARCH_TEXT('role') LIMIT 10)".to_string(),
+            caller_role: None,
+        };
+        let del_content = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE SEARCH_TEXT('content') LIMIT 10)".to_string(),
+            caller_role: None,
+        };
+
+        // 1. Level-2 replicated DELETE matches field values only (100% parity with direct SQL).
+        {
+            let (dir, group, sid_plain, sid_match) = seed_group("repl_search_text_l2_role")?;
+            let db = &group.db;
+            for needle in ["role", "content"] {
+                let direct = db.query(&format!(
+                    "SELECT span_id FROM spans WHERE SEARCH_TEXT('{needle}') LIMIT 10"
+                ))?;
+                assert_eq!(direct.rows.len(), 1, "direct SQL for '{needle}'");
+                assert_eq!(direct.rows[0][0].as_str(), Some(sid_match.as_str()));
+            }
+            let entry_l2_role = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: del_role.to_log_bytes(LEVEL_SEARCH_TEXT_VALUE_SCAN),
+            };
+            let out = group.apply_single_entry(&entry_l2_role, true)?;
+            assert!(out.apply_error.is_none());
+            let remaining = db.query("SELECT span_id FROM spans")?;
+            assert_eq!(remaining.rows.len(), 1, "sp_plain must survive level-2 SEARCH_TEXT('role')");
+            assert_eq!(remaining.rows[0][0].as_str(), Some(sid_plain.as_str()));
+            drop(group);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Level-2 replicated DELETE for 'content' on a fresh streaming-eligible store.
+        {
+            let (dir, group, sid_plain, _sid_match) = seed_group("repl_search_text_l2_content")?;
+            let entry_l2_content = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: del_content.to_log_bytes(LEVEL_SEARCH_TEXT_VALUE_SCAN),
+            };
+            let out = group.apply_single_entry(&entry_l2_content, true)?;
+            assert!(out.apply_error.is_none());
+            let remaining = group.db.query("SELECT span_id FROM spans")?;
+            assert_eq!(
+                remaining.rows.len(),
+                1,
+                "sp_plain must survive level-2 SEARCH_TEXT('content')"
+            );
+            assert_eq!(remaining.rows[0][0].as_str(), Some(sid_plain.as_str()));
+            drop(group);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Level-1 replicated DELETE on an identical fresh store preserves the legacy
+        //    stored-JSON byte scan for mixed-version rolling upgrades.
+        {
+            let (dir, group, _sid_plain, _sid_match) = seed_group("repl_search_text_l1_role")?;
+            let entry_l1_role = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: del_role.to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+            };
+            let out = group.apply_single_entry(&entry_l1_role, true)?;
+            assert!(out.apply_error.is_none());
+            let after_l1 = group.db.query("SELECT span_id FROM spans")?;
+            assert!(
+                after_l1.rows.is_empty(),
+                "level-1 entry preserves legacy stored-JSON matching for rolling upgrades"
+            );
+            drop(group);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn snapshot_trace_reconciliation_preserves_exported_future_overlays() -> Result<()> {
         for streamed in [false, true] {

@@ -21,9 +21,9 @@ static WAL_BOUNDS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
 static FILL_PEAKS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
 
 /// Called by `fill_rollup_views` after each batch it feeds, before any early save.
-pub(super) fn observe_fill_batch(db: &TrajectDb, fills: &[RollupBackfill]) {
+pub(super) fn observe_fill_batch_id(instance_id: u64, fills: &[RollupBackfill]) {
     let mut peaks = FILL_PEAKS.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((_, peak)) = peaks.iter_mut().find(|(id, _)| *id == db.instance_id) {
+    if let Some((_, peak)) = peaks.iter_mut().find(|(id, _)| *id == instance_id) {
         for fill in fills {
             *peak = (*peak).max(fill.hot_records());
         }
@@ -50,16 +50,29 @@ fn take_fill_peak(db: &TrajectDb) -> usize {
 
 /// Called by `create_rollup_view` after the span writers' cut is released.
 pub(super) fn pause_after_cut(db: &TrajectDb) {
+    pause_after_cut_id(db.instance_id, None);
+}
+
+pub(super) fn pause_after_cut_id(instance_id: u64, cancel: Option<&AtomicBool>) {
     let pause = {
         let mut pauses = PAUSES.lock().unwrap_or_else(|p| p.into_inner());
         pauses
             .iter()
-            .position(|(id, _)| *id == db.instance_id)
+            .position(|(id, _)| *id == instance_id)
             .map(|i| pauses.swap_remove(i).1)
     };
     if let Some((reached, resume)) = pause {
         let _ = reached.send(());
-        let _ = resume.recv_timeout(Duration::from_secs(120));
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return;
+            }
+            match resume.recv_timeout(Duration::from_millis(10)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 }
 
@@ -81,7 +94,7 @@ fn set_wal_bound(storage_root: &Path, bound: Option<u64>) {
 }
 
 /// Returns `(cut released, resume)` for the next `CREATE ROLLUP VIEW` on `db`.
-fn pause_next_create(db: &TrajectDb) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+pub(crate) fn pause_next_create(db: &TrajectDb) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (reached_tx, reached_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     PAUSES
@@ -296,6 +309,7 @@ fn a_large_fill_under_replicated_apply_moves_its_records_to_runs_as_it_goes() {
         let _apply = ReplicatedApplyGuard::enter(0);
         db.create_rollup_view(view_def()).unwrap();
     }
+    db.wait_for_pending_rollup_backfills();
     let peak = take_fill_peak(&db);
     assert!(peak > 0, "the fill fed no batch");
     // A fill batch is one segment row group or at most 1,024 memtable rows.
@@ -571,6 +585,7 @@ fn a_view_filled_while_cold_segments_are_detached_refuses_reads_until_the_cold_s
         let _apply = ReplicatedApplyGuard::enter(0);
         db.create_rollup_view(view_def()).unwrap();
     }
+    db.wait_for_pending_rollup_backfills();
     let err = db
         .query_rollup_view("per_min", "", None, None)
         .expect_err("totals that miss the detached spans are refused");
@@ -631,22 +646,79 @@ fn a_cold_store_attached_while_create_fills_under_replicated_apply_rebuilds_the_
     // Reopened without the cold store, so both segments are detached.
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
     let (cut_released, resume) = pause_next_create(&db);
-    std::thread::scope(|scope| {
-        let creator = scope.spawn(|| {
-            let _apply = ReplicatedApplyGuard::enter(0);
-            db.create_rollup_view(view_def())
-        });
-        cut_released
-            .recv_timeout(Duration::from_secs(60))
-            .expect("CREATE reached its fill");
-        assert!(
-            db.rollup_engine.has_views_needing_rebuild(),
-            "the filling view is already marked for rebuild"
-        );
-        db.attach_cold_object_store(store).unwrap();
-        resume.send(()).unwrap();
-        creator.join().unwrap().unwrap();
-    });
+    {
+        let _apply = ReplicatedApplyGuard::enter(0);
+        db.create_rollup_view(view_def()).unwrap();
+    }
+    cut_released
+        .recv_timeout(Duration::from_secs(60))
+        .expect("background CREATE fill reached its fill");
+    assert!(
+        db.rollup_engine.has_views_needing_rebuild(),
+        "the filling view is already marked for rebuild"
+    );
+    db.attach_cold_object_store(store).unwrap();
+    resume.send(()).unwrap();
+    db.wait_for_pending_rollup_backfills();
     assert_eq!(db.rollup_engine.views_needing_rebuild(), 0);
     assert_eq!(totals(&db), (20, 40.0, 2.0));
+}
+
+/// Under replicated apply, `CREATE ROLLUP VIEW` returns immediately once the view is registered,
+/// its snapshot is pinned, and its rebuild mark is persisted — never stalling the applier while
+/// the background backfill runs. Subsequent live span batches apply immediately and are counted
+/// once alongside the backfilled spans; dropping before the fill finishes still rebuilds exact
+/// totals on reopen.
+#[test]
+fn replicated_create_rollup_view_returns_without_stalling_and_survives_restart_mid_fill() {
+    let dir = Directory::new("replicated_nonblocking");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        for i in 0..20 {
+            db.ingest_spans(vec![span(i, 1, 2.0)]).unwrap();
+        }
+        let (cut_released, resume) = pause_next_create(&db);
+        {
+            let _apply = ReplicatedApplyGuard::enter(0);
+            db.create_rollup_view(view_def()).unwrap();
+        }
+        // `create_rollup_view` returned BEFORE `resume` was sent: zero applier stall!
+        cut_released
+            .recv_timeout(Duration::from_secs(60))
+            .expect("background fill paused after cut");
+        let err = db
+            .query_rollup_view("per_min", "", None, None)
+            .expect_err("direct read while background fill is running refuses partial totals");
+        assert!(err.to_string().contains("being filled"), "{err}");
+
+        // Live writes committed after the cut apply immediately while the background fill is paused.
+        db.ingest_spans(vec![span(100, 1, 2.0)]).unwrap();
+        db.ingest_spans(vec![span(0, 2, 3.0)]).unwrap();
+
+        resume.send(()).unwrap();
+        db.wait_for_pending_rollup_backfills();
+        assert_eq!(totals(&db), (21, 19.0 * 2.0 + 3.0 + 2.0, 3.0));
+    }
+
+    // Second check: drop the DB while a replicated background fill is still paused mid-fill;
+    // the committed view must survive on disk and rebuild exact totals on reopen.
+    let dir2 = Directory::new("replicated_crash_mid_fill");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir2.0)).unwrap();
+        for i in 0..15 {
+            db.ingest_spans(vec![span(i, 1, 2.0)]).unwrap();
+        }
+        let (cut_released, _resume) = pause_next_create(&db);
+        {
+            let _apply = ReplicatedApplyGuard::enter(0);
+            db.create_rollup_view(view_def()).unwrap();
+        }
+        cut_released
+            .recv_timeout(Duration::from_secs(60))
+            .expect("background fill paused");
+        // Drop without letting the background fill finish.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir2.0)).unwrap();
+    assert_eq!(db.rollup_engine.views_needing_rebuild(), 0);
+    assert_eq!(totals(&db), (15, 30.0, 2.0));
 }
