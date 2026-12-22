@@ -62,6 +62,7 @@ pub enum WalRecordType {
     SpanDelete = 34,
     CliRoleBatch = 35,
     RebalancePruneAux = 36,
+    UserTableDelta = 37,
 }
 
 impl WalRecordType {
@@ -103,6 +104,7 @@ impl WalRecordType {
             34 => Ok(WalRecordType::SpanDelete),
             35 => Ok(WalRecordType::CliRoleBatch),
             36 => Ok(WalRecordType::RebalancePruneAux),
+            37 => Ok(WalRecordType::UserTableDelta),
             other => Err(DbError::Corruption(format!("unknown WAL record type {other}"))),
         }
     }
@@ -903,8 +905,10 @@ impl WriteAheadLog {
                             return Ok(out);
                         }
                     }
+                    let keep_tx_open = e.record_type == WalRecordType::UserTableDelta
+                        && crate::storage::relations::is_open_user_tx_delta(&e.payload);
                     out.push(e);
-                    if out.len() >= limit {
+                    if out.len() >= limit && !keep_tx_open {
                         return Ok(out);
                     }
                 }

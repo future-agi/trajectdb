@@ -6392,6 +6392,38 @@ pub enum ZoneMapRange {
     Str { min: String, max: String },
 }
 
+#[inline]
+fn col_type_is_uint64(ct: &CustomColType) -> bool {
+    match ct {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            col_type_is_uint64(inner)
+        }
+        CustomColType::UInt64 => true,
+        _ => false,
+    }
+}
+
+/// True when a flushed segment column entry may contain `UInt64` values above `i64::MAX` that the
+/// signed-`i64` typed join fast path cannot represent faithfully: either its zone map explicitly
+/// reports `max > i64::MAX`, or it is a non-empty `UInt64` column whose zone map does not
+/// positively prove `max <= i64::MAX` (for example after node-local columnar compaction rewrites
+/// a string-encoded `UInt64` block with `zone_map: None`).
+#[inline]
+fn entry_may_exceed_i64_max(entry: &CtsegColEntry) -> bool {
+    if matches!(
+        entry.zone_map,
+        Some(ZoneMapRange::UInt { max, .. }) if max > i64::MAX as u64
+    ) {
+        return true;
+    }
+    col_type_is_uint64(&entry.col_type)
+        && entry.non_null_count > 0
+        && !matches!(
+            entry.zone_map,
+            Some(ZoneMapRange::UInt { max, .. }) if max <= i64::MAX as u64
+        )
+}
+
 impl ZoneMapRange {
     fn kind(&self) -> ZoneMapKind {
         match self {
@@ -8145,6 +8177,8 @@ impl CustomGroupKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CtTextPred {
     Term(String),
+    TermExact(String),
+    TermAsciiCi(String),
     AllTerms(Vec<String>),
     AnyTerms(Vec<String>),
     Phrase(Vec<String>),
@@ -13608,6 +13642,43 @@ impl CustomTableStore {
             }
         }
         Ok(())
+    }
+
+    /// Segment totals for `EXPLAIN`: `(total, pruned, scanned)` over the active `.ctseg` segments
+    /// plus a non-empty memtable (always scanned). `pruned` uses the same zone-map / bloom
+    /// decision the scan makes for `preds`; `final_modifier` restricts pruning to `ORDER BY`
+    /// columns for engines with `FINAL` merge semantics, as the real scan does.
+    pub fn explain_segment_counts(
+        &self,
+        table: &str,
+        preds: &[CtColPred],
+        final_modifier: bool,
+    ) -> Result<(usize, usize, usize)> {
+        let guard = self.tables.get(table)?;
+        let state = &*guard;
+        let is_final = final_modifier && state.schema.engine.has_final_merge_semantics();
+        let order_by_low: HashSet<String> = if is_final {
+            state
+                .schema
+                .order_by
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mem = usize::from(!state.memtable.is_empty());
+        let total = state.segments.len() + mem;
+        if !is_final && !preds.is_empty() && compile_ct_pred_plan(&state.schema, preds).is_none() {
+            return Ok((total, total, 0));
+        }
+        let mut pruned = 0usize;
+        for seg in &state.segments {
+            if !segment_may_match_ct_preds(seg, &state.schema, preds, is_final, &order_by_low) {
+                pruned += 1;
+            }
+        }
+        Ok((total, pruned, total - pruned))
     }
 
     /// Count how many active `.ctseg` segments of `table` carry a loaded `PgmIndex` sidecar.
@@ -23286,28 +23357,35 @@ impl CustomTableStore {
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
                     let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+                    let hastoken_legacy =
+                        crate::cluster::apply_level::hastoken_legacy_for_current_thread();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
                                 crate::cluster::apply_level::with_apply_context(apply_ctx, || {
-                                    with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
-                                        let mut b_file = seg.open_reader()?;
-                                        let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
-                                            HashMap::new();
-                                        filter_segment_surviving_rows_plan(
-                                            &mut b_file,
-                                            seg,
-                                            schema_ref,
-                                            b_preds,
-                                            b_plan_ref,
-                                            &empty_keep,
-                                            &mut b_cache,
-                                            None,
-                                            None,
-                                            kr_ref,
-                                            bc_ref,
-                                        )
-                                    })
+                                    crate::cluster::apply_level::with_inherited_hastoken_legacy(
+                                        hastoken_legacy,
+                                        || {
+                                            with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
+                                                let mut b_file = seg.open_reader()?;
+                                                let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
+                                                    HashMap::new();
+                                                filter_segment_surviving_rows_plan(
+                                                    &mut b_file,
+                                                    seg,
+                                                    schema_ref,
+                                                    b_preds,
+                                                    b_plan_ref,
+                                                    &empty_keep,
+                                                    &mut b_cache,
+                                                    None,
+                                                    None,
+                                                    kr_ref,
+                                                    bc_ref,
+                                                )
+                                            })
+                                        },
+                                    )
                                 })
                             });
                             let a_out = (|| -> Result<Vec<usize>> {
@@ -23860,6 +23938,16 @@ impl CustomTableStore {
     /// evolution on any requested/predicate column, or stores a column in `COL_ENC_JSON_LINES`
     /// or a non-scalar complex type (`Json`/`Array`/`Map`/`Vector`).
     /// Propagates `Err(DbError::Corruption)` strictly on corrupt `.ctseg` blocks.
+    #[cfg(test)]
+    pub(crate) fn segment_col_has_zone_map(&self, table: &str, col_name: &str) -> Option<bool> {
+        let guard = self.tables.get(table).ok()?;
+        let col_idx = find_schema_col_index(&guard.schema, col_name)?;
+        let col_id = guard.schema.columns[col_idx].col_id;
+        let seg = guard.segments.iter().find(|s| s.row_count > 0)?;
+        let entry = seg.cols_by_id.get(&col_id)?;
+        Some(entry.zone_map.is_some())
+    }
+
     pub(crate) fn load_typed_columns_filtered(
         &self,
         table: &str,
@@ -23953,6 +24041,11 @@ impl CustomTableStore {
                     return Ok(None);
                 };
                 if entry.col_type != col_def.col_type {
+                    return Ok(None);
+                }
+                if !crate::query::executor::join_exact_int_agg_legacy()
+                    && entry_may_exceed_i64_max(entry)
+                {
                     return Ok(None);
                 }
             }
@@ -24422,6 +24515,11 @@ impl CustomTableStore {
                     return Ok(false);
                 };
                 if entry.col_type != col_def.col_type {
+                    return Ok(false);
+                }
+                if !crate::query::executor::join_exact_int_agg_legacy()
+                    && entry_may_exceed_i64_max(entry)
+                {
                     return Ok(false);
                 }
             }
@@ -45417,6 +45515,7 @@ fn lower_single_text_pred_to_ctidx(
     use crate::storage::ct_text_index::CtTextQuery;
     match pred {
         CtTextPred::Term(t) => Some(CtTextQuery::Term(t.to_lowercase())),
+        CtTextPred::TermExact(_) | CtTextPred::TermAsciiCi(_) => None,
         CtTextPred::AllTerms(ts) if !ts.is_empty() => Some(CtTextQuery::AllTerms(
             ts.iter().map(|s| s.to_lowercase()).collect(),
         )),
@@ -45596,6 +45695,97 @@ fn lower_or_pred_for_col_to_ctidx(
     })
 }
 
+/// Lower a positive `TermExact` or `TermAsciiCi` predicate to a case-folded `.ctidx` candidate
+/// pre-filter query when the token is non-empty pure ASCII alphanumeric. Callers MUST retain the
+/// original predicate in `residual_preds` and MUST NEVER use this for negated predicates (since
+/// a case-folded `.ctidx` match on e.g. `"Error"` or `"café"`/`"100K"` does not prove negation).
+fn lower_term_exact_candidate_to_ctidx(
+    pred: &CtTextPred,
+) -> Option<crate::storage::ct_text_index::CtTextQuery> {
+    let t = match pred {
+        CtTextPred::TermExact(t) | CtTextPred::TermAsciiCi(t) => t,
+        _ => return None,
+    };
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(crate::storage::ct_text_index::CtTextQuery::Term(
+            t.to_ascii_lowercase(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Lower an `OR` disjunction on `target_col_idx` to a `.ctidx` query, optionally using case-folded
+/// candidate pre-filters for positive `TermExact` / `TermAsciiCi` leaves. Returns
+/// `(query, needs_residual)`: whenever `needs_residual` is `true`, the caller MUST retain the
+/// original `CtColPred::Or` in `residual_preds` to re-verify exact tokens on candidate rows.
+fn lower_or_pred_for_col_to_ctidx_with_candidates(
+    branches: &[Vec<CtColPred>],
+    target_col_idx: usize,
+    schema: &CustomTableSchema,
+    pos_enabled: bool,
+) -> Option<(crate::storage::ct_text_index::CtTextQuery, bool)> {
+    use crate::storage::ct_text_index::CtTextQuery;
+    if branches.is_empty() {
+        return None;
+    }
+    if let Some(exact_q) =
+        lower_or_pred_for_col_to_ctidx(branches, target_col_idx, schema, pos_enabled)
+    {
+        return Some((exact_q, false));
+    }
+    let mut lowered_branches: Vec<CtTextQuery> = Vec::with_capacity(branches.len());
+    let mut needs_residual = false;
+    for branch in branches {
+        if branch.is_empty() {
+            return None;
+        }
+        let mut branch_qs: Vec<CtTextQuery> = Vec::with_capacity(branch.len());
+        for p in branch {
+            match p {
+                CtColPred::Text {
+                    col,
+                    pred,
+                    negated: false,
+                } => {
+                    if find_schema_col_index(schema, col) != Some(target_col_idx) {
+                        return None;
+                    }
+                    if let Some(q) = lower_single_text_pred_to_ctidx(pred, pos_enabled) {
+                        branch_qs.push(q);
+                    } else {
+                        let q = lower_term_exact_candidate_to_ctidx(pred)?;
+                        branch_qs.push(q);
+                        needs_residual = true;
+                    }
+                }
+                CtColPred::Or(sub_branches) => {
+                    let (q, sub_res) = lower_or_pred_for_col_to_ctidx_with_candidates(
+                        sub_branches,
+                        target_col_idx,
+                        schema,
+                        pos_enabled,
+                    )?;
+                    branch_qs.push(q);
+                    needs_residual |= sub_res;
+                }
+                _ => return None,
+            }
+        }
+        lowered_branches.push(if branch_qs.len() == 1 {
+            branch_qs.pop().unwrap()
+        } else {
+            CtTextQuery::And(branch_qs)
+        });
+    }
+    let q = if lowered_branches.len() == 1 {
+        lowered_branches.pop().unwrap()
+    } else {
+        CtTextQuery::Or(lowered_branches)
+    };
+    Some((q, needs_residual))
+}
+
 /// Extract lowercased literals from a pure positive `SubstrCi` guard on `target_col_idx`
 /// (either a single `SubstrCi(lit)` or an `Or` of single `SubstrCi(lit_i)` branches).
 fn extract_substr_ci_guard_lits(
@@ -45771,15 +45961,28 @@ fn extract_seg_ctidx_plan(
                         } else {
                             pos_queries.push(q);
                         }
+                    } else if !*negated
+                        && let Some(q) = lower_term_exact_candidate_to_ctidx(pred)
+                    {
+                        pos_queries.push(q);
+                        residual_preds.push(p.clone());
                     } else {
                         residual_preds.push(p.clone());
                     }
                 }
                 CtColPred::Or(branches) => {
-                    if let Some(q) =
-                        lower_or_pred_for_col_to_ctidx(branches, col_idx, schema, pos_enabled)
+                    if let Some((q, needs_residual)) =
+                        lower_or_pred_for_col_to_ctidx_with_candidates(
+                            branches,
+                            col_idx,
+                            schema,
+                            pos_enabled,
+                        )
                     {
                         pos_queries.push(q);
+                        if needs_residual {
+                            residual_preds.push(p.clone());
+                        }
                     } else {
                         residual_preds.push(p.clone());
                     }
@@ -48891,8 +49094,70 @@ pub(crate) fn ascii_alnum_tokenize_lower(s: &str) -> Vec<String> {
     out
 }
 
+/// Zero-alloc case-sensitive exact token check matching ClickHouse `hasToken(haystack, token)`:
+/// ASCII non-alphanumeric bytes act as token separators, while ASCII alphanumeric and non-ASCII
+/// UTF-8 bytes belong to tokens.
+#[inline]
+pub(crate) fn has_token_exact_bytes(hay: &[u8], tok: &[u8]) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    #[inline]
+    fn is_tok_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || !b.is_ascii()
+    }
+    let tlen = tok.len();
+    let n = hay.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && !is_tok_byte(hay[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && is_tok_byte(hay[i]) {
+            i += 1;
+        }
+        if i - start == tlen && &hay[start..i] == tok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-alloc ASCII case-insensitive token check matching ClickHouse
+/// `hasTokenCaseInsensitive(haystack, token)`: ASCII non-alphanumeric bytes act as token
+/// separators, ASCII alphanumeric and non-ASCII UTF-8 bytes belong to tokens, and only ASCII
+/// bytes are case-folded (non-ASCII bytes are compared verbatim).
+#[inline]
+pub(crate) fn has_token_case_insensitive_bytes(hay: &[u8], tok: &[u8]) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    #[inline]
+    fn is_tok_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || !b.is_ascii()
+    }
+    let tlen = tok.len();
+    let n = hay.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && !is_tok_byte(hay[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && is_tok_byte(hay[i]) {
+            i += 1;
+        }
+        if i - start == tlen && hay[start..i].eq_ignore_ascii_case(tok) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Zero-alloc check whether `hay` contains `tok_lower` as an exact case-folded ASCII
-/// `[A-Za-z0-9]+` token (100% ClickHouse `hasToken` / DuckDB parity).
+/// `[A-Za-z0-9]+` token (legacy Unicode-folded matching for `hasAllTokens`/`hasAnyTokens`
+/// and replicated apply below `LEVEL_HASTOKEN_CASE_SENSITIVE`).
 #[inline]
 pub(crate) fn ascii_alnum_has_token_bytes(hay: &[u8], tok_lower: &[u8]) -> bool {
     if tok_lower.is_empty() {
@@ -49525,6 +49790,8 @@ pub(crate) fn ascii_token_dl_within(run: &[u8], target_lower: &[u8], max_edits: 
 
 enum CompiledTextPred {
     Term(Vec<u8>),
+    TermExact(Vec<u8>),
+    TermAsciiCi(Vec<u8>),
     AllTerms(Vec<Vec<u8>>),
     AnyTerms(Vec<Vec<u8>>),
     Phrase(Vec<Vec<u8>>),
@@ -49558,6 +49825,8 @@ impl CompiledTextPred {
     fn compile(pred: &CtTextPred) -> Self {
         match pred {
             CtTextPred::Term(t) => Self::Term(t.to_lowercase().into_bytes()),
+            CtTextPred::TermExact(t) => Self::TermExact(t.as_bytes().to_vec()),
+            CtTextPred::TermAsciiCi(t) => Self::TermAsciiCi(t.as_bytes().to_vec()),
             CtTextPred::AllTerms(ts) => {
                 Self::AllTerms(ts.iter().map(|t| t.to_lowercase().into_bytes()).collect())
             }
@@ -49610,6 +49879,8 @@ impl CompiledTextPred {
         match self {
             Self::AlwaysFalse => false,
             Self::Term(t) => ascii_alnum_has_token_bytes(bytes, t),
+            Self::TermExact(t) => has_token_exact_bytes(bytes, t),
+            Self::TermAsciiCi(t) => has_token_case_insensitive_bytes(bytes, t),
             Self::AllTerms(ts) => ascii_alnum_has_all_tokens_bytes(bytes, ts),
             Self::AnyTerms(ts) => ascii_alnum_has_any_tokens_bytes(bytes, ts),
             Self::Phrase(ts) => ascii_alnum_match_phrase_bytes(bytes, ts),
