@@ -27,7 +27,8 @@ use trajectdb::codec::protobuf::{ProtoReader, ProtoWriter, WireType};
 use trajectdb::error::{DbError, Result};
 use trajectdb::server::http::spawn_server;
 use trajectdb::storage::object_store::{
-    DEFAULT_S3_HTTP_TIMEOUT_SECS, InMemoryObjectStore, ObjectStore, S3HttpConfig, S3HttpObjectStore,
+    DEFAULT_S3_HTTP_TIMEOUT_SECS, DEFAULT_S3_STALL_TIMEOUT_SECS, InMemoryObjectStore, ObjectStore,
+    S3HttpConfig, S3HttpObjectStore,
 };
 use trajectdb::storage::stateless_ingest::{
     StatelessDurability, StatelessS3Config, StatelessS3ServerEngine,
@@ -643,11 +644,13 @@ fn otlp_traces_stalled_s3_tcp_listener_completes_under_5s_with_retryable_status(
         }))
     };
 
-    // Part 1: Sync durability with default CLI S3 timeout (`DEFAULT_S3_HTTP_TIMEOUT_SECS`) must
-    // fail fast in < 5s with retryable HTTP 503 + Retry-After for both JSON and protobuf instead
-    // of blocking the HTTP worker for 90s (HTTP 000 on a 10s OTLP collector timeout).
+    // Part 1: Sync durability with default CLI S3 timeouts (`DEFAULT_S3_HTTP_TIMEOUT_SECS = 30`,
+    // `DEFAULT_S3_STALL_TIMEOUT_SECS = 3`) must still fail fast in < 5s with retryable HTTP 503 +
+    // Retry-After for both JSON and protobuf instead of blocking the HTTP worker for 90s (HTTP 000
+    // on a 10s OTLP collector timeout).
     const {
-        assert!(DEFAULT_S3_HTTP_TIMEOUT_SECS < 5);
+        assert!(DEFAULT_S3_STALL_TIMEOUT_SECS < 5);
+        assert!(DEFAULT_S3_HTTP_TIMEOUT_SECS >= 30);
     }
     let tmp_sync = DirGuard::new("otlp_stalled_s3_sync");
     let mut scfg_sync = StatelessS3Config::new("stalled-sync", tmp_sync.0.join("cache"));
@@ -683,7 +686,7 @@ fn otlp_traces_stalled_s3_tcp_listener_completes_under_5s_with_retryable_status(
             "stalled S3 sync POST /v1/traces ({ct}) must finish in < 5s, took {elapsed:?}"
         );
         assert!(
-            elapsed >= Duration::from_millis(DEFAULT_S3_HTTP_TIMEOUT_SECS * 1000 - 400),
+            elapsed >= Duration::from_millis(DEFAULT_S3_STALL_TIMEOUT_SECS * 1000 - 400),
             "test must exercise a real stalled socket rather than instant refusal, took {elapsed:?}"
         );
         assert_eq!(
