@@ -27499,7 +27499,7 @@ impl CustomTableStore {
             relocate_table_segments(&mut st, &new_dir);
             // Commit point: from here on the catalog names `new_name`, and the rename is never
             // reverted.
-            self.persist_entry(&st, Some(old_name))?;
+            self.persist_rename_entry(&st, old_name, None)?;
             crate::fault_hooks::crash_point("rename_after_commit");
             let moved = self.move_renamed_table_files(old_name, new_name).or_else(|first| {
                 eprintln!(
@@ -27526,6 +27526,7 @@ impl CustomTableStore {
             // one is finished at open, or holds `new_name` unavailable, before another rename to
             // `new_name` can start.
             remove_dir_if_exists(&staging)?;
+            let staging_id = crate::model::ids::TraceId::new_random().to_hex();
             let mut st = TableState::new(
                 schema, Vec::new(), Vec::new(), 1, state.next_seq,
                 state.flushed_through_seq, state.clean_deduped, 0, WAL_HEADER_LEN as u64,
@@ -27543,20 +27544,26 @@ impl CustomTableStore {
                     state.clean_deduped,
                     None,
                 )
+                .and_then(|()| write_rename_staging_token(&staging, &staging_id))
                 .and_then(|()| sync_dir_entries(&self.root_dir))
-                .and_then(|()| self.persist_entry(&st, Some(old_name)));
+                .and_then(|()| {
+                    crate::fault_hooks::crash_point("rename_before_commit");
+                    self.persist_rename_entry(&st, old_name, Some(&staging_id))
+                });
             if let Err(err) = committed {
                 let _ = remove_dir_if_exists(&staging);
                 return Err(err);
             }
             crate::fault_hooks::crash_point("rename_after_commit");
             relocate_table_segments(&mut st, &new_dir);
-            let finished = self.finish_staged_rename(old_name, new_name).or_else(|first| {
-                eprintln!(
-                    "[trajectdb] WARN: RENAME TABLE '{old_name}' TO '{new_name}' is committed but installing its re-encoded files failed ({first}); retrying once"
-                );
-                self.finish_staged_rename(old_name, new_name)
-            });
+            let finished = self
+                .finish_staged_rename(old_name, new_name, &staging_id)
+                .or_else(|first| {
+                    eprintln!(
+                        "[trajectdb] WARN: RENAME TABLE '{old_name}' TO '{new_name}' is committed but installing its re-encoded files failed ({first}); retrying once"
+                    );
+                    self.finish_staged_rename(old_name, new_name, &staging_id)
+                });
             if let Err(err) = finished {
                 let err = self.hold_interrupted_rename(&st, old_name, err);
                 ddl.replace(old_name, &old, None)?;
@@ -27623,8 +27630,8 @@ impl CustomTableStore {
     /// pre-rename copy of the rows, then move the staging directory to `to`'s directory and sync
     /// the store directory. Removing first means the old and the new files never both exist,
     /// a state that recovery refuses to resolve. `to`'s WAL is created on the first append.
-    fn finish_staged_rename(&self, from: &str, to: &str) -> Result<()> {
-        finish_staged_rename_in(&self.root_dir, Some(from), to)
+    fn finish_staged_rename(&self, from: &str, to: &str, expected_token: &str) -> Result<()> {
+        finish_staged_rename_in(&self.root_dir, Some(from), to, expected_token)
     }
 
     /// Hold table `st` unavailable after its RENAME committed but its files could not be moved
@@ -31361,6 +31368,24 @@ impl CustomTableStore {
     }
 
     fn persist_entry(&self, state: &TableState, previous: Option<&str>) -> Result<()> {
+        self.persist_entry_with_staging(state, previous, None)
+    }
+
+    fn persist_rename_entry(
+        &self,
+        state: &TableState,
+        previous: &str,
+        staging_id: Option<&str>,
+    ) -> Result<()> {
+        self.persist_entry_with_staging(state, Some(previous), staging_id)
+    }
+
+    fn persist_entry_with_staging(
+        &self,
+        state: &TableState,
+        previous: Option<&str>,
+        staging_id: Option<&str>,
+    ) -> Result<()> {
         let JsonValue::Object(mut item) = state.schema.to_json() else { unreachable!() };
         item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
         let path = self.root_dir.join("catalog.json");
@@ -31371,7 +31396,18 @@ impl CustomTableStore {
             root.insert("tables".into(), JsonValue::Array(vec![JsonValue::Object(item)]));
             return self.catalog_log.checkpoint(&path, root, b"ct:catalog:v1", kr.as_ref());
         }
-        self.catalog_log.append(&state.schema.name, previous, Some(JsonValue::Object(item)), kr.as_ref())
+        if let Some(prev) = previous {
+            self.catalog_log.append_rename(
+                &state.schema.name,
+                prev,
+                staging_id,
+                JsonValue::Object(item),
+                kr.as_ref(),
+            )
+        } else {
+            self.catalog_log
+                .append(&state.schema.name, None, Some(JsonValue::Object(item)), kr.as_ref())
+        }
     }
 
     fn persist_catalog_locked(&self, tables: &HashMap<String, TableState>) -> Result<()> {
@@ -33069,11 +33105,11 @@ fn load_table_segments(
     // fails closed immediately instead of being swallowed (`TRA-40`)!
     let dir_entries: Vec<fs::DirEntry> = fs::read_dir(table_dir)?
         .collect::<std::io::Result<Vec<_>>>()?;
-    // Sweep orphan `*.ctidx.tmp.*` files left behind by a crash during atomic sidecar persistence.
+    // Sweep orphan `*.ctidx.tmp.*` files and any leftover rename staging token after a crash.
     for entry in &dir_entries {
         let fname = entry.file_name();
         if let Some(s) = fname.to_str()
-            && s.contains(".ctidx.tmp")
+            && (s.contains(".ctidx.tmp") || s == RENAME_STAGING_TOKEN_FILE)
         {
             let _ = remove_file_if_exists(&entry.path());
         }
@@ -33246,6 +33282,38 @@ fn rename_staging_dir_in(root_dir: &Path, table: &str) -> PathBuf {
     root_dir.join(format!(".rename-{table}"))
 }
 
+/// Marker file inside `.rename-<table>` binding a staged directory to its committed catalog
+/// rename record (`staging_id`). Without a matching committed record, recovery treats the
+/// staging directory as uncommitted and removes it rather than promoting it.
+const RENAME_STAGING_TOKEN_FILE: &str = ".rename_token";
+
+fn write_rename_staging_token(staging_dir: &Path, token: &str) -> Result<()> {
+    atomic_write_bytes(
+        &staging_dir.join(RENAME_STAGING_TOKEN_FILE),
+        token.as_bytes(),
+    )
+}
+
+fn read_rename_staging_token(staging_dir: &Path) -> Result<Option<String>> {
+    let token_path = staging_dir.join(RENAME_STAGING_TOKEN_FILE);
+    if !token_path.try_exists()? {
+        return Ok(None);
+    }
+    let raw = match fs::read(&token_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return Ok(None);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// `table`'s directory, WAL and snapshot paths under `root_dir`, in the order a rename moves them.
 fn table_artifact_paths(root_dir: &Path, table: &str) -> [PathBuf; 3] {
     [
@@ -33303,17 +33371,29 @@ fn move_renamed_table_files_in(root_dir: &Path, from: &str, to: &str) -> Result<
 
 /// See [`CustomTableStore::finish_staged_rename`]. With `from` `None` the old files are kept
 /// (a table of that name exists again). The error for a staged copy whose target paths are
-/// already taken is [`DbError::Corruption`].
-fn finish_staged_rename_in(root_dir: &Path, from: Option<&str>, to: &str) -> Result<()> {
+/// already taken, or whose token does not match `expected_token`, is [`DbError::Corruption`].
+fn finish_staged_rename_in(
+    root_dir: &Path,
+    from: Option<&str>,
+    to: &str,
+    expected_token: &str,
+) -> Result<()> {
     let staging = rename_staging_dir_in(root_dir, to);
     let to_paths = table_artifact_paths(root_dir, to);
     if !staging.try_exists()? {
         // An earlier attempt already moved the staged copy into place.
         if to_paths[0].try_exists()? {
+            let _ = remove_file_if_exists(&to_paths[0].join(RENAME_STAGING_TOKEN_FILE));
             return sync_dir_entries(root_dir);
         }
         return Err(DbError::Corruption(format!(
             "the staged copy '{}' for table '{to}' is missing",
+            staging.display()
+        )));
+    }
+    if read_rename_staging_token(&staging)?.as_deref() != Some(expected_token) {
+        return Err(DbError::Corruption(format!(
+            "the staged copy '{}' for table '{to}' does not match its committed rename token",
             staging.display()
         )));
     }
@@ -33335,19 +33415,25 @@ fn finish_staged_rename_in(root_dir: &Path, from: Option<&str>, to: &str) -> Res
     }
     fs::rename(&staging, &to_paths[0])?;
     crate::fault_hooks::crash_point("rename_after_moves");
-    sync_dir_entries(root_dir)
+    sync_dir_entries(root_dir)?;
+    let _ = remove_file_if_exists(&to_paths[0].join(RENAME_STAGING_TOKEN_FILE));
+    Ok(())
 }
 
 /// Finish, at open and before any table loads, the file work of renames whose catalog record
-/// committed before a crash. `pairs` are the `(from, to)` rename records above the catalog
-/// checkpoint in log order, so a chain `a -> b`, `b -> c` is redone step by step.
+/// committed before a crash. `pairs` are the rename records above the catalog checkpoint in
+/// log order, so a chain `a -> b`, `b -> c` is redone step by step.
 ///
-/// A pair is redone only while the catalog holds the table at the end of its chain:
-/// - With a staging directory `.rename-<to>` (encrypted rename) and no later rename onto
-///   `to`, `from`'s files are removed unless the name `from` is in use again, and the staging
-///   directory becomes `to`'s.
-/// - Otherwise, unless the name `from` is in use again, `from`'s directory, WAL and snapshot
-///   move to `to`'s paths.
+/// A record is redone only while its table has not been dropped and the catalog holds the table
+/// at the end of its chain:
+/// - A staged (encrypted) rename carries a `staging_id` token in its committed catalog record.
+///   It promotes `.rename-<to>` only when no later rename targets `to` AND `.rename-<to>`
+///   carries the exact matching `.rename_token`. Otherwise, if `to`'s directory is already
+///   installed or a later rename moved `to` onward, the staged rename already completed and any
+///   unmatched `.rename-<to>` on disk is uncommitted and left to the cleanup sweep.
+/// - An in-place (plaintext) rename carries `staging_id: None` and never promotes a staging
+///   directory: unless `from` is in use again, `from`'s directory, WAL and snapshot move to
+///   `to`'s paths.
 ///
 /// The name `from` is in use again when the catalog lists it or when a later pending rename
 /// renames out of or onto it (for example `RENAME t TO t_1`, `CREATE TABLE t`,
@@ -33356,28 +33442,31 @@ fn finish_staged_rename_in(root_dir: &Path, from: Option<&str>, to: &str) -> Res
 ///
 /// When an artifact exists under both names, nothing is moved or deleted: the table at the end
 /// of the chain is held unavailable with an error naming both paths, and later pairs touching
-/// those names are skipped. Running it again changes nothing. Staging directories that no
-/// pending rename record names were never committed and are removed.
+/// those names are skipped. Running it again changes nothing. Every remaining `.rename-<table>`
+/// directory that is not preserved for a held committed rename is uncommitted and removed.
 ///
 /// Returns the uncatalogued names of each held rename (lower-case), mapped to the held table:
 /// their paths can hold that table's rows, so the store refuses to create or rename onto them.
 fn recover_interrupted_renames(
     root_dir: &Path,
-    pairs: &[(String, String)],
+    pairs: &[super::catalog_log::ReplayedRename],
     entries: &mut Vec<(CustomTableSchema, u64)>,
     unavailable: &mut HashMap<String, (String, JsonValue)>,
 ) -> Result<HashMap<String, String>> {
     let mut held: HashSet<String> = HashSet::new();
     let mut reserved: HashMap<String, String> = HashMap::new();
-    for (idx, (from, to)) in pairs.iter().enumerate() {
-        if held.contains(from) || held.contains(to) {
+    let mut preserved_staging: HashSet<String> = HashSet::new();
+    for (idx, rename) in pairs.iter().enumerate() {
+        let from = rename.from.as_str();
+        let to = rename.to.as_str();
+        if !rename.live || held.contains(from) || held.contains(to) {
             continue;
         }
         let later = &pairs[idx + 1..];
-        let mut last = to.as_str();
-        for (next_from, next_to) in later {
-            if next_from.as_str() == last {
-                last = next_to.as_str();
+        let mut last = to;
+        for next in later {
+            if next.live && next.from.as_str() == last {
+                last = next.to.as_str();
             }
         }
         let listed = |name: &str| {
@@ -33389,16 +33478,56 @@ fn recover_interrupted_renames(
             continue;
         }
         let from_listed =
-            listed(from) || later.iter().any(|(f, t)| f == from || t == from);
-        // A later rename onto `to` owns `.rename-<to>`.
-        let staged_here = !later.iter().any(|(_, t)| t == to)
-            && rename_staging_dir_in(root_dir, to).try_exists()?;
-        let res = if staged_here {
-            finish_staged_rename_in(root_dir, (!from_listed).then_some(from.as_str()), to)
+            listed(from) || later.iter().any(|next| next.from == from || next.to == from);
+        let mut keep_staging_on_conflict = false;
+        let res = if let Some(expected_token) = rename.staging_id.as_deref() {
+            let later_onto_to = later.iter().any(|next| next.to == to);
+            let staging_dir = rename_staging_dir_in(root_dir, to);
+            let token_matches = !later_onto_to
+                && staging_dir.try_exists()?
+                && read_rename_staging_token(&staging_dir)?.as_deref() == Some(expected_token);
+            if token_matches {
+                keep_staging_on_conflict = true;
+                finish_staged_rename_in(
+                    root_dir,
+                    (!from_listed).then_some(from),
+                    to,
+                    expected_token,
+                )
+            } else {
+                let to_dir = table_artifact_paths(root_dir, to)[0].clone();
+                let to_installed = to_dir.try_exists()?;
+                if to_installed {
+                    let _ = remove_file_if_exists(&to_dir.join(RENAME_STAGING_TOKEN_FILE));
+                    Ok(())
+                } else if later.iter().any(|next| next.from == to) {
+                    // A later rename already moved `to` onward.
+                    Ok(())
+                } else if !from_listed {
+                    let mut from_exists = false;
+                    for p in table_artifact_paths(root_dir, from) {
+                        if p.try_exists()? {
+                            from_exists = true;
+                            break;
+                        }
+                    }
+                    if from_exists {
+                        Err(DbError::Corruption(format!(
+                            "the staged copy '{}' for table '{to}' is missing",
+                            staging_dir.display()
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            }
         } else if from_listed {
             // A later table named `from` owns those paths.
             continue;
         } else {
+            // In-place (plaintext) renames never stage `.rename-<to>`.
             move_renamed_table_files_in(root_dir, from, to)
         };
         match res {
@@ -33414,12 +33543,15 @@ fn recover_interrupted_renames(
                     item.insert("flushed_through_seq".into(), JsonValue::Int(flushed as i64));
                     unavailable.insert(last.to_ascii_lowercase(), (reason, JsonValue::Object(item)));
                 }
-                held.insert(from.clone());
-                held.insert(to.clone());
+                if keep_staging_on_conflict {
+                    preserved_staging.insert(to.to_owned());
+                }
+                held.insert(from.to_owned());
+                held.insert(to.to_owned());
                 held.insert(last.to_owned());
                 // The paths of `from` (and of `to`, inside a chain) can hold the rows of `last`,
                 // and no catalog entry names them: reserve them against CREATE and RENAME.
-                for name in [from.as_str(), to.as_str()] {
+                for name in [from, to] {
                     let catalogued = entries.iter().any(|(s, _)| s.name == name)
                         || unavailable.contains_key(&name.to_ascii_lowercase());
                     if !catalogued {
@@ -33430,18 +33562,17 @@ fn recover_interrupted_renames(
             Err(err) => return Err(err),
         }
     }
-    let pending_targets: HashSet<&str> = pairs.iter().map(|(_, to)| to.as_str()).collect();
     for entry in fs::read_dir(root_dir)? {
         let entry = entry?;
         let file_name = entry.file_name();
         let Some(target) = file_name.to_str().and_then(|n| n.strip_prefix(".rename-")) else {
             continue;
         };
-        if pending_targets.contains(target) || !entry.file_type()?.is_dir() {
+        if preserved_staging.contains(target) || !entry.file_type()?.is_dir() {
             continue;
         }
-        // No pending rename record names `target`, so this copy was never committed and the
-        // table it was copied from is unchanged.
+        // Any remaining `.rename-<target>` directory has no matching committed rename holding
+        // it, so it is an uncommitted staging copy and is removed.
         remove_dir_if_exists(&entry.path())?;
     }
     Ok(reserved)
@@ -33477,8 +33608,35 @@ mod rename_recovery_tests {
         fs::write(root.join(format!("{name}.wal")), payload).unwrap();
     }
 
-    fn pair(from: &str, to: &str) -> (String, String) {
-        (from.to_string(), to.to_string())
+    fn pair(from: &str, to: &str) -> super::super::catalog_log::ReplayedRename {
+        super::super::catalog_log::ReplayedRename {
+            from: from.to_string(),
+            to: to.to_string(),
+            staging_id: None,
+            live: true,
+        }
+    }
+
+    fn staged_pair(
+        from: &str,
+        to: &str,
+        token: &str,
+    ) -> super::super::catalog_log::ReplayedRename {
+        super::super::catalog_log::ReplayedRename {
+            from: from.to_string(),
+            to: to.to_string(),
+            staging_id: Some(token.to_string()),
+            live: true,
+        }
+    }
+
+    fn write_staged_copy(root: &Path, to: &str, payload: &[u8], token: Option<&str>) {
+        let staging = rename_staging_dir_in(root, to);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("seg.bin"), payload).unwrap();
+        if let Some(tok) = token {
+            write_rename_staging_token(&staging, tok).unwrap();
+        }
     }
 
     #[test]
@@ -33543,20 +33701,93 @@ mod rename_recovery_tests {
     fn staged_copy_is_promoted_and_an_uncommitted_one_is_removed() {
         let root = scratch("staged");
         write_table_files(&root, "a", b"pre-rename copy");
-        fs::create_dir_all(rename_staging_dir_in(&root, "b")).unwrap();
-        fs::write(rename_staging_dir_in(&root, "b").join("seg.bin"), b"staged").unwrap();
-        fs::create_dir_all(rename_staging_dir_in(&root, "z")).unwrap();
-        let pairs = [pair("a", "b")];
+        write_staged_copy(&root, "b", b"staged", Some("tok-ab"));
+        write_staged_copy(&root, "z", b"uncommitted-z", Some("tok-z"));
+        let pairs = [staged_pair("a", "b", "tok-ab")];
         let mut entries = vec![table("b")];
         let mut unavailable = HashMap::new();
         recover_interrupted_renames(&root, &pairs, &mut entries, &mut unavailable).unwrap();
         assert_eq!(fs::read(root.join("b").join("seg.bin")).unwrap(), b"staged");
+        assert!(!root.join("b").join(RENAME_STAGING_TOKEN_FILE).exists());
         for gone in ["a", "a.wal"] {
             assert!(!root.join(gone).exists(), "{gone} must be removed");
         }
         assert!(!rename_staging_dir_in(&root, "b").exists());
         assert!(!rename_staging_dir_in(&root, "z").exists());
         assert!(unavailable.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An uncommitted `.rename-b` directory (with no matching committed staging token in the
+    /// catalog log) must be cleaned up on recovery rather than promoted over live data or
+    /// holding a live table unavailable.
+    #[test]
+    fn uncommitted_staging_dir_is_cleaned_up_never_promoted_over_live_data() {
+        // 1. Plaintext rename `a -> b` completed, then an uncommitted `.rename-b` (with or
+        //    without a token) is present on disk.
+        for token in [None, Some("uncommitted-tok")] {
+            let root = scratch("uncommitted_after_plain");
+            write_table_files(&root, "b", b"live rows of b");
+            write_staged_copy(&root, "b", b"uncommitted staging", token);
+            let pairs = [pair("a", "b")];
+            let mut entries = vec![table("b")];
+            let mut unavailable = HashMap::new();
+            let reserved =
+                recover_interrupted_renames(&root, &pairs, &mut entries, &mut unavailable).unwrap();
+            assert!(reserved.is_empty(), "{reserved:?}");
+            assert!(unavailable.is_empty(), "{unavailable:?}");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(fs::read(root.join("b").join("seg.bin")).unwrap(), b"live rows of b");
+            assert!(
+                !rename_staging_dir_in(&root, "b").exists(),
+                "uncommitted .rename-b must be removed (token={token:?})"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 2. Chained staged renames `a -> b` (`tok-1`) and `b -> c` (`tok-2`) completed, then
+        //    a later `RENAME z TO b` crashed before commit leaving `.rename-b` on disk.
+        for token in [None, Some("uncommitted-zb")] {
+            let root = scratch("uncommitted_after_chain");
+            write_table_files(&root, "c", b"live rows of c");
+            write_table_files(&root, "z", b"live rows of z");
+            write_staged_copy(&root, "b", b"uncommitted z->b", token);
+            let pairs = [
+                staged_pair("a", "b", "tok-1"),
+                staged_pair("b", "c", "tok-2"),
+            ];
+            let mut entries = vec![table("c"), table("z")];
+            let mut unavailable = HashMap::new();
+            let reserved =
+                recover_interrupted_renames(&root, &pairs, &mut entries, &mut unavailable).unwrap();
+            assert!(reserved.is_empty(), "{reserved:?}");
+            assert!(unavailable.is_empty(), "{unavailable:?}");
+            assert_eq!(entries.len(), 2);
+            assert_eq!(fs::read(root.join("c").join("seg.bin")).unwrap(), b"live rows of c");
+            assert_eq!(fs::read(root.join("z").join("seg.bin")).unwrap(), b"live rows of z");
+            assert!(!root.join("b").exists(), "uncommitted .rename-b must not be promoted to b");
+            assert!(
+                !rename_staging_dir_in(&root, "b").exists(),
+                "uncommitted .rename-b must be removed (token={token:?})"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 3. Staged `a -> b` (`tok-1`) completed and `b` was dropped (`live = false`), then a
+        //    new empty table `b` was created while an uncommitted `.rename-b` sits on disk.
+        let root = scratch("uncommitted_after_drop_recreate");
+        write_staged_copy(&root, "b", b"stale staging", Some("uncommitted-tok"));
+        let mut dropped_pair = staged_pair("a", "b", "tok-1");
+        dropped_pair.live = false;
+        let pairs = [dropped_pair];
+        let mut entries = vec![table("b")];
+        let mut unavailable = HashMap::new();
+        let reserved =
+            recover_interrupted_renames(&root, &pairs, &mut entries, &mut unavailable).unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert!(!root.join("b").exists(), "uncommitted .rename-b must not populate new table b");
+        assert!(!rename_staging_dir_in(&root, "b").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -33616,16 +33847,20 @@ mod rename_recovery_tests {
         let root = scratch("staged_owner");
         write_table_files(&root, "y", b"rows of y");
         write_table_files(&root, "z", b"pre-rename copy of z");
+        write_staged_copy(&root, "b", b"staged b", Some("tok-zb"));
         let staging = rename_staging_dir_in(&root, "b");
-        fs::create_dir_all(&staging).unwrap();
-        fs::write(staging.join("seg.bin"), b"staged b").unwrap();
-        let pairs = [pair("x", "b"), pair("b", "y"), pair("z", "b")];
+        let pairs = [
+            staged_pair("x", "b", "tok-xb"),
+            staged_pair("b", "y", "tok-by"),
+            staged_pair("z", "b", "tok-zb"),
+        ];
         let mut entries = vec![table("y"), table("b")];
         let mut unavailable = HashMap::new();
         let reserved =
             recover_interrupted_renames(&root, &pairs, &mut entries, &mut unavailable).unwrap();
         assert!(reserved.is_empty(), "{reserved:?}");
         assert_eq!(fs::read(root.join("b").join("seg.bin")).unwrap(), b"staged b");
+        assert!(!root.join("b").join(RENAME_STAGING_TOKEN_FILE).exists());
         assert!(!staging.exists());
         for gone in ["z", "z.wal"] {
             assert!(!root.join(gone).exists(), "{gone} (the pre-rename copy) must be removed");
@@ -33648,7 +33883,7 @@ mod rename_recovery_tests {
             recover_interrupted_renames(&root, &pairs, &mut entries, &mut unavailable).unwrap();
         let mut names: Vec<(String, String)> = reserved.into_iter().collect();
         names.sort();
-        assert_eq!(names, vec![pair("a", "c"), pair("b", "c")]);
+        assert_eq!(names, vec![("a".into(), "c".into()), ("b".into(), "c".into())]);
         assert!(unavailable.contains_key("c"));
         assert_eq!(entries.len(), 1);
         assert_eq!(fs::read(root.join("a").join("seg.bin")).unwrap(), b"old-name rows");

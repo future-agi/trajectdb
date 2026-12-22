@@ -482,3 +482,63 @@ fn a_failed_ingest_checkpoint_is_counted_and_retried_after_the_delay() {
     assert_eq!(db.stateless_rollup_unpublished.load(Ordering::Acquire), 0);
     assert_eq!(listed_segments(&db).len(), 2);
 }
+
+/// Stateless single-writer mode must rewrite `incremental_mvs.timv` exactly once per 64-batch
+/// checkpoint (never twice: once inside `feed_incremental_rollups` and again in
+/// `checkpoint_stateless_rollups`), across plain ingest, LWW ingest, and with a span MV.
+#[test]
+fn stateless_single_writer_rewrites_timv_once_per_checkpoint() {
+    for (mode, with_span_mv) in [
+        ("plain", false),
+        ("plain_with_mv", true),
+        ("lww", false),
+        ("lww_with_mv", true),
+    ] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let dir = Directory::new(mode);
+        let db = open(&store, &dir);
+        if with_span_mv {
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_model ENGINE = AggregatingMergeTree ORDER BY model \
+                 AS SELECT model, count() AS n FROM spans GROUP BY model",
+            )
+            .unwrap();
+        }
+        db.create_rollup_view(view_def()).unwrap();
+
+        let total_batches = (STATELESS_ROLLUP_CHECKPOINT_EVERY * 2 + 1) as u64;
+        let baseline = db.rollup_snapshot_saves.load(Ordering::Relaxed);
+        let mut per_batch_saves = Vec::with_capacity(total_batches as usize);
+        for i in 0..total_batches {
+            let before = db.rollup_snapshot_saves.load(Ordering::Relaxed);
+            if mode.starts_with("lww") {
+                db.ingest_spans_lww(vec![lww_span(i, 1, 1.0, false)])
+                    .unwrap();
+            } else {
+                db.ingest_spans(vec![span(i, 1.0)]).unwrap();
+            }
+            let delta = db.rollup_snapshot_saves.load(Ordering::Relaxed) - before;
+            assert!(
+                delta <= 1,
+                "mode={mode} batch={i}: incremental_mvs.timv was rewritten {delta} times in one batch"
+            );
+            per_batch_saves.push(delta);
+        }
+        let total_saves = db.rollup_snapshot_saves.load(Ordering::Relaxed) - baseline;
+        // Batch 0 publishes the first checkpoint, then batches 64 and 128 publish the next two.
+        assert_eq!(
+            total_saves, 3,
+            "mode={mode}: expected exactly 3 snapshot writes across {total_batches} batches, got {total_saves} ({per_batch_saves:?})"
+        );
+        assert_eq!(per_batch_saves[0], 1, "mode={mode}: first batch checkpoints once");
+        assert_eq!(
+            per_batch_saves[STATELESS_ROLLUP_CHECKPOINT_EVERY], 1,
+            "mode={mode}: 64th batch after first checkpoint rewrites timv once"
+        );
+        assert_eq!(
+            per_batch_saves[STATELESS_ROLLUP_CHECKPOINT_EVERY * 2], 1,
+            "mode={mode}: 128th batch after first checkpoint rewrites timv once"
+        );
+        assert_eq!(totals(&db), (total_batches, total_batches as f64));
+    }
+}
