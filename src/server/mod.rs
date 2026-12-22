@@ -152,18 +152,28 @@ pub struct QueryGovernorSnapshot {
     pub heavy_rejected_total: u64,
 }
 
-/// Zero-allocation SQL classifier identifying heavy fulltext/payload scan queries that should
-/// execute in the bounded heavy lane so they can never head-of-line block fast queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueryAdmissionClass {
+    lane: QueryLane,
+    /// True only for array/lambda/range/regex-scan queries whose execution can occupy bounded
+    /// worker threads for extended CPU/memory bursts; reserves one worker on bounded pools so
+    /// health probes, cancellation requests, and fast queries remain responsive.
+    reserve_pool_headroom: bool,
+}
+
+/// Zero-allocation single-pass SQL classifier assigning a query's execution lane and whether it
+/// reserves one bounded-pool worker as headroom.
 ///
-/// Matches ONLY fulltext/payload scans (case-insensitive, outside single-quoted SQL string
-/// literals, with identifier boundaries):
-/// `SEARCH_TEXT`, `POSITIONCASEINSENSITIVE[UTF8]`, `ANY_ATTR_CONTAINS`, `ILIKE`, and
-/// `SIMILAR_TO` (which can sketch unindexed payloads). `TRAJECTORY` and `HYBRID SEARCH`
-/// remain on [`QueryLane::Fast`].
-pub fn is_heavy_fulltext_or_scan_query(sql: &str) -> bool {
+/// Fulltext/payload scan tokens (`SEARCH_TEXT`, `POSITIONCASEINSENSITIVE[UTF8]`,
+/// `ANY_ATTR_CONTAINS`, `ILIKE`, `SIMILAR_TO`) route to [`QueryLane::Heavy`] without reserving
+/// extra bounded-pool headroom beyond `max_heavy`. Array/lambda/range/regex-scan queries route to
+/// [`QueryLane::Heavy`] and reserve one worker on [`WaitClass::BoundedPool`] pools of size `>= 2`.
+fn classify_query_admission(sql: &str) -> QueryAdmissionClass {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut is_heavy = false;
 
     while i < len {
         let b = bytes[i];
@@ -195,6 +205,38 @@ pub fn is_heavy_fulltext_or_scan_query(sql: &str) -> bool {
             }
             continue;
         }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        // Classify ClickHouse lambda arrows (`x -> expr` / `(x, y) -> expr`, always inside a
+        // function call's parentheses) as heavy, WITHOUT misclassifying JSON field extraction
+        // (`attributes->'key'`, `attributes->>'key'`, `doc -> 'a' -> 'b'`, or top-level `col->k`).
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
+            if i + 2 < len && bytes[i + 2] == b'>' {
+                i += 3;
+                continue;
+            }
+            i += 2;
+            let mut k = i;
+            while k < len && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let is_json_key = k < len && (bytes[k] == b'\'' || bytes[k] == b'"');
+            if paren_depth > 0 && !is_json_key {
+                return QueryAdmissionClass {
+                    lane: QueryLane::Heavy,
+                    reserve_pool_headroom: true,
+                };
+            }
+            continue;
+        }
         // Skip whitespace
         if b.is_ascii_whitespace() {
             i += 1;
@@ -208,6 +250,52 @@ pub fn is_heavy_fulltext_or_scan_query(sql: &str) -> bool {
                 i += 1;
             }
             let tok = &bytes[start..i];
+            let mut k = i;
+            while k < len && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let is_call = k < len && bytes[k] == b'(';
+            if (is_call
+                && (tok.eq_ignore_ascii_case(b"MATCH")
+                    || tok.eq_ignore_ascii_case(b"REGEXP_LIKE")
+                    || tok.eq_ignore_ascii_case(b"EXTRACTALL")
+                    || tok.eq_ignore_ascii_case(b"COUNTMATCHES")))
+                || tok.eq_ignore_ascii_case(b"RANGE")
+                || tok.eq_ignore_ascii_case(b"MAPFILTER")
+                || tok.eq_ignore_ascii_case(b"ARRAYJOIN")
+                || tok.eq_ignore_ascii_case(b"ARRAY_JOIN")
+                || tok.eq_ignore_ascii_case(b"ARRAYMAP")
+                || tok.eq_ignore_ascii_case(b"ARRAYFILTER")
+                || tok.eq_ignore_ascii_case(b"ARRAYFLATTEN")
+                || tok.eq_ignore_ascii_case(b"ARRAYFOLD")
+                || tok.eq_ignore_ascii_case(b"ARRAYSORT")
+                || tok.eq_ignore_ascii_case(b"ARRAYREVERSESORT")
+                || tok.eq_ignore_ascii_case(b"ARRAYSPLIT")
+                || tok.eq_ignore_ascii_case(b"ARRAYZIP")
+                || tok.eq_ignore_ascii_case(b"ARRAYSUM")
+                || tok.eq_ignore_ascii_case(b"ARRAYCOUNT")
+                || tok.eq_ignore_ascii_case(b"ARRAYEXISTS")
+                || tok.eq_ignore_ascii_case(b"ARRAYALL")
+                || tok.eq_ignore_ascii_case(b"ARRAYFIRST")
+                || tok.eq_ignore_ascii_case(b"ARRAYFIRSTINDEX")
+                || tok.eq_ignore_ascii_case(b"ARRAYLAST")
+                || tok.eq_ignore_ascii_case(b"ARRAYLASTINDEX")
+                || tok.eq_ignore_ascii_case(b"ARRAYMIN")
+                || tok.eq_ignore_ascii_case(b"ARRAYMAX")
+                || tok.eq_ignore_ascii_case(b"ARRAYAVG")
+                || tok.eq_ignore_ascii_case(b"ARRAYREDUCE")
+                || tok.eq_ignore_ascii_case(b"ARRAYCONCAT")
+                || tok.eq_ignore_ascii_case(b"ARRAYDISTINCT")
+                || tok.eq_ignore_ascii_case(b"ARRAYCOMPACT")
+                || tok.eq_ignore_ascii_case(b"ARRAYSLICE")
+                || tok.eq_ignore_ascii_case(b"ARRAYENUMERATE")
+                || tok.eq_ignore_ascii_case(b"ARRAYSTRINGCONCAT")
+            {
+                return QueryAdmissionClass {
+                    lane: QueryLane::Heavy,
+                    reserve_pool_headroom: true,
+                };
+            }
             if tok.eq_ignore_ascii_case(b"SEARCH_TEXT")
                 || tok.eq_ignore_ascii_case(b"SIMILAR_TO")
                 || tok.eq_ignore_ascii_case(b"ANY_ATTR_CONTAINS")
@@ -216,23 +304,39 @@ pub fn is_heavy_fulltext_or_scan_query(sql: &str) -> bool {
                     && tok[..b"POSITIONCASEINSENSITIVE".len()]
                         .eq_ignore_ascii_case(b"POSITIONCASEINSENSITIVE"))
             {
-                return true;
+                // Keep scanning so a combined fulltext + array/lambda query still reserves
+                // bounded-pool headroom.
+                is_heavy = true;
             }
             continue;
         }
         i += 1;
     }
-    false
+    QueryAdmissionClass {
+        lane: if is_heavy {
+            QueryLane::Heavy
+        } else {
+            QueryLane::Fast
+        },
+        reserve_pool_headroom: false,
+    }
+}
+
+/// Zero-allocation SQL classifier identifying heavy fulltext/payload scan queries that should
+/// execute in the bounded heavy lane so they can never head-of-line block fast queries.
+///
+/// Matches fulltext/payload scans (`SEARCH_TEXT`, `POSITIONCASEINSENSITIVE[UTF8]`,
+/// `ANY_ATTR_CONTAINS`, `ILIKE`, `SIMILAR_TO`) as well as array/lambda/range/regex-scan
+/// expressions (case-insensitive, outside single-quoted SQL string literals, with identifier
+/// boundaries). `TRAJECTORY` and `HYBRID SEARCH` remain on [`QueryLane::Fast`].
+pub fn is_heavy_fulltext_or_scan_query(sql: &str) -> bool {
+    classify_query_admission(sql).lane == QueryLane::Heavy
 }
 
 /// Classify a SQL statement into [`QueryLane::Heavy`] or [`QueryLane::Fast`].
 #[inline]
 pub fn classify_query_lane(sql: &str) -> QueryLane {
-    if is_heavy_fulltext_or_scan_query(sql) {
-        QueryLane::Heavy
-    } else {
-        QueryLane::Fast
-    }
+    classify_query_admission(sql).lane
 }
 
 /// Two-lane Mutex + Condvar per-shard concurrent query governor that bounds total simultaneous
@@ -293,7 +397,7 @@ impl Drop for QueryPermit<'_> {
             self.gov.fast_cvar.notify_one();
         }
         if guard.heavy_waiting > 0 && guard.heavy_active < self.gov.max_heavy {
-            self.gov.heavy_cvar.notify_one();
+            self.gov.heavy_cvar.notify_all();
         }
     }
 }
@@ -450,12 +554,28 @@ impl QueryConcurrencyGovernor {
     }
 
     #[inline]
-    fn can_acquire(&self, state: &GovernorState, lane: QueryLane) -> bool {
+    fn can_acquire(
+        &self,
+        state: &GovernorState,
+        lane: QueryLane,
+        class: WaitClass,
+        reserve_pool_headroom: bool,
+    ) -> bool {
         let total = state.fast_active + state.heavy_active;
         match lane {
             QueryLane::Fast => total < self.max_concurrent,
             QueryLane::Heavy => {
-                total < self.max_concurrent && state.heavy_active < self.max_heavy
+                if total >= self.max_concurrent || state.heavy_active >= self.max_heavy {
+                    return false;
+                }
+                if reserve_pool_headroom
+                    && let WaitClass::BoundedPool { pool, size } = class
+                    && size >= 2
+                    && state.pool_active[pool.index()] >= size - 1
+                {
+                    return false;
+                }
+                true
             }
         }
     }
@@ -539,9 +659,18 @@ impl QueryConcurrencyGovernor {
 
     /// Non-blocking permit acquisition on an explicit [`QueryLane`].
     pub fn try_acquire_lane(&self, lane: QueryLane) -> Option<QueryPermit<'_>> {
-        let pool = wait_class_pool(WAIT_CLASS.get());
+        self.try_acquire_lane_inner(lane, false)
+    }
+
+    fn try_acquire_lane_inner(
+        &self,
+        lane: QueryLane,
+        reserve_pool_headroom: bool,
+    ) -> Option<QueryPermit<'_>> {
+        let class = WAIT_CLASS.get();
+        let pool = wait_class_pool(class);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if self.can_acquire(&guard, lane) {
+        if self.can_acquire(&guard, lane, class, reserve_pool_headroom) {
             Some(self.record_acquired(&mut guard, lane, pool))
         } else {
             None
@@ -550,7 +679,8 @@ impl QueryConcurrencyGovernor {
 
     /// Non-blocking permit acquisition automatically classified from `sql`.
     pub fn try_acquire_for_sql(&self, sql: &str) -> Option<QueryPermit<'_>> {
-        self.try_acquire_lane(classify_query_lane(sql))
+        let adm = classify_query_admission(sql);
+        self.try_acquire_lane_inner(adm.lane, adm.reserve_pool_headroom)
     }
 
     /// Acquire an RAII permit on the fast lane, waiting up to `timeout` if saturated.
@@ -560,7 +690,25 @@ impl QueryConcurrencyGovernor {
 
     /// Acquire an RAII permit automatically classified from `sql`, waiting up to `timeout`.
     pub fn acquire_for_sql_timeout(&self, sql: &str, timeout: Duration) -> Option<QueryPermit<'_>> {
-        self.acquire_lane_timeout(classify_query_lane(sql), timeout)
+        let adm = classify_query_admission(sql);
+        self.acquire_lane_timeout_with_cancel_inner(adm.lane, adm.reserve_pool_headroom, timeout, None)
+    }
+
+    /// Acquire an RAII permit automatically classified from `sql`, waiting up to `timeout`
+    /// while honouring cooperative cancellation via `cancel`.
+    pub fn acquire_for_sql_timeout_with_cancel(
+        &self,
+        sql: &str,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<QueryPermit<'_>> {
+        let adm = classify_query_admission(sql);
+        self.acquire_lane_timeout_with_cancel_inner(
+            adm.lane,
+            adm.reserve_pool_headroom,
+            timeout,
+            cancel,
+        )
     }
 
     /// Acquire an RAII query permit on `lane`, waiting up to `timeout` on the lane's condvar if
@@ -581,6 +729,16 @@ impl QueryConcurrencyGovernor {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Option<QueryPermit<'_>> {
+        self.acquire_lane_timeout_with_cancel_inner(lane, false, timeout, cancel)
+    }
+
+    fn acquire_lane_timeout_with_cancel_inner(
+        &self,
+        lane: QueryLane,
+        reserve_pool_headroom: bool,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<QueryPermit<'_>> {
         let class = WAIT_CLASS.get();
         let pool = wait_class_pool(class);
         let cancelled = || cancel.is_some_and(|flag| flag.load(AtomicOrdering::Acquire));
@@ -588,7 +746,7 @@ impl QueryConcurrencyGovernor {
         if cancelled() {
             return None;
         }
-        if self.can_acquire(&guard, lane) {
+        if self.can_acquire(&guard, lane, class, reserve_pool_headroom) {
             return Some(self.record_acquired(&mut guard, lane, pool));
         }
         if timeout.is_zero() {
@@ -616,14 +774,14 @@ impl QueryConcurrencyGovernor {
                 &self.heavy_cvar
             }
         };
-        while !self.can_acquire(&guard, lane) && !cancelled() {
+        while !self.can_acquire(&guard, lane, class, reserve_pool_headroom) && !cancelled() {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            // PG CancelRequest changes an atomic flag, not the condvar. Only
-            // interruptible waiters need periodic wakeups. Keep one deadline
+            // PG CancelRequest / ClickHouse Client::Cancel changes an atomic flag, not the condvar.
+            // Only interruptible waiters need periodic wakeups. Keep one deadline
             // and a single waiting/rejected counter transition per request.
             let wait = if cancel.is_some() {
                 remaining.min(Duration::from_millis(25))
@@ -634,7 +792,7 @@ impl QueryConcurrencyGovernor {
                 .wait_timeout(guard, wait)
                 .unwrap_or_else(|p| p.into_inner());
             guard = next_guard;
-            if self.can_acquire(&guard, lane) {
+            if self.can_acquire(&guard, lane, class, reserve_pool_headroom) {
                 break;
             }
             if wait_res.timed_out() && Instant::now() >= deadline {
@@ -655,11 +813,11 @@ impl QueryConcurrencyGovernor {
         }
         if cancelled() {
             // Pass on a wakeup if a permit was released concurrently.
-            if self.can_acquire(&guard, lane) {
-                cvar.notify_one();
+            if guard.fast_active + guard.heavy_active < self.max_concurrent {
+                cvar.notify_all();
             }
             None
-        } else if self.can_acquire(&guard, lane) {
+        } else if self.can_acquire(&guard, lane, class, reserve_pool_headroom) {
             Some(self.record_acquired(&mut guard, lane, pool))
         } else {
             self.record_rejected(lane);
@@ -1461,5 +1619,160 @@ mod wait_class_tests {
         );
         set_http_worker_pool_size(0);
         assert_eq!(thread_wait_class(), WaitClass::Unclassified);
+    }
+
+    #[test]
+    fn heavy_array_lambda_queries_classify_heavy_and_leave_bounded_pool_headroom() {
+        for sql in [
+            "SELECT arraySum(arrayMap(x -> arraySum(range(100000)), range(10000)))",
+            "SELECT length(arrayFlatten(arrayMap(x -> range(100000), range(100000))))",
+            "SELECT arrayFilter(x -> x > 10, range(1000))",
+            "SELECT arrayFold((acc, x) -> acc + x, range(1000), 0)",
+            "SELECT arraySort(x -> -x, range(1000))",
+            "SELECT arrayZip(range(100), range(100))",
+            "SELECT arraySum(x -> x + 1, [1, 2, 3])",
+            "SELECT arrayExists(x -> x = 2, [1, 2, 3])",
+            "SELECT arrayCount(x -> x > 0, [1, 2, 3])",
+            "SELECT arrayAll(x -> x > 0, [1, 2, 3])",
+            "SELECT arrayFirst(x -> x > 0, [1, 2, 3])",
+            "SELECT arrayLast(x -> x > 0, [1, 2, 3])",
+            "SELECT arrayMin([1, 2, 3])",
+            "SELECT arrayMax([1, 2, 3])",
+            "SELECT arrayReduce('sum', [1, 2, 3])",
+            "SELECT arrayJoin([1, 2, 3])",
+            "SELECT range(1000)",
+            "SELECT customHigherOrder(x -> x + 1, col) FROM spans",
+            "SELECT countIf(match(concat(s, s), '(a|b)+z')) FROM p",
+            "SELECT countIf(regexp_like(s, '(a|b)+z')) FROM p",
+            "SELECT extractAll(s, '[0-9]+') FROM p",
+            "SELECT countMatches(s, '[0-9]+') FROM p",
+        ] {
+            let adm = classify_query_admission(sql);
+            assert_eq!(adm.lane, QueryLane::Heavy, "{sql}");
+            assert!(adm.reserve_pool_headroom, "must reserve headroom: {sql}");
+        }
+        // Fulltext/payload scan heavy queries stay on the heavy lane without consuming the
+        // extra array/lambda bounded-pool headroom reservation.
+        for scan_sql in [
+            "SELECT id FROM spans WHERE positionCaseInsensitive(output, 'tok_9042') > 0",
+            "SELECT id FROM spans WHERE SEARCH_TEXT('tok_9042')",
+            "SELECT id FROM spans WHERE output ILIKE '%tok%'",
+            "SELECT id FROM spans WHERE ANY_ATTR_CONTAINS('tok')",
+            "SELECT id FROM spans WHERE SIMILAR_TO 'tok'",
+        ] {
+            let adm = classify_query_admission(scan_sql);
+            assert_eq!(adm.lane, QueryLane::Heavy, "{scan_sql}");
+            assert!(
+                !adm.reserve_pool_headroom,
+                "fulltext/scan query must not trigger array/lambda headroom reservation: {scan_sql}"
+            );
+        }
+        // Combining a fulltext scan with an array/range expression must still reserve headroom.
+        let mixed_sql = "SELECT arraySum(range(1000)) FROM spans WHERE positionCaseInsensitive(output, 'tok') > 0";
+        let mixed_adm = classify_query_admission(mixed_sql);
+        assert_eq!(mixed_adm.lane, QueryLane::Heavy);
+        assert!(mixed_adm.reserve_pool_headroom);
+        // String literals, comments, JSON field extraction (`->'key'` / `->>'key'`), and plain
+        // filtered count(*) stay on the fast lane.
+        for fast_sql in [
+            "SELECT 'a -> b', 'range' FROM spans -- arraySum",
+            "SELECT count(*) FROM p WHERE grp = 3",
+            "SELECT attributes->'service.name' FROM spans",
+            "SELECT attributes->>'service.name' FROM spans WHERE attributes->'env' = 'prod'",
+            "SELECT COALESCE(attributes->'service.name', 'unknown') FROM spans",
+            "SELECT doc -> 'nested' -> 'value' FROM events",
+        ] {
+            let adm = classify_query_admission(fast_sql);
+            assert_eq!(adm.lane, QueryLane::Fast, "{fast_sql}");
+            assert!(!adm.reserve_pool_headroom, "{fast_sql}");
+        }
+        // A 4-worker HTTP pool must reserve at least 1 worker free of heavy array/lambda queries
+        // so /healthz, KILL QUERY, and fast SELECT 1 remain responsive.
+        let heavy_array_sql = "SELECT arraySum(arrayMap(x -> arraySum(range(100000)), range(10000)))";
+        let pci_sql = "SELECT id FROM spans WHERE positionCaseInsensitive(output, 'tok_9042') > 0";
+        let gov = QueryConcurrencyGovernor::with_lanes(16, 4);
+        set_http_worker_pool_size(4);
+        let p1 = gov.try_acquire_for_sql(heavy_array_sql).expect("1st heavy array");
+        let p2 = gov.try_acquire_for_sql(heavy_array_sql).expect("2nd heavy array");
+        let p3 = gov.try_acquire_for_sql(heavy_array_sql).expect("3rd heavy array");
+        assert!(
+            gov.try_acquire_for_sql(heavy_array_sql).is_none(),
+            "4th heavy array query on a 4-worker HTTP pool must not consume the last worker"
+        );
+        assert!(
+            gov.try_acquire_for_sql(mixed_sql).is_none(),
+            "mixed fulltext+array query on a 4-worker HTTP pool must also respect headroom"
+        );
+        // Fast lane (e.g. SELECT 1) can still acquire immediately.
+        let fast = gov.try_acquire_for_sql("SELECT 1").expect("fast lane stays available");
+        drop(fast);
+        drop((p1, p2, p3));
+        // Fulltext/scan queries can still use up to max_heavy (4) on a 4-worker HTTP pool.
+        let s1 = gov.try_acquire_for_sql(pci_sql).expect("1st scan");
+        let s2 = gov.try_acquire_for_sql(pci_sql).expect("2nd scan");
+        let s3 = gov.try_acquire_for_sql(pci_sql).expect("3rd scan");
+        let s4 = gov.try_acquire_for_sql(pci_sql).expect("4th scan");
+        assert!(
+            gov.try_acquire_for_sql(pci_sql).is_none(),
+            "5th scan query must still respect max_heavy=4"
+        );
+        drop((s1, s2, s3, s4));
+        set_http_worker_pool_size(0);
+    }
+
+    #[test]
+    fn bounded_pool_allows_n_minus_1_concurrent_heavy_queries() {
+        let heavy_array_sql = "SELECT arraySum(arrayMap(x -> x + 1, range(1000)))";
+        let pci_sql = "SELECT id FROM spans WHERE positionCaseInsensitive(output, 'tok_9042') > 0";
+        for pool_size in [2usize, 4, 8] {
+            let gov = Arc::new(QueryConcurrencyGovernor::with_lanes(16, 16));
+            let n = pool_size - 1;
+            let barrier = Arc::new(std::sync::Barrier::new(n));
+            let handles: Vec<_> = (0..n)
+                .map(|_| {
+                    let g = Arc::clone(&gov);
+                    let b = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        set_http_worker_pool_size(pool_size);
+                        let permit = g
+                            .acquire_for_sql_timeout(heavy_array_sql, Duration::from_secs(2))
+                            .expect("N-1 concurrent heavy array queries must succeed");
+                        b.wait();
+                        drop(permit);
+                        set_http_worker_pool_size(0);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let st = gov.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(st.pool_active, [0, 0]);
+            assert_eq!(st.pool_waiting, [0, 0]);
+            drop(st);
+
+            let scan_barrier = Arc::new(std::sync::Barrier::new(pool_size));
+            let scan_handles: Vec<_> = (0..pool_size)
+                .map(|_| {
+                    let g = Arc::clone(&gov);
+                    let b = Arc::clone(&scan_barrier);
+                    std::thread::spawn(move || {
+                        set_http_worker_pool_size(pool_size);
+                        let permit = g
+                            .acquire_for_sql_timeout(pci_sql, Duration::from_secs(2))
+                            .expect("fulltext/scan queries below max_heavy must all succeed");
+                        b.wait();
+                        drop(permit);
+                        set_http_worker_pool_size(0);
+                    })
+                })
+                .collect();
+            for h in scan_handles {
+                h.join().unwrap();
+            }
+            let st = gov.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(st.pool_active, [0, 0]);
+            assert_eq!(st.pool_waiting, [0, 0]);
+        }
     }
 }

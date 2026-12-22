@@ -390,8 +390,16 @@ Inspect and trigger tiering policies via HTTP:
 curl -sS https://trajectdb:4318/api/v1/admin/tiers \
   -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 
+# Inspect or update rule-based retention policy (supports per-trace `rules` such as flagged=true)
+curl -sS https://trajectdb:4318/api/v1/admin/retention/policy \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
+
 # Evaluate retention policy and execute tier transitions / TTL expiration
 curl -sS -X POST https://trajectdb:4318/api/v1/admin/retention \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
+
+# Register or inspect scheduled incremental Apache Iceberg v2 lakehouse refreshes
+curl -sS https://trajectdb:4318/api/v1/iceberg/schedules \
   -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 ```
 
@@ -493,6 +501,7 @@ Use the following baseline schedule for production NVMe and hybrid S3 clusters (
 | **Every 6 hours** | `0 */6 * * *` | `trajectdb compact --url ...` | Keep `.tseg` / `.ctseg` part counts bounded and reclaim `.tdv` deletions |
 | **Daily (02:00 UTC)** | `0 2 * * *` | `trajectdb backup` + `verify-backup` | Automated BLAKE3-verified snapshot; add a separate off-site copy and restore check (see [Backup, Restore & PITR](backup-restore-pitr.md)) |
 | **Daily (03:00 UTC)** | `0 3 * * *` | `POST /api/v1/admin/retention` | Evaluate Hot -> Warm -> Cold -> `.ttape` -> Expire tier transitions |
+| **Hourly (:45) or built-in `--iceberg-refresh-interval-secs`** | `45 * * * *` | `POST /api/v1/iceberg/schedules` | Incrementally append newly arrived spans as Apache Iceberg v2 snapshots |
 | **Weekly (Sun 04:00 UTC)** | `0 4 * * 0` | `trajectdb check-table` across all tables + `VACUUM` | Full part-by-part CRC32C audit and secondary index compaction |
 
 ### Example Kubernetes Maintenance CronJob

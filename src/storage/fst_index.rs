@@ -134,12 +134,17 @@ const MAX_WORD_LEN: usize = 64;
 
 // Zip-bomb & corrupt-file safety ceilings.
 pub const MAX_TIDX_FILE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
-static MAX_TIDX_FILE_BYTES_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+std::thread_local! {
+    /// Per-thread override for the `.tidx` reader/writer size cap (0 = use `MAX_TIDX_FILE_BYTES`).
+    /// Thread-local so parallel tests in the same process never interfere with one another.
+    static MAX_TIDX_FILE_BYTES_OVERRIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Active `.tidx` sidecar size cap shared by both readers and writers.
 #[inline]
 pub fn max_tidx_file_bytes() -> u64 {
-    let ov = MAX_TIDX_FILE_BYTES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    let ov = MAX_TIDX_FILE_BYTES_OVERRIDE.with(std::cell::Cell::get);
     if ov > 0 { ov } else { MAX_TIDX_FILE_BYTES }
 }
 
@@ -147,24 +152,31 @@ pub fn max_tidx_file_bytes() -> u64 {
 pub(crate) const TIDX_CAP_EXCEEDED_MARKER: &str = "tidx_size_cap_exceeded";
 
 /// Return `true` when `err` indicates a `.tidx` sidecar exceeded [`max_tidx_file_bytes`].
+/// Uses `Storage` / `Corruption` error classes (never `PayloadTooLarge`) so Multi-Raft apply
+/// halts rather than recording a node-local flush failure as a deterministic client error.
 pub(crate) fn is_tidx_cap_exceeded(err: &DbError) -> bool {
-    matches!(err, DbError::PayloadTooLarge(msg) if msg.contains(TIDX_CAP_EXCEEDED_MARKER))
+    matches!(
+        err,
+        DbError::Storage(msg) | DbError::Corruption(msg) if msg.contains(TIDX_CAP_EXCEEDED_MARKER)
+    )
 }
 
-/// RAII test helper that temporarily lowers the shared `.tidx` reader/writer size cap.
+/// RAII test helper that temporarily lowers the shared `.tidx` reader/writer size cap on the
+/// current thread.
 #[doc(hidden)]
 pub struct MaxTidxCapGuard(u64);
 
 impl Drop for MaxTidxCapGuard {
     fn drop(&mut self) {
-        MAX_TIDX_FILE_BYTES_OVERRIDE.store(self.0, std::sync::atomic::Ordering::SeqCst);
+        MAX_TIDX_FILE_BYTES_OVERRIDE.with(|c| c.set(self.0));
     }
 }
 
-/// Override the shared `.tidx` reader/writer cap for tests; restored automatically on drop.
+/// Override the shared `.tidx` reader/writer cap on the current thread for tests; restored
+/// automatically on drop.
 #[doc(hidden)]
 pub fn override_max_tidx_file_bytes_for_test(cap: u64) -> MaxTidxCapGuard {
-    let prev = MAX_TIDX_FILE_BYTES_OVERRIDE.swap(cap, std::sync::atomic::Ordering::SeqCst);
+    let prev = MAX_TIDX_FILE_BYTES_OVERRIDE.with(|c| c.replace(cap));
     MaxTidxCapGuard(prev)
 }
 const MAX_TERM_COUNT: u64 = 50_000_000;
@@ -1202,7 +1214,7 @@ pub fn seal_tidx_envelope(seg_id: u64, tix1_bytes: &[u8], key_ring: &KeyRing) ->
         .ok_or_else(|| DbError::Storage("TIXE envelope size overflow".into()))?;
     let cap = max_tidx_file_bytes();
     if (total_len as u64) > cap {
-        return Err(DbError::PayloadTooLarge(format!(
+        return Err(DbError::Storage(format!(
             "{TIDX_CAP_EXCEEDED_MARKER}: TIXE envelope size {total_len} exceeds safety cap {cap}"
         )));
     }
@@ -1374,7 +1386,7 @@ impl SegmentFstIndex {
         if let Some(kr) = key_ring {
             let sealed = seal_tidx_envelope(seg_id, &tix1_bytes, kr)?;
             if (sealed.len() as u64) > cap {
-                return Err(DbError::PayloadTooLarge(format!(
+                return Err(DbError::Storage(format!(
                     "{TIDX_CAP_EXCEEDED_MARKER}: .tidx envelope size {} exceeds max allowed size {cap}",
                     sealed.len()
                 )));
@@ -1383,7 +1395,7 @@ impl SegmentFstIndex {
             Self::from_decrypted_tix1(tix1_bytes, None, true)
         } else {
             if (tix1_bytes.len() as u64) > cap {
-                return Err(DbError::PayloadTooLarge(format!(
+                return Err(DbError::Storage(format!(
                     "{TIDX_CAP_EXCEEDED_MARKER}: .tidx size {} exceeds max allowed size {cap}",
                     tix1_bytes.len()
                 )));

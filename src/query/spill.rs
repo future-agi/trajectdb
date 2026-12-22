@@ -967,6 +967,7 @@ pub enum SpillGroupKey {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     FloatBits(u64),
     Str(String),
 }
@@ -980,6 +981,10 @@ impl SpillGroupKey {
             Self::Int(i) => {
                 out.push(3);
                 out.extend_from_slice(&i.to_le_bytes());
+            }
+            Self::UInt(u) => {
+                out.push(6);
+                out.extend_from_slice(&u.to_le_bytes());
             }
             Self::FloatBits(b) => {
                 out.push(4);
@@ -1033,6 +1038,14 @@ impl SpillGroupKey {
                     .map_err(|e| DbError::Corruption(e.to_string()))?;
                 *pos = end;
                 Ok(Self::Str(s))
+            }
+            6 => {
+                if *pos + 8 > buf.len() {
+                    return Err(DbError::Corruption("truncated SpillGroupKey::UInt".into()));
+                }
+                let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                *pos += 8;
+                Ok(Self::UInt(v))
             }
             _ => Err(DbError::Corruption(format!("invalid SpillGroupKey tag {tag}"))),
         }
@@ -1149,7 +1162,7 @@ impl SpillAcc {
                         None => *a = Some(bv),
                         Some(av) => {
                             if matches!(av, JsonValue::Null)
-                                || cmp_json_total(&bv, av) == Ordering::Greater
+                                || cmp_json_total(&bv, av) != Ordering::Less
                             {
                                 *av = bv;
                             }
@@ -1526,6 +1539,7 @@ fn hash_spill_key(key: &[SpillGroupKey]) -> u64 {
             SpillGroupKey::Null => h = (h ^ 0xA1).wrapping_mul(0x100_0000_01b3),
             SpillGroupKey::Bool(b) => h = (h ^ (*b as u64 + 1)).wrapping_mul(0x100_0000_01b3),
             SpillGroupKey::Int(i) => h = (h ^ (*i as u64)).wrapping_mul(0x100_0000_01b3),
+            SpillGroupKey::UInt(u) => h = (h ^ *u ^ 0x5555_5555_5555_5555).wrapping_mul(0x100_0000_01b3),
             SpillGroupKey::FloatBits(f) => h = (h ^ *f).wrapping_mul(0x100_0000_01b3),
             SpillGroupKey::Str(s) => {
                 for &b in s.as_bytes() {

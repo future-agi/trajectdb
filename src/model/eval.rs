@@ -61,9 +61,20 @@ impl ScoreSource {
     }
 
     /// Loose parser for replicated-log apply and storage replay so committed entries decode
-    /// without failing.
+    /// without failing. Below `LEVEL_EXTENDED_SCORE_SOURCES` during replicated apply, maps the
+    /// extended labels (`PROGRAMMATIC`, `RLVR`, `API`) to `HEURISTIC` so mixed-version replicas
+    /// produce identical state.
     pub fn from_str_loose(s: &str) -> Self {
-        Self::from_str_strict(s).unwrap_or(ScoreSource::Heuristic)
+        let parsed = Self::from_str_strict(s).unwrap_or(ScoreSource::Heuristic);
+        #[cfg(feature = "full")]
+        if parsed.uses_extended_source_code()
+            && crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_EXTENDED_SCORE_SOURCES,
+            )
+        {
+            return ScoreSource::Heuristic;
+        }
+        parsed
     }
 
     pub fn from_u8(v: u8) -> Self {
@@ -416,6 +427,17 @@ impl EvalScore {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        Self::from_json_with_mode(v, false)
+    }
+
+    /// Strict external-ingress parser: rejects unsupported `source` values explicitly outside
+    /// replicated apply instead of silently mapping them to `HEURISTIC`. Inside replicated apply,
+    /// delegates to loose parsing gated by `LEVEL_EXTENDED_SCORE_SOURCES`.
+    pub fn from_json_strict(v: &JsonValue) -> Result<Self> {
+        Self::from_json_with_mode(v, true)
+    }
+
+    fn from_json_with_mode(v: &JsonValue, strict_external: bool) -> Result<Self> {
         let non_empty_str = |keys: &[&str]| -> Option<&str> {
             keys.iter()
                 .filter_map(|k| v.get(k).and_then(|x| x.as_str()).map(str::trim))
@@ -470,7 +492,9 @@ impl EvalScore {
         let now = now_unix_nanos();
 
         let annotator = non_empty_str(&["annotator_id", "annotator"]);
-        let loose_source = {
+        let loose_source = if !strict_external {
+            true
+        } else {
             #[cfg(feature = "full")]
             {
                 crate::engine::in_replicated_apply()

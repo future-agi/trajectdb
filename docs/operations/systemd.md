@@ -31,6 +31,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 Restart=on-failure
+TimeoutStopSec=120
 
 [Install]
 WantedBy=multi-user.target
@@ -41,3 +42,7 @@ WantedBy=multi-user.target
 Verify the unit with `systemd-analyze verify`, reload the service manager and start it under supervision. Check the journal, effective `LimitNOFILE`, certificate identity and an authenticated query. Confirm service ownership of newly written state and a clean restart before enabling automatic startup.
 
 For [upgrades](upgrades.md), drain clients and stop the service before replacing the binary. Preserve the previous version, unit file and verified backup. Check startup logs and repeat the same query after restart.
+
+## Graceful shutdown bound {#shutdown}
+
+On `SIGTERM`, `trajectdb serve` drains active listeners for `--drain-secs` (default `5` seconds), then triggers cooperative shutdown cancellation for any still-running long statements (`COPY FROM`, `OPTIMIZE TABLE`, and scans) so they roll back uncommitted work cleanly, return a definitive error (`57P01` over PGwire, HTTP `503` with `reason = "server_shutdown"` over HTTP) to clients, and release locks before the final memtable/WAL/object-store flush. Setting `TimeoutStopSec=120` in the unit file covers `--drain-secs`, cooperative cancellation, and final flush I/O so `systemctl stop` exits cleanly and logs `shutdown complete.`.

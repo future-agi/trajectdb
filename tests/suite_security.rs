@@ -11,6 +11,8 @@ mod audit_local;
 mod audit_recovery;
 #[path = "audit_upgrade.rs"]
 mod audit_upgrade;
+#[path = "clickhouse_http_readonly_enforcement.rs"]
+mod clickhouse_http_readonly_enforcement;
 #[path = "e2e_gdpr_vacuum_purge_visibility.rs"]
 mod e2e_gdpr_vacuum_purge_visibility;
 #[cfg(feature = "full")]

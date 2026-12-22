@@ -313,6 +313,7 @@ pub enum Statement {
         table: String,
         columns: Vec<String>,
         values: Vec<Vec<Expr>>,
+        branch: Option<String>,
     },
     UpdateTable {
         database: Option<String>,
@@ -858,6 +859,8 @@ pub struct SelectStmt {
     pub from_column_aliases: Vec<String>,
     /// Optional Apache Iceberg v2 time-travel selector (`AS OF SNAPSHOT`, `AS OF VERSION`, `AS OF TIMESTAMP`).
     pub time_travel: Option<IcebergReadTarget>,
+    /// Optional TrajectDB CoW data branch selector (`FROM spans BRANCH '<name>'` / `AS OF BRANCH '<name>'`).
+    pub branch: Option<String>,
     pub joins: Vec<JoinClause>,
     pub array_joins: Vec<ArrayJoinClause>,
     pub sample: Option<f64>,
@@ -979,7 +982,13 @@ impl Literal {
         if let Ok(i) = text.parse::<i64>() {
             return Some(Self::Int(i));
         }
-        if let Ok(u) = text.parse::<u64>() {
+        #[cfg(feature = "full")]
+        let allow_uint = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
+        );
+        #[cfg(not(feature = "full"))]
+        let allow_uint = true;
+        if allow_uint && let Ok(u) = text.parse::<u64>() {
             return Some(Self::UInt(u));
         }
         let f = text.parse::<f64>().ok()?;

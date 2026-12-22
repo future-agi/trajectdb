@@ -650,7 +650,13 @@ impl<'a> Parser<'a> {
             if let Ok(i) = s.parse::<i64>() {
                 return Ok(JsonValue::Int(i));
             }
-            if let Ok(u) = s.parse::<u64>() {
+            #[cfg(feature = "full")]
+            let allow_uint = !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
+            );
+            #[cfg(not(feature = "full"))]
+            let allow_uint = true;
+            if allow_uint && let Ok(u) = s.parse::<u64>() {
                 return Ok(JsonValue::from_u64(u));
             }
         }

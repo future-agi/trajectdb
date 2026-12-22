@@ -133,7 +133,10 @@ fn classify_sketch_input_error(
     let allow_partial = allow_partial && !in_replicated_apply;
     let full_volume = matches!(&err, DbError::Io(io) if crate::error::is_storage_full_io(io));
     match err {
-        DbError::QueryExec(_) | DbError::Timeout(_) | DbError::ResourceExhausted(_) => Err(err),
+        DbError::QueryExec(_)
+        | DbError::QueryCancelled(_)
+        | DbError::Timeout(_)
+        | DbError::ResourceExhausted(_) => Err(err),
         DbError::NotFound(_) if in_replicated_apply => Ok(SkipReason::Absent),
         DbError::NotFound(_) => {
             if allow_partial {
@@ -318,7 +321,10 @@ enum InputFailure {
 /// failure never makes this replica apply a result that differs from the others.
 fn input_failure(e: &DbError, replicated_apply: bool) -> InputFailure {
     match e {
-        DbError::QueryExec(_) | DbError::Timeout(_) | DbError::ResourceExhausted(_) => {
+        DbError::QueryExec(_)
+        | DbError::QueryCancelled(_)
+        | DbError::Timeout(_)
+        | DbError::ResourceExhausted(_) => {
             InputFailure::Cancel
         }
         DbError::NotFound(_) if replicated_apply => InputFailure::Skip,

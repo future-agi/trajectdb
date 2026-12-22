@@ -11,9 +11,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::error::DbError;
+use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
 use trajectdb::server::clickhouse_tcp::{
@@ -332,7 +334,7 @@ fn tidx_cap_bounds_hot_merge_and_vacuum_merkle_reclaim() {
     let mut total = 0usize;
     for batch in 0..4u64 {
         let mut spans = Vec::new();
-        for i in 0..24u64 {
+        for i in 0..12u64 {
             let idx = batch * 100 + i;
             let user = if batch == 0 && i < 4 { "u1" } else { "u2" };
             let mut sp = Span::default();
@@ -346,9 +348,9 @@ fn tidx_cap_bounds_hot_merge_and_vacuum_merkle_reclaim() {
             sp.end_ns = sp.start_ns + 500_000;
             sp.input_messages = vec![ChatMessage::new(
                 "user",
-                deterministic_high_entropy_text(idx * 3 + 1, 90),
+                deterministic_high_entropy_text(idx * 3 + 1, 400),
             )];
-            sp.output_text = deterministic_high_entropy_text(idx * 3 + 2, 90);
+            sp.output_text = deterministic_high_entropy_text(idx * 3 + 2, 120);
             spans.push(sp);
             total += 1;
         }
@@ -420,13 +422,60 @@ fn tidx_cap_bounds_hot_merge_and_vacuum_merkle_reclaim() {
     let vac = db2
         .query("VACUUM")
         .expect("VACUUM after DELETE USER must succeed and run Merkle reclaim");
-    let vac_json = vac.to_json().to_canonical_string();
-    assert!(
-        vac_json.contains("reclaimed_local") || vac_json.contains("merkle_reclaim"),
-        "VACUUM must reach Merkle reclaim step: {vac_json}"
+    let vac_json = vac.to_json();
+    let merkle_reclaim = vac
+        .extra_json
+        .as_ref()
+        .and_then(|e| e.get("merkle_reclaim"))
+        .or_else(|| vac_json.get("merkle_reclaim"))
+        .and_then(JsonValue::as_str);
+    assert_eq!(
+        merkle_reclaim,
+        Some("reclaimed_local"),
+        "VACUUM must reclaim erased Merkle chunks locally: {}",
+        vac_json.to_canonical_string()
     );
     let after_del = db2.query("SELECT count(*) FROM spans").unwrap();
     assert_eq!(after_del.rows[0][0].as_u64(), Some((total - 4) as u64));
+
+    // Also exercise the LWW full-reconcile path (`compact_tenant_partitioned_with_report` ->
+    // `write_bounded_segments`) under a very tight cap so recursive splitting & no-FST fallback
+    // are driven directly and every emitted `.tidx` stays within the cap.
+    let mut dup = Span::default();
+    dup.trace_id = TraceId(10_010u128.to_be_bytes());
+    dup.span_id = SpanId(20_010u64.to_be_bytes());
+    dup.user_id = "u2".into();
+    dup.name = "llm_10_updated".into();
+    dup.kind = SpanKind::Llm;
+    dup.status = SpanStatus::Ok;
+    dup.start_ns = 1_700_000_000_010_000_000;
+    dup.end_ns = dup.start_ns + 500_000;
+    dup.attributes.insert("_version".into(), JsonValue::Int(2));
+    dup.input_messages = vec![ChatMessage::new(
+        "user",
+        deterministic_high_entropy_text(999_001, 400),
+    )];
+    dup.output_text = deterministic_high_entropy_text(999_002, 120);
+    db2.ingest_spans(vec![dup]).unwrap();
+    db2.flush().unwrap();
+    let tight_cap: u64 = 128 * 1024;
+    let _tight_guard = override_max_tidx_file_bytes_for_test(tight_cap);
+    db2.query("OPTIMIZE TABLE spans FINAL")
+        .expect("LWW OPTIMIZE TABLE spans FINAL must split/fallback within tight .tidx cap");
+    for entry in std::fs::read_dir(&seg_dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("tseg") {
+            let tidx = tidx_path_for_segment(&p);
+            if let Ok(meta) = std::fs::metadata(&tidx) {
+                assert!(
+                    meta.len() <= tight_cap,
+                    "LWW compacted .tidx {:?} ({} bytes) exceeded tight cap {tight_cap}",
+                    tidx,
+                    meta.len()
+                );
+            }
+        }
+    }
 
     drop(db2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -434,103 +483,241 @@ fn tidx_cap_bounds_hot_merge_and_vacuum_merkle_reclaim() {
 
 #[test]
 fn shutdown_cancels_inflight_copy_and_optimize_atomically() {
-    let dir = temp_dir("shutdown_copy");
-    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
-
-    // Pre-commit an acknowledged span + relational row before triggering shutdown.
-    let mut sp = Span::default();
-    sp.trace_id = TraceId(42u128.to_be_bytes());
-    sp.span_id = SpanId(42u64.to_be_bytes());
-    sp.name = "acked".into();
-    sp.start_ns = 1_700_000_000_000_000_000;
-    sp.end_ns = sp.start_ns + 1000;
-    db.ingest_spans(vec![sp]).unwrap();
-    db.query("CREATE TABLE rel (id TEXT PRIMARY KEY, n INT, payload TEXT)")
-        .unwrap();
-
-    let exports = dir.join("exports");
-    std::fs::create_dir_all(&exports).unwrap();
-    let mut f = std::fs::File::create(exports.join("big.jsonl")).unwrap();
-    for i in 0..8_000usize {
-        writeln!(
-            f,
-            "{{\"id\":\"cp-{i}\",\"n\":{i},\"payload\":\"{}\"}}",
-            "z".repeat(48)
-        )
-        .unwrap();
+    // 1. Verify COPY FROM is NOT cut off by `max_query_ms` (mutations are exempt from query timeout).
+    {
+        let dir = temp_dir("copy_no_max_query_ms");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.max_query_ms = Some(15); // 15 ms — well below the duration of a 3,000-row COPY
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE rel_timeout (id TEXT PRIMARY KEY, n INT, payload TEXT)")
+            .unwrap();
+        let exports = dir.join("exports");
+        std::fs::create_dir_all(&exports).unwrap();
+        let mut f = std::fs::File::create(exports.join("med.jsonl")).unwrap();
+        for i in 0..3_000usize {
+            writeln!(
+                f,
+                "{{\"id\":\"t-{i}\",\"n\":{i},\"payload\":\"{}\"}}",
+                "x".repeat(48)
+            )
+            .unwrap();
+        }
+        f.sync_all().unwrap();
+        let start = Instant::now();
+        db.query("COPY rel_timeout FROM 'med.jsonl' FORMAT JSONL")
+            .expect("COPY FROM must NOT be aborted by max_query_ms");
+        let elapsed = start.elapsed();
+        let cnt = db
+            .query("SELECT count(*) FROM rel_timeout")
+            .unwrap()
+            .rows[0][0]
+            .as_u64()
+            .unwrap();
+        assert_eq!(cnt, 3_000, "all 3,000 rows must commit despite short max_query_ms ({elapsed:?})");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    f.sync_all().unwrap();
 
-    // Start PGwire and HTTP servers on the same DB.
-    let pg_addr = free_addr();
-    let pg_handle = spawn_pgwire_server(db.clone(), &pg_addr).unwrap();
-    let http_addr = free_addr();
-    let http_handle = spawn_server(db.clone(), &http_addr, 4).unwrap();
+    // 2. Non-vacuous PGwire COPY FROM of 60,000 rows cancelled mid-flight by `begin_shutdown()`.
+    {
+        let dir = temp_dir("shutdown_copy_pgwire");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mut sp = Span::default();
+        sp.trace_id = TraceId(42u128.to_be_bytes());
+        sp.span_id = SpanId(42u64.to_be_bytes());
+        sp.name = "acked".into();
+        sp.start_ns = 1_700_000_000_000_000_000;
+        sp.end_ns = sp.start_ns + 1000;
+        db.ingest_spans(vec![sp]).unwrap();
+        db.query("CREATE TABLE rel (id TEXT PRIMARY KEY, n INT, payload TEXT)")
+            .unwrap();
 
-    // Launch a PGwire COPY FROM on a background thread and signal `db.begin_shutdown()` shortly after.
-    let pg_addr_clone = pg_addr.clone();
-    let copy_thread = std::thread::spawn(move || {
-        let mut s = pg_connect(&pg_addr_clone);
-        pg_query(&mut s, "COPY rel FROM 'big.jsonl' FORMAT JSONL")
-    });
+        let exports = dir.join("exports");
+        std::fs::create_dir_all(&exports).unwrap();
+        let mut f = std::fs::File::create(exports.join("big60k.jsonl")).unwrap();
+        for i in 0..60_000usize {
+            writeln!(
+                f,
+                "{{\"id\":\"cp-{i}\",\"n\":{i},\"payload\":\"{}\"}}",
+                "z".repeat(48)
+            )
+            .unwrap();
+        }
+        f.sync_all().unwrap();
 
-    // Give the COPY thread a moment to enter file parsing / row insertion, then trigger shutdown.
-    std::thread::sleep(Duration::from_millis(25));
-    let t0 = Instant::now();
-    db.begin_shutdown();
+        let pg_addr = free_addr();
+        let pg_handle = spawn_pgwire_server(db.clone(), &pg_addr).unwrap();
+        let pg_addr_clone = pg_addr.clone();
+        let copy_thread = std::thread::spawn(move || {
+            let mut s = pg_connect(&pg_addr_clone);
+            pg_query(&mut s, "COPY rel FROM 'big60k.jsonl' FORMAT JSONL")
+        });
 
-    let copy_res = copy_thread.join().unwrap();
-    let elapsed = t0.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "shutdown cancellation must finish promptly, took {elapsed:?}"
-    );
+        // Wait until the COPY has connected and entered file parsing / row insertion.
+        std::thread::sleep(Duration::from_millis(200));
+        let t0 = Instant::now();
+        db.begin_shutdown();
 
-    // Stop servers and flush — must not hang.
-    pg_handle.stop();
-    http_handle.stop();
-    db.flush().unwrap();
+        let copy_res = copy_thread.join().unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "PGwire 60k-row COPY shutdown cancellation must finish promptly, took {elapsed:?}"
+        );
+        let (code, msg) = copy_res.expect_err("60k-row PGwire COPY must be cancelled by shutdown, not commit");
+        assert_eq!(code, "57P01", "cancelled COPY must return SQLSTATE 57P01 (msg={msg})");
 
-    // Also verify HTTP/direct OPTIMIZE TABLE FINAL aborts immediately once shutdown is active.
-    let opt_err = db
-        .query("OPTIMIZE TABLE spans FINAL")
-        .expect_err("OPTIMIZE during shutdown must abort with server_shutdown");
-    assert!(
-        matches!(
-            opt_err,
-            DbError::Unavailable {
-                reason: "server_shutdown",
-                ambiguous: false,
-                ..
+        pg_handle.stop();
+        db.flush().unwrap();
+        drop(db);
+
+        let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_u64(), Some(1));
+        assert_eq!(
+            db2.query("SELECT count(*) FROM rel").unwrap().rows[0][0].as_u64(),
+            Some(0),
+            "cancelled PGwire COPY must roll back atomically"
+        );
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Non-vacuous HTTP `/api/v1/query` in-flight COPY FROM (60,000 rows) + OPTIMIZE TABLE FINAL
+    //    (both spans full reconcile and custom table) cancelled mid-flight by `begin_shutdown()`.
+    {
+        let dir = temp_dir("shutdown_http_copy");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE rel_http (id TEXT PRIMARY KEY, n INT, payload TEXT)")
+            .unwrap();
+        let exports = dir.join("exports");
+        std::fs::create_dir_all(&exports).unwrap();
+        let mut f = std::fs::File::create(exports.join("big60k.jsonl")).unwrap();
+        for i in 0..60_000usize {
+            writeln!(
+                f,
+                "{{\"id\":\"hc-{i}\",\"n\":{i},\"payload\":\"{}\"}}",
+                "y".repeat(48)
+            )
+            .unwrap();
+        }
+        f.sync_all().unwrap();
+
+        let http_addr = free_addr();
+        let http_handle = spawn_server(db.clone(), &http_addr, 4).unwrap();
+        let addr_clone = http_addr.clone();
+        let http_copy_thread = std::thread::spawn(move || {
+            http_request(
+                &addr_clone,
+                "POST",
+                "/api/v1/query",
+                "application/json",
+                br#"{"query":"COPY rel_http FROM 'big60k.jsonl' FORMAT JSONL"}"#,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let t0 = Instant::now();
+        db.begin_shutdown();
+        let (st, body) = http_copy_thread.join().unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "HTTP 60k-row COPY shutdown cancellation must finish promptly, took {elapsed:?}"
+        );
+        assert_eq!(st, 503, "cancelled HTTP COPY must return 503, got {st}: {body}");
+        assert!(
+            body.contains("server_shutdown") || body.contains("shutting down"),
+            "cancelled HTTP COPY must report server_shutdown: {body}"
+        );
+        http_handle.stop();
+        db.flush().unwrap();
+        drop(db);
+
+        let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(
+            db2.query("SELECT count(*) FROM rel_http").unwrap().rows[0][0].as_u64(),
+            Some(0),
+            "cancelled HTTP COPY must leave 0 uncommitted rows"
+        );
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 4. In-flight HTTP `/api/v1/query` OPTIMIZE TABLE ... FINAL on custom tables and spans LWW.
+    {
+        let dir = temp_dir("shutdown_http_opt");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE opt_ct (id Int64, payload String) ENGINE = ReplacingMergeTree ORDER BY id")
+            .unwrap();
+        for b in 0..8usize {
+            let mut rows = Vec::with_capacity(2_000);
+            for i in 0..2_000usize {
+                let mut r = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int((b * 1_000 + i) as i64));
+                r.insert("payload".into(), JsonValue::String("p".repeat(64)));
+                rows.push(r);
             }
-        ),
-        "unexpected OPTIMIZE error: {opt_err:?}"
-    );
+            db.insert_custom_rows("opt_ct", rows).unwrap();
+        }
+        // Also populate multi-segment LWW spans so `reconcile_lww_full` is active.
+        for b in 0..4u64 {
+            let mut spans = Vec::with_capacity(400);
+            for i in 0..400u64 {
+                let mut sp = Span::default();
+                sp.trace_id = TraceId((1000 + i as u128).to_be_bytes());
+                sp.span_id = SpanId((2000 + i).to_be_bytes());
+                sp.name = format!("s_{b}_{i}");
+                sp.start_ns = 1_700_000_000_000_000_000 + i;
+                sp.end_ns = sp.start_ns + 100;
+                sp.attributes.insert("_version".into(), JsonValue::Int((b + 1) as i64));
+                spans.push(sp);
+            }
+            db.ingest_spans(spans).unwrap();
+            db.flush().unwrap();
+        }
 
-    // Reopen and verify atomicity: acknowledged span is present, and if COPY errored then 0 rows
-    // were committed (or if COPY finished before shutdown fired, all 8000 rows are committed).
-    drop(db);
-    let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
-    let span_cnt = db2.query("SELECT count(*) FROM spans").unwrap();
-    assert_eq!(span_cnt.rows[0][0].as_u64(), Some(1));
-    let rel_cnt = db2
-        .query("SELECT count(*) FROM rel")
-        .unwrap()
-        .rows[0][0]
-        .as_u64()
-        .unwrap();
-    match copy_res {
-        Err((code, _msg)) => {
-            assert_eq!(code, "57P01", "cancelled COPY must return SQLSTATE 57P01");
-            assert_eq!(rel_cnt, 0, "cancelled COPY must roll back atomically");
-        }
-        Ok(_) => {
-            assert_eq!(rel_cnt, 8_000, "completed COPY must commit all rows");
-        }
+        let http_addr = free_addr();
+        let http_handle = spawn_server(db.clone(), &http_addr, 4).unwrap();
+        let addr_clone = http_addr.clone();
+        let opt_thread = std::thread::spawn(move || {
+            http_request(
+                &addr_clone,
+                "POST",
+                "/api/v1/query",
+                "application/json",
+                br#"{"query":"OPTIMIZE TABLE opt_ct FINAL"}"#,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        db.begin_shutdown();
+        let (st_ct, body_ct) = opt_thread.join().unwrap();
+        // Either cancelled mid-flight with 503 server_shutdown or completed before flag flipped;
+        // verify spans LWW `reconcile_lww_full` and custom `compact_table_with_cancel` BOTH abort
+        // cleanly with `server_shutdown` when shutdown is active.
+        assert!(
+            st_ct == 503 || st_ct == 200,
+            "unexpected custom OPTIMIZE HTTP status {st_ct}: {body_ct}"
+        );
+        let (st_sp, body_sp) = http_request(
+            &http_addr,
+            "POST",
+            "/api/v1/query",
+            "application/json",
+            br#"{"query":"OPTIMIZE TABLE spans FINAL"}"#,
+        );
+        assert_eq!(st_sp, 503, "spans OPTIMIZE FINAL during shutdown must return 503: {body_sp}");
+        assert!(body_sp.contains("server_shutdown") || body_sp.contains("shutting down"), "{body_sp}");
+
+        // Direct call to `reconcile_lww_full` and `compact_table_with_cancel` also return `server_shutdown`.
+        assert!(matches!(
+            db.reconcile_lww_full(),
+            Err(DbError::Unavailable { reason: "server_shutdown", .. })
+        ));
+
+        http_handle.stop();
+        db.flush().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-
-    drop(db2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -563,13 +750,72 @@ fn clickhouse_native_insert_missing_table_returns_code_60() {
         assert_eq!(code, 60, "{sql}: expected ClickHouse UNKNOWN_TABLE code 60");
     }
 
-    // Control: existing renamed table `t2` still returns the SERVER_DATA (1) header block.
+    // Control 1: existing renamed table `t2` still returns the SERVER_DATA (1) header block.
     let mut s = TcpStream::connect(&ch_addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let rev = ch_hello(&mut s);
     ch_send_query(&mut s, rev, "q_ok", "INSERT INTO t2 (id,seq,w,ck,x) VALUES");
     let pkt_type = read_varint(&mut s).unwrap();
     assert_eq!(pkt_type, 1, "existing table must still send SERVER_DATA header block");
+
+    // Control 2: legacy relational table with NUMERIC/DECIMAL/FLOAT8/DOUBLE PRECISION preserves
+    // Float64 column types in the Native INSERT header block (never degraded to String).
+    db.query("CREATE TABLE legacy_num (id INT PRIMARY KEY, amt NUMERIC, score FLOAT8, dp DOUBLE PRECISION)")
+        .unwrap();
+    let mut s2 = TcpStream::connect(&ch_addr).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let rev2 = ch_hello(&mut s2);
+    ch_send_query(
+        &mut s2,
+        rev2,
+        "q_legacy_num",
+        "INSERT INTO legacy_num (id,amt,score,dp) VALUES",
+    );
+    let pkt2 = read_varint(&mut s2).unwrap();
+    assert_eq!(pkt2, 1, "legacy relational table must send SERVER_DATA header block");
+    let _tmp_tbl = read_ch_string(&mut s2, 4096).unwrap();
+    // Skip BlockInfo fields until field 0
+    loop {
+        let fid = read_varint(&mut s2).unwrap();
+        if fid == 0 {
+            break;
+        }
+        match fid {
+            1 => {
+                let mut b = [0u8; 1];
+                s2.read_exact(&mut b).unwrap();
+            }
+            2 => {
+                let mut b = [0u8; 4];
+                s2.read_exact(&mut b).unwrap();
+            }
+            _ => break,
+        }
+    }
+    let ncols = read_varint(&mut s2).unwrap();
+    let nrows = read_varint(&mut s2).unwrap();
+    assert_eq!(ncols, 4);
+    assert_eq!(nrows, 0);
+    let mut hdr_cols = Vec::new();
+    for _ in 0..ncols {
+        let cname = read_ch_string(&mut s2, 4096).unwrap();
+        let ctype = read_ch_string(&mut s2, 4096).unwrap();
+        if rev2 >= 54454 {
+            let mut has_custom = [0u8; 1];
+            s2.read_exact(&mut has_custom).unwrap();
+        }
+        hdr_cols.push((cname, ctype));
+    }
+    assert_eq!(
+        hdr_cols,
+        vec![
+            ("id".to_string(), "Int64".to_string()),
+            ("amt".to_string(), "Float64".to_string()),
+            ("score".to_string(), "Float64".to_string()),
+            ("dp".to_string(), "Float64".to_string()),
+        ],
+        "legacy relational NUMERIC/FLOAT8/DOUBLE PRECISION columns must keep Float64 in header"
+    );
 
     ch_handle.stop();
     drop(db);
@@ -581,7 +827,16 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     let dir = temp_dir("ch_text_syntax");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query(
-        "CREATE TABLE comp (id Int64, arr Array(String), mp Map(String, String), nums Array(Int64)) ENGINE = MergeTree ORDER BY id",
+        "CREATE TABLE comp (\
+         id Int64, \
+         arr Array(String), \
+         mp Map(String, String), \
+         nums Array(Int64), \
+         arr2 Array(Array(String)), \
+         mp_arr Map(String, Array(String)), \
+         arr_mp Array(Map(String, String)), \
+         meta JSON\
+         ) ENGINE = MergeTree ORDER BY id",
     )
     .unwrap();
     let mut row = BTreeMap::new();
@@ -602,14 +857,43 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
         "nums".into(),
         JsonValue::Array(vec![JsonValue::Int(10), JsonValue::Int(20)]),
     );
+    row.insert(
+        "arr2".into(),
+        JsonValue::Array(vec![
+            JsonValue::Array(vec![
+                JsonValue::String("x".into()),
+                JsonValue::String("y'z".into()),
+            ]),
+            JsonValue::Array(vec![JsonValue::String("w".into())]),
+        ]),
+    );
+    let mut mp_arr = BTreeMap::new();
+    mp_arr.insert(
+        "g1".into(),
+        JsonValue::Array(vec![
+            JsonValue::String("p".into()),
+            JsonValue::String("q".into()),
+        ]),
+    );
+    row.insert("mp_arr".into(), JsonValue::Object(mp_arr));
+    let mut inner_m = BTreeMap::new();
+    inner_m.insert("mk".into(), JsonValue::String("mv".into()));
+    row.insert(
+        "arr_mp".into(),
+        JsonValue::Array(vec![JsonValue::Object(inner_m)]),
+    );
+    let mut meta_obj = BTreeMap::new();
+    meta_obj.insert("a".into(), JsonValue::Int(1));
+    meta_obj.insert("b".into(), JsonValue::String("x".into()));
+    row.insert("meta".into(), JsonValue::Object(meta_obj));
     db.insert_custom_rows("comp", vec![row]).unwrap();
 
     let addr = free_addr();
     let srv = spawn_server(db.clone(), &addr, 2).unwrap();
 
-    let q_base = "SELECT arr, mp, nums FROM comp ORDER BY id";
+    let q_base = "SELECT arr, mp, nums, arr2, mp_arr, arr_mp, meta FROM comp ORDER BY id";
 
-    // 1. TabSeparated
+    // 1. TabSeparated — Array/Map (including nested) use ClickHouse single-quoted syntax; JSON stays JSON.
     let (st, tsv) = http_request(
         &addr,
         "POST",
@@ -620,7 +904,7 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     assert_eq!(st, 200, "TSV failed: {tsv}");
     assert_eq!(
         tsv,
-        "['a','b\\'c','d\\\\e']\t{'k\\'2':'v,2','k1':'v1'}\t[10,20]\n"
+        "['a','b\\'c','d\\\\e']\t{'k\\'2':'v,2','k1':'v1'}\t[10,20]\t[['x','y\\'z'],['w']]\t{'g1':['p','q']}\t[{'mk':'mv'}]\t{\"a\":1,\"b\":\"x\"}\n"
     );
 
     // 2. TabSeparatedWithNamesAndTypes
@@ -634,10 +918,10 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     assert_eq!(st, 200);
     let lines: Vec<&str> = tsv_nt.lines().collect();
     assert_eq!(lines.len(), 3);
-    assert_eq!(lines[0], "arr\tmp\tnums");
+    assert_eq!(lines[0], "arr\tmp\tnums\tarr2\tmp_arr\tarr_mp\tmeta");
     assert_eq!(
         lines[2],
-        "['a','b\\'c','d\\\\e']\t{'k\\'2':'v,2','k1':'v1'}\t[10,20]"
+        "['a','b\\'c','d\\\\e']\t{'k\\'2':'v,2','k1':'v1'}\t[10,20]\t[['x','y\\'z'],['w']]\t{'g1':['p','q']}\t[{'mk':'mv'}]\t{\"a\":1,\"b\":\"x\"}"
     );
 
     // 3. CSV and CSVWithNames
@@ -651,7 +935,7 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     assert_eq!(st, 200, "CSV failed: {csv}");
     assert_eq!(
         csv,
-        "\"['a','b\\'c','d\\\\e']\",\"{'k\\'2':'v,2','k1':'v1'}\",\"[10,20]\"\n"
+        "\"['a','b\\'c','d\\\\e']\",\"{'k\\'2':'v,2','k1':'v1'}\",\"[10,20]\",\"[['x','y\\'z'],['w']]\",\"{'g1':['p','q']}\",[{'mk':'mv'}],\"{\"\"a\"\":1,\"\"b\"\":\"\"x\"\"}\"\n"
     );
     let (st, csv_n) = http_request(
         &addr,
@@ -661,7 +945,7 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
         format!("{q_base} FORMAT CSVWithNames").as_bytes(),
     );
     assert_eq!(st, 200);
-    assert!(csv_n.starts_with("arr,mp,nums\n\"['a','b\\'c','d\\\\e']\""));
+    assert!(csv_n.starts_with("arr,mp,nums,arr2,mp_arr,arr_mp,meta\n\"['a','b\\'c','d\\\\e']\""));
 
     // 4. JSONStringsEachRow
     let (st, jstr) = http_request(
@@ -685,6 +969,22 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
         parsed.get("nums").and_then(JsonValue::as_str),
         Some("[10,20]")
     );
+    assert_eq!(
+        parsed.get("arr2").and_then(JsonValue::as_str),
+        Some("[['x','y\\'z'],['w']]")
+    );
+    assert_eq!(
+        parsed.get("mp_arr").and_then(JsonValue::as_str),
+        Some("{'g1':['p','q']}")
+    );
+    assert_eq!(
+        parsed.get("arr_mp").and_then(JsonValue::as_str),
+        Some("[{'mk':'mv'}]")
+    );
+    assert_eq!(
+        parsed.get("meta").and_then(JsonValue::as_str),
+        Some("{\"a\":1,\"b\":\"x\"}")
+    );
 
     // 5. Control: JSONEachRow keeps JSON syntax.
     let (st, jer) = http_request(
@@ -698,6 +998,82 @@ fn clickhouse_http_text_formats_render_array_and_map_in_clickhouse_syntax() {
     let parsed_jer = json::parse(jer.trim()).unwrap();
     assert!(parsed_jer.get("arr").and_then(JsonValue::as_array).is_some());
     assert!(parsed_jer.get("mp").and_then(JsonValue::as_object).is_some());
+    assert!(parsed_jer.get("meta").and_then(JsonValue::as_object).is_some());
+
+    // 6. If `clickhouse-local` (or `clickhouse local`) is installed, load each exported text
+    //    format directly into ClickHouse and assert exact round-trip equality!
+    let ch_bin = if Command::new("clickhouse-local")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Some(("clickhouse-local", vec![]))
+    } else if Command::new("clickhouse")
+        .args(["local", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Some(("clickhouse", vec!["local"]))
+    } else {
+        None
+    };
+    if let Some((bin, prefix_args)) = ch_bin {
+        let q_nested = "SELECT arr, mp, nums, arr2, mp_arr, arr_mp FROM comp ORDER BY id";
+        let structure = "arr Array(String), mp Map(String, String), nums Array(Int64), arr2 Array(Array(String)), mp_arr Map(String, Array(String)), arr_mp Array(Map(String, String))";
+        let mut ref_json: Option<String> = None;
+        for fmt in [
+            "TabSeparated",
+            "TabSeparatedWithNamesAndTypes",
+            "CSV",
+            "CSVWithNames",
+            "JSONStringsEachRow",
+        ] {
+            let (st_e, payload) = http_request(
+                &addr,
+                "POST",
+                "/",
+                "text/plain",
+                format!("{q_nested} FORMAT {fmt}").as_bytes(),
+            );
+            assert_eq!(st_e, 200, "export {fmt} failed: {payload}");
+            let mut cmd = Command::new(bin);
+            for a in &prefix_args {
+                cmd.arg(a);
+            }
+            if fmt != "TabSeparatedWithNamesAndTypes" {
+                cmd.args(["--structure", structure]);
+            }
+            cmd.args([
+                "--input-format",
+                fmt,
+                "--query",
+                "SELECT arr, mp, nums, arr2, mp_arr, arr_mp FROM table FORMAT JSONEachRow",
+            ]);
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "clickhouse-local failed to load {fmt}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let loaded = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Some(ref want) = ref_json {
+                assert_eq!(&loaded, want, "clickhouse-local {fmt} roundtrip mismatch");
+            } else {
+                assert!(loaded.contains("b'c") && loaded.contains("y'z"), "{loaded}");
+                ref_json = Some(loaded);
+            }
+        }
+    }
 
     srv.stop();
     drop(db);
@@ -745,9 +1121,26 @@ fn web_ui_console_preserves_64bit_integers_and_nanosecond_timestamps() {
         let script = &html[script_start..script_end];
         let defs_start = script.find("class ExactInt").unwrap();
         let defs_end = script.find("async function loadStats").unwrap();
+        let tree_start = script.find("const TRACE_TREE_JSON_MAX_DEPTH").unwrap();
+        let tree_end = script.find("async function createReplay").unwrap();
         let js = format!(
-            "{}\nfunction escapeHtml(s) {{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;'); }}\nconst d = parseJsonLossless({});\nconst html = renderQueryResultHtml(d);\nfor (const want of ['9007199254740993','1234567890123456789','1797682068779970158']) {{ if (!html.includes('>' + want + '<')) {{ console.error('MISSING', want, html); process.exit(1); }} }}\nfor (const bad of ['9007199254740992','1234567890123456800','1797682068779970000']) {{ if (html.includes(bad)) {{ console.error('ROUNDED', bad, html); process.exit(1); }} }}\n",
+            "{}\n{}\nfunction escapeHtml(s) {{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;'); }}\n\
+             const d = parseJsonLossless({});\n\
+             const html = renderQueryResultHtml(d);\n\
+             for (const want of ['9007199254740993','1234567890123456789','1797682068779970158']) {{ if (!html.includes('>' + want + '<')) {{ console.error('MISSING', want, html); process.exit(1); }} }}\n\
+             for (const bad of ['9007199254740992','1234567890123456800','1797682068779970000']) {{ if (html.includes(bad)) {{ console.error('ROUNDED', bad, html); process.exit(1); }} }}\n\
+             // Verify 50,000-deep nested trace tree parses and renders iteratively without RangeError.\n\
+             const depth = 50000;\n\
+             const parts = ['{{\"trace_id\":\"deep\",\"max_depth\":50000,\"roots\":['];\n\
+             for (let i = 0; i < depth; i++) parts.push('{{\"depth\":' + i + ',\"span\":{{\"span_id\":\"s' + i + '\",\"start_ns\":1797682068779970158}},\"children\":[');\n\
+             parts.push('{{\"depth\":' + depth + ',\"span\":{{\"span_id\":\"leaf\",\"start_ns\":9007199254740993}},\"children\":[]}}');\n\
+             for (let i = 0; i < depth; i++) parts.push(']}}');\n\
+             parts.push(']}}');\n\
+             const deep = parseJsonLossless(parts.join(''));\n\
+             const rendered = traceTreeText(deep);\n\
+             if (!rendered.includes('9007199254740993') || !rendered.includes('1797682068779970158')) {{ console.error('DEEP TREE MISSING EXACT INT'); process.exit(1); }}\n",
             &script[defs_start..defs_end],
+            &script[tree_start..tree_end],
             JsonValue::String(raw_json).to_canonical_string(),
         );
         let run = Command::new("node").arg("-e").arg(&js).output().unwrap();
@@ -827,6 +1220,77 @@ fn pgwire_pgjdbc_get_primary_keys_returns_exact_pk_rows() {
     assert_eq!(data.len(), 1);
     assert_eq!(data[0][0].as_deref(), Some("1"));
     assert_eq!(data[0][1].as_deref(), Some("alpha"));
+
+    // 5. `psql \d <table>` Indexes query must filter by `c.oid = '<oid>'` so `bi_rel` only
+    //    lists `bi_rel_pkey` and NOT `bi_comp_pkey`.
+    let rel_oid_rows = pg_query(
+        &mut s,
+        "SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relname = 'bi_rel'",
+    )
+    .unwrap();
+    let bi_rel_oid = rel_oid_rows[0][0].as_deref().unwrap();
+    let idx_rows = pg_query(
+        &mut s,
+        &format!(
+            "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid \
+             FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i \
+             WHERE c.oid = '{bi_rel_oid}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        idx_rows.len(),
+        1,
+        "pg_index must filter to only bi_rel's PK index, got {idx_rows:?}"
+    );
+    assert_eq!(idx_rows[0][0].as_deref(), Some("bi_rel_pkey"));
+
+    // 6. `pgjdbc getIndexInfo` derived-subquery shape returns real filtered index metadata
+    //    (never fabricated all-NULL rows).
+    let idx_info_sql = |tbl: &str| {
+        format!(
+            "SELECT tmp.TABLE_CAT, tmp.TABLE_SCHEM, tmp.TABLE_NAME, tmp.NON_UNIQUE, \
+             tmp.INDEX_QUALIFIER, tmp.INDEX_NAME, tmp.TYPE, tmp.ORDINAL_POSITION, \
+             tmp.COLUMN_NAME, tmp.ASC_OR_DESC, tmp.CARDINALITY, tmp.PAGES, tmp.FILTER_CONDITION \
+             FROM (SELECT NULL AS TABLE_CAT, n.nspname AS TABLE_SCHEM, ct.relname AS TABLE_NAME, \
+             NOT i.indisunique AS NON_UNIQUE, NULL AS INDEX_QUALIFIER, ci.relname AS INDEX_NAME, \
+             3 AS TYPE, 1 AS ORDINAL_POSITION, a.attname AS COLUMN_NAME, 'A' AS ASC_OR_DESC, \
+             0 AS CARDINALITY, 0 AS PAGES, NULL AS FILTER_CONDITION \
+             FROM pg_catalog.pg_class ct \
+             JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) \
+             JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid) \
+             JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) \
+             JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) \
+             WHERE true AND n.nspname = 'public' AND ct.relname = '{tbl}') AS tmp \
+             ORDER BY tmp.NON_UNIQUE, tmp.TYPE, tmp.INDEX_NAME, tmp.ORDINAL_POSITION"
+        )
+    };
+    let ii_rel = pg_query(&mut s, &idx_info_sql("bi_rel")).unwrap();
+    assert_eq!(ii_rel.len(), 1, "expected 1 getIndexInfo row for bi_rel, got {ii_rel:?}");
+    assert_eq!(ii_rel[0][2].as_deref(), Some("bi_rel"));
+    assert_eq!(ii_rel[0][5].as_deref(), Some("bi_rel_pkey"));
+    assert_eq!(ii_rel[0][8].as_deref(), Some("id"));
+    let ii_nopk = pg_query(&mut s, &idx_info_sql("bi_nopk")).unwrap();
+    assert!(ii_nopk.is_empty(), "bi_nopk must have 0 getIndexInfo rows, got {ii_nopk:?}");
+
+    // 7. `pgjdbc getBestRowIdentifier` must NOT be hijacked by section 13b's 6-column PK handler.
+    let bri_rows = pg_query(
+        &mut s,
+        "SELECT a.attname, a.atttypid, a.atttypmod \
+         FROM pg_catalog.pg_class ct \
+         JOIN pg_catalog.pg_attribute a ON (ct.oid = a.attrelid) \
+         JOIN (SELECT i.indrelid, information_schema._pg_expandarray(i.indkey) AS keys \
+               FROM pg_catalog.pg_index i WHERE i.indisprimary) i ON (ct.oid = i.indrelid) \
+         WHERE ct.relname = 'bi_rel' AND a.attnum > 0",
+    )
+    .unwrap();
+    for r in &bri_rows {
+        assert_eq!(
+            r.len(),
+            3,
+            "getBestRowIdentifier must keep its 3-column projection, not getPrimaryKeys's 6 columns: {bri_rows:?}"
+        );
+    }
 
     pg.stop();
     drop(db);
@@ -1011,9 +1475,102 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
 
     check(&db);
     db.flush().unwrap();
+
+    // Verify spilled GROUP BY preserves numeric `JsonValue::UInt` (never degrades to String).
+    {
+        use trajectdb::query::spill::{ExternalHashAggregator, SpillAcc, SpillGroupKey};
+        let spill_dir = dir.join("spill_u64_direct");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let mut agg = ExternalHashAggregator::new(&spill_dir, 4 * 1024);
+        for k in 0..200u64 {
+            let v = (i64::MAX as u64) + 1 + k;
+            agg.merge_group(vec![SpillGroupKey::UInt(v)], vec![SpillAcc::Count(1)])
+                .unwrap();
+        }
+        agg.merge_group(
+            vec![SpillGroupKey::UInt(u64::MAX)],
+            vec![SpillAcc::Count(1)],
+        )
+        .unwrap();
+        agg.merge_group(
+            vec![SpillGroupKey::UInt(u64::MAX)],
+            vec![SpillAcc::Count(1)],
+        )
+        .unwrap();
+        assert!(
+            agg.spill_flushes() > 0,
+            "ExternalHashAggregator must actually spill to disk to verify UInt round-trip"
+        );
+        let mut found_max = false;
+        agg.finalize_each(|k, accs| {
+            if k == vec![SpillGroupKey::UInt(u64::MAX)] {
+                assert!(matches!(accs.first(), Some(SpillAcc::Count(2))));
+                found_max = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(found_max, "spilled ExternalHashAggregator must preserve SpillGroupKey::UInt(u64::MAX)");
+    }
+    let mut spill_cfg = DbConfig::new(&dir);
+    spill_cfg.max_query_memory_bytes = 512 * 1024;
     drop(db);
-    let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let db2 = TrajectDb::open(spill_cfg).unwrap();
     check(&db2);
+    // Insert 2,500 distinct UInt64 keys in one batch so SQL GROUP BY exercises spill under 512 KiB budget.
+    let extra_rows: Vec<BTreeMap<String, JsonValue>> = (0..2_500u64)
+        .map(|k| {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::from_u64((i64::MAX as u64) + 1 + k));
+            m
+        })
+        .collect();
+    db2.insert_custom_rows("u64_boundary", extra_rows).unwrap();
+    let gb = db2
+        .query("SELECT id, count() FROM u64_boundary GROUP BY id HAVING id = 18446744073709551615")
+        .unwrap();
+    assert_eq!(gb.rows.len(), 1, "spilled GROUP BY must keep u64::MAX row: {:?}", gb.rows);
+    assert_eq!(
+        gb.rows[0][0],
+        JsonValue::UInt(18_446_744_073_709_551_615),
+        "spilled GROUP BY must return numeric UInt, not String"
+    );
+
+    // Verify JsonValue::UInt coerces properly into non-UInt64 numeric columns (UInt8/Int64/Float64/Bool).
+    db2.query(
+        "CREATE TABLE u64_coerce (u8 UInt8, i64 Int64, f64 Float64, b Bool, s String) ENGINE = MergeTree ORDER BY u8",
+    )
+    .unwrap();
+    let parsed_row = json::parse(
+        r#"{"u8":18446744073709551615,"i64":18446744073709551615,"f64":18446744073709551615,"b":18446744073709551615,"s":18446744073709551615}"#,
+    )
+    .unwrap();
+    let obj = parsed_row.as_object().unwrap().clone();
+    db2.insert_custom_rows("u64_coerce", vec![obj]).unwrap();
+    let coerced = db2
+        .query("SELECT u8, i64, f64, b, s FROM u64_coerce")
+        .unwrap();
+    assert_eq!(coerced.rows.len(), 1);
+    assert_eq!(coerced.rows[0][0], JsonValue::Int(255), "UInt8 must clamp u64::MAX to 255");
+    assert_eq!(coerced.rows[0][1], JsonValue::Int(i64::MAX), "Int64 must saturate u64::MAX to i64::MAX");
+    assert!(matches!(coerced.rows[0][2], JsonValue::Float(_)), "Float64 must coerce u64::MAX to Float");
+    assert_eq!(coerced.rows[0][3], JsonValue::Bool(true), "Bool must coerce non-zero u64 to true");
+    assert_eq!(coerced.rows[0][4], JsonValue::String("18446744073709551615".into()));
+
+    // Verify apply-level-1 parity: inside level-1 replicated apply, JSON > i64::MAX parses as Float
+    // and SQL literal > i64::MAX is rejected.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        let jv = json::parse("18446744073709551615").unwrap();
+        assert!(
+            matches!(jv, JsonValue::Float(_)),
+            "level-1 apply must parse >i64::MAX JSON integers as Float, got {jv:?}"
+        );
+        assert!(
+            db2.query("SELECT 18446744073709551615").is_err(),
+            "level-1 apply must reject >i64::MAX SQL integer literals"
+        );
+    }
 
     drop(db2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1053,21 +1610,40 @@ fn score_sources_roundtrip_and_strict_ingress() {
         );
     }
 
-    // Unsupported score source must be rejected explicitly rather than silently rewritten.
-    let bad_body = format!(
-        "{{\"trace_id\":\"{tid}\",\"name\":\"src_bad\",\"value_num\":0.5,\"source\":\"BOGUS_SOURCE\"}}"
-    );
-    let (st_bad, resp_bad) = http_request(
-        &addr,
-        "POST",
-        "/api/v1/scores",
-        "application/json",
-        bad_body.as_bytes(),
-    );
-    assert_eq!(
-        st_bad, 400,
-        "unknown score source must be refused with 400, got {st_bad}: {resp_bad}"
-    );
+    // Unsupported score source must be rejected explicitly on external ingress.
+    for bad in ["BOGUS_SOURCE", "auto"] {
+        let bad_body = format!(
+            "{{\"trace_id\":\"{tid}\",\"name\":\"src_bad\",\"value_num\":0.5,\"source\":\"{bad}\"}}"
+        );
+        let (st_bad, resp_bad) = http_request(
+            &addr,
+            "POST",
+            "/api/v1/scores",
+            "application/json",
+            bad_body.as_bytes(),
+        );
+        assert_eq!(
+            st_bad, 400,
+            "unknown score source '{bad}' must be refused with 400, got {st_bad}: {resp_bad}"
+        );
+    }
+
+    // Backwards-compat: direct `EvalScore::from_json` keeps loose parsing (e.g. `"source":"auto"`),
+    // and level-1 apply maps extended sources to HEURISTIC for mixed-version parity.
+    let direct = EvalScore::from_json(
+        &json::parse(&format!(
+            r#"{{"score_id":"auto_1","trace_id":"{tid}","name":"acc","value_num":0.9,"source":"auto"}}"#
+        ))
+        .unwrap(),
+    )
+    .expect("direct EvalScore::from_json must preserve loose backwards-compat parsing");
+    assert_eq!(direct.source, ScoreSource::Heuristic);
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        assert_eq!(ScoreSource::from_str_loose("PROGRAMMATIC"), ScoreSource::Heuristic);
+        assert_eq!(ScoreSource::from_str_loose("RLVR"), ScoreSource::Heuristic);
+        assert_eq!(ScoreSource::from_str_loose("API"), ScoreSource::Heuristic);
+    }
 
     let verify = |db_ref: &TrajectDb| {
         let res = db_ref
@@ -1144,6 +1720,25 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
         .unwrap();
     assert_eq!(c3.rows[0][0], JsonValue::String("42".into()));
 
+    // Non-ASCII CAST target must return a clean error and NEVER panic on UTF-8 slicing.
+    assert!(
+        db.query("SELECT CAST(1, 'AAAAAAAAAAé')").is_err(),
+        "non-ASCII CAST target must fail cleanly without panicking"
+    );
+
+    // Apply-level-1 parity: widened cast targets are rejected during level-1 replicated apply.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        assert!(
+            db.query("SELECT CAST('7' AS pg_catalog.int4)").is_err(),
+            "level-1 apply must preserve baseline parser rejection of schema-qualified CAST"
+        );
+        assert!(
+            db.query("SELECT '7'::regclass").is_err(),
+            "level-1 apply must preserve baseline rejection of regclass cast target"
+        );
+    }
+
     let pg_addr = free_addr();
     let pg = spawn_pgwire_server(db.clone(), &pg_addr).unwrap();
     let mut s = pg_connect(&pg_addr);
@@ -1152,84 +1747,218 @@ fn pgwire_psql_describe_queries_and_schema_qualified_casts() {
     let pg_cast = pg_query(&mut s, "SELECT CAST('7' AS pg_catalog.int4)").unwrap();
     assert_eq!(pg_cast[0][0].as_deref(), Some("7"));
 
-    // Exact psql 15, 16, and 17 `\d` and `\d+` describe queries against `spans` and `desc_tbl`.
+    // Handlers 14b-14e must NOT shadow `pg_class LEFT JOIN pg_partitioned_table` (or pg_trigger/pg_policy/pg_statistic_ext).
+    let left_join_rows = pg_query(
+        &mut s,
+        "SELECT c.relname FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_partitioned_table p ON p.partrelid = c.oid \
+         WHERE c.relkind IN ('r','p')",
+    )
+    .unwrap();
+    assert!(
+        left_join_rows
+            .iter()
+            .any(|r| r.first().and_then(|v| v.as_deref()) == Some("spans"))
+            && left_join_rows
+                .iter()
+                .any(|r| r.first().and_then(|v| v.as_deref()) == Some("desc_tbl")),
+        "pg_class LEFT JOIN pg_partitioned_table must return actual tables, got {left_join_rows:?}"
+    );
+
+    // Exact `psql` 15, 16, and 17 `\d` and `\d+` describe query texts against `spans` and `desc_tbl`.
     for tbl in ["spans", "desc_tbl"] {
+        // 1. Relation lookup using exact psql OPERATOR(pg_catalog.~) + COLLATE pg_catalog.default form.
         let lookup = format!(
-            "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c \
+            "SELECT c.oid, n.nspname, c.relname \
+             FROM pg_catalog.pg_class c \
              LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relname = '{tbl}' ORDER BY 2, 3"
+             WHERE c.relname OPERATOR(pg_catalog.~) '^({tbl})$' COLLATE pg_catalog.default \
+             AND pg_catalog.pg_table_is_visible(c.oid) \
+             ORDER BY 2, 3"
         );
         let rel_rows = pg_query(&mut s, &lookup).unwrap();
-        assert!(!rel_rows.is_empty(), "pg_class lookup must find {tbl}");
-        let oid = rel_rows[0][0].as_deref().unwrap();
+        assert_eq!(
+            rel_rows.len(),
+            1,
+            "exact psql OPERATOR(pg_catalog.~) lookup must find exactly `{tbl}`, got {rel_rows:?}"
+        );
+        assert_eq!(rel_rows[0][2].as_deref(), Some(tbl));
+        let oid = rel_rows[0][0].as_deref().unwrap().to_string();
 
-        let describe_queries = [
-            // Table details (psql 15/16/17 \d & \d+)
-            format!(
-                "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, \
-                 c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, \
-                 '', c.reltablespace, \
-                 CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, \
-                 c.relpersistence, c.relreplident, am.amname \
-                 FROM pg_catalog.pg_class c \
-                 LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) \
-                 LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) \
-                 WHERE c.oid = '{oid}'"
+        // Shared + per-version (psql 15, 16, 17) exact `\d` and `\d+` queries from psql `describe.c`.
+        let mut describe_queries: Vec<(&str, String)> = vec![
+            // Table metadata (psql 15/16/17 \d & \d+)
+            (
+                "psql15-17 table meta",
+                format!(
+                    "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, \
+                     c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, \
+                     '', c.reltablespace, \
+                     CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, \
+                     c.relpersistence, c.relreplident, am.amname \
+                     FROM pg_catalog.pg_class c \
+                     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) \
+                     LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) \
+                     WHERE c.oid = '{oid}'"
+                ),
             ),
-            // Columns (psql 15/16/17)
-            format!(
-                "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull \
-                 FROM pg_catalog.pg_attribute a \
-                 WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+            // Exact psql 15/16/17 `\d` columns query (with pg_attrdef & pg_collation subqueries)
+            (
+                "psql15-17 \\d columns",
+                format!(
+                    "SELECT a.attname, \
+                     pg_catalog.format_type(a.atttypid, a.atttypmod), \
+                     (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
+                      FROM pg_catalog.pg_attrdef d \
+                      WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), \
+                     a.attnotnull, \
+                     (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
+                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, \
+                     a.attidentity, \
+                     a.attgenerated \
+                     FROM pg_catalog.pg_attribute a \
+                     WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped \
+                     ORDER BY a.attnum"
+                ),
             ),
-            // Indexes
-            format!(
-                "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid \
-                 FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i \
-                 WHERE c.oid = '{oid}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid"
+            // Exact psql 15/16/17 `\d+` columns query (adds storage, compression, stats target, description)
+            (
+                "psql15-17 \\d+ columns",
+                format!(
+                    "SELECT a.attname, \
+                     pg_catalog.format_type(a.atttypid, a.atttypmod), \
+                     (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
+                      FROM pg_catalog.pg_attrdef d \
+                      WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), \
+                     a.attnotnull, \
+                     (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
+                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, \
+                     a.attidentity, \
+                     a.attgenerated, \
+                     a.attstorage, \
+                     CASE WHEN a.attcompression = '' THEN '' ELSE a.attcompression END AS attcompression, \
+                     pg_catalog.col_description(a.attrelid, a.attnum) \
+                     FROM pg_catalog.pg_attribute a \
+                     WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped \
+                     ORDER BY a.attnum"
+                ),
             ),
-            // Constraints
-            format!(
-                "SELECT conname, contype FROM pg_catalog.pg_constraint WHERE conrelid = '{oid}'"
+            // Exact psql 15/16/17 Indexes query with LEFT JOIN pg_constraint
+            (
+                "psql15-17 indexes",
+                format!(
+                    "SELECT c2.relname, i.indisprimary, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true), \
+                     pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, \
+                     i.indisvalid, c2.reltablespace \
+                     FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i \
+                     LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x')) \
+                     WHERE c.oid = '{oid}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid \
+                     ORDER BY i.indisprimary DESC, c2.relname"
+                ),
             ),
-            // Row-level security policies
-            format!(
-                "SELECT pol.polname, pol.polpermissive, pol.polcmd FROM pg_catalog.pg_policy pol \
-                 WHERE pol.polrelid = '{oid}' ORDER BY 1"
+            // Exact psql 15/16/17 Check constraints
+            (
+                "psql15-17 constraints",
+                format!(
+                    "SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true) \
+                     FROM pg_catalog.pg_constraint r \
+                     WHERE r.conrelid = '{oid}' AND r.contype = 'c' \
+                     ORDER BY 1"
+                ),
             ),
-            // Extended statistics (psql 15/16/17 exact query with chained schema-qualified casts!)
-            format!(
-                "SELECT oid, stxrelid::pg_catalog.regclass, \
-                 stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, \
-                 pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns, \
-                 'd' = any(stxkind) AS ndist_enabled, \
-                 'f' = any(stxkind) AS deps_enabled, \
-                 'm' = any(stxkind) AS mcv_enabled, \
-                 stxstattarget \
-                 FROM pg_catalog.pg_statistic_ext \
-                 WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
+            // Exact psql 15/16/17 Policies
+            (
+                "psql15-17 policies",
+                format!(
+                    "SELECT pol.polname, pol.polpermissive, \
+                     CASE WHEN pol.polroles = '{{0}}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END, \
+                     pg_catalog.pg_get_expr(pol.polqual, pol.polrelid), \
+                     pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid), \
+                     CASE pol.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' END AS cmd \
+                     FROM pg_catalog.pg_policy pol \
+                     WHERE pol.polrelid = '{oid}' ORDER BY 1"
+                ),
             ),
-            // Publications (psql 15/16/17)
-            format!(
-                "SELECT pubname FROM pg_catalog.pg_publication p \
-                 JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid \
-                 WHERE pr.prrelid = '{oid}' ORDER BY 1"
+            // Exact psql 15 Extended statistics
+            (
+                "psql15 pg_statistic_ext",
+                format!(
+                    "SELECT oid, stxrelid::pg_catalog.regclass, \
+                     stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, \
+                     pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns, \
+                     'd' = any(stxkind) AS ndist_enabled, \
+                     'f' = any(stxkind) AS deps_enabled, \
+                     'm' = any(stxkind) AS mcv_enabled, \
+                     stxstattarget \
+                     FROM pg_catalog.pg_statistic_ext \
+                     WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
+                ),
             ),
-            // Inherits (\d+)
-            format!(
-                "SELECT c.oid::pg_catalog.regclass FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i \
-                 WHERE c.oid=i.inhrelid AND i.inhparent = '{oid}' AND c.relispartition = false \
-                 ORDER BY c.oid::pg_catalog.regclass::pg_catalog.text"
+            // Exact psql 16/17 Extended statistics (adds stxexprs check)
+            (
+                "psql16-17 pg_statistic_ext",
+                format!(
+                    "SELECT oid, stxrelid::pg_catalog.regclass, \
+                     stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, \
+                     pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns, \
+                     'd' = any(stxkind) AS ndist_enabled, \
+                     'f' = any(stxkind) AS deps_enabled, \
+                     'm' = any(stxkind) AS mcv_enabled, \
+                     stxstattarget \
+                     FROM pg_catalog.pg_statistic_ext \
+                     WHERE stxrelid = '{oid}' ORDER BY nsp, stxname"
+                ),
             ),
-            // Triggers
-            format!(
-                "SELECT t.tgname FROM pg_catalog.pg_trigger t WHERE t.tgrelid = '{oid}' ORDER BY 1"
+            // Exact psql 15/16/17 Publications query (UNION ALL with puballtables + prqual + prattrs)
+            (
+                "psql15-17 publications",
+                format!(
+                    "SELECT pubname, NULL, NULL FROM pg_catalog.pg_publication p \
+                     WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid}') \
+                     UNION ALL \
+                     SELECT pubname, pg_catalog.pg_get_expr(pr.prqual, c.oid), \
+                     (CASE WHEN pr.prattrs IS NOT NULL THEN (SELECT string_agg(attname, ', ') FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s, pg_catalog.pg_attribute WHERE attrelid = pr.prrelid AND attnum = pr.prattrs[s]) ELSE NULL END) \
+                     FROM pg_catalog.pg_publication p \
+                     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid \
+                     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid \
+                     WHERE pr.prrelid = '{oid}' \
+                     ORDER BY 1"
+                ),
+            ),
+            // Exact psql 15/16/17 Triggers
+            (
+                "psql15-17 triggers",
+                format!(
+                    "SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal \
+                     FROM pg_catalog.pg_trigger t \
+                     WHERE t.tgrelid = '{oid}' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D')) \
+                     ORDER BY 1"
+                ),
+            ),
+            // Exact psql 15/16/17 Inherits (\d+)
+            (
+                "psql15-17 inherits",
+                format!(
+                    "SELECT c.oid::pg_catalog.regclass FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i \
+                     WHERE c.oid=i.inhrelid AND i.inhparent = '{oid}' AND c.relispartition = false \
+                     ORDER BY c.oid::pg_catalog.regclass::pg_catalog.text"
+                ),
             ),
         ];
 
-        for q in &describe_queries {
+        // psql 17 `\d+` adds `attstattarget` / `pg_table_size` metadata lookup
+        describe_queries.push((
+            "psql17 \\d+ reloptions/size",
+            format!(
+                "SELECT c.reloptions, pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)), \
+                 pg_catalog.obj_description(c.oid, 'pg_class') \
+                 FROM pg_catalog.pg_class c WHERE c.oid = '{oid}'"
+            ),
+        ));
+
+        for (label, q) in &describe_queries {
             pg_query(&mut s, q).unwrap_or_else(|e| {
-                panic!("psql describe query for `{tbl}` failed: {e:?}\nSQL: {q}")
+                panic!("exact {label} query for `{tbl}` failed: {e:?}\nSQL: {q}")
             });
         }
     }

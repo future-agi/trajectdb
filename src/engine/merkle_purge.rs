@@ -457,7 +457,12 @@ impl MerklePurgeTarget<'_> {
 }
 
 impl TrajectDb {
-    pub(super) fn begin_user_erasure(&self, db: &mut DbInner, uid: &str) -> Result<usize> {
+    pub(super) fn begin_user_erasure(
+        &self,
+        db: &mut DbInner,
+        uid: &str,
+        mut wan_targets: Option<&mut Vec<crate::cluster::geo_replication::WanSpanDeleteTarget>>,
+    ) -> Result<usize> {
         let target = SpanUserMatch::purge(uid);
         let Some(s3) = &self.stateless_s3 else {
             return self.begin_span_erasure(db, |sp| Ok(target.matches(sp)));
@@ -472,6 +477,13 @@ impl TrajectDb {
         let count = s3.delete_spans_matching(
             |sp| {
                 let erase = target.matches(sp);
+                if erase
+                    && let Some(out) = wan_targets.as_deref_mut()
+                    && let Some(t) =
+                        crate::cluster::geo_replication::WanSpanDeleteTarget::from_span(sp)
+                {
+                    out.push(t);
+                }
                 if targets.contains(&sp.trace_id) {
                     let refs = if erase {
                         purge.traces.insert(sp.trace_id);
