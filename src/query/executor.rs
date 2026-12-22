@@ -50873,8 +50873,8 @@ pub(crate) fn eval_cast_value_with_preserve(
                         },
                         JsonValue::Float(f) if f.is_finite() => {
                             match crate::model::span::epoch_f64_to_ns(*f) {
-                                Some(u) => u64_to_json(u),
-                                None => JsonValue::Int(*f as i64),
+                                Some(u) if u < 10_000_000_000_000_000_000 => u64_to_json(u),
+                                _ => JsonValue::Int(*f as i64),
                             }
                         }
                         JsonValue::String(s) => {
@@ -120837,9 +120837,34 @@ mod tests {
             }
         }
 
-        // 3) Date functions over `CAST(9300000000 AS DateTime)` must not return NULL at level 2
-        //    (matching dev/level-1 saturated 2262 results), and post-2286 numeric strings (> 10^19)
-        //    still return NULL from `CAST(... AS DateTime)`.
+        // Verify read-time schema-evolution coercion (`CustomColType::coerce_value`, used by
+        // `read_segment_rows_evolved`, layout-only compaction, and snapshot export) keeps exact
+        // baseline `coerce_i64_or_preserve` behavior at all levels, while write coercion
+        // (`coerce_write_value`, used by `INSERT`/`UPDATE`) preserves year-2264 values only at
+        // apply level 2+ and keeps baseline at apply level 1.
+        let overflow_str = JsonValue::String("9300000000000000000".into());
+        assert_eq!(
+            CustomColType::DateTime(None).coerce_value(&overflow_str),
+            JsonValue::Int(i64::MAX),
+            "read-time coerce_value must keep baseline behavior so level-1 layout-only compaction/snapshot export never diverges"
+        );
+        assert_eq!(
+            CustomColType::DateTime(None).coerce_write_value(&overflow_str),
+            JsonValue::Int(9_300_000_000),
+            "level-2 write coercion must preserve year-2264 instant without clamping"
+        );
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                CustomColType::DateTime(None).coerce_write_value(&overflow_str),
+                JsonValue::Int(i64::MAX),
+                "level-1 write coercion must keep baseline coerce_i64_or_preserve behavior"
+            );
+        }
+
+        // 3) Date functions over `CAST(9300000000 AS DateTime)` saturate to i64::MAX (2262-04-11
+        //    23:47:16.854775807, matching baseline) instead of returning NULL at level 2, and
+        //    post-2286 numeric strings (> 10^19) still return NULL from `CAST(... AS DateTime)`.
         assert_eq!(
             db.query(
                 "SELECT \
@@ -120864,15 +120889,16 @@ mod tests {
                 JsonValue::String("2262-04-11".into()),
                 JsonValue::Null,
             ],
-            "date functions over CAST(9300000000 AS DateTime) must match baseline non-NULL results and post-2286 strings must return NULL"
+            "date functions over CAST(9300000000 AS DateTime) must match baseline saturated results and post-2286 strings must return NULL"
         );
-        assert!(
+        assert_eq!(
             db.query("SELECT date_trunc('year', CAST(9300000000 AS DateTime))")
                 .unwrap()
-                .rows[0][0]
-                .as_i64()
-                .is_some(),
-            "date_trunc over CAST(9300000000 AS DateTime) must not return NULL"
+                .rows[0][0],
+            db.query("SELECT date_trunc('year', '2262-04-11 23:47:16')")
+                .unwrap()
+                .rows[0][0],
+            "date_trunc over CAST(9300000000 AS DateTime) must match baseline saturated 2262-01-01"
         );
         db.query("CREATE TABLE t2264_del (k Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
             .unwrap();

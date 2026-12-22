@@ -5699,11 +5699,10 @@ impl CustomColType {
             CustomColType::Int32 => coerce_signed_clamped(val, i32::MIN as i64, i32::MAX as i64),
             CustomColType::Int64
             | CustomColType::Date
-            | CustomColType::Date32 => coerce_i64_or_preserve(val),
-            CustomColType::DateTime(_) => coerce_datetime_value(val, 0),
-            CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
-                coerce_datetime_value(val, *p)
-            }
+            | CustomColType::Date32
+            | CustomColType::DateTime(_)
+            | CustomColType::DateTime64(_)
+            | CustomColType::DateTime64Tz(_, _) => coerce_i64_or_preserve(val),
             CustomColType::Int128 => match val {
                 JsonValue::Int(i) => JsonValue::Int(*i),
                 JsonValue::Bool(b) => JsonValue::Int(if *b { 1 } else { 0 }),
@@ -5887,6 +5886,27 @@ impl CustomColType {
                 }
                 other => other.clone(),
             },
+        }
+    }
+
+    /// Write-path coercion used by `INSERT` and `UPDATE` (`prepare_insert_value` and
+    /// `normalize_mutated_row`). Keeps read-time schema-evolution coercion (`coerce_value`, used by
+    /// `read_segment_rows_evolved`, local layout-only compaction, and snapshot export) unchanged at
+    /// all apply levels, while at apply level 2+ preserving 19-digit year 2262–2286 nanosecond
+    /// decimal strings written into `DateTime`/`DateTime64` columns without clamping to `i64::MAX`.
+    pub(crate) fn coerce_write_value(&self, val: &JsonValue) -> JsonValue {
+        if matches!(val, JsonValue::Null) {
+            return self.coerce_value(val);
+        }
+        match self {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                inner.coerce_write_value(val)
+            }
+            CustomColType::DateTime(_) => coerce_datetime_value(val, 0),
+            CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
+                coerce_datetime_value(val, *p)
+            }
+            _ => self.coerce_value(val),
         }
     }
 
@@ -8743,7 +8763,7 @@ impl CustomColDef {
             ty = inner;
         }
         let CustomColType::Vector(dim) = ty else {
-            return Ok(self.col_type.coerce_value(value));
+            return Ok(self.col_type.coerce_write_value(value));
         };
         if matches!(value, JsonValue::Null) {
             return Ok(JsonValue::Null);
@@ -31457,7 +31477,7 @@ fn normalize_mutated_row(
             let coerced = if strict && changed {
                 col.prepare_insert_value(existing)?
             } else {
-                col.col_type.coerce_value(existing)
+                col.col_type.coerce_write_value(existing)
             };
             row.insert(col.name.clone(), coerced);
         }
