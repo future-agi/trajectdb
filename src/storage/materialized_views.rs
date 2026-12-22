@@ -508,6 +508,620 @@ impl MvFilter {
             MvFilter::Not(inner) => !inner.eval(row),
         }
     }
+
+    /// True static recursive AST check of whether any predicate or nested expression in this
+    /// filter references `cost_usd` (or `cost`). Inspects every branch of `if(...)`, `CASE`,
+    /// `coalesce(...)`/`ifNull(...)`, `CAST(...)`, `IN`, `BETWEEN`, binary/unary operators, and
+    /// function arguments without short-circuiting or evaluating against a dummy span.
+    pub(crate) fn reads_cost_usd(&self) -> bool {
+        match self {
+            MvFilter::IsNotNull(f)
+            | MvFilter::IsNotEmpty(f)
+            | MvFilter::Equals { field: f, .. }
+            | MvFilter::NotEquals { field: f, .. }
+            | MvFilter::GreaterThan { field: f, .. }
+            | MvFilter::GreaterOrEqual { field: f, .. }
+            | MvFilter::LessThan { field: f, .. }
+            | MvFilter::LessOrEqual { field: f, .. } => mv_expr_reads_cost_usd(f),
+            MvFilter::And(items) | MvFilter::Or(items) => {
+                items.iter().any(MvFilter::reads_cost_usd)
+            }
+            MvFilter::Not(inner) => inner.reads_cost_usd(),
+        }
+    }
+}
+
+fn is_single_quoted_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' || bytes[bytes.len() - 1] != b'\'' {
+        return false;
+    }
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn is_mv_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_cost_column_ident(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(trimmed)
+        .trim();
+    let col = if let Some((prefix, rest)) = stripped.split_once('.') {
+        let p = prefix.trim().trim_matches('`');
+        if p.eq_ignore_ascii_case("spans") {
+            rest.trim().trim_matches('`')
+        } else {
+            return false;
+        }
+    } else {
+        stripped
+    };
+    col.eq_ignore_ascii_case("cost_usd") || col.eq_ignore_ascii_case("cost")
+}
+
+fn split_top_level_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() < kw_bytes.len() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut in_backtick = false;
+    let mut i = 0usize;
+    while i + kw_bytes.len() <= bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && bytes[i..i + kw_bytes.len()].eq_ignore_ascii_case(kw_bytes) {
+            let left_ok = i == 0 || !is_mv_ident_byte(bytes[i - 1]);
+            let right_ok =
+                i + kw_bytes.len() == bytes.len() || !is_mv_ident_byte(bytes[i + kw_bytes.len()]);
+            if left_ok && right_ok {
+                return Some((s[..i].trim(), s[i + kw_bytes.len()..].trim()));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_leading_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() <= kw_bytes.len() || !bytes[..kw_bytes.len()].eq_ignore_ascii_case(kw_bytes) {
+        return None;
+    }
+    if is_mv_ident_byte(bytes[kw_bytes.len()]) {
+        return None;
+    }
+    Some(s[kw_bytes.len()..].trim())
+}
+
+fn strip_trailing_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() <= kw_bytes.len()
+        || !bytes[bytes.len() - kw_bytes.len()..].eq_ignore_ascii_case(kw_bytes)
+    {
+        return None;
+    }
+    if is_mv_ident_byte(bytes[bytes.len() - kw_bytes.len() - 1]) {
+        return None;
+    }
+    Some(s[..bytes.len() - kw_bytes.len()].trim())
+}
+
+/// Extract subexpressions of a top-level `CASE [x] WHEN ... THEN ... [ELSE ...] END` expression.
+fn split_case_subexprs(s: &str) -> Option<Vec<&str>> {
+    let after_case = strip_leading_keyword_ci(s, "CASE")?;
+    let body = strip_trailing_keyword_ci(after_case, "END")?;
+    let bytes = body.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut depth = 0usize;
+    let mut case_depth = 0usize;
+    let mut in_quote = false;
+    let mut in_backtick = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            let match_kw = |pos: usize, kw: &[u8]| -> bool {
+                pos + kw.len() <= bytes.len()
+                    && bytes[pos..pos + kw.len()].eq_ignore_ascii_case(kw)
+                    && (pos == 0 || !is_mv_ident_byte(bytes[pos - 1]))
+                    && (pos + kw.len() == bytes.len() || !is_mv_ident_byte(bytes[pos + kw.len()]))
+            };
+            if match_kw(i, b"CASE") {
+                case_depth += 1;
+                i += 4;
+                continue;
+            }
+            if match_kw(i, b"END") {
+                case_depth = case_depth.saturating_sub(1);
+                i += 3;
+                continue;
+            }
+            if case_depth == 0 {
+                let matched_len = if match_kw(i, b"WHEN") || match_kw(i, b"THEN") || match_kw(i, b"ELSE") {
+                    4
+                } else {
+                    0
+                };
+                if matched_len > 0 {
+                    let seg = body[seg_start..i].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    i += matched_len;
+                    seg_start = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    let tail = body[seg_start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    Some(parts)
+}
+
+pub(crate) fn mv_expr_reads_cost_usd(raw: &str) -> bool {
+    mv_expr_reads_cost_usd_depth(raw, 0)
+}
+
+fn mv_expr_reads_cost_usd_depth(raw: &str, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty()
+        || is_single_quoted_literal(s)
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return false;
+    }
+
+    // `CASE [expr] WHEN cond THEN val [ELSE val] END`
+    if let Some(parts) = split_case_subexprs(s) {
+        return parts
+            .into_iter()
+            .any(|p| mv_condition_reads_cost_usd(p, depth + 1));
+    }
+
+    // Function calls `func(arg1, arg2, ...)` including `if(...)`, `coalesce(...)`,
+    // `ifNull(...)`, `multiIf(...)`, `CAST(expr AS type)`, `arrayElement(...)`, etc.
+    if let Some((func_name, inner)) = split_func_call(s) {
+        if func_name.eq_ignore_ascii_case("cast")
+            && let Some((expr_part, _type_part)) = split_top_level_keyword_ci(inner, "AS")
+        {
+            return mv_expr_reads_cost_usd_depth(expr_part, depth + 1);
+        }
+        let args = split_expr_args(inner);
+        return args
+            .into_iter()
+            .any(|a| mv_condition_reads_cost_usd(a, depth + 1));
+    }
+
+    // Binary arithmetic (+, -, *, /) outside quotes & parens — inspect BOTH operands.
+    if let Some((lhs, _op, rhs)) = split_top_level_arith(s) {
+        return mv_expr_reads_cost_usd_depth(lhs, depth + 1)
+            || mv_expr_reads_cost_usd_depth(rhs, depth + 1);
+    }
+
+    // Unary `+` / `-`
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+        return mv_expr_reads_cost_usd_depth(rest, depth + 1);
+    }
+
+    is_cost_column_ident(s)
+}
+
+fn mv_condition_reads_cost_usd(raw: &str, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return false;
+    }
+    // Check `CASE` before top-level boolean/comparison keywords so `WHEN`/`AND` inside CASE
+    // stay scoped to the CASE expression.
+    if let Some(parts) = split_case_subexprs(s) {
+        return parts
+            .into_iter()
+            .any(|p| mv_condition_reads_cost_usd(p, depth + 1));
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "OR") {
+        return mv_condition_reads_cost_usd(lhs, depth + 1)
+            || mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "BETWEEN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        if mv_expr_reads_cost_usd_depth(lhs_clean, depth + 1) {
+            return true;
+        }
+        if let Some((low, high)) = split_top_level_keyword_ci(rhs, "AND") {
+            return mv_expr_reads_cost_usd_depth(low, depth + 1)
+                || mv_condition_reads_cost_usd(high, depth + 1);
+        }
+        return mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "AND") {
+        return mv_condition_reads_cost_usd(lhs, depth + 1)
+            || mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some(rest) = strip_leading_keyword_ci(s, "NOT") {
+        return mv_condition_reads_cost_usd(rest, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "IN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        if mv_expr_reads_cost_usd_depth(lhs_clean, depth + 1) {
+            return true;
+        }
+        let rhs_inner = strip_outer_parens(rhs);
+        return split_expr_args(rhs_inner)
+            .into_iter()
+            .any(|item| mv_expr_reads_cost_usd_depth(item, depth + 1));
+    }
+    if let Some(lhs) = strip_trailing_keyword_ci(s, "NULL") {
+        if let Some(before_not) = strip_trailing_keyword_ci(lhs, "NOT")
+            && let Some(expr_lhs) = strip_trailing_keyword_ci(before_not, "IS")
+        {
+            return mv_expr_reads_cost_usd_depth(expr_lhs, depth + 1);
+        }
+        if let Some(expr_lhs) = strip_trailing_keyword_ci(lhs, "IS") {
+            return mv_expr_reads_cost_usd_depth(expr_lhs, depth + 1);
+        }
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            return mv_expr_reads_cost_usd_depth(lhs, depth + 1)
+                || mv_expr_reads_cost_usd_depth(rhs, depth + 1);
+        }
+    }
+    mv_expr_reads_cost_usd_depth(s, depth + 1)
+}
+
+/// Statically collected, sorted, deduplicated non-cost column and attribute references read by
+/// a materialized view across its `WHERE`, `GROUP BY`, aggregate conditions, and aggregate
+/// argument expressions. Used by `LoadedMv::omitted_view_input_hash` so equal-`_version`
+/// rewrites of any statically referenced non-cost field (including fields inside `if()`/
+/// `multiIf()`/`CASE` cost bands) produce identical hash transitions across `auto_on` and
+/// `auto_off` replicas without probing sample cost values.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct MvStaticInputRefs {
+    pub(crate) columns: std::collections::BTreeSet<String>,
+    pub(crate) attributes: std::collections::BTreeSet<String>,
+    /// Set when an expression performs a dynamic attribute lookup (e.g.
+    /// `arrayElement(attributes, expr)` with a non-literal key) or exceeds recursion depth;
+    /// triggers a conservative fallback hashing all `span.attributes` entries.
+    pub(crate) has_dynamic_attribute_read: bool,
+}
+
+fn collect_mv_filter_input_refs(filter: &MvFilter, refs: &mut MvStaticInputRefs) {
+    match filter {
+        MvFilter::IsNotNull(f)
+        | MvFilter::IsNotEmpty(f)
+        | MvFilter::Equals { field: f, .. }
+        | MvFilter::NotEquals { field: f, .. }
+        | MvFilter::GreaterThan { field: f, .. }
+        | MvFilter::GreaterOrEqual { field: f, .. }
+        | MvFilter::LessThan { field: f, .. }
+        | MvFilter::LessOrEqual { field: f, .. } => collect_mv_expr_input_refs_depth(f, 0, refs),
+        MvFilter::And(items) | MvFilter::Or(items) => {
+            for item in items {
+                collect_mv_filter_input_refs(item, refs);
+            }
+        }
+        MvFilter::Not(inner) => collect_mv_filter_input_refs(inner, refs),
+    }
+}
+
+fn collect_mv_expr_input_refs_depth(raw: &str, depth: usize, refs: &mut MvStaticInputRefs) {
+    if depth > 32 {
+        refs.has_dynamic_attribute_read = true;
+        return;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty()
+        || is_single_quoted_literal(s)
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return;
+    }
+
+    if let Some(parts) = split_case_subexprs(s) {
+        for p in parts {
+            collect_mv_condition_input_refs(p, depth + 1, refs);
+        }
+        return;
+    }
+
+    if let Some((func_name, inner)) = split_func_call(s) {
+        if func_name.eq_ignore_ascii_case("cast")
+            && let Some((expr_part, _type_part)) = split_top_level_keyword_ci(inner, "AS")
+        {
+            collect_mv_expr_input_refs_depth(expr_part, depth + 1, refs);
+            return;
+        }
+        let args = split_expr_args(inner);
+        if func_name.eq_ignore_ascii_case("tostartofinterval") && args.len() == 2 {
+            collect_mv_expr_input_refs_depth(args[0], depth + 1, refs);
+            if parse_interval_granularity(args[1]).is_none() {
+                collect_mv_condition_input_refs(args[1], depth + 1, refs);
+            }
+            return;
+        }
+        if func_name.eq_ignore_ascii_case("arrayelement") && args.len() == 2 {
+            let col = strip_outer_parens(args[0].trim()).trim_matches('`');
+            let bare = col.rsplit('.').next().unwrap_or(col);
+            if !matches!(
+                bare.to_ascii_lowercase().as_str(),
+                "attributes"
+                    | "attrs_string"
+                    | "attrs_num"
+                    | "attrs_bool"
+                    | "metadata"
+                    | "resource_attrs"
+                    | "attr"
+            ) {
+                collect_mv_expr_input_refs_depth(args[0], depth + 1, refs);
+            }
+            let key_expr = strip_outer_parens(args[1].trim());
+            if is_single_quoted_literal(key_expr) {
+                let unescaped = key_expr[1..key_expr.len() - 1].replace("''", "'");
+                refs.attributes.insert(unescaped);
+            } else {
+                collect_mv_condition_input_refs(args[1], depth + 1, refs);
+                refs.has_dynamic_attribute_read = true;
+            }
+            return;
+        }
+        for a in args {
+            collect_mv_condition_input_refs(a, depth + 1, refs);
+        }
+        return;
+    }
+
+    if let Some((lhs, _op, rhs)) = split_top_level_arith(s) {
+        collect_mv_expr_input_refs_depth(lhs, depth + 1, refs);
+        collect_mv_expr_input_refs_depth(rhs, depth + 1, refs);
+        return;
+    }
+
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+        collect_mv_expr_input_refs_depth(rest, depth + 1, refs);
+        return;
+    }
+
+    let col = s.trim_matches('`').trim();
+    if !col.is_empty() && !is_cost_column_ident(col) {
+        refs.columns.insert(col.to_string());
+    }
+}
+
+fn collect_mv_condition_input_refs(raw: &str, depth: usize, refs: &mut MvStaticInputRefs) {
+    if depth > 32 {
+        refs.has_dynamic_attribute_read = true;
+        return;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return;
+    }
+    if let Some(parts) = split_case_subexprs(s) {
+        for p in parts {
+            collect_mv_condition_input_refs(p, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "OR") {
+        collect_mv_condition_input_refs(lhs, depth + 1, refs);
+        collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "BETWEEN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        collect_mv_expr_input_refs_depth(lhs_clean, depth + 1, refs);
+        if let Some((low, high)) = split_top_level_keyword_ci(rhs, "AND") {
+            collect_mv_expr_input_refs_depth(low, depth + 1, refs);
+            collect_mv_condition_input_refs(high, depth + 1, refs);
+        } else {
+            collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "AND") {
+        collect_mv_condition_input_refs(lhs, depth + 1, refs);
+        collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        return;
+    }
+    if let Some(rest) = strip_leading_keyword_ci(s, "NOT") {
+        collect_mv_condition_input_refs(rest, depth + 1, refs);
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "IN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        collect_mv_expr_input_refs_depth(lhs_clean, depth + 1, refs);
+        let rhs_inner = strip_outer_parens(rhs);
+        for item in split_expr_args(rhs_inner) {
+            collect_mv_expr_input_refs_depth(item, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some(lhs) = strip_trailing_keyword_ci(s, "NULL") {
+        if let Some(before_not) = strip_trailing_keyword_ci(lhs, "NOT")
+            && let Some(expr_lhs) = strip_trailing_keyword_ci(before_not, "IS")
+        {
+            collect_mv_expr_input_refs_depth(expr_lhs, depth + 1, refs);
+            return;
+        }
+        if let Some(expr_lhs) = strip_trailing_keyword_ci(lhs, "IS") {
+            collect_mv_expr_input_refs_depth(expr_lhs, depth + 1, refs);
+            return;
+        }
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            collect_mv_expr_input_refs_depth(lhs, depth + 1, refs);
+            collect_mv_expr_input_refs_depth(rhs, depth + 1, refs);
+            return;
+        }
+    }
+    collect_mv_expr_input_refs_depth(s, depth + 1, refs);
+}
+
+fn hash_json_value_typed(val: Option<&JsonValue>, buf: &mut Vec<u8>) {
+    match val {
+        None => buf.push(0),
+        Some(JsonValue::Null) => buf.push(1),
+        Some(JsonValue::Bool(b)) => {
+            buf.push(2);
+            buf.push(u8::from(*b));
+        }
+        Some(JsonValue::Int(i)) => {
+            buf.push(3);
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+        Some(JsonValue::Float(f)) => {
+            buf.push(4);
+            let bits = if *f == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        Some(JsonValue::String(s)) => {
+            buf.push(5);
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        Some(JsonValue::Array(arr)) => {
+            buf.push(6);
+            buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+            for item in arr {
+                hash_json_value_typed(Some(item), buf);
+            }
+        }
+        Some(JsonValue::Object(map)) => {
+            buf.push(7);
+            buf.extend_from_slice(&(map.len() as u32).to_le_bytes());
+            for (k, v) in map {
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                hash_json_value_typed(Some(v), buf);
+            }
+        }
+    }
 }
 
 fn json_scalar_equals(v: &JsonValue, target: &str) -> bool {
@@ -899,6 +1513,84 @@ impl MaterializedViewDef {
     pub fn with_rls_filters(mut self, rls_filters: Vec<(String, String)>) -> Self {
         self.rls_filters = rls_filters;
         self
+    }
+
+    /// True static recursive AST check of whether any clause of this materialized view
+    /// (`WHERE`, `GROUP BY`, aggregate expressions, `argMax`/`argMin` arguments, or `*IfState`
+    /// combinator conditions) references `cost_usd` (or `cost`).
+    pub(crate) fn reads_cost_usd(&self) -> bool {
+        if self.where_filter.as_ref().is_some_and(MvFilter::reads_cost_usd) {
+            return true;
+        }
+        if self.group_by_keys.iter().any(|k| match k {
+            MvGroupKey::Column(c)
+            | MvGroupKey::TimeBucket { column: c, .. }
+            | MvGroupKey::Expr { expr: c, .. } => mv_expr_reads_cost_usd(c),
+            MvGroupKey::Attribute { .. } => false,
+        }) {
+            return true;
+        }
+        self.aggregates.iter().any(|a| {
+            mv_expr_reads_cost_usd(&a.expr)
+                || a.condition.as_ref().is_some_and(MvFilter::reads_cost_usd)
+                || match &a.func {
+                    MvAggregateFunc::Count
+                    | MvAggregateFunc::Sum
+                    | MvAggregateFunc::Avg
+                    | MvAggregateFunc::Min
+                    | MvAggregateFunc::Max
+                    | MvAggregateFunc::Uniq
+                    | MvAggregateFunc::Quantile(_)
+                    | MvAggregateFunc::Quantiles(_) => false,
+                    MvAggregateFunc::ArgMax { arg_expr }
+                    | MvAggregateFunc::ArgMin { arg_expr } => mv_expr_reads_cost_usd(arg_expr),
+                }
+        })
+    }
+
+    /// Exhaustively collect every non-`cost_usd` column and attribute statically referenced by
+    /// this view's `WHERE`, `GROUP BY`, aggregate conditions, and aggregate argument expressions
+    /// (including every branch of `if(...)`, `multiIf(...)`, `CASE`, `coalesce(...)`, etc.).
+    pub(crate) fn static_non_cost_input_refs(&self) -> MvStaticInputRefs {
+        let mut refs = MvStaticInputRefs::default();
+        if let Some(ref wf) = self.where_filter {
+            collect_mv_filter_input_refs(wf, &mut refs);
+        }
+        for gk in &self.group_by_keys {
+            match gk {
+                MvGroupKey::Column(c)
+                | MvGroupKey::TimeBucket { column: c, .. }
+                | MvGroupKey::Expr { expr: c, .. } => {
+                    collect_mv_expr_input_refs_depth(c, 0, &mut refs);
+                }
+                MvGroupKey::Attribute { key, .. } => {
+                    refs.attributes.insert(key.clone());
+                }
+            }
+        }
+        for agg in &self.aggregates {
+            let trimmed = agg.expr.trim();
+            if !matches!(trimmed, "" | "*" | "1") {
+                collect_mv_expr_input_refs_depth(trimmed, 0, &mut refs);
+            }
+            if let Some(ref cond) = agg.condition {
+                collect_mv_filter_input_refs(cond, &mut refs);
+            }
+            match &agg.func {
+                MvAggregateFunc::Count
+                | MvAggregateFunc::Sum
+                | MvAggregateFunc::Avg
+                | MvAggregateFunc::Min
+                | MvAggregateFunc::Max
+                | MvAggregateFunc::Uniq
+                | MvAggregateFunc::Quantile(_)
+                | MvAggregateFunc::Quantiles(_) => {}
+                MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
+                    collect_mv_expr_input_refs_depth(arg_expr, 0, &mut refs);
+                }
+            }
+        }
+        refs
     }
 
     /// Enforce multi-tenant owner/admin access check (P0 #6).
@@ -2317,8 +3009,19 @@ impl MvGroupEntry {
 struct SeenSpanRecord {
     version: u64,
     is_deleted: bool,
+    /// `true` when `contribs` carries exact contributions / deterministic fingerprints for ALL
+    /// aggregate variants (encoded in `flags` bit 1; pre-upgrade `dev` builds wrote bit 1 = 0 and
+    /// left non-retractable `Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax` slots as `None`).
+    has_full_contribs: bool,
+    /// Provenance of the span's `cost_usd` (encoded in `flags` bits 2..=3; 0 extra bytes, ignored
+    /// by older builds).
+    cost_provenance: crate::model::span::CostProvenance,
+    /// Optional 64-bit pricing-inputs hash for level-2 omitted auto-priceable spans (`AutoEstimated`
+    /// / `OmittedLevel2`, encoded after `contribs` when `flags` bit 4 is set; `None` at level 1).
+    pricing_hash: Option<u64>,
     group_key: String,
-    /// Per-aggregate reversible contribution (`Some(val)` for Sum/Avg, `Some(1.0)` for Count).
+    /// Per-aggregate contribution (`Some(val)` for Sum/Avg/Quantile, `Some(1.0)` for Count, or
+    /// deterministic 52-bit fingerprint for Min/Max/Uniq/ArgMin/ArgMax).
     contribs: Vec<Option<f64>>,
 }
 
@@ -2339,6 +3042,9 @@ impl SeenSpanRecord {
         Some(Self {
             version,
             is_deleted,
+            has_full_contribs: false,
+            cost_provenance: crate::model::span::CostProvenance::Legacy,
+            pricing_hash: None,
             group_key,
             contribs,
         })
@@ -2346,7 +3052,11 @@ impl SeenSpanRecord {
 
     fn encode_bin(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.version.to_le_bytes());
-        out.push(u8::from(self.is_deleted));
+        let flags = u8::from(self.is_deleted)
+            | if self.has_full_contribs { 2 } else { 0 }
+            | self.cost_provenance.to_mv_flags_bits()
+            | if self.pricing_hash.is_some() { 16 } else { 0 };
+        out.push(flags);
         let gk = self.group_key.as_bytes();
         out.extend_from_slice(&(gk.len() as u32).to_le_bytes());
         out.extend_from_slice(gk);
@@ -2360,6 +3070,9 @@ impl SeenSpanRecord {
                 }
                 None => out.push(0),
             }
+        }
+        if let Some(ph) = self.pricing_hash {
+            out.extend_from_slice(&ph.to_le_bytes());
         }
     }
 
@@ -2379,6 +3092,9 @@ impl SeenSpanRecord {
         let version = u64::from_le_bytes(ver_b.try_into().unwrap());
         let flags = take(1, pos)?[0];
         let is_deleted = (flags & 1) != 0;
+        let has_full_contribs = (flags & 2) != 0;
+        let cost_provenance = crate::model::span::CostProvenance::from_mv_flags(flags);
+        let has_pricing_hash = (flags & 16) != 0;
         let gk_len = u32::from_le_bytes(take(4, pos)?.try_into().unwrap()) as usize;
         let gk_bytes = take(gk_len, pos)?;
         let group_key = std::str::from_utf8(gk_bytes)
@@ -2395,9 +3111,17 @@ impl SeenSpanRecord {
                 contribs.push(Some(v));
             }
         }
+        let pricing_hash = if has_pricing_hash {
+            Some(u64::from_le_bytes(take(8, pos)?.try_into().unwrap()))
+        } else {
+            None
+        };
         Ok(Self {
             version,
             is_deleted,
+            has_full_contribs,
+            cost_provenance,
+            pricing_hash,
             group_key,
             contribs,
         })
@@ -3421,6 +4145,12 @@ struct LoadedMv {
     /// rewrite can refuse such an MV before copying any group (`TRA-288`).
     empty_project_live_groups: u64,
     upgrade_snapshot: bool,
+    /// Precomputed static check of whether `def.where_filter` references `cost_usd` (or `cost`).
+    where_reads_cost: bool,
+    /// Precomputed static check of whether any clause of `def` references `cost_usd` (or `cost`).
+    mv_reads_cost: bool,
+    /// Precomputed sorted, deduplicated non-cost columns/attributes referenced anywhere in `def`.
+    static_non_cost_refs: MvStaticInputRefs,
 }
 
 /// Whether `entry` is a live group (unconditional `COUNT` state not 0) whose `key` group value
@@ -3463,6 +4193,16 @@ impl LoadedMv {
                 matches!(gk, MvGroupKey::Column(c) if c.trim().eq_ignore_ascii_case("project_id"))
             })
             .map(|gk| gk.output_name().to_string());
+        let where_reads_cost = def
+            .where_filter
+            .as_ref()
+            .is_some_and(MvFilter::reads_cost_usd);
+        let mv_reads_cost = where_reads_cost || def.reads_cost_usd();
+        let static_non_cost_refs = if mv_reads_cost {
+            def.static_non_cost_input_refs()
+        } else {
+            MvStaticInputRefs::default()
+        };
         Self {
             generation: NEXT_MV_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
             def,
@@ -3483,6 +4223,9 @@ impl LoadedMv {
             project_key,
             empty_project_live_groups: 0,
             upgrade_snapshot: false,
+            where_reads_cost,
+            mv_reads_cost,
+            static_non_cost_refs,
         }
     }
 
@@ -3552,7 +4295,14 @@ impl LoadedMv {
         prev: &SeenSpanRecord,
         touched_groups: &mut HashSet<String>,
     ) {
-        if prev.is_deleted || prev.group_key.is_empty() {
+        let allow_global_retraction =
+            crate::cluster::apply_level::global_mv_retraction_active();
+        let no_group_to_retract = if allow_global_retraction {
+            prev.group_key.is_empty() && prev.contribs.is_empty()
+        } else {
+            prev.group_key.is_empty()
+        };
+        if prev.is_deleted || no_group_to_retract {
             return;
         }
         self.has_retraction = true;
@@ -3667,6 +4417,20 @@ impl LoadedMv {
         });
 
         let mut retracted_prior = false;
+        let allow_equal_ver_replace =
+            crate::cluster::apply_level::equal_version_span_replace_active();
+        let where_reads_cost = self.where_reads_cost;
+        let mv_reads_cost = self.mv_reads_cost;
+        let incoming_input_hash = if lww_key_bytes.is_some()
+            && matches!(
+                span.cost_provenance,
+                crate::model::span::CostProvenance::AutoEstimated
+                    | crate::model::span::CostProvenance::OmittedLevel2
+            ) {
+            Some(self.omitted_view_input_hash(span, accessor))
+        } else {
+            None
+        };
         if let Some(ref key_bytes) = lww_key_bytes
             && let Some(prev) = self
                 .seen_store
@@ -3675,17 +4439,82 @@ impl LoadedMv {
                 .or_else(|| prefetched_seen.get(key_bytes))
                 .cloned()
         {
-            // Identical (version, is_deleted) retry -> strictly idempotent skip!
-            if incoming_ver == prev.version && incoming_del == prev.is_deleted {
+            // Lower version, live arriving at equal version after tombstone, or a Multi-Raft
+            // entry below `LEVEL_EQUAL_VERSION_SPAN_REPLACE` at equal version -> ignore stale!
+            let incoming_rank = usize::from(allow_equal_ver_replace || incoming_del);
+            if !lww_winner_replaces(
+                prev.version,
+                prev.is_deleted,
+                0,
+                incoming_ver,
+                incoming_del,
+                incoming_rank,
+            ) {
                 return false;
             }
-            // Lower version or live arriving at equal version after tombstone -> ignore stale!
-            if !lww_winner_replaces(prev.version, prev.is_deleted, 0, incoming_ver, incoming_del, 0)
+            if incoming_ver == prev.version && incoming_del && prev.is_deleted {
+                // Identical duplicate tombstone -> strictly idempotent no-op.
+                return false;
+            }
+            let probe = CostReadProbeRowAccessor::new(accessor);
+            if incoming_ver == prev.version
+                && !incoming_del
+                && !prev.is_deleted
+                && self.preview_matches_seen(&probe, &prev)
+                && (!(probe.read_cost() || mv_reads_cost)
+                    || !crate::model::span::view_cost_provenance_needs_independence_check(
+                        prev.cost_provenance,
+                        prev.pricing_hash,
+                        span.cost_provenance,
+                        incoming_input_hash.unwrap_or(0),
+                    ))
             {
+                // Identical live retry at equal version with identical group & aggregate inputs
+                // -> strictly idempotent no-op (avoids redundant WAL deltas, never double-counts
+                // non-retractable aggregates, and preserves `has_retraction == false`).
+                // When the stored and incoming cost provenances (or omitted-cost pricing /
+                // cost-filtered view inputs) can correspond to a transition on a peer with a
+                // different `auto_cost_estimation` setting, require that evaluating the MV never
+                // read `cost_usd` (including threshold aggregates, conditional combinators, and
+                // `WHERE cost_usd` filters) so all replicas agree identically on retraction and
+                // `has_retraction`.
                 return false;
             }
-            // Winning higher version or tombstone: retract prior reversible contributions first!
+            // Winning higher version, equal-version rewrite, or tombstone: retract prior
+            // reversible contributions first!
             self.retract_seen_record(&prev, touched_groups);
+            if allow_equal_ver_replace
+                && incoming_ver == prev.version
+                && !prev.is_deleted
+                && where_reads_cost
+                && (matches!(
+                    prev.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                        | crate::model::span::CostProvenance::OmittedLevel2
+                        | crate::model::span::CostProvenance::Legacy
+                ) || span.replaced_eqver_ambiguous_cost)
+            {
+                // On a peer with the opposite `auto_cost_estimation` setting, `prev` may have
+                // matched the `cost_usd` WHERE filter and been retracted here; keep
+                // `has_retraction` identical across replicas. Gated on `allow_equal_ver_replace`
+                // so level-1 apply and level-1 open-time replay preserve exact v1.12.0/dev
+                // behavior on global (no GROUP BY) cost-filtered MVs.
+                self.has_retraction = true;
+            }
+            retracted_prior = true;
+        }
+        if !retracted_prior
+            && allow_equal_ver_replace
+            && span.replaced_eqver_ambiguous_cost
+            && where_reads_cost
+        {
+            // Pre-level-2 omitted row that failed this replica's `cost_usd` WHERE filter (leaving
+            // no prior seen record here) while passing on a peer with the opposite
+            // `auto_cost_estimation` setting: keep `has_retraction` and empty seen-record
+            // promotion identical across replicas. Tombstones omit a scope gate here to match
+            // `retract_seen_record` above (which never scope-checks tombstones because
+            // `compact_tombstone_copy` does not retain all RLS/tenant columns).
+            self.has_retraction = true;
             retracted_prior = true;
         }
 
@@ -3700,6 +4529,9 @@ impl LoadedMv {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: true,
+                    has_full_contribs: true,
+                    cost_provenance: crate::model::span::CostProvenance::Legacy,
+                    pricing_hash: None,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3710,12 +4542,16 @@ impl LoadedMv {
             return false;
         }
 
+        let pricing_hash = incoming_input_hash;
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor) {
             touched_groups.insert(canon_key.clone());
             if let Some(key_bytes) = lww_key_bytes {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
+                    has_full_contribs: true,
+                    cost_provenance: span.cost_provenance,
+                    pricing_hash,
                     group_key: canon_key,
                     contribs,
                 };
@@ -3723,12 +4559,26 @@ impl LoadedMv {
                 touched_seen.push((key_bytes, rec));
             }
             true
-        } else if retracted_prior {
-            // Prior live span was retracted because the newer version no longer matches `where_filter`.
+        } else if retracted_prior
+            || (where_reads_cost
+                && matches!(
+                    span.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                        | crate::model::span::CostProvenance::OmittedLevel2
+                ))
+        {
+            // Either a prior live span was retracted because the newer version no longer matches
+            // `where_filter`, or this is a post-level-2 omitted auto-priceable span filtered out
+            // by a `cost_usd` WHERE predicate (recorded with empty group/contribs + pricing_hash
+            // so equal-version rewrites match peers whose `auto_cost_estimation` passed the
+            // filter, while identical WAL replays stay no-ops).
             if let Some(key_bytes) = lww_key_bytes {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
+                    has_full_contribs: true,
+                    cost_provenance: span.cost_provenance,
+                    pricing_hash,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3780,6 +4630,9 @@ impl LoadedMv {
             let rec = SeenSpanRecord {
                 version: incoming_ver,
                 is_deleted: false,
+                has_full_contribs: true,
+                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                pricing_hash: None,
                 group_key: canon_key,
                 contribs,
             };
@@ -3790,6 +4643,9 @@ impl LoadedMv {
             let rec = SeenSpanRecord {
                 version: incoming_ver,
                 is_deleted: false,
+                has_full_contribs: true,
+                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                pricing_hash: None,
                 group_key: String::new(),
                 contribs: Vec::new(),
             };
@@ -3826,11 +4682,110 @@ impl LoadedMv {
         let rec = SeenSpanRecord {
             version: version_ns,
             is_deleted: true,
+            has_full_contribs: true,
+            cost_provenance: crate::model::span::CostProvenance::Legacy,
+            pricing_hash: None,
             group_key: String::new(),
             contribs: Vec::new(),
         };
         self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
         touched_seen.push((key_bytes, rec));
+        true
+    }
+
+    /// Compute a deterministic 64-bit fingerprint for post-level-2 omitted-cost spans that is
+    /// strictly independent of node-local `auto_cost_estimation`. Always covers pricing inputs
+    /// (`model` and all token counters); for any `cost_usd`-reading MV (`self.mv_reads_cost` —
+    /// whether `cost_usd` appears in `WHERE`, `GROUP BY`, aggregate conditions, or aggregate
+    /// expressions), hashes the raw typed span values of every non-cost column and attribute
+    /// statically referenced anywhere in the view definition (including every branch of `if(...)`,
+    /// `multiIf(...)`, `CASE`, `coalesce(...)`, etc., with a conservative all-attributes fallback
+    /// for dynamic attribute lookups), so an equal-`_version` rewrite of any referenced field
+    /// retracts identically on `auto_on` and `auto_off` while rewrites of unreferenced fields and
+    /// restart WAL replays stay strict no-ops.
+    fn omitted_view_input_hash(&self, span: &Span, accessor: &dyn RowAccessor) -> u64 {
+        let base_hash = crate::model::span::span_pricing_inputs_hash(span);
+        if !self.mv_reads_cost {
+            return base_hash;
+        }
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"mv_cf_static_v1");
+        buf.extend_from_slice(&base_hash.to_le_bytes());
+        for col in &self.static_non_cost_refs.columns {
+            buf.push(b'C');
+            buf.extend_from_slice(&(col.len() as u32).to_le_bytes());
+            buf.extend_from_slice(col.as_bytes());
+            let val = accessor.get_value(col);
+            hash_json_value_typed(val.as_ref(), &mut buf);
+        }
+        for attr in &self.static_non_cost_refs.attributes {
+            buf.push(b'A');
+            buf.extend_from_slice(&(attr.len() as u32).to_le_bytes());
+            buf.extend_from_slice(attr.as_bytes());
+            let val = accessor.get_attribute(attr);
+            hash_json_value_typed(val.as_ref(), &mut buf);
+        }
+        if self.static_non_cost_refs.has_dynamic_attribute_read {
+            buf.push(b'D');
+            buf.extend_from_slice(&(span.attributes.len() as u32).to_le_bytes());
+            for (k, v) in &span.attributes {
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                hash_json_value_typed(Some(v), &mut buf);
+            }
+        }
+        let out = crate::crypto::blake3::hash(&buf);
+        u64::from_le_bytes(out[..8].try_into().unwrap())
+    }
+
+    /// Pure read-only check of whether `row` produces the exact same group key and aggregate
+    /// inputs/contributions already recorded in `prev` (without mutating `self.groups`).
+    fn preview_matches_seen(&self, row: &dyn RowAccessor, prev: &SeenSpanRecord) -> bool {
+        if !row.matches_mv_scope(&self.def) {
+            return prev.group_key.is_empty() && prev.contribs.is_empty();
+        }
+        if let Some(ref filter) = self.def.where_filter
+            && !filter.eval(row)
+        {
+            return prev.group_key.is_empty() && prev.contribs.is_empty();
+        }
+        let mut canon_parts = Vec::with_capacity(self.def.group_by_keys.len());
+        for gk in &self.def.group_by_keys {
+            canon_parts.push(extract_group_key(gk, row).to_canonical_string());
+        }
+        let canon_key = canon_parts.join("\x1f");
+        if canon_key != prev.group_key || self.def.aggregates.len() != prev.contribs.len() {
+            return false;
+        }
+        for (spec, prev_c) in self.def.aggregates.iter().zip(prev.contribs.iter()) {
+            let cur_c = if let Some(ref cond) = spec.condition
+                && !cond.eval(row)
+            {
+                None
+            } else {
+                preview_aggregate_contrib(spec, row)
+            };
+            let is_non_retractable = !matches!(
+                spec.func,
+                MvAggregateFunc::Count | MvAggregateFunc::Sum | MvAggregateFunc::Avg
+            );
+            // Pre-upgrade records (`!prev.has_full_contribs`) did not store fingerprints for
+            // non-retractable aggregates (`Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax`), so
+            // `preview_matches_seen` cannot prove those inputs are unchanged on its own: fail
+            // closed here (identical retries of stored pre-upgrade spans are already filtered by
+            // `spans_logically_equal` in `TrajectDb` before feeding MVs).
+            if !prev.has_full_contribs && is_non_retractable {
+                return false;
+            }
+            let same = match (cur_c, *prev_c) {
+                (Some(a), Some(b)) => (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits(),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
         true
     }
 
@@ -5297,6 +6252,16 @@ impl MaterializedViewCatalog {
         if_not_exists: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<bool> {
+        self.create_mv_with_coverage_at_step(def, if_not_exists, raft_step, true)
+    }
+
+    pub(crate) fn create_mv_with_coverage_at_step(
+        &self,
+        def: MaterializedViewDef,
+        if_not_exists: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        initial_coverage_valid: bool,
+    ) -> Result<bool> {
         Self::validate_definition(&def)?;
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -5328,6 +6293,9 @@ impl MaterializedViewCatalog {
         drop(guard);
         let is_spans_mv = def.source_table == MvSourceTable::Spans;
         let mut loaded = LoadedMv::new(def);
+        if is_spans_mv {
+            loaded.coverage_valid = initial_coverage_valid;
+        }
         if let Some((sid, ridx, step)) = raft_step {
             loaded.record_raft_step(sid, ridx, step);
         }
@@ -5339,7 +6307,12 @@ impl MaterializedViewCatalog {
         guard.insert(loaded);
         self.update_source_counts(&guard);
         if is_spans_mv {
-            self.span_coverage_valid.store(true, AtomicOrdering::Release);
+            let span_cov = guard
+                .views
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+            self.span_coverage_valid
+                .store(span_cov, AtomicOrdering::Release);
         }
         Ok(true)
     }
@@ -6253,9 +7226,181 @@ impl MaterializedViewCatalog {
         Ok(())
     }
 
+    /// Return indices in `spans` for which every matching loaded `Spans` MV already holds a live
+    /// `SeenSpanRecord` at the exact same `span.lww_version()`. Conservative: returns false for a
+    /// span if any matching MV uses `ARRAY JOIN` expansion, has a corrupt state, or encounters a
+    /// seen-SST read error.
+    pub(crate) fn spans_with_live_seen_in_all_mvs(
+        &self,
+        spans: &[Span],
+        kr: Option<&KeyRing>,
+    ) -> HashSet<usize> {
+        let mut eligible: HashSet<usize> = spans
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sp)| {
+                ((sp.trace_id != TraceId::ZERO || sp.span_id != SpanId::ZERO)
+                    && !sp.is_lww_deleted())
+                    .then_some(i)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return eligible;
+        }
+        let span_mv_names: Vec<String> = {
+            let Ok(guard) = self.mvs.read() else {
+                return HashSet::new();
+            };
+            guard
+                .views
+                .iter()
+                .filter(|(_, mv)| mv.def.source_table == MvSourceTable::Spans)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        if span_mv_names.is_empty() {
+            return HashSet::new();
+        }
+        let raw_keys: Vec<Option<Vec<u8>>> = spans
+            .iter()
+            .map(|sp| {
+                (sp.trace_id != TraceId::ZERO || sp.span_id != SpanId::ZERO)
+                    .then(|| encode_span_lww_key(sp))
+            })
+            .collect();
+        for name in &span_mv_names {
+            let (to_check, lookup, has_array_join, corrupt) = {
+                let Ok(guard) = self.mvs.read() else {
+                    return HashSet::new();
+                };
+                let Some(mv) = guard.views.get(name) else {
+                    continue;
+                };
+                let mut keys_for_mv = Vec::new();
+                let mut matching_indices = Vec::new();
+                for &idx in &eligible {
+                    if mv.def.span_matches_live_scope(&spans[idx]) {
+                        matching_indices.push(idx);
+                        if let Some(ref k) = raw_keys[idx] {
+                            keys_for_mv.push(k.clone());
+                        }
+                    }
+                }
+                if matching_indices.is_empty() {
+                    continue;
+                }
+                let has_aj = !mv.def.const_array_joins.is_empty();
+                let corrupt = mv.state_corrupt;
+                let lookup = if has_aj || corrupt {
+                    None
+                } else {
+                    Some(mv.seen_store.lookup_keys(&keys_for_mv))
+                };
+                (matching_indices, lookup, has_aj, corrupt)
+            };
+            if has_array_join || corrupt {
+                for idx in to_check {
+                    eligible.remove(&idx);
+                }
+                if eligible.is_empty() {
+                    return eligible;
+                }
+                continue;
+            }
+            let Ok(prefetched) = lookup.expect("lookup constructed").read(kr) else {
+                for idx in to_check {
+                    eligible.remove(&idx);
+                }
+                if eligible.is_empty() {
+                    return eligible;
+                }
+                continue;
+            };
+            let Ok(guard) = self.mvs.read() else {
+                return HashSet::new();
+            };
+            let Some(mv) = guard.views.get(name) else {
+                continue;
+            };
+            for idx in to_check {
+                let Some(ref k) = raw_keys[idx] else {
+                    eligible.remove(&idx);
+                    continue;
+                };
+                let in_ver = spans[idx].lww_version();
+                let seen_ok = mv
+                    .seen_store
+                    .mem
+                    .get(k)
+                    .or_else(|| prefetched.get(k))
+                    .is_some_and(|rec| !rec.is_deleted && rec.version == in_ver);
+                if !seen_ok {
+                    eligible.remove(&idx);
+                }
+            }
+            if eligible.is_empty() {
+                return eligible;
+            }
+        }
+        eligible
+    }
+
     /// Sub-millisecond pre-aggregated read of an MV by its MV name or `TO <target_table>` name.
     pub fn query_mv_rows(&self, mv_or_target_name: &str) -> Result<Vec<MvRow>> {
         self.query_mv_rows_scoped(mv_or_target_name, None, true)
+    }
+
+    /// Test helper: downgrade in-memory `SeenSpanRecord`s for `mv_name` to pre-upgrade format
+    /// (`has_full_contribs = false` and `None` in every non-retractable aggregate slot) and
+    /// checkpoint the downgraded SST to disk so restart/upgrade paths can be exercised end-to-end.
+    #[cfg(test)]
+    pub(crate) fn downgrade_seen_records_to_pre_upgrade(&self, mv_name: &str) -> Result<usize> {
+        let count = {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mv = guard
+                .views
+                .get_mut(mv_name)
+                .ok_or_else(|| DbError::NotFound(format!("materialized view '{mv_name}' not found")))?;
+            let non_retractable: Vec<bool> = mv
+                .def
+                .aggregates
+                .iter()
+                .map(|a| {
+                    !matches!(
+                        a.func,
+                        MvAggregateFunc::Count | MvAggregateFunc::Sum | MvAggregateFunc::Avg
+                    )
+                })
+                .collect();
+            let mut n = 0usize;
+            for rec in mv.seen_store.mem.values_mut() {
+                rec.has_full_contribs = false;
+                rec.cost_provenance = crate::model::span::CostProvenance::Legacy;
+                rec.pricing_hash = None;
+                for (slot, &is_nr) in rec.contribs.iter_mut().zip(non_retractable.iter()) {
+                    if is_nr {
+                        *slot = None;
+                    }
+                }
+                n += 1;
+            }
+            n
+        };
+        self.checkpoint_one(mv_name, None)?;
+        Ok(count)
+    }
+
+    /// Test helper: inspect whether `mv_name` currently has `has_retraction` set.
+    #[cfg(test)]
+    pub(crate) fn mv_has_retraction(&self, mv_name: &str) -> bool {
+        self.mvs
+            .read()
+            .ok()
+            .and_then(|g| g.views.get(mv_name).map(|v| v.has_retraction))
+            .unwrap_or(false)
     }
 
     /// Tenant-RLS-aware pre-aggregated read of an MV (P0 #6 / P0 #7):
@@ -7113,6 +8258,41 @@ impl RowAccessor for BoundRowAccessor<'_> {
             if clean.eq_ignore_ascii_case(alias) {
                 return Some(JsonValue::String(val.to_string()));
             }
+        }
+        self.inner.get_value(field)
+    }
+
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.inner.get_attribute(key)
+    }
+}
+
+struct CostReadProbeRowAccessor<'a> {
+    inner: &'a dyn RowAccessor,
+    read_cost: std::cell::Cell<bool>,
+}
+
+impl<'a> CostReadProbeRowAccessor<'a> {
+    fn new(inner: &'a dyn RowAccessor) -> Self {
+        Self {
+            inner,
+            read_cost: std::cell::Cell::new(false),
+        }
+    }
+
+    fn read_cost(&self) -> bool {
+        self.read_cost.get()
+    }
+}
+
+impl RowAccessor for CostReadProbeRowAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        self.inner.matches_mv_scope(def)
+    }
+
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        if matches!(field, "cost" | "cost_usd") {
+            self.read_cost.set(true);
         }
         self.inner.get_value(field)
     }
@@ -8060,8 +9240,92 @@ fn extract_group_key(gk: &MvGroupKey, row: &dyn RowAccessor) -> JsonValue {
     }
 }
 
-/// Update one aggregate state and return its reversible numeric contribution
-/// (`Some(1.0)` for Count, `Some(n)` for Sum/Avg) for LWW retraction tracking.
+/// Deterministic 52-bit exact finite `f64` fingerprint (`>= 2.0`) stored in `SeenSpanRecord.contribs`
+/// for non-retractable aggregates (`Min`/`Max`/`Uniq`/`ArgMin`/`ArgMax`) so identical equal-version
+/// retries are detected as strict no-ops without changing the `SeenSpanRecord` wire layout.
+fn blake3_fingerprint_f64(bytes: &[u8]) -> f64 {
+    let digest = crate::crypto::blake3::hash(bytes);
+    let raw = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    ((raw >> 12) + 2) as f64
+}
+
+fn encode_scalar_for_fingerprint(scalar: &AggregateScalar, out: &mut Vec<u8>) {
+    match scalar {
+        AggregateScalar::Int(i) => {
+            out.push(1);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        AggregateScalar::Float(f) => {
+            out.push(2);
+            let bits = if *f == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        AggregateScalar::String(s) => {
+            out.push(3);
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+}
+
+fn scalar_fingerprint_f64(scalar: &AggregateScalar) -> f64 {
+    let mut buf = Vec::with_capacity(24);
+    encode_scalar_for_fingerprint(scalar, &mut buf);
+    blake3_fingerprint_f64(&buf)
+}
+
+fn arg_pair_fingerprint_f64(val: &AggregateScalar, arg: &AggregateScalar) -> f64 {
+    let mut buf = Vec::with_capacity(48);
+    encode_scalar_for_fingerprint(val, &mut buf);
+    encode_scalar_for_fingerprint(arg, &mut buf);
+    blake3_fingerprint_f64(&buf)
+}
+
+/// Pure read-only preview matching [`update_aggregate_state`]'s exact contribution / fingerprint.
+fn preview_aggregate_contrib(spec: &MvAggregateSpec, row: &dyn RowAccessor) -> Option<f64> {
+    match &spec.func {
+        MvAggregateFunc::Count => {
+            if matches!(spec.expr.trim(), "" | "*" | "1")
+                || eval_mv_expr(&spec.expr, row)
+                    .is_some_and(|v| !matches!(v, JsonValue::Null))
+            {
+                Some(1.0)
+            } else {
+                None
+            }
+        }
+        MvAggregateFunc::Sum
+        | MvAggregateFunc::Avg
+        | MvAggregateFunc::Quantile(_)
+        | MvAggregateFunc::Quantiles(_) => eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()),
+        MvAggregateFunc::Min | MvAggregateFunc::Max => eval_mv_expr(&spec.expr, row)
+            .and_then(|v| AggregateScalar::from_json(&v))
+            .map(|s| scalar_fingerprint_f64(&s)),
+        MvAggregateFunc::Uniq => eval_mv_expr(&spec.expr, row).and_then(|v| {
+            if matches!(v, JsonValue::Null) {
+                return None;
+            }
+            let key_str = match v {
+                JsonValue::String(s) => s,
+                other => other.to_canonical_string(),
+            };
+            Some(blake3_fingerprint_f64(key_str.as_bytes()))
+        }),
+        MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
+            let val = eval_mv_expr(&spec.expr, row).and_then(|v| AggregateScalar::from_json(&v))?;
+            let arg = eval_mv_expr(arg_expr, row).and_then(|v| AggregateScalar::from_json(&v))?;
+            Some(arg_pair_fingerprint_f64(&val, &arg))
+        }
+    }
+}
+
+/// Update one aggregate state and return its contribution (`Some(1.0)` for Count, `Some(n)` for
+/// Sum/Avg/Quantile, or a deterministic input fingerprint for Min/Max/Uniq/ArgMin/ArgMax) for
+/// LWW retraction and identical-retry detection.
 fn update_aggregate_state(
     spec: &MvAggregateSpec,
     state: &mut AggregateState,
@@ -8096,7 +9360,9 @@ fn update_aggregate_state(
             if let Some(scalar) = eval_mv_expr(&spec.expr, row)
                 .and_then(|v| AggregateScalar::from_json(&v))
             {
+                let fp = scalar_fingerprint_f64(&scalar);
                 st.add(scalar);
+                return Some(fp);
             }
             None
         }
@@ -8104,7 +9370,9 @@ fn update_aggregate_state(
             if let Some(scalar) = eval_mv_expr(&spec.expr, row)
                 .and_then(|v| AggregateScalar::from_json(&v))
             {
+                let fp = scalar_fingerprint_f64(&scalar);
                 st.add(scalar);
+                return Some(fp);
             }
             None
         }
@@ -8116,13 +9384,16 @@ fn update_aggregate_state(
                     JsonValue::String(s) => s,
                     other => other.to_canonical_string(),
                 };
+                let fp = blake3_fingerprint_f64(key_str.as_bytes());
                 st.add(&key_str);
+                return Some(fp);
             }
             None
         }
         AggregateState::Quantile(st) => {
             if let Some(n) = eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()) {
                 st.add(n);
+                return Some(n);
             }
             None
         }
@@ -8133,7 +9404,9 @@ fn update_aggregate_state(
                 let arg = eval_mv_expr(arg_expr, row)
                     .and_then(|v| AggregateScalar::from_json(&v));
                 if let (Some(v), Some(a)) = (val, arg) {
+                    let fp = arg_pair_fingerprint_f64(&v, &a);
                     st.add(v, a);
+                    return Some(fp);
                 }
             }
             None
@@ -8145,7 +9418,9 @@ fn update_aggregate_state(
                 let arg = eval_mv_expr(arg_expr, row)
                     .and_then(|v| AggregateScalar::from_json(&v));
                 if let (Some(v), Some(a)) = (val, arg) {
+                    let fp = arg_pair_fingerprint_f64(&v, &a);
                     st.add(v, a);
+                    return Some(fp);
                 }
             }
             None
@@ -8214,6 +9489,316 @@ mod tests {
         };
         assert!(scope(true));
         assert!(!scope(false));
+    }
+
+    #[test]
+    fn equal_version_span_rewrite_retracts_and_replaces_while_identical_retry_is_noop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_eqver_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        let def = MaterializedViewDef::new(
+            "mv_eqver",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("name".into())],
+            None,
+            vec![
+                MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+            ],
+        );
+        cat.create_mv(def, false).unwrap();
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let make = |name: &str, cost: f64, ver: i64, del: bool| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.to_string(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            if del {
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(1));
+            }
+            sp
+        };
+
+        assert_eq!(cat.on_spans_ingested(&[make("c_first", 10.0, 7, false)]).unwrap(), 1);
+        // Exact identical retry at equal version -> 0 updates, no retraction flag.
+        assert_eq!(cat.on_spans_ingested(&[make("c_first", 10.0, 7, false)]).unwrap(), 0);
+        // Equal-version rewrite changing group and sum -> retracts c_first, applies c_second.
+        assert_eq!(cat.on_spans_ingested(&[make("c_second", 25.0, 7, false)]).unwrap(), 1);
+        let rows = cat.query_mv_rows("mv_eqver").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].group_keys["name"].as_str(), Some("c_second"));
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(1));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+
+        // Equal-version tombstone beats live row; equal-version live after tombstone is ignored.
+        assert_eq!(cat.on_spans_ingested(&[make("c_tomb", 0.0, 7, true)]).unwrap(), 1);
+        assert!(cat.query_mv_rows("mv_eqver").unwrap().is_empty());
+        assert_eq!(cat.on_spans_ingested(&[make("c_ghost", 99.0, 7, false)]).unwrap(), 0);
+        assert!(cat.query_mv_rows("mv_eqver").unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_retry_preserves_non_retractable_mvs_and_global_mv_retraction_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_EQUAL_VERSION_SPAN_REPLACE, LEVEL_GLOBAL_MV_RETRACTION,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_nonretract_global_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+
+        // 1. Non-retractable MV (quantile / min / max / uniq / argMax / argMin):
+        //    identical retries at equal version MUST be strict no-ops (zero double-counting,
+        //    `has_retraction == false`).
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_nonretract",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("model".into())],
+                None,
+                vec![
+                    MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                    MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+                    MvAggregateSpec::new("min_cost", MvAggregateFunc::Min, "cost_usd"),
+                    MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost_usd"),
+                    MvAggregateSpec::new("uniq_u", MvAggregateFunc::Uniq, "user_id"),
+                    MvAggregateSpec::new("p50_cost", MvAggregateFunc::Quantile(0.5), "cost_usd"),
+                    MvAggregateSpec::new(
+                        "top_name",
+                        MvAggregateFunc::ArgMax {
+                            arg_expr: "cost_usd".into(),
+                        },
+                        "name",
+                    ),
+                ],
+            ),
+            false,
+        )
+        .unwrap();
+
+        let tid = TraceId::new_random();
+        let s1_id = SpanId::new_random();
+        let s2_id = SpanId::new_random();
+        let s3_id = SpanId::new_random();
+        let make = |sid: SpanId, name: &str, user: &str, cost: f64, ver: i64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                model: "gpt-4o".into(),
+                name: name.into(),
+                user_id: user.into(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            sp
+        };
+
+        let sp1 = make(s1_id, "low", "u1", 10.0, 7);
+        let sp2 = make(s2_id, "mid", "u2", 100.0, 7);
+        let sp3 = make(s3_id, "high", "u3", 200.0, 7);
+        assert_eq!(cat.on_spans_ingested(&[sp1.clone(), sp2, sp3]).unwrap(), 3);
+
+        // Retry `sp1` five times identically: if DDSketch double-counted it, p50 would collapse
+        // from ~100.0 down to ~10.0 and `has_retraction` would flip true.
+        for _ in 0..5 {
+            assert_eq!(cat.on_spans_ingested(std::slice::from_ref(&sp1)).unwrap(), 0);
+        }
+        {
+            let guard = cat.mvs.read().unwrap();
+            assert!(
+                !guard.views["mv_nonretract"].has_retraction,
+                "identical retry on non-retractable MV must not set has_retraction"
+            );
+        }
+        let rows = cat.query_mv_rows("mv_nonretract").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(3));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 310.0).abs() < 1e-9);
+        assert!((rows[0].values["min_cost"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert!((rows[0].values["max_cost"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert_eq!(rows[0].values["uniq_u"].as_u64(), Some(3));
+        let p50 = rows[0].values["p50_cost"].as_f64().unwrap();
+        assert!(
+            p50 > 80.0 && p50 < 120.0,
+            "identical retries must not double-count quantile sketch (got p50={p50})"
+        );
+        assert_eq!(rows[0].values["top_name"].as_str(), Some("high"));
+
+        // A genuinely changed equal-version write DOES update and retract.
+        assert_eq!(
+            cat.on_spans_ingested(&[make(s1_id, "low_upd", "u4", 50.0, 7)])
+                .unwrap(),
+            1
+        );
+        let rows = cat.query_mv_rows("mv_nonretract").unwrap();
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(3));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 350.0).abs() < 1e-9);
+
+        // 2. Global (no GROUP BY) MV retraction follows `LEVEL_GLOBAL_MV_RETRACTION`:
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_global",
+                MvSourceTable::Spans,
+                None,
+                Vec::new(),
+                None,
+                vec![
+                    MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                    MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+                ],
+            ),
+            false,
+        )
+        .unwrap();
+        let g_sid = SpanId::new_random();
+        assert_eq!(
+            cat.on_spans_ingested(&[make(g_sid, "g1", "u1", 10.0, 1)])
+                .unwrap(),
+            2
+        );
+        // Below `LEVEL_GLOBAL_MV_RETRACTION`: preserves level-1 early return on empty group_key.
+        {
+            let _lvl = ApplyLevelScope::enter(LEVEL_GLOBAL_MV_RETRACTION - 1);
+            assert_eq!(
+                cat.on_spans_ingested(&[make(g_sid, "g2", "u1", 20.0, 2)])
+                    .unwrap(),
+                2
+            );
+        }
+        let g_rows = cat.query_mv_rows("mv_global").unwrap();
+        assert_eq!(g_rows[0].values["cnt"].as_u64(), Some(2));
+        assert!((g_rows[0].values["sum_cost"].as_f64().unwrap() - 30.0).abs() < 1e-9);
+
+        // At `LEVEL_GLOBAL_MV_RETRACTION` / `LEVEL_EQUAL_VERSION_SPAN_REPLACE`: retracts cleanly.
+        {
+            let _lvl =
+                ApplyLevelScope::enter(LEVEL_GLOBAL_MV_RETRACTION.max(LEVEL_EQUAL_VERSION_SPAN_REPLACE));
+            assert_eq!(
+                cat.on_spans_ingested(&[make(g_sid, "g2_eq", "u1", 40.0, 2)])
+                    .unwrap(),
+                2
+            );
+        }
+        let g_rows = cat.query_mv_rows("mv_global").unwrap();
+        assert_eq!(g_rows[0].values["cnt"].as_u64(), Some(2));
+        assert!((g_rows[0].values["sum_cost"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_upgrade_dev_mv_nonretractable_change_fails_closed_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_preupgrade_change_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tid = TraceId::new_random();
+        let s1_id = SpanId::new_random();
+        let make = |sid: SpanId, user: &str, cost: f64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                model: "gpt-4o".into(),
+                user_id: user.into(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(7));
+            sp
+        };
+        let sp1 = make(s1_id, "u1", 10.0);
+
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            // MV with ONLY non-retractable aggregates (no Sum/Avg): if a legacy record's `None`
+            // slot were treated as unconditionally equal, a real equal-version change to `cost_usd`
+            // or `user_id` would be silently hidden!
+            cat.create_mv(
+                MaterializedViewDef::new(
+                    "mv_preupgrade",
+                    MvSourceTable::Spans,
+                    None,
+                    vec![MvGroupKey::Column("model".into())],
+                    None,
+                    vec![
+                        MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                        MvAggregateSpec::new("min_cost", MvAggregateFunc::Min, "cost_usd"),
+                        MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost_usd"),
+                        MvAggregateSpec::new("uniq_u", MvAggregateFunc::Uniq, "user_id"),
+                    ],
+                ),
+                false,
+            )
+            .unwrap();
+            assert_eq!(cat.on_spans_ingested(&[sp1]).unwrap(), 1);
+
+            // Simulate pre-upgrade on-disk `SeenSpanRecord` format: flags bit 1 = 0
+            // (`has_full_contribs = false`) and `None` in every non-retractable contrib slot,
+            // then checkpoint to SST on disk.
+            {
+                let mut guard = cat.mvs.write().unwrap();
+                let mv = guard.views.get_mut("mv_preupgrade").unwrap();
+                for rec in mv.seen_store.mem.values_mut() {
+                    rec.has_full_contribs = false;
+                    for slot in rec.contribs.iter_mut().skip(1) {
+                        *slot = None;
+                    }
+                }
+            }
+            cat.checkpoint_one("mv_preupgrade", None).unwrap();
+        }
+
+        // Reopen after upgrade and apply a genuinely CHANGED equal-version write (cost_usd: 10 ->
+        // 50, user_id: u1 -> u2): must NOT be hidden as a no-op; must set `has_retraction = true`
+        // (disqualifying stale min/max/uniq from transparent rewrite) and update max_cost.
+        let reopened = MaterializedViewCatalog::open(&dir).unwrap();
+        assert_eq!(
+            reopened
+                .on_spans_ingested(&[make(s1_id, "u2", 50.0)])
+                .unwrap(),
+            1,
+            "changed equal-version write on pre-upgrade non-retractable MV must not be skipped"
+        );
+        {
+            let guard = reopened.mvs.read().unwrap();
+            assert!(
+                guard.views["mv_preupgrade"].has_retraction,
+                "changed equal-version write on pre-upgrade non-retractable MV must set has_retraction"
+            );
+        }
+        let rows = reopened.query_mv_rows("mv_preupgrade").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(1));
+        assert!((rows[0].values["max_cost"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

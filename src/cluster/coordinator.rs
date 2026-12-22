@@ -5357,6 +5357,29 @@ fn propose_http_write_via_multiraft(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> Result<(u16, Vec<u8>)> {
+    propose_http_write_via_multiraft_with_omitted_starts(
+        router,
+        sid,
+        method,
+        full_path,
+        body,
+        fwd_hdrs,
+        &[],
+    )
+}
+
+/// [`propose_http_write_via_multiraft`] carrying non-persisted omitted-start-time hints for HTTP
+/// span batches whose start timestamps were stamped deterministically on the coordinator before
+/// replication.
+fn propose_http_write_via_multiraft_with_omitted_starts(
+    router: &ShardLeaderRouter,
+    sid: u32,
+    method: &str,
+    full_path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    omitted_start_hints: &[(usize, bool)],
+) -> Result<(u16, Vec<u8>)> {
     if router.tracker().candidate_replicas(sid).is_empty() {
         return Ok((
             503,
@@ -5397,7 +5420,7 @@ fn propose_http_write_via_multiraft(
     {
         clean_headers.insert("x-clickhouse-user".into(), u);
     }
-    match router.propose_local_http_write_quorum(
+    match router.propose_local_http_write_quorum_with_omitted_starts(
         sid,
         method.to_string(),
         path,
@@ -5405,6 +5428,7 @@ fn propose_http_write_via_multiraft(
         body,
         clean_headers,
         auth_token,
+        omitted_start_hints,
         Duration::from_secs(30),
     ) {
         Ok(receipt) => {
@@ -9706,6 +9730,15 @@ fn scatter_gather_json_array_list(
     HttpResponse::json(200, JsonValue::Array(all).to_canonical_string())
 }
 
+/// Return `true` when a shard HTTP write response is a pre-log Multi-Raft level-1 refusal for
+/// equal-version live span replacement (used so plain non-dedup rebalance dual-writes fall back
+/// from `?dedup_span_id=1` to plain `/api/v1/spans/batch`, matching the primary shard).
+fn is_level1_equal_version_refusal(res: &Result<(u16, Vec<u8>)>) -> bool {
+    matches!(res, Ok((400 | 503, body)) if {
+        String::from_utf8_lossy(body).contains("equal-version live span replacement")
+    })
+}
+
 /// Parallel multi-shard span batch router with per-shard deterministic `Idempotency-Key`
 /// and structured partial-failure reporting!
 fn extract_span_branch_target(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
@@ -9798,6 +9831,15 @@ fn route_span_write(
         strip_client_wan_provenance_attr(item);
     }
     let input_span_count = spans.len();
+    let client_requested_dedup = crate::server::routes::parse_query_param(&req.query, "dedup_span_id")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let start_omitted_flags: Vec<Option<bool>> = spans
+        .iter()
+        .map(|item| {
+            crate::model::span::json_omits_span_start_time(item)
+                .then(|| crate::model::span::json_has_explicit_span_end_time(item))
+        })
+        .collect();
 
     // Enforce Coordinator `can_write` + tenant write-scope isolation BEFORE routing to
     // Multi-Raft quorum (which bypasses shard HTTP RBAC) or HTTP shards!
@@ -9851,8 +9893,9 @@ fn route_span_write(
         Err(e) => return HttpResponse::error_json(500, &e),
     };
 
-    let mut by_shard: BTreeMap<u32, (Vec<String>, bool, Vec<JsonValue>)> = BTreeMap::new();
-    for mut sp in spans {
+    type SpanShardBatch = (Vec<String>, bool, Vec<(JsonValue, Option<bool>)>);
+    let mut by_shard: BTreeMap<u32, SpanShardBatch> = BTreeMap::new();
+    for (mut sp, omitted) in spans.into_iter().zip(start_omitted_flags) {
         let key = extract_span_json_partition_key(&sp);
 
         // When live shard rebalancing dual-write is active, ensure both primary and target shards
@@ -9883,6 +9926,19 @@ fn route_span_write(
                     JsonValue::String(SpanId::new_random().to_hex()),
                 );
             }
+            // Pin a deterministic coordinator clock once when `start_ns` was omitted and policy
+            // normalization did not run above, so every Multi-Raft replica and dual target stores
+            // identical timestamps while `omitted` preserves retry gating on the shard leader.
+            if omitted.is_some()
+                && map
+                    .get("start_ns")
+                    .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
+            {
+                map.insert(
+                    "start_ns".into(),
+                    JsonValue::Int(crate::model::ids::now_unix_nanos() as i64),
+                );
+            }
         }
 
         if needs_dual && let Some((new_sid, ref new_eps, _)) = dual_write_target {
@@ -9890,18 +9946,18 @@ fn route_span_write(
                 .entry(new_sid)
                 .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                 .2
-                .push(sp.clone());
+                .push((sp.clone(), omitted));
         }
         if let Some(sg) = ring.route(&key) {
             by_shard
                 .entry(sg.shard_id)
                 .or_insert_with(|| (sg.endpoints.clone(), false, Vec::new()))
                 .2
-                .push(sp);
+                .push((sp, omitted));
         }
     }
 
-    type ShardWriteJob = (u32, Vec<String>, bool, Vec<JsonValue>);
+    type ShardWriteJob = (u32, Vec<String>, bool, Vec<(JsonValue, Option<bool>)>);
     let shard_jobs: Vec<ShardWriteJob> = by_shard
         .into_iter()
         .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
@@ -9917,6 +9973,25 @@ fn route_span_write(
                 let is_dual = *is_dual;
                 let cnt = batch.len();
                 scope.spawn(move || {
+                    let collect_omitted_hints = || -> Vec<(usize, bool)> {
+                        batch
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, (item, omitted))| {
+                                omitted
+                                    .or_else(|| {
+                                        crate::model::span::json_omits_span_start_time(item).then(
+                                            || {
+                                                crate::model::span::json_has_explicit_span_end_time(
+                                                    item,
+                                                )
+                                            },
+                                        )
+                                    })
+                                    .map(|explicit_end| (idx, explicit_end))
+                            })
+                            .collect()
+                    };
                     // When Multi-Raft `ShardLeaderRouter` is attached, ALWAYS route through Raft
                     // quorum consensus (NEVER fall back to a single-replica HTTP POST — `TRA-15`!).
                     if let Some(ref router) = state.multi_raft_router {
@@ -9934,9 +10009,10 @@ fn route_span_write(
                                 )),
                             );
                         }
+                        let omitted_start_hints = collect_omitted_hints();
                         if allow_direct_multiraft {
                             let mut parsed = Vec::with_capacity(batch.len());
-                            for item in batch {
+                            for (item, _) in batch {
                                 match Span::from_internal_json(item) {
                                     Ok(sp) => parsed.push(sp),
                                     Err(e) => {
@@ -9949,9 +10025,10 @@ fn route_span_write(
                                     }
                                 }
                             }
-                            let res = match router.propose_span_batch_quorum(
+                            let res = match router.propose_span_batch_quorum_with_omitted_starts(
                                 sid,
                                 parsed,
+                                omitted_start_hints,
                                 Duration::from_secs(30),
                             ) {
                                 Ok(receipt) => {
@@ -9968,31 +10045,55 @@ fn route_span_write(
                             };
                             return (sid, is_dual, cnt, res);
                         }
-                        let payload = JsonValue::Array(batch.clone())
-                            .to_canonical_string()
-                            .into_bytes();
+                        let payload = JsonValue::Array(
+                            batch.iter().map(|(sp, _)| sp.clone()).collect(),
+                        )
+                        .to_canonical_string()
+                        .into_bytes();
                         let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
                             "/api/v1/spans/batch"
                         };
-                        let res = propose_http_write_via_multiraft(
-                            router, sid, "POST", path, &payload, &sh_hdrs,
+                        let mut res = propose_http_write_via_multiraft_with_omitted_starts(
+                            router,
+                            sid,
+                            "POST",
+                            path,
+                            &payload,
+                            &sh_hdrs,
+                            &omitted_start_hints,
                         );
+                        if is_dual
+                            && !client_requested_dedup
+                            && is_level1_equal_version_refusal(&res)
+                        {
+                            res = propose_http_write_via_multiraft_with_omitted_starts(
+                                router,
+                                sid,
+                                "POST",
+                                "/api/v1/spans/batch",
+                                &payload,
+                                &sh_hdrs,
+                                &omitted_start_hints,
+                            );
+                        }
                         return (sid, is_dual, cnt, res);
                     }
 
-                    let payload = JsonValue::Array(batch.clone())
-                        .to_canonical_string()
-                        .into_bytes();
+                    let payload = JsonValue::Array(
+                        batch.iter().map(|(sp, _)| sp.clone()).collect(),
+                    )
+                    .to_canonical_string()
+                    .into_bytes();
                     let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
                         "/api/v1/spans/batch"
                     };
-                    let res = send_with_safe_failover(
+                    let mut res = send_with_safe_failover(
                         state,
                         eps,
                         "POST",
@@ -10002,6 +10103,21 @@ fn route_span_write(
                         false,
                         state.max_fanin_bytes,
                     );
+                    if is_dual
+                        && !client_requested_dedup
+                        && is_level1_equal_version_refusal(&res)
+                    {
+                        res = send_with_safe_failover(
+                            state,
+                            eps,
+                            "POST",
+                            "/api/v1/spans/batch",
+                            &payload,
+                            &sh_hdrs,
+                            false,
+                            state.max_fanin_bytes,
+                        );
+                    }
                     (sid, is_dual, cnt, res)
                 })
             })
@@ -10024,7 +10140,18 @@ fn route_span_write(
     // topology once and send the refused spans to their owners in the synced ring (with
     // dual-write target copies when dual-write is active).
     let outcomes = if outcomes.iter().any(|(_, _, _, res)| is_stale_route_reply(res)) {
-        resend_stale_refused_span_batches(state, &shard_jobs, outcomes, span_fwd_hdrs_ref)
+        let retry_jobs: Vec<(u32, Vec<String>, bool, Vec<JsonValue>)> = shard_jobs
+            .into_iter()
+            .map(|(sid, eps, is_dual, batch)| {
+                (
+                    sid,
+                    eps,
+                    is_dual,
+                    batch.into_iter().map(|(sp, _)| sp).collect(),
+                )
+            })
+            .collect();
+        resend_stale_refused_span_batches(state, &retry_jobs, outcomes, span_fwd_hdrs_ref)
     } else {
         outcomes
     };
@@ -18502,9 +18629,15 @@ fn route_clickhouse_jsoneachrow_insert(
 
     if is_span_target {
         let mut parsed_spans = Vec::with_capacity(count);
+        let mut omitted_starts: Vec<Option<bool>> = Vec::with_capacity(count);
         for v in &rows_json {
+            let omitted = crate::model::span::json_omits_span_start_time(v)
+                .then(|| crate::model::span::json_has_explicit_span_end_time(v));
             match Span::from_json(v) {
-                Ok(sp) => parsed_spans.push(sp),
+                Ok(sp) => {
+                    parsed_spans.push(sp);
+                    omitted_starts.push(omitted);
+                }
                 Err(e) => {
                     return HttpResponse::bytes(
                         400,
@@ -18522,8 +18655,9 @@ fn route_clickhouse_jsoneachrow_insert(
                 format!("Code: 497. DB::Exception: {msg}\n").into_bytes(),
             );
         }
-        let mut by_shard: BTreeMap<u32, (Vec<String>, bool, Vec<Span>)> = BTreeMap::new();
-        for sp in parsed_spans {
+        type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        let mut by_shard: BTreeMap<u32, ChShardBatch> = BTreeMap::new();
+        for (sp, omitted) in parsed_spans.into_iter().zip(omitted_starts) {
             let key = extract_span_partition_key(&sp);
             let primary_sg = match ring.route(&key) {
                 Some(sg) => sg,
@@ -18543,17 +18677,18 @@ fn route_clickhouse_jsoneachrow_insert(
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                     .2
-                    .push(sp.clone());
+                    .push((sp.clone(), omitted));
             }
             by_shard
                 .entry(primary_sg.shard_id)
                 .or_insert_with(|| (primary_sg.endpoints.clone(), false, Vec::new()))
                 .2
-                .push(sp);
+                .push((sp, omitted));
         }
 
         type ChShardInsertOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
-        let jobs: Vec<(u32, Vec<String>, bool, Vec<Span>)> = by_shard
+        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        let jobs: Vec<ChShardInsertJob> = by_shard
             .into_iter()
             .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
             .collect();
@@ -18590,9 +18725,18 @@ fn route_clickhouse_jsoneachrow_insert(
                                 );
                             }
                             if allow_direct_multiraft {
-                                let res = match router.propose_span_batch_quorum(
+                                let mut spans_only = Vec::with_capacity(batch.len());
+                                let mut omitted_hints = Vec::new();
+                                for (idx, (sp, omitted)) in batch.into_iter().enumerate() {
+                                    if let Some(has_explicit_end) = omitted {
+                                        omitted_hints.push((idx, has_explicit_end));
+                                    }
+                                    spans_only.push(sp);
+                                }
+                                let res = match router.propose_span_batch_quorum_with_omitted_starts(
                                     sid,
-                                    batch,
+                                    spans_only,
+                                    omitted_hints,
                                     Duration::from_secs(30),
                                 ) {
                                     Ok(_) => Ok((201u16, Vec::new())),
@@ -18600,31 +18744,58 @@ fn route_clickhouse_jsoneachrow_insert(
                                 };
                                 return (sid, is_dual, res);
                             }
-                            let payload =
-                                JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
-                                    .to_canonical_string()
-                                    .into_bytes();
+                            let omitted_hints: Vec<(usize, bool)> = batch
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, (_, omitted))| {
+                                    omitted.map(|explicit_end| (idx, explicit_end))
+                                })
+                                .collect();
+                            let payload = JsonValue::Array(
+                                batch.iter().map(|(s, _)| s.to_json()).collect(),
+                            )
+                            .to_canonical_string()
+                            .into_bytes();
                             let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
                             let path = if is_dual {
                                 "/api/v1/spans/batch?dedup_span_id=1"
                             } else {
                                 "/api/v1/spans/batch"
                             };
-                            let res = propose_http_write_via_multiraft(
-                                router, sid, "POST", path, &payload, &sh_hdrs,
+                            let mut res = propose_http_write_via_multiraft_with_omitted_starts(
+                                router,
+                                sid,
+                                "POST",
+                                path,
+                                &payload,
+                                &sh_hdrs,
+                                &omitted_hints,
                             );
+                            if is_dual && is_level1_equal_version_refusal(&res) {
+                                res = propose_http_write_via_multiraft_with_omitted_starts(
+                                    router,
+                                    sid,
+                                    "POST",
+                                    "/api/v1/spans/batch",
+                                    &payload,
+                                    &sh_hdrs,
+                                    &omitted_hints,
+                                );
+                            }
                             return (sid, is_dual, res);
                         }
-                        let payload = JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
-                            .to_canonical_string()
-                            .into_bytes();
+                        let payload = JsonValue::Array(
+                            batch.iter().map(|(s, _)| s.to_json()).collect(),
+                        )
+                        .to_canonical_string()
+                        .into_bytes();
                         let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
                             "/api/v1/spans/batch"
                         };
-                        let res = send_with_safe_failover(
+                        let mut res = send_with_safe_failover(
                             state,
                             &eps,
                             "POST",
@@ -18634,6 +18805,18 @@ fn route_clickhouse_jsoneachrow_insert(
                             false,
                             state.max_fanin_bytes,
                         );
+                        if is_dual && is_level1_equal_version_refusal(&res) {
+                            res = send_with_safe_failover(
+                                state,
+                                &eps,
+                                "POST",
+                                "/api/v1/spans/batch",
+                                &payload,
+                                &sh_hdrs,
+                                false,
+                                state.max_fanin_bytes,
+                            );
+                        }
                         (sid, is_dual, res)
                     })
                 })
@@ -23313,30 +23496,39 @@ fn route_otlp_write(
         Err(e) => return HttpResponse::error_json(500, &e),
     };
 
-    let mut by_shard: BTreeMap<u32, (Vec<String>, bool, Vec<Span>)> = BTreeMap::new();
+    type OtlpShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
+    let mut by_shard: BTreeMap<u32, OtlpShardBatch> = BTreeMap::new();
     {
-        for sp in spans {
+        for mut sp in spans {
             let key = extract_span_partition_key(&sp);
-            if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
-                && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
-                && ring.route(&key).map(|s| s.shard_id) != Some(new_sid)
-            {
+            let omitted = (sp.start_ns == 0).then_some(sp.end_ns > 0);
+            let needs_dual = dual_write_target.as_ref().is_some_and(|(new_sid, _, t_ring)| {
+                t_ring.route(&key).map(|s| s.shard_id) == Some(*new_sid)
+                    && ring.route(&key).map(|s| s.shard_id) != Some(*new_sid)
+            });
+            if (needs_dual || state.multi_raft_router.is_some()) && sp.start_ns == 0 {
+                sp.start_ns = crate::model::ids::now_unix_nanos();
+                if sp.end_ns < sp.start_ns {
+                    sp.end_ns = sp.start_ns;
+                }
+            }
+            if needs_dual && let Some((new_sid, ref new_eps, _)) = dual_write_target {
                 by_shard
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                     .2
-                    .push(sp.clone());
+                    .push((sp.clone(), omitted));
             }
             if let Some(shard) = ring.route(&key) {
                 let entry = by_shard
                     .entry(shard.shard_id)
                     .or_insert_with(|| (shard.endpoints.clone(), false, Vec::new()));
-                entry.2.push(sp);
+                entry.2.push((sp, omitted));
             }
         }
     }
 
-    type ShardWriteJob = (u32, Vec<String>, bool, Vec<Span>);
+    type ShardWriteJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>)>);
     let shard_jobs: Vec<ShardWriteJob> = by_shard
         .into_iter()
         .map(|(sid, (eps, is_dual, items))| (sid, eps, is_dual, items))
@@ -23365,9 +23557,18 @@ fn route_otlp_write(
                             );
                         }
                         if allow_direct_multiraft {
-                            let res = match router.propose_span_batch_quorum(
+                            let mut spans_only = Vec::with_capacity(batch.len());
+                            let mut omitted_hints = Vec::new();
+                            for (idx, (sp, omitted)) in batch.into_iter().enumerate() {
+                                if let Some(explicit_end) = omitted {
+                                    omitted_hints.push((idx, explicit_end));
+                                }
+                                spans_only.push(sp);
+                            }
+                            let res = match router.propose_span_batch_quorum_with_omitted_starts(
                                 sid,
-                                batch,
+                                spans_only,
+                                omitted_hints,
                                 Duration::from_secs(30),
                             ) {
                                 Ok(receipt) => Ok((
@@ -23385,31 +23586,58 @@ fn route_otlp_write(
                             };
                             return (sid, is_dual, cnt, res);
                         }
-                        let payload =
-                            JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
-                                .to_canonical_string()
-                                .into_bytes();
+                        let omitted_hints: Vec<(usize, bool)> = batch
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, (_, omitted))| {
+                                omitted.map(|explicit_end| (idx, explicit_end))
+                            })
+                            .collect();
+                        let payload = JsonValue::Array(
+                            batch.iter().map(|(s, _)| s.to_json()).collect(),
+                        )
+                        .to_canonical_string()
+                        .into_bytes();
                         let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
                             "/api/v1/spans/batch"
                         };
-                        let res = propose_http_write_via_multiraft(
-                            router, sid, "POST", path, &payload, &sh_hdrs,
+                        let mut res = propose_http_write_via_multiraft_with_omitted_starts(
+                            router,
+                            sid,
+                            "POST",
+                            path,
+                            &payload,
+                            &sh_hdrs,
+                            &omitted_hints,
                         );
+                        if is_dual && is_level1_equal_version_refusal(&res) {
+                            res = propose_http_write_via_multiraft_with_omitted_starts(
+                                router,
+                                sid,
+                                "POST",
+                                "/api/v1/spans/batch",
+                                &payload,
+                                &sh_hdrs,
+                                &omitted_hints,
+                            );
+                        }
                         return (sid, is_dual, cnt, res);
                     }
-                    let payload = JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
-                        .to_canonical_string()
-                        .into_bytes();
+                    let payload = JsonValue::Array(
+                        batch.iter().map(|(s, _)| s.to_json()).collect(),
+                    )
+                    .to_canonical_string()
+                    .into_bytes();
                     let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
                         "/api/v1/spans/batch"
                     };
-                    let res = send_with_safe_failover(
+                    let mut res = send_with_safe_failover(
                         state,
                         &eps,
                         "POST",
@@ -23419,6 +23647,18 @@ fn route_otlp_write(
                         false,
                         state.max_fanin_bytes,
                     );
+                    if is_dual && is_level1_equal_version_refusal(&res) {
+                        res = send_with_safe_failover(
+                            state,
+                            &eps,
+                            "POST",
+                            "/api/v1/spans/batch",
+                            &payload,
+                            &sh_hdrs,
+                            false,
+                            state.max_fanin_bytes,
+                        );
+                    }
                     (sid, is_dual, cnt, res)
                 })
             })
@@ -40866,6 +41106,803 @@ mod lww_scope_tests {
         node.stop();
         drop(srv);
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Coordinator Multi-Raft writes without a start timestamp (REST `route_span_write`, OTLP
+    /// `route_otlp_write`, and ClickHouse HTTP `INSERT INTO spans FORMAT JSONEachRow`) MUST accept
+    /// byte-identical retries while the shard is held at apply level 1 (`preserve_downgrade = true`)
+    /// while still refusing changed equal-version payloads with retryable 503 (`mixed_version_gate`)
+    /// and without internal PR numbers.
+    #[test]
+    fn coordinator_level1_omitted_start_time_identical_retries_succeed_and_changes_fail() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_l1_omitted_start_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = crate::engine::DbConfig::new(dir.join("s0"));
+        db_cfg.auto_sketch_embeddings = false;
+        db_cfg.async_secondary_indexing = false;
+        let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+        let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+        let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+            1,
+            "127.0.0.1:0",
+            dir.join("raft_s0"),
+        );
+        rcfg.heartbeat_ms = 35;
+        rcfg.election_timeout_ms = 180;
+        // Pin this node's shard at apply level 1 via per-node config (never process-wide env!).
+        rcfg.preserve_downgrade = Some(true);
+        let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+        node.add_shard(0, HashMap::new(), db.clone(), None).unwrap();
+        wait_until("shard 0 leader", || {
+            node.shard_status(0)
+                .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+        });
+        assert_eq!(
+            node.shard_status(0).unwrap().apply_level,
+            crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+            "preserve_downgrade must keep shard pinned at apply level 1"
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(
+                0u32,
+                vec![ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    format!("http://{}", srv.addr),
+                    node.addr().to_string(),
+                )],
+            )]),
+            None,
+            "localhost",
+        ));
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{}", srv.addr)]);
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let st = coord.state();
+
+        // 1. REST `route_span_write` -> `propose_span_batch_quorum` (omitted start + latency_ms).
+        let tid = TraceId::new_random().to_hex();
+        let rest_sid = SpanId::new_random().to_hex();
+        let lat_sid = SpanId::new_random().to_hex();
+        let rest_body = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{rest_sid}","name":"coord_rest_nostart","_version":7}},{{"trace_id":"{tid}","span_id":"{lat_sid}","name":"coord_rest_lat","latency_ms":50,"_version":7}}]"#
+        );
+        let mk_rest = |body: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans/batch".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        let r1 = route_span_write(st, &mk_rest(&rest_body), &[]);
+        assert_eq!(r1.status, 201, "initial REST write: {}", String::from_utf8_lossy(&r1.body));
+        thread::sleep(Duration::from_millis(5));
+        let r2 = route_span_write(st, &mk_rest(&rest_body), &[]);
+        assert_eq!(
+            r2.status,
+            201,
+            "byte-identical REST retry without start time must succeed at level 1, got: {}",
+            String::from_utf8_lossy(&r2.body)
+        );
+        let rest_changed = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{rest_sid}","name":"coord_rest_changed","_version":7}}]"#
+        );
+        let r3 = route_span_write(st, &mk_rest(&rest_changed), &[]);
+        let r3_txt = String::from_utf8_lossy(&r3.body);
+        assert_eq!(r3.status, 503, "changed REST payload must be refused with 503: {r3_txt}");
+        assert!(
+            r3_txt.contains("mixed_version_gate"),
+            "refusal must carry mixed_version_gate: {r3_txt}"
+        );
+        assert!(r3_txt.contains(&rest_sid), "refusal must name {rest_sid}: {r3_txt}");
+        assert!(!r3_txt.contains("PR #"), "refusal must not reference PR numbers: {r3_txt}");
+
+        // 2. OTLP `route_otlp_write` without `startTimeUnixNano`.
+        let otlp_sid = SpanId::new_random().to_hex();
+        let mk_otlp = |name: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{otlp_sid}","name":"{name}"}}]}}]}}]}}"#
+            )
+            .into_bytes(),
+        };
+        let o1 = route_otlp_write(st, &mk_otlp("otlp_nostart"), &[]);
+        assert_eq!(o1.status, 200, "initial OTLP write: {}", String::from_utf8_lossy(&o1.body));
+        thread::sleep(Duration::from_millis(5));
+        let o2 = route_otlp_write(st, &mk_otlp("otlp_nostart"), &[]);
+        assert_eq!(
+            o2.status,
+            200,
+            "byte-identical OTLP retry without startTimeUnixNano must succeed, got: {}",
+            String::from_utf8_lossy(&o2.body)
+        );
+        let o3 = route_otlp_write(st, &mk_otlp("otlp_changed"), &[]);
+        let o3_txt = String::from_utf8_lossy(&o3.body);
+        assert_eq!(o3.status, 503, "changed OTLP resend must be refused with 503: {o3_txt}");
+        assert!(
+            o3_txt.contains("mixed_version_gate"),
+            "OTLP refusal must carry mixed_version_gate: {o3_txt}"
+        );
+        assert!(!o3_txt.contains("PR #"));
+
+        // 3. ClickHouse HTTP `INSERT INTO spans FORMAT JSONEachRow` without `start_ns`.
+        let ch_sid = SpanId::new_random().to_hex();
+        let ch_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let ch_hdr = "INSERT INTO spans FORMAT JSONEachRow";
+        let ch_row = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{ch_sid}","name":"ch_coord_nostart","_version":2}}"#
+        );
+        let c1 = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &ch_row, &[]);
+        assert_eq!(c1.status, 200, "initial CH insert: {}", String::from_utf8_lossy(&c1.body));
+        thread::sleep(Duration::from_millis(5));
+        let c2 = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &ch_row, &[]);
+        assert_eq!(
+            c2.status,
+            200,
+            "byte-identical CH retry without start_ns must succeed, got: {}",
+            String::from_utf8_lossy(&c2.body)
+        );
+        let ch_changed = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{ch_sid}","name":"ch_coord_changed","_version":2}}"#
+        );
+        let c3 = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &ch_changed, &[]);
+        let c3_txt = String::from_utf8_lossy(&c3.body);
+        assert_eq!(c3.status, 503, "changed CH insert must be refused with 503: {c3_txt}");
+        assert!(
+            c3_txt.contains("mixed_version_gate"),
+            "CH refusal must carry mixed_version_gate: {c3_txt}"
+        );
+        assert!(!c3_txt.contains("PR #"));
+
+        // Committed Raft log entries MUST never persist non-persisted `omitted_start_hints`.
+        let raft_log_bytes = std::fs::read(
+            dir.join("raft_s0")
+                .join("multi_raft")
+                .join("shard_0")
+                .join("raft_log.bin"),
+        )
+        .unwrap();
+        let raft_log_txt = String::from_utf8_lossy(&raft_log_bytes);
+        assert!(
+            raft_log_txt.contains("ingest_span_batch"),
+            "expected committed ingest_span_batch entries in raft_log.bin"
+        );
+        assert!(
+            !raft_log_txt.contains("omitted_start_hints"),
+            "committed Raft log must not contain omitted_start_hints"
+        );
+
+        drop(coord);
+        node.stop();
+        drop(srv);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rebalance dual-write (non-direct Multi-Raft HTTP path): a plain REST re-send of an existing
+    /// span with a changed payload (no `_version`, no `dedup_span_id=1`) MUST NOT fail the client
+    /// request with 400 after the primary shard commits — the dual target falls back from
+    /// `?dedup_span_id=1` to plain `/api/v1/spans/batch`, returning 201 and storing the batch on
+    /// both shards, while identical backfill-race retries still deduplicate cleanly on the target.
+    #[test]
+    fn coordinator_rebalance_dual_write_plain_rest_resend_commits_201() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_rebal_dual_plain_rest_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let writer_key = "rebal-plain-writer-key";
+        let open_shard = |sid: u32, node_id: u64| {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("s{sid}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            db_cfg.api_keys = vec![writer_key.to_string()];
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("raft_s{sid}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            // Pin shards at level 1 via per-node config so this test deterministically exercises
+            // the level-1 503 fallback from `?dedup_span_id=1` to plain `/api/v1/spans/batch`.
+            rcfg.preserve_downgrade = Some(true);
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            node.add_shard(sid, HashMap::new(), db.clone(), None).unwrap();
+            wait_until("shard leader", || {
+                node.shard_status(sid)
+                    .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+            });
+            (db, srv, node)
+        };
+
+        let (db0, srv0, node0) = open_shard(0, 1);
+        let (db1, srv1, node1) = open_shard(1, 2);
+        let ep0 = format!("http://{}", srv0.addr);
+        let ep1 = format!("http://{}", srv1.addr);
+
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([
+                (
+                    0u32,
+                    vec![ShardReplicaEndpoint::new(1, 0, ep0.clone(), node0.addr().to_string())],
+                ),
+                (
+                    1u32,
+                    vec![ShardReplicaEndpoint::new(2, 1, ep1.clone(), node1.addr().to_string())],
+                ),
+            ]),
+            None,
+            "localhost",
+        ));
+
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![ep0.clone()]);
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(1, vec![ep1.clone()]);
+
+        // Pick a trace_id that routes to shard 0 in `ring` and shard 1 in `target_ring`.
+        let tid = (0u64..10_000)
+            .map(|_| TraceId::new_random())
+            .find(|t| {
+                let k = canonical_shard_key(&t.to_hex());
+                ring.route(&k).map(|s| s.shard_id) == Some(0)
+                    && target_ring.route(&k).map(|s| s.shard_id) == Some(1)
+            })
+            .expect("must find trace_id migrating from shard 0 to shard 1");
+
+        // Configure a legacy writer API key so `can_use_direct_multiraft_write` is `false` and
+        // `route_span_write` takes the forwarded `/api/v1/spans/batch` (+ dual `?dedup_span_id=1`)
+        // path through Multi-Raft.
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0")
+                .with_multi_raft_router(router)
+                .with_api_keys(&[writer_key.to_string()]),
+        )
+        .unwrap();
+        let st = coord.state();
+        {
+            let mut mig = ActiveMigration::new(1, vec![ep1.clone()], target_ring);
+            mig.dual_write_active = true;
+            *st.active_migration.write().unwrap() = Some(mig);
+        }
+
+        let fwd_hdrs = vec![("x-api-key".to_string(), writer_key.to_string())];
+        let post_plain = |body: String| {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans/batch".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), writer_key.into())]),
+                body: body.into_bytes(),
+            };
+            route_span_write(st, &req, &fwd_hdrs)
+        };
+
+        let sid = SpanId::new_random();
+        let sid_new = SpanId::new_random();
+        let w1 = post_plain(format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"plain_v1"}}]"#,
+            tid.to_hex(),
+            sid.to_hex(),
+        ));
+        assert_eq!(w1.status, 201, "initial plain REST write: {}", String::from_utf8_lossy(&w1.body));
+        let p0_v1 = db0
+            .get_trace_spans(&tid)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.span_id == sid && s.name == "plain_v1")
+            .expect("shard 0 plain_v1");
+        let p1_v1 = db1
+            .get_trace_spans(&tid)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.span_id == sid && s.name == "plain_v1")
+            .expect("shard 1 plain_v1");
+        assert!(p0_v1.start_ns > 0);
+        assert_eq!(
+            (p0_v1.start_ns, p0_v1.end_ns),
+            (p1_v1.start_ns, p1_v1.end_ns),
+            "primary and dual target must store identical coordinator-stamped timestamps for omitted-start spans"
+        );
+
+        // Changed plain REST re-send + brand-new span during active rebalance dual-write:
+        // must return 201 (not 400 after primary commits) and store the batch on both shards.
+        let w2 = post_plain(format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"plain_v2"}},{{"trace_id":"{}","span_id":"{}","name":"brand_new"}}]"#,
+            tid.to_hex(),
+            sid.to_hex(),
+            tid.to_hex(),
+            sid_new.to_hex(),
+        ));
+        assert_eq!(
+            w2.status,
+            201,
+            "rebalance dual-write plain REST re-send must return 201, got: {}",
+            String::from_utf8_lossy(&w2.body)
+        );
+        let mut p0_ts = HashMap::new();
+        let mut p1_ts = HashMap::new();
+        for (label, db, out) in [
+            ("primary shard 0", &db0, &mut p0_ts),
+            ("dual target shard 1", &db1, &mut p1_ts),
+        ] {
+            let rows = db.get_trace_spans(&tid).unwrap();
+            let v2 = rows
+                .iter()
+                .find(|s| s.span_id == sid && s.name == "plain_v2")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label} must store plain_v2; got {:?}",
+                        rows.iter().map(|s| (&s.span_id, &s.name)).collect::<Vec<_>>()
+                    )
+                });
+            let bn = rows
+                .iter()
+                .find(|s| s.span_id == sid_new && s.name == "brand_new")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label} must store brand_new; got {:?}",
+                        rows.iter().map(|s| (&s.span_id, &s.name)).collect::<Vec<_>>()
+                    )
+                });
+            out.insert("plain_v2", (v2.start_ns, v2.end_ns));
+            out.insert("brand_new", (bn.start_ns, bn.end_ns));
+        }
+        assert_eq!(
+            p0_ts, p1_ts,
+            "primary and dual target must store identical timestamps for plain_v2 and brand_new"
+        );
+
+        // Identical retry of `brand_new` during rebalance dual-write still deduplicates on shard 1
+        // (zero duplicate rows on the target shard when backfill races with dual-write).
+        let w3 = post_plain(format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"brand_new"}}]"#,
+            tid.to_hex(),
+            sid_new.to_hex(),
+        ));
+        assert_eq!(w3.status, 201, "identical retry during rebalance: {}", String::from_utf8_lossy(&w3.body));
+        let target_new_count = db1
+            .get_trace_spans(&tid)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.span_id == sid_new)
+            .count();
+        assert_eq!(
+            target_new_count, 1,
+            "dual target shard must still deduplicate identical retries via ?dedup_span_id=1"
+        );
+
+        drop(coord);
+        node0.stop();
+        node1.stop();
+        drop(srv0);
+        drop(srv1);
+        drop(db0);
+        drop(db1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Coordinator non-direct Multi-Raft HTTP paths (`ApplyLocalHttpWrite` for REST, ClickHouse
+    /// JSONEachRow, and OTLP) MUST preserve deterministic coordinator-stamped `start_ns`/`end_ns`
+    /// in the replicated HTTP payload so EVERY Multi-Raft replica AND any rebalance dual target
+    /// store identical timestamps, while non-persisted `omitted_start_hints` allow byte-identical
+    /// retries to succeed under the level-1 gate and never enter the committed Raft log.
+    #[test]
+    fn coordinator_http_multiraft_omitted_start_preserves_deterministic_timestamps_across_replicas_and_dual_target()
+    {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_http_mr_det_ts_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let writer_key = "det-ts-writer-key";
+
+        // 3-replica Multi-Raft shard 0 + 1-node rebalance dual target shard 1.
+        let mut s0_dbs = Vec::new();
+        let mut s0_srvs = Vec::new();
+        let mut s0_nodes = Vec::new();
+        for nid in 1u64..=3 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("s0_n{nid}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            db_cfg.api_keys = vec![writer_key.to_string()];
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                nid,
+                "127.0.0.1:0",
+                dir.join(format!("raft_s0_n{nid}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            // Pin shard 0 at apply level 1 via per-node config (never process-wide env!).
+            rcfg.preserve_downgrade = Some(true);
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            s0_dbs.push(db);
+            s0_srvs.push(srv);
+            s0_nodes.push(node);
+        }
+        let s0_addrs: HashMap<u64, String> = s0_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ((i + 1) as u64, n.addr().to_string()))
+            .collect();
+        for i in 0..3 {
+            let nid = (i + 1) as u64;
+            let mut peers = s0_addrs.clone();
+            peers.remove(&nid);
+            s0_nodes[i]
+                .add_shard(0, peers, s0_dbs[i].clone(), None)
+                .unwrap();
+        }
+        wait_until("shard 0 3-replica leader", || {
+            s0_nodes.iter().any(|n| {
+                n.shard_status(0)
+                    .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+            })
+        });
+
+        let mut s1_db_cfg = crate::engine::DbConfig::new(dir.join("s1_n4"));
+        s1_db_cfg.auto_sketch_embeddings = false;
+        s1_db_cfg.async_secondary_indexing = false;
+        s1_db_cfg.api_keys = vec![writer_key.to_string()];
+        let s1_db = Arc::new(crate::engine::TrajectDb::open(s1_db_cfg).unwrap());
+        let s1_srv = crate::server::http::spawn_server((*s1_db).clone(), "127.0.0.1:0", 2).unwrap();
+        let mut s1_rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+            4,
+            "127.0.0.1:0",
+            dir.join("raft_s1_n4"),
+        );
+        s1_rcfg.heartbeat_ms = 35;
+        s1_rcfg.election_timeout_ms = 180;
+        // Pin shard 1 at apply level 1 via per-node config (never process-wide env!).
+        s1_rcfg.preserve_downgrade = Some(true);
+        let s1_node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(s1_rcfg).unwrap();
+        s1_node.add_shard(1, HashMap::new(), s1_db.clone(), None).unwrap();
+        wait_until("shard 1 leader", || {
+            s1_node
+                .shard_status(1)
+                .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+        });
+
+        let ep0 = format!("http://{}", s0_srvs[0].addr);
+        let ep1 = format!("http://{}", s1_srv.addr);
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([
+                (
+                    0u32,
+                    (0..3)
+                        .map(|i| {
+                            ShardReplicaEndpoint::new(
+                                (i + 1) as u64,
+                                0,
+                                format!("http://{}", s0_srvs[i].addr),
+                                s0_nodes[i].addr().to_string(),
+                            )
+                        })
+                        .collect(),
+                ),
+                (
+                    1u32,
+                    vec![ShardReplicaEndpoint::new(
+                        4,
+                        1,
+                        ep1.clone(),
+                        s1_node.addr().to_string(),
+                    )],
+                ),
+            ]),
+            None,
+            "localhost",
+        ));
+
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![ep0.clone()]);
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(1, vec![ep1.clone()]);
+
+        let tid = (0u64..10_000)
+            .map(|_| TraceId::new_random())
+            .find(|t| {
+                let k = canonical_shard_key(&t.to_hex());
+                ring.route(&k).map(|s| s.shard_id) == Some(0)
+                    && target_ring.route(&k).map(|s| s.shard_id) == Some(1)
+            })
+            .expect("must find trace_id migrating from shard 0 to shard 1");
+
+        // Legacy writer API key -> `can_use_direct_multiraft_write` is `false` -> routes via
+        // `ApplyLocalHttpWrite` on both 3-replica shard 0 and dual target shard 1.
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0")
+                .with_multi_raft_router(router)
+                .with_api_keys(&[writer_key.to_string()]),
+        )
+        .unwrap();
+        let st = coord.state();
+        {
+            let mut mig = ActiveMigration::new(1, vec![ep1.clone()], target_ring);
+            mig.dual_write_active = true;
+            *st.active_migration.write().unwrap() = Some(mig);
+        }
+
+        let fwd_hdrs = vec![("x-api-key".to_string(), writer_key.to_string())];
+        let assert_all_replicas_and_dual_match = |label: &str, sid: SpanId| -> (u64, u64) {
+            wait_until(&format!("{label} replicated across all 3 shard-0 replicas + shard 1"), || {
+                s0_dbs.iter().all(|db| {
+                    db.get_trace_spans(&tid)
+                        .is_ok_and(|rows| rows.iter().any(|s| s.span_id == sid))
+                }) && s1_db
+                    .get_trace_spans(&tid)
+                    .is_ok_and(|rows| rows.iter().any(|s| s.span_id == sid))
+            });
+            let fetch = |db: &Arc<crate::engine::TrajectDb>| {
+                let sp = db
+                    .get_trace_spans(&tid)
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.span_id == sid)
+                    .unwrap();
+                (sp.start_ns, sp.end_ns)
+            };
+            let expected = fetch(&s0_dbs[0]);
+            assert!(expected.0 > 0, "{label} start_ns must be non-zero");
+            for (idx, db) in s0_dbs.iter().enumerate().skip(1) {
+                assert_eq!(
+                    fetch(db),
+                    expected,
+                    "{label}: shard 0 replica {} diverged in (start_ns, end_ns)",
+                    idx + 1
+                );
+            }
+            assert_eq!(
+                fetch(&s1_db),
+                expected,
+                "{label}: dual target shard 1 diverged in (start_ns, end_ns)"
+            );
+            expected
+        };
+
+        // 1. REST `route_span_write` without start_ns (bare, latency_ms, explicit future end_ns).
+        let rest_bare = SpanId::new_random();
+        let rest_lat = SpanId::new_random();
+        let rest_end = SpanId::new_random();
+        let explicit_end: u64 = crate::model::ids::now_unix_nanos() + 60_000_000_000;
+        let rest_body = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"det_rest_bare","_version":3}},{{"trace_id":"{}","span_id":"{}","name":"det_rest_lat","latency_ms":50,"_version":3}},{{"trace_id":"{}","span_id":"{}","name":"det_rest_end","end_ns":{explicit_end},"_version":3}}]"#,
+            tid.to_hex(),
+            rest_bare.to_hex(),
+            tid.to_hex(),
+            rest_lat.to_hex(),
+            tid.to_hex(),
+            rest_end.to_hex(),
+        );
+        let mk_rest = |body: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans/batch".into(),
+            query: String::new(),
+            headers: HashMap::from([("x-api-key".into(), writer_key.into())]),
+            body: body.as_bytes().to_vec(),
+        };
+        let r1 = route_span_write(st, &mk_rest(&rest_body), &fwd_hdrs);
+        assert_eq!(r1.status, 201, "REST initial: {}", String::from_utf8_lossy(&r1.body));
+        let bare_ts = assert_all_replicas_and_dual_match("REST bare", rest_bare);
+        let lat_ts = assert_all_replicas_and_dual_match("REST latency_ms", rest_lat);
+        let end_ts = assert_all_replicas_and_dual_match("REST explicit end", rest_end);
+        assert_eq!(bare_ts.0, bare_ts.1);
+        assert_eq!(lat_ts.1 - lat_ts.0, 50_000_000);
+        assert_eq!(end_ts.1, explicit_end);
+
+        // Byte-identical retry after clock advances: must succeed (201) and preserve exact
+        // timestamps + deduplicate on the dual target via `?dedup_span_id=1`.
+        thread::sleep(Duration::from_millis(5));
+        let r2 = route_span_write(st, &mk_rest(&rest_body), &fwd_hdrs);
+        assert_eq!(r2.status, 201, "REST identical retry: {}", String::from_utf8_lossy(&r2.body));
+        for (label, sid, orig_ts) in [
+            ("REST bare", rest_bare, bare_ts),
+            ("REST latency_ms", rest_lat, lat_ts),
+            ("REST explicit end", rest_end, end_ts),
+        ] {
+            let rows: Vec<_> = s1_db
+                .get_trace_spans(&tid)
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.span_id == sid)
+                .collect();
+            assert_eq!(rows.len(), 1, "{label}: dual target must deduplicate identical retry");
+            assert_eq!((rows[0].start_ns, rows[0].end_ns), orig_ts);
+        }
+
+        // Direct `ApplyLocalHttpWrite` to `?dedup_span_id=1` with `omitted_start_hints` MUST
+        // still refuse a changed equal-version payload at level 1 (503 `mixed_version_gate`)
+        // even when the coordinator stamped a new concrete `start_ns`.
+        let changed_http_body = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"det_rest_bare_CHANGED","start_ns":{},"end_ns":{},"_version":3}}]"#,
+            tid.to_hex(),
+            rest_bare.to_hex(),
+            bare_ts.0 + 9_000_000,
+            bare_ts.0 + 9_000_000,
+        );
+        let router_ref = st.multi_raft_router.as_ref().unwrap();
+        let changed_res = propose_http_write_via_multiraft_with_omitted_starts(
+            router_ref,
+            1,
+            "POST",
+            "/api/v1/spans/batch?dedup_span_id=1",
+            changed_http_body.as_bytes(),
+            &fwd_hdrs,
+            &[(0, false)],
+        )
+        .unwrap();
+        let changed_txt = String::from_utf8_lossy(&changed_res.1);
+        assert_eq!(
+            changed_res.0,
+            503,
+            "changed equal-version ApplyLocalHttpWrite with omitted_start_hints must be refused with 503, got: {changed_txt}"
+        );
+        assert!(
+            changed_txt.contains("mixed_version_gate"),
+            "refusal must carry mixed_version_gate: {changed_txt}"
+        );
+        assert!(
+            !changed_txt.contains("PR #"),
+            "refusal must not mention PR numbers"
+        );
+
+        // 2. ClickHouse HTTP `INSERT INTO spans FORMAT JSONEachRow` without start_ns.
+        let ch_sid = SpanId::new_random();
+        let ch_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: HashMap::from([("x-api-key".into(), writer_key.into())]),
+            body: Vec::new(),
+        };
+        let ch_hdr = "INSERT INTO spans FORMAT JSONEachRow";
+        let ch_row = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"det_ch_lat","latency_ms":42,"_version":4}}"#,
+            tid.to_hex(),
+            ch_sid.to_hex(),
+        );
+        let c1 = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &ch_row, &fwd_hdrs);
+        assert_eq!(c1.status, 200, "CH initial: {}", String::from_utf8_lossy(&c1.body));
+        let ch_ts = assert_all_replicas_and_dual_match("CH JSONEachRow", ch_sid);
+        assert_eq!(ch_ts.1 - ch_ts.0, 42_000_000);
+        thread::sleep(Duration::from_millis(5));
+        let c2 = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &ch_row, &fwd_hdrs);
+        assert_eq!(c2.status, 200, "CH identical retry: {}", String::from_utf8_lossy(&c2.body));
+        let ch_target_rows: Vec<_> = s1_db
+            .get_trace_spans(&tid)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.span_id == ch_sid)
+            .collect();
+        assert_eq!(ch_target_rows.len(), 1, "CH dual target must deduplicate identical retry");
+        assert_eq!((ch_target_rows[0].start_ns, ch_target_rows[0].end_ns), ch_ts);
+
+        // 3. OTLP `route_otlp_write` without `startTimeUnixNano`.
+        let otlp_sid = SpanId::new_random();
+        let otlp_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([
+                ("content-type".into(), "application/json".into()),
+                ("x-api-key".into(), writer_key.into()),
+            ]),
+            body: format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"det_otlp_nostart"}}]}}]}}]}}"#,
+                tid.to_hex(),
+                otlp_sid.to_hex(),
+            )
+            .into_bytes(),
+        };
+        let o1 = route_otlp_write(st, &otlp_req, &fwd_hdrs);
+        assert_eq!(o1.status, 200, "OTLP initial: {}", String::from_utf8_lossy(&o1.body));
+        let otlp_ts = assert_all_replicas_and_dual_match("OTLP", otlp_sid);
+        assert_eq!(otlp_ts.0, otlp_ts.1);
+        thread::sleep(Duration::from_millis(5));
+        let o2 = route_otlp_write(st, &otlp_req, &fwd_hdrs);
+        assert_eq!(o2.status, 200, "OTLP identical retry: {}", String::from_utf8_lossy(&o2.body));
+        let otlp_target_rows: Vec<_> = s1_db
+            .get_trace_spans(&tid)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.span_id == otlp_sid)
+            .collect();
+        assert_eq!(otlp_target_rows.len(), 1, "OTLP dual target must deduplicate identical retry");
+        assert_eq!((otlp_target_rows[0].start_ns, otlp_target_rows[0].end_ns), otlp_ts);
+
+        // 4. Verify committed Raft log bytes never contain `omitted_start_hints` on any replica.
+        for log_path in [
+            dir.join("raft_s0_n1")
+                .join("multi_raft")
+                .join("shard_0")
+                .join("raft_log.bin"),
+            dir.join("raft_s0_n2")
+                .join("multi_raft")
+                .join("shard_0")
+                .join("raft_log.bin"),
+            dir.join("raft_s0_n3")
+                .join("multi_raft")
+                .join("shard_0")
+                .join("raft_log.bin"),
+            dir.join("raft_s1_n4")
+                .join("multi_raft")
+                .join("shard_1")
+                .join("raft_log.bin"),
+        ] {
+            let bytes = std::fs::read(&log_path).unwrap();
+            let txt = String::from_utf8_lossy(&bytes);
+            assert!(
+                txt.contains("apply_local_http_write"),
+                "committed Raft log {} must contain apply_local_http_write entries",
+                log_path.display()
+            );
+            assert!(
+                !txt.contains("omitted_start_hints"),
+                "committed Raft log {} must not contain omitted_start_hints",
+                log_path.display()
+            );
+        }
+
+        drop(coord);
+        for n in &s0_nodes {
+            n.stop();
+        }
+        s1_node.stop();
+        drop(s0_srvs);
+        drop(s1_srv);
+        drop(s0_dbs);
+        drop(s1_db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
