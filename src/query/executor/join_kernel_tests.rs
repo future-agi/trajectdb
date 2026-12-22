@@ -445,6 +445,8 @@ fn positional_lookup_answers_every_probe_entry_point() {
     let tile = CtJoinTileBatch {
         row_count: probe_vals.len(),
         cols: &tile_cols,
+        seg_order: 0,
+        tile_idx: 0,
     };
     let key = VjJoinKey::Single(VjColRef { rel: 0, col: 0 });
     for (row, want) in expected.iter().enumerate() {

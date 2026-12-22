@@ -163,6 +163,8 @@ mod e2e_v180_learned_index;
 mod e2e_v180_sql_mcp_sdk_algebra_analytics;
 #[path = "e2e_v190_sql_engine_integration.rs"]
 mod e2e_v190_sql_engine_integration;
+#[path = "e2e_vectorized_h2o_and_shredded_minmax_parity.rs"]
+mod e2e_vectorized_h2o_and_shredded_minmax_parity;
 #[path = "eval_purge_versions.rs"]
 mod eval_purge_versions;
 #[path = "exact_rank_selection.rs"]
