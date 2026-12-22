@@ -125,9 +125,10 @@ fn rest_ivf_search(
     nprobe: usize,
     tenant_id: &str,
 ) -> Vec<(String, String, f32)> {
+    let vec_json: Vec<String> = query.iter().map(|v| format!("{v}")).collect();
     let body = format!(
-        r#"{{"vector":[{},{}],"k":{k},"nprobe":{nprobe},"tenant_id":"{tenant_id}","require_index":"ivf"}}"#,
-        query[0], query[1]
+        r#"{{"vector":[{}],"k":{k},"nprobe":{nprobe},"tenant_id":"{tenant_id}","require_index":"ivf"}}"#,
+        vec_json.join(",")
     );
     let (status, resp) = http_post_json(addr, "/api/v1/vectors/search", &body);
     assert_eq!(status, 200, "POST /api/v1/vectors/search failed: {resp}");
@@ -638,4 +639,527 @@ fn ivf_delta_dimension_mismatched_sidecar_tenant_isolation() {
     assert_eq!(hits[0].0, tb_tid.to_hex());
     assert_eq!(hits[0].1, tb_sid.to_hex());
     assert!(hits[0].2 < 0.01, "expected distance < 0.01, got {}", hits[0].2);
+}
+
+fn rest_ivf_search_unscoped(
+    addr: &str,
+    query: &[f32],
+    k: usize,
+    nprobe: usize,
+) -> (Vec<(String, String, f32)>, String) {
+    let vec_json: Vec<String> = query.iter().map(|v| format!("{v}")).collect();
+    let body = format!(
+        r#"{{"vector":[{}],"k":{k},"nprobe":{nprobe},"require_index":"ivf"}}"#,
+        vec_json.join(",")
+    );
+    let (status, resp) = http_post_json(addr, "/api/v1/vectors/search", &body);
+    assert_eq!(status, 200, "vectors/search failed: status={status} body={resp}");
+    let parsed = json::parse(&resp).expect("valid search json");
+    let index_used = parsed
+        .get("index_used")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let arr = parsed
+        .get("hits")
+        .and_then(|v| v.as_array())
+        .expect("hits array");
+    let hits = arr
+        .iter()
+        .map(|h| {
+            let tid = h.get("trace_id").and_then(|v| v.as_str()).unwrap().to_string();
+            let sid = h.get("span_id").and_then(|v| v.as_str()).unwrap().to_string();
+            let dist = h.get("distance").and_then(|v| v.as_f64()).unwrap() as f32;
+            (tid, sid, dist)
+        })
+        .collect();
+    (hits, index_used)
+}
+
+fn http_post_text(addr: &str, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect http");
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    let split = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid HTTP response");
+    let head = String::from_utf8_lossy(&resp[..split]).into_owned();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let raw_body = String::from_utf8_lossy(&resp[split + 4..]).into_owned();
+    (status, raw_body)
+}
+
+/// End-to-end REST `/api/v1/vectors/search` verification for LWW embedding updates on a 32-span
+/// 4-dim IVF index: immediately in memtable, after `SYSTEM FLUSH`, across multiple server
+/// restarts (including an unflushed subsequent version update), and verifying LWW tombstones
+/// never resurrect after restart.
+#[test]
+fn rest_ivf_search_lww_embedding_update_visible_before_flush_after_flush_and_after_restart() {
+    let tmp = TempDirGuard::new("rest_ivf_lww_update_restart");
+    let dir = tmp.0.clone();
+
+    let target_tid = TraceId::parse_flexible("00000000000000000000000000000001").unwrap();
+    let target_sid = SpanId::parse_flexible("0000000000000001").unwrap();
+    let target_sid_hex = target_sid.to_hex();
+    let target_tid_hex = target_tid.to_hex();
+
+    let old_vec = [1.0f32, 0.0, 0.0, 0.0];
+    let new_vec_v2 = [0.0f32, 1.0, 0.0, 0.0];
+    let new_vec_v3 = [0.0f32, 0.0, 0.0, 1.0];
+
+    let assert_rest_sees_vector = |addr: &str,
+                                   want_vec: &[f32; 4],
+                                   stale_vecs: &[&[f32; 4]],
+                                   stage: &str| {
+        let (hits, idx_used) = rest_ivf_search_unscoped(addr, want_vec, 10, 4);
+        assert_eq!(idx_used, "ivf", "{stage}: expected ivf index");
+        assert!(
+            !hits.is_empty(),
+            "{stage}: expected non-empty hits for updated vector"
+        );
+        assert_eq!(
+            hits[0].1, target_sid_hex,
+            "{stage}: expected updated span first for new vector, got {hits:?}"
+        );
+        assert!(
+            hits[0].2 < 1e-4,
+            "{stage}: expected distance ~0 for new vector, got {:?}",
+            hits[0]
+        );
+        for stale in stale_vecs {
+            let (stale_top5, idx_used) = rest_ivf_search_unscoped(addr, *stale, 5, 4);
+            assert_eq!(idx_used, "ivf", "{stage}: expected ivf index on stale query");
+            assert!(
+                !stale_top5.iter().any(|h| h.1 == target_sid_hex && h.2 < 0.5),
+                "{stage}: superseded vector returned for stale query {stale:?}: {stale_top5:?}"
+            );
+            let (stale_all, _) = rest_ivf_search_unscoped(addr, *stale, 64, 4);
+            assert!(
+                !stale_all.iter().any(|h| h.1 == target_sid_hex && h.2 < 0.5),
+                "{stage}: superseded vector returned at distance < 0.5 in top-64 for {stale:?}: {stale_all:?}"
+            );
+        }
+    };
+
+    // Phase 1 & 2: Ingest 32 spans with explicit 4-dim embeddings, build IVF via REST,
+    // re-ingest span 0000000000000001 with _version=2 and [0,1,0,0], verify before and after flush.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        let addr = srv.addr.to_string();
+
+        let mut initial_rows = String::new();
+        let mut build_items = Vec::with_capacity(32);
+        initial_rows.push_str(&format!(
+            r#"{{"trace_id":"{target_tid_hex}","span_id":"{target_sid_hex}","name":"target_v1","start_ns":1000,"end_ns":2000,"embedding":[1,0,0,0],"attributes":{{"_version":1}}}}"#
+        ));
+        initial_rows.push('\n');
+        build_items.push(format!(
+            r#"{{"trace_id":"{target_tid_hex}","span_id":"{target_sid_hex}","vector":[1,0,0,0]}}"#
+        ));
+        for i in 2u64..=32 {
+            let tid_hex = format!("{i:032x}");
+            let sid_hex = format!("{i:016x}");
+            let angle = (i as f32) * 0.02;
+            // Fillers near [0.95, 0, 0.3, ...] so top-5 for [1,0,0,0] is filled with close neighbors.
+            let x = 0.95 - angle * 0.1;
+            let z = 0.30 + angle * 0.1;
+            initial_rows.push_str(&format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"filler_{i}","start_ns":{},"end_ns":{},"embedding":[{x},0,{z},0],"attributes":{{"_version":1}}}}"#,
+                1000 + i * 10,
+                2000 + i * 10
+            ));
+            initial_rows.push('\n');
+            build_items.push(format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","vector":[{x},0,{z},0]}}"#
+            ));
+        }
+
+        let (st, body) = http_post_text(
+            &addr,
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &initial_rows,
+        );
+        assert_eq!(st, 200, "initial 32-span ingest failed: {st} {body}");
+
+        let build_body = format!(
+            r#"{{"dim":4,"nlist":4,"metric":"cosine","items":[{}]}}"#,
+            build_items.join(",")
+        );
+        let (st, body) = http_post_json(&addr, "/api/v1/vectors/build", &build_body);
+        assert_eq!(st, 200, "vectors/build failed: {st} {body}");
+
+        // Control: q=[1,0,0,0] returns span 0000000000000001 first, d=0.
+        let (ctrl_hits, idx_used) = rest_ivf_search_unscoped(&addr, &old_vec, 10, 4);
+        assert_eq!(idx_used, "ivf");
+        assert_eq!(ctrl_hits[0].1, target_sid_hex);
+        assert!(ctrl_hits[0].2 < 1e-4, "control d={}", ctrl_hits[0].2);
+
+        // Re-ingest span 0000000000000001 with _version=2 and new explicit embedding [0,1,0,0].
+        let update_row = format!(
+            r#"{{"trace_id":"{target_tid_hex}","span_id":"{target_sid_hex}","name":"target_v2","start_ns":3000,"end_ns":4000,"embedding":[0,1,0,0],"attributes":{{"_version":2}}}}"#
+        );
+        let (st, body) = http_post_text(
+            &addr,
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &update_row,
+        );
+        assert_eq!(st, 200, "LWW v2 update failed: {st} {body}");
+
+        // SQL confirms the new vector is stored and ranks first at d=0.
+        let sql_res = db
+            .query(
+                "SELECT span_id, COSINE_DISTANCE(embedding, [0, 1, 0, 0]) AS d \
+                 FROM spans ORDER BY d ASC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(sql_res.rows.len(), 1);
+        assert!(
+            format!("{:?}", sql_res.rows[0][0]).contains(&target_sid_hex),
+            "SQL did not return updated span first: {:?}",
+            sql_res.rows
+        );
+
+        // Immediately (before flush, in memtable):
+        assert_rest_sees_vector(&addr, &new_vec_v2, &[&old_vec], "before flush");
+
+        // After SYSTEM FLUSH:
+        let (st, body) = http_post_text(&addr, "/", "SYSTEM FLUSH");
+        assert_eq!(st, 200, "SYSTEM FLUSH failed: {st} {body}");
+        assert_rest_sees_vector(&addr, &new_vec_v2, &[&old_vec], "after SYSTEM FLUSH");
+        srv.stop();
+    }
+
+    // Phase 3: After server restart #1 (compacts old vector out of .tivf, restores delta).
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        let addr = srv.addr.to_string();
+        assert_rest_sees_vector(&addr, &new_vec_v2, &[&old_vec], "after restart #1");
+        srv.stop();
+    }
+
+    // Phase 4: After server restart #2 (applied_fp already matches .tivf, zero writes between restarts)
+    // followed by a v3 update left unflushed in WAL before restart #3.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        let addr = srv.addr.to_string();
+        assert_rest_sees_vector(&addr, &new_vec_v2, &[&old_vec], "after restart #2");
+
+        let update_v3 = format!(
+            r#"{{"trace_id":"{target_tid_hex}","span_id":"{target_sid_hex}","name":"target_v3","start_ns":5000,"end_ns":6000,"embedding":[0,0,0,1],"attributes":{{"_version":3}}}}"#
+        );
+        let (st, body) = http_post_text(
+            &addr,
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &update_v3,
+        );
+        assert_eq!(st, 200, "LWW v3 update failed: {st} {body}");
+        assert_rest_sees_vector(
+            &addr,
+            &new_vec_v3,
+            &[&old_vec, &new_vec_v2],
+            "v3 before flush",
+        );
+        // Stop server and drop without flushing so v3 is replayed from WAL on restart #3.
+        srv.stop();
+    }
+
+    // Phase 5: After restart #3 (unflushed v3 replayed from WAL), then LWW-delete at v4.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        let addr = srv.addr.to_string();
+        assert_rest_sees_vector(
+            &addr,
+            &new_vec_v3,
+            &[&old_vec, &new_vec_v2],
+            "v3 after unflushed restart #3",
+        );
+
+        let tombstone_v4 = format!(
+            r#"{{"trace_id":"{target_tid_hex}","span_id":"{target_sid_hex}","name":"target_del","start_ns":7000,"end_ns":8000,"attributes":{{"_version":4,"is_deleted":1}}}}"#
+        );
+        let (st, body) = http_post_text(
+            &addr,
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &tombstone_v4,
+        );
+        assert_eq!(st, 200, "LWW v4 tombstone failed: {st} {body}");
+        srv.stop();
+    }
+
+    // Phase 6: After restart #4, the LWW-deleted span must not appear for any vector.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        let addr = srv.addr.to_string();
+        for (label, q) in [
+            ("v1", &old_vec),
+            ("v2", &new_vec_v2),
+            ("v3", &new_vec_v3),
+        ] {
+            let (hits, idx_used) = rest_ivf_search_unscoped(&addr, q, 64, 4);
+            assert_eq!(idx_used, "ivf");
+            assert!(
+                !hits.iter().any(|h| h.1 == target_sid_hex),
+                "LWW-deleted span resurrected on {label} query after restart: {hits:?}"
+            );
+        }
+        srv.stop();
+    }
+}
+
+/// Tenant-filtered REST IVF search across LWW embedding updates, tenant reassignment,
+/// embedding removal, KMS encryption, and read-only reopen.
+#[test]
+fn rest_ivf_search_lww_update_tenant_filter_kms_and_readonly_survive_restart() {
+    let tmp = TempDirGuard::new("rest_ivf_lww_tenant_kms_restart");
+    let dir = tmp.0.clone();
+    let kr = trajectdb::crypto::aead::KeyRing::new(1, [0x4Au8; 32]);
+
+    let tid_a = TraceId::new_random();
+    let sid_a = SpanId::new_random();
+    let tid_b = TraceId::new_random();
+    let sid_b = SpanId::new_random();
+    let tid_cleared = TraceId::new_random();
+    let sid_cleared = SpanId::new_random();
+
+    let open_cfg = |read_only: bool| {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(kr.clone());
+        cfg.read_only = read_only;
+        cfg
+    };
+
+    {
+        let db = TrajectDb::open(open_cfg(false)).unwrap();
+        let mut spans = vec![
+            mk_tenant_span(tid_a, sid_a, "tenant_a", 1, vec![1.0, 0.0, 0.0, 0.0], 1_000),
+            mk_tenant_span(tid_b, sid_b, "tenant_b", 1, vec![1.0, 0.0, 0.0, 0.0], 1_100),
+            mk_tenant_span(
+                tid_cleared,
+                sid_cleared,
+                "tenant_a",
+                1,
+                vec![0.0, 0.0, 1.0, 0.0],
+                1_200,
+            ),
+        ];
+        let mut items = vec![
+            IvfVectorItem {
+                trace_id: tid_a,
+                span_id: sid_a,
+                tenant_id: "tenant_a".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+            },
+            IvfVectorItem {
+                trace_id: tid_b,
+                span_id: sid_b,
+                tenant_id: "tenant_b".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+            },
+            IvfVectorItem {
+                trace_id: tid_cleared,
+                span_id: sid_cleared,
+                tenant_id: "tenant_a".into(),
+                vector: vec![0.0, 0.0, 1.0, 0.0],
+            },
+        ];
+        for i in 0..16u64 {
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let tenant = if i % 2 == 0 { "tenant_a" } else { "tenant_b" };
+            let v = vec![0.9, 0.0, 0.1 + (i as f32) * 0.01, 0.0];
+            spans.push(mk_tenant_span(tid, sid, tenant, 1, v.clone(), 2_000 + i));
+            items.push(IvfVectorItem {
+                trace_id: tid,
+                span_id: sid,
+                tenant_id: tenant.into(),
+                vector: v,
+            });
+        }
+        db.ingest_spans_lww(spans).unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &items,
+            &IvfBuildConfig {
+                dim: 4,
+                metric: DistanceMetric::Cosine,
+                nlist: 4,
+                key_ring: Some(kr.clone()),
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Update sid_a to [0,1,0,0] (keeping tenant_a), update sid_b to [0,0,0,1] (keeping tenant_b),
+        // and update sid_cleared with embedding: None.
+        let mut cleared_v2 =
+            mk_tenant_span(tid_cleared, sid_cleared, "tenant_a", 2, vec![], 4_200);
+        cleared_v2.embedding = None;
+        db.ingest_spans_lww(vec![
+            mk_tenant_span(tid_a, sid_a, "tenant_a", 2, vec![0.0, 1.0, 0.0, 0.0], 4_000),
+            mk_tenant_span(tid_b, sid_b, "tenant_b", 2, vec![0.0, 0.0, 0.0, 1.0], 4_100),
+            cleared_v2,
+        ])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    // Check both read-only reopen (in-memory masking, zero disk writes) and writable reopen.
+    for (label, read_only) in [("read-only reopen", true), ("writable reopen", false)] {
+        let db = TrajectDb::open(open_cfg(read_only)).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        let addr = srv.addr.to_string();
+
+        let hits_a = rest_ivf_search(&addr, &[0.0, 1.0, 0.0, 0.0], 1, 4, "tenant_a");
+        assert_eq!(hits_a.len(), 1, "{label}: tenant_a must see updated sid_a");
+        assert_eq!(hits_a[0].1, sid_a.to_hex(), "{label}: wrong top-1 for tenant_a");
+        assert!(hits_a[0].2 < 1e-4, "{label}: expected d~0, got {:?}", hits_a[0]);
+
+        // tenant_b must NOT see tenant_a's updated span, and MUST see its own updated sid_b.
+        let hits_b_on_a = rest_ivf_search(&addr, &[0.0, 1.0, 0.0, 0.0], 10, 4, "tenant_b");
+        assert!(
+            !hits_b_on_a.iter().any(|h| h.1 == sid_a.to_hex()),
+            "{label}: tenant_a span leaked into tenant_b search: {hits_b_on_a:?}"
+        );
+        let hits_b = rest_ivf_search(&addr, &[0.0, 0.0, 0.0, 1.0], 1, 4, "tenant_b");
+        assert_eq!(hits_b.len(), 1, "{label}: tenant_b must see updated sid_b");
+        assert_eq!(hits_b[0].1, sid_b.to_hex(), "{label}: wrong top-1 for tenant_b");
+        assert!(hits_b[0].2 < 1e-4, "{label}: expected d~0, got {:?}", hits_b[0]);
+
+        // Span updated with embedding=None must stay absent.
+        let hits_cleared = rest_ivf_search(&addr, &[0.0, 0.0, 1.0, 0.0], 32, 4, "tenant_a");
+        assert!(
+            !hits_cleared.iter().any(|h| h.1 == sid_cleared.to_hex()),
+            "{label}: span whose embedding was cleared must not appear: {hits_cleared:?}"
+        );
+        srv.stop();
+    }
+}
+
+/// Remote `.tivf` re-attach after restart restores live LWW-updated span vectors into the delta
+/// while keeping superseded old vectors and deleted spans masked.
+#[test]
+fn ivf_delta_restored_after_remote_reattach_on_restart() {
+    let tmp = TempDirGuard::new("ivf_remote_reattach_delta_restore");
+    let build_dir = tmp.0.join("build");
+    let data_dir = tmp.0.join("db");
+    let obj_dir = tmp.0.join("obj");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    let store = std::sync::Arc::new(
+        trajectdb::storage::object_store::LocalFsObjectStore::new(&obj_dir).unwrap(),
+    );
+
+    let upd_tid = TraceId::new_random();
+    let upd_sid = SpanId::new_random();
+    let del_tid = TraceId::new_random();
+    let del_sid = SpanId::new_random();
+    let keep_tid = TraceId::new_random();
+    let keep_sid = SpanId::new_random();
+
+    let items = vec![
+        IvfVectorItem {
+            trace_id: upd_tid,
+            span_id: upd_sid,
+            tenant_id: "tenant_r".into(),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+        },
+        IvfVectorItem {
+            trace_id: del_tid,
+            span_id: del_sid,
+            tenant_id: "tenant_r".into(),
+            vector: vec![0.0, 0.0, 1.0, 0.0],
+        },
+        IvfVectorItem {
+            trace_id: keep_tid,
+            span_id: keep_sid,
+            tenant_id: "tenant_r".into(),
+            vector: vec![0.0, 0.0, 0.0, 1.0],
+        },
+    ];
+    let remote_bytes = {
+        let src = TrajectDb::open(DbConfig::new(&build_dir)).unwrap();
+        src.build_ivf_vector_index(
+            &items,
+            &IvfBuildConfig {
+                dim: 4,
+                metric: DistanceMetric::Cosine,
+                nlist: 2,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+        trajectdb::storage::ivf_vector::IvfVectorIndex::publish_file_to_object_store(
+            &build_dir.join("indexes").join("vectors.tivf"),
+            store.as_ref(),
+            "remote/lww_restore.tivf",
+        )
+        .unwrap()
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+        db.ingest_spans_lww(vec![
+            mk_tenant_span(upd_tid, upd_sid, "tenant_r", 1, vec![1.0, 0.0, 0.0, 0.0], 1_000),
+            mk_tenant_span(del_tid, del_sid, "tenant_r", 1, vec![0.0, 0.0, 1.0, 0.0], 1_100),
+            mk_tenant_span(keep_tid, keep_sid, "tenant_r", 1, vec![0.0, 0.0, 0.0, 1.0], 1_200),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        db.attach_remote_ivf_vector_index("remote/lww_restore.tivf", remote_bytes, store.clone())
+            .unwrap();
+
+        let mut tomb = mk_tenant_span(del_tid, del_sid, "tenant_r", 2, vec![0.0, 0.0, 1.0, 0.0], 2_100);
+        tomb.attributes.insert("is_deleted".into(), JsonValue::Int(1));
+        db.ingest_spans_lww(vec![
+            mk_tenant_span(upd_tid, upd_sid, "tenant_r", 2, vec![0.0, 1.0, 0.0, 0.0], 2_000),
+            tomb,
+        ])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+    db.attach_remote_ivf_vector_index("remote/lww_restore.tivf", remote_bytes, store)
+        .unwrap();
+    let (new_hits, _) = db
+        .search_vector_ivf(&[0.0, 1.0, 0.0, 0.0], 1, 2, Some("tenant_r"))
+        .unwrap();
+    assert_eq!(new_hits.first().map(|h| h.span_id), Some(upd_sid));
+    assert!(new_hits[0].distance < 1e-4);
+
+    let (old_hits, _) = db
+        .search_vector_ivf(&[1.0, 0.0, 0.0, 0.0], 10, 2, Some("tenant_r"))
+        .unwrap();
+    assert!(
+        !old_hits.iter().any(|h| h.span_id == upd_sid && h.distance < 0.5),
+        "old vector leaked after remote reattach: {old_hits:?}"
+    );
+    let (del_hits, _) = db
+        .search_vector_ivf(&[0.0, 0.0, 1.0, 0.0], 10, 2, Some("tenant_r"))
+        .unwrap();
+    assert!(
+        !del_hits.iter().any(|h| h.span_id == del_sid),
+        "deleted span leaked after remote reattach: {del_hits:?}"
+    );
+    let (keep_hits, _) = db
+        .search_vector_ivf(&[0.0, 0.0, 0.0, 1.0], 1, 2, Some("tenant_r"))
+        .unwrap();
+    assert_eq!(keep_hits.first().map(|h| h.span_id), Some(keep_sid));
 }

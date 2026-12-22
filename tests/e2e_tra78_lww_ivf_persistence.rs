@@ -730,18 +730,31 @@ fn lww_replacement_vector_is_searchable_across_dimension_mismatch() {
         assert_eq!(new_hits.first().map(|hit| hit.span_id), Some(target_sid));
     }
 
-    // After a reopen the updated-span set is not rebuilt (the vector search guide documents that
-    // an updated span is missing from `.tivf` results until the next build), but the replaced
-    // vector must stay masked.
+    // After a reopen, live updated spans whose IDs were excluded from `.tivf` are restored into
+    // the IVF delta from local storage, so the new vector stays searchable while the replaced old
+    // vector stays masked.
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let (new_hits, _) = db.search_vector_ivf(&new_vec, 1, 4, None).unwrap();
+    assert_eq!(
+        new_hits.first().map(|hit| hit.span_id),
+        Some(target_sid),
+        "the replacement vector must remain top-1 after reopen: {new_hits:?}"
+    );
+    assert!(
+        new_hits[0].distance < 1e-5,
+        "expected exact match on replacement vector after reopen, got {:?}",
+        new_hits[0]
+    );
     let (old_hits, _) = db.search_vector_ivf(&old_vec, 64, 4, None).unwrap();
     assert!(
         old_hits.len() >= 31,
         "the fillers must still be found after reopen: {old_hits:?}"
     );
     assert!(
-        !old_hits.iter().any(|hit| hit.span_id == target_sid),
-        "the replaced target must stay absent from all post-reopen hits: {old_hits:?}"
+        !old_hits
+            .iter()
+            .any(|hit| hit.span_id == target_sid && hit.distance < 0.5),
+        "the replaced old vector must stay masked after reopen: {old_hits:?}"
     );
 }
 

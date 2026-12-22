@@ -6337,6 +6337,7 @@ impl TrajectDb {
         let tivf_path = idx_dir.join("vectors.tivf");
         let active_kr = key_ring.as_ref().filter(|kr| kr.has_master_key());
         let ivf_journal = load_ivf_exclusions(&storage_root, active_kr)?;
+        let mut restore_delta_candidates: HashSet<[u8; 24]> = HashSet::new();
         let ivf_vector = if tivf_path.exists() {
             // Fail loudly on any `.tivf` open/decrypt/corruption error (no silent unlink!).
             let idx = IvfVectorIndex::open_with_keyring(&tivf_path, active_kr.cloned())?;
@@ -6355,6 +6356,9 @@ impl TrajectDb {
                 &columnar,
                 ivf_built_lsn,
             ));
+
+            restore_delta_candidates.extend(ivf_journal.excluded_ids.iter().copied());
+            restore_delta_candidates.extend(replayed_ivf_excluded_ids.iter().copied());
 
             let journal_pending = (!ivf_journal.excluded_ids.is_empty()
                 || !ivf_journal.excluded_traces.is_empty())
@@ -6433,6 +6437,21 @@ impl TrajectDb {
         } else {
             HashSet::new()
         };
+        let (ivf_delta, ivf_delta_vectors, ivf_delta_tenants) =
+            if let Some(ref ivf) = ivf_vector {
+                let restored = restore_ivf_delta_from_storage(
+                    &restore_delta_candidates,
+                    &columnar.segments,
+                    &span_memtable,
+                    &lww_tombstones,
+                    ivf,
+                    &vector,
+                    &HashSet::new(),
+                );
+                (restored.delta, restored.vectors, restored.tenants)
+            } else {
+                (HashSet::new(), HashMap::new(), HashMap::new())
+            };
         let indexes = Arc::new(RwLock::new(SecondaryIndexes {
             fulltext,
             fulltext_complete,
@@ -6440,9 +6459,9 @@ impl TrajectDb {
             ivf_vector,
             ivf_covered_segments,
             sketches_current,
-            ivf_delta: HashSet::new(),
-            ivf_delta_vectors: HashMap::new(),
-            ivf_delta_tenants: HashMap::new(),
+            ivf_delta,
+            ivf_delta_vectors,
+            ivf_delta_tenants,
             dirty: indexes_dirty,
         }));
         let indexer = Arc::new(AsyncIndexer::spawn(
@@ -11829,13 +11848,7 @@ impl TrajectDb {
                         None
                     };
                     let ivf_tenant_tags = if sp.embedding.is_some() {
-                        let mut tags = ivf_delta::DeltaTenantHashes::default();
-                        for key in ivf_delta::TENANT_ATTR_KEYS {
-                            if let Some(val) = sp.attributes.get(key).and_then(|v| v.as_str()) {
-                                tags.push_str(val);
-                            }
-                        }
-                        tags
+                        ivf_delta::DeltaTenantHashes::from_span(&sp)
                     } else {
                         ivf_delta::DeltaTenantHashes::default()
                     };
@@ -25751,16 +25764,42 @@ impl TrajectDb {
         }
         // After masking, so `masked_vectors` counts what was masked.
         let summary = remote.summary();
+        let mem_spans = if !masked_ids.is_empty() {
+            db.span_memtable.snapshot_all()
+        } else {
+            Vec::new()
+        };
         let mut idx = db
             .indexes
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let carried_delta = std::mem::take(&mut idx.ivf_delta);
+        let carried_vectors = std::mem::take(&mut idx.ivf_delta_vectors);
         let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
-        let kept_delta = ivf_delta::retain(carried_delta, Some(remote.as_ref()), &idx.vector, true);
+        let (mut kept_delta, mut kept_vectors) = ivf_delta::retain_with_vectors(
+            carried_delta,
+            carried_vectors,
+            Some(remote.as_ref()),
+            &idx.vector,
+            true,
+        );
         ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
+        if !masked_ids.is_empty() && kept_delta.len() < ivf_delta::MAX_IVF_DELTA_IDS {
+            let restored = restore_ivf_delta_from_storage(
+                &masked_ids,
+                &db.columnar.segments,
+                &mem_spans,
+                &db.lww_tombstones,
+                remote.as_ref(),
+                &idx.vector,
+                &kept_delta,
+            );
+            kept_delta.extend(restored.delta);
+            kept_vectors.extend(restored.vectors);
+            carried_tenants.extend(restored.tenants);
+        }
         idx.ivf_delta = kept_delta;
-        idx.ivf_delta_vectors.clear();
+        idx.ivf_delta_vectors = kept_vectors;
         idx.ivf_delta_tenants = carried_tenants;
         idx.ivf_vector = Some(remote);
         idx.ivf_covered_segments.clear();
@@ -36056,6 +36095,199 @@ fn replayed_lww_superseded_ids(
         }
         if superseded_in_seg {
             out.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct RestoredIvfDelta {
+    delta: HashSet<[u8; 24]>,
+    vectors: HashMap<[u8; 24], Vec<f32>>,
+    tenants: HashMap<[u8; 24], ivf_delta::DeltaTenantHashes>,
+}
+
+/// Reconstruct in-memory IVF delta entries for `candidate_ids` whose current live LWW winner in
+/// local storage carries an explicit embedding matching `ivf.dim()`.
+///
+/// Called on database reopen and remote `.tivf` re-attach so LWW-updated span embeddings remain
+/// searchable via IVF search across restarts until the next IVF build, while deleted/tombstoned
+/// spans and spans without a matching-dimension explicit embedding are never restored.
+fn restore_ivf_delta_from_storage(
+    candidate_ids: &HashSet<[u8; 24]>,
+    segments: &[Arc<crate::storage::columnar_seg::ColumnarSegment>],
+    memtable_spans: &[Arc<Span>],
+    lww_tombstones: &HashMap<SpanLwwKey, u64>,
+    ivf: &IvfVectorIndex,
+    hnsw: &HnswIndex,
+    existing_delta: &HashSet<[u8; 24]>,
+) -> RestoredIvfDelta {
+    let ivf_dim = ivf.dim();
+    let remaining_cap = ivf_delta::MAX_IVF_DELTA_IDS.saturating_sub(existing_delta.len());
+    if candidate_ids.is_empty() || ivf_dim == 0 || remaining_cap == 0 {
+        return RestoredIvfDelta::default();
+    }
+    let cand_pairs: HashSet<(TraceId, SpanId)> = candidate_ids
+        .iter()
+        .filter(|id| !existing_delta.contains(*id))
+        .map(ivf_delta::unpack)
+        .collect();
+    if cand_pairs.is_empty() {
+        return RestoredIvfDelta::default();
+    }
+
+    struct CandidateWinner {
+        version: u64,
+        is_deleted: bool,
+        source_rank: usize,
+        row_idx: usize,
+        span: Option<Span>,
+    }
+
+    let mut winners_by_key: HashMap<SpanLwwKey, CandidateWinner> = HashMap::new();
+    let mut observe = |sp: Span, source_rank: usize, row_idx: usize| {
+        let key = sp.lww_key();
+        let version = span_lww_version(&sp);
+        let is_deleted = span_is_deleted(&sp);
+        let rank = (version, is_deleted, source_rank, row_idx);
+        let replace = winners_by_key
+            .get(&key)
+            .is_none_or(|cur| rank > (cur.version, cur.is_deleted, cur.source_rank, cur.row_idx));
+        if replace {
+            winners_by_key.insert(
+                key,
+                CandidateWinner {
+                    version,
+                    is_deleted,
+                    source_rank,
+                    row_idx,
+                    span: (!is_deleted).then_some(sp),
+                },
+            );
+        }
+    };
+
+    let mut local_segs: Vec<&Arc<crate::storage::columnar_seg::ColumnarSegment>> = segments
+        .iter()
+        .filter(|s| !s.is_cold_remote() && s.live_row_count() > 0)
+        .collect();
+    local_segs.sort_by_key(|s| s.zonemap.segment_id);
+
+    let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+    id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+    id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+
+    for (seg_rank, seg) in local_segs.iter().enumerate() {
+        let may_match = cand_pairs
+            .iter()
+            .any(|(tid, sid)| seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid));
+        if !may_match {
+            continue;
+        }
+        let Ok(proj) = seg.read_projected_columns(id_mask) else {
+            continue;
+        };
+        let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) else {
+            continue;
+        };
+        let lim = (seg.zonemap.row_count as usize)
+            .min(tids.len())
+            .min(sids.len());
+        let mut cand_rows: Vec<u32> = Vec::new();
+        for i in 0..lim {
+            if !seg.is_row_deleted(i) && cand_pairs.contains(&(tids[i], sids[i])) {
+                cand_rows.push(i as u32);
+            }
+        }
+        if cand_rows.is_empty() {
+            continue;
+        }
+        match seg.read_spans_at_rows(&cand_rows) {
+            Ok(spans) if spans.len() == cand_rows.len() => {
+                for (row_idx, sp) in cand_rows.into_iter().zip(spans) {
+                    observe(sp, seg_rank, row_idx as usize);
+                }
+            }
+            _ => {
+                for row_idx in cand_rows {
+                    if let Ok(Some(sp)) = seg.read_span_at(row_idx as usize) {
+                        observe(sp, seg_rank, row_idx as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    let mem_rank = local_segs.len();
+    for (row_idx, sp) in memtable_spans.iter().enumerate() {
+        if cand_pairs.contains(&(sp.trace_id, sp.span_id)) {
+            observe((**sp).clone(), mem_rank, row_idx);
+        }
+    }
+
+    type LiveRank = (u64, usize, usize);
+    struct LiveCandidate {
+        id: [u8; 24],
+        rank: LiveRank,
+        span: Span,
+    }
+
+    let mut live_by_id: HashMap<[u8; 24], (LiveRank, Span)> = HashMap::new();
+    for (key, winner) in winners_by_key {
+        if winner.is_deleted {
+            continue;
+        }
+        if lww_tombstones
+            .get(&key)
+            .is_some_and(|&tomb_ver| tomb_ver >= winner.version)
+        {
+            continue;
+        }
+        let Some(sp) = winner.span else {
+            continue;
+        };
+        if sp.embedding.as_ref().is_none_or(|emb| emb.len() != ivf_dim) {
+            continue;
+        }
+        let packed = pack_ivf_id(sp.trace_id, sp.span_id);
+        let rank: LiveRank = (winner.version, winner.source_rank, winner.row_idx);
+        if live_by_id
+            .get(&packed)
+            .is_none_or(|(cur_rank, _)| rank > *cur_rank)
+        {
+            live_by_id.insert(packed, (rank, sp));
+        }
+    }
+
+    let mut chosen: Vec<LiveCandidate> = live_by_id
+        .into_iter()
+        .map(|(id, (rank, span))| LiveCandidate { id, rank, span })
+        .collect();
+    if chosen.len() > remaining_cap {
+        chosen.sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| a.id.cmp(&b.id)));
+        chosen.truncate(remaining_cap);
+    }
+
+    let mut out = RestoredIvfDelta::default();
+    let hnsw_dim = hnsw.dim();
+    for LiveCandidate {
+        id: packed,
+        span: sp,
+        ..
+    } in chosen
+    {
+        let Some(emb) = sp.embedding.as_ref() else {
+            continue;
+        };
+        let tags = ivf_delta::DeltaTenantHashes::from_span(&sp);
+        out.delta.insert(packed);
+        let hnsw_matches = ivf_dim == hnsw_dim
+            && hnsw.get_exact_vector_for_span(sp.trace_id, sp.span_id) == Some(emb.as_slice());
+        if !hnsw_matches {
+            out.vectors.insert(packed, emb.clone());
+        }
+        if !tags.is_empty() {
+            out.tenants.insert(packed, tags);
         }
     }
     out
