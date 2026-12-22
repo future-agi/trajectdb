@@ -1521,8 +1521,8 @@ fn test_atql_project_id_pushdown_soundness_and_flush_pruning() {
     let t_bool = TraceId::new_random();
     let t_traj = TraceId::new_random();
 
-    // Trace `t_dot`: top-level project_id='p', nested tool_args.project_id='q' and flat
-    // attributes["gcp.project_id"]='q'.
+    // Trace `t_dot`: top-level project_id='p', nested tool_args.project_id='q', flat
+    // attributes["gcp.project_id"]='q', and mixed-case attributes["Project_ID"]='q'.
     let dot_root_id = SpanId::new_random();
     let mut dot_spans = Vec::new();
     let mut dot_root = mk_span(t_dot, 0, base_ns, SpanKind::Agent);
@@ -1533,6 +1533,9 @@ fn test_atql_project_id_pushdown_soundness_and_flush_pruning() {
     dot_root
         .attributes
         .insert("gcp.project_id".into(), JsonValue::String("q".into()));
+    dot_root
+        .attributes
+        .insert("Project_ID".into(), JsonValue::String("q".into()));
     dot_spans.push(dot_root);
     for i in 0..6u32 {
         let mut tool = mk_span(
@@ -1549,6 +1552,8 @@ fn test_atql_project_id_pushdown_soundness_and_flush_pruning() {
             .insert("project_id".into(), JsonValue::String("p".into()));
         tool.attributes
             .insert("gcp.project_id".into(), JsonValue::String("q".into()));
+        tool.attributes
+            .insert("Project_ID".into(), JsonValue::String("q".into()));
         dot_spans.push(tool);
     }
 
@@ -1605,6 +1610,16 @@ fn test_atql_project_id_pushdown_soundness_and_flush_pruning() {
             "{stage}: dot-qualified attributes.gcp.project_id must not push down as top-level project_id"
         );
         assert_eq!(
+            kv_spans("ANALYZE KV_CACHE WHERE attributes.Project_ID = 'q'"),
+            7,
+            "{stage}: mixed-case attributes.Project_ID must not push down as lowercase project_id"
+        );
+        assert_eq!(
+            loop_traces_scanned("DETECT AGENT_LOOPS WHERE attributes.Project_ID = 'q'"),
+            1,
+            "{stage}: mixed-case attributes.Project_ID must not drop matching loops"
+        );
+        assert_eq!(
             kv_spans("ANALYZE KV_CACHE WHERE project_id = '42'"),
             1,
             "{stage}: numeric literal project_id = '42' must not drop integer project_id"
@@ -1621,18 +1636,31 @@ fn test_atql_project_id_pushdown_soundness_and_flush_pruning() {
         );
         for q in [
             "ANALYZE KV_CACHE WHERE project_id = 'p'",
+            "ANALYZE KV_CACHE WHERE spans.project_id = 'p'",
             "ANALYZE KV_CACHE WHERE attributes.project_id = 'p'",
+            "ANALYZE KV_CACHE WHERE spans.attributes.project_id = 'p'",
         ] {
             assert_eq!(kv_spans(q), 7, "{stage}: {q}");
         }
+        assert_eq!(
+            loop_traces_scanned("DETECT AGENT_LOOPS WHERE spans.project_id = 'p'"),
+            1,
+            "{stage}: table-qualified spans.project_id must work in DETECT AGENT_LOOPS"
+        );
+        assert_eq!(
+            kv_spans("ANALYZE KV_CACHE WHERE spans.project_id = 'p' AND spans.tool_name = 'bash'"),
+            6,
+            "{stage}: table-qualified spans.<col> predicates must evaluate cleanly"
+        );
     };
 
     assert_soundness("memtable");
     db.flush().unwrap();
     assert_soundness("flushed");
 
-    // Ingest 6,000 unrelated filler spans in project_id='filler' and flush into separate segments:
-    // exceeds the 2 MiB budget if scanned, proving `may_match_project` segment pruning works!
+    // Ingest 6,000 unrelated filler spans in project_id='filler' and flush: exceeds the 2 MiB
+    // query memory budget if all spans were retained before WHERE filtering, proving project_id
+    // pushdown keeps the bounded scan within budget for bare, table-qualified, and attributes forms.
     let mut filler_attrs = BTreeMap::new();
     filler_attrs.insert("project_id".into(), JsonValue::String("filler".into()));
     for chunk in 0..6u64 {
@@ -1655,18 +1683,25 @@ fn test_atql_project_id_pushdown_soundness_and_flush_pruning() {
 
     for q in [
         "ANALYZE KV_CACHE WHERE project_id = 'p'",
+        "ANALYZE KV_CACHE WHERE spans.project_id = 'p'",
         "ANALYZE KV_CACHE WHERE attributes.project_id = 'p'",
+        "ANALYZE KV_CACHE WHERE spans.attributes.project_id = 'p'",
     ] {
         assert_eq!(
             kv_spans(q),
             7,
-            "post-filler flushed segment pruning must stay within 2 MiB budget for `{q}`"
+            "post-filler project_id pushdown must stay within 2 MiB budget for `{q}`"
         );
     }
     assert_eq!(
         loop_traces_scanned("DETECT AGENT_LOOPS WHERE project_id = 'p'"),
         1,
-        "DETECT AGENT_LOOPS WHERE project_id = 'p' must prune filler segments within 2 MiB budget"
+        "DETECT AGENT_LOOPS WHERE project_id = 'p' must stay within 2 MiB budget"
+    );
+    assert_eq!(
+        loop_traces_scanned("DETECT AGENT_LOOPS WHERE spans.project_id = 'p'"),
+        1,
+        "DETECT AGENT_LOOPS WHERE spans.project_id = 'p' must stay within 2 MiB budget"
     );
 }
 

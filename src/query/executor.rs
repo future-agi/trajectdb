@@ -96802,6 +96802,10 @@ fn strip_alias_prefix_expr(expr: &Expr, alias: &str) -> Expr {
                 .as_ref()
                 .map(|e| Box::new(strip_alias_prefix_expr(e, alias))),
         },
+        Expr::Lambda { params, body } => Expr::Lambda {
+            params: params.clone(),
+            body: Box::new(strip_alias_prefix_expr(body, alias)),
+        },
         other => other.clone(),
     }
 }
@@ -102092,17 +102096,19 @@ fn collect_and_validate_analysis_where(
 }
 
 /// Extract a sound top-level conjunctive `project_id = '<lit>'` pushdown hint for
-/// `ANALYZE KV_CACHE` / `DETECT AGENT_LOOPS` so unrelated project segments are pruned before
-/// memory-budgeted span decoding. Matches only exact bare `project_id` or `attributes.project_id`
-/// (never dot-qualified paths like `tool_args.project_id`, `spans.project_id`, or
-/// `attributes.gcp.project_id`, which resolve to nested JSON or flat dotted attribute keys in
-/// `filter_analysis_spans_where`). Skips pushdown when the predicate contains `TRAJECTORY`
-/// (sibling spans of a trace may carry a different `project_id`), when `project_id` is declared
-/// as a built-in extension column, or when the literal parses as a number or boolean (preserving
-/// SQL numeric/boolean comparison coercions).
+/// `ANALYZE KV_CACHE` / `DETECT AGENT_LOOPS` so unrelated project spans are pruned before
+/// memory-budgeted decoding. Strips the `spans.` table self-qualifier first (matching
+/// `filter_analysis_spans_where`), then matches only bare `project_id` (case-insensitive) or
+/// exact `attributes.project_id` (case-sensitive, matching `JsonValue::get` on `attributes` so
+/// `attributes.Project_ID`, `attributes.gcp.project_id`, and `tool_args.project_id` are never
+/// pushed down against top-level `attributes["project_id"]`). Skips pushdown when the predicate
+/// contains `TRAJECTORY` (sibling spans of a trace may carry a different `project_id`), when
+/// `project_id` is declared as a built-in extension column, or when the literal parses as a
+/// number or boolean (preserving SQL numeric/boolean comparison coercions).
 fn extract_analysis_project_id_pushdown(db: &TrajectDb, where_expr: &Expr) -> Option<String> {
+    let normalized = strip_alias_prefix_expr(where_expr, "spans");
     let mut trajectory_patterns = Vec::new();
-    if collect_and_validate_analysis_where(where_expr, &mut trajectory_patterns).is_err()
+    if collect_and_validate_analysis_where(&normalized, &mut trajectory_patterns).is_err()
         || !trajectory_patterns.is_empty()
     {
         return None;
@@ -102114,7 +102120,7 @@ fn extract_analysis_project_id_pushdown(db: &TrajectDb, where_expr: &Expr) -> Op
     {
         return None;
     }
-    for conj in split_and_conjuncts_vec(where_expr) {
+    for conj in split_and_conjuncts_vec(&normalized) {
         if let Expr::Binary {
             left,
             op: BinOp::Eq,
@@ -102129,7 +102135,7 @@ fn extract_analysis_project_id_pushdown(db: &TrajectDb, where_expr: &Expr) -> Op
                         && !s.eq_ignore_ascii_case("true")
                         && !s.eq_ignore_ascii_case("false")
                         && (c.eq_ignore_ascii_case("project_id")
-                            || c.eq_ignore_ascii_case("attributes.project_id")) =>
+                            || c == "attributes.project_id") =>
                 {
                     return Some(s.clone());
                 }
@@ -102141,7 +102147,8 @@ fn extract_analysis_project_id_pushdown(db: &TrajectDb, where_expr: &Expr) -> Op
 }
 
 /// Filter spans for `ANALYZE KV_CACHE WHERE ...` and `DETECT AGENT_LOOPS WHERE ...` using the
-/// full SQL expression evaluator (matching `SELECT ... FROM spans WHERE ...` semantics).
+/// full SQL expression evaluator (matching `SELECT ... FROM spans WHERE ...` semantics,
+/// including stripping the `spans.` table self-qualifier).
 fn filter_analysis_spans_where(
     db: &TrajectDb,
     spans: &mut Vec<Span>,
@@ -102150,6 +102157,8 @@ fn filter_analysis_spans_where(
     active_role: Option<&str>,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
+    let normalized_where = strip_alias_prefix_expr(where_expr, "spans");
+    let where_expr = &normalized_where;
     let mut trajectory_patterns = Vec::new();
     collect_and_validate_analysis_where(where_expr, &mut trajectory_patterns)?;
 
