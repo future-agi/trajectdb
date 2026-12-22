@@ -11,6 +11,317 @@ const textDecoder = new TextDecoder("utf-8");
 let _defaultRuntime = null;
 let _nodeWebCrypto = null;
 
+/**
+ * Error thrown when an OPFS database filename is already open by another handle or tab/worker,
+ * or when a concurrent external write is detected in a lock-less environment.
+ */
+export class OpfsLockError extends Error {
+  constructor(filename, message, { code = "OPFS_LOCK_HELD", cause = undefined } = {}) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "OpfsLockError";
+    this.code = code;
+    this.filename = filename;
+  }
+}
+
+/**
+ * Error thrown when `saveWalToOpfs()` is called after `checkpoint()` before `saveToOpfs()`
+ * has persisted a matching snapshot for the current checkpoint generation.
+ */
+export class OpfsCheckpointError extends Error {
+  constructor(filename, message, { code = "OPFS_SNAPSHOT_REQUIRED", cause = undefined } = {}) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "OpfsCheckpointError";
+    this.code = code;
+    this.filename = filename;
+  }
+}
+
+/**
+ * Error thrown when an existing OPFS `.tedge` snapshot file is zero-length, truncated, or has an
+ * invalid header and no valid `.prev` fallback snapshot exists.
+ */
+export class OpfsSnapshotCorruptError extends Error {
+  constructor(filename, message, { code = "OPFS_CORRUPT_SNAPSHOT", cause = undefined } = {}) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "OpfsSnapshotCorruptError";
+    this.code = code;
+    this.filename = filename;
+  }
+}
+
+const _activeOpfsLocks = new Map();
+const _pendingOpfsWebLockReleases = new Map();
+const _opfsLockFinalizer =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry((releaseFn) => {
+        try {
+          releaseFn();
+        } catch {
+          // Best-effort cleanup if a handle is garbage-collected without close().
+        }
+      })
+    : null;
+
+function normalizeOpfsFilename(filename = "trajectdb.tedge") {
+  const raw = String(filename ?? "");
+  const normalized = raw.replace(/^\.\/+/, "");
+  if (!normalized) {
+    throw new TypeError("OPFS filename must be a non-empty string");
+  }
+  return normalized;
+}
+
+function fingerprintBytes(bytes) {
+  if (bytes == null) return "missing";
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((b + i) & 0xff), 0x85ebca6b) >>> 0;
+  }
+  return `${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
+async function readOpfsFileBytesIfExists(root, name) {
+  try {
+    const fh = await root.getFileHandle(name);
+    const file = await fh.getFile();
+    return new Uint8Array(await file.arrayBuffer());
+  } catch (err) {
+    if (err && err.name === "NotFoundError") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function isEncryptedSnapshotBytes(bytes) {
+  return (
+    bytes instanceof Uint8Array &&
+    bytes.length >= 4 &&
+    bytes[0] === 0x54 &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x45
+  );
+}
+
+// Errors that MUST rethrow directly without falling back to `.prev` (even when formatted under
+// the engine's `Data corruption:` prefix, such as XChaCha20-Poly1305 wrong-key/AEAD failures).
+const NON_FALLBACK_SNAPSHOT_RE =
+  /authentication|tag mismatch|wrong key|wrong AAD|xchacha20|poly1305|aead|encryption key|plaintext \.tedge snapshot rejected|passphrase/i;
+
+// Allowlist of genuine plaintext snapshot format/integrity errors that qualify for `.prev` fallback.
+// Non-corruption failures (WASM OOM, missing/wrong encryption key, plaintext-with-key rejection,
+// decryption/AEAD tag mismatch, or missing exports) MUST rethrow without touching `.prev`.
+const CORRUPT_SNAPSHOT_RE =
+  /truncated|invalid .*\.tedge|magic|checksum|crc32c|lz4|unexpected bytes|unsupported .*\.tedge|uncompressed length mismatch|decompressed length mismatch|malformed|blob references missing|blob declared raw_len|indexed field references|unknown frame encoding|sensor dim|TECL length|invalid recorder length|unexpected EOF|offset overflow|invalid UTF-?8|varint|chunk raw_len|unsupported WAL pairing flags/i;
+
+function isValidSnapshotHeader(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 14) return false;
+  // Plaintext TEDG v1/v2: magic(4) + version(1 in {1,2}) + flags(1) + raw_len(4) + crc32c(4)
+  if (
+    bytes[0] === 0x54 &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x47 &&
+    (bytes[4] === 1 || bytes[4] === 2)
+  ) {
+    return true;
+  }
+  // Encrypted TEDE v1: header(32) + tag(16) = 48B minimum, version u16 LE == 1
+  if (
+    bytes.length >= 48 &&
+    bytes[0] === 0x54 &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x45 &&
+    bytes[4] === 1 &&
+    bytes[5] === 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function writeOpfsFileBytes(root, name, bytes) {
+  const fh = await root.getFileHandle(name, { create: true });
+  const writable = await fh.createWritable();
+  try {
+    await writable.write(bytes);
+    await writable.close();
+  } catch (err) {
+    await writable.abort().catch(() => {});
+    throw err;
+  }
+  return fh;
+}
+
+async function removeOpfsEntryBestEffort(root, name) {
+  if (root && typeof root.removeEntry === "function") {
+    try {
+      await root.removeEntry(name);
+    } catch {
+      // Best-effort cleanup of staging file.
+    }
+  }
+}
+
+async function writeOpfsSnapshotAtomic(root, normName, bytes, existingBytes) {
+  const tmpName = `${normName}.tmp`;
+  const prevName = `${normName}.prev`;
+  const newIsEncrypted = isEncryptedSnapshotBytes(bytes);
+
+  // 1. Stage the full new snapshot into `<name>.tmp` and close/flush it first.
+  const tmpFh = await writeOpfsFileBytes(root, tmpName, bytes);
+
+  // 2. Preserve the previous valid `<name>` into `<name>.prev` so a mid-write crash cannot lose
+  //    base rows. Never retain a plaintext snapshot in `.prev` when writing an encrypted snapshot.
+  if (newIsEncrypted && existingBytes && !isEncryptedSnapshotBytes(existingBytes)) {
+    await removeOpfsEntryBestEffort(root, prevName);
+  } else if (existingBytes && isValidSnapshotHeader(existingBytes)) {
+    if (!newIsEncrypted || isEncryptedSnapshotBytes(existingBytes)) {
+      await writeOpfsFileBytes(root, prevName, existingBytes);
+    }
+  }
+
+  // 3. Promote `<name>.tmp` to `<name>` via atomic move() when supported, else copy + remove `.tmp`.
+  let moved = false;
+  if (tmpFh && typeof tmpFh.move === "function") {
+    try {
+      await tmpFh.move(normName);
+      moved = true;
+    } catch {
+      // Some OPFS implementations lack cross-overwrite move(); fall back to writing `<name>`.
+    }
+  }
+  if (!moved) {
+    try {
+      await writeOpfsFileBytes(root, normName, bytes);
+    } catch (writeErr) {
+      if (existingBytes === null) {
+        await removeOpfsEntryBestEffort(root, normName);
+      }
+      throw writeErr;
+    }
+    await removeOpfsEntryBestEffort(root, tmpName);
+  }
+}
+
+async function acquireOpfsLock(normName) {
+  if (_activeOpfsLocks.has(normName)) {
+    throw new OpfsLockError(
+      normName,
+      `OPFS database '${normName}' is already open by another handle in this page or worker; close the existing handle before opening it again.`
+    );
+  }
+  const token = Symbol(normName);
+  _activeOpfsLocks.set(normName, token);
+
+  let releaseWebLock = null;
+  let webLockDone = null;
+  const lockName = `trajectdb:opfs:${normName}`;
+
+  try {
+    const pendingRelease = _pendingOpfsWebLockReleases.get(normName);
+    if (pendingRelease) {
+      await pendingRelease;
+    }
+
+    const locksApi = globalThis.navigator && globalThis.navigator.locks;
+    if (locksApi && typeof locksApi.request === "function") {
+      const acquired = await new Promise((resolve, reject) => {
+        let settled = false;
+        let reqPromise;
+        try {
+          reqPromise = locksApi.request(
+            lockName,
+            { mode: "exclusive", ifAvailable: true },
+            (lock) => {
+              if (!lock) {
+                if (!settled) {
+                  settled = true;
+                  resolve(false);
+                }
+                return;
+              }
+              return new Promise((release) => {
+                releaseWebLock = release;
+                if (!settled) {
+                  settled = true;
+                  resolve(true);
+                }
+              });
+            }
+          );
+        } catch (syncErr) {
+          if (!settled) {
+            settled = true;
+            reject(syncErr);
+          }
+          return;
+        }
+        if (reqPromise && typeof reqPromise.then === "function") {
+          webLockDone = reqPromise.then(
+            () => {},
+            () => {}
+          );
+          reqPromise.catch((err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+        }
+      });
+
+      if (!acquired) {
+        throw new OpfsLockError(
+          normName,
+          `OPFS database '${normName}' is already open in another tab or worker (exclusive Web Lock '${lockName}' is held); close the other handle before opening it here.`
+        );
+      }
+    }
+  } catch (err) {
+    if (_activeOpfsLocks.get(normName) === token) {
+      _activeOpfsLocks.delete(normName);
+    }
+    if (releaseWebLock) {
+      const fn = releaseWebLock;
+      releaseWebLock = null;
+      fn();
+    }
+    throw err;
+  }
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (_activeOpfsLocks.get(normName) === token) {
+      _activeOpfsLocks.delete(normName);
+    }
+    if (releaseWebLock) {
+      const fn = releaseWebLock;
+      releaseWebLock = null;
+      if (webLockDone) {
+        const donePromise = webLockDone;
+        _pendingOpfsWebLockReleases.set(normName, donePromise);
+        donePromise.finally(() => {
+          if (_pendingOpfsWebLockReleases.get(normName) === donePromise) {
+            _pendingOpfsWebLockReleases.delete(normName);
+          }
+        });
+      }
+      fn();
+    }
+  };
+
+  return { filename: normName, release };
+}
+
 async function ensureWebCrypto() {
   if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
     return globalThis.crypto;
@@ -234,78 +545,126 @@ export class TrajectEdgeWasm {
     return this.openBytes(snapshotBytes, options);
   }
 
-  /** Load a `.tedge` snapshot from Browser OPFS (Origin Private File System), or open fresh if missing. */
-  async openFromOpfs(filename = "trajectdb.tedge", options = {}) {
-    const root = await navigator.storage.getDirectory();
-    let fh;
+  async _openFromOpfsInternal(filename, options, withWal) {
+    const normName = normalizeOpfsFilename(filename);
+    const lock = await acquireOpfsLock(normName);
+    let db = null;
     try {
-      fh = await root.getFileHandle(filename);
-    } catch (err) {
-      if (err && err.name === "NotFoundError") {
-        const db = this.open();
+      const root = await navigator.storage.getDirectory();
+      const snapBuf = await readOpfsFileBytesIfExists(root, normName);
+      const prevBuf = await readOpfsFileBytesIfExists(root, `${normName}.prev`);
+      const snapFp = fingerprintBytes(snapBuf);
+
+      const openFresh = () => {
+        const fresh = this.open();
         if (
           options != null &&
           options.encryptionKeyHex !== undefined &&
           options.encryptionKeyHex !== null
         ) {
           try {
-            db.setEncryptionKeyHex(options.encryptionKeyHex);
+            fresh.setEncryptionKeyHex(options.encryptionKeyHex);
           } catch (keyErr) {
-            db.close();
+            fresh.close();
             throw keyErr;
           }
         }
-        return db;
+        return fresh;
+      };
+
+      const tryOpenPrev = (primaryReason, primaryErr = undefined) => {
+        if (prevBuf && isValidSnapshotHeader(prevBuf)) {
+          try {
+            return this.openBytes(prevBuf, options);
+          } catch {
+            // Fall through and throw corruption error below.
+          }
+        }
+        throw new OpfsSnapshotCorruptError(
+          normName,
+          `OPFS snapshot '${normName}' is ${primaryReason} and no valid '${normName}.prev' fallback snapshot exists; refusing to open an empty database.`,
+          primaryErr !== undefined ? { cause: primaryErr } : {}
+        );
+      };
+
+      if (snapBuf === null) {
+        // Missing primary snapshot means the DB is new or was deleted; never resurrect from `.prev`.
+        if (prevBuf !== null) {
+          await removeOpfsEntryBestEffort(root, `${normName}.prev`);
+        }
+        await removeOpfsEntryBestEffort(root, `${normName}.tmp`);
+        db = openFresh();
+      } else if (snapBuf.length === 0) {
+        db = tryOpenPrev("zero-length (truncated during a prior write)");
+      } else if (!isValidSnapshotHeader(snapBuf)) {
+        db = tryOpenPrev(`corrupt or truncated (${snapBuf.length} bytes, invalid header)`);
+      } else {
+        try {
+          db = this.openBytes(snapBuf, options);
+        } catch (openErr) {
+          const msg = openErr && openErr.message ? String(openErr.message) : "";
+          if (NON_FALLBACK_SNAPSHOT_RE.test(msg) || !CORRUPT_SNAPSHOT_RE.test(msg)) {
+            throw openErr;
+          }
+          db = tryOpenPrev(`corrupt or truncated (${msg || "decode failed"})`, openErr);
+        }
+      }
+      db._attachOpfsLock(lock, snapFp);
+
+      if (withWal) {
+        const walBuf = await readOpfsFileBytesIfExists(root, `${normName}.wal`);
+        const walFp = fingerprintBytes(walBuf);
+        if (walBuf && walBuf.length > 0) {
+          db.applyWalBytes(walBuf);
+        }
+        db._opfsExpectedWalFp = walFp;
+        db.exec({ op: "enable_wal", enabled: true, bind_identity: true });
+      } else {
+        db.exec({ op: "enable_wal", enabled: false, bind_identity: true });
+      }
+      return db;
+    } catch (err) {
+      if (db) {
+        db.close();
+      } else {
+        lock.release();
       }
       throw err;
     }
-    const file = await fh.getFile();
-    const buf = new Uint8Array(await file.arrayBuffer());
-    if (buf.length > 0) {
-      return this.openBytes(buf, options);
-    }
-    const db = this.open();
-    if (
-      options != null &&
-      options.encryptionKeyHex !== undefined &&
-      options.encryptionKeyHex !== null
-    ) {
-      try {
-        db.setEncryptionKeyHex(options.encryptionKeyHex);
-      } catch (keyErr) {
-        db.close();
-        throw keyErr;
+  }
+
+  /**
+   * Load a `.tedge` snapshot from Browser OPFS (Origin Private File System), or open fresh if missing.
+   * Acquires an exclusive in-page and Web Lock for `filename` until `close()` / `free()` is called.
+   */
+  async openFromOpfs(filename = "trajectdb.tedge", options = {}) {
+    return this._openFromOpfsInternal(filename, options, false);
+  }
+
+  /**
+   * Delete an OPFS database and all sibling files (`<filename>`, `<filename>.wal`,
+   * `<filename>.prev`, `<filename>.tmp`). Acquires the exclusive filename lock while deleting.
+   */
+  static async deleteFromOpfs(filename = "trajectdb.tedge") {
+    const normName = normalizeOpfsFilename(filename);
+    const lock = await acquireOpfsLock(normName);
+    try {
+      const root = await navigator.storage.getDirectory();
+      for (const entry of [normName, `${normName}.wal`, `${normName}.prev`, `${normName}.tmp`]) {
+        await removeOpfsEntryBestEffort(root, entry);
       }
+    } finally {
+      lock.release();
     }
-    return db;
   }
 
   /**
    * Load a `.tedge` snapshot + replay any sibling `<filename>.wal` micro-WAL from Browser OPFS,
    * automatically healing any torn trailing WAL bytes and enabling WAL recording for new writes.
+   * Acquires an exclusive in-page and Web Lock for `filename` until `close()` / `free()` is called.
    */
   async openFromOpfsWithWal(filename = "trajectdb.tedge", options = {}) {
-    const db = await this.openFromOpfs(filename, options);
-    try {
-      const root = await navigator.storage.getDirectory();
-      try {
-        const walFh = await root.getFileHandle(`${filename}.wal`);
-        const walFile = await walFh.getFile();
-        const walBuf = new Uint8Array(await walFile.arrayBuffer());
-        if (walBuf.length > 0) {
-          db.applyWalBytes(walBuf);
-        }
-      } catch (err) {
-        if (!(err && err.name === "NotFoundError")) {
-          throw err;
-        }
-      }
-      db.enableWal(true);
-      return db;
-    } catch (err) {
-      db.close();
-      throw err;
-    }
+    return this._openFromOpfsInternal(filename, options, true);
   }
 
   /** Load a `.tedge` snapshot from Browser IndexedDB, or open fresh if missing. */
@@ -346,11 +705,68 @@ export class TrajectEdgeInstance {
   constructor(runtime, handle) {
     this._rt = runtime;
     this._handle = handle;
+    this._opfsLock = null;
+    this._opfsFilename = null;
+    this._opfsExpectedSnapFp = undefined;
+    this._opfsExpectedWalFp = undefined;
+    this._opfsCheckpointPending = false;
+    this._opfsCheckpointSavedFiles = new Set();
+  }
+
+  _attachOpfsLock(lock, snapFp) {
+    this._releaseOpfsLock();
+    this._opfsLock = lock;
+    this._opfsFilename = lock.filename;
+    this._opfsExpectedSnapFp = snapFp;
+    if (_opfsLockFinalizer) {
+      _opfsLockFinalizer.register(this, lock.release, lock);
+    }
+  }
+
+  _releaseOpfsLock() {
+    if (this._opfsLock) {
+      const lock = this._opfsLock;
+      this._opfsLock = null;
+      this._opfsFilename = null;
+      if (_opfsLockFinalizer) {
+        try {
+          _opfsLockFinalizer.unregister(lock);
+        } catch {
+          // Ignore unregistration errors.
+        }
+      }
+      lock.release();
+    }
   }
 
   _requireOpen() {
     if (!this._handle) throw new Error("TrajectEdgeInstance is closed");
     return this._handle;
+  }
+
+  _snapshotWalCheckpointState() {
+    try {
+      const s = this.walStats();
+      return {
+        totalCheckpoints: s.total_checkpoints || 0,
+        bytesSinceCheckpoint: s.bytes_since_checkpoint || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  _markCheckpointIfRotated(before) {
+    const after = this._snapshotWalCheckpointState();
+    if (
+      !before ||
+      !after ||
+      after.totalCheckpoints > before.totalCheckpoints ||
+      (before.bytesSinceCheckpoint > 0 && after.bytesSinceCheckpoint === 0)
+    ) {
+      this._opfsCheckpointPending = true;
+      this._opfsCheckpointSavedFiles.clear();
+    }
   }
 
   /** Enable XChaCha20-Poly1305 encryption (`TEDE` v1 / `TEWE` v1) using a 64-char hex 256-bit key. */
@@ -362,6 +778,7 @@ export class TrajectEdgeInstance {
     if (typeof this._rt._exports.traject_edge_seed_entropy === "function") {
       this._rt.seedEntropy();
     }
+    const walBefore = this._snapshotWalCheckpointState();
     const encoded = textEncoder.encode(String(keyHex));
     const ptr = this._rt._normPtr(this._rt._exports.traject_edge_alloc(encoded.length));
     if (!ptr && encoded.length > 0) throw new Error("WASM OOM allocating key hex buffer");
@@ -369,6 +786,7 @@ export class TrajectEdgeInstance {
       new Uint8Array(this._rt._memory.buffer, ptr, encoded.length).set(encoded);
       const rc = this._rt._exports.traject_edge_set_encryption_key_hex(handle, ptr, encoded.length);
       if (rc !== 0) throw new Error(this._rt._lastError());
+      this._markCheckpointIfRotated(walBefore);
     } finally {
       if (ptr && encoded.length > 0) {
         new Uint8Array(this._rt._memory.buffer, ptr, encoded.length).fill(0);
@@ -391,6 +809,7 @@ export class TrajectEdgeInstance {
     if (typeof this._rt._exports.traject_edge_seed_entropy === "function") {
       this._rt.seedEntropy();
     }
+    const walBefore = this._snapshotWalCheckpointState();
     const passBytes = textEncoder.encode(String(passphrase));
     const saltBytes =
       typeof salt === "string"
@@ -414,6 +833,7 @@ export class TrajectEdgeInstance {
         saltBytes.length
       );
       if (rc !== 0) throw new Error(this._rt._lastError());
+      this._markCheckpointIfRotated(walBefore);
     } finally {
       if (saltPtr && saltBytes.length > 0) {
         new Uint8Array(this._rt._memory.buffer, saltPtr, saltBytes.length).fill(0);
@@ -451,7 +871,12 @@ export class TrajectEdgeInstance {
       );
       if (!outPtr) throw new Error(this._rt._lastError());
       try {
-        return JSON.parse(this._rt._readCString(outPtr));
+        const res = JSON.parse(this._rt._readCString(outPtr));
+        if (opObj && opObj.op === "checkpoint") {
+          this._opfsCheckpointPending = true;
+          this._opfsCheckpointSavedFiles.clear();
+        }
+        return res;
       } finally {
         this._rt._exports.traject_edge_free_str(outPtr);
       }
@@ -496,18 +921,36 @@ export class TrajectEdgeInstance {
   }
 
   async saveToOpfs(filename = "trajectdb.tedge") {
-    const bytes = this.saveBytes();
-    const root = await navigator.storage.getDirectory();
-    const fh = await root.getFileHandle(filename, { create: true });
-    const writable = await fh.createWritable();
+    const normName = normalizeOpfsFilename(filename);
+    const transientLock =
+      this._opfsFilename === normName ? null : await acquireOpfsLock(normName);
     try {
-      await writable.write(bytes);
-      await writable.close();
-    } catch (err) {
-      await writable.abort().catch(() => {});
-      throw err;
+      const bytes = this.saveBytes();
+      const root = await navigator.storage.getDirectory();
+      const diskBytes = await readOpfsFileBytesIfExists(root, normName);
+      if (this._opfsFilename === normName && this._opfsExpectedSnapFp !== undefined) {
+        if (fingerprintBytes(diskBytes) !== this._opfsExpectedSnapFp) {
+          throw new OpfsLockError(
+            normName,
+            `OPFS snapshot '${normName}' was modified externally since this handle opened or last saved it; refusing to overwrite concurrent writes.`,
+            { code: "OPFS_CONCURRENT_WRITE" }
+          );
+        }
+      }
+      await writeOpfsSnapshotAtomic(root, normName, bytes, diskBytes);
+      if (this._opfsFilename === normName) {
+        this._opfsExpectedSnapFp = fingerprintBytes(bytes);
+      }
+      this._opfsCheckpointSavedFiles.add(normName);
+      if (!this._opfsFilename || this._opfsFilename === normName) {
+        this._opfsCheckpointPending = false;
+      }
+      return bytes.length;
+    } finally {
+      if (transientLock) {
+        transientLock.release();
+      }
     }
-    return bytes.length;
   }
 
   async saveToIndexedDb(dbName = "trajectdb_edge", key = "default") {
@@ -673,18 +1116,47 @@ export class TrajectEdgeInstance {
 
   /** Persist only uncommitted micro-WAL bytes to Browser OPFS (`<filename>.wal`). */
   async saveWalToOpfs(filename = "trajectdb.tedge") {
-    const walBytes = this.exportWalBytes();
-    const root = await navigator.storage.getDirectory();
-    const fh = await root.getFileHandle(`${filename}.wal`, { create: true });
-    const writable = await fh.createWritable();
-    try {
-      await writable.write(walBytes);
-      await writable.close();
-    } catch (err) {
-      await writable.abort().catch(() => {});
-      throw err;
+    const normName = normalizeOpfsFilename(filename);
+    if (this._opfsCheckpointPending && !this._opfsCheckpointSavedFiles.has(normName)) {
+      throw new OpfsCheckpointError(
+        normName,
+        `Cannot save WAL to OPFS ('${normName}.wal') after checkpoint() until saveToOpfs('${normName}') succeeds; writing the WAL before the matching snapshot is persisted would lose or orphan checkpointed rows.`
+      );
     }
-    return walBytes.length;
+    const transientLock =
+      this._opfsFilename === normName ? null : await acquireOpfsLock(normName);
+    try {
+      const walBytes = this.exportWalBytes();
+      const root = await navigator.storage.getDirectory();
+      const walName = `${normName}.wal`;
+      if (this._opfsFilename === normName && this._opfsExpectedWalFp !== undefined) {
+        const diskBytes = await readOpfsFileBytesIfExists(root, walName);
+        if (fingerprintBytes(diskBytes) !== this._opfsExpectedWalFp) {
+          throw new OpfsLockError(
+            normName,
+            `OPFS WAL '${walName}' was modified externally since this handle opened or last saved it; refusing to overwrite concurrent writes.`,
+            { code: "OPFS_CONCURRENT_WRITE" }
+          );
+        }
+      }
+      const fh = await root.getFileHandle(walName, { create: true });
+      const writable = await fh.createWritable();
+      try {
+        await writable.write(walBytes);
+        await writable.close();
+      } catch (err) {
+        await writable.abort().catch(() => {});
+        throw err;
+      }
+      if (this._opfsFilename === normName) {
+        this._opfsExpectedWalFp = fingerprintBytes(walBytes);
+      }
+      return walBytes.length;
+    } finally {
+      if (transientLock) {
+        transientLock.release();
+      }
+    }
   }
 
   /** Receiver inventory with content hashes for spans, memories, edges and blobs. */
@@ -1161,10 +1633,16 @@ export class TrajectEdgeInstance {
   }
 
   close() {
+    this._releaseOpfsLock();
     if (this._handle) {
       this._rt._exports.traject_edge_close(this._handle);
       this._handle = 0;
     }
+  }
+
+  /** Alias for `close()` that releases both WASM memory and any held OPFS lock. */
+  free() {
+    this.close();
   }
 }
 

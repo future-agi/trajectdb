@@ -3164,3 +3164,230 @@ fn timeline_preserves_media_only_traces_for_unscoped_roles_and_blocks_rls_cross_
     );
     assert_eq!(tl_rdr.status, 403);
 }
+
+// =============================================================================
+// 13. Injective encoding for branch tenant keys containing ';', '=', and '%'
+// =============================================================================
+
+#[test]
+fn branch_injective_encoding_prevents_semicolon_and_equals_collision() {
+    let dir = DirGuard::new("br_injective_enc");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    // Role X: single policy org_id = 'a;project_id=b'
+    db.create_role(RoleDef {
+        role_name: "rx".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("inj-rx-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_rx".into(),
+        table_name: "spans".into(),
+        role_name: "rx".into(),
+        filter_column: "org_id".into(),
+        filter_value: "a;project_id=b".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // Role Y: two policies org_id = 'a' AND project_id = 'b'
+    db.create_role(RoleDef {
+        role_name: "ry".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("inj-ry-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_ry_org".into(),
+        table_name: "spans".into(),
+        role_name: "ry".into(),
+        filter_column: "org_id".into(),
+        filter_value: "a".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_ry_proj".into(),
+        table_name: "spans".into(),
+        role_name: "ry".into(),
+        filter_column: "project_id".into(),
+        filter_value: "b".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // Role Z: literal percent-escape string org_id = 'a%3Bproject_id%3Db'
+    db.create_role(RoleDef {
+        role_name: "rz".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("inj-rz-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_rz".into(),
+        table_name: "spans".into(),
+        role_name: "rz".into(),
+        filter_column: "org_id".into(),
+        filter_value: "a%3Bproject_id%3Db".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    let tid_x = TraceId::new_random();
+    let tid_y = TraceId::new_random();
+    db.ingest_spans(vec![
+        make_span(tid_x, "other", "span_x", Some("a;project_id=b")),
+        make_span(tid_y, "b", "span_y", Some("a")),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    let mx = db.query_as_role("CREATE BRANCH shared", Some("rx")).unwrap();
+    let my = db.query_as_role("CREATE BRANCH shared", Some("ry")).unwrap();
+    let mz = db.query_as_role("CREATE BRANCH shared", Some("rz")).unwrap();
+    let tx = mx.rows[0].get(1).and_then(|v| v.as_str()).unwrap().to_string();
+    let ty = my.rows[0].get(1).and_then(|v| v.as_str()).unwrap().to_string();
+    let tz = mz.rows[0].get(1).and_then(|v| v.as_str()).unwrap().to_string();
+    assert_eq!(tx, "org_id=a%3Bproject_id%3Db");
+    assert_eq!(ty, "org_id=a;project_id=b");
+    assert_eq!(tz, "org_id=a%253Bproject_id%253Db");
+    assert_ne!(tx, ty);
+    assert_ne!(tx, tz);
+    assert_ne!(ty, tz);
+
+    db.query_as_role("CREATE BRANCH only_x", Some("rx")).unwrap();
+    db.query_as_role("CREATE BRANCH only_y", Some("ry")).unwrap();
+
+    let show_x = db.query_as_role("SHOW BRANCHES", Some("rx")).unwrap();
+    let show_y = db.query_as_role("SHOW BRANCHES", Some("ry")).unwrap();
+    assert!(
+        show_x.rows.iter().any(|r| r.first() == Some(&JsonValue::String("only_x".into())))
+            && !show_x.rows.iter().any(|r| r.first() == Some(&JsonValue::String("only_y".into()))),
+        "rx must see only_x and never only_y: {:?}",
+        show_x.rows
+    );
+    assert!(
+        show_y.rows.iter().any(|r| r.first() == Some(&JsonValue::String("only_y".into())))
+            && !show_y.rows.iter().any(|r| r.first() == Some(&JsonValue::String("only_x".into()))),
+        "ry must see only_y and never only_x: {:?}",
+        show_y.rows
+    );
+
+    // Base span reads & diff/merge on rx's branch see ONLY rx's span (never ry's span).
+    let spans_x = db
+        .list_branch_spans_for_role("shared", &tx, None, Some("rx"), &[])
+        .unwrap();
+    assert_eq!(spans_x.len(), 1);
+    assert_eq!(spans_x[0].trace_id, tid_x);
+    let spans_y = db
+        .list_branch_spans_for_role("shared", &ty, None, Some("ry"), &[])
+        .unwrap();
+    assert_eq!(spans_y.len(), 1);
+    assert_eq!(spans_y[0].trace_id, tid_y);
+
+    // Diff on rx's branch succeeds without leaking ry's rows.
+    let diff_x = db
+        .query_as_role("DIFF BRANCH main VS shared", Some("rx"))
+        .unwrap();
+    assert!(!diff_x.columns.is_empty());
+}
+
+// =============================================================================
+// 14. Non-admin RLS role with explicit query_log grant keeps v1.12.0 access
+// =============================================================================
+
+#[test]
+fn non_admin_rls_role_with_explicit_query_log_grant_keeps_access() {
+    let dir = DirGuard::new("explicit_ql_grant");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    // Non-admin RLS-bound role WITH explicit query_log / system.query_log / system.processes grant.
+    db.create_role(RoleDef {
+        role_name: "ta_ql".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from([
+            "spans".into(),
+            "query_log".into(),
+            "system.query_log".into(),
+            "system.processes".into(),
+        ]),
+        api_key: Some("ql-ta-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_ta_ql".into(),
+        table_name: "spans".into(),
+        role_name: "ta_ql".into(),
+        filter_column: "project_id".into(),
+        filter_value: "A".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // RLS-bound can_admin role with wildcard '*' (relying on can_admin, NOT an explicit table grant).
+    db.create_role(RoleDef {
+        role_name: "tadmin_wild".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("ql-tadm-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_tadm_wild".into(),
+        table_name: "spans".into(),
+        role_name: "tadmin_wild".into(),
+        filter_column: "project_id".into(),
+        filter_value: "A".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // Non-admin RLS role with explicit grant continues to succeed (v1.12.0 compatibility).
+    assert!(db.query_as_role("SHOW QUERIES", Some("ta_ql")).is_ok());
+    assert!(db
+        .query_as_role("SELECT count() FROM query_log", Some("ta_ql"))
+        .is_ok());
+    assert!(db
+        .query_as_role("SELECT count() FROM system.query_log", Some("ta_ql"))
+        .is_ok());
+    assert!(db
+        .query_as_role("SELECT count() FROM system.processes", Some("ta_ql"))
+        .is_ok());
+
+    // RLS-bound can_admin role without explicit grant is refused with PermissionDenied.
+    for sql in [
+        "SHOW QUERIES",
+        "SELECT count() FROM query_log",
+        "SELECT count() FROM system.query_log",
+        "SELECT count() FROM system.processes",
+        "SHOW PROCESSES",
+        "KILL QUERY WHERE query_id = 'none'",
+    ] {
+        let err = db
+            .query_as_role(sql, Some("tadmin_wild"))
+            .expect_err(&format!("RLS-bound can_admin must be refused on `{sql}`"));
+        assert!(
+            matches!(err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied on `{sql}`, got: {err:?}"
+        );
+    }
+}

@@ -13,6 +13,8 @@ mod audit_recovery;
 mod audit_upgrade;
 #[path = "clickhouse_http_readonly_enforcement.rs"]
 mod clickhouse_http_readonly_enforcement;
+#[path = "e2e_dictionary_access_control.rs"]
+mod e2e_dictionary_access_control;
 #[path = "e2e_gdpr_vacuum_purge_visibility.rs"]
 mod e2e_gdpr_vacuum_purge_visibility;
 #[path = "e2e_role_rls_branch_blob_scoping.rs"]
@@ -150,3 +152,5 @@ mod tra314_media_track_header_auth;
 mod tra414_415_tde_upgrade;
 #[path = "tra61_compliance.rs"]
 mod tra61_compliance;
+#[path = "trajectory_rls_visible_spans.rs"]
+mod trajectory_rls_visible_spans;
