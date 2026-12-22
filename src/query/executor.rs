@@ -15086,17 +15086,44 @@ struct NumericInKeys {
     from_text: HashSet<TypedGroupKey>,
     /// Native numeric subquery values (matched by both numeric and numeric-string LHS values).
     from_num: HashSet<TypedGroupKey>,
+    /// Unix-nanosecond timestamps parsed from ISO datetime string subquery values.
+    from_text_ts: HashSet<u64>,
+    /// Unix-nanosecond timestamps derived from native numeric subquery values (scaled via exact
+    /// integer math unless `rhs_scale == OperandScale::AlreadyUnixNs`, in which case raw Unix
+    /// nanoseconds are stored without rescaling).
+    from_num_ts: HashSet<u64>,
+    /// Whether `from_num_ts` was populated for this index.
+    has_num_ts: bool,
+    /// Scale classification of the subquery's projected expression.
+    rhs_scale: OperandScale,
+    /// When true, skip flattening `InSubquery` to a bare `InList` so `in_subquery_matches`
+    /// preserves per-operand `AlreadyUnixNs` / `DeclaredTemporal` semantics at apply level 2+.
+    keep_in_subquery: bool,
     ctx: QueryExecutionContext,
 }
 
 impl NumericInKeys {
     // Include the hash table's partially filled buckets.
     const KEY_BYTES: usize = 2 * std::mem::size_of::<TypedGroupKey>() + 16;
+    const TS_KEY_BYTES: usize = 2 * std::mem::size_of::<u64>() + 16;
 
-    fn build(set: &HashSet<TypedGroupKey>, ctx: &QueryExecutionContext) -> Result<Self> {
+    fn build_with_epoch(
+        set: &HashSet<TypedGroupKey>,
+        ctx: &QueryExecutionContext,
+        build_num_ts: bool,
+        build_text_ts: bool,
+        rhs_scale: OperandScale,
+        keep_in_subquery: bool,
+    ) -> Result<Self> {
+        let rhs_already_ns = rhs_scale == OperandScale::AlreadyUnixNs;
         let mut result = Self {
             from_text: HashSet::new(),
             from_num: HashSet::new(),
+            from_text_ts: HashSet::new(),
+            from_num_ts: HashSet::new(),
+            has_num_ts: build_num_ts,
+            rhs_scale,
+            keep_in_subquery,
             ctx: ctx.clone(),
         };
         for (i, key) in set.iter().enumerate() {
@@ -15104,10 +15131,44 @@ impl NumericInKeys {
                 ctx.check()?;
             }
             match key {
-                TypedGroupKey::Int(_) | TypedGroupKey::FloatBits(_) => {
+                TypedGroupKey::Int(v) => {
                     if !result.from_num.contains(key) {
                         ctx.reserve_memory(Self::KEY_BYTES)?;
                         result.from_num.insert(key.clone());
+                    }
+                    if build_num_ts {
+                        let ns_opt = if rhs_already_ns {
+                            u64::try_from(*v).ok()
+                        } else {
+                            crate::model::span::epoch_i64_to_ns(*v)
+                        };
+                        if let Some(ns) = ns_opt
+                            && !result.from_num_ts.contains(&ns)
+                        {
+                            ctx.reserve_memory(Self::TS_KEY_BYTES)?;
+                            result.from_num_ts.insert(ns);
+                        }
+                    }
+                }
+                TypedGroupKey::FloatBits(bits) => {
+                    if !result.from_num.contains(key) {
+                        ctx.reserve_memory(Self::KEY_BYTES)?;
+                        result.from_num.insert(key.clone());
+                    }
+                    if build_num_ts {
+                        let f = f64::from_bits(*bits);
+                        let ns_opt = if rhs_already_ns {
+                            (f.is_finite() && (0.0..u64::MAX as f64).contains(&f))
+                                .then(|| f.round() as u64)
+                        } else {
+                            crate::model::span::epoch_f64_to_ns(f)
+                        };
+                        if let Some(ns) = ns_opt
+                            && !result.from_num_ts.contains(&ns)
+                        {
+                            ctx.reserve_memory(Self::TS_KEY_BYTES)?;
+                            result.from_num_ts.insert(ns);
+                        }
                     }
                 }
                 TypedGroupKey::Str(s) => {
@@ -15117,6 +15178,15 @@ impl NumericInKeys {
                             ctx.reserve_memory(Self::KEY_BYTES)?;
                             result.from_text.insert(parsed);
                         }
+                    }
+                    if build_text_ts
+                        && (looks_like_iso_datetime(s)
+                            || (rhs_already_ns && parse_overflow_unix_ns_str(s).is_some()))
+                        && let Some(ns) = crate::model::span::parse_timestamp_str_to_ns(s)
+                        && !result.from_text_ts.contains(&ns)
+                    {
+                        ctx.reserve_memory(Self::TS_KEY_BYTES)?;
+                        result.from_text_ts.insert(ns);
                     }
                 }
                 _ => {}
@@ -15128,8 +15198,10 @@ impl NumericInKeys {
 
 impl Drop for NumericInKeys {
     fn drop(&mut self) {
-        self.ctx
-            .release_memory((self.from_text.len() + self.from_num.len()) * Self::KEY_BYTES);
+        self.ctx.release_memory(
+            (self.from_text.len() + self.from_num.len()) * Self::KEY_BYTES
+                + (self.from_text_ts.len() + self.from_num_ts.len()) * Self::TS_KEY_BYTES,
+        );
     }
 }
 
@@ -15556,6 +15628,393 @@ struct EvalContextExtras {
     corr_fallback_cache: Option<CorrFallbackCache>,
 }
 
+fn is_temporal_col_type(ty: &CustomColType) -> bool {
+    matches!(
+        unwrap_custom_col_type(ty),
+        CustomColType::Date
+            | CustomColType::Date32
+            | CustomColType::DateTime(_)
+            | CustomColType::DateTime64(_)
+            | CustomColType::DateTime64Tz(_, _)
+    )
+}
+
+fn is_plain_numeric_col_type(ty: &CustomColType) -> bool {
+    matches!(
+        unwrap_custom_col_type(ty),
+        CustomColType::Int8
+            | CustomColType::Int16
+            | CustomColType::Int32
+            | CustomColType::Int64
+            | CustomColType::Int128
+            | CustomColType::UInt8
+            | CustomColType::UInt16
+            | CustomColType::UInt32
+            | CustomColType::UInt64
+            | CustomColType::UInt128
+            | CustomColType::Float32
+            | CustomColType::Float64
+            | CustomColType::Decimal { .. }
+    )
+}
+
+/// Per-operand epoch-scaling classification at apply level 2+.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperandScale {
+    /// Ordinary column, literal, or non-DateTime expression.
+    Plain,
+    /// Declared temporal column (`Date`/`Date32`/`DateTime`/`DateTime64`/`DateTime64Tz`), or
+    /// `COALESCE`/`IFNULL` over one: integer/float-stored cells may hold epoch s/ms/µs/ns and
+    /// scale via `epoch_i64_to_ns`/`epoch_f64_to_ns` on the canonical nanosecond axis.
+    DeclaredTemporal,
+    /// Expression whose runtime `JsonValue::Int` output is already Unix nanoseconds (e.g.
+    /// `CAST(... AS DateTime/DateTime64/Timestamp)`, `toDateTime`, `toDateTime64`,
+    /// `parseDateTime*BestEffort*`): must never be tier-scaled again.
+    AlreadyUnixNs,
+}
+
+/// Fast, allocation-free check matching every `CustomColType::parse_ch_type` target for which
+/// `eval_cast_value` emits a Unix-nanosecond `JsonValue::Int` (`DateTime`, `DateTime64`,
+/// `DateTime64Tz`, `Timestamp`, optionally wrapped in `Nullable`/`LowCardinality`). At apply level
+/// 2+ `eval_cast_value` normalizes numeric/string inputs across all four s/ms/µs/ns tiers (within
+/// signed `i64` ns range, matching `DeclaredTemporal`); below level 2 it delegates directly to
+/// `value_to_unix_ns`.
+#[inline]
+pub(crate) fn is_datetime_cast_target(raw: &str) -> bool {
+    let mut s = raw.trim();
+    while let Some(inner) = crate::storage::custom_tables::strip_wrapper(s, "Nullable")
+        .or_else(|| crate::storage::custom_tables::strip_wrapper(s, "LowCardinality"))
+    {
+        s = inner.trim();
+    }
+    if crate::storage::custom_tables::strip_wrapper(s, "DateTime64").is_some()
+        || crate::storage::custom_tables::strip_wrapper(s, "DateTime").is_some()
+        || crate::storage::custom_tables::strip_wrapper(s, "TIMESTAMP").is_some()
+    {
+        return true;
+    }
+    if s.eq_ignore_ascii_case("datetime")
+        || s.eq_ignore_ascii_case("timestamp")
+        || s.eq_ignore_ascii_case("timestamptz")
+    {
+        return true;
+    }
+    let mut parts = s.split_whitespace();
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next()
+        ),
+        (Some(a), Some(b), Some(c), Some(d), None)
+            if a.eq_ignore_ascii_case("timestamp")
+                && (b.eq_ignore_ascii_case("with") || b.eq_ignore_ascii_case("without"))
+                && c.eq_ignore_ascii_case("time")
+                && d.eq_ignore_ascii_case("zone")
+    )
+}
+
+/// Fast, allocation-free check for scalar functions whose `JsonValue::Int` output is always
+/// Unix nanoseconds at apply level 2+: `toDateTime`/`toDateTime64` (normalize Int/Float across
+/// all four s/ms/µs/ns tiers at level 2+ and parse strings), `parseDateTime*BestEffort*`,
+/// `fromUnixTimestamp*` (explicit Unix-epoch constructors), clock functions
+/// (`today`/`yesterday`/`now`/`now64`/`current_timestamp`), and the level-2+
+/// `__CORR_SCALAR_LOOKUP_NS` correlated scalar lookup.
+///
+/// `DATE_TRUNC`, `TOSTARTOFYEAR`, and `TOSTARTOFQUARTER` are intentionally excluded because
+/// `eval_expr_to_unix_ns` takes `Int` arguments raw without normalizing when the argument is a
+/// `DateTime64(9)` column (`raw_ns_columns`) or an `expr_returns_unix_ns` expression (such as
+/// `dateAdd`/`add*`/`subtract*`).
+#[inline]
+fn is_always_unix_ns_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("TODATETIME")
+        || name.eq_ignore_ascii_case("TODATETIME64")
+        || name.eq_ignore_ascii_case("PARSEDATETIME64BESTEFFORT")
+        || name.eq_ignore_ascii_case("PARSEDATETIME64BESTEFFORTORNULL")
+        || name.eq_ignore_ascii_case("PARSEDATETIMEBESTEFFORT")
+        || name.eq_ignore_ascii_case("PARSEDATETIMEBESTEFFORTORNULL")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64MILLI")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64MICRO")
+        || name.eq_ignore_ascii_case("FROMUNIXTIMESTAMP64NANO")
+        || name.eq_ignore_ascii_case("TODAY")
+        || name.eq_ignore_ascii_case("YESTERDAY")
+        || name.eq_ignore_ascii_case("NOW")
+        || name.eq_ignore_ascii_case("NOW64")
+        || name.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+        || name.eq_ignore_ascii_case("__CORR_SCALAR_LOOKUP_NS")
+}
+
+/// True for non-numeric string literals (e.g. ISO date/datetime text) that `value_to_unix_ns`
+/// parses to Unix nanoseconds rather than passing through as a raw integer.
+#[inline]
+fn is_non_numeric_str_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(Literal::Str(s)) if s.trim().parse::<i64>().is_err())
+}
+
+/// Truncation functions implemented over `value_to_unix_ns` (which parses ISO strings to Unix ns
+/// but passes `JsonValue::Int`, `Float`, and integer strings through unchanged). They are
+/// classified `AlreadyUnixNs` only on a strict allowlist: an `AlreadyUnixNs` expression, a
+/// non-numeric (ISO) string literal, or a declared `String` / `FixedString` column.
+#[inline]
+fn is_value_to_unix_ns_trunc_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("TOSTARTOFSECOND")
+        || name.eq_ignore_ascii_case("TOSTARTOFMINUTE")
+        || name.eq_ignore_ascii_case("TOSTARTOFFIVEMINUTES")
+        || name.eq_ignore_ascii_case("TOSTARTOFTENMINUTES")
+        || name.eq_ignore_ascii_case("TOSTARTOFFIFTEENMINUTES")
+        || name.eq_ignore_ascii_case("TOSTARTOFHOUR")
+        || name.eq_ignore_ascii_case("TOSTARTOFDAY")
+        || name.eq_ignore_ascii_case("TODATE")
+        || name.eq_ignore_ascii_case("TOMONDAY")
+        || name.eq_ignore_ascii_case("TOSTARTOFWEEK")
+        || name.eq_ignore_ascii_case("TOLASTDAYOFWEEK")
+        || name.eq_ignore_ascii_case("TOSTARTOFMONTH")
+        || name.eq_ignore_ascii_case("TOSTARTOFINTERVAL")
+}
+
+/// Calendar/duration arithmetic and nanosecond-extract functions that pass `JsonValue::Int`
+/// through `value_to_unix_ns` unchanged. Classified `AlreadyUnixNs` only when their timestamp
+/// argument is already `AlreadyUnixNs` or a string literal (never on a declared temporal column
+/// that may hold epoch seconds/ms/µs).
+#[inline]
+fn is_passthrough_add_sub_ns_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("TOUNIXTIMESTAMP64NANO")
+        || name.eq_ignore_ascii_case("ADDYEARS")
+        || name.eq_ignore_ascii_case("SUBTRACTYEARS")
+        || name.eq_ignore_ascii_case("ADDQUARTERS")
+        || name.eq_ignore_ascii_case("SUBTRACTQUARTERS")
+        || name.eq_ignore_ascii_case("ADDMONTHS")
+        || name.eq_ignore_ascii_case("SUBTRACTMONTHS")
+        || name.eq_ignore_ascii_case("ADDWEEKS")
+        || name.eq_ignore_ascii_case("SUBTRACTWEEKS")
+        || name.eq_ignore_ascii_case("ADDDAYS")
+        || name.eq_ignore_ascii_case("SUBTRACTDAYS")
+        || name.eq_ignore_ascii_case("ADDHOURS")
+        || name.eq_ignore_ascii_case("SUBTRACTHOURS")
+        || name.eq_ignore_ascii_case("ADDMINUTES")
+        || name.eq_ignore_ascii_case("SUBTRACTMINUTES")
+        || name.eq_ignore_ascii_case("ADDSECONDS")
+        || name.eq_ignore_ascii_case("SUBTRACTSECONDS")
+        || name.eq_ignore_ascii_case("ADDMILLISECONDS")
+        || name.eq_ignore_ascii_case("SUBTRACTMILLISECONDS")
+        || name.eq_ignore_ascii_case("ADDMICROSECONDS")
+        || name.eq_ignore_ascii_case("SUBTRACTMICROSECONDS")
+}
+
+#[inline]
+fn is_interval_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, .. } => {
+            name.eq_ignore_ascii_case("INTERVAL")
+                || name.eq_ignore_ascii_case("TOINTERVALSECOND")
+                || name.eq_ignore_ascii_case("TOINTERVALMINUTE")
+                || name.eq_ignore_ascii_case("TOINTERVALHOUR")
+                || name.eq_ignore_ascii_case("TOINTERVALDAY")
+        }
+        Expr::UnaryNeg(inner) => is_interval_expr(inner),
+        Expr::Binary {
+            left,
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+            right,
+        } => is_interval_expr(left) || is_interval_expr(right),
+        _ => false,
+    }
+}
+
+/// Fast, allocation-free check for expressions whose runtime `JsonValue::Int` value is already
+/// Unix nanoseconds at apply level 2+ (`CAST(... AS DateTime/DateTime64/Timestamp)`, which
+/// normalizes non-ns numeric/string inputs across all four s/ms/µs/ns tiers at level 2+ without
+/// double-scaling already-ns operands; unconditional Unix-ns datetime functions;
+/// `value_to_unix_ns` truncations over a strict allowlist; `date_trunc`/`toStartOfYear`/
+/// `toStartOfQuarter` over normalized inputs; pass-through aggregates/conditionals/arithmetic over
+/// already-ns operands; and bound CTE/subquery columns).
+#[inline]
+fn expr_produces_unix_ns_with(
+    expr: &Expr,
+    col_is_already_ns: &impl Fn(&str) -> bool,
+    col_is_non_epoch_string_source: &impl Fn(&str) -> bool,
+    col_is_raw_ns_temporal: &impl Fn(&str) -> bool,
+    scalar_subq_is_already_ns: &impl Fn(&SelectStmt) -> bool,
+) -> bool {
+    let rec = |e: &Expr| {
+        expr_produces_unix_ns_with(
+            e,
+            col_is_already_ns,
+            col_is_non_epoch_string_source,
+            col_is_raw_ns_temporal,
+            scalar_subq_is_already_ns,
+        )
+    };
+    let eval_expr_to_unix_ns_arg_is_ns = |a: &Expr| -> bool {
+        rec(a)
+            || (!expr_returns_unix_ns(a)
+                && !matches!(a, Expr::Column(c) if col_is_raw_ns_temporal(c)))
+    };
+    let value_to_unix_ns_arg_is_ns = |a: &Expr| -> bool {
+        rec(a)
+            || is_non_numeric_str_literal(a)
+            || matches!(a, Expr::Column(c) if col_is_non_epoch_string_source(c))
+    };
+    match expr {
+        Expr::Column(c) => col_is_already_ns(c),
+        Expr::Cast { target_type, .. } => is_datetime_cast_target(target_type),
+        Expr::Function { name, args } => {
+            if is_always_unix_ns_function(name) {
+                true
+            } else if name.eq_ignore_ascii_case("DATE_TRUNC") {
+                args.get(1).is_some_and(eval_expr_to_unix_ns_arg_is_ns)
+            } else if name.eq_ignore_ascii_case("TOSTARTOFYEAR")
+                || name.eq_ignore_ascii_case("TOSTARTOFQUARTER")
+            {
+                args.first().is_some_and(eval_expr_to_unix_ns_arg_is_ns)
+            } else if is_value_to_unix_ns_trunc_function(name) {
+                args.first().is_some_and(value_to_unix_ns_arg_is_ns)
+            } else if name.eq_ignore_ascii_case("DATEADD") || name.eq_ignore_ascii_case("DATE_ADD")
+            {
+                args.get(2)
+                    .is_some_and(|a| rec(a) || is_non_numeric_str_literal(a))
+            } else if name.eq_ignore_ascii_case("TIME_BUCKET") {
+                args.get(1).is_some_and(rec)
+            } else if is_passthrough_add_sub_ns_function(name) {
+                args.first()
+                    .is_some_and(|a| rec(a) || is_non_numeric_str_literal(a))
+            } else if name.eq_ignore_ascii_case("MIN")
+                || name.eq_ignore_ascii_case("MAX")
+                || name.eq_ignore_ascii_case("ANY")
+                || name.eq_ignore_ascii_case("ANYLAST")
+                || name.eq_ignore_ascii_case("ANY_VALUE")
+                || name.eq_ignore_ascii_case("FIRST_VALUE")
+                || name.eq_ignore_ascii_case("LAST_VALUE")
+                || name.eq_ignore_ascii_case("ARGMIN")
+                || name.eq_ignore_ascii_case("ARGMAX")
+                || name.eq_ignore_ascii_case("NULLIF")
+            {
+                args.first().is_some_and(rec)
+            } else if name.eq_ignore_ascii_case("COALESCE")
+                || name.eq_ignore_ascii_case("IFNULL")
+            {
+                let mut any_ns = false;
+                for arg in args {
+                    if rec(arg) {
+                        any_ns = true;
+                    } else if !matches!(arg, Expr::Literal(Literal::Null)) {
+                        return false;
+                    }
+                }
+                any_ns
+            } else if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
+                let mut any_ns = false;
+                for arg in [&args[1], &args[2]] {
+                    if rec(arg) {
+                        any_ns = true;
+                    } else if !matches!(arg, Expr::Literal(Literal::Null)) {
+                        return false;
+                    }
+                }
+                any_ns
+            } else {
+                false
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            let mut any_ns = false;
+            for (_, val) in branches {
+                if rec(val) {
+                    any_ns = true;
+                } else if !matches!(val, Expr::Literal(Literal::Null)) {
+                    return false;
+                }
+            }
+            if let Some(el) = else_expr {
+                if rec(el) {
+                    any_ns = true;
+                } else if !matches!(el.as_ref(), Expr::Literal(Literal::Null)) {
+                    return false;
+                }
+            }
+            any_ns
+        }
+        Expr::Window { func, args, .. } => {
+            (func.eq_ignore_ascii_case("MIN")
+                || func.eq_ignore_ascii_case("MAX")
+                || func.eq_ignore_ascii_case("FIRST_VALUE")
+                || func.eq_ignore_ascii_case("LAST_VALUE")
+                || func.eq_ignore_ascii_case("LAG")
+                || func.eq_ignore_ascii_case("LEAD")
+                || func.eq_ignore_ascii_case("NTH_VALUE"))
+                && args.first().is_some_and(rec)
+        }
+        Expr::Binary {
+            left,
+            op: op @ (BinOp::Add | BinOp::Sub),
+            right,
+        } => {
+            (rec(left) && is_interval_expr(right))
+                || (matches!(op, BinOp::Add) && is_interval_expr(left) && rec(right))
+        }
+        Expr::ScalarSubquery(sub) => scalar_subq_is_already_ns(sub),
+        _ => false,
+    }
+}
+
+#[inline]
+fn select_expr_directly_produces_unix_ns(sub: &SelectStmt) -> bool {
+    let single_ok = |s: &SelectStmt| -> bool {
+        s.projections.len() == 1
+            && matches!(
+                &s.projections[0],
+                SelectItem::Expr { expr, .. } if expr_produces_unix_ns(expr)
+            )
+    };
+    single_ok(sub) && sub.set_ops.iter().all(|(_, arm)| single_ok(arm))
+}
+
+#[inline]
+pub(crate) fn expr_produces_unix_ns(expr: &Expr) -> bool {
+    expr_produces_unix_ns_with(
+        expr,
+        &|_| false,
+        &|_| false,
+        &|_| true,
+        &select_expr_directly_produces_unix_ns,
+    )
+}
+
+/// True when `i` is a positive Unix-nanosecond value below `10^16` (before `1970-04-26 17:46:40Z`)
+/// that `epoch_i64_to_ns` would mistakenly rescale as s/ms/µs if folded into a bare `Literal::Int`.
+#[inline]
+fn is_ambiguous_unix_ns_i64(i: i64) -> bool {
+    (1..10_000_000_000_000_000).contains(&i)
+}
+
+#[inline]
+fn set_has_ambiguous_unix_ns(set: &HashSet<TypedGroupKey>) -> bool {
+    set.iter()
+        .any(|k| matches!(k, TypedGroupKey::Int(i) if is_ambiguous_unix_ns_i64(*i)))
+}
+
+#[inline]
+fn numeric_json_to_u64_ns(v: &JsonValue, already_ns: bool) -> Option<u64> {
+    if already_ns {
+        match v {
+            JsonValue::Int(i) => u64::try_from(*i).ok(),
+            JsonValue::Float(f) if f.is_finite() && (0.0..u64::MAX as f64).contains(f) => {
+                Some(f.round() as u64)
+            }
+            _ => None,
+        }
+    } else {
+        crate::model::span::epoch_json_to_ns(v)
+    }
+}
+
 /// Identity of columns whose type can vary per row. A declared text column
 /// may share its name with a promoted span field.
 #[derive(Clone, Default)]
@@ -15564,6 +16023,28 @@ pub(crate) struct ComparisonSources {
     bare_custom: bool,
     span_names: Vec<String>,
     custom: Vec<(String, Arc<HashSet<String>>)>,
+    /// Declared temporal columns (`Date`/`Date32`/`DateTime`/`DateTime64`/`DateTime64Tz`) per
+    /// table/CTE qualifier so level-2 generic comparisons scale integer/float-stored cells
+    /// identically to pushed-down custom-table scans.
+    temporal: Vec<(String, Arc<HashSet<String>>)>,
+    /// Subset of `temporal` with nanosecond precision (`DateTime64(9)` / `DateTime64Tz(9, _)`)
+    /// matching `EvalContextExtras::raw_ns_columns`, where `eval_expr_to_unix_ns` takes `Int`
+    /// values raw without tier-scaling.
+    raw_ns_temporal: Vec<(String, Arc<HashSet<String>>)>,
+    /// Declared non-temporal numeric columns per table/CTE qualifier so `NumericInKeys` skips
+    /// allocating `from_num_ts` entries that cannot be matched by a numeric LHS.
+    plain_numeric: Vec<(String, Arc<HashSet<String>>)>,
+    /// Declared `String` / `FixedString` columns per table/CTE qualifier (strictly excluding
+    /// undeclared `allow_extra_columns` or unbound columns) used by the `value_to_unix_ns`
+    /// allowlist for `toStartOf*` / `toDate` / `toMonday` truncations.
+    declared_string: Vec<(String, Arc<HashSet<String>>)>,
+    /// CTE / derived-table / view / HAVING-alias output columns whose defining expression already
+    /// evaluates to Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, `toStartOf*`,
+    /// `toDateTime*`, etc.). Excluded from `temporal` so downstream comparisons keep them raw.
+    already_unix_ns: Vec<(String, Arc<HashSet<String>>)>,
+    /// Precomputed `ScalarSubquery` keys whose projection is already Unix nanoseconds (so they
+    /// stay `OperandScale::AlreadyUnixNs` and are not flattened into bare ambiguous integers).
+    already_ns_scalar_subqueries: HashSet<String>,
 }
 
 impl ComparisonSources {
@@ -15588,10 +16069,249 @@ impl ComparisonSources {
     }
 
     fn bind_custom(&mut self, schema: &CustomTableSchema, qualifier: &str) {
+        self.bind_col_classes_schema(schema, qualifier);
         if schema.allow_extra_columns {
             self.bare_custom = true;
             let columns = schema.columns.iter().map(|c| c.name.to_ascii_lowercase()).collect();
             self.custom.push((qualifier.to_owned(), Arc::new(columns)));
+        }
+    }
+
+    fn push_col_classes(
+        &mut self,
+        qualifier: &str,
+        temporal: HashSet<String>,
+        plain_numeric: HashSet<String>,
+    ) {
+        if !temporal.is_empty()
+            && !self
+                .temporal
+                .iter()
+                .any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.temporal.push((qualifier.to_owned(), Arc::new(temporal)));
+        }
+        if !plain_numeric.is_empty()
+            && !self
+                .plain_numeric
+                .iter()
+                .any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.plain_numeric
+                .push((qualifier.to_owned(), Arc::new(plain_numeric)));
+        }
+    }
+
+    fn bind_col_classes_schema(&mut self, schema: &CustomTableSchema, qualifier: &str) {
+        let mut temporal = HashSet::new();
+        let mut raw_ns_temporal = HashSet::new();
+        let mut plain_numeric = HashSet::new();
+        let mut declared_string = HashSet::new();
+        for c in &schema.columns {
+            if is_temporal_col_type(&c.col_type) {
+                let low = c.name.to_ascii_lowercase();
+                if matches!(
+                    unwrap_custom_col_type(&c.col_type),
+                    CustomColType::DateTime64(9) | CustomColType::DateTime64Tz(9, _)
+                ) {
+                    raw_ns_temporal.insert(low.clone());
+                }
+                temporal.insert(low);
+            } else if is_plain_numeric_col_type(&c.col_type) {
+                plain_numeric.insert(c.name.to_ascii_lowercase());
+            } else if matches!(
+                unwrap_custom_col_type(&c.col_type),
+                CustomColType::String | CustomColType::FixedString(_)
+            ) {
+                declared_string.insert(c.name.to_ascii_lowercase());
+            }
+        }
+        self.push_col_classes(qualifier, temporal, plain_numeric);
+        if !raw_ns_temporal.is_empty()
+            && !self
+                .raw_ns_temporal
+                .iter()
+                .any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.raw_ns_temporal
+                .push((qualifier.to_owned(), Arc::new(raw_ns_temporal)));
+        }
+        if !declared_string.is_empty()
+            && !self
+                .declared_string
+                .iter()
+                .any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.declared_string
+                .push((qualifier.to_owned(), Arc::new(declared_string)));
+        }
+    }
+
+    fn bind_already_unix_ns_set(&mut self, qualifier: &str, already_ns: HashSet<String>) {
+        if already_ns.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = self
+            .already_unix_ns
+            .iter_mut()
+            .find(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            let merged = Arc::make_mut(existing);
+            merged.extend(already_ns);
+        } else {
+            self.already_unix_ns
+                .push((qualifier.to_owned(), Arc::new(already_ns)));
+        }
+    }
+
+    fn bind_col_classes_map_with_ns(
+        &mut self,
+        col_types: &HashMap<String, CustomColType>,
+        already_ns: &HashSet<String>,
+        qualifier: &str,
+    ) {
+        let mut temporal = HashSet::new();
+        let mut raw_ns_temporal = HashSet::new();
+        let mut plain_numeric = HashSet::new();
+        let mut declared_string = HashSet::new();
+        for (name, ty) in col_types {
+            let low = name.to_ascii_lowercase();
+            if already_ns.contains(&low) {
+                continue;
+            }
+            if is_temporal_col_type(ty) {
+                if matches!(
+                    unwrap_custom_col_type(ty),
+                    CustomColType::DateTime64(9) | CustomColType::DateTime64Tz(9, _)
+                ) {
+                    raw_ns_temporal.insert(low.clone());
+                }
+                temporal.insert(low);
+            } else if is_plain_numeric_col_type(ty) {
+                plain_numeric.insert(low);
+            } else if matches!(
+                unwrap_custom_col_type(ty),
+                CustomColType::String | CustomColType::FixedString(_)
+            ) {
+                declared_string.insert(low);
+            }
+        }
+        self.push_col_classes(qualifier, temporal, plain_numeric);
+        if !raw_ns_temporal.is_empty()
+            && !self
+                .raw_ns_temporal
+                .iter()
+                .any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.raw_ns_temporal
+                .push((qualifier.to_owned(), Arc::new(raw_ns_temporal)));
+        }
+        if !declared_string.is_empty()
+            && !self
+                .declared_string
+                .iter()
+                .any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.declared_string
+                .push((qualifier.to_owned(), Arc::new(declared_string)));
+        }
+        if !already_ns.is_empty() {
+            self.bind_already_unix_ns_set(qualifier, already_ns.clone());
+        }
+    }
+
+    fn has_col_in(entries: &[(String, Arc<HashSet<String>>)], name: &str) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
+        let (prefix, column) = name.rsplit_once('.').unwrap_or(("", name));
+        let col_low = column.to_ascii_lowercase();
+        if prefix.is_empty() {
+            entries.iter().any(|(_, cols)| cols.contains(&col_low))
+        } else {
+            entries
+                .iter()
+                .find(|(qualifier, _)| prefix.eq_ignore_ascii_case(qualifier))
+                .is_some_and(|(_, cols)| cols.contains(&col_low))
+        }
+    }
+
+    fn temporal(&self, name: &str) -> bool {
+        Self::has_col_in(&self.temporal, name)
+    }
+
+    fn raw_ns_temporal(&self, name: &str) -> bool {
+        Self::has_col_in(&self.raw_ns_temporal, name)
+    }
+
+    fn plain_numeric_col(&self, name: &str) -> bool {
+        !self.plain_numeric.is_empty()
+            && Self::has_col_in(&self.plain_numeric, name)
+            && !Self::has_col_in(&self.temporal, name)
+            && !Self::has_col_in(&self.already_unix_ns, name)
+    }
+
+    fn declared_string_col(&self, name: &str) -> bool {
+        !self.declared_string.is_empty()
+            && Self::has_col_in(&self.declared_string, name)
+            && !Self::has_col_in(&self.temporal, name)
+            && !Self::has_col_in(&self.plain_numeric, name)
+            && !Self::has_col_in(&self.already_unix_ns, name)
+    }
+
+    fn plain_numeric_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Column(c) => self.plain_numeric_col(c),
+            _ => false,
+        }
+    }
+
+    fn temporal_expr(&self, expr: &Expr) -> bool {
+        if self.temporal.is_empty() {
+            return false;
+        }
+        match expr {
+            Expr::Column(c) => self.temporal(c),
+            Expr::Function { name, args }
+                if matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "COALESCE" | "IFNULL"
+                ) =>
+            {
+                args.iter().any(|a| self.temporal_expr(a))
+            }
+            // Explicit `CAST` is never classified as a declared temporal column: non-temporal
+            // targets stay `Plain`, and `DateTime`/`DateTime64` targets are `AlreadyUnixNs`
+            // (normalizing non-ns numeric/string inputs across all four epoch tiers at level 2+).
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn already_unix_ns_expr(&self, expr: &Expr) -> bool {
+        expr_produces_unix_ns_with(
+            expr,
+            &|c| !self.already_unix_ns.is_empty() && Self::has_col_in(&self.already_unix_ns, c),
+            &|c| self.declared_string_col(c),
+            &|c| self.raw_ns_temporal(c),
+            &|sub| {
+                (!self.already_ns_scalar_subqueries.is_empty()
+                    && self
+                        .already_ns_scalar_subqueries
+                        .contains(&format!("{sub:?}")))
+                    || select_expr_directly_produces_unix_ns(sub)
+            },
+        )
+    }
+
+    #[inline]
+    fn operand_scale(&self, expr: &Expr) -> OperandScale {
+        if self.already_unix_ns_expr(expr) {
+            OperandScale::AlreadyUnixNs
+        } else if self.temporal_expr(expr) {
+            OperandScale::DeclaredTemporal
+        } else {
+            OperandScale::Plain
         }
     }
 
@@ -17905,7 +18625,16 @@ fn extract_ct_literal_json(expr: &Expr) -> Option<JsonValue> {
             let empty_row = BTreeMap::new();
             let empty_ctx = EvalContext::default();
             match eval_expr(expr, &empty_row, &empty_ctx) {
-                JsonValue::Int(i) => Some(JsonValue::Int(i)),
+                JsonValue::Int(i) => {
+                    if crate::cluster::apply_level::epoch_datetime_compare_active()
+                        && expr_produces_unix_ns(expr)
+                        && is_ambiguous_unix_ns_i64(i)
+                    {
+                        None
+                    } else {
+                        Some(JsonValue::Int(i))
+                    }
+                }
                 JsonValue::Float(f) if f.is_finite() => Some(JsonValue::Float(f)),
                 JsonValue::String(s) => Some(JsonValue::String(s)),
                 JsonValue::Bool(b) => Some(JsonValue::Bool(b)),
@@ -18049,16 +18778,42 @@ fn push_ct_cmp_pred(
                 }
             }
             JsonValue::Int(i) => {
-                if i.unsigned_abs() > (1u64 << 53) {
-                    push_str(col, op, i.to_string(), out);
-                } else {
-                    push_num(col, op, *i as f64, out);
+                // Below apply level 2, keep the earlier numeric pushdown (scaled in storage via
+                // `epoch_f64_to_ns`) so replicated reads, BETWEEN, and DML subqueries select the
+                // exact same rows as an older replica. At level 2 (and direct queries), scale via
+                // exact integer arithmetic and push as a nanosecond string (>= 10^16 so
+                // `parse_timestamp_str_to_ns` round-trips without tier re-scaling); negative and
+                // pre-1970-04-26 values fall back to the generic evaluator.
+                if !crate::cluster::apply_level::epoch_datetime_compare_active() {
+                    if i.unsigned_abs() > (1u64 << 53) {
+                        push_str(col, op, i.to_string(), out);
+                    } else {
+                        push_num(col, op, *i as f64, out);
+                    }
+                    return is_declared;
                 }
-                is_declared
+                if let Some(ns) = crate::model::span::epoch_i64_to_ns(*i)
+                    && ns >= 10_000_000_000_000_000
+                {
+                    push_str(col, op, ns.to_string(), out);
+                    is_declared
+                } else {
+                    false
+                }
             }
             JsonValue::Float(f) if f.is_finite() => {
-                push_num(col, op, *f, out);
-                is_declared
+                if !crate::cluster::apply_level::epoch_datetime_compare_active() {
+                    push_num(col, op, *f, out);
+                    return is_declared;
+                }
+                if let Some(ns) = crate::model::span::epoch_f64_to_ns(*f)
+                    && ns >= 10_000_000_000_000_000
+                {
+                    push_str(col, op, ns.to_string(), out);
+                    is_declared
+                } else {
+                    false
+                }
             }
             _ => false,
         },
@@ -21847,6 +22602,7 @@ type CteMap = HashMap<
         Vec<String>,
         Vec<RowMap>,
         HashMap<String, CustomColType>,
+        HashSet<String>,
         HashMap<String, SortExprType>,
     ),
 >;
@@ -21863,6 +22619,23 @@ fn remap_col_types_with_aliases(
     for (orig, alias) in orig_cols.iter().zip(aliases.iter()) {
         if let Some(ty) = col_types.get(&orig.to_ascii_lowercase()) {
             remapped.insert(alias.to_ascii_lowercase(), ty.clone());
+        }
+    }
+    remapped
+}
+
+fn remap_already_ns_with_aliases(
+    already_ns: &HashSet<String>,
+    orig_cols: &[String],
+    aliases: &[String],
+) -> HashSet<String> {
+    if aliases.is_empty() || already_ns.is_empty() {
+        return already_ns.clone();
+    }
+    let mut remapped = HashSet::with_capacity(already_ns.len());
+    for (orig, alias) in orig_cols.iter().zip(aliases.iter()) {
+        if already_ns.contains(&orig.to_ascii_lowercase()) {
+            remapped.insert(alias.to_ascii_lowercase());
         }
     }
     remapped
@@ -21885,6 +22658,216 @@ fn remap_sort_types_with_aliases(
     remapped
 }
 
+/// Infer lowercased output column names of `stmt` whose defining expression already evaluates to
+/// Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, `toDateTime*`, `toStartOf*`,
+/// `toDate`, `toMonday`, `DATE_TRUNC`, `TIME_BUCKET`, aggregates/conditionals over them, or
+/// columns propagated from an upstream CTE/derived-table/view `AlreadyUnixNs` column).
+fn infer_select_already_ns_cols(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    ctes: &CteMap,
+    depth: usize,
+) -> HashSet<String> {
+    fn proj_output_names(stmt: &SelectStmt) -> Vec<String> {
+        stmt.projections
+            .iter()
+            .filter_map(|p| match p {
+                SelectItem::Expr { expr, alias } => {
+                    Some(alias.clone().unwrap_or_else(|| default_expr_name(expr)))
+                }
+                SelectItem::Wildcard => None,
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_source_already_ns(
+        db: &TrajectDb,
+        table: &TableRef,
+        alias: Option<&str>,
+        col_aliases: &[String],
+        ctes: &CteMap,
+        local_cte_ns: &HashMap<String, (Vec<String>, HashSet<String>)>,
+        depth: usize,
+        out: &mut ComparisonSources,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        let qual = alias.unwrap_or("");
+        let mut orig_cols: Vec<String> = Vec::new();
+        let mut tbl_ns: HashSet<String> = HashSet::new();
+        let mut tbl_types: HashMap<String, CustomColType> = HashMap::new();
+        match table {
+            TableRef::Subquery(sub) => {
+                orig_cols = proj_output_names(sub);
+                tbl_ns = infer_inner_ns(db, sub, ctes, local_cte_ns, depth + 1);
+            }
+            TableRef::MaterializedView(name) => {
+                let low = name.to_ascii_lowercase();
+                if let Some((cols, ns)) = local_cte_ns.get(&low) {
+                    orig_cols = cols.clone();
+                    tbl_ns = ns.clone();
+                } else if let Some((cols, _, ct, ns, _)) = ctes.get(&low) {
+                    orig_cols = cols.clone();
+                    tbl_types = ct.clone();
+                    tbl_ns = ns.clone();
+                } else if let Some(actual) = resolve_custom_table_name(db, name)
+                    && let Ok(schema) = db.custom_tables().describe_table(&actual)
+                {
+                    if col_aliases.is_empty() {
+                        out.bind_col_classes_schema(&schema, qual);
+                        return;
+                    }
+                    for c in &schema.columns {
+                        orig_cols.push(c.name.clone());
+                        tbl_types.insert(c.name.to_ascii_lowercase(), c.col_type.clone());
+                    }
+                } else if let Ok(guard) = db.inner.read()
+                    && let Ok(Some(mv)) = guard.eval_lsm.get_materialized_view(&low)
+                    && let Some(raw_sql) = mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX)
+                {
+                    let raw_sql = raw_sql.to_string();
+                    let vcols = mv.columns.clone();
+                    drop(guard);
+                    if let Ok((Statement::Select(vsel), _)) = parse_view_sql_with_dialect(&raw_sql)
+                    {
+                        let inner = infer_inner_ns(db, &vsel, ctes, local_cte_ns, depth + 1);
+                        if !vcols.is_empty() {
+                            let pnames = proj_output_names(&vsel);
+                            if pnames.len() == vcols.len() {
+                                orig_cols = vcols.clone();
+                                tbl_ns = remap_already_ns_with_aliases(&inner, &pnames, &vcols);
+                            } else {
+                                orig_cols = pnames;
+                                tbl_ns = inner;
+                            }
+                        } else {
+                            orig_cols = proj_output_names(&vsel);
+                            tbl_ns = inner;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !col_aliases.is_empty() && orig_cols.len() == col_aliases.len() {
+            tbl_ns = remap_already_ns_with_aliases(&tbl_ns, &orig_cols, col_aliases);
+            tbl_types = remap_col_types_with_aliases(&tbl_types, &orig_cols, col_aliases);
+        }
+        if !tbl_types.is_empty() || !tbl_ns.is_empty() {
+            out.bind_col_classes_map_with_ns(&tbl_types, &tbl_ns, qual);
+        }
+    }
+
+    fn infer_single_ns(
+        db: &TrajectDb,
+        stmt: &SelectStmt,
+        ctes: &CteMap,
+        parent_local: &HashMap<String, (Vec<String>, HashSet<String>)>,
+        depth: usize,
+    ) -> HashSet<String> {
+        if depth > 16 {
+            return HashSet::new();
+        }
+        let mut local_cte_ns = parent_local.clone();
+        for cte in &stmt.ctes {
+            let ns = infer_inner_ns(db, &cte.query, ctes, &local_cte_ns, depth + 1);
+            let cols = proj_output_names(&cte.query);
+            local_cte_ns.insert(cte.name.to_ascii_lowercase(), (cols, ns));
+        }
+        let mut sources = ComparisonSources::default();
+        bind_source_already_ns(
+            db,
+            &stmt.from,
+            stmt.from_alias.as_deref().or(stmt.from_raw_name.as_deref()),
+            &stmt.from_column_aliases,
+            ctes,
+            &local_cte_ns,
+            depth,
+            &mut sources,
+        );
+        for jc in &stmt.joins {
+            bind_source_already_ns(
+                db,
+                &jc.table,
+                jc.alias.as_deref().or(jc.table_raw_name.as_deref()),
+                &jc.column_aliases,
+                ctes,
+                &local_cte_ns,
+                depth,
+                &mut sources,
+            );
+        }
+        let mut out = HashSet::new();
+        for p in &stmt.projections {
+            match p {
+                SelectItem::Wildcard => {
+                    for (_, cols) in &sources.already_unix_ns {
+                        out.extend(cols.iter().cloned());
+                    }
+                }
+                SelectItem::Expr { expr, alias } => {
+                    if let Expr::Column(c) = expr
+                        && let Some(prefix) = c.strip_suffix(".*")
+                    {
+                        for (q, cols) in &sources.already_unix_ns {
+                            if q.eq_ignore_ascii_case(prefix) {
+                                out.extend(cols.iter().cloned());
+                            }
+                        }
+                        continue;
+                    }
+                    if sources.already_unix_ns_expr(expr) {
+                        let name = alias
+                            .as_deref()
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_else(|| default_expr_name(expr).to_ascii_lowercase());
+                        out.insert(name);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn infer_inner_ns(
+        db: &TrajectDb,
+        stmt: &SelectStmt,
+        ctes: &CteMap,
+        parent_local: &HashMap<String, (Vec<String>, HashSet<String>)>,
+        depth: usize,
+    ) -> HashSet<String> {
+        let mut out = infer_single_ns(db, stmt, ctes, parent_local, depth);
+        if out.is_empty() || stmt.set_ops.is_empty() {
+            return out;
+        }
+        let head_names = proj_output_names(stmt);
+        for (_, arm) in &stmt.set_ops {
+            let arm_ns = infer_single_ns(db, arm, ctes, parent_local, depth);
+            let arm_names = proj_output_names(arm);
+            if !head_names.is_empty() && head_names.len() == arm_names.len() {
+                let mut kept = HashSet::new();
+                for (hn, an) in head_names.iter().zip(arm_names.iter()) {
+                    let hlow = hn.to_ascii_lowercase();
+                    let alow = an.to_ascii_lowercase();
+                    if out.contains(&hlow) && arm_ns.contains(&alow) {
+                        kept.insert(hlow);
+                    }
+                }
+                out = kept;
+            } else {
+                out.retain(|k| arm_ns.contains(k));
+            }
+            if out.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    infer_inner_ns(db, stmt, ctes, &HashMap::new(), depth)
+}
 fn infer_select_subscript_types(
     db: &TrajectDb,
     stmt: &SelectStmt,
@@ -21928,7 +22911,7 @@ fn infer_select_subscript_types(
                 let low = name.to_ascii_lowercase();
                 if let Some(lt) = local_cte_types.get(&low) {
                     tbl_types = lt.clone();
-                } else if let Some((cols, _, ct, _)) = ctes.get(&low) {
+                } else if let Some((cols, _, ct, _, _)) = ctes.get(&low) {
                     orig_cols = cols.clone();
                     tbl_types = ct.clone();
                 } else if let Some(actual) = resolve_custom_table_name(db, name)
@@ -22890,7 +23873,7 @@ fn resolve_table_ref_known_cols(
 ) -> Option<Vec<String>> {
     let check_name = |cand: &str| -> Option<Vec<String>> {
         let low = cand.to_ascii_lowercase();
-        if let Some((cols, _, _, _)) = ctes.get(&low) {
+        if let Some((cols, _, _, _, _)) = ctes.get(&low) {
             return Some(cols.clone());
         }
         if let Some(actual) = resolve_custom_table_name(db, cand)
@@ -23764,7 +24747,7 @@ fn subquery_is_correlated_dml_scoped(
         if let Some(cols) = infer_cte_output_cols_dml(db, &cte.query, &local_ctes) {
             local_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                (cols, Vec::new(), HashMap::new(), HashMap::new()),
+                (cols, Vec::new(), HashMap::new(), HashSet::new(), HashMap::new()),
             );
         }
     }
@@ -24589,6 +25572,59 @@ pub(crate) fn pre_check_dml_correlation(
     Ok(())
 }
 
+fn single_select_projection_scale(
+    db: &TrajectDb,
+    subquery: &SelectStmt,
+    ctes: &CteMap,
+) -> OperandScale {
+    if subquery.projections.len() != 1 {
+        return OperandScale::Plain;
+    }
+    let SelectItem::Expr { expr, alias } = &subquery.projections[0] else {
+        return OperandScale::Plain;
+    };
+    if expr_produces_unix_ns(expr) {
+        return OperandScale::AlreadyUnixNs;
+    }
+    let proj_name = alias
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| default_expr_name(expr).to_ascii_lowercase());
+    let already_ns = infer_select_already_ns_cols(db, subquery, ctes, 0);
+    if already_ns.contains(&proj_name) {
+        return OperandScale::AlreadyUnixNs;
+    }
+    let col_types = infer_select_subscript_types(db, subquery, ctes, 0);
+    if col_types.is_empty() {
+        return OperandScale::Plain;
+    }
+    if col_types.get(&proj_name).is_some_and(is_temporal_col_type) {
+        OperandScale::DeclaredTemporal
+    } else {
+        OperandScale::Plain
+    }
+}
+
+fn subquery_projection_scale(
+    db: &TrajectDb,
+    subquery: &SelectStmt,
+    ctes: &CteMap,
+) -> OperandScale {
+    let head = single_select_projection_scale(db, subquery, ctes);
+    if head == OperandScale::Plain || subquery.set_ops.is_empty() {
+        return head;
+    }
+    if subquery
+        .set_ops
+        .iter()
+        .all(|(_, arm)| single_select_projection_scale(db, arm, ctes) == head)
+    {
+        head
+    } else {
+        OperandScale::Plain
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn precompute_subqueries(
     db: &TrajectDb,
@@ -24687,16 +25723,64 @@ fn precompute_subqueries(
                     && !crate::cluster::apply_level::replicated_apply_below(
                         crate::cluster::apply_level::LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX,
                     );
-                if (declared_operand_index
+                let scale_epoch = crate::cluster::apply_level::epoch_datetime_compare_active();
+                let lhs_scale = ctx.comparison_sources.operand_scale(lhs);
+                let rhs_scale = if scale_epoch {
+                    subquery_projection_scale(db, subquery, ctes)
+                } else {
+                    OperandScale::Plain
+                };
+                let keep_in_subquery = scale_epoch
+                    && ((rhs_scale == OperandScale::AlreadyUnixNs
+                        && (lhs_scale == OperandScale::DeclaredTemporal
+                            || set_has_ambiguous_unix_ns(set)))
+                        || (rhs_scale == OperandScale::DeclaredTemporal
+                            && lhs_scale == OperandScale::AlreadyUnixNs));
+                let build_num_ts = scale_epoch
+                    && (keep_in_subquery || !ctx.comparison_sources.plain_numeric_expr(lhs));
+                let build_text_ts = scale_epoch;
+                if keep_in_subquery
+                    || declared_operand_index
                     || ((set.len() > MAX_SUBST_IN_LIST || force_numeric_index)
-                        && dynamic_operand(lhs, &ctx.comparison_sources)))
-                    && let std::collections::hash_map::Entry::Vacant(slot) = ctx
+                        && dynamic_operand(lhs, &ctx.comparison_sources))
+                {
+                    let map = &mut ctx
                         .extras
                         .get_or_insert_with(Default::default)
-                        .numeric_in_keys
-                        .entry(key)
-                {
-                    slot.insert(Arc::new(NumericInKeys::build(set, qctx)?));
+                        .numeric_in_keys;
+                    match map.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(Arc::new(NumericInKeys::build_with_epoch(
+                                set,
+                                qctx,
+                                build_num_ts,
+                                build_text_ts,
+                                rhs_scale,
+                                keep_in_subquery,
+                            )?));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot)
+                            if (build_num_ts && !slot.get().has_num_ts)
+                                || (keep_in_subquery && !slot.get().keep_in_subquery) =>
+                        {
+                            let merged_num_ts = build_num_ts || slot.get().has_num_ts;
+                            let merged_keep = keep_in_subquery || slot.get().keep_in_subquery;
+                            let merged_rhs_scale = if rhs_scale != OperandScale::Plain {
+                                rhs_scale
+                            } else {
+                                slot.get().rhs_scale
+                            };
+                            slot.insert(Arc::new(NumericInKeys::build_with_epoch(
+                                set,
+                                qctx,
+                                merged_num_ts,
+                                build_text_ts,
+                                merged_rhs_scale,
+                                merged_keep,
+                            )?));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -24721,11 +25805,18 @@ fn precompute_subqueries(
             }
         }
         Expr::ScalarSubquery(subquery) => {
+            let key = format!("{subquery:?}");
+            if crate::cluster::apply_level::epoch_datetime_compare_active()
+                && subquery_projection_scale(db, subquery, ctes) == OperandScale::AlreadyUnixNs
+            {
+                ctx.comparison_sources
+                    .already_ns_scalar_subqueries
+                    .insert(key.clone());
+            }
             if subquery_is_correlated(db, subquery, ctes) {
                 ctx.has_correlated_subqueries = true;
                 return Ok(());
             }
-            let key = format!("{subquery:?}");
             if let std::collections::hash_map::Entry::Vacant(e) = ctx.scalar_subqueries.entry(key) {
                 let res = execute_select_with_ctes_depth(
                     db,
@@ -26685,11 +27776,18 @@ fn substitute_precomputed_subqueries_in_expr(
     match expr {
         Expr::ScalarSubquery(sub) => {
             let key = format!("{sub:?}");
-            if let Some(Ok(val)) = ctx.scalar_subqueries.get(&key)
-                && let Some(lit) = json_to_literal_opt(val)
-            {
-                *expr = Expr::Literal(lit);
-                *changed = true;
+            if let Some(Ok(val)) = ctx.scalar_subqueries.get(&key) {
+                let keep_subquery = ctx
+                    .comparison_sources
+                    .already_ns_scalar_subqueries
+                    .contains(&key)
+                    && matches!(val, JsonValue::Int(i) if is_ambiguous_unix_ns_i64(*i));
+                if !keep_subquery
+                    && let Some(lit) = json_to_literal_opt(val)
+                {
+                    *expr = Expr::Literal(lit);
+                    *changed = true;
+                }
             }
         }
         Expr::Exists(sub) => {
@@ -26702,7 +27800,13 @@ fn substitute_precomputed_subqueries_in_expr(
         Expr::InSubquery { expr: lhs, subquery } => {
             substitute_precomputed_subqueries_in_expr(lhs, ctx, changed);
             let key = format!("{subquery:?}");
-            if let Some(set) = ctx.in_subqueries.get(&key)
+            let keep_subquery = ctx
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.numeric_in_keys.get(&key))
+                .is_some_and(|idx| idx.keep_in_subquery);
+            if !keep_subquery
+                && let Some(set) = ctx.in_subqueries.get(&key)
                 && set.len() <= MAX_SUBST_IN_LIST
             {
                 let mut lits = Vec::with_capacity(set.len());
@@ -26728,7 +27832,13 @@ fn substitute_precomputed_subqueries_in_expr(
         Expr::NotInSubquery { expr: lhs, subquery } => {
             substitute_precomputed_subqueries_in_expr(lhs, ctx, changed);
             let key = format!("{subquery:?}");
-            if let Some(set) = ctx.in_subqueries.get(&key)
+            let keep_subquery = ctx
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.numeric_in_keys.get(&key))
+                .is_some_and(|idx| idx.keep_in_subquery);
+            if !keep_subquery
+                && let Some(set) = ctx.in_subqueries.get(&key)
                 && set.len() <= MAX_SUBST_IN_LIST
             {
                 let mut lits = Vec::with_capacity(set.len());
@@ -31922,6 +33032,11 @@ fn decorrelate_where_subqueries(
                     let mut seen_k0_ints: HashSet<i64, FastBuildHasher> =
                         HashSet::with_hasher(FastBuildHasher::new());
 
+                    let corr_is_already_ns =
+                        crate::cluster::apply_level::epoch_datetime_compare_active()
+                            && ((outer_scale * inner_scale) - 1.0).abs() == 0.0
+                            && subquery_projection_scale(db, sub, ctes)
+                                == OperandScale::AlreadyUnixNs;
                     if !pushed_empty_outer {
                         let mut grouped_sub = sub.clone();
                         let mut projs: Vec<SelectItem> = Vec::with_capacity(corr_eqs.len() + 1);
@@ -32020,7 +33135,12 @@ fn decorrelate_where_subqueries(
                         left: Box::new(outer_expr),
                         op: cmp_op,
                         right: Box::new(Expr::Function {
-                            name: "__CORR_SCALAR_LOOKUP".into(),
+                            name: if corr_is_already_ns {
+                                "__CORR_SCALAR_LOOKUP_NS"
+                            } else {
+                                "__CORR_SCALAR_LOOKUP"
+                            }
+                            .into(),
                             args: fn_args,
                         }),
                     });
@@ -34053,6 +35173,7 @@ fn execute_select_with_ctes_depth(
         for cte in local_cte_defs {
             qctx.check()?;
             let cte_col_types = infer_select_subscript_types(db, &cte.query, &merged_ctes, 0);
+            let cte_already_ns = infer_select_already_ns_cols(db, &cte.query, &merged_ctes, 0);
             let mut cte_sort_types = if join_exact_int_agg_legacy() {
                 HashMap::new()
             } else {
@@ -34084,7 +35205,7 @@ fn execute_select_with_ctes_depth(
                 .collect();
             merged_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                (res.columns, rows, cte_col_types, cte_sort_types),
+                (res.columns, rows, cte_col_types, cte_already_ns, cte_sort_types),
             );
         }
         // Also merge derived tables once local CTEs have been materialized into `merged_ctes`.
@@ -34155,6 +35276,7 @@ fn execute_select_with_ctes_depth(
             let from_col_aliases = std::mem::take(&mut stmt.from_column_aliases);
             if let TableRef::Subquery(sub) = prev_from {
                 let raw_sub_types = infer_select_subscript_types(db, &sub, &merged_ctes, 0);
+                let raw_sub_ns = infer_select_already_ns_cols(db, &sub, &merged_ctes, 0);
                 let mut raw_sub_sort_types = if join_exact_int_agg_legacy() {
                     HashMap::new()
                 } else {
@@ -34182,6 +35304,11 @@ fn execute_select_with_ctes_depth(
                     &sub_res.columns,
                     &from_col_aliases,
                 );
+                let sub_already_ns = remap_already_ns_with_aliases(
+                    &raw_sub_ns,
+                    &sub_res.columns,
+                    &from_col_aliases,
+                );
                 let sub_sort_types = remap_sort_types_with_aliases(
                     &raw_sub_sort_types,
                     &sub_res.columns,
@@ -34205,7 +35332,7 @@ fn execute_select_with_ctes_depth(
                     .collect();
                 merged_ctes.insert(
                     synth_name,
-                    (sub_res.columns, rows, sub_col_types, sub_sort_types),
+                    (sub_res.columns, rows, sub_col_types, sub_already_ns, sub_sort_types),
                 );
             }
         }
@@ -39971,11 +41098,13 @@ fn execute_select_leaf_inner(
             let low = view_name.to_ascii_lowercase();
             if low == "__dual__" {
                 (Vec::new(), vec![BTreeMap::new()])
-            } else if let Some((cols, rows, col_types, sort_types)) = ctes.get(&low) {
-                let qual = stmt.from_alias.as_deref().or(Some(view_name.as_str()));
-                ctx.bind_subscript_types_map(col_types, qual);
+            } else if let Some((cols, rows, col_types, already_ns, sort_types)) = ctes.get(&low) {
+                let qual = stmt.from_alias.as_deref().unwrap_or(view_name.as_str());
+                ctx.bind_subscript_types_map(col_types, Some(qual));
+                ctx.comparison_sources
+                    .bind_col_classes_map_with_ns(col_types, already_ns, qual);
                 if !join_exact_int_agg_legacy() {
-                    ctx.bind_wide_sort_types_map(sort_types, qual);
+                    ctx.bind_wide_sort_types_map(sort_types, Some(qual));
                 }
                 (cols.clone(), rows.clone())
             } else if let Some(mv_def) = db
@@ -41377,6 +42506,10 @@ fn execute_select_leaf_inner(
                 if all_where_pushed && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
                     streamed_where_applied = true;
                 }
+                ctx.comparison_sources.bind_col_classes_schema(
+                    &schema,
+                    stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                );
                 if let Ok((total, pruned, scanned)) = db
                     .custom_tables()
                     .explain_segment_counts(&actual_name, &ct_preds, apply_final)
@@ -41723,7 +42856,8 @@ fn execute_select_leaf_inner(
         };
         if let Ok((Statement::Select(ref vsel), _)) = parse_view_sql_with_dialect(vsql) {
             let raw_vtypes = infer_select_subscript_types(db, vsel, ctes, 0);
-            let vtypes = if !vcols.is_empty() && vcols.len() == v_res.columns.len() {
+            let raw_vns = infer_select_already_ns_cols(db, vsel, ctes, 0);
+            let (vtypes, vns) = if !vcols.is_empty() && vcols.len() == v_res.columns.len() {
                 let proj_names: Vec<String> = vsel
                     .projections
                     .iter()
@@ -41735,17 +42869,20 @@ fn execute_select_leaf_inner(
                     })
                     .collect();
                 if proj_names.len() == vcols.len() {
-                    remap_col_types_with_aliases(&raw_vtypes, &proj_names, vcols)
+                    (
+                        remap_col_types_with_aliases(&raw_vtypes, &proj_names, vcols),
+                        remap_already_ns_with_aliases(&raw_vns, &proj_names, vcols),
+                    )
                 } else {
-                    raw_vtypes
+                    (raw_vtypes, raw_vns)
                 }
             } else {
-                raw_vtypes
+                (raw_vtypes, raw_vns)
             };
-            ctx.bind_subscript_types_map(
-                &vtypes,
-                stmt.from_alias.as_deref().or(Some(vname.as_str())),
-            );
+            let vqual = stmt.from_alias.as_deref().or(Some(vname.as_str()));
+            ctx.bind_subscript_types_map(&vtypes, vqual);
+            ctx.comparison_sources
+                .bind_col_classes_map_with_ns(&vtypes, &vns, vqual.unwrap_or(""));
         }
         let rows: Vec<RowMap> = v_res
             .rows
@@ -41770,6 +42907,7 @@ fn execute_select_leaf_inner(
         (v_res.columns.clone(), rows)
     } else if let TableRef::Subquery(ref sub) = stmt.from {
         let raw_sub_types = infer_select_subscript_types(db, sub, ctes, 0);
+        let raw_sub_ns = infer_select_already_ns_cols(db, sub, ctes, 0);
         let mut raw_sub_sort_types = if join_exact_int_agg_legacy() {
             HashMap::new()
         } else {
@@ -41797,12 +42935,22 @@ fn execute_select_leaf_inner(
             &sub_res.columns,
             &stmt.from_column_aliases,
         );
+        let sub_ns = remap_already_ns_with_aliases(
+            &raw_sub_ns,
+            &sub_res.columns,
+            &stmt.from_column_aliases,
+        );
         let sub_sort_types = remap_sort_types_with_aliases(
             &raw_sub_sort_types,
             &sub_res.columns,
             &stmt.from_column_aliases,
         );
         ctx.bind_subscript_types_map(&sub_types, stmt.from_alias.as_deref());
+        ctx.comparison_sources.bind_col_classes_map_with_ns(
+            &sub_types,
+            &sub_ns,
+            stmt.from_alias.as_deref().unwrap_or(""),
+        );
         ctx.bind_wide_sort_types_map(&sub_sort_types, stmt.from_alias.as_deref());
         apply_column_aliases_to_result(
             &mut sub_res,
@@ -42475,6 +43623,10 @@ fn execute_select_leaf_inner(
             let mut right_sources = ComparisonSources::default();
             right_sources.bind_custom(&r_schema, jc.alias.as_deref().unwrap_or(&r_actual));
             if let Some(ref rw) = residual_right_where {
+                if !ctx.comparison_sources.already_ns_scalar_subqueries.is_empty() {
+                    right_sources.already_ns_scalar_subqueries =
+                        ctx.comparison_sources.already_ns_scalar_subqueries.clone();
+                }
                 std::mem::swap(&mut ctx.comparison_sources, &mut right_sources);
                 r_rows.retain(|row| eval_bool(rw, row, &ctx));
                 std::mem::swap(&mut ctx.comparison_sources, &mut right_sources);
@@ -42483,6 +43635,50 @@ fn execute_select_leaf_inner(
                 }
             }
             ctx.comparison_sources.custom.append(&mut right_sources.custom);
+            for (q, cols) in right_sources.temporal {
+                if !ctx
+                    .comparison_sources
+                    .temporal
+                    .iter()
+                    .any(|(eq, _)| eq.eq_ignore_ascii_case(&q))
+                {
+                    ctx.comparison_sources.temporal.push((q, cols));
+                }
+            }
+            for (q, cols) in right_sources.raw_ns_temporal {
+                if !ctx
+                    .comparison_sources
+                    .raw_ns_temporal
+                    .iter()
+                    .any(|(eq, _)| eq.eq_ignore_ascii_case(&q))
+                {
+                    ctx.comparison_sources.raw_ns_temporal.push((q, cols));
+                }
+            }
+            for (q, cols) in right_sources.plain_numeric {
+                if !ctx
+                    .comparison_sources
+                    .plain_numeric
+                    .iter()
+                    .any(|(eq, _)| eq.eq_ignore_ascii_case(&q))
+                {
+                    ctx.comparison_sources.plain_numeric.push((q, cols));
+                }
+            }
+            for (q, cols) in right_sources.declared_string {
+                if !ctx
+                    .comparison_sources
+                    .declared_string
+                    .iter()
+                    .any(|(eq, _)| eq.eq_ignore_ascii_case(&q))
+                {
+                    ctx.comparison_sources.declared_string.push((q, cols));
+                }
+            }
+            for (q, cols) in right_sources.already_unix_ns {
+                ctx.comparison_sources
+                    .bind_already_unix_ns_set(&q, (*cols).clone());
+            }
 
             let r_join_cols: Vec<String> = if let Some(ref pcols) = r_proj {
                 pcols.clone()
@@ -42764,6 +43960,12 @@ fn execute_select_leaf_inner(
         } else {
             HashMap::new()
         };
+        let raw_right_already_ns =
+            if matches!(jc.table, TableRef::Subquery(_) | TableRef::MaterializedView(_)) {
+                infer_select_already_ns_cols(db, &sub_sel, ctes, 0)
+            } else {
+                HashSet::new()
+            };
         let mut right_sort_types = if !join_exact_int_agg_legacy()
             && jc.column_aliases.is_empty()
             && matches!(jc.table, TableRef::Subquery(_) | TableRef::MaterializedView(_))
@@ -42782,10 +43984,18 @@ fn execute_select_leaf_inner(
             qctx,
             depth + 1,
         )?;
+        let right_already_ns = if !jc.column_aliases.is_empty() && !raw_right_already_ns.is_empty() {
+            remap_already_ns_with_aliases(&raw_right_already_ns, &r_res.columns, &jc.column_aliases)
+        } else {
+            raw_right_already_ns
+        };
         if !right_sort_types.is_empty() {
             refine_sort_types_with_rows(&mut right_sort_types, &r_res.columns, &r_res.rows);
         }
-        if !right_subscript_types.is_empty() || !right_sort_types.is_empty() {
+        if !right_subscript_types.is_empty()
+            || !right_already_ns.is_empty()
+            || !right_sort_types.is_empty()
+        {
             let r_qualifier: Option<String> = jc.alias.clone().or_else(|| {
                 jc.table_raw_name
                     .as_deref()
@@ -42797,7 +44007,14 @@ fn execute_select_leaf_inner(
                             .then_some(rn)
                     })
             });
-            ctx.bind_subscript_types_map(&right_subscript_types, r_qualifier.as_deref());
+            if !right_subscript_types.is_empty() {
+                ctx.bind_subscript_types_map(&right_subscript_types, r_qualifier.as_deref());
+            }
+            ctx.comparison_sources.bind_col_classes_map_with_ns(
+                &right_subscript_types,
+                &right_already_ns,
+                r_qualifier.as_deref().unwrap_or(""),
+            );
             ctx.bind_wide_sort_types_map(&right_sort_types, r_qualifier.as_deref());
         }
         let r_cols = r_res.columns;
@@ -44504,18 +45721,58 @@ fn compare_number_text(
     number: &JsonValue,
     text: &str,
     is_ts_col: bool,
+    num_already_ns: bool,
 ) -> Option<Ordering> {
     if (is_ts_col || looks_like_iso_datetime(text))
         && let Some(ns) = crate::model::span::parse_timestamp_str_to_ns(text)
     {
+        // Scale epoch literals by exact integer arithmetic (`cmp_epoch_json_with_ns`) to match
+        // pushed-down scans, `CompiledPredOp`, vectorized attribute predicates, CTEs, subqueries,
+        // and DML. When `num_already_ns` is true (e.g. `CAST(... AS DateTime/DateTime64)`), the
+        // numeric operand is already in Unix nanoseconds and compares raw against `ns` without
+        // tier-scaling so pre-1970-04-26 instants (< 10^16 ns) are never rescaled. Below
+        // `LEVEL_EPOCH_DATETIME_COMPARE` (apply level 2), the generic evaluator keeps declared
+        // temporal columns inactive (using the column-name heuristic only) and unscaled
+        // comparisons (while `push_ct_cmp_pred` keeps its earlier pushed-down storage scaling) so
+        // mixed-version clusters select identical rows.
+        if !num_already_ns
+            && crate::cluster::apply_level::epoch_datetime_compare_active()
+            && let Some(ord) = crate::model::span::cmp_epoch_json_with_ns(number, ns)
+        {
+            return Some(ord);
+        }
         return match number {
             JsonValue::Int(i) => Some((*i as i128).cmp(&(ns as i128))),
             // Comparing through `ns as f64` rounds adjacent nanoseconds at
             // modern epoch values. Convert the parsed timestamp to an exact
-            // Int64 and use the shared Int/Float ordering instead.
+            // Int64 when it fits; at apply level 2+, compare floats against
+            // `u64` above `i64::MAX` directly (preserving `cmp_json_total` for
+            // non-finite floats). Below level 2, keep the baseline `i64::try_from`
+            // fallback unchanged.
+            JsonValue::Float(f) if crate::cluster::apply_level::epoch_datetime_compare_active() => {
+                match i64::try_from(ns) {
+                    Ok(n) => Some(crate::query::spill::cmp_json_total(number, &JsonValue::Int(n))),
+                    Err(_) if f.is_finite() => Some(cmp_finite_f64_with_u64_above_i64_max(*f, ns)),
+                    Err(_) => Some(crate::query::spill::cmp_json_total(
+                        number,
+                        &JsonValue::Int(i64::MAX),
+                    )),
+                }
+            }
             JsonValue::Float(_) => i64::try_from(ns)
                 .ok()
                 .map(|n| crate::query::spill::cmp_json_total(number, &JsonValue::Int(n))),
+            _ => None,
+        };
+    }
+    if crate::cluster::apply_level::epoch_datetime_compare_active()
+        && let Some(u) = parse_overflow_unix_ns_str(text)
+    {
+        return match number {
+            JsonValue::Int(i) => Some((*i as i128).cmp(&(u as i128))),
+            JsonValue::Float(f) if f.is_finite() => {
+                Some(cmp_finite_f64_with_u64_above_i64_max(*f, u))
+            }
             _ => None,
         };
     }
@@ -44564,22 +45821,211 @@ fn dynamic_operand(expr: &Expr, sources: &ComparisonSources) -> bool {
 /// SQL predicates are fallible. Do not change the total ordering used for
 /// sorting, grouping, or min/max: mixed string/number coercion isn't transitive.
 #[inline]
+fn epoch_json_to_order_i128(v: &JsonValue) -> Option<i128> {
+    epoch_json_to_order_i128_with_scale(v, false)
+}
+
+/// Parses a 19-digit unsigned decimal nanosecond string in `(i64::MAX, 10^19)` (years 2262–2286),
+/// as emitted by `CAST(... AS DateTime/DateTime64)` at apply level 2+ for year 2262–2286 epoch
+/// inputs (`[9223372037, 1e10)` s, `[9223372036855, 1e13)` ms, `[9223372036854776, 1e16)` µs) so
+/// materialized CTE, subquery, `IN`, `ORDER BY`, `ASOF JOIN`, and coordinator rows preserve exact
+/// `u64` nanoseconds without truncating or saturating `JsonValue::Int(i64)`.
+#[inline]
+fn parse_overflow_unix_ns_str(s: &str) -> Option<u64> {
+    s.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&u| u > i64::MAX as u64 && u < 10_000_000_000_000_000_000)
+}
+
+#[inline]
+fn cmp_finite_f64_with_u64_above_i64_max(f: f64, u: u64) -> Ordering {
+    if f < (i64::MAX as f64) {
+        Ordering::Less
+    } else if f >= (u64::MAX as f64) {
+        Ordering::Greater
+    } else {
+        // Every finite f64 in [2^63, 2^64) is an exact integer.
+        (f as u64).cmp(&u)
+    }
+}
+
+#[inline]
+fn epoch_json_to_order_i128_with_scale(v: &JsonValue, already_ns: bool) -> Option<i128> {
+    if already_ns {
+        return match v {
+            JsonValue::Int(i) => Some(i128::from(*i)),
+            JsonValue::Float(f) if f.is_finite() => Some(*f as i128),
+            _ => None,
+        };
+    }
+    match v {
+        JsonValue::Int(i) => Some(
+            crate::model::span::epoch_i64_to_ns(*i)
+                .map(i128::from)
+                .unwrap_or(i128::from(*i)),
+        ),
+        JsonValue::Float(f) => crate::model::span::epoch_f64_to_ns(*f).map(i128::from),
+        _ => None,
+    }
+}
+
+#[inline]
+fn compare_number_text_unscaled(
+    number: &JsonValue,
+    text: &str,
+    is_ts_col: bool,
+) -> Option<Ordering> {
+    if (is_ts_col || looks_like_iso_datetime(text))
+        && let Some(ns) = crate::model::span::parse_timestamp_str_to_ns(text)
+    {
+        return match number {
+            JsonValue::Int(i) => Some((*i as i128).cmp(&(ns as i128))),
+            JsonValue::Float(_) => i64::try_from(ns)
+                .ok()
+                .map(|n| crate::query::spill::cmp_json_total(number, &JsonValue::Int(n))),
+            _ => None,
+        };
+    }
+    let parsed = Literal::parse_numeric(text)?;
+    Some(crate::query::spill::cmp_json_total(number, &ast_literal_to_json(&parsed)))
+}
+
+#[inline]
+fn temporal_sort_key_i128_with_scale(
+    v: &JsonValue,
+    is_ts_col: bool,
+    already_ns: bool,
+) -> Option<i128> {
+    match v {
+        JsonValue::Int(_) | JsonValue::Float(_) => epoch_json_to_order_i128_with_scale(v, already_ns),
+        JsonValue::String(s)
+            if is_ts_col
+                || looks_like_iso_datetime(s)
+                || (already_ns
+                    && crate::cluster::apply_level::epoch_datetime_compare_active()
+                    && parse_overflow_unix_ns_str(s).is_some()) =>
+        {
+            crate::model::span::parse_timestamp_str_to_ns(s).map(i128::from)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
 pub(crate) fn compare_predicate_values(
     lv: &JsonValue,
     rv: &JsonValue,
     is_ts_col: bool,
     equality: Option<(&Expr, &Expr, &ComparisonSources)>,
 ) -> Option<Ordering> {
-    let (number, text, reverse) = match (lv, rv) {
-        (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::String(s)) => (lv, s, false),
-        (JsonValue::String(s), JsonValue::Int(_) | JsonValue::Float(_)) => (rv, s, true),
+    compare_predicate_values_with_scales(
+        lv,
+        rv,
+        is_ts_col,
+        OperandScale::Plain,
+        OperandScale::Plain,
+        equality,
+    )
+}
+
+#[inline]
+pub(crate) fn compare_predicate_values_with_ns_flags(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    is_ts_col: bool,
+    lhs_already_ns: bool,
+    rhs_already_ns: bool,
+    equality: Option<(&Expr, &Expr, &ComparisonSources)>,
+) -> Option<Ordering> {
+    compare_predicate_values_with_scales(
+        lv,
+        rv,
+        is_ts_col,
+        if lhs_already_ns {
+            OperandScale::AlreadyUnixNs
+        } else {
+            OperandScale::Plain
+        },
+        if rhs_already_ns {
+            OperandScale::AlreadyUnixNs
+        } else {
+            OperandScale::Plain
+        },
+        equality,
+    )
+}
+
+#[inline]
+fn compare_predicate_values_with_scales(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    name_ts_col: bool,
+    lhs_scale: OperandScale,
+    rhs_scale: OperandScale,
+    equality: Option<(&Expr, &Expr, &ComparisonSources)>,
+) -> Option<Ordering> {
+    let any_declared_ts =
+        lhs_scale == OperandScale::DeclaredTemporal || rhs_scale == OperandScale::DeclaredTemporal;
+    let active_declared_ts =
+        any_declared_ts && crate::cluster::apply_level::epoch_datetime_compare_active();
+    let is_ts_col = name_ts_col || active_declared_ts;
+    let (number, text, num_already_ns, reverse) = match (lv, rv) {
+        (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::String(s)) => {
+            (lv, s, lhs_scale == OperandScale::AlreadyUnixNs, false)
+        }
+        (JsonValue::String(s), JsonValue::Int(_) | JsonValue::Float(_)) => {
+            (rv, s, rhs_scale == OperandScale::AlreadyUnixNs, true)
+        }
+        // For declared temporal columns at apply level 2+, compare integer/float-stored cells on
+        // the same nanosecond axis used by pushed-down custom-table scans. Plain numeric columns
+        // (even if named `timestamp`, `created_at`, `version_ns`, etc.) never enter this arm.
+        // Operands with `OperandScale::AlreadyUnixNs` (e.g. `CAST(... AS DateTime/DateTime64)`)
+        // are already Unix nanoseconds and are taken raw without tier-scaling.
+        (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::Int(_) | JsonValue::Float(_))
+            if active_declared_ts =>
+        {
+            if let (Some(a), Some(b)) = (
+                epoch_json_to_order_i128_with_scale(lv, lhs_scale == OperandScale::AlreadyUnixNs),
+                epoch_json_to_order_i128_with_scale(rv, rhs_scale == OperandScale::AlreadyUnixNs),
+            ) {
+                return Some(a.cmp(&b));
+            }
+            return Some(crate::query::spill::cmp_json_total(lv, rv));
+        }
         // Compare the represented numbers without rounding an Int64 to f64.
         (JsonValue::Int(_), JsonValue::Float(_)) | (JsonValue::Float(_), JsonValue::Int(_)) => {
             return Some(crate::query::spill::cmp_json_total(lv, rv));
         }
-        _ => return Some(compare_json_with_ts(lv, rv, is_ts_col)),
+        (JsonValue::String(sa), JsonValue::String(sb)) => {
+            if active_declared_ts
+                || ((lhs_scale == OperandScale::AlreadyUnixNs
+                    || rhs_scale == OperandScale::AlreadyUnixNs)
+                    && crate::cluster::apply_level::epoch_datetime_compare_active()
+                    && (parse_overflow_unix_ns_str(sa).is_some()
+                        || parse_overflow_unix_ns_str(sb).is_some()))
+            {
+                if let (Some(na), Some(nb)) = (
+                    crate::model::span::parse_timestamp_str_to_ns(sa),
+                    crate::model::span::parse_timestamp_str_to_ns(sb),
+                ) {
+                    return Some(na.cmp(&nb));
+                }
+            } else if name_ts_col
+                && looks_like_iso_datetime(sa)
+                && looks_like_iso_datetime(sb)
+                && let (Some(na), Some(nb)) = (
+                    crate::model::span::parse_timestamp_str_to_ns(sa),
+                    crate::model::span::parse_timestamp_str_to_ns(sb),
+                )
+            {
+                return Some(na.cmp(&nb));
+            }
+            return Some(compare_json_total(lv, rv));
+        }
+        _ => return Some(compare_json_total(lv, rv)),
     };
-    let ord = compare_number_text(number, text, is_ts_col).or_else(|| {
+    let ord = compare_number_text(number, text, is_ts_col, num_already_ns).or_else(|| {
         // Only equality may use the type distinction (number != label).
         // Range predicates never supply operands here and still fail on bad text.
         let (left, right, sources) = equality?;
@@ -44611,10 +46057,13 @@ fn is_json_nan(v: &JsonValue) -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn compare_sql_pred(
     lv: &JsonValue,
     rv: &JsonValue,
-    is_ts_col: bool,
+    name_ts_col: bool,
+    lhs_scale: OperandScale,
+    rhs_scale: OperandScale,
     equality: Option<(&Expr, &Expr)>,
     ctx: &EvalContext,
 ) -> Option<SqlPredCmp> {
@@ -44622,7 +46071,14 @@ fn compare_sql_pred(
         return None;
     }
     let equality = equality.map(|(l, r)| (l, r, &ctx.comparison_sources));
-    let ord = compare_predicate_values(lv, rv, is_ts_col, equality);
+    let ord = compare_predicate_values_with_scales(
+        lv,
+        rv,
+        name_ts_col,
+        lhs_scale,
+        rhs_scale,
+        equality,
+    );
     if ord.is_none() {
         ctx.record_eval_error(invalid_numeric_comparison());
         return None;
@@ -44636,14 +46092,17 @@ fn compare_sql_pred(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn compare_sql(
     lv: &JsonValue,
     rv: &JsonValue,
-    is_ts_col: bool,
+    name_ts_col: bool,
+    lhs_scale: OperandScale,
+    rhs_scale: OperandScale,
     equality: Option<(&Expr, &Expr)>,
     ctx: &EvalContext,
 ) -> Option<Ordering> {
-    match compare_sql_pred(lv, rv, is_ts_col, equality, ctx) {
+    match compare_sql_pred(lv, rv, name_ts_col, lhs_scale, rhs_scale, equality, ctx) {
         Some(SqlPredCmp::Ordered(ord)) => Some(ord),
         _ => None,
     }
@@ -44651,18 +46110,62 @@ fn compare_sql(
 
 #[inline]
 fn compare_json_with_ts(lv: &JsonValue, rv: &JsonValue, is_ts_col: bool) -> Ordering {
+    compare_json_with_ts_declared(lv, rv, is_ts_col, false)
+}
+
+#[inline]
+fn compare_json_with_ts_declared(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    is_ts_col: bool,
+    declared_ts_col: bool,
+) -> Ordering {
+    compare_json_with_ts_scales(lv, rv, is_ts_col, declared_ts_col, false, false)
+}
+
+#[inline]
+fn compare_json_with_ts_scales(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    is_ts_col: bool,
+    declared_ts_col: bool,
+    lhs_already_ns: bool,
+    rhs_already_ns: bool,
+) -> Ordering {
+    // At apply level 2+, when `declared_ts_col` is true (e.g. ASOF JOIN involving a declared
+    // temporal column), project every numeric and ISO-string instant onto one canonical `i128`
+    // nanosecond axis so mixed Int/Float/String buckets form a strict weak ordering (transitive
+    // and antisymmetric). Operands with `already_ns = true` (e.g. `CAST(... AS DateTime/DateTime64)`)
+    // are already Unix nanoseconds and are taken raw without tier-scaling. Plain numeric columns
+    // (Int64/Float64, even when named `timestamp`/`ts`) never enter this branch and compare raw
+    // through `compare_json_total`.
+    if declared_ts_col && crate::cluster::apply_level::epoch_datetime_compare_active() {
+        return match (
+            temporal_sort_key_i128_with_scale(lv, true, lhs_already_ns),
+            temporal_sort_key_i128_with_scale(rv, true, rhs_already_ns),
+        ) {
+            (Some(na), Some(nb)) => na.cmp(&nb),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => compare_json_total(lv, rv),
+        };
+    }
+    // Below level 2, for non-declared ASOF keys (including plain Int64/Float64 and
+    // DateTime-cast keys), or for `ORDER BY` (`is_ts_col = false`), keep the unscaled
+    // single-axis comparison so Int-vs-Int and Float-vs-Float compare raw through
+    // `compare_json_total` and Int-vs-ISO-string compares raw nanoseconds without tier-scaling.
     match (lv, rv) {
         (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::String(s))
             if is_ts_col || looks_like_iso_datetime(s) =>
         {
-            if let Some(ord) = compare_number_text(lv, s, is_ts_col) {
+            if let Some(ord) = compare_number_text_unscaled(lv, s, is_ts_col) {
                 return ord;
             }
         }
         (JsonValue::String(s), JsonValue::Int(_) | JsonValue::Float(_))
             if is_ts_col || looks_like_iso_datetime(s) =>
         {
-            if let Some(ord) = compare_number_text(rv, s, is_ts_col) {
+            if let Some(ord) = compare_number_text_unscaled(rv, s, is_ts_col) {
                 return ord.reverse();
             }
         }
@@ -44726,15 +46229,6 @@ fn in_subquery_matches(
     if set.contains(&key) {
         return true;
     }
-    if !(set.len() > MAX_SUBST_IN_LIST || extras_force_numeric(ctx)) {
-        return false;
-    }
-    let use_numeric_index = ctx.extras.as_ref().is_some_and(|extras| {
-        extras.force_numeric_in_index || dynamic_operand(lhs, &ctx.comparison_sources)
-    });
-    if !use_numeric_index {
-        return false;
-    }
     let Some(index) = ctx
         .extras
         .as_ref()
@@ -44742,17 +46236,83 @@ fn in_subquery_matches(
     else {
         return false;
     };
+    if !index.keep_in_subquery {
+        if !(set.len() > MAX_SUBST_IN_LIST || extras_force_numeric(ctx)) {
+            return false;
+        }
+        let use_numeric_index = ctx.extras.as_ref().is_some_and(|extras| {
+            extras.force_numeric_in_index || dynamic_operand(lhs, &ctx.comparison_sources)
+        });
+        if !use_numeric_index {
+            return false;
+        }
+    }
+    let scale_epoch = crate::cluster::apply_level::epoch_datetime_compare_active();
+    let lhs_scale = ctx.comparison_sources.operand_scale(lhs);
+    let lhs_already_ns = lhs_scale == OperandScale::AlreadyUnixNs;
+    let compare_numeric_ts = lhs_scale == OperandScale::DeclaredTemporal
+        || (lhs_already_ns && index.rhs_scale == OperandScale::DeclaredTemporal);
     match value {
-        // Numeric LHS compares numerically against both text-parsed and native numeric subquery values.
+        // Numeric LHS compares numerically against both text-parsed and native numeric subquery values,
+        // and aligns against ISO datetime strings (and declared temporal subquery values when the
+        // LHS is temporal or already Unix ns) without double-scaling `AlreadyUnixNs` operands.
         JsonValue::Int(_) | JsonValue::Float(_) => {
-            index.from_text.contains(&key) || index.from_num.contains(&key)
+            index.from_text.contains(&key)
+                || index.from_num.contains(&key)
+                || (scale_epoch
+                    && (!index.from_text_ts.is_empty()
+                        || (compare_numeric_ts && !index.from_num_ts.is_empty()))
+                    && numeric_json_to_u64_ns(value, lhs_already_ns).is_some_and(|ns| {
+                        index.from_text_ts.contains(&ns)
+                            || (compare_numeric_ts && index.from_num_ts.contains(&ns))
+                    }))
         }
         // String LHS compares numerically ONLY against native numeric subquery values;
         // string-vs-string stays exact text (already checked via `set.contains(&key)`).
         JsonValue::String(s) => {
-            !index.from_num.is_empty()
-                && parse_comparison_number(s)
-                    .is_some_and(|v| index.from_num.contains(&to_group_key(&v)))
+            let parsed_num = if !index.from_num.is_empty() {
+                parse_comparison_number(s)
+            } else {
+                None
+            };
+            if parsed_num
+                .as_ref()
+                .is_some_and(|v| index.from_num.contains(&to_group_key(v)))
+            {
+                return true;
+            }
+            let ts_candidate = scale_epoch
+                && (expr_is_timestamp_col(lhs)
+                    || lhs_scale == OperandScale::DeclaredTemporal
+                    || looks_like_iso_datetime(s)
+                    || (lhs_already_ns && parse_overflow_unix_ns_str(s).is_some()));
+            let parsed_ts = if ts_candidate {
+                crate::model::span::parse_timestamp_str_to_ns(s)
+            } else {
+                None
+            };
+            if let Some(ns) = parsed_ts {
+                if !index.from_num_ts.is_empty() && index.from_num_ts.contains(&ns) {
+                    return true;
+                }
+                if (lhs_scale == OperandScale::DeclaredTemporal
+                    || index.rhs_scale == OperandScale::DeclaredTemporal
+                    || (lhs_already_ns && parse_overflow_unix_ns_str(s).is_some()))
+                    && index.from_text_ts.contains(&ns)
+                {
+                    return true;
+                }
+            }
+            if index.keep_in_subquery
+                && !extras_force_numeric(ctx)
+                && !dynamic_operand(lhs, &ctx.comparison_sources)
+                && !index.from_num.is_empty()
+                && parsed_num.is_none()
+                && parsed_ts.is_none()
+            {
+                ctx.record_eval_error(invalid_numeric_comparison());
+            }
+            false
         }
         _ => false,
     }
@@ -44820,7 +46380,17 @@ fn sql_eq_3vl(
     }
     let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
         && (expr_is_timestamp_col(lhs_expr) || expr_is_timestamp_col(rhs_expr));
-    match compare_sql_pred(lv, rv, is_ts, Some((lhs_expr, rhs_expr)), ctx)? {
+    let lhs_scale = ctx.comparison_sources.operand_scale(lhs_expr);
+    let rhs_scale = ctx.comparison_sources.operand_scale(rhs_expr);
+    match compare_sql_pred(
+        lv,
+        rv,
+        is_ts,
+        lhs_scale,
+        rhs_scale,
+        Some((lhs_expr, rhs_expr)),
+        ctx,
+    )? {
         SqlPredCmp::Unordered => Some(false),
         SqlPredCmp::Ordered(ord) => Some(ord == Ordering::Equal),
     }
@@ -45090,6 +46660,12 @@ fn eval_literal_list(
         return JsonValue::Null;
     }
     let is_tid = ctx.normalize_otel_trace_id && expr_is_trace_id_col(lhs);
+    let lhs_scale = ctx.comparison_sources.operand_scale(lhs);
+    let lhs_already_ns = lhs_scale == OperandScale::AlreadyUnixNs;
+    let level2 = crate::cluster::apply_level::epoch_datetime_compare_active();
+    let active_declared_ts = lhs_scale == OperandScale::DeclaredTemporal && level2;
+    let is_ts = expr_is_timestamp_col(lhs) || active_declared_ts;
+    let rhs_lit_expr = Expr::Literal(Literal::Null);
     let mut has_null = false;
     for item in list {
         let hit = match (value, item) {
@@ -45097,10 +46673,24 @@ fn eval_literal_list(
                 has_null = true;
                 continue;
             }
-            (JsonValue::Int(a), Literal::Int(b)) => a == b,
-            (JsonValue::String(a), Literal::Str(b)) if !is_tid => a == b,
+            (JsonValue::Int(a), Literal::Int(b)) => {
+                a == b
+                    || (active_declared_ts
+                        && epoch_json_to_order_i128(value)
+                            == epoch_json_to_order_i128(&JsonValue::Int(*b)))
+            }
+            (JsonValue::String(a), Literal::Str(b)) if !is_tid => {
+                a == b
+                    || ((active_declared_ts
+                        || (lhs_already_ns
+                            && level2
+                            && parse_overflow_unix_ns_str(a).is_some()))
+                        && crate::model::span::parse_timestamp_str_to_ns(a).is_some_and(|na| {
+                            crate::model::span::parse_timestamp_str_to_ns(b) == Some(na)
+                        }))
+            }
             (JsonValue::Int(_) | JsonValue::Float(_), Literal::Str(s)) => {
-                let Some(ord) = compare_number_text(value, s, expr_is_timestamp_col(lhs)) else {
+                let Some(ord) = compare_number_text(value, s, is_ts, lhs_already_ns) else {
                     if dynamic_operand(lhs, &ctx.comparison_sources) {
                         continue;
                     }
@@ -45114,13 +46704,13 @@ fn eval_literal_list(
             (JsonValue::String(s), Literal::Int(_) | Literal::Float(_))
                 if dynamic_operand(lhs, &ctx.comparison_sources) =>
             {
-                compare_number_text(&ast_literal_to_json(item), s, expr_is_timestamp_col(lhs))
+                compare_number_text(&ast_literal_to_json(item), s, is_ts, false)
                     .is_some_and(|ord| ord == Ordering::Equal)
             }
             (JsonValue::String(_), Literal::Str(_)) => {
                 trace_id_json_eq(value, &ast_literal_to_json(item))
             }
-            _ => val_eq_sql(value, &ast_literal_to_json(item), lhs, lhs, ctx),
+            _ => val_eq_sql(value, &ast_literal_to_json(item), lhs, &rhs_lit_expr, ctx),
         };
         if hit {
             return JsonValue::Bool(!negated);
@@ -45153,21 +46743,29 @@ pub(crate) fn outside_attribute_range(
     attribute && value.as_str().is_none_or(|s| parse_comparison_number(s).is_none())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_between(
     value: &JsonValue,
     low: &JsonValue,
     high: &JsonValue,
-    is_ts: bool,
+    name_ts: bool,
+    val_scale: OperandScale,
+    lo_scale: OperandScale,
+    hi_scale: OperandScale,
     negated: bool,
     ctx: &EvalContext,
 ) -> JsonValue {
-    let ge = compare_sql_pred(value, low, is_ts, None, ctx).map(|cmp| match cmp {
-        SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
-        SqlPredCmp::Unordered => false,
+    let ge = compare_sql_pred(value, low, name_ts, val_scale, lo_scale, None, ctx).map(|cmp| {
+        match cmp {
+            SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
+            SqlPredCmp::Unordered => false,
+        }
     });
-    let le = compare_sql_pred(value, high, is_ts, None, ctx).map(|cmp| match cmp {
-        SqlPredCmp::Ordered(ord) => ord != Ordering::Greater,
-        SqlPredCmp::Unordered => false,
+    let le = compare_sql_pred(value, high, name_ts, val_scale, hi_scale, None, ctx).map(|cmp| {
+        match cmp {
+            SqlPredCmp::Ordered(ord) => ord != Ordering::Greater,
+            SqlPredCmp::Unordered => false,
+        }
     });
     match (ge, le) {
         (Some(false), _) | (_, Some(false)) => JsonValue::Bool(negated),
@@ -45645,11 +47243,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 {
                     return JsonValue::Null;
                 }
-                let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
+                let name_ts = (matches!(lv, JsonValue::String(_))
+                    || matches!(rv, JsonValue::String(_)))
                     && (expr_is_timestamp_col(left) || expr_is_timestamp_col(right));
+                let lhs_scale = ctx.comparison_sources.operand_scale(left);
+                let rhs_scale = ctx.comparison_sources.operand_scale(right);
                 let equality = matches!(op, BinOp::Eq | BinOp::Neq)
                     .then_some((left.as_ref(), right.as_ref()));
-                let Some(cmp) = compare_sql_pred(&lv, &rv, is_ts, equality, ctx) else {
+                let Some(cmp) =
+                    compare_sql_pred(&lv, &rv, name_ts, lhs_scale, rhs_scale, equality, ctx)
+                else {
                     return JsonValue::Null;
                 };
                 let b = match cmp {
@@ -45679,7 +47282,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             let lo = eval_expr(low, row, ctx);
             let hi = eval_expr(high, row, ctx);
-            eval_between(&v, &lo, &hi, expr_is_timestamp_col(expr), *negated, ctx)
+            eval_between(
+                &v,
+                &lo,
+                &hi,
+                expr_is_timestamp_col(expr),
+                ctx.comparison_sources.operand_scale(expr),
+                ctx.comparison_sources.operand_scale(low),
+                ctx.comparison_sources.operand_scale(high),
+                *negated,
+                ctx,
+            )
         }
         Expr::Case {
             operand,
@@ -45715,7 +47328,10 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         },
         Expr::Cast { expr, target_type } => {
             let v = eval_expr(expr, row, ctx);
-            match eval_cast_value(v, target_type) {
+            let preserve_raw_ns = crate::cluster::apply_level::epoch_datetime_compare_active()
+                && is_datetime_cast_target(target_type)
+                && ctx.comparison_sources.already_unix_ns_expr(expr);
+            match eval_cast_value_with_preserve(v, target_type, preserve_raw_ns) {
                 Ok(out) => out,
                 Err(err) => {
                     ctx.record_eval_error(err);
@@ -47741,7 +49357,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 .first()
                 .map(|a| eval_time_literal(lit, eval_expr(a, row, ctx)))
                 .unwrap_or(JsonValue::Null),
-            "__CORR_SCALAR_LOOKUP" => {
+            "__CORR_SCALAR_LOOKUP" | "__CORR_SCALAR_LOOKUP_NS" => {
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }
@@ -48053,7 +49669,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     JsonValue::Null => None,
                     JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
                     JsonValue::Float(f) if f.is_finite() => {
-                        if f.abs() < 1e11 {
+                        if crate::cluster::apply_level::epoch_datetime_compare_active() {
+                            if f.abs() < 1e10 {
+                                Some((*f * 1e9) as i64)
+                            } else if f.abs() < 1e13 {
+                                Some((*f * 1e6) as i64)
+                            } else if f.abs() < 1e16 {
+                                Some((*f * 1e3) as i64)
+                            } else {
+                                Some(*f as i64)
+                            }
+                        } else if f.abs() < 1e11 {
                             Some((*f * 1e9) as i64)
                         } else {
                             Some(*f as i64)
@@ -52121,6 +53747,16 @@ pub fn sql_function_kind(name: &str, window: bool) -> Option<&'static str> {
 
 /// Shared SQL `CAST(expr AS T)` / `expr::T` evaluator backed by `CustomColType::parse_ch_type`.
 pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonValue> {
+    eval_cast_value_with_preserve(v, target_type, false)
+}
+
+/// Like [`eval_cast_value`], with `preserve_raw_ns` set when the caller knows the operand is
+/// already Unix nanoseconds (avoiding double-scaling pre-1970-04-26 instants on nested casts).
+pub(crate) fn eval_cast_value_with_preserve(
+    v: JsonValue,
+    target_type: &str,
+    preserve_raw_ns: bool,
+) -> Result<JsonValue> {
     let parsed = CustomColType::parse_ch_type(target_type).map_err(|_| {
         DbError::QueryExec(format!("unsupported CAST target type '{target_type}'"))
     })?;
@@ -52203,9 +53839,57 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
         }
         CustomColType::DateTime(_)
         | CustomColType::DateTime64(_)
-        | CustomColType::DateTime64Tz(_, _) => value_to_unix_ns(&v)
-            .map(JsonValue::Int)
-            .unwrap_or(JsonValue::Null),
+        | CustomColType::DateTime64Tz(_, _) => {
+            let level2 = crate::cluster::apply_level::epoch_datetime_compare_active();
+            if level2 {
+                let u64_to_json = |u: u64| -> JsonValue {
+                    match i64::try_from(u) {
+                        Ok(n) => JsonValue::Int(n),
+                        Err(_) => JsonValue::String(u.to_string()),
+                    }
+                };
+                if preserve_raw_ns {
+                    if let JsonValue::String(ref s) = v
+                        && let Some(u) = parse_overflow_unix_ns_str(s)
+                    {
+                        JsonValue::String(u.to_string())
+                    } else {
+                        value_to_unix_ns(&v).map(JsonValue::Int).unwrap_or(JsonValue::Null)
+                    }
+                } else {
+                    match &v {
+                        JsonValue::Int(i) => match crate::model::span::epoch_i64_to_ns(*i) {
+                            Some(u) => u64_to_json(u),
+                            None => JsonValue::Int(*i),
+                        },
+                        JsonValue::Float(f) if f.is_finite() => {
+                            match crate::model::span::epoch_f64_to_ns(*f) {
+                                Some(u) if u < 10_000_000_000_000_000_000 => u64_to_json(u),
+                                _ => JsonValue::Int(*f as i64),
+                            }
+                        }
+                        JsonValue::String(s) => {
+                            let t = s.trim();
+                            if let Ok(i) = t.parse::<i64>() {
+                                match crate::model::span::epoch_i64_to_ns(i) {
+                                    Some(u) => u64_to_json(u),
+                                    None => JsonValue::Int(i),
+                                }
+                            } else if let Some(u) = parse_overflow_unix_ns_str(t) {
+                                JsonValue::String(u.to_string())
+                            } else {
+                                value_to_unix_ns(&v)
+                                    .map(JsonValue::Int)
+                                    .unwrap_or(JsonValue::Null)
+                            }
+                        }
+                        _ => value_to_unix_ns(&v).map(JsonValue::Int).unwrap_or(JsonValue::Null),
+                    }
+                }
+            } else {
+                value_to_unix_ns(&v).map(JsonValue::Int).unwrap_or(JsonValue::Null)
+            }
+        }
         CustomColType::Int8
         | CustomColType::Int16
         | CustomColType::Int32
@@ -53179,6 +54863,11 @@ fn value_to_unix_ns(v: &JsonValue) -> Option<i64> {
             if let Ok(i) = t.parse::<i64>() {
                 return Some(i);
             }
+            if crate::cluster::apply_level::epoch_datetime_compare_active()
+                && parse_overflow_unix_ns_str(t).is_some()
+            {
+                return Some(i64::MAX);
+            }
             // ISO-8601 date / datetime parser: YYYY-MM-DD([T ]HH:MM:SS(.frac)?)?(Z|+-HH:MM)?
             if t.len() < 10 || !t.is_ascii() {
                 return None;
@@ -53471,7 +55160,9 @@ fn norm_f64(v: f64) -> f64 {
 
 #[inline]
 fn val_eq_sql(a: &JsonValue, b: &JsonValue, lhs: &Expr, rhs: &Expr, ctx: &EvalContext) -> bool {
-    compare_sql(a, b, false, Some((lhs, rhs)), ctx) == Some(Ordering::Equal)
+    let lhs_scale = ctx.comparison_sources.operand_scale(lhs);
+    let rhs_scale = ctx.comparison_sources.operand_scale(rhs);
+    compare_sql(a, b, false, lhs_scale, rhs_scale, Some((lhs, rhs)), ctx) == Some(Ordering::Equal)
 }
 
 #[inline]
@@ -54071,6 +55762,7 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
     if matches!(v, JsonValue::Null) {
         return None;
     }
+    let level2 = crate::cluster::apply_level::epoch_datetime_compare_active();
     let is_raw_ns_col = match expr {
         Expr::Column(c) => {
             let base = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
@@ -54078,6 +55770,7 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
                 .as_deref()
                 .and_then(|e| e.raw_ns_columns.as_deref())
                 .is_some_and(|set| set.contains(&base))
+                || (level2 && ctx.comparison_sources.raw_ns_temporal(c))
         }
         _ => false,
     };
@@ -54086,6 +55779,19 @@ fn eval_expr_to_unix_ns(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> Option<
             JsonValue::Int(i) => Some(*i),
             JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
             _ => value_to_unix_ns(&v),
+        }
+    } else if level2 && ctx.comparison_sources.temporal_expr(expr) {
+        match &v {
+            JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
+            JsonValue::Float(f) if f.is_finite() => Some(normalize_epoch_to_ns(*f as i64)),
+            JsonValue::String(s) => {
+                let t = s.trim();
+                if let Ok(i) = t.parse::<i64>() {
+                    return Some(normalize_epoch_to_ns(i));
+                }
+                value_to_unix_ns(&v)
+            }
+            _ => None,
         }
     } else {
         value_to_unix_ns_auto(&v)
@@ -56987,7 +58693,7 @@ fn infer_select_sort_types(
                 if let Some((lc, ls)) = local_cte_types.get(&low) {
                     tbl_col = lc.clone();
                     tbl_sort = ls.clone();
-                } else if let Some((cols, _, ct, st)) = ctes.get(&low) {
+                } else if let Some((cols, _, ct, _, st)) = ctes.get(&low) {
                     orig_cols = cols.clone();
                     tbl_col = ct.clone();
                     tbl_sort = st.clone();
@@ -58045,6 +59751,36 @@ fn execute_aggregation(
         Ok(sort_env)
     };
 
+    let having_ctx_owned;
+    let having_ctx: &EvalContext = if stmt.having.is_some() {
+        let mut alias_ns = HashSet::new();
+        for p in &stmt.projections {
+            if let SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } = p
+                && ctx.comparison_sources.already_unix_ns_expr(expr)
+            {
+                let al_low = alias.to_ascii_lowercase();
+                if !ctx.comparison_sources.temporal(&al_low) {
+                    alias_ns.insert(al_low);
+                }
+            }
+        }
+        if alias_ns.is_empty() {
+            ctx
+        } else {
+            let mut cloned = ctx.clone();
+            cloned
+                .comparison_sources
+                .bind_already_unix_ns_set("", alias_ns);
+            having_ctx_owned = cloned;
+            &having_ctx_owned
+        }
+    } else {
+        ctx
+    };
+
     let ncols = columns.len();
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
     for (gi, (_key, group_rows)) in groups.into_iter().enumerate() {
@@ -58084,7 +59820,7 @@ fn execute_aggregation(
             }
         }
         if let Some(hav) = &stmt.having {
-            let hv = eval_agg_expr(hav, &group_rows, &out, ctx, qctx)?;
+            let hv = eval_agg_expr(hav, &group_rows, &out, having_ctx, qctx)?;
             if !json_truthy(&hv) {
                 continue;
             }
@@ -58168,7 +59904,7 @@ fn execute_aggregation(
                 }
                 let rollup_passes_having = match &stmt.having {
                     Some(hav) => {
-                        let hv = eval_agg_expr(hav, &sub_rows, &sub_row, ctx, qctx)?;
+                        let hv = eval_agg_expr(hav, &sub_rows, &sub_row, having_ctx, qctx)?;
                         json_truthy(&hv)
                     }
                     None => true,
@@ -59381,8 +61117,11 @@ fn eval_agg_expr(
                         let eq = trace_id_json_eq(&lv, &rv);
                         return Ok(JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq }));
                     }
-                    let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
+                    let name_ts = (matches!(lv, JsonValue::String(_))
+                        || matches!(rv, JsonValue::String(_)))
                         && (expr_is_timestamp_col(left) || expr_is_timestamp_col(right));
+                    let lhs_scale = ctx.comparison_sources.operand_scale(left);
+                    let rhs_scale = ctx.comparison_sources.operand_scale(right);
                     let equality = matches!(op, BinOp::Eq | BinOp::Neq)
                         .then_some((left.as_ref(), right.as_ref()));
                     if equality.is_none()
@@ -59391,7 +61130,9 @@ fn eval_agg_expr(
                     {
                         return Ok(JsonValue::Null);
                     }
-                    let Some(cmp) = compare_sql_pred(&lv, &rv, is_ts, equality, ctx) else {
+                    let Some(cmp) =
+                        compare_sql_pred(&lv, &rv, name_ts, lhs_scale, rhs_scale, equality, ctx)
+                    else {
                         return Ok(JsonValue::Null);
                     };
                     JsonValue::Bool(match cmp {
@@ -59455,11 +61196,16 @@ fn eval_agg_expr(
         }
         Expr::Cast { expr: inner, target_type } => {
             let v = eval_agg_expr(inner, group, projected, ctx, qctx)?;
-            let lit_cast = Expr::Cast {
-                expr: Box::new(json_to_literal_expr(v)),
-                target_type: target_type.clone(),
-            };
-            Ok(eval_expr(&lit_cast, projected, ctx))
+            let preserve_raw_ns = crate::cluster::apply_level::epoch_datetime_compare_active()
+                && is_datetime_cast_target(target_type)
+                && ctx.comparison_sources.already_unix_ns_expr(inner);
+            match eval_cast_value_with_preserve(v, target_type, preserve_raw_ns) {
+                Ok(out) => Ok(out),
+                Err(err) => {
+                    ctx.record_eval_error(err);
+                    Ok(JsonValue::Null)
+                }
+            }
         }
         Expr::Between {
             expr: inner,
@@ -59473,7 +61219,17 @@ fn eval_agg_expr(
             }
             let lo = eval_agg_expr(low, group, projected, ctx, qctx)?;
             let hi = eval_agg_expr(high, group, projected, ctx, qctx)?;
-            Ok(eval_between(&v, &lo, &hi, expr_is_timestamp_col(inner), *negated, ctx))
+            Ok(eval_between(
+                &v,
+                &lo,
+                &hi,
+                expr_is_timestamp_col(inner),
+                ctx.comparison_sources.operand_scale(inner),
+                ctx.comparison_sources.operand_scale(low),
+                ctx.comparison_sources.operand_scale(high),
+                *negated,
+                ctx,
+            ))
         }
         Expr::InList { expr: lhs, list } | Expr::NotInList { expr: lhs, list } => {
             let negated = matches!(expr, Expr::NotInList { .. });
@@ -68207,6 +69963,8 @@ enum VjHavingPred {
         left: VjPostAggExpr,
         op: VjCmpOp,
         right: VjPostAggExpr,
+        lhs_scale: OperandScale,
+        rhs_scale: OperandScale,
         eval_error: Arc<std::sync::Mutex<Option<DbError>>>,
     },
 }
@@ -68238,7 +69996,14 @@ impl VjHavingPred {
                 }
                 if any_unk { None } else { Some(false) }
             }
-            VjHavingPred::Cmp { left, op, right, eval_error } => {
+            VjHavingPred::Cmp {
+                left,
+                op,
+                right,
+                lhs_scale,
+                rhs_scale,
+                eval_error,
+            } => {
                 let lv = left.eval(gkeys, aggs);
                 let rv = right.eval(gkeys, aggs);
                 if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
@@ -68249,7 +70014,9 @@ impl VjHavingPred {
                 {
                     return Some(matches!(op, VjCmpOp::Neq));
                 }
-                let Some(ord) = compare_predicate_values(&lv, &rv, false, None) else {
+                let Some(ord) = compare_predicate_values_with_scales(
+                    &lv, &rv, false, *lhs_scale, *rhs_scale, None,
+                ) else {
                     if let Ok(mut err) = eval_error.lock() {
                         err.get_or_insert_with(invalid_numeric_comparison);
                     }
@@ -79449,6 +81216,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                         left: l,
                         op: cop,
                         right: r,
+                        lhs_scale: ctx.comparison_sources.operand_scale(left),
+                        rhs_scale: ctx.comparison_sources.operand_scale(right),
                         eval_error: Arc::clone(&ctx.eval_error),
                     })
                 }
@@ -80601,6 +82370,8 @@ fn try_execute_vectorized_ctseg_join_agg(
             // cache-bypass headers are never lost on parallel star-join dimension loads.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
             let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+            let legacy_epoch =
+                crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
             let join_legacy = join_exact_int_agg_legacy();
             let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
@@ -80610,6 +82381,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
+                                let _epoch_guard =
+                                    crate::cluster::apply_level::LegacyEpochCompareScope::enter(
+                                        legacy_epoch,
+                                    );
                                 let (loaded, saw_enc) =
                                     crate::cluster::apply_level::with_apply_context(
                                         apply_ctx,
@@ -87214,15 +88989,35 @@ pub(crate) fn eval_where_on_span_with_dialect_checked(
 #[derive(Clone)]
 enum AttrTextBound {
     TextOnly,
-    Json(Option<JsonValue>),
+    Json {
+        number: Option<JsonValue>,
+        /// Parsed Unix nanoseconds when the literal text itself looks like an ISO datetime.
+        ts_ns: Option<u64>,
+    },
 }
 
 impl AttrTextBound {
     fn for_json(text: &str, ctx: Option<&EvalContext>) -> Self {
         match ctx {
-            Some(_) => Self::Json(parse_comparison_number(text)),
+            Some(_) => {
+                let ts_ns = looks_like_iso_datetime(text)
+                    .then(|| crate::model::span::parse_timestamp_str_to_ns(text))
+                    .flatten();
+                Self::Json {
+                    number: parse_comparison_number(text),
+                    ts_ns,
+                }
+            }
             None => Self::TextOnly,
         }
+    }
+
+    #[inline]
+    fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::Json { number: Some(_), .. } | Self::Json { ts_ns: Some(_), .. }
+        )
     }
 }
 
@@ -87306,6 +89101,8 @@ enum VecPred {
         key: String,
         set: HashSet<String>,
         numbers: HashSet<TypedGroupKey>,
+        /// Parsed Unix nanoseconds for set members that look like ISO datetimes.
+        ts_ns: HashSet<u64>,
         negated: bool,
     },
     AttrStrLike {
@@ -87333,6 +89130,7 @@ enum VecPred {
 #[derive(Clone, Copy, Debug)]
 enum AttrProbe {
     Number(f64),
+    SmallInt(i64),
     WideInt(i64),
     WideFloat(f64),
 }
@@ -87341,8 +89139,17 @@ impl AttrProbe {
     fn from_literal(lit: &Literal) -> Option<Self> {
         match lit {
             Literal::Int(i) if i.unsigned_abs() >= 1u64 << 53 => Some(Self::WideInt(*i)),
+            Literal::Int(i) => Some(Self::SmallInt(*i)),
             Literal::Float(f) if f.abs() >= (1u64 << 53) as f64 => Some(Self::WideFloat(*f)),
             _ => lit_to_f64(lit).map(Self::Number),
+        }
+    }
+
+    #[inline]
+    fn to_json(self) -> JsonValue {
+        match self {
+            Self::Number(f) | Self::WideFloat(f) => JsonValue::Float(f),
+            Self::SmallInt(i) | Self::WideInt(i) => JsonValue::Int(i),
         }
     }
 }
@@ -87674,7 +89481,16 @@ fn fold_pure_vec_value(expr: Expr) -> Expr {
     let empty_row = BTreeMap::new();
     let empty_ctx = EvalContext::default();
     match eval_expr(&expr, &empty_row, &empty_ctx) {
-        JsonValue::Int(i) => Expr::Literal(Literal::Int(i)),
+        JsonValue::Int(i) => {
+            if crate::cluster::apply_level::epoch_datetime_compare_active()
+                && expr_produces_unix_ns(&expr)
+                && is_ambiguous_unix_ns_i64(i)
+            {
+                expr
+            } else {
+                Expr::Literal(Literal::Int(i))
+            }
+        }
         JsonValue::Float(f) if f.is_finite() => Expr::Literal(Literal::Float(f)),
         JsonValue::Bool(b) => Expr::Literal(Literal::Bool(b)),
         JsonValue::String(s) => Expr::Literal(Literal::Str(s)),
@@ -87875,7 +89691,16 @@ fn unwrap_vec_pred_lit(expr: &Expr) -> Option<Literal> {
             let empty_row = BTreeMap::new();
             let empty_ctx = EvalContext::default();
             match eval_expr(expr, &empty_row, &empty_ctx) {
-                JsonValue::Int(i) => Some(Literal::Int(i)),
+                JsonValue::Int(i) => {
+                    if crate::cluster::apply_level::epoch_datetime_compare_active()
+                        && expr_produces_unix_ns(expr)
+                        && is_ambiguous_unix_ns_i64(i)
+                    {
+                        None
+                    } else {
+                        Some(Literal::Int(i))
+                    }
+                }
                 JsonValue::Float(f) if f.is_finite() => Some(Literal::Float(f)),
                 JsonValue::Bool(b) => Some(Literal::Bool(b)),
                 JsonValue::String(s) => Some(Literal::Str(s)),
@@ -87934,8 +89759,17 @@ pub(crate) fn parse_comparison_number(text: &str) -> Option<JsonValue> {
 }
 
 fn attr_in_pred(key: String, set: HashSet<String>, negated: bool) -> VecPred {
-    let numbers = set.iter().filter_map(|s| parse_comparison_number(s)).map(|v| to_group_key(&v)).collect();
-    VecPred::AttrStrIn { key, set, numbers, negated }
+    let numbers = set
+        .iter()
+        .filter_map(|s| parse_comparison_number(s))
+        .map(|v| to_group_key(&v))
+        .collect();
+    let ts_ns = set
+        .iter()
+        .filter(|s| looks_like_iso_datetime(s))
+        .filter_map(|s| crate::model::span::parse_timestamp_str_to_ns(s))
+        .collect();
+    VecPred::AttrStrIn { key, set, numbers, ts_ns, negated }
 }
 
 fn attr_num_pred(
@@ -90299,7 +92133,12 @@ fn attr_probe_matches(
     let ord = match (value, probe) {
         (JsonValue::String(text), _) => return attr_text_matches_number(text, op, probe),
         (JsonValue::Bool(_), _) => return matches!(op, SimdCmpOp::Neq),
-        (JsonValue::Int(n), AttrProbe::WideInt(target)) => n.cmp(&target),
+        (JsonValue::Int(n), AttrProbe::SmallInt(target) | AttrProbe::WideInt(target)) => {
+            n.cmp(&target)
+        }
+        (JsonValue::Float(f), AttrProbe::SmallInt(target)) => {
+            return attr_num_matches(*f, op, target as f64);
+        }
         (JsonValue::Float(_), AttrProbe::WideInt(target)) => {
             cmp_json_total(value, &JsonValue::Int(target))
         }
@@ -90326,10 +92165,56 @@ fn attr_text_matches_number(
     op: crate::query::simd::SimdCmpOp,
     probe: AttrProbe,
 ) -> bool {
+    use crate::query::simd::SimdCmpOp;
+    if crate::cluster::apply_level::epoch_datetime_compare_active()
+        && looks_like_iso_datetime(text)
+        && let Some(ns) = crate::model::span::parse_timestamp_str_to_ns(text)
+        && let Some(ord) = crate::model::span::cmp_epoch_json_with_ns(&probe.to_json(), ns)
+    {
+        // `cmp_epoch_json_with_ns` orders `(probe, text)`; flip to `(text, probe)`.
+        let ord = ord.reverse();
+        return match op {
+            SimdCmpOp::Eq => ord.is_eq(),
+            SimdCmpOp::Neq => !ord.is_eq(),
+            SimdCmpOp::Lt => ord.is_lt(),
+            SimdCmpOp::Le => ord.is_le(),
+            SimdCmpOp::Gt => ord.is_gt(),
+            SimdCmpOp::Ge => ord.is_ge(),
+        };
+    }
     match parse_comparison_number(text) {
         Some(number) => attr_probe_matches(&number, op, probe),
-        None => matches!(op, crate::query::simd::SimdCmpOp::Neq),
+        None => matches!(op, SimdCmpOp::Neq),
     }
+}
+
+#[inline]
+fn attr_num_matches_text_bound(
+    v: &JsonValue,
+    number: Option<&JsonValue>,
+    ts_ns: Option<u64>,
+) -> bool {
+    if crate::cluster::apply_level::epoch_datetime_compare_active()
+        && let Some(t_ns) = ts_ns
+        && let Some(ord) = crate::model::span::cmp_epoch_json_with_ns(v, t_ns)
+    {
+        return ord == Ordering::Equal;
+    }
+    number.is_some_and(|b| crate::query::spill::cmp_json_total(v, b) == Ordering::Equal)
+}
+
+#[inline]
+fn attr_num_in_set(
+    v: &JsonValue,
+    numbers: &HashSet<TypedGroupKey>,
+    ts_ns: &HashSet<u64>,
+) -> bool {
+    if numbers.contains(&to_group_key(v)) {
+        return true;
+    }
+    crate::cluster::apply_level::epoch_datetime_compare_active()
+        && !ts_ns.is_empty()
+        && crate::model::span::epoch_json_to_ns(v).is_some_and(|ns| ts_ns.contains(&ns))
 }
 
 fn attr_num_matches(num: f64, op: crate::query::simd::SimdCmpOp, bound: f64) -> bool {
@@ -90886,15 +92771,18 @@ fn eval_vec_pred_bitmask(
             if let Some(col) = shredded.get(key) {
                 let handled = match numeric {
                     AttrTextBound::TextOnly => false,
-                    AttrTextBound::Json(number) => eval_attr_value_mask(col, n, &mut mask, |v| {
-                        let hit = match v {
-                            JsonValue::String(s) => s == val,
-                            JsonValue::Int(_) | JsonValue::Float(_) => number.as_ref()
-                                .is_some_and(|b| crate::query::spill::cmp_json_total(v, b) == Ordering::Equal),
-                            _ => format_cell(v) == *val,
-                        };
-                        hit == *eq
-                    }),
+                    AttrTextBound::Json { number, ts_ns } => {
+                        eval_attr_value_mask(col, n, &mut mask, |v| {
+                            let hit = match v {
+                                JsonValue::String(s) => s == val,
+                                JsonValue::Int(_) | JsonValue::Float(_) => {
+                                    attr_num_matches_text_bound(v, number.as_ref(), *ts_ns)
+                                }
+                                _ => format_cell(v) == *val,
+                            };
+                            hit == *eq
+                        })
+                    }
                 };
                 if !handled {
                     col.eval_str_cmp_mask(val, *eq, n, &mut mask);
@@ -90902,13 +92790,15 @@ fn eval_vec_pred_bitmask(
             }
             mask
         }
-        VecPred::AttrStrIn { key, set, numbers, negated } => {
+        VecPred::AttrStrIn { key, set, numbers, ts_ns, negated } => {
             let mut mask = vec![0u64; words];
             if let Some(col) = shredded.get(key) {
                 let handled = eval_attr_value_mask(col, n, &mut mask, |v| {
                     let hit = match v {
                         JsonValue::String(s) => set.contains(s),
-                        JsonValue::Int(_) | JsonValue::Float(_) => numbers.contains(&to_group_key(v)),
+                        JsonValue::Int(_) | JsonValue::Float(_) => {
+                            attr_num_in_set(v, numbers, ts_ns)
+                        }
                         _ => set.contains(&format_cell(v)),
                     };
                     hit ^ *negated
@@ -90976,6 +92866,9 @@ fn eval_vec_pred_bitmask(
                     }
                     (Repr::Ints { .. } | Repr::Floats { .. }, AttrProbe::Number(bound)) => {
                         col.eval_num_cmp_mask(*op, bound, n, &mut mask);
+                    }
+                    (Repr::Ints { .. } | Repr::Floats { .. }, AttrProbe::SmallInt(i)) => {
+                        col.eval_num_cmp_mask(*op, i as f64, n, &mut mask);
                     }
                     _ => {
                         eval_attr_value_mask(col, n, &mut mask, |v| attr_probe_matches(v, *op, *val));
@@ -91121,16 +93014,17 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
         },
         VecPred::AttrStrCmp { key, eq, val, numeric } => match (resolve_attr(key), numeric) {
             (Some(JsonValue::String(s)), _) => (s == *val) == *eq,
-            (Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))), AttrTextBound::Json(number)) => {
-                number.as_ref().is_some_and(|b| crate::query::spill::cmp_json_total(&v, b) == Ordering::Equal) == *eq
-            }
+            (
+                Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))),
+                AttrTextBound::Json { number, ts_ns },
+            ) => attr_num_matches_text_bound(&v, number.as_ref(), *ts_ns) == *eq,
             (Some(v), _) if !matches!(v, JsonValue::Null) => (format_cell(&v) == *val) == *eq,
             _ => false,
         },
-        VecPred::AttrStrIn { key, set, numbers, negated } => match resolve_attr(key) {
+        VecPred::AttrStrIn { key, set, numbers, ts_ns, negated } => match resolve_attr(key) {
             Some(JsonValue::String(s)) => set.contains(&s) ^ *negated,
             Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))) => {
-                numbers.contains(&to_group_key(&v)) ^ *negated
+                attr_num_in_set(&v, numbers, ts_ns) ^ *negated
             }
             Some(v) if !matches!(v, JsonValue::Null) => set.contains(&format_cell(&v)) ^ *negated,
             _ => false,
@@ -94260,7 +96154,7 @@ fn try_vectorized_span_aggregation(
                     !(matches!(
                         *cj,
                         VecPred::AttrStrCmp { key, eq: true, val, numeric }
-                        if key == "project_id" && !matches!(numeric, AttrTextBound::Json(Some(_)))
+                        if key == "project_id" && !numeric.is_numeric()
                             && !val.is_empty()
                             && marks.iter().all(|gm| gm.min_project == *val && gm.max_project == *val)
                     ))
@@ -94271,7 +96165,7 @@ fn try_vectorized_span_aggregation(
                 if matches!(
                     cj,
                     VecPred::AttrStrCmp { key, eq: true, numeric, .. }
-                        if key == "project_id" && !matches!(numeric, AttrTextBound::Json(Some(_)))
+                        if key == "project_id" && !numeric.is_numeric()
                 ) || matches!(
                     cj,
                     VecPred::CoreTraceIdEq { eq: true, .. }
@@ -94295,7 +96189,7 @@ fn try_vectorized_span_aggregation(
                     for &cj in &effective_conjuncts {
                         match cj {
                             VecPred::AttrStrCmp { key, eq: true, val, numeric }
-                                if key == "project_id" && !matches!(numeric, AttrTextBound::Json(Some(_))) => {
+                                if key == "project_id" && !numeric.is_numeric() => {
                                 if val.as_str() < gm.min_project.as_str()
                                     || val.as_str() > gm.max_project.as_str()
                                 {
@@ -94486,7 +96380,7 @@ fn try_vectorized_span_aggregation(
                     matches!(
                         cj,
                         VecPred::AttrStrCmp { key, eq: true, val, numeric }
-                        if key == "project_id" && !matches!(numeric, AttrTextBound::Json(Some(_))) && !val.is_empty() && ep.contains(val.as_str())
+                        if key == "project_id" && !numeric.is_numeric() && !val.is_empty() && ep.contains(val.as_str())
                     )
                 })
             });
@@ -107925,7 +109819,7 @@ fn try_fast_span_self_join_agg(
                     !(matches!(
                         *cj,
                         VecPred::AttrStrCmp { key, eq: true, val, numeric }
-                        if key == "project_id" && !matches!(numeric, AttrTextBound::Json(Some(_)))
+                        if key == "project_id" && !numeric.is_numeric()
                             && !val.is_empty()
                             && marks.iter().all(|gm| gm.min_project == *val && gm.max_project == *val)
                     ))
@@ -109817,10 +111711,34 @@ fn execute_join(
                     "ASOF JOIN requires an inequality predicate (<=, <, >=, >) comparing left and right keys in ON".into(),
                 ));
             };
-            let r_asof_stripped = match &r_asof_expr {
-                Expr::Column(c) => Expr::Column(strip_r_pfx(c)),
-                other => other.clone(),
-            };
+            fn strip_r_expr(e: &Expr, strip_r_pfx: &impl Fn(&str) -> String) -> Expr {
+                match e {
+                    Expr::Column(c) => Expr::Column(strip_r_pfx(c)),
+                    Expr::Cast { expr, target_type } => Expr::Cast {
+                        expr: Box::new(strip_r_expr(expr, strip_r_pfx)),
+                        target_type: target_type.clone(),
+                    },
+                    Expr::Function { name, args } => Expr::Function {
+                        name: name.clone(),
+                        args: args.iter().map(|a| strip_r_expr(a, strip_r_pfx)).collect(),
+                    },
+                    Expr::Binary { left, op, right } => Expr::Binary {
+                        left: Box::new(strip_r_expr(left, strip_r_pfx)),
+                        op: *op,
+                        right: Box::new(strip_r_expr(right, strip_r_pfx)),
+                    },
+                    Expr::UnaryNeg(inner) => {
+                        Expr::UnaryNeg(Box::new(strip_r_expr(inner, strip_r_pfx)))
+                    }
+                    Expr::Not(inner) => Expr::Not(Box::new(strip_r_expr(inner, strip_r_pfx))),
+                    Expr::IsNull { expr, negated } => Expr::IsNull {
+                        expr: Box::new(strip_r_expr(expr, strip_r_pfx)),
+                        negated: *negated,
+                    },
+                    other => other.clone(),
+                }
+            }
+            let r_asof_stripped = strip_r_expr(&r_asof_expr, &strip_r_pfx);
             let eq_stripped: Vec<(String, String)> = eq_pairs
                 .iter()
                 .map(|(lc, rc)| (lc.clone(), strip_r_pfx(rc)))
@@ -109885,9 +111803,24 @@ fn execute_join(
                 }
                 buckets.entry(pk).or_default().push((rv, ri));
             }
+            let l_asof_scale = ctx.comparison_sources.operand_scale(&l_asof_expr);
+            let r_asof_scale = ctx.comparison_sources.operand_scale(&r_asof_expr);
+            let asof_declared_ts = l_asof_scale == OperandScale::DeclaredTemporal
+                || r_asof_scale == OperandScale::DeclaredTemporal;
+            let l_already_ns = l_asof_scale == OperandScale::AlreadyUnixNs;
+            let r_already_ns = r_asof_scale == OperandScale::AlreadyUnixNs;
             for vec in buckets.values_mut() {
                 mem.check()?;
-                vec.sort_by(|a, b| compare_json_with_ts(&a.0, &b.0, true));
+                vec.sort_by(|a, b| {
+                    compare_json_with_ts_scales(
+                        &a.0,
+                        &b.0,
+                        true,
+                        asof_declared_ts,
+                        r_already_ns,
+                        r_already_ns,
+                    )
+                });
             }
 
             let is_left_asof = matches!(jc.kind, JoinKind::AsofLeft);
@@ -109921,7 +111854,14 @@ fn execute_join(
                         BinOp::Ge => {
                             // Largest right value <= left value
                             let pos = bucket.partition_point(|(rv, _)| {
-                                compare_json_with_ts(rv, &lv, true) != Ordering::Greater
+                                compare_json_with_ts_scales(
+                                    rv,
+                                    &lv,
+                                    true,
+                                    asof_declared_ts,
+                                    r_already_ns,
+                                    l_already_ns,
+                                ) != Ordering::Greater
                             });
                             for idx in (0..pos).rev() {
                                 cands_tried = cands_tried.wrapping_add(1);
@@ -109937,7 +111877,14 @@ fn execute_join(
                         BinOp::Gt => {
                             // Largest right value < left value
                             let pos = bucket.partition_point(|(rv, _)| {
-                                compare_json_with_ts(rv, &lv, true) == Ordering::Less
+                                compare_json_with_ts_scales(
+                                    rv,
+                                    &lv,
+                                    true,
+                                    asof_declared_ts,
+                                    r_already_ns,
+                                    l_already_ns,
+                                ) == Ordering::Less
                             });
                             for idx in (0..pos).rev() {
                                 cands_tried = cands_tried.wrapping_add(1);
@@ -109953,7 +111900,14 @@ fn execute_join(
                         BinOp::Le => {
                             // Smallest right value >= left value
                             let pos = bucket.partition_point(|(rv, _)| {
-                                compare_json_with_ts(rv, &lv, true) == Ordering::Less
+                                compare_json_with_ts_scales(
+                                    rv,
+                                    &lv,
+                                    true,
+                                    asof_declared_ts,
+                                    r_already_ns,
+                                    l_already_ns,
+                                ) == Ordering::Less
                             });
                             for &(_, ri) in &bucket[pos..] {
                                 cands_tried = cands_tried.wrapping_add(1);
@@ -109969,7 +111923,14 @@ fn execute_join(
                         BinOp::Lt => {
                             // Smallest right value > left value
                             let pos = bucket.partition_point(|(rv, _)| {
-                                compare_json_with_ts(rv, &lv, true) != Ordering::Greater
+                                compare_json_with_ts_scales(
+                                    rv,
+                                    &lv,
+                                    true,
+                                    asof_declared_ts,
+                                    r_already_ns,
+                                    l_already_ns,
+                                ) != Ordering::Greater
                             });
                             for &(_, ri) in &bucket[pos..] {
                                 cands_tried = cands_tried.wrapping_add(1);
@@ -127331,6 +129292,3410 @@ mod tests {
                 .unwrap()
         );
         assert!(!replicated_write_reads_masked_media_track_stats(&db, &missing_refresh, None).unwrap());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_table_datetime_epoch_seconds_consistent_across_select_cte_delete_update() {
+        let dir = test_temp_dir("ct_dt_epoch_consistency");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let setup = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (k Int64, ts DateTime64(3,'UTC'), dt DateTime('UTC'), t9 DateTime64(9,'UTC')) \
+                 ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES \
+                 (1,'2026-03-01 23:00:00','2026-03-01 23:00:00','2026-03-01 23:00:00'),\
+                 (2,'2026-03-02 00:00:00','2026-03-02 00:00:00','2026-03-02 00:00:00'),\
+                 (3,'2026-03-02 06:00:00','2026-03-02 06:00:00','2026-03-02 06:00:00'),\
+                 (4,'2026-03-03 00:00:00','2026-03-03 00:00:00','2026-03-03 00:00:00')"
+            ))
+            .unwrap();
+        };
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        // 1772409600 = 2026-03-02 00:00:00 UTC
+        setup("ev_rd");
+        let check_reads = |phase: &str| {
+            for col in ["ts", "dt", "t9"] {
+                for shape in [
+                    format!("SELECT k FROM ev_rd WHERE {col} >= 1772409600 ORDER BY k"),
+                    format!("WITH x AS (SELECT * FROM ev_rd) SELECT k FROM x WHERE {col} >= 1772409600 ORDER BY k"),
+                    format!("SELECT k FROM (SELECT k, {col} FROM ev_rd LIMIT 1000) WHERE {col} >= 1772409600 ORDER BY k"),
+                    format!("SELECT k FROM ev_rd WHERE coalesce({col}, {col}) >= 1772409600 ORDER BY k"),
+                ] {
+                    assert_eq!(keys(&shape), vec![2, 3, 4], "{phase} >= failed for: {shape}");
+                }
+                let sel_list = db
+                    .query(&format!("SELECT k, ({col} >= 1772409600) AS m FROM ev_rd ORDER BY k"))
+                    .unwrap();
+                let flags: Vec<bool> = sel_list.rows.iter().map(|r| r[1].as_bool().unwrap()).collect();
+                assert_eq!(flags, vec![false, true, true, true], "{phase} select-list {col}");
+                for lt in [
+                    format!("SELECT k FROM ev_rd WHERE {col} < 1772409600 ORDER BY k"),
+                    format!("WITH x AS (SELECT * FROM ev_rd) SELECT k FROM x WHERE {col} < 1772409600 ORDER BY k"),
+                ] {
+                    assert_eq!(keys(&lt), vec![1], "{phase} < failed for: {lt}");
+                }
+                for eq in [
+                    format!("SELECT k FROM ev_rd WHERE {col} = 1772409600 ORDER BY k"),
+                    format!("WITH x AS (SELECT * FROM ev_rd) SELECT k FROM x WHERE {col} = 1772409600 ORDER BY k"),
+                ] {
+                    assert_eq!(keys(&eq), vec![2], "{phase} = failed for: {eq}");
+                }
+            }
+        };
+        check_reads("memtable");
+        db.query("FLUSH").unwrap();
+        check_reads("flushed");
+
+        for (tbl, col) in [
+            ("ev_del_ts", "ts"),
+            ("ev_del_dt", "dt"),
+            ("ev_del_t9", "t9"),
+        ] {
+            setup(tbl);
+            db.query(&format!("ALTER TABLE {tbl} DELETE WHERE {col} >= 1772409600"))
+                .unwrap();
+            assert_eq!(keys(&format!("SELECT k FROM {tbl} ORDER BY k")), vec![1], "DELETE {col}");
+        }
+
+        setup("ev_del_lt");
+        db.query("ALTER TABLE ev_del_lt DELETE WHERE ts < 1772409600").unwrap();
+        assert_eq!(keys("SELECT k FROM ev_del_lt ORDER BY k"), vec![2, 3, 4]);
+
+        setup("ev_del_sql");
+        db.query("DELETE FROM ev_del_sql WHERE ts >= 1772409600").unwrap();
+        assert_eq!(keys("SELECT k FROM ev_del_sql ORDER BY k"), vec![1]);
+
+        setup("ev_upd");
+        db.query("ALTER TABLE ev_upd UPDATE dt = '2000-01-01 00:00:00' WHERE ts >= 1772409600").unwrap();
+        let upd_rows = db.query("SELECT k, dt FROM ev_upd ORDER BY k").unwrap().rows;
+        assert_eq!(upd_rows[0][1], JsonValue::String("2026-03-01 23:00:00".into()));
+        for row in &upd_rows[1..] {
+            assert_eq!(row[1], JsonValue::String("2000-01-01 00:00:00".into()));
+        }
+
+        // String-literal and toDateTime controls keep their exact results (memtable and flushed).
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            assert_eq!(
+                keys("SELECT k FROM ev_rd WHERE ts >= '2026-03-02 00:00:00' ORDER BY k"),
+                vec![2, 3, 4],
+                "{phase} string literal >= control"
+            );
+            assert_eq!(
+                keys("SELECT k FROM ev_rd WHERE ts >= toDateTime('2026-03-02 00:00:00') ORDER BY k"),
+                vec![2, 3, 4],
+                "{phase} toDateTime >= control"
+            );
+        }
+
+        // Level-1 replicated apply preserves baseline pushed scaling on direct reads,
+        // while keeping generic/CTE evaluation unscaled, including on forwarded pool workers.
+        {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert!(!crate::cluster::apply_level::epoch_datetime_compare_active());
+            assert_eq!(
+                keys("SELECT k FROM ev_rd WHERE ts >= 1772409600 ORDER BY k"),
+                vec![2, 3, 4]
+            );
+            assert_eq!(
+                keys("WITH x AS (SELECT * FROM ev_rd) SELECT k FROM x WHERE ts >= 1772409600 ORDER BY k"),
+                vec![1, 2, 3, 4]
+            );
+            let caller_tid = std::thread::current().id();
+            let worker_obs = crate::query::morsel::run_scoped_map(2, 8, |idx| {
+                let is_worker = std::thread::current().id() != caller_tid;
+                if !is_worker && idx == 0 {
+                    // Let the woken helper worker steal remaining tasks.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                (
+                    is_worker,
+                    crate::cluster::apply_level::replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_EPOCH_DATETIME_COMPARE,
+                    ),
+                    crate::cluster::apply_level::epoch_datetime_compare_active(),
+                )
+            });
+            assert!(
+                worker_obs.iter().all(|(_, _, active)| !active),
+                "every task under level-1 apply must observe inactive epoch scaling: {worker_obs:?}"
+            );
+            assert!(
+                worker_obs
+                    .iter()
+                    .any(|(is_worker, below, active)| *is_worker && !*below && !*active),
+                "expected a pool worker thread without ApplyLevelScope to observe forwarded legacy flag: {worker_obs:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn epoch_scaling_exact_integer_units_no_f64_rounding() {
+        use crate::model::span::{
+            cmp_epoch_json_with_ns, epoch_f64_to_ns, epoch_i64_to_ns, epoch_u64_to_ns,
+        };
+        use std::cmp::Ordering;
+
+        // Seconds, milliseconds (+64ns old f64 error), microseconds (+24ns old f64 error),
+        // and nanoseconds (-21ns old f64 error).
+        let cases: &[(i64, u64)] = &[
+            (0, 0),
+            (1_772_409_600, 1_772_409_600_000_000_000),
+            (1_772_409_600_123, 1_772_409_600_123_000_000),
+            (1_772_409_600_123_457, 1_772_409_600_123_457_000),
+            (1_772_409_600_123_456_789, 1_772_409_600_123_456_789),
+        ];
+        for &(raw, expected_ns) in cases {
+            assert_eq!(epoch_u64_to_ns(raw as u64), Some(expected_ns), "u64 {raw}");
+            assert_eq!(epoch_i64_to_ns(raw), Some(expected_ns), "i64 {raw}");
+            assert_eq!(
+                cmp_epoch_json_with_ns(&JsonValue::Int(raw), expected_ns),
+                Some(Ordering::Equal),
+                "cmp int eq {raw}"
+            );
+            if expected_ns > 0 {
+                assert_eq!(
+                    cmp_epoch_json_with_ns(&JsonValue::Int(raw), expected_ns - 1),
+                    Some(Ordering::Greater),
+                    "cmp int gt {raw}"
+                );
+            }
+            assert_eq!(
+                cmp_epoch_json_with_ns(&JsonValue::Int(raw), expected_ns + 1),
+                Some(Ordering::Less),
+                "cmp int lt {raw}"
+            );
+        }
+        // Float epoch scaling keeps the baseline `(f * scale).round()` formula at every level.
+        assert_eq!(epoch_f64_to_ns(1_772_409_600.0), Some(1_772_409_600_000_000_000));
+        assert_eq!(
+            epoch_f64_to_ns(1_772_409_600.123456),
+            Some(1_772_409_600_123_456_000)
+        );
+        assert_eq!(
+            epoch_f64_to_ns(1_772_409_600_123.0),
+            Some(1_772_409_600_123_000_064)
+        );
+        assert_eq!(
+            epoch_f64_to_ns(1_772_409_600_123_457.0),
+            Some(1_772_409_600_123_457_024)
+        );
+        assert_eq!(
+            crate::model::span::parse_timestamp_str_to_ns("1772409600123.456"),
+            Some(1_772_409_600_123_456_000)
+        );
+        // Negative integers return None from scaler and compare less than any unsigned ns.
+        assert_eq!(epoch_i64_to_ns(-1), None);
+        assert_eq!(
+            cmp_epoch_json_with_ns(&JsonValue::Int(-1), 0),
+            Some(Ordering::Less)
+        );
+        // Non-finite / negative / out-of-range floats return None.
+        assert_eq!(epoch_f64_to_ns(-1.0), None);
+        assert_eq!(epoch_f64_to_ns(f64::NAN), None);
+        assert_eq!(epoch_f64_to_ns(f64::INFINITY), None);
+        assert_eq!(epoch_f64_to_ns(u64::MAX as f64), None);
+    }
+
+    #[test]
+    fn custom_table_datetime_epoch_parity_matrix() {
+        let dir = test_temp_dir("ct_dt_epoch_matrix");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // Four widths at row k=2; each integer literal would round differently if passed via f64:
+        // s=1772409600, ms=1772409600123 (+64ns), us=1772409600123457 (+24ns),
+        // ns=1772409600123456789 (-21ns).
+        struct Case {
+            col: &'static str,
+            lit: i64,
+            iso: &'static str,
+            label: &'static str,
+        }
+        let cases = [
+            Case { col: "dt_s", lit: 1_772_409_600, iso: "2026-03-02 00:00:00", label: "s" },
+            Case { col: "dt_ms", lit: 1_772_409_600_123, iso: "2026-03-02 00:00:00.123", label: "ms" },
+            Case { col: "dt_us", lit: 1_772_409_600_123_457, iso: "2026-03-02 00:00:00.123457", label: "us" },
+            Case { col: "dt_ns", lit: 1_772_409_600_123_456_789, iso: "2026-03-02 00:00:00.123456789", label: "ns" },
+        ];
+        let setup = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (\
+                 k Int64, \
+                 dt_s DateTime('UTC'), \
+                 dt_ms DateTime64(3,'UTC'), \
+                 dt_us DateTime64(6,'UTC'), \
+                 dt_ns DateTime64(9,'UTC'), \
+                 n_s Int64, n_ms Int64, n_us Int64, n_ns Int64\
+                 ) ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES \
+                 (1,'2026-03-01 23:00:00','2026-03-01 23:00:00','2026-03-01 23:00:00','2026-03-01 23:00:00',\
+                    1772406000,1772406000000,1772406000000000,1772406000000000000),\
+                 (2,'2026-03-02 00:00:00','2026-03-02 00:00:00.123','2026-03-02 00:00:00.123457','2026-03-02 00:00:00.123456789',\
+                    1772409600,1772409600123,1772409600123457,1772409600123456789),\
+                 (3,'2026-03-02 06:00:00','2026-03-02 06:00:00','2026-03-02 06:00:00','2026-03-02 06:00:00',\
+                    1772431200,1772431200000,1772431200000000,1772431200000000000),\
+                 (4,'2026-03-03 00:00:00','2026-03-03 00:00:00','2026-03-03 00:00:00','2026-03-03 00:00:00',\
+                    1772496000,1772496000000,1772496000000000,1772496000000000000)"
+            ))
+            .unwrap();
+        };
+
+        setup("mx");
+        let check_reads = |phase: &str| {
+            for c in &cases {
+                let n_col = match c.label {
+                    "s" => "n_s",
+                    "ms" => "n_ms",
+                    "us" => "n_us",
+                    _ => "n_ns",
+                };
+                // Every shape × op for datetime LHS vs integer literal RHS.
+                for (op, expected) in [
+                    ("=", vec![2]),
+                    ("!=", vec![1, 3, 4]),
+                    (">=", vec![2, 3, 4]),
+                    ("<", vec![1]),
+                ] {
+                    for shape in [
+                        format!("SELECT k FROM mx WHERE {} {op} {} ORDER BY k", c.col, c.lit),
+                        format!("WITH x AS (SELECT * FROM mx) SELECT k FROM x WHERE {} {op} {} ORDER BY k", c.col, c.lit),
+                        format!("SELECT k FROM (SELECT k, {} FROM mx LIMIT 1000) WHERE {} {op} {} ORDER BY k", c.col, c.col, c.lit),
+                        format!("SELECT k FROM mx WHERE coalesce({}, {}) {op} {} ORDER BY k", c.col, c.col, c.lit),
+                    ] {
+                        assert_eq!(keys(&shape), expected, "{phase} {} {op}: {shape}", c.label);
+                    }
+                    let sel = db
+                        .query(&format!("SELECT k, ({} {op} {}) AS m FROM mx ORDER BY k", c.col, c.lit))
+                        .unwrap();
+                    let flags: Vec<i64> = sel
+                        .rows
+                        .iter()
+                        .filter(|r| r[1].as_bool().unwrap())
+                        .map(|r| r[0].as_i64().unwrap())
+                        .collect();
+                    assert_eq!(flags, expected, "{phase} select-list {} {op}", c.label);
+                }
+                // IN list and IN (subquery), datetime LHS.
+                for shape in [
+                    format!("SELECT k FROM mx WHERE {} IN ({}) ORDER BY k", c.col, c.lit),
+                    format!("WITH x AS (SELECT * FROM mx) SELECT k FROM x WHERE {} IN ({}) ORDER BY k", c.col, c.lit),
+                    format!("SELECT k FROM mx WHERE {} IN (SELECT {}) ORDER BY k", c.col, c.lit),
+                    format!("WITH x AS (SELECT * FROM mx) SELECT k FROM x WHERE {} IN (SELECT {}) ORDER BY k", c.col, c.lit),
+                ] {
+                    assert_eq!(keys(&shape), vec![2], "{phase} IN {} : {shape}", c.label);
+                }
+                // Reverse orientation: integer LHS vs ISO datetime literal RHS.
+                for (op, expected) in [
+                    ("=", vec![2]),
+                    ("!=", vec![1, 3, 4]),
+                    (">=", vec![2, 3, 4]),
+                    ("<", vec![1]),
+                ] {
+                    for shape in [
+                        format!("SELECT k FROM mx WHERE {n_col} {op} '{}' ORDER BY k", c.iso),
+                        format!("WITH x AS (SELECT * FROM mx) SELECT k FROM x WHERE {n_col} {op} '{}' ORDER BY k", c.iso),
+                        format!("SELECT k FROM mx WHERE coalesce({n_col}, {n_col}) {op} '{}' ORDER BY k", c.iso),
+                    ] {
+                        assert_eq!(keys(&shape), expected, "{phase} rev {} {op}: {shape}", c.label);
+                    }
+                }
+                // Reverse orientation IN (list) and IN (subquery).
+                for shape in [
+                    format!("SELECT k FROM mx WHERE {n_col} IN ('{}') ORDER BY k", c.iso),
+                    format!("WITH x AS (SELECT * FROM mx) SELECT k FROM x WHERE {n_col} IN ('{}') ORDER BY k", c.iso),
+                    format!("SELECT k FROM mx WHERE {n_col} IN (SELECT {} FROM mx WHERE k = 2) ORDER BY k", c.col),
+                    format!("WITH x AS (SELECT * FROM mx) SELECT k FROM x WHERE {n_col} IN (SELECT {} FROM mx WHERE k = 2) ORDER BY k", c.col),
+                ] {
+                    assert_eq!(keys(&shape), vec![2], "{phase} rev IN {}: {shape}", c.label);
+                }
+            }
+        };
+        check_reads("memtable");
+        db.query("FLUSH").unwrap();
+        check_reads("flushed");
+
+        // DML parity across all widths for >= (ms/us DELETE-vs-SELECT parity) and IN (subquery)
+        // in both orientations across ALTER DELETE, DELETE FROM, and ALTER UPDATE.
+        for c in &cases {
+            let n_col = match c.label {
+                "s" => "n_s",
+                "ms" => "n_ms",
+                "us" => "n_us",
+                _ => "n_ns",
+            };
+            let t_ge = format!("mx_dge_{}", c.label);
+            setup(&t_ge);
+            db.query("FLUSH").unwrap();
+            let preview = keys(&format!(
+                "SELECT k FROM {t_ge} WHERE {} >= {} ORDER BY k",
+                c.col, c.lit
+            ));
+            assert_eq!(preview, vec![2, 3, 4], "SELECT preview {}", c.label);
+            db.query(&format!(
+                "ALTER TABLE {t_ge} DELETE WHERE {} >= {}",
+                c.col, c.lit
+            ))
+            .unwrap();
+            assert_eq!(
+                keys(&format!("SELECT k FROM {t_ge} ORDER BY k")),
+                vec![1],
+                "ALTER DELETE >= {}",
+                c.label
+            );
+
+            let t_sub_ad = format!("mx_sad_{}", c.label);
+            setup(&t_sub_ad);
+            db.query(&format!(
+                "ALTER TABLE {t_sub_ad} DELETE WHERE {} IN (SELECT {})",
+                c.col, c.lit
+            ))
+            .unwrap();
+            assert_eq!(
+                keys(&format!("SELECT k FROM {t_sub_ad} ORDER BY k")),
+                vec![1, 3, 4],
+                "ALTER DELETE IN(subq) {}",
+                c.label
+            );
+
+            let t_sub_df = format!("mx_sdf_{}", c.label);
+            setup(&t_sub_df);
+            db.query(&format!(
+                "DELETE FROM {t_sub_df} WHERE {} IN (SELECT {})",
+                c.col, c.lit
+            ))
+            .unwrap();
+            assert_eq!(
+                keys(&format!("SELECT k FROM {t_sub_df} ORDER BY k")),
+                vec![1, 3, 4],
+                "DELETE FROM IN(subq) {}",
+                c.label
+            );
+
+            let t_sub_up = format!("mx_sup_{}", c.label);
+            setup(&t_sub_up);
+            db.query(&format!(
+                "ALTER TABLE {t_sub_up} UPDATE dt_s = '2000-01-01 00:00:00' WHERE {} IN (SELECT {})",
+                c.col, c.lit
+            ))
+            .unwrap();
+            assert_eq!(
+                keys(&format!(
+                    "SELECT k FROM {t_sub_up} WHERE dt_s = '2000-01-01 00:00:00' ORDER BY k"
+                )),
+                vec![2],
+                "ALTER UPDATE IN(subq) {}",
+                c.label
+            );
+
+            let t_rev_ad = format!("mx_rad_{}", c.label);
+            setup(&t_rev_ad);
+            db.query(&format!(
+                "ALTER TABLE {t_rev_ad} DELETE WHERE {n_col} IN (SELECT {} FROM {t_rev_ad} WHERE k = 2)",
+                c.col
+            ))
+            .unwrap();
+            assert_eq!(
+                keys(&format!("SELECT k FROM {t_rev_ad} ORDER BY k")),
+                vec![1, 3, 4],
+                "ALTER DELETE rev IN(subq) {}",
+                c.label
+            );
+
+            let t_rev_up = format!("mx_rup_{}", c.label);
+            setup(&t_rev_up);
+            db.query(&format!(
+                "ALTER TABLE {t_rev_up} UPDATE dt_s = '2000-01-01 00:00:00' WHERE {n_col} IN (SELECT {} FROM {t_rev_up} WHERE k = 2)",
+                c.col
+            ))
+            .unwrap();
+            assert_eq!(
+                keys(&format!(
+                    "SELECT k FROM {t_rev_up} WHERE dt_s = '2000-01-01 00:00:00' ORDER BY k"
+                )),
+                vec![2],
+                "ALTER UPDATE rev IN(subq) {}",
+                c.label
+            );
+        }
+
+        // Level-1 apply keeps unscaled IN (subquery) behavior in DML too.
+        let t_l1 = "mx_l1_subq";
+        setup(t_l1);
+        {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert!(
+                keys(&format!(
+                    "SELECT k FROM {t_l1} WHERE dt_s IN (SELECT 1772409600) ORDER BY k"
+                ))
+                .is_empty()
+            );
+            db.query(&format!(
+                "ALTER TABLE {t_l1} DELETE WHERE dt_s IN (SELECT 1772409600)"
+            ))
+            .unwrap();
+            assert_eq!(
+                keys(&format!("SELECT k FROM {t_l1} ORDER BY k")),
+                vec![1, 2, 3, 4]
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_attr_datetime_epoch_parity_matrix() {
+        let dir = test_temp_dir("span_attr_dt_matrix");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let make = |name: &str,
+                    ts_s: &str,
+                    ts_ms: &str,
+                    ts_us: &str,
+                    ts_ns: &str,
+                    n_s: i64,
+                    n_ms: i64,
+                    n_us: i64,
+                    n_ns: i64,
+                    start_ns: u64| {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: name.into(),
+                kind: SpanKind::Llm,
+                start_ns,
+                end_ns: start_ns + 1_000,
+                ..Default::default()
+            };
+            sp.attributes.insert("t_s".into(), JsonValue::String(ts_s.into()));
+            sp.attributes.insert("t_ms".into(), JsonValue::String(ts_ms.into()));
+            sp.attributes.insert("t_us".into(), JsonValue::String(ts_us.into()));
+            sp.attributes.insert("t_ns".into(), JsonValue::String(ts_ns.into()));
+            sp.attributes.insert("n_s".into(), JsonValue::Int(n_s));
+            sp.attributes.insert("n_ms".into(), JsonValue::Int(n_ms));
+            sp.attributes.insert("n_us".into(), JsonValue::Int(n_us));
+            sp.attributes.insert("n_ns".into(), JsonValue::Int(n_ns));
+            sp
+        };
+        db.ingest_spans(vec![
+            make(
+                "r1",
+                "2026-03-01 23:00:00",
+                "2026-03-01 23:00:00",
+                "2026-03-01 23:00:00",
+                "2026-03-01 23:00:00",
+                1_772_406_000,
+                1_772_406_000_000,
+                1_772_406_000_000_000,
+                1_772_406_000_000_000_000,
+                1_772_406_000_000_000_000,
+            ),
+            make(
+                "r2",
+                "2026-03-02 00:00:00",
+                "2026-03-02 00:00:00.123",
+                "2026-03-02 00:00:00.123457",
+                "2026-03-02 00:00:00.123456789",
+                1_772_409_600,
+                1_772_409_600_123,
+                1_772_409_600_123_457,
+                1_772_409_600_123_456_789,
+                1_772_409_600_000_000_000,
+            ),
+            make(
+                "r3",
+                "2026-03-02 06:00:00",
+                "2026-03-02 06:00:00",
+                "2026-03-02 06:00:00",
+                "2026-03-02 06:00:00",
+                1_772_431_200,
+                1_772_431_200_000,
+                1_772_431_200_000_000,
+                1_772_431_200_000_000_000,
+                1_772_431_200_000_000_000,
+            ),
+        ])
+        .unwrap();
+        let names = |sql: &str| -> Vec<String> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+        let specs = [
+            ("s", "t_s", "n_s", 1_772_409_600i64, "2026-03-02 00:00:00"),
+            ("ms", "t_ms", "n_ms", 1_772_409_600_123i64, "2026-03-02 00:00:00.123"),
+            ("us", "t_us", "n_us", 1_772_409_600_123_457i64, "2026-03-02 00:00:00.123457"),
+            ("ns", "t_ns", "n_ns", 1_772_409_600_123_456_789i64, "2026-03-02 00:00:00.123456789"),
+        ];
+        let check = |phase: &str| {
+            for (label, t_key, n_key, lit, iso) in specs {
+                // Forward orientation: string ISO attr vs integer epoch literal (AttrNumCmp + generic).
+                for (op, expected) in [
+                    ("=", vec!["r2"]),
+                    ("!=", vec!["r1", "r3"]),
+                    (">=", vec!["r2", "r3"]),
+                    ("<", vec!["r1"]),
+                ] {
+                    for shape in [
+                        format!("SELECT name FROM spans WHERE attributes['{t_key}'] {op} {lit} ORDER BY name"),
+                        format!("WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['{t_key}'] {op} {lit} ORDER BY name"),
+                        format!("SELECT name FROM spans WHERE coalesce(attributes['{t_key}'], '') {op} {lit} ORDER BY name"),
+                        format!("SELECT name FROM (SELECT name, attributes FROM spans LIMIT 100) WHERE attributes['{t_key}'] {op} {lit} ORDER BY name"),
+                    ] {
+                        assert_eq!(names(&shape), expected, "{phase} fwd {label} {op}: {shape}");
+                    }
+                }
+                for shape in [
+                    format!("SELECT name FROM spans WHERE attributes['{t_key}'] IN ({lit}) ORDER BY name"),
+                    format!("WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['{t_key}'] IN ({lit}) ORDER BY name"),
+                    format!("SELECT name FROM spans WHERE attributes['{t_key}'] IN (SELECT {lit}) ORDER BY name"),
+                ] {
+                    assert_eq!(names(&shape), vec!["r2"], "{phase} fwd IN {label}: {shape}");
+                }
+                // Reverse orientation: numeric attr vs ISO datetime string literal (AttrStrCmp / AttrStrIn + generic).
+                for (op, expected) in [
+                    ("=", vec!["r2"]),
+                    ("!=", vec!["r1", "r3"]),
+                    (">=", vec!["r2", "r3"]),
+                    ("<", vec!["r1"]),
+                ] {
+                    for shape in [
+                        format!("SELECT name FROM spans WHERE attributes['{n_key}'] {op} '{iso}' ORDER BY name"),
+                        format!("WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['{n_key}'] {op} '{iso}' ORDER BY name"),
+                        format!("SELECT name FROM spans WHERE coalesce(attributes['{n_key}'], 0) {op} '{iso}' ORDER BY name"),
+                    ] {
+                        assert_eq!(names(&shape), expected, "{phase} rev {label} {op}: {shape}");
+                    }
+                }
+                for shape in [
+                    format!("SELECT name FROM spans WHERE attributes['{n_key}'] IN ('{iso}') ORDER BY name"),
+                    format!("WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['{n_key}'] IN ('{iso}') ORDER BY name"),
+                    format!("SELECT name FROM spans WHERE attributes['{n_key}'] IN (SELECT '{iso}') ORDER BY name"),
+                ] {
+                    assert_eq!(names(&shape), vec!["r2"], "{phase} rev IN {label}: {shape}");
+                }
+                for shape in [
+                    format!("SELECT name FROM spans WHERE attributes['{n_key}'] NOT IN ('{iso}') ORDER BY name"),
+                    format!("WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['{n_key}'] NOT IN ('{iso}') ORDER BY name"),
+                ] {
+                    assert_eq!(names(&shape), vec!["r1", "r3"], "{phase} rev NOT IN {label}: {shape}");
+                }
+            }
+            // Plain numeric string must stay exact numeric equality (never epoch-scaled).
+            assert!(
+                names("SELECT name FROM spans WHERE attributes['n_s'] = '1772409600000000000' ORDER BY name")
+                    .is_empty(),
+                "{phase}: plain numeric string must not epoch-scale"
+            );
+            assert!(
+                names("SELECT name FROM spans WHERE attributes['n_s'] IN ('1772409600000000000') ORDER BY name")
+                    .is_empty(),
+                "{phase}: plain numeric string IN must not epoch-scale"
+            );
+        };
+        check("memtable");
+        db.query("FLUSH").unwrap();
+        check("flushed");
+
+        // Level-1 apply keeps direct and CTE unscaled and matching for AttrNumCmp, AttrStrCmp, AttrStrIn.
+        {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            for shape in [
+                "SELECT name FROM spans WHERE attributes['t_ms'] = 1772409600123 ORDER BY name",
+                "WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['t_ms'] = 1772409600123 ORDER BY name",
+                "SELECT name FROM spans WHERE attributes['n_s'] = '2026-03-02 00:00:00' ORDER BY name",
+                "WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['n_s'] = '2026-03-02 00:00:00' ORDER BY name",
+                "SELECT name FROM spans WHERE attributes['n_s'] IN ('2026-03-02 00:00:00') ORDER BY name",
+                "WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['n_s'] IN ('2026-03-02 00:00:00') ORDER BY name",
+            ] {
+                assert!(names(shape).is_empty(), "level-1 should keep unscaled: {shape}");
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_attr_iso_datetime_epoch_seconds_consistent_direct_and_cte() {
+        let dir = test_temp_dir("span_attr_dt_epoch");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let make = |name: &str, t: &str, start_ns: u64| {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: name.into(),
+                kind: SpanKind::Llm,
+                start_ns,
+                end_ns: start_ns + 1_000,
+                ..Default::default()
+            };
+            sp.attributes.insert("t".into(), JsonValue::String(t.into()));
+            sp
+        };
+        db.ingest_spans(vec![
+            make("r1", "2026-03-01 23:00:00", 1_772_406_000_000_000_000),
+            make("r2", "2026-03-02 00:00:00", 1_772_409_600_000_000_000),
+            make("r3", "2026-03-02 06:00:00", 1_772_431_200_000_000_000),
+        ])
+        .unwrap();
+        let names = |sql: &str| -> Vec<String> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+        let check = |phase: &str| {
+            for shape in [
+                "SELECT name FROM spans WHERE attributes['t'] >= 1772409600 ORDER BY name",
+                "WITH x AS (SELECT * FROM spans) SELECT name FROM x WHERE attributes['t'] >= 1772409600 ORDER BY name",
+                "SELECT name FROM spans WHERE coalesce(attributes['t'], '') >= 1772409600 ORDER BY name",
+            ] {
+                assert_eq!(names(shape), vec!["r2", "r3"], "{phase}: {shape}");
+            }
+        };
+        check("memtable");
+        db.query("FLUSH").unwrap();
+        check("flushed");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level1_epoch_datetime_pushdown_and_dml_subquery_match_baseline() {
+        let dir = test_temp_dir("ct_dt_lvl1_parity");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        db.query(
+            "CREATE TABLE ev (k Int64, ts DateTime64(3,'UTC'), dt DateTime('UTC'), t9 DateTime64(9,'UTC')) \
+             ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO ev VALUES \
+             (1,'2026-03-01 23:00:00','2026-03-01 23:00:00','2026-03-01 23:00:00'),\
+             (2,'2026-03-02 00:00:00','2026-03-02 00:00:00','2026-03-02 00:00:00'),\
+             (3,'2026-03-02 06:00:00','2026-03-02 06:00:00','2026-03-02 06:00:00'),\
+             (4,'2026-03-03 00:00:00','2026-03-03 00:00:00','2026-03-03 00:00:00')",
+        )
+        .unwrap();
+        db.query("CREATE TABLE t_sub (k Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO t_sub VALUES (1),(2),(3),(4)").unwrap();
+
+        let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            for col in ["ts", "dt", "t9"] {
+                assert_eq!(
+                    keys(&format!("SELECT k FROM ev WHERE {col} >= 1772409600 ORDER BY k")),
+                    vec![2, 3, 4],
+                    "{phase} {col} >="
+                );
+                assert_eq!(
+                    keys(&format!("SELECT k FROM ev WHERE {col} < 1772409600 ORDER BY k")),
+                    vec![1],
+                    "{phase} {col} <"
+                );
+                assert_eq!(
+                    keys(&format!("SELECT k FROM ev WHERE {col} = 1772409600 ORDER BY k")),
+                    vec![2],
+                    "{phase} {col} ="
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM ev WHERE {col} BETWEEN 1772409600 AND 1772496000 ORDER BY k"
+                    )),
+                    vec![2, 3, 4],
+                    "{phase} {col} BETWEEN"
+                );
+                assert_eq!(
+                    keys(&format!("SELECT k FROM ev WHERE {col} >= 1772409600.0 ORDER BY k")),
+                    vec![2, 3, 4],
+                    "{phase} {col} >= float"
+                );
+            }
+        }
+        db.query("ALTER TABLE t_sub DELETE WHERE k IN (SELECT k FROM ev WHERE ts >= 1772409600)")
+            .unwrap();
+        assert_eq!(keys("SELECT k FROM t_sub ORDER BY k"), vec![1]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_table_int_stored_datetime_parity_and_level1_quoted() {
+        let dir = test_temp_dir("ct_dt_int_cells");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // Level 2: DateTime64(3), DateTime, and Date tables with integer-inserted cells
+        // (1772409600123 ms < 1772409601 s < 1772409602 s).
+        for (tag, ty) in [
+            ("ms", "DateTime64(3,'UTC')"),
+            ("dt", "DateTime('UTC')"),
+            ("d", "Date"),
+        ] {
+            let rd = format!("ti_rd_{tag}");
+            db.query(&format!(
+                "CREATE TABLE {rd} (k Int64, ts {ty}) ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {rd} VALUES (1, 1772409600123), (2, 1772409601), (3, 1772409602)"
+            ))
+            .unwrap();
+            for phase in ["memtable", "flushed"] {
+                if phase == "flushed" {
+                    db.query("FLUSH").unwrap();
+                }
+                for (op, expected) in [
+                    (">=", vec![2, 3]),
+                    ("<", vec![1]),
+                    ("=", vec![2]),
+                ] {
+                    let sel = keys(&format!(
+                        "SELECT k FROM {rd} WHERE ts {op} 1772409601 ORDER BY k"
+                    ));
+                    let cte = keys(&format!(
+                        "WITH x AS (SELECT * FROM {rd}) SELECT k FROM x WHERE ts {op} 1772409601 ORDER BY k"
+                    ));
+                    assert_eq!(sel, expected, "{tag} {phase} SELECT {op}");
+                    assert_eq!(cte, expected, "{tag} {phase} CTE {op}");
+
+                    for kind in ["alter", "sql"] {
+                        let tbl = format!("ti_{kind}_{tag}_{phase}_{}", op.len() + if op == "<" { 10 } else if op == "=" { 20 } else { 30 });
+                        db.query(&format!(
+                            "CREATE TABLE {tbl} (k Int64, ts {ty}) ENGINE = MergeTree ORDER BY k"
+                        ))
+                        .unwrap();
+                        db.query(&format!(
+                            "INSERT INTO {tbl} VALUES (1, 1772409600123), (2, 1772409601), (3, 1772409602)"
+                        ))
+                        .unwrap();
+                        if phase == "flushed" {
+                            db.query("FLUSH").unwrap();
+                        }
+                        if kind == "alter" {
+                            db.query(&format!(
+                                "ALTER TABLE {tbl} DELETE WHERE ts {op} 1772409601"
+                            ))
+                            .unwrap();
+                        } else {
+                            db.query(&format!("DELETE FROM {tbl} WHERE ts {op} 1772409601"))
+                                .unwrap();
+                        }
+                        let survivors = keys(&format!("SELECT k FROM {tbl} ORDER BY k"));
+                        let exp_survivors: Vec<i64> = [1, 2, 3]
+                            .into_iter()
+                            .filter(|k| !expected.contains(k))
+                            .collect();
+                        assert_eq!(survivors, exp_survivors, "{tag} {phase} {kind} DELETE {op}");
+                    }
+                }
+            }
+        }
+
+        // Level 1: quoted string comparison on Int-stored cells preserves baseline `as_i64 raw OR scaled`.
+        {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                keys("SELECT k FROM ti_rd_ms WHERE ts >= '1772409601' ORDER BY k"),
+                vec![1, 2, 3],
+                "level-1 quoted >= must match baseline raw-OR-scaled"
+            );
+            assert_eq!(
+                keys("SELECT k FROM ti_rd_ms WHERE ts = '1772409601' ORDER BY k"),
+                vec![2],
+                "level-1 quoted = must match baseline raw-OR-scaled"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decimal_epoch_string_level1_delete_matches_baseline() {
+        let dir = test_temp_dir("ct_dt_dec_epoch_lvl1");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE dec_ev (k Int64, created_at DateTime64(6,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO dec_ev VALUES (1, '1772409600123.456')")
+            .unwrap();
+        {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            db.query("ALTER TABLE dec_ev DELETE WHERE created_at = 1772409600123456000")
+                .unwrap();
+        }
+        assert!(
+            db.query("SELECT k FROM dec_ev ORDER BY k")
+                .unwrap()
+                .rows
+                .is_empty(),
+            "level-1 DELETE with baseline float-rounded decimal epoch string must delete row 1"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_json_with_ts_total_order_and_asof_join() {
+        use std::cmp::Ordering;
+
+        let vals = [
+            JsonValue::Int(1_772_496_000),
+            JsonValue::Int(1_772_409_600_000),
+            JsonValue::String("2026-03-02 12:00:00".into()),
+        ];
+        for is_ts in [true, false] {
+            for declared_ts in [true, false] {
+                for (i, a) in vals.iter().enumerate() {
+                    assert_eq!(
+                        compare_json_with_ts_declared(a, a, is_ts, declared_ts),
+                        Ordering::Equal
+                    );
+                    for (j, b) in vals.iter().enumerate() {
+                        let ab = compare_json_with_ts_declared(a, b, is_ts, declared_ts);
+                        let ba = compare_json_with_ts_declared(b, a, is_ts, declared_ts);
+                        assert_eq!(
+                            ab,
+                            ba.reverse(),
+                            "antisymmetry is_ts={is_ts} declared_ts={declared_ts} ({i},{j})"
+                        );
+                        for (k, c) in vals.iter().enumerate() {
+                            let bc = compare_json_with_ts_declared(b, c, is_ts, declared_ts);
+                            let ac = compare_json_with_ts_declared(a, c, is_ts, declared_ts);
+                            if ab == Ordering::Less && bc == Ordering::Less {
+                                assert_eq!(
+                                    ac,
+                                    Ordering::Less,
+                                    "transitivity < is_ts={is_ts} declared_ts={declared_ts} ({i},{j},{k})"
+                                );
+                            }
+                            if ab == Ordering::Equal && bc == Ordering::Equal {
+                                assert_eq!(
+                                    ac,
+                                    Ordering::Equal,
+                                    "transitivity == is_ts={is_ts} declared_ts={declared_ts} ({i},{j},{k})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // End-to-end ASOF JOIN with > 20 rows in the right bucket so sort_by merges.
+        let dir = test_temp_dir("ct_dt_asof_mixed");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE al (k Int64, grp Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO al VALUES (1, 1, '2026-03-02 13:00:00')")
+            .unwrap();
+        db.query(
+            "CREATE TABLE ar_mixed (id Int64, grp Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE ar_iso (id Int64, grp Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        let mut mixed_vals = vec![
+            "(1, 1, 1772496000)".to_string(),
+            "(2, 1, 1772409600000)".to_string(),
+            "(3, 1, '2026-03-02 12:00:00')".to_string(),
+        ];
+        let mut iso_vals = vec![
+            "(1, 1, '2026-03-03 00:00:00')".to_string(),
+            "(2, 1, '2026-03-02 00:00:00')".to_string(),
+            "(3, 1, '2026-03-02 12:00:00')".to_string(),
+        ];
+        for i in 4..=28 {
+            let s = format!("2026-03-01 00:{:02}:00", i);
+            mixed_vals.push(format!("({i}, 1, '{s}')"));
+            iso_vals.push(format!("({i}, 1, '{s}')"));
+        }
+        db.query(&format!("INSERT INTO ar_mixed VALUES {}", mixed_vals.join(",")))
+            .unwrap();
+        db.query(&format!("INSERT INTO ar_iso VALUES {}", iso_vals.join(",")))
+            .unwrap();
+        let mixed_id = db
+            .query("SELECT r.id FROM al l ASOF JOIN ar_mixed r ON l.grp = r.grp AND l.ts >= r.ts")
+            .unwrap()
+            .rows;
+        let iso_id = db
+            .query("SELECT r.id FROM al l ASOF JOIN ar_iso r ON l.grp = r.grp AND l.ts >= r.ts")
+            .unwrap()
+            .rows;
+        assert_eq!(mixed_id, iso_id);
+        assert_eq!(mixed_id[0][0], JsonValue::Int(3));
+
+        // CTE right-hand side retains declared temporal column class for ASOF JOIN.
+        let cte_mixed_id = db
+            .query(
+                "WITH rc AS (SELECT id, grp, ts FROM ar_mixed) \
+                 SELECT r.id FROM al l ASOF JOIN rc r ON l.grp = r.grp AND l.ts >= r.ts",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(cte_mixed_id, iso_id);
+
+        // At apply level 1 (replicated apply below LEVEL_EPOCH_DATETIME_COMPARE), declared
+        // temporal ASOF JOIN keeps unscaled baseline ordering: `1772452800` (2026-03-02 12:00:00
+        // in seconds) matches ISO row 103 (06:00:00) at level 2, whereas at level 1 unscaled
+        // comparison orders `1772409600 < 1772452800 < 1772496000000 < 1772431200000000000` and
+        // matches raw row 101.
+        db.query("INSERT INTO al VALUES (2, 2, 1772452800)")
+            .unwrap();
+        db.query(
+            "INSERT INTO ar_mixed VALUES \
+             (101, 2, 1772409600), (102, 2, 1772496000000), (103, 2, '2026-03-02 06:00:00')",
+        )
+        .unwrap();
+        let lvl2_grp2 = db
+            .query(
+                "SELECT r.id FROM al l ASOF JOIN ar_mixed r \
+                 ON l.grp = r.grp AND l.ts >= r.ts WHERE l.k = 2",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            lvl2_grp2,
+            vec![vec![JsonValue::Int(103)]],
+            "level 2: 1772452800 s (12:00:00) must match ISO row 103 (06:00:00)"
+        );
+        let lvl1_grp2 = {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            db.query(
+                "SELECT r.id FROM al l ASOF JOIN ar_mixed r \
+                 ON l.grp = r.grp AND l.ts >= r.ts WHERE l.k = 2",
+            )
+            .unwrap()
+            .rows
+        };
+        assert_eq!(
+            lvl1_grp2,
+            vec![vec![JsonValue::Int(101)]],
+            "level 1: unscaled baseline ASOF comparison must match raw row 101"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asof_join_plain_numeric_keys_no_tier_scaling() {
+        let dir = test_temp_dir("asof_plain_numeric_keys");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // Case 1: Plain Int64 keys straddling epoch tier boundaries (1e10, 1e13, 1e16).
+        db.query("CREATE TABLE li (grp Int64, v Int64) ENGINE = MergeTree ORDER BY grp")
+            .unwrap();
+        db.query("CREATE TABLE ri (id Int64, grp Int64, v Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "INSERT INTO li VALUES \
+             (1, 10000000000), \
+             (2, 10000000000000), \
+             (3, 10000000000000000)",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO ri VALUES \
+             (10, 1, 9999999999), (11, 1, 10000000001), \
+             (20, 2, 9999999999999), (21, 2, 10000000000001), \
+             (30, 3, 9999999999999999), (31, 3, 10000000000000001)",
+        )
+        .unwrap();
+
+        let ge_rows = db
+            .query(
+                "SELECT l.grp, r.id FROM li l ASOF JOIN ri r \
+                 ON l.grp = r.grp AND l.v >= r.v ORDER BY l.grp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            ge_rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(10)],
+                vec![JsonValue::Int(2), JsonValue::Int(20)],
+                vec![JsonValue::Int(3), JsonValue::Int(30)],
+            ]
+        );
+        let gt_rows = db
+            .query(
+                "SELECT l.grp, r.id FROM li l ASOF JOIN ri r \
+                 ON l.grp = r.grp AND l.v > r.v ORDER BY l.grp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(gt_rows, ge_rows);
+        let le_rows = db
+            .query(
+                "SELECT l.grp, r.id FROM li l ASOF JOIN ri r \
+                 ON l.grp = r.grp AND l.v <= r.v ORDER BY l.grp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            le_rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(11)],
+                vec![JsonValue::Int(2), JsonValue::Int(21)],
+                vec![JsonValue::Int(3), JsonValue::Int(31)],
+            ]
+        );
+        let lt_rows = db
+            .query(
+                "SELECT l.grp, r.id FROM li l ASOF JOIN ri r \
+                 ON l.grp = r.grp AND l.v < r.v ORDER BY l.grp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(lt_rows, le_rows);
+
+        // Case 2: Plain Float64 keys including negative floats.
+        db.query("CREATE TABLE lf (k Int64, grp Int64, v Float64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE rf (id Int64, grp Int64, v Float64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO lf VALUES (1, 1, 3.0), (2, 1, -1.5), (3, 1, -5.0)")
+            .unwrap();
+        db.query("INSERT INTO rf VALUES (10, 1, -2.0), (11, 1, 5.0)")
+            .unwrap();
+
+        let f_ge = db
+            .query(
+                "SELECT l.k, r.id FROM lf l ASOF JOIN rf r \
+                 ON l.grp = r.grp AND l.v >= r.v ORDER BY l.k",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            f_ge,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(10)],
+                vec![JsonValue::Int(2), JsonValue::Int(10)],
+            ]
+        );
+        let f_le = db
+            .query(
+                "SELECT l.k, r.id FROM lf l ASOF JOIN rf r \
+                 ON l.grp = r.grp AND l.v <= r.v ORDER BY l.k",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            f_le,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(11)],
+                vec![JsonValue::Int(2), JsonValue::Int(11)],
+                vec![JsonValue::Int(3), JsonValue::Int(10)],
+            ]
+        );
+
+        // Case 3: Plain Int64 columns with timestamp-like names alongside a declared DateTime64
+        // column on the same tables must still order raw without tier scaling.
+        db.query(
+            "CREATE TABLE l_named \
+             (grp Int64, timestamp Int64, dt DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY grp",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE r_named \
+             (id Int64, grp Int64, timestamp Int64, dt DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO l_named VALUES (1, 10000000000, '2026-03-02 00:00:00')")
+            .unwrap();
+        db.query(
+            "INSERT INTO r_named VALUES \
+             (10, 1, 9999999999, '2026-03-02 00:00:00'), \
+             (11, 1, 10000000001, '2026-03-02 00:00:00')",
+        )
+        .unwrap();
+        let named_ge = db
+            .query(
+                "SELECT r.id FROM l_named l ASOF JOIN r_named r \
+                 ON l.grp = r.grp AND l.timestamp >= r.timestamp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(named_ge, vec![vec![JsonValue::Int(10)]]);
+
+        // Case 4: CTE right-hand side on plain Int64 ASOF key stays unscaled.
+        let cte_ge = db
+            .query(
+                "WITH rc AS (SELECT id, grp, timestamp FROM r_named) \
+                 SELECT r.id FROM l_named l ASOF JOIN rc r \
+                 ON l.grp = r.grp AND l.timestamp >= r.timestamp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(cte_ge, vec![vec![JsonValue::Int(10)]]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numeric_in_keys_baseline_budget_no_epoch_overhead() {
+        let dir = test_temp_dir("num_in_keys_budget");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE t (id Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE src (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t VALUES (1,'2026-03-02 00:00:00'),(2,'2026-03-02 06:00:00')")
+            .unwrap();
+        db.query("INSERT INTO src VALUES (1)").unwrap();
+
+        let schema = db.custom_tables().describe_table("t").unwrap();
+        let sub_stmt = match crate::query::parser::parse_query("SELECT id FROM src").unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let key = format!("{sub_stmt:?}");
+        let n = 1024usize;
+        let set: HashSet<TypedGroupKey> = (1..=n as i64).map(TypedGroupKey::Int).collect();
+
+        // Production precompute_dml_subqueries decision on a declared Int64 LHS (`id`):
+        // `build_num_ts` is false, so N * KEY_BYTES suffices with zero TS_KEY_BYTES overhead.
+        {
+            let mut ctx = EvalContext::default();
+            ctx.comparison_sources.bind_custom(&schema, "t");
+            ctx.in_subqueries.insert(key.clone(), set.clone());
+            let expr = Expr::InSubquery {
+                expr: Box::new(Expr::Column("id".into())),
+                subquery: Box::new(sub_stmt.clone()),
+            };
+            let qctx = QueryExecutionContext::new(None, n * NumericInKeys::KEY_BYTES, None);
+            precompute_dml_subqueries(&db, "t", &expr, &mut ctx, Instant::now(), None, "", &qctx)
+                .expect("Int64 LHS must fit in N * KEY_BYTES without TS_KEY_BYTES overhead");
+            let built = ctx
+                .extras
+                .as_ref()
+                .and_then(|e| e.numeric_in_keys.get(&key))
+                .expect("NumericInKeys must be built for DML");
+            assert_eq!(built.from_num.len(), n);
+            assert!(!built.has_num_ts);
+            assert!(built.from_num_ts.is_empty());
+            assert!(built.from_text_ts.is_empty());
+        }
+
+        // Contrast: declared DateTime64 LHS (`ts`) at level 2 sets `build_num_ts = true`,
+        // rejecting an N * KEY_BYTES budget and succeeding with N * (KEY_BYTES + TS_KEY_BYTES).
+        {
+            let mut ctx = EvalContext::default();
+            ctx.comparison_sources.bind_custom(&schema, "t");
+            ctx.in_subqueries.insert(key.clone(), set.clone());
+            let expr = Expr::InSubquery {
+                expr: Box::new(Expr::Column("ts".into())),
+                subquery: Box::new(sub_stmt.clone()),
+            };
+            let tight = QueryExecutionContext::new(None, n * NumericInKeys::KEY_BYTES, None);
+            let err = precompute_dml_subqueries(
+                &db,
+                "t",
+                &expr,
+                &mut ctx,
+                Instant::now(),
+                None,
+                "",
+                &tight,
+            );
+            assert!(
+                matches!(err, Err(DbError::ResourceExhausted(_))),
+                "DateTime64 LHS should reserve TS_KEY_BYTES at level 2, got: {err:?}"
+            );
+
+            let mut ctx_ok = EvalContext::default();
+            ctx_ok.comparison_sources.bind_custom(&schema, "t");
+            ctx_ok.in_subqueries.insert(key.clone(), set);
+            let enough = QueryExecutionContext::new(
+                None,
+                n * (NumericInKeys::KEY_BYTES + NumericInKeys::TS_KEY_BYTES),
+                None,
+            );
+            precompute_dml_subqueries(
+                &db,
+                "t",
+                &expr,
+                &mut ctx_ok,
+                Instant::now(),
+                None,
+                "",
+                &enough,
+            )
+            .expect("DateTime64 LHS must fit in N * (KEY_BYTES + TS_KEY_BYTES)");
+            let built = ctx_ok
+                .extras
+                .as_ref()
+                .and_then(|e| e.numeric_in_keys.get(&key))
+                .expect("NumericInKeys must be built for temporal DML");
+            assert!(built.has_num_ts);
+            assert_eq!(built.from_num_ts.len(), n);
+        }
+
+        // End-to-end DML on the Int64 column succeeds cleanly.
+        db.query("ALTER TABLE t DELETE WHERE id IN (SELECT id FROM src)")
+            .unwrap();
+        let survivors: Vec<i64> = db
+            .query("SELECT id FROM t ORDER BY id")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(survivors, vec![2]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level1_declared_temporal_generic_and_between_match_baseline() {
+        let dir = test_temp_dir("ct_dt_lvl1_generic_between");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // Declared temporal column `ts` (not in the column-name heuristic list):
+        // Int-stored cell 1772409600123 compared against quoted numeric string `'1772409601'`.
+        // At level 1 (baseline), `is_ts` is false for `ts`, so `'1772409601'` parses as a plain
+        // number (1772409600123 >= 1772409601 is true, and NOT between 1772409600 and 1772409602).
+        for tbl in ["l1_int", "l1_int_ad", "l1_int_df"] {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (k Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!("INSERT INTO {tbl} VALUES (1, 1772409600123)"))
+                .unwrap();
+        }
+        // ISO string cell `'2026-03-02 00:00:00'` compared against `'2026-03-02T00:00:00Z'`:
+        // At level 1 (baseline), `is_ts` is false for `ts`, so String-vs-String is lexicographic
+        // (`' ' < 'T'`, not equal); at level 2 (direct), both parse to the same UTC nanosecond.
+        for tbl in ["l1_iso", "l1_iso_ad"] {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (k Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, '2026-03-02 00:00:00')"
+            ))
+            .unwrap();
+        }
+
+        {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                keys("WITH x AS (SELECT * FROM l1_int) SELECT k FROM x WHERE ts >= '1772409601' ORDER BY k"),
+                vec![1],
+                "level-1 CTE >= on Int-stored ts must use unscaled numeric compare"
+            );
+            assert!(
+                keys("WITH x AS (SELECT * FROM l1_int) SELECT k FROM x WHERE ts BETWEEN '1772409600' AND '1772409602' ORDER BY k")
+                    .is_empty(),
+                "level-1 CTE BETWEEN on Int-stored ts must keep baseline is_ts=false"
+            );
+            assert_eq!(
+                keys("SELECT k FROM l1_int GROUP BY k, ts HAVING ts >= '1772409601' ORDER BY k"),
+                vec![1],
+                "level-1 HAVING >= on Int-stored ts must match baseline"
+            );
+            assert!(
+                keys("SELECT k FROM l1_int GROUP BY k, ts HAVING ts BETWEEN '1772409600' AND '1772409602' ORDER BY k")
+                    .is_empty(),
+                "level-1 HAVING BETWEEN on Int-stored ts must match baseline"
+            );
+            db.query("ALTER TABLE l1_int_ad DELETE WHERE ts >= '1772409601'")
+                .unwrap();
+            assert!(
+                keys("SELECT k FROM l1_int_ad ORDER BY k").is_empty(),
+                "level-1 ALTER DELETE >= must match baseline"
+            );
+            db.query("DELETE FROM l1_int_df WHERE ts BETWEEN '1772409600' AND '1772409602'")
+                .unwrap();
+            assert_eq!(
+                keys("SELECT k FROM l1_int_df ORDER BY k"),
+                vec![1],
+                "level-1 DELETE FROM BETWEEN must match baseline"
+            );
+
+            assert!(
+                keys("WITH x AS (SELECT * FROM l1_iso) SELECT k FROM x WHERE ts = '2026-03-02T00:00:00Z' ORDER BY k")
+                    .is_empty(),
+                "level-1 CTE String-vs-String on non-heuristic ts must keep lexicographic baseline"
+            );
+            assert!(
+                keys("WITH x AS (SELECT * FROM l1_iso) SELECT k FROM x WHERE ts BETWEEN '2026-03-02T00:00:00Z' AND '2026-03-02T00:00:00Z' ORDER BY k")
+                    .is_empty(),
+                "level-1 CTE BETWEEN String-vs-String on non-heuristic ts must keep lexicographic baseline"
+            );
+            db.query("ALTER TABLE l1_iso_ad DELETE WHERE ts = '2026-03-02T00:00:00Z'")
+                .unwrap();
+            assert_eq!(
+                keys("SELECT k FROM l1_iso_ad ORDER BY k"),
+                vec![1],
+                "level-1 ALTER DELETE String-vs-String must keep baseline"
+            );
+        }
+
+        // Level 2 (direct statement): declared temporal `ts` normalizes both formats and epoch tiers.
+        assert!(
+            keys("WITH x AS (SELECT * FROM l1_int) SELECT k FROM x WHERE ts >= '1772409601' ORDER BY k")
+                .is_empty(),
+            "level-2 CTE >= on Int-stored ts scales 1772409600123ms < 1772409601s"
+        );
+        assert_eq!(
+            keys("WITH x AS (SELECT * FROM l1_int) SELECT k FROM x WHERE ts BETWEEN '1772409600' AND '1772409602' ORDER BY k"),
+            vec![1],
+            "level-2 CTE BETWEEN on Int-stored ts matches 1772409600123ms in [1772409600s, 1772409602s]"
+        );
+        assert_eq!(
+            keys("WITH x AS (SELECT * FROM l1_iso) SELECT k FROM x WHERE ts = '2026-03-02T00:00:00Z' ORDER BY k"),
+            vec![1],
+            "level-2 CTE String-vs-String on declared temporal ts matches UTC instant"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_numeric_timestamp_named_column_between_no_tier_scaling() {
+        let dir = test_temp_dir("plain_num_ts_name_between");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // Plain Int64 columns whose names appear in `is_timestamp_col_name`:
+        // 9_999_999_999 (< 10^10) and 10_000_000_000 (>= 10^10) straddle the sec/ms boundary,
+        // so erroneous tier-scaling inverts their order.
+        let setup_num = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (k Int64, timestamp Int64, created_at Int64, version_ns Int64) \
+                 ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES \
+                 (1, 5, 5, 5), \
+                 (2, 9999999999, 9999999999, 9999999999), \
+                 (3, 10000000001, 10000000001, 10000000001)"
+            ))
+            .unwrap();
+        };
+
+        setup_num("pn_rd");
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            for col in ["timestamp", "created_at", "version_ns"] {
+                for shape in [
+                    format!("SELECT k FROM pn_rd WHERE {col} BETWEEN 1 AND 10000000000 ORDER BY k"),
+                    format!("WITH x AS (SELECT * FROM pn_rd) SELECT k FROM x WHERE {col} BETWEEN 1 AND 10000000000 ORDER BY k"),
+                    format!("SELECT k FROM pn_rd WHERE {col} >= 1 AND {col} <= 10000000000 ORDER BY k"),
+                    format!("SELECT k FROM pn_rd GROUP BY k, {col} HAVING {col} BETWEEN 1 AND 10000000000 ORDER BY k"),
+                ] {
+                    assert_eq!(keys(&shape), vec![1, 2], "{phase} {col}: {shape}");
+                }
+            }
+        }
+
+        setup_num("pn_del_sql");
+        db.query("DELETE FROM pn_del_sql WHERE timestamp BETWEEN 1 AND 10000000000")
+            .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM pn_del_sql ORDER BY k"),
+            vec![3],
+            "DELETE FROM on Int64 timestamp BETWEEN must delete both rows 1 and 2"
+        );
+
+        setup_num("pn_del_ad");
+        db.query("ALTER TABLE pn_del_ad DELETE WHERE created_at BETWEEN 1 AND 10000000000")
+            .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM pn_del_ad ORDER BY k"),
+            vec![3],
+            "ALTER DELETE on Int64 created_at BETWEEN must delete both rows 1 and 2"
+        );
+
+        // Plain String column named `timestamp`: numeric strings stay lexicographic, never tier-scaled.
+        db.query(
+            "CREATE TABLE pn_str (k Int64, timestamp String) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO pn_str VALUES (1, '10'), (2, '2'), (3, '9999999999')")
+            .unwrap();
+        assert_eq!(
+            keys("WITH x AS (SELECT * FROM pn_str) SELECT k FROM x WHERE timestamp > '2' ORDER BY k"),
+            vec![3],
+            "plain String column named timestamp must compare lexicographically, not epoch-scale"
+        );
+
+        // Contrast: declared DateTime64 column DOES epoch-scale Int-stored cells in BETWEEN/HAVING/DML.
+        db.query(
+            "CREATE TABLE dt_btw (k Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO dt_btw VALUES (1, 1772409600123), (2, 1772409601), (3, 1772409602)",
+        )
+        .unwrap();
+        for shape in [
+            "SELECT k FROM dt_btw WHERE ts BETWEEN 1772409601 AND 1772409602 ORDER BY k",
+            "WITH x AS (SELECT * FROM dt_btw) SELECT k FROM x WHERE ts BETWEEN 1772409601 AND 1772409602 ORDER BY k",
+            "SELECT k FROM dt_btw GROUP BY k, ts HAVING ts BETWEEN 1772409601 AND 1772409602 ORDER BY k",
+            "SELECT k FROM dt_btw WHERE coalesce(ts, ts) >= 1772409601 ORDER BY k",
+        ] {
+            assert_eq!(keys(shape), vec![2, 3], "declared DateTime64: {shape}");
+        }
+        db.query("DELETE FROM dt_btw WHERE ts BETWEEN 1772409601 AND 1772409602")
+            .unwrap();
+        assert_eq!(keys("SELECT k FROM dt_btw ORDER BY k"), vec![1]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_table_float_stored_datetime_negative_and_large_parity() {
+        let dir = test_temp_dir("ct_dt_float_edge_parity");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        let setup = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (k Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, -5.0), (2, 1772409600.0), (3, 1772409602.0), (4, 1e25)"
+            ))
+            .unwrap();
+        };
+
+        setup("fl_rd");
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            for (op, expected) in [
+                ("<", vec![1, 2]),
+                ("<=", vec![1, 2]),
+                (">=", vec![3, 4]),
+                (">", vec![3, 4]),
+            ] {
+                let sel = keys(&format!(
+                    "SELECT k FROM fl_rd WHERE ts {op} 1772409601 ORDER BY k"
+                ));
+                let cte = keys(&format!(
+                    "WITH x AS (SELECT * FROM fl_rd) SELECT k FROM x WHERE ts {op} 1772409601 ORDER BY k"
+                ));
+                assert_eq!(sel, expected, "{phase} SELECT {op}");
+                assert_eq!(cte, expected, "{phase} CTE {op}");
+            }
+            assert_eq!(
+                keys("SELECT k FROM fl_rd WHERE ts = 1772409600 ORDER BY k"),
+                vec![2],
+                "{phase} SELECT ="
+            );
+            assert_eq!(
+                keys("WITH x AS (SELECT * FROM fl_rd) SELECT k FROM x WHERE ts = 1772409600 ORDER BY k"),
+                vec![2],
+                "{phase} CTE ="
+            );
+        }
+
+        setup("fl_del_lt");
+        db.query("FLUSH").unwrap();
+        db.query("ALTER TABLE fl_del_lt DELETE WHERE ts < 1772409601")
+            .unwrap();
+        assert_eq!(keys("SELECT k FROM fl_del_lt ORDER BY k"), vec![3, 4]);
+
+        setup("fl_del_ge");
+        db.query("FLUSH").unwrap();
+        db.query("DELETE FROM fl_del_ge WHERE ts >= 1772409601")
+            .unwrap();
+        assert_eq!(keys("SELECT k FROM fl_del_ge ORDER BY k"), vec![1, 2]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cast_declared_temporal_to_numeric_no_tier_scaling() {
+        let dir = test_temp_dir("cast_temporal_to_numeric");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        db.query(
+            "CREATE TABLE t (k Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO t VALUES (1, 1772409600), (2, 1772409600123)")
+            .unwrap();
+
+        // Explicit numeric casts must use raw numeric ordering even when the source column is
+        // declared DateTime64 and values straddle 1e10.
+        assert_eq!(
+            keys("SELECT k FROM t WHERE CAST(ts AS Int64) < 10000000000 ORDER BY k"),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t WHERE CAST(ts AS Float64) < 10000000000 ORDER BY k"),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t WHERE CAST(ts AS Int64) BETWEEN 1000000000 AND 10000000000 ORDER BY k"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t WHERE CAST(ts AS Int64) IN (1772409600000) ORDER BY k"),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            keys("SELECT k FROM t WHERE CAST(ts AS Int64) IN (1772409600) ORDER BY k"),
+            vec![1]
+        );
+
+        // ASOF JOIN on CAST(ts AS Int64) straddling 1e10 must also keep raw numeric ordering.
+        db.query(
+            "CREATE TABLE lc (grp Int64, ts DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY grp",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE rc (id Int64, grp Int64, v Int64) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO lc VALUES (1, 10000000000)").unwrap();
+        db.query("INSERT INTO rc VALUES (10, 1, 9999999999), (11, 1, 10000000001)")
+            .unwrap();
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM lc l ASOF JOIN rc r \
+                 ON l.grp = r.grp AND CAST(l.ts AS Int64) >= r.v"
+            ),
+            vec![10]
+        );
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM lc l ASOF JOIN rc r \
+                 ON l.grp = r.grp AND CAST(l.ts AS Int64) <= r.v"
+            ),
+            vec![11]
+        );
+
+        // Contrast: bare declared temporal columns and COALESCE preserve temporal classification,
+        // while explicit CAST expressions are never re-classified as declared temporal.
+        let mut cs = ComparisonSources::default();
+        let schema = db.custom_tables().describe_table("t").unwrap();
+        cs.bind_col_classes_schema(&schema, "t");
+        assert!(cs.temporal_expr(&Expr::Column("ts".into())));
+        assert!(cs.temporal_expr(&Expr::Function {
+            name: "COALESCE".into(),
+            args: vec![Expr::Column("ts".into()), Expr::Literal(Literal::Null)],
+        }));
+        for target_type in [
+            "Int64",
+            "Float64",
+            "String",
+            "DateTime",
+            "DateTime64(3,'UTC')",
+            "Nullable(DateTime)",
+            "Timestamp",
+        ] {
+            assert!(
+                !cs.temporal_expr(&Expr::Cast {
+                    expr: Box::new(Expr::Column("ts".into())),
+                    target_type: target_type.into(),
+                }),
+                "CAST(ts AS {target_type}) must not be treated as declared temporal"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cast_to_datetime_pre_1970_04_26_no_double_scaling() {
+        // Verify allocation-free `is_datetime_cast_target` matches `eval_cast_value` 1-to-1.
+        for ty in [
+            "DateTime",
+            "datetime",
+            "DateTime('UTC')",
+            "DateTime64(3)",
+            "DateTime64(9,'UTC')",
+            "Nullable(DateTime)",
+            "LowCardinality(Nullable(DateTime64(6,'UTC')))",
+            "Timestamp",
+            "TIMESTAMP(3)",
+            "timestamptz",
+            "TIMESTAMP WITH TIME ZONE",
+            "timestamp   without   time   zone",
+        ] {
+            assert!(
+                is_datetime_cast_target(ty),
+                "{ty} must be classified as AlreadyUnixNs"
+            );
+        }
+        for ty in [
+            "Date",
+            "Date32",
+            "Nullable(Date)",
+            "Int64",
+            "Float64",
+            "String",
+            "Array(DateTime)",
+        ] {
+            assert!(
+                !is_datetime_cast_target(ty),
+                "{ty} must NOT be classified as AlreadyUnixNs"
+            );
+        }
+
+        let dir = test_temp_dir("cast_dt_pre_1970_04_26");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // `1970-04-25 00:00:00` is 9,849,600 s = 9,849,600,000,000,000 ns (< 1e16),
+        // `1970-04-26 00:00:00` is 9,936,000 s = 9,936,000,000,000,000 ns (< 1e16),
+        // `1970-04-27 00:00:00` is 10,022,400 s = 10,022,400,000,000,000 ns (>= 1e16).
+        // `CAST(... AS DateTime/DateTime64/Timestamp)` already evaluates to Unix nanoseconds, so
+        // comparing it against another cast, ISO text, a declared temporal column, BETWEEN, IN
+        // list/subquery, or ASOF JOIN must never tier-scale it again.
+        db.query(
+            "CREATE TABLE t_str (k Int64, a String, b String) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_str VALUES (1, '1970-04-25 00:00:00', '1970-04-27 00:00:00')",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE t_dt (k Int64, a DateTime64(3,'UTC'), b DateTime64(3,'UTC')) \
+             ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_dt VALUES (1, '1970-04-25 00:00:00', '1970-04-27 00:00:00')",
+        )
+        .unwrap();
+
+        // 1. Cast vs Cast + Cast vs ISO text (both directions) across DateTime/DateTime64/Timestamp.
+        for tbl in ["t_str", "t_dt"] {
+            for ty in [
+                "DateTime",
+                "DateTime64(3)",
+                "DateTime64(9)",
+                "Timestamp",
+                "Nullable(DateTime)",
+            ] {
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) < CAST(b AS {ty})"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} cast < cast"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) >= CAST(b AS {ty})"
+                    )),
+                    Vec::<i64>::new(),
+                    "{tbl} {ty} cast >= cast"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) = CAST(a AS {ty})"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} cast = cast"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) < '1970-04-26 00:00:00'"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} cast < iso"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE '1970-04-26 00:00:00' > CAST(a AS {ty})"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} iso > cast"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) = '1970-04-25 00:00:00'"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} cast = iso"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE '1970-04-25 00:00:00' = CAST(a AS {ty})"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} iso = cast"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) > '1970-04-26 00:00:00'"
+                    )),
+                    Vec::<i64>::new(),
+                    "{tbl} {ty} cast > iso"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) \
+                         BETWEEN '1970-04-24 00:00:00' AND '1970-04-26 00:00:00'"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} BETWEEN iso"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) \
+                         BETWEEN '1970-04-26 00:00:00' AND '1970-04-27 00:00:00'"
+                    )),
+                    Vec::<i64>::new(),
+                    "{tbl} {ty} BETWEEN out-of-range iso"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) IN ('1970-04-25 00:00:00')"
+                    )),
+                    vec![1],
+                    "{tbl} {ty} IN (iso)"
+                );
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE CAST(a AS {ty}) IN ('1970-04-26 00:00:00')"
+                    )),
+                    Vec::<i64>::new(),
+                    "{tbl} {ty} IN (other iso)"
+                );
+            }
+        }
+        // Constant DateTime cast against ISO text must also stay unscaled.
+        assert_eq!(
+            keys("SELECT k FROM t_str WHERE CAST('1970-04-25 00:00:00' AS DateTime) < '1970-04-26 00:00:00'"),
+            vec![1]
+        );
+
+        // 2. Cast vs declared temporal column storing ISO string, epoch seconds, and epoch ns.
+        db.query(
+            "CREATE TABLE t_mix (k Int64, a String, ts_col DateTime64(3,'UTC'), \
+             ts_lo DateTime, ts_hi DateTime) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        // Row 1: ts_col = ISO '1970-04-26 00:00:00' (> 04-25)
+        // Row 2: ts_col = epoch seconds 9_936_000 ('1970-04-26 00:00:00', > 04-25)
+        // Row 3: ts_col = epoch seconds 9_849_600 ('1970-04-25 00:00:00', == 04-25)
+        // Row 4: ts_col = epoch ns 10_022_400_000_000_000 ('1970-04-27 00:00:00', > 04-25)
+        // Row 5: ts_col = ISO '1970-04-25 00:00:00' (== 04-25)
+        db.query(
+            "INSERT INTO t_mix VALUES \
+             (1, '1970-04-25 00:00:00', '1970-04-26 00:00:00', 9763200, 9936000), \
+             (2, '1970-04-25 00:00:00', 9936000, 9763200, 9936000), \
+             (3, '1970-04-25 00:00:00', 9849600, 9763200, 9936000), \
+             (4, '1970-04-25 00:00:00', 10022400000000000, 9936000, 10022400), \
+             (5, '1970-04-25 00:00:00', '1970-04-25 00:00:00', 9763200, 9936000)",
+        )
+        .unwrap();
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            assert_eq!(
+                keys("SELECT k FROM t_mix WHERE CAST(a AS DateTime) < ts_col ORDER BY k"),
+                vec![1, 2, 4],
+                "{phase} cast < ts_col"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_mix WHERE ts_col > CAST(a AS DateTime) ORDER BY k"),
+                vec![1, 2, 4],
+                "{phase} ts_col > cast"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_mix WHERE CAST(a AS DateTime) = ts_col ORDER BY k"),
+                vec![3, 5],
+                "{phase} cast = ts_col"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_mix WHERE ts_col = CAST(a AS DateTime) ORDER BY k"),
+                vec![3, 5],
+                "{phase} ts_col = cast"
+            );
+            // Constant cast vs declared temporal column (must not fold/push double-scaled).
+            assert_eq!(
+                keys(
+                    "SELECT k FROM t_mix WHERE ts_col > CAST('1970-04-25 00:00:00' AS DateTime) \
+                     ORDER BY k"
+                ),
+                vec![1, 2, 4],
+                "{phase} ts_col > const cast"
+            );
+            // BETWEEN mixing CAST and declared temporal columns (both directions).
+            assert_eq!(
+                keys(
+                    "SELECT k FROM t_mix WHERE CAST(a AS DateTime) BETWEEN ts_lo AND ts_hi \
+                     ORDER BY k"
+                ),
+                vec![1, 2, 3, 5],
+                "{phase} cast BETWEEN ts_lo AND ts_hi"
+            );
+            assert_eq!(
+                keys(
+                    "SELECT k FROM t_mix WHERE ts_col \
+                     BETWEEN CAST('1970-04-24 00:00:00' AS DateTime) \
+                     AND CAST('1970-04-26 00:00:00' AS DateTime) ORDER BY k"
+                ),
+                vec![1, 2, 3, 5],
+                "{phase} ts_col BETWEEN const casts"
+            );
+        }
+
+        // 3. IN (subquery) in all directions (cast IN temporal-col, temporal-col IN cast,
+        //    cast IN ISO-string, ISO-string IN cast) + DML DELETE via in_subquery_matches.
+        db.query(
+            "CREATE TABLE t_sub_dt (k Int64, ts_col DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_sub_dt VALUES (1, 9849600), (2, '1970-04-27 00:00:00')",
+        )
+        .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t_str WHERE CAST(a AS DateTime) IN (SELECT ts_col FROM t_sub_dt)"),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_str WHERE CAST(a AS DateTime) IN (SELECT a FROM t_str)"),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_mix WHERE ts_col IN (SELECT CAST(a AS DateTime) FROM t_str) ORDER BY k"
+            ),
+            vec![3, 5]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_str WHERE a IN (SELECT CAST(a AS DateTime) FROM t_str)"),
+            vec![1]
+        );
+        db.query(
+            "CREATE TABLE t_dml (k Int64, a String) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_dml VALUES (1, '1970-04-25 00:00:00'), (2, '1970-04-26 00:00:00')",
+        )
+        .unwrap();
+        db.query(
+            "ALTER TABLE t_dml DELETE WHERE CAST(a AS DateTime) IN (SELECT ts_col FROM t_sub_dt)",
+        )
+        .unwrap();
+        assert_eq!(keys("SELECT k FROM t_dml ORDER BY k"), vec![2]);
+
+        // 4. ASOF JOIN: CAST vs declared temporal column AND CAST vs ISO text (both directions).
+        db.query(
+            "CREATE TABLE al_cast (k Int64, grp Int64, a String, ts_col DateTime64(3,'UTC')) \
+             ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO al_cast VALUES (1, 1, '1970-04-25 12:00:00', 9892800)",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE ar_cast (id Int64, grp Int64, iso_str String, ts_col DateTime64(3,'UTC')) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        // id=10: 1970-04-25 00:00:00 (epoch sec 9_849_600) -> <= 1970-04-25 12:00:00
+        // id=11: 1970-04-26 00:00:00 (ISO string)          -> >  1970-04-25 12:00:00
+        // id=12: 1970-04-27 00:00:00 (epoch ns >= 1e16)    -> >  1970-04-25 12:00:00
+        db.query(
+            "INSERT INTO ar_cast VALUES \
+             (10, 1, '1970-04-25 00:00:00', 9849600), \
+             (11, 1, '1970-04-26 00:00:00', '1970-04-26 00:00:00'), \
+             (12, 1, '1970-04-27 00:00:00', 10022400000000000)",
+        )
+        .unwrap();
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM al_cast l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND CAST(l.a AS DateTime) >= r.ts_col"
+            ),
+            vec![10]
+        );
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM al_cast l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND CAST(l.a AS DateTime) <= r.ts_col"
+            ),
+            vec![11]
+        );
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM al_cast l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND l.ts_col >= CAST(r.iso_str AS DateTime)"
+            ),
+            vec![10]
+        );
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM al_cast l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND l.ts_col <= CAST(r.iso_str AS DateTime)"
+            ),
+            vec![11]
+        );
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM al_cast l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND CAST(l.a AS DateTime) >= r.iso_str"
+            ),
+            vec![10]
+        );
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM al_cast l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND CAST(l.a AS DateTime) <= r.iso_str"
+            ),
+            vec![11]
+        );
+        assert_eq!(
+            keys(
+                "SELECT r.id FROM al_cast l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND l.a >= CAST(r.iso_str AS DateTime)"
+            ),
+            vec![10]
+        );
+
+        // 5. CTE / derived-table projections, other already-ns datetime functions, HAVING
+        //    aggregates, and scalar subqueries must also never double-scale pre-1970-04-26 instants.
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT k FROM c WHERE d < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_dt) \
+                 SELECT k FROM c WHERE d < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c1 AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str), \
+                      c2 AS (SELECT k, d FROM c1) \
+                 SELECT k FROM c2 WHERE d = '1970-04-25 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT m.k FROM t_mix m JOIN c ON m.k = c.k WHERE c.d < m.ts_col ORDER BY m.k"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT k FROM t_mix WHERE ts_col IN (SELECT d FROM c) ORDER BY k"
+            ),
+            vec![3, 5]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT 1 AS grp, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT r.id FROM c l ASOF JOIN ar_cast r \
+                 ON l.grp = r.grp AND l.d >= r.ts_col"
+            ),
+            vec![10]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM (SELECT k, CAST(a AS DateTime) AS d FROM t_str LIMIT 10) sub \
+                 WHERE d < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM (SELECT k, CAST(a AS DateTime) FROM t_str LIMIT 10) AS sub(k, dt) \
+                 WHERE dt < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        for fn_expr in [
+            "toStartOfDay(a)",
+            "toDate(a)",
+            "toStartOfHour(a)",
+            "toStartOfMinute(a)",
+            "toStartOfSecond(a)",
+            "toMonday(a)",
+            "toStartOfWeek(a)",
+            "toStartOfMonth(a)",
+            "toStartOfQuarter(a)",
+            "toStartOfYear(a)",
+            "date_trunc('day', a)",
+            "fromUnixTimestamp(9849600)",
+        ] {
+            assert_eq!(
+                keys(&format!(
+                    "SELECT k FROM t_str WHERE {fn_expr} < '1970-04-26 00:00:00'"
+                )),
+                vec![1],
+                "{fn_expr} < iso"
+            );
+            assert_eq!(
+                keys(&format!(
+                    "SELECT k FROM t_str WHERE {fn_expr} > '1970-04-26 00:00:00'"
+                )),
+                Vec::<i64>::new(),
+                "{fn_expr} > iso"
+            );
+        }
+        assert_eq!(
+            keys("SELECT k FROM t_mix WHERE toStartOfDay(a) < ts_col ORDER BY k"),
+            vec![1, 2, 4]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str GROUP BY k \
+                 HAVING max(CAST(a AS DateTime)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str GROUP BY k \
+                 HAVING min(CAST(a AS DateTime)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k, max(CAST(a AS DateTime)) AS mx FROM t_str GROUP BY k \
+                 HAVING mx < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE (SELECT CAST('1970-04-25 00:00:00' AS DateTime)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE a < (SELECT CAST('1970-04-26 00:00:00' AS DateTime))"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE a > (SELECT CAST('1970-04-26 00:00:00' AS DateTime))"
+            ),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_mix \
+                 WHERE ts_col > (SELECT CAST('1970-04-25 00:00:00' AS DateTime)) ORDER BY k"
+            ),
+            vec![1, 2, 4]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE '1970-04-26 00:00:00' > (SELECT max(CAST(a AS DateTime)) FROM t_str)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT k FROM t_str WHERE '1970-04-26 00:00:00' > (SELECT max(d) FROM c)"
+            ),
+            vec![1]
+        );
+
+        // 6. Int-pass-through datetime arithmetic/bucket/truncation functions on epoch-seconds
+        //    declared temporal columns must stay Plain (not AlreadyUnixNs), while the same
+        //    functions over an AlreadyUnixNs argument stay unscaled.
+        assert_eq!(
+            keys("SELECT k FROM t_mix WHERE ts_col < addDays(ts_col, 1) ORDER BY k"),
+            vec![1, 2, 3, 4, 5]
+        );
+        db.query(
+            "CREATE TABLE t_epoch_fn (k Int64, ts_col DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_epoch_fn VALUES (1, 9936000), (2, 1000000000), (3, 1700000000)",
+        )
+        .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col = addSeconds(ts_col, 0) ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col >= dateAdd('day', -7, ts_col) ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col = toStartOfSecond(ts_col) ORDER BY k"),
+            vec![2]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col >= toStartOfSecond(ts_col) ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col < toLastDayOfWeek(ts_col) ORDER BY k"),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE ts_col = time_bucket(1, ts_col) ORDER BY k"),
+            vec![2, 3]
+        );
+        // Truncation wrappers over passthrough add/dateAdd on epoch-seconds columns must stay
+        // `Plain` (not `AlreadyUnixNs`): on row 1 (`ts_col = 9_936_000`), `toStartOfDay(addDays(ts_col, 1))`
+        // evaluates to `86_400_000_000_000` (scaled `*1e3 = 8.64e16 > 9.936e15`), matching
+        // `toLastDayOfWeek(ts_col)` above rather than failing row 1 as `AlreadyUnixNs` (`8.64e13 < 9.936e15`).
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE toStartOfDay(addDays(ts_col, 1)) > ts_col ORDER BY k"),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE date_trunc('day', addDays(ts_col, 1)) > ts_col ORDER BY k"),
+            vec![1]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE toStartOfYear(addDays(ts_col, 1)) < ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE toStartOfQuarter(addDays(ts_col, 1)) < ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE toStartOfDay(dateAdd('day', 1, ts_col)) > ts_col ORDER BY k"),
+            vec![1]
+        );
+        // `date_trunc('day', ts_col)` on DateTime64(3) normalizes epoch seconds via
+        // `value_to_unix_ns_auto`, so row 1 (9_936_000 = 1970-04-26 00:00:00Z) equals ts_col.
+        assert_eq!(
+            keys("SELECT k FROM t_epoch_fn WHERE date_trunc('day', ts_col) = ts_col ORDER BY k"),
+            vec![1]
+        );
+        // `DateTime64(9)` columns are in `raw_ns_columns`, so `date_trunc`/`toStartOfYear`/
+        // `toStartOfQuarter` take their `Int` cell raw without scaling. Keeping them `Plain`
+        // preserves `date_trunc('second', ts9) = ts9` parity with dev.
+        db.query(
+            "CREATE TABLE t_dt9_raw (k Int64, ts9 DateTime64(9,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO t_dt9_raw VALUES (1, 1000000000), (2, 1700000000000000000)")
+            .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t_dt9_raw WHERE date_trunc('second', ts9) = ts9 ORDER BY k"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_dt9_raw WHERE toStartOfYear(ts9) < ts9 ORDER BY k"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_dt9_raw WHERE toStartOfQuarter(ts9) < ts9 ORDER BY k"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str WHERE addDays(CAST(a AS DateTime), 1) < '1970-04-27 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE dateAdd('day', 1, CAST(a AS DateTime)) < '1970-04-27 00:00:00'"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE time_bucket(1000, CAST(a AS DateTime)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+
+        // `CAST(ts_col AS DateTime)` normalizes Int/Float/string cells across all 4 epoch tiers
+        // at apply level 2+ (and nested `CAST(CAST(...) AS DateTime64(3))` preserves already-ns
+        // pre-1970-04-26 instants without double-scaling), matching every row of `t_mix`.
+        assert_eq!(
+            keys("SELECT k FROM t_mix WHERE CAST(ts_col AS DateTime) = ts_col ORDER BY k"),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            keys(
+                "SELECT k FROM t_str \
+                 WHERE CAST(CAST(a AS DateTime) AS DateTime64(3)) < '1970-04-26 00:00:00'"
+            ),
+            vec![1]
+        );
+        // `toDateTime`/`toDateTime64` on Float inputs across s, ms, and µs tiers normalize to ns
+        // at apply level 2+, matching declared temporal columns holding the same epoch instant.
+        db.query(
+            "CREATE TABLE t_float_dt (k Int64, f Float64, ts_col DateTime64(3,'UTC')) \
+             ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO t_float_dt VALUES \
+             (1, 1700000000.0, 1700000000), \
+             (2, 1700000000000.0, 1700000000000), \
+             (3, 1700000000000000.0, 1700000000000000)",
+        )
+        .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE toDateTime(f) = ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE toDateTime64(f, 3) = ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        // `date_trunc` / `toStartOfYear` / `toStartOfQuarter` on a non-DateTime64(9) declared
+        // temporal column holding µs-range Int `[1e13, 1e16)` agree with `DeclaredTemporal`
+        // Four-scale (s/ms/µs/ns) normalization at apply level 2+.
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE date_trunc('second', ts_col) = ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE toStartOfYear(ts_col) < ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_float_dt WHERE toStartOfQuarter(ts_col) < ts_col ORDER BY k"),
+            vec![1, 2, 3]
+        );
+        // Negative cells (`< 0`) stay raw on both sides, while seconds in `[9_223_372_037, 1e10)`
+        // (years 2262-2286, where `* 1e9` exceeds `i64::MAX`) scale uncapped in `i128` across
+        // `DeclaredTemporal`, `CAST(... AS DateTime*)`, and `toDateTime` predicates at level 2.
+        db.query(
+            "CREATE TABLE t_cast_edge (k Int64, ts_col DateTime64(3,'UTC')) \
+             ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t_cast_edge",
+                vec![
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(1)),
+                        ("ts_col".into(), JsonValue::Int(-86_400)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(2)),
+                        ("ts_col".into(), JsonValue::Float(-86_400.0)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(3)),
+                        ("ts_col".into(), JsonValue::Int(9_500_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(4)),
+                        ("ts_col".into(), JsonValue::Float(9_500_000_000.0)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            assert_eq!(
+                keys("SELECT k FROM t_cast_edge WHERE CAST(ts_col AS DateTime) = ts_col ORDER BY k"),
+                vec![1, 2, 3, 4],
+                "level-2 ({phase}) CAST(ts_col AS DateTime) = ts_col must agree for negative and year 2262-2286 cells"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts_col, CAST(ts_col AS DateTime) AS c FROM t_cast_edge) \
+                     SELECT k FROM x WHERE c = ts_col ORDER BY k"
+                ),
+                vec![1, 2, 3, 4],
+                "level-2 ({phase}) CTE CAST(ts_col AS DateTime) = ts_col must agree for negative and year 2262-2286 cells"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_cast_edge WHERE CAST(ts_col AS DateTime) < '2200-01-01 00:00:00' ORDER BY k"),
+                vec![1, 2],
+                "level-2 ({phase}) CAST(9_500_000_000 AS DateTime) must compare as year 2271 (> 2200), not 1970"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts_col, CAST(ts_col AS DateTime) AS c FROM t_cast_edge) \
+                     SELECT k FROM x WHERE c < '2200-01-01 00:00:00' ORDER BY k"
+                ),
+                vec![1, 2],
+                "level-2 ({phase}) CTE CAST(9_500_000_000 AS DateTime) < '2200-01-01' must exclude year-2271 rows"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_cast_edge WHERE CAST('1970-01-01 00:00:09.5' AS DateTime) = ts_col ORDER BY k"),
+                Vec::<i64>::new(),
+                "level-2 ({phase}) 1970-01-01 00:00:09.5 (9.5e9 ns) must not equal 9_500_000_000 s (year 2271)"
+            );
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                keys("SELECT k FROM t_cast_edge WHERE CAST(ts_col AS DateTime) = ts_col ORDER BY k"),
+                vec![1, 2, 3, 4],
+                "level-1 ({phase}) parity for negative and year 2262-2286 CAST(ts_col AS DateTime) = ts_col"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts_col, CAST(ts_col AS DateTime) AS c FROM t_cast_edge) \
+                     SELECT k FROM x WHERE c = ts_col ORDER BY k"
+                ),
+                vec![1, 2, 3, 4],
+                "level-1 ({phase}) CTE parity for negative and year 2262-2286 CAST(ts_col AS DateTime) = ts_col"
+            );
+        }
+        // Undeclared extra columns on an `allow_extra_columns` table are NOT declared String
+        // columns: `toStartOfSecond(extra_col)` stays `Plain` (so it scales cleanly against
+        // `ts_col`), while `CAST(extra_col AS DateTime)` is `AlreadyUnixNs` and normalizes
+        // `extra_col` via `epoch_i64_to_ns`.
+        let extra_schema = CustomTableSchema::new(
+            "t_extra_epoch",
+            vec![
+                CustomColDef::new("k", CustomColType::Int64),
+                CustomColDef::new("ts_col", CustomColType::DateTime64Tz(3, "UTC".into())),
+            ],
+            crate::storage::custom_tables::CustomTableEngine::MergeTree,
+            vec!["k".into()],
+        )
+        .with_allow_extra_columns(true);
+        db.custom_tables().create_table(extra_schema, false).unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t_extra_epoch",
+                vec![
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(1)),
+                        ("ts_col".into(), JsonValue::Int(1_000_000_000)),
+                        ("extra_col".into(), JsonValue::Int(1_000_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(2)),
+                        ("ts_col".into(), JsonValue::Int(1_700_000_000)),
+                        ("extra_col".into(), JsonValue::Int(1_700_000_000)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t_extra_epoch WHERE CAST(extra_col AS DateTime) = ts_col ORDER BY k"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            keys("SELECT k FROM t_extra_epoch WHERE toStartOfSecond(extra_col) = ts_col ORDER BY k"),
+            vec![1]
+        );
+        // Level-1 parity: `toDateTime(1700000000000.0)` and `date_trunc('second', 1700000000000000)`
+        // keep dev's exact level-1 behavior when replicated apply is below LEVEL_EPOCH_DATETIME_COMPARE.
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                keys("SELECT k FROM t_float_dt WHERE toDateTime(f) = ts_col ORDER BY k"),
+                vec![2, 3],
+                "level-1 toDateTime(float) keeps raw |f|>=1e11 matching raw unscaled ts_col"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_float_dt WHERE date_trunc('second', ts_col) = ts_col ORDER BY k"),
+                vec![3],
+                "level-1 date_trunc keeps scale_epoch_int_to_ns (raw >= 1e13) matching raw ts_col"
+            );
+        }
+
+        // 7. Correlated scalar subqueries (both Pattern-1 decorrelated and non-decorrelated,
+        //    including over a CTE and against declared temporal columns).
+        db.query(
+            "CREATE TABLE u (k Int64, s String, ts_col DateTime64(3,'UTC')) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO u VALUES (1, '1970-04-26 00:00:00', 9936000)")
+            .unwrap();
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE u.s > (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE u.s < (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+            ),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE '1970-04-25 00:00:00' = \
+                       (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT u.k FROM u WHERE u.s > (SELECT max(x.d) FROM c x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE u.ts_col > (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u \
+                 WHERE u.s > (SELECT CAST(x.a AS DateTime) FROM t_str x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            keys(
+                "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                 SELECT u.k FROM u WHERE u.s > (SELECT x.d FROM c x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+
+        // 8. Apply-level-1 parity: CAST(... AS DateTime) and related Unix-ns expressions match baseline.
+        {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                keys("SELECT k FROM t_str WHERE CAST(a AS DateTime) < '1970-04-26 00:00:00'"),
+                vec![1]
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_str WHERE '1970-04-26 00:00:00' > CAST(a AS DateTime)"),
+                vec![1]
+            );
+            assert_eq!(
+                keys(
+                    "SELECT k FROM t_str WHERE CAST(a AS DateTime) \
+                     BETWEEN '1970-04-24 00:00:00' AND '1970-04-26 00:00:00'"
+                ),
+                vec![1]
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_str WHERE CAST(a AS DateTime) IN ('1970-04-25 00:00:00')"),
+                vec![1]
+            );
+            assert_eq!(
+                keys(
+                    "WITH c AS (SELECT k, CAST(a AS DateTime) AS d FROM t_str) \
+                     SELECT k FROM c WHERE d < '1970-04-26 00:00:00'"
+                ),
+                vec![1]
+            );
+            assert_eq!(
+                keys("SELECT k FROM t_str WHERE toStartOfDay(a) < '1970-04-26 00:00:00'"),
+                vec![1]
+            );
+            assert_eq!(
+                keys(
+                    "SELECT k FROM t_str GROUP BY k \
+                     HAVING max(CAST(a AS DateTime)) < '1970-04-26 00:00:00'"
+                ),
+                vec![1]
+            );
+            assert_eq!(
+                keys(
+                    "SELECT k FROM t_str \
+                     WHERE a < (SELECT CAST('1970-04-26 00:00:00' AS DateTime))"
+                ),
+                vec![1]
+            );
+            // Pattern-1 decorrelation stays on `__CORR_SCALAR_LOOKUP` at level 1 (dev parity):
+            // the single-Int-projection fast path drops String `u.s` (`f64_at` is None), while the
+            // non-decorrelated shape uses the generic evaluator and still returns `[1]`.
+            assert_eq!(
+                keys(
+                    "SELECT u.k FROM u \
+                     WHERE u.s > (SELECT max(CAST(x.a AS DateTime)) FROM t_str x WHERE x.k = u.k)"
+                ),
+                Vec::<i64>::new()
+            );
+            assert_eq!(
+                keys(
+                    "SELECT u.k FROM u \
+                     WHERE u.s > (SELECT CAST(x.a AS DateTime) FROM t_str x WHERE x.k = u.k)"
+                ),
+                vec![1]
+            );
+            // Precision parity at level 1: Pattern-1 fast path compares Int64 as f64 (rounding
+            // above 2^53), whereas level 2 routes `__CORR_SCALAR_LOOKUP_NS` through exact Int64.
+            db.query(
+                "CREATE TABLE u_prec (k Int64, v Int64) ENGINE = MergeTree ORDER BY k",
+            )
+            .unwrap();
+            db.query("INSERT INTO u_prec VALUES (1, 1700000000000000001)")
+                .unwrap();
+            db.query(
+                "CREATE TABLE t_prec (k Int64, a String) ENGINE = MergeTree ORDER BY k",
+            )
+            .unwrap();
+            db.query("INSERT INTO t_prec VALUES (1, '2023-11-14 22:13:20')")
+                .unwrap();
+            assert_eq!(
+                keys(
+                    "SELECT u.k FROM u_prec u \
+                     WHERE u.v > (SELECT max(CAST(x.a AS DateTime)) FROM t_prec x WHERE x.k = u.k)"
+                ),
+                Vec::<i64>::new()
+            );
+        }
+        // Outside level 1 (level 2+), exact Int64 comparison distinguishes 1700000000000000001 > 1700000000000000000.
+        assert_eq!(
+            keys(
+                "SELECT u.k FROM u_prec u \
+                 WHERE u.v > (SELECT max(CAST(x.a AS DateTime)) FROM t_prec x WHERE x.k = u.k)"
+            ),
+            vec![1]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn year_2262_to_2286_epoch_parity_across_memtable_flush_mixed_tier_asof_and_cast() {
+        let dir = test_temp_dir("y2262_2286_parity");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let keys = |sql: &str| -> Vec<i64> {
+            let r = db.query(sql).unwrap();
+            r.rows.iter().map(|row| row[0].as_i64().unwrap()).collect()
+        };
+
+        // Single-row year-2264 table: memtable vs single-tier flushed segment must agree 100%
+        // on range filters, CTEs, CAST, and toDateTime.
+        db.query("CREATE TABLE t2264 (k Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t2264",
+                vec![BTreeMap::from([
+                    ("k".into(), JsonValue::Int(1)),
+                    ("ts".into(), JsonValue::Int(9_300_000_000)),
+                ])],
+            )
+            .unwrap();
+
+        let assert_single_row = |phase: &str| {
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE ts < '2200-01-01 00:00:00' ORDER BY k"),
+                Vec::<i64>::new(),
+                "{phase}: year-2264 cell must NOT match < 2200-01-01"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE ts > '2200-01-01 00:00:00' ORDER BY k"),
+                vec![1],
+                "{phase}: year-2264 cell must match > 2200-01-01"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE ts > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: direct ts > 1700000000 must return year-2264 row"
+            );
+            assert_eq!(
+                keys("WITH x AS (SELECT * FROM t2264) SELECT k FROM x WHERE ts > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: CTE ts > 1700000000 must return year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(ts AS DateTime) = ts ORDER BY k"),
+                vec![1],
+                "{phase}: CAST(ts AS DateTime) = ts must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(CAST(ts AS DateTime) AS DateTime64(3)) = ts ORDER BY k"),
+                vec![1],
+                "{phase}: nested CAST(CAST(ts AS DateTime) AS DateTime64(3)) = ts must match year-2264 row"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts, CAST(ts AS DateTime) AS c FROM t2264) \
+                     SELECT k FROM x WHERE c = ts ORDER BY k"
+                ),
+                vec![1],
+                "{phase}: CTE CAST(ts AS DateTime) = ts must match year-2264 row"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts, CAST(ts AS DateTime) AS c FROM t2264) \
+                     SELECT k FROM x WHERE c < '2200-01-01 00:00:00' ORDER BY k"
+                ),
+                Vec::<i64>::new(),
+                "{phase}: CTE CAST(ts AS DateTime) < '2200-01-01 00:00:00' must exclude year-2264 row"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts, CAST(ts AS DateTime) AS c FROM t2264) \
+                     SELECT k FROM x WHERE c > '2200-01-01 00:00:00' ORDER BY k"
+                ),
+                vec![1],
+                "{phase}: CTE CAST(ts AS DateTime) > '2200-01-01 00:00:00' must match year-2264 row"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts, CAST(ts AS DateTime) AS c FROM t2264) \
+                     SELECT k FROM x WHERE c > 1700000000 ORDER BY k"
+                ),
+                vec![1],
+                "{phase}: CTE CAST(ts AS DateTime) > 1700000000 must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE ts IN (SELECT CAST(ts AS DateTime) FROM t2264) ORDER BY k"),
+                vec![1],
+                "{phase}: ts IN (SELECT CAST(ts AS DateTime)) must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(ts AS DateTime) IN (SELECT ts FROM t2264) ORDER BY k"),
+                vec![1],
+                "{phase}: CAST(ts AS DateTime) IN (SELECT ts) must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(ts AS DateTime) > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: CAST(ts AS DateTime) > 1700000000 must match year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST(ts AS DateTime) < '2200-01-01 00:00:00' ORDER BY k"),
+                Vec::<i64>::new(),
+                "{phase}: CAST(ts AS DateTime) < '2200-01-01 00:00:00' must exclude year-2264 row"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264 WHERE CAST('1970-01-01 00:00:09.3' AS DateTime) = ts ORDER BY k"),
+                Vec::<i64>::new(),
+                "{phase}: 1970-01-01 00:00:09.3 must not equal 9_300_000_000 s"
+            );
+        };
+        assert_single_row("memtable");
+        db.query("FLUSH").unwrap();
+        assert_single_row("single-tier-flushed");
+
+        // Verify toDateTime preserves dev's Int/ms saturation and negative scaling at level 2.
+        assert_eq!(
+            db.query("SELECT toDateTime(9300000000), toDateTime(-86400), toDateTime(9223372036855)")
+                .unwrap()
+                .rows[0],
+            vec![
+                JsonValue::Int(9_223_372_036_000_000_000),
+                JsonValue::Int(-86_400_000_000_000),
+                JsonValue::Int(9_223_372_036_000_000_000),
+            ],
+            "toDateTime must preserve dev's Int saturation and negative scaling at level 2"
+        );
+
+        // Mixed-tier segment (seconds year-2264 + nanoseconds year-2023 + negative row) flushed
+        // into one segment: zone-map tier mismatch disables pruning, so CompiledPredOp must still
+        // exclude row 1 (year 2264) on `< '2200-01-01 00:00:00'` and keep row 2 (2023) & row 3 (-86400).
+        db.query("CREATE TABLE t2264_mix (k Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t2264_mix",
+                vec![
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(9_300_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(2)),
+                        ("ts".into(), JsonValue::Int(1_700_000_000_000_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(3)),
+                        ("ts".into(), JsonValue::Int(-86_400)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        for phase in ["mixed-memtable", "mixed-flushed"] {
+            if phase == "mixed-flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            assert_eq!(
+                keys("SELECT k FROM t2264_mix WHERE ts < '2200-01-01 00:00:00' ORDER BY k"),
+                vec![2, 3],
+                "{phase}: mixed-tier < 2200-01-01 must exclude year-2264 row 1 and keep rows 2 and 3"
+            );
+            assert_eq!(
+                keys("SELECT k FROM t2264_mix WHERE ts > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: mixed-tier > 1700000000 must return only year-2264 row 1"
+            );
+            assert_eq!(
+                keys("WITH x AS (SELECT * FROM t2264_mix) SELECT k FROM x WHERE ts > 1700000000 ORDER BY k"),
+                vec![1],
+                "{phase}: mixed-tier CTE > 1700000000 must return only year-2264 row 1"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts, CAST(ts AS DateTime) AS c FROM t2264_mix) \
+                     SELECT k FROM x WHERE c = ts ORDER BY k"
+                ),
+                vec![1, 2, 3],
+                "{phase}: mixed-tier CTE CAST(ts AS DateTime) = ts must match all 3 rows (2264, 2023, negative)"
+            );
+            assert_eq!(
+                keys(
+                    "WITH x AS (SELECT k, ts, CAST(ts AS DateTime) AS c FROM t2264_mix) \
+                     SELECT k FROM x ORDER BY c"
+                ),
+                vec![3, 2, 1],
+                "{phase}: mixed-tier CTE ORDER BY CAST(ts AS DateTime) must order negative < 2023 < 2264"
+            );
+        }
+
+        // ASOF JOIN on declared temporal columns must order year-2264 (9_300_000_000 s) AFTER
+        // year-2023 (1_700_000_000 s).
+        db.query("CREATE TABLE asof_l (k Int64, g Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE asof_r (rk Int64, g Int64, ts DateTime) ENGINE = MergeTree ORDER BY rk")
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "asof_l",
+                vec![
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(1)),
+                        ("g".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(1_800_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("k".into(), JsonValue::Int(2)),
+                        ("g".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(9_400_000_000)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "asof_r",
+                vec![
+                    BTreeMap::from([
+                        ("rk".into(), JsonValue::Int(10)),
+                        ("g".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(1_700_000_000)),
+                    ]),
+                    BTreeMap::from([
+                        ("rk".into(), JsonValue::Int(20)),
+                        ("g".into(), JsonValue::Int(1)),
+                        ("ts".into(), JsonValue::Int(9_300_000_000)),
+                    ]),
+                ],
+            )
+            .unwrap();
+        let asof = db
+            .query(
+                "SELECT l.k, r.rk FROM asof_l l ASOF JOIN asof_r r \
+                 ON l.g = r.g AND l.ts >= r.ts ORDER BY l.k",
+            )
+            .unwrap();
+        let pairs: Vec<(i64, i64)> = asof
+            .rows
+            .iter()
+            .map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![(1, 10), (2, 20)],
+            "ASOF JOIN must order year-2264 (9_300_000_000) after year-2023 (1_700_000_000)"
+        );
+
+        // 1) Level-1 vs level-2 parity for `compare_number_text` Float arms:
+        //    At level 1, Float vs post-2262 timestamp (> i64::MAX ns) fails with SQLSTATE 22P02
+        //    and NaN/Inf keep baseline `cmp_json_total` ordering.
+        assert_eq!(
+            compare_number_text(&JsonValue::Float(1.5), "2300-01-01 00:00:00", true, false),
+            Some(Ordering::Less),
+            "level-2 finite Float vs year-2300 timestamp must compare Less"
+        );
+        assert_eq!(
+            compare_number_text(&JsonValue::Float(f64::NAN), "2023-11-14 22:13:20", true, false),
+            Some(Ordering::Greater),
+            "level-2 NaN Float vs timestamp must keep cmp_json_total ordering (no 22P02)"
+        );
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                compare_number_text(&JsonValue::Float(1.5), "2300-01-01 00:00:00", true, false),
+                None,
+                "level-1 Float vs year-2300 timestamp (> i64::MAX ns) must keep baseline None"
+            );
+            assert_eq!(
+                compare_number_text(
+                    &JsonValue::Float(f64::NAN),
+                    "2023-11-14 22:13:20",
+                    true,
+                    false
+                ),
+                Some(Ordering::Greater),
+                "level-1 NaN Float vs timestamp must keep baseline cmp_json_total ordering"
+            );
+            assert_eq!(
+                compare_number_text(
+                    &JsonValue::Float(f64::NEG_INFINITY),
+                    "2023-11-14 22:13:20",
+                    true,
+                    false
+                ),
+                Some(Ordering::Less),
+                "level-1 -Inf Float vs timestamp must keep baseline cmp_json_total ordering"
+            );
+        }
+
+        // 2) INSERT / UPDATE of overflow `CAST(... AS DateTime*)` into top-level `DateTime`,
+        //    `DateTime64(3)`, `DateTime64(6)`, and `DateTime64(9)` must preserve the exact
+        //    year-2264 instant without clamping to `i64::MAX`, identically across unprojected and
+        //    projected memtable reads (`ORDER BY`, `LIMIT`, top-k) and after `FLUSH`.
+        //    Include an extra `pad` column so `SELECT d FROM {tbl} ORDER BY k` and
+        //    `SELECT d FROM {tbl} LIMIT 10` both trigger projected memtable materialization
+        //    (`required_names.is_some()`).
+        for (tbl, col_ty, expected_val) in [
+            ("dst_dt0", "DateTime", JsonValue::Int(9_300_000_000)),
+            ("dst_dt3", "DateTime64(3)", JsonValue::Int(9_300_000_000_000)),
+            ("dst_dt6", "DateTime64(6)", JsonValue::Int(9_300_000_000_000_000)),
+            (
+                "dst_dt9",
+                "DateTime64(9)",
+                JsonValue::String("9300000000000000000".into()),
+            ),
+        ] {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (k Int64, pad Int64, d {col_ty}) ENGINE = MergeTree ORDER BY k"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, 10, CAST(9300000000 AS DateTime)), \
+                 (2, 20, CAST('9300000000' AS DateTime)), (3, 30, 1700000000)"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "ALTER TABLE {tbl} UPDATE d = CAST(9300000000 AS DateTime) WHERE k = 3"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "ALTER TABLE {tbl} UPDATE d = CAST(d AS DateTime) WHERE k = 1"
+            ))
+            .unwrap();
+            let expected3 = vec![
+                expected_val.clone(),
+                expected_val.clone(),
+                expected_val.clone(),
+            ];
+            let expected2 = vec![expected_val.clone(), expected_val.clone()];
+            for phase in ["memtable", "flushed"] {
+                if phase == "flushed" {
+                    db.query("FLUSH").unwrap();
+                }
+                for (q, exp) in [
+                    (format!("SELECT d FROM {tbl} ORDER BY k"), &expected3),
+                    (format!("SELECT d FROM {tbl} LIMIT 10"), &expected3),
+                    (format!("SELECT d FROM {tbl} ORDER BY k LIMIT 2"), &expected2),
+                    (
+                        format!("SELECT d FROM {tbl} ORDER BY k, pad LIMIT 2"),
+                        &expected2,
+                    ),
+                    (format!("SELECT d FROM {tbl}"), &expected3),
+                ] {
+                    let got: Vec<JsonValue> = db
+                        .query(&q)
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].clone())
+                        .collect();
+                    assert_eq!(
+                        got, *exp,
+                        "{tbl} ({phase}) `{q}`: INSERT/UPDATE of CAST(9300000000 AS DateTime) must preserve exact 2264 value across projected & unprojected reads"
+                    );
+                }
+                assert_eq!(
+                    keys(&format!(
+                        "SELECT k FROM {tbl} WHERE d < '2200-01-01 00:00:00' ORDER BY k"
+                    )),
+                    Vec::<i64>::new(),
+                    "{tbl} ({phase}): stored year-2264 value must not match < 2200-01-01"
+                );
+                assert_eq!(
+                    keys(&format!("SELECT k FROM {tbl} WHERE d = 9300000000 ORDER BY k")),
+                    vec![1, 2, 3],
+                    "{tbl} ({phase}): stored year-2264 value must equal 9300000000"
+                );
+            }
+        }
+
+        // Also verify non-rescalable sub-µs year-2264 strings in `DateTime` and `ReplacingMergeTree`
+        // `ORDER BY d` (LWW projected memtable + key canonicalization) stay identical across
+        // memtable and flushed reads at level 2.
+        db.query(
+            "CREATE TABLE dst_dt0_subus (k Int64, pad Int64, d DateTime) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO dst_dt0_subus VALUES (1, 10, '9300000000123456789')")
+            .unwrap();
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            for q in [
+                "SELECT d FROM dst_dt0_subus ORDER BY k",
+                "SELECT d FROM dst_dt0_subus LIMIT 10",
+            ] {
+                assert_eq!(
+                    db.query(q).unwrap().rows,
+                    vec![vec![JsonValue::String("9300000000123456789".into())]],
+                    "dst_dt0_subus ({phase}) `{q}`: non-rescalable 2264 string must match across memtable and flushed projected reads"
+                );
+            }
+        }
+        db.query(
+            "CREATE TABLE dst_dt9_rmt (d DateTime64(9), pad Int64, v Int64) ENGINE = ReplacingMergeTree ORDER BY d",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO dst_dt9_rmt VALUES \
+             (CAST(9300000000 AS DateTime), 10, 1), \
+             (CAST(9400000000 AS DateTime), 20, 2)",
+        )
+        .unwrap();
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            assert_eq!(
+                db.query("SELECT d, v FROM dst_dt9_rmt FINAL ORDER BY v")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![
+                        JsonValue::String("9300000000000000000".into()),
+                        JsonValue::Int(1)
+                    ],
+                    vec![
+                        JsonValue::String("9400000000000000000".into()),
+                        JsonValue::Int(2)
+                    ],
+                ],
+                "dst_dt9_rmt ({phase}): ReplacingMergeTree ORDER BY DateTime64(9) must keep distinct year-2264 and year-2267 rows"
+            );
+        }
+
+        // Verify post-`CLEAR COLUMN` compacted segment filter pushdown (`min_write_seq <
+        // cleared_cutoff` with unchanged column type) preserves exact year-2264 and year-2267
+        // `DateTime64(9)` strings during `WHERE` filtering identically across memtable, fresh
+        // flushed segments, and compacted segments.
+        db.query(
+            "CREATE TABLE dst_dt9_clear (k Int64, pad Int64, d DateTime64(9)) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
+        db.query("INSERT INTO dst_dt9_clear VALUES (1, 10, 1700000000)")
+            .unwrap();
+        db.query("ALTER TABLE dst_dt9_clear CLEAR COLUMN d")
+            .unwrap();
+        db.query(
+            "INSERT INTO dst_dt9_clear VALUES \
+             (2, 20, CAST(9300000000 AS DateTime)), \
+             (3, 30, CAST(9400000000 AS DateTime))",
+        )
+        .unwrap();
+        for phase in ["memtable", "flushed", "compacted"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            } else if phase == "compacted" {
+                db.query("OPTIMIZE TABLE dst_dt9_clear FINAL").unwrap();
+            }
+            assert_eq!(
+                db.query(
+                    "SELECT k, d FROM dst_dt9_clear WHERE d > CAST(9300000000 AS DateTime) ORDER BY k"
+                )
+                .unwrap()
+                .rows,
+                vec![vec![
+                    JsonValue::Int(3),
+                    JsonValue::String("9400000000000000000".into()),
+                ]],
+                "dst_dt9_clear ({phase}): WHERE d > year-2264 must not clamp year-2267 cell in post-CLEAR compacted segment"
+            );
+            assert_eq!(
+                db.query(
+                    "SELECT k, d FROM dst_dt9_clear WHERE d >= CAST(9300000000 AS DateTime) ORDER BY k"
+                )
+                .unwrap()
+                .rows,
+                vec![
+                    vec![
+                        JsonValue::Int(2),
+                        JsonValue::String("9300000000000000000".into()),
+                    ],
+                    vec![
+                        JsonValue::Int(3),
+                        JsonValue::String("9400000000000000000".into()),
+                    ],
+                ],
+                "dst_dt9_clear ({phase}): WHERE d >= year-2264 must return both year-2264 and year-2267 rows across memtable/flushed/compacted"
+            );
+        }
+
+        // Verify read-time schema-evolution coercion (`CustomColType::coerce_value`, used by
+        // `read_segment_rows_evolved`, layout-only compaction, and snapshot export) keeps exact
+        // baseline `coerce_i64_or_preserve` behavior at all levels, while write coercion
+        // (`coerce_write_value`) and memtable materialization (`coerce_memtable_value`) preserve
+        // year-2264 values only at apply level 2+ and keep baseline at apply level 1.
+        let overflow_str = JsonValue::String("9300000000000000000".into());
+        assert_eq!(
+            CustomColType::DateTime(None).coerce_value(&overflow_str),
+            JsonValue::Int(i64::MAX),
+            "read-time coerce_value must keep baseline behavior so level-1 layout-only compaction/snapshot export never diverges"
+        );
+        assert_eq!(
+            CustomColType::DateTime(None).coerce_write_value(&overflow_str),
+            JsonValue::Int(9_300_000_000),
+            "level-2 write coercion must preserve year-2264 instant without clamping"
+        );
+        assert_eq!(
+            CustomColType::DateTime64(9).coerce_memtable_value(&overflow_str),
+            overflow_str,
+            "level-2 memtable materialization must preserve stored year-2264 DateTime64(9) string"
+        );
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert_eq!(
+                CustomColType::DateTime(None).coerce_write_value(&overflow_str),
+                JsonValue::Int(i64::MAX),
+                "level-1 write coercion must keep baseline coerce_i64_or_preserve behavior"
+            );
+            assert_eq!(
+                CustomColType::DateTime64(9).coerce_memtable_value(&overflow_str),
+                JsonValue::Int(i64::MAX),
+                "level-1 memtable materialization must keep baseline coerce_i64_or_preserve behavior"
+            );
+        }
+
+        // 3) Date functions over `CAST(9300000000 AS DateTime)` saturate to i64::MAX (2262-04-11
+        //    23:47:16.854775807, matching baseline) instead of returning NULL at level 2, and
+        //    post-2286 numeric strings (> 10^19) still return NULL from `CAST(... AS DateTime)`.
+        assert_eq!(
+            db.query(
+                "SELECT \
+                    toYear(CAST(9300000000 AS DateTime)), \
+                    toMonth(CAST(9300000000 AS DateTime)), \
+                    toDayOfMonth(CAST(9300000000 AS DateTime)), \
+                    toHour(CAST(9300000000 AS DateTime)), \
+                    toSecond(CAST(9300000000 AS DateTime)), \
+                    toDateTime(CAST(9300000000 AS DateTime)), \
+                    CAST(CAST(9300000000 AS DateTime) AS Date), \
+                    CAST('18000000000000000000' AS DateTime)"
+            )
+            .unwrap()
+            .rows[0],
+            vec![
+                JsonValue::Int(2262),
+                JsonValue::Int(4),
+                JsonValue::Int(11),
+                JsonValue::Int(23),
+                JsonValue::Int(16),
+                JsonValue::Int(9_223_372_036_000_000_000),
+                JsonValue::String("2262-04-11".into()),
+                JsonValue::Null,
+            ],
+            "date functions over CAST(9300000000 AS DateTime) must match baseline saturated results and post-2286 strings must return NULL"
+        );
+        assert_eq!(
+            db.query("SELECT date_trunc('year', CAST(9300000000 AS DateTime))")
+                .unwrap()
+                .rows[0][0],
+            db.query("SELECT date_trunc('year', '2262-04-11 23:47:16')")
+                .unwrap()
+                .rows[0][0],
+            "date_trunc over CAST(9300000000 AS DateTime) must match baseline saturated 2262-01-01"
+        );
+        db.query("CREATE TABLE t2264_del (k Int64, ts DateTime) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.custom_tables()
+            .insert_rows(
+                "t2264_del",
+                vec![BTreeMap::from([
+                    ("k".into(), JsonValue::Int(1)),
+                    ("ts".into(), JsonValue::Int(9_300_000_000)),
+                ])],
+            )
+            .unwrap();
+        db.query("DELETE FROM t2264_del WHERE toYear(CAST(ts AS DateTime)) >= 2262")
+            .unwrap();
+        assert_eq!(
+            keys("SELECT k FROM t2264_del ORDER BY k"),
+            Vec::<i64>::new(),
+            "DELETE WHERE toYear(CAST(ts AS DateTime)) >= 2262 must remove year-2264 row at level 2"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_attr_smallint_probe_nan_and_non_finite_memtable_flush_parity() {
+        use crate::query::simd::SimdCmpOp;
+
+        // Kernel-level parity: SmallInt must match Number(target as f64) for NaN, ±Inf, -0.0,
+        // and finite floats across all comparison operators.
+        for val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, 5.0, 10.0] {
+            let jv = JsonValue::Float(val);
+            for target in [0i64, 5i64] {
+                for op in [
+                    SimdCmpOp::Eq,
+                    SimdCmpOp::Neq,
+                    SimdCmpOp::Lt,
+                    SimdCmpOp::Le,
+                    SimdCmpOp::Gt,
+                    SimdCmpOp::Ge,
+                ] {
+                    assert_eq!(
+                        attr_probe_matches(&jv, op, AttrProbe::SmallInt(target)),
+                        attr_probe_matches(&jv, op, AttrProbe::Number(target as f64)),
+                        "val={val:?} target={target} op={op:?}"
+                    );
+                }
+            }
+        }
+
+        // End-to-end vectorized span aggregation path (`eval_vec_pred_span` in memtable vs
+        // `eval_vec_pred_bitmask` -> `Repr::Floats` after FLUSH) at both apply levels 1 and 2.
+        let dir = test_temp_dir("span_attr_smallint_nan");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let make = |name: &str, val: f64, start_ns: u64| {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: name.into(),
+                kind: SpanKind::Llm,
+                start_ns,
+                end_ns: start_ns + 1_000,
+                ..Default::default()
+            };
+            sp.attributes.insert("x".into(), JsonValue::Float(val));
+            sp
+        };
+        db.ingest_spans(vec![
+            make("s_nan", f64::NAN, 1_772_409_600_000_000_001),
+            make("s_posinf", f64::INFINITY, 1_772_409_600_000_000_002),
+            make("s_neginf", f64::NEG_INFINITY, 1_772_409_600_000_000_003),
+            make("s_negzero", -0.0, 1_772_409_600_000_000_004),
+            make("s_ten", 10.0, 1_772_409_600_000_000_005),
+        ])
+        .unwrap();
+
+        let names = |sql: &str| -> Vec<String> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            for level in [1u32, 2u32] {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] > 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_posinf", "s_ten"],
+                    "{phase} level={level} > 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] >= 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_posinf", "s_ten"],
+                    "{phase} level={level} >= 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] < 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_neginf", "s_negzero"],
+                    "{phase} level={level} < 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] <= 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_neginf", "s_negzero"],
+                    "{phase} level={level} <= 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] = 5 GROUP BY name ORDER BY name"
+                    ),
+                    Vec::<String>::new(),
+                    "{phase} level={level} = 5"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] = 0 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_negzero"],
+                    "{phase} level={level} = 0"
+                );
+                assert_eq!(
+                    names(
+                        "SELECT name, count() FROM spans \
+                         WHERE attributes['x'] != 5 GROUP BY name ORDER BY name"
+                    ),
+                    vec!["s_nan", "s_neginf", "s_negzero", "s_posinf", "s_ten"],
+                    "{phase} level={level} != 5"
+                );
+            }
+        }
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

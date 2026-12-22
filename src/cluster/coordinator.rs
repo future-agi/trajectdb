@@ -32425,6 +32425,19 @@ fn eval_dremel_cast(v: JsonValue, target_type: &str) -> JsonValue {
     crate::query::executor::eval_cast_value(v, target_type).unwrap_or(JsonValue::Null)
 }
 
+fn eval_dremel_cast_expr(
+    inner: &crate::query::ast::Expr,
+    v: JsonValue,
+    target_type: &str,
+    extra_already_ns: bool,
+) -> JsonValue {
+    let preserve_raw_ns = crate::cluster::apply_level::epoch_datetime_compare_active()
+        && crate::query::executor::is_datetime_cast_target(target_type)
+        && (extra_already_ns || crate::query::executor::expr_produces_unix_ns(inner));
+    crate::query::executor::eval_cast_value_with_preserve(v, target_type, preserve_raw_ns)
+        .unwrap_or(JsonValue::Null)
+}
+
 /// `exprs` are the call's AST arguments and `args` their values. Most functions only read the
 /// values. `dateAdd` reads a bare unit keyword and `toTypeName` reads the argument expression.
 fn eval_dremel_scalar_fn(
@@ -32749,6 +32762,11 @@ fn eval_dremel_scalar_fn(
     }
 }
 
+fn expr_is_unix_ns_active(e: &crate::query::ast::Expr) -> bool {
+    crate::cluster::apply_level::epoch_datetime_compare_active()
+        && crate::query::executor::expr_produces_unix_ns(e)
+}
+
 /// Finalizers may run on several workers. Only touch the shared flag on a
 /// failed conversion; the caller rejects the entire result after reduction.
 fn predicate_cmp(
@@ -32756,16 +32774,28 @@ fn predicate_cmp(
     b: &JsonValue,
     numeric: &NumericComparisons,
     equality: Option<(&crate::query::ast::Expr, &crate::query::ast::Expr)>,
+    already_ns: (bool, bool),
 ) -> Option<std::cmp::Ordering> {
-    if !matches!(
-        (a, b),
-        (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::String(_))
-            | (JsonValue::String(_), JsonValue::Int(_) | JsonValue::Float(_))
-    ) {
+    let needs_temporal_str_cmp = (already_ns.0 || already_ns.1)
+        && matches!((a, b), (JsonValue::String(_), JsonValue::String(_)));
+    if !needs_temporal_str_cmp
+        && !matches!(
+            (a, b),
+            (JsonValue::Int(_) | JsonValue::Float(_), JsonValue::String(_))
+                | (JsonValue::String(_), JsonValue::Int(_) | JsonValue::Float(_))
+        )
+    {
         return Some(cell_sort_cmp(a, b));
     }
     let equality = equality.map(|(left, right)| (left, right, &numeric.sources));
-    let ord = crate::query::executor::compare_predicate_values(a, b, false, equality);
+    let ord = crate::query::executor::compare_predicate_values_with_ns_flags(
+        a,
+        b,
+        false,
+        already_ns.0,
+        already_ns.1,
+        equality,
+    );
     if ord.is_none() {
         numeric.invalid.store(true, Ordering::Relaxed);
     }
@@ -32882,8 +32912,13 @@ fn eval_having_val_guarded(
                         let wv =
                             eval_having_val_guarded(when_expr, acc, plan, active_specs, depth + 1);
                         if !matches!(wv, JsonValue::Null)
-                            && predicate_cmp(&ov, &wv, numeric, Some((op, when_expr)))
-                                == Some(std::cmp::Ordering::Equal)
+                            && predicate_cmp(
+                                &ov,
+                                &wv,
+                                numeric,
+                                Some((op, when_expr)),
+                                (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
+                            ) == Some(std::cmp::Ordering::Equal)
                         {
                             return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1);
                         }
@@ -32904,7 +32939,18 @@ fn eval_having_val_guarded(
         }
         Expr::Cast { expr, target_type } => {
             let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
-            eval_dremel_cast(v, target_type)
+            let alias_already_ns = matches!(
+                expr.as_ref(),
+                Expr::Column(c) if plan.final_specs.iter().any(|sp| {
+                    sp.name().eq_ignore_ascii_case(c)
+                        && matches!(
+                            sp,
+                            FinalColSpec::PostExpr { expr: de, .. }
+                                if crate::query::executor::expr_produces_unix_ns(de)
+                        )
+                })
+            );
+            eval_dremel_cast_expr(expr, v, target_type, alias_already_ns)
         }
         Expr::Between {
             expr,
@@ -32926,8 +32972,9 @@ fn eval_having_val_guarded(
             {
                 return JsonValue::Null;
             }
-            let lower = predicate_cmp(&v, &lo, numeric, None);
-            let upper = predicate_cmp(&v, &hi, numeric, None);
+            let expr_ns = expr_is_unix_ns_active(expr);
+            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
+            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -32937,6 +32984,7 @@ fn eval_having_val_guarded(
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
+            let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_having_val_guarded(
                     &Expr::Literal(lit.clone()),
@@ -32946,7 +32994,7 @@ fn eval_having_val_guarded(
                     depth + 1,
                 );
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
+                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(found)
@@ -32956,6 +33004,7 @@ fn eval_having_val_guarded(
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
+            let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_having_val_guarded(
                     &Expr::Literal(lit.clone()),
@@ -32965,7 +33014,7 @@ fn eval_having_val_guarded(
                     depth + 1,
                 );
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
+                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
@@ -33012,7 +33061,13 @@ fn eval_having_val_guarded(
                     {
                         return JsonValue::Null;
                     }
-                    let Some(ord) = predicate_cmp(&lv, &rv, numeric, equality) else {
+                    let Some(ord) = predicate_cmp(
+                        &lv,
+                        &rv,
+                        numeric,
+                        equality,
+                        (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right)),
+                    ) else {
                         return JsonValue::Null;
                     };
                     let res = match op {
@@ -33832,7 +33887,16 @@ fn eval_derived_binop(
                 return JsonValue::Null;
             }
             let equality = matches!(op, BinOp::Eq | BinOp::Neq).then_some(operands);
-            let Some(ord) = predicate_cmp(&lv, &rv, numeric, equality) else {
+            let Some(ord) = predicate_cmp(
+                &lv,
+                &rv,
+                numeric,
+                equality,
+                (
+                    expr_is_unix_ns_active(operands.0),
+                    expr_is_unix_ns_active(operands.1),
+                ),
+            ) else {
                 return JsonValue::Null;
             };
             let res = match op {
@@ -33977,8 +34041,13 @@ fn eval_derived_row_expr(
                         let wv =
                             eval_derived_row_expr(when_expr, row, ctx, depth + 1);
                         if !matches!(wv, JsonValue::Null)
-                            && predicate_cmp(&ov, &wv, numeric, Some((op, when_expr)))
-                                == Some(std::cmp::Ordering::Equal)
+                            && predicate_cmp(
+                                &ov,
+                                &wv,
+                                numeric,
+                                Some((op, when_expr)),
+                                (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
+                            ) == Some(std::cmp::Ordering::Equal)
                         {
                             return eval_derived_row_expr(val, row, ctx, depth + 1);
                         }
@@ -33999,7 +34068,7 @@ fn eval_derived_row_expr(
         }
         Expr::Cast { expr, target_type } => {
             let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
-            eval_dremel_cast(v, target_type)
+            eval_dremel_cast_expr(expr, v, target_type, false)
         }
         Expr::Between {
             expr,
@@ -34016,8 +34085,9 @@ fn eval_derived_row_expr(
             {
                 return JsonValue::Null;
             }
-            let lower = predicate_cmp(&v, &lo, numeric, None);
-            let upper = predicate_cmp(&v, &hi, numeric, None);
+            let expr_ns = expr_is_unix_ns_active(expr);
+            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
+            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -34027,10 +34097,11 @@ fn eval_derived_row_expr(
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
+            let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
+                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(found)
@@ -34040,10 +34111,11 @@ fn eval_derived_row_expr(
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
+            let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
+                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
@@ -35339,8 +35411,13 @@ fn eval_derived_group_expr(
                             depth + 1,
                         )?;
                         if !matches!(wv, JsonValue::Null)
-                            && predicate_cmp(&ov, &wv, numeric, Some((op, when_expr)))
-                                == Some(std::cmp::Ordering::Equal)
+                            && predicate_cmp(
+                                &ov,
+                                &wv,
+                                numeric,
+                                Some((op, when_expr)),
+                                (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
+                            ) == Some(std::cmp::Ordering::Equal)
                         {
                             return eval_derived_group_expr(
                                 val,
@@ -35367,7 +35444,13 @@ fn eval_derived_group_expr(
         }
         Expr::Cast { expr, target_type } => {
             let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
-            Ok(eval_dremel_cast(v, target_type))
+            let alias_already_ns = matches!(
+                expr.as_ref(),
+                Expr::Column(c) if ctx.outer_projs.iter().any(|(n, pe)| {
+                    n.eq_ignore_ascii_case(c) && crate::query::executor::expr_produces_unix_ns(pe)
+                })
+            );
+            Ok(eval_dremel_cast_expr(expr, v, target_type, alias_already_ns))
         }
         Expr::Between {
             expr,
@@ -35384,8 +35467,9 @@ fn eval_derived_group_expr(
             {
                 return Ok(JsonValue::Null);
             }
-            let lower = predicate_cmp(&v, &lo, numeric, None);
-            let upper = predicate_cmp(&v, &hi, numeric, None);
+            let expr_ns = expr_is_unix_ns_active(expr);
+            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
+            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             Ok(JsonValue::Bool(if *negated { !inside } else { inside }))
@@ -35395,10 +35479,11 @@ fn eval_derived_group_expr(
             if matches!(v, JsonValue::Null) {
                 return Ok(JsonValue::Null);
             }
+            let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
+                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             Ok(JsonValue::Bool(found))
@@ -35408,10 +35493,11 @@ fn eval_derived_group_expr(
             if matches!(v, JsonValue::Null) {
                 return Ok(JsonValue::Null);
             }
+            let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
+                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             Ok(JsonValue::Bool(!found))
@@ -48724,6 +48810,62 @@ mod route_fence_cutover_tests {
                 .unwrap_err()
                 .0,
             502
+        );
+    }
+
+    #[test]
+    fn dremel_nested_datetime_cast_preserves_pre_1970_04_26_ns() {
+        use crate::query::ast::{Expr, Literal};
+        let in_cols = vec!["a".to_string()];
+        let outer_projs: Vec<(String, &Expr)> = Vec::new();
+        let ctx = DerivedEvalCtx {
+            numeric: NumericComparisons::default(),
+            in_cols: &in_cols,
+            from_alias: None,
+            outer_projs: &outer_projs,
+            like_escape: None,
+        };
+        let nested_cast = Expr::Cast {
+            expr: Box::new(Expr::Cast {
+                expr: Box::new(Expr::Column("a".to_string())),
+                target_type: "DateTime".to_string(),
+            }),
+            target_type: "DateTime64(3)".to_string(),
+        };
+        let row = vec![JsonValue::String("1970-04-25 00:00:00".to_string())];
+        let want_ns = 9_849_600_000_000_000i64;
+        assert_eq!(
+            eval_derived_row_expr(&nested_cast, &row, &ctx, 0),
+            JsonValue::Int(want_ns),
+            "coordinator derived-row nested DateTime cast must preserve pre-1970-04-26 ns without double-scaling"
+        );
+        let cmp_expr = Expr::Binary {
+            left: Box::new(nested_cast.clone()),
+            op: crate::query::ast::BinOp::Lt,
+            right: Box::new(Expr::Literal(Literal::Str("1970-04-26 00:00:00".to_string()))),
+        };
+        assert_eq!(
+            eval_derived_row_expr(&cmp_expr, &row, &ctx, 0),
+            JsonValue::Bool(true),
+            "nested DateTime cast < '1970-04-26 00:00:00' must evaluate true in coordinator derived-row eval"
+        );
+        let row_y2271 = vec![JsonValue::Int(9_500_000_000)];
+        let cmp_y2271 = Expr::Binary {
+            left: Box::new(nested_cast.clone()),
+            op: crate::query::ast::BinOp::Lt,
+            right: Box::new(Expr::Literal(Literal::Str("2200-01-01 00:00:00".to_string()))),
+        };
+        assert_eq!(
+            eval_derived_row_expr(&cmp_y2271, &row_y2271, &ctx, 0),
+            JsonValue::Bool(false),
+            "nested DateTime cast of year-2271 seconds < '2200-01-01 00:00:00' must evaluate false"
+        );
+        let group: Vec<&[JsonValue]> = vec![row.as_slice()];
+        let mut active = HashSet::new();
+        assert_eq!(
+            eval_derived_group_expr(&nested_cast, &group, &ctx, &mut active, 0).unwrap(),
+            JsonValue::Int(want_ns),
+            "coordinator derived-group nested DateTime cast must preserve pre-1970-04-26 ns"
         );
     }
 }

@@ -495,11 +495,14 @@ where
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
+    let legacy_epoch = crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
     let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
     let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
+        let _epoch_guard =
+            crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
@@ -540,11 +543,14 @@ where
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
+    let legacy_epoch = crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
     let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
     let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let task = |idx: usize| {
+        let _epoch_guard =
+            crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
