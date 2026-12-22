@@ -675,3 +675,137 @@ fn tra288_db_query_max_on_retracted_mv_copies_no_groups() {
         assert_eq!(r[1].as_f64(), Some(1.0));
     }
 }
+
+/// High-cardinality span MV (`per_session`) under concurrent trace-detail query load must NOT
+/// stall ingest batches on synchronous O(groups) full `.bin` rewrites every 64 batches, nor
+/// suffer `mvs` lock contention from built-in table resolution (`get_mv("spans")` / `has_mv`).
+#[test]
+fn mv_high_cardinality_loaded_ingest_tail_no_checkpoint_stall_and_exact_reopen() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let dir = TempDirGuard::new("tdb_mv_loaded_tail");
+    let initial_groups = 12_000u64;
+    let extra_batches = 96u64; // > DEFAULT_MV_CHECKPOINT_EVERY (64)
+    let spans_per_batch = 8u64;
+    let expected_total = initial_groups + extra_batches * spans_per_batch;
+
+    {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.enable_query_cache = false;
+        let db = Arc::new(TrajectDb::open(cfg).expect("open db"));
+
+        db.query(
+            "CREATE MATERIALIZED VIEW per_session ENGINE = AggregatingMergeTree() ORDER BY session_id \
+             AS SELECT session_id, countState() AS c, sumState(cost) AS sc, avgState(cost) AS ac \
+             FROM spans GROUP BY session_id",
+        )
+        .expect("create per_session");
+
+        // Seed 12,000 distinct session groups and flush once.
+        let mut seed = Vec::with_capacity(initial_groups as usize);
+        for i in 0..initial_groups {
+            seed.push(make_span(i, 0, false, &format!("s-{i:06}")));
+        }
+        db.ingest_spans(seed).expect("seed 12k spans");
+        db.mv_catalog().flush().expect("initial mv flush");
+
+        // Verify built-in table lookups never resolve as MVs and stay lock-free.
+        assert!(!db.mv_catalog().has_mv("spans"));
+        assert!(db.mv_catalog().get_mv("spans").unwrap().is_none());
+        assert!(db.mv_catalog().has_mv("per_session"));
+
+        let bin_path = dir.0.join("mv_states").join("per_session.bin");
+        let bin_mtime_before = fs::metadata(&bin_path)
+            .expect("per_session.bin exists after initial flush")
+            .modified()
+            .ok();
+
+        // Spawn 8 concurrent trace-detail query workers while ingesting 96 batches (> 64).
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for w in 0..8usize {
+            let db_w = Arc::clone(&db);
+            let stop_w = Arc::clone(&stop);
+            let tid_hex = make_span(w as u64, 0, false, "s-0").trace_id.to_hex();
+            let q = format!("SELECT count() FROM spans WHERE trace_id = '{tid_hex}'");
+            workers.push(std::thread::spawn(move || {
+                while !stop_w.load(Ordering::Relaxed) {
+                    let res = db_w.query(&q).expect("concurrent trace count query");
+                    assert_eq!(res.rows.len(), 1);
+                }
+            }));
+        }
+
+        let mut latencies_ms = Vec::with_capacity(extra_batches as usize);
+        let mut next_idx = initial_groups;
+        for _ in 0..extra_batches {
+            let batch: Vec<Span> = (0..spans_per_batch)
+                .map(|_| {
+                    let idx = next_idx;
+                    next_idx += 1;
+                    make_span(idx, 0, false, &format!("s-{idx:06}"))
+                })
+                .collect();
+            let t0 = Instant::now();
+            db.ingest_spans(batch).expect("ingest loaded batch");
+            latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().expect("query worker joined");
+        }
+
+        // Because 96 * 8 = 768 touched groups << 12,000 / 2, no full `.bin` rewrite should have
+        // stalled the ingest hot path; deltas remain in `.wal` until explicit flush or sufficient
+        // amortization.
+        let bin_mtime_after = fs::metadata(&bin_path).expect("bin metadata").modified().ok();
+        assert_eq!(
+            bin_mtime_before, bin_mtime_after,
+            "high-cardinality MV must not synchronously rewrite full .bin after 96 tiny batches"
+        );
+
+        latencies_ms.sort_by(|a, b| a.total_cmp(b));
+        let p99 = latencies_ms[((latencies_ms.len() as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(latencies_ms.len() - 1)];
+        assert!(
+            p99 < 1_000.0,
+            "loaded ingest p99 must stay bounded without checkpoint stall, got {p99:.2} ms"
+        );
+
+        // Positive control: transparent rewrite still answers accurately before flush.
+        let qr = db
+            .query("SELECT session_id, count() AS c FROM spans GROUP BY session_id ORDER BY session_id LIMIT 3")
+            .expect("mv rewrite query before flush");
+        assert_eq!(
+            mv_rewrite_of(&qr.extra_json),
+            Some(JsonValue::String("per_session".into()))
+        );
+        assert_eq!(qr.rows.len(), 3);
+        db.mv_catalog().flush().expect("explicit mv flush");
+    }
+
+    // Reopen from streamed `.bin` checkpoint and verify exact totals and aggregates.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+        let cands = db
+            .mv_catalog()
+            .list_span_rewrite_candidates()
+            .expect("list candidates after reopen");
+        let cand = cands
+            .iter()
+            .find(|c| c.def.name == "per_session")
+            .expect("per_session candidate after reopen");
+        assert_eq!(cand.total_count_rows, expected_total);
+        let rows = db
+            .mv_catalog()
+            .query_mv_rows("per_session")
+            .expect("query mv rows after reopen");
+        assert_eq!(rows.len() as u64, expected_total);
+        assert_eq!(rows[0].values["c"].as_u64(), Some(1));
+        assert_eq!(rows[0].values["sc"].as_f64(), Some(1.0));
+        assert_eq!(rows[0].values["ac"].as_f64(), Some(1.0));
+    }
+}

@@ -26576,8 +26576,8 @@ fn build_outer_scope_info(
                 && !low.starts_with("system.")
                 && low != "traces"
                 && !ctes.contains_key(&low)
-                && db.mv_catalog().get_mv(c_name).ok().flatten().is_none()
-                && db.mv_catalog().get_mv(&low).ok().flatten().is_none()
+                && !db.mv_catalog().has_mv(c_name)
+                && !db.mv_catalog().has_mv(&low)
                 && let Some(actual) = resolve_custom_table_name(db, c_name)
                 && let Ok(schema) = db.custom_tables().describe_table(&actual)
             {
@@ -27853,8 +27853,8 @@ fn try_execute_copart_exists_agg(
         || low_ic.starts_with("system.")
         || low_ic == "traces"
         || ctes.contains_key(&low_ic)
-        || db.mv_catalog().get_mv(inner_cand).ok().flatten().is_some()
-        || db.mv_catalog().get_mv(&low_ic).ok().flatten().is_some()
+        || db.mv_catalog().has_mv(inner_cand)
+        || db.mv_catalog().has_mv(&low_ic)
     {
         return Ok(None);
     }
@@ -30257,9 +30257,7 @@ fn try_execute_having_total_sum_fusion(
     if let Some(ref raw_name) = sub_norm.from_raw_name {
         let low = raw_name.to_ascii_lowercase();
         if low != "__dual__" && !low.starts_with("system.") && !ctes.contains_key(&low) {
-            if db.mv_catalog().get_mv(raw_name)?.is_some()
-                || db.mv_catalog().get_mv(&low)?.is_some()
-            {
+            if db.mv_catalog().has_mv(raw_name) || db.mv_catalog().has_mv(&low) {
                 sub_norm.from = TableRef::MaterializedView(raw_name.clone());
             } else if let Some(actual) = resolve_custom_table_name(db, raw_name)
                 && (low != "traces" || should_use_physical_traces_table(db, &actual, &sub_norm))
@@ -30603,8 +30601,8 @@ fn decorrelate_where_subqueries(
                 || low.starts_with("system.")
                 || low == "traces"
                 || ctes.contains_key(&low)
-                || db.mv_catalog().get_mv(cand).ok().flatten().is_some()
-                || db.mv_catalog().get_mv(&low).ok().flatten().is_some()
+                || db.mv_catalog().has_mv(cand)
+                || db.mv_catalog().has_mv(&low)
             {
                 continue;
             }
@@ -31471,8 +31469,8 @@ fn decorrelate_where_subqueries(
                     || low.starts_with("system.")
                     || low == "traces"
                     || ctes.contains_key(&low)
-                    || db.mv_catalog().get_mv(cand).ok().flatten().is_some()
-                    || db.mv_catalog().get_mv(&low).ok().flatten().is_some()
+                    || db.mv_catalog().has_mv(cand)
+                    || db.mv_catalog().has_mv(&low)
                 {
                     return None;
                 }
@@ -32569,9 +32567,7 @@ fn execute_select_leaf_inner(
     if let Some(ref raw_name) = stmt.from_raw_name {
         let low = raw_name.to_ascii_lowercase();
         if low != "__dual__" && !low.starts_with("system.") && !ctes.contains_key(&low) {
-            if db.mv_catalog().get_mv(raw_name)?.is_some()
-                || db.mv_catalog().get_mv(&low)?.is_some()
-            {
+            if db.mv_catalog().has_mv(raw_name) || db.mv_catalog().has_mv(&low) {
                 stmt.from = TableRef::MaterializedView(raw_name.clone());
             } else if let Some(actual) = resolve_custom_table_name(db, raw_name)
                 && (low != "traces" || should_use_physical_traces_table(db, &actual, &stmt))
@@ -39927,9 +39923,7 @@ fn execute_select_leaf_inner(
                 {
                     return None;
                 }
-                if db.mv_catalog().get_mv(cand).ok().flatten().is_some()
-                    || db.mv_catalog().get_mv(&low).ok().flatten().is_some()
-                {
+                if db.mv_catalog().has_mv(cand) || db.mv_catalog().has_mv(&low) {
                     return None;
                 }
                 resolve_custom_table_name(db, cand)
@@ -75326,9 +75320,7 @@ fn try_execute_ctseg_distinct_join_count(
     {
         return Ok(None);
     }
-    if db.mv_catalog().get_mv(b_cand).ok().flatten().is_some()
-        || db.mv_catalog().get_mv(&b_low).ok().flatten().is_some()
-    {
+    if db.mv_catalog().has_mv(b_cand) || db.mv_catalog().has_mv(&b_low) {
         return Ok(None);
     }
     let Some(b_actual) = resolve_custom_table_name(db, b_cand) else {

@@ -1941,6 +1941,26 @@ impl AggregateState {
         }
     }
 
+    pub fn write_json_compact(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        match self {
+            AggregateState::Count(s) => {
+                let _ = write!(out, "{{\"count\":{},\"k\":\"count\"}}", s.count as i64);
+            }
+            AggregateState::Sum(s) => {
+                let _ = write!(out, "{{\"count\":{},\"k\":\"sum\",\"sum\":", s.count as i64);
+                JsonValue::Float(s.sum).write_compact(out);
+                out.push('}');
+            }
+            AggregateState::Avg(s) => {
+                let _ = write!(out, "{{\"count\":{},\"k\":\"avg\",\"sum\":", s.count as i64);
+                JsonValue::Float(s.sum).write_compact(out);
+                out.push('}');
+            }
+            _ => self.to_json().write_compact(out),
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("k".into(), JsonValue::String(self.kind_name().to_string()));
@@ -2188,6 +2208,28 @@ struct MvGroupEntry {
 }
 
 impl MvGroupEntry {
+    fn write_json_compact(&self, canon_key: &str, out: &mut String) {
+        out.push_str("{\"group_keys\":{");
+        for (i, (k, v)) in self.group_keys.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            crate::codec::json::write_escaped_str(k, out);
+            out.push(':');
+            v.write_compact(out);
+        }
+        out.push_str("},\"key\":");
+        crate::codec::json::write_escaped_str(canon_key, out);
+        out.push_str(",\"states\":[");
+        for (i, st) in self.states.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            st.write_json_compact(out);
+        }
+        out.push_str("]}");
+    }
+
     fn to_json(&self, canon_key: &str) -> JsonValue {
         let mut g = BTreeMap::new();
         g.insert("key".into(), JsonValue::String(canon_key.to_string()));
@@ -3303,6 +3345,9 @@ struct LoadedMv {
     wal_seq: u64,
     checkpoint_wal_seq: u64,
     batches_since_checkpoint: usize,
+    /// Cumulative number of touched group entries written to `.wal` deltas since the last
+    /// full `.bin` checkpoint, used to bound full-snapshot write amplification on high-cardinality views.
+    wal_groups_since_checkpoint: usize,
     /// Set to `true` once any prior span contribution was retracted by a higher-version
     /// LWW update or tombstone (so non-retractable aggs like Min/Max/Uniq/Quantile never
     /// serve stale state via transparent MV query rewriting!).
@@ -3384,6 +3429,7 @@ impl LoadedMv {
             wal_seq: 1,
             checkpoint_wal_seq: 1,
             batches_since_checkpoint: 0,
+            wal_groups_since_checkpoint: 0,
             has_retraction: false,
             coverage_valid: true,
             state_corrupt: false,
@@ -4063,42 +4109,55 @@ impl LoadedMv {
         Ok(())
     }
 
+    fn should_auto_checkpoint(&self, checkpoint_every: usize, explicit: bool) -> bool {
+        if self.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
+            return true;
+        }
+        if self.batches_since_checkpoint < checkpoint_every {
+            return false;
+        }
+        if explicit {
+            return true;
+        }
+        // Bound write amplification for high-cardinality views: avoid synchronously rewriting
+        // all groups into a full `.bin` snapshot after only a tiny fraction of groups have been
+        // appended to the incremental `.wal`.
+        self.wal_groups_since_checkpoint >= self.groups.len() / 2
+    }
+
     fn encode_state_bin(&self) -> Vec<u8> {
         self.encode_state_with_runs(&self.seen_store.runs)
     }
 
     fn encode_state_with_runs(&self, runs: &[Arc<SeenSstHandle>]) -> Vec<u8> {
-        let groups_arr: Vec<JsonValue> = self
-            .groups
-            .iter()
-            .map(|(k, e)| e.to_json(k))
-            .collect();
-        let mut root = BTreeMap::new();
-        root.insert("mv".into(), JsonValue::String(self.def.name.clone()));
-        root.insert(
-            "checkpoint_wal_seq".into(),
-            JsonValue::Int(self.wal_seq as i64),
-        );
-        root.insert("has_retraction".into(), JsonValue::Bool(self.has_retraction));
-        root.insert("coverage_valid".into(), JsonValue::Bool(self.coverage_valid));
-        if self.state_corrupt {
-            root.insert("state_corrupt".into(), JsonValue::Bool(true));
-        }
-        root.insert("groups".into(), JsonValue::Array(groups_arr));
-        root.insert("seen_sst_seq".into(), JsonValue::Int(runs.last().map_or(0, |r| r.seq as i64)));
-        if !runs.is_empty() {
-            root.insert("seen_runs".into(), JsonValue::Array(runs.iter().map(|r| {
-                JsonValue::Array(vec![JsonValue::Int(r.seq as i64), JsonValue::Int(r.level as i64)])
-            }).collect()));
-        }
+        use std::fmt::Write as _;
+
+        // Stream canonical JSON directly into a single pre-sized buffer rather than building
+        // per-group `JsonValue`/`BTreeMap` DOM trees, avoiding millions of allocations on
+        // high-cardinality views.
+        let est_cap = 256usize.saturating_add(self.groups.len().saturating_mul(96));
+        let mut payload_str = String::with_capacity(est_cap);
+        payload_str.push('{');
+        let mut first = true;
+        let mut push_key = |out: &mut String, key: &str| {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            crate::codec::json::write_escaped_str(key, out);
+            out.push(':');
+        };
+
         if !self.applied_raft_indices.is_empty() {
+            push_key(&mut payload_str, "applied_raft_indices");
             let mut rm = BTreeMap::new();
             for (&sid, &idx) in &self.applied_raft_indices {
                 rm.insert(sid.to_string(), JsonValue::Int(idx as i64));
             }
-            root.insert("applied_raft_indices".into(), JsonValue::Object(rm));
+            JsonValue::Object(rm).write_compact(&mut payload_str);
         }
         if !self.applied_raft_steps.is_empty() {
+            push_key(&mut payload_str, "applied_raft_steps");
             let mut sm = BTreeMap::new();
             for (&sid, &(idx, step)) in &self.applied_raft_steps {
                 sm.insert(
@@ -4109,12 +4168,53 @@ impl LoadedMv {
                     ]),
                 );
             }
-            root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
+            JsonValue::Object(sm).write_compact(&mut payload_str);
         }
+        push_key(&mut payload_str, "checkpoint_wal_seq");
+        let _ = write!(payload_str, "{}", self.wal_seq as i64);
+        push_key(&mut payload_str, "coverage_valid");
+        payload_str.push_str(if self.coverage_valid { "true" } else { "false" });
         if self.def.source_table == MvSourceTable::Spans {
-            root.insert("erasure_aware".into(), JsonValue::Bool(true));
+            push_key(&mut payload_str, "erasure_aware");
+            payload_str.push_str("true");
         }
-        let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+        push_key(&mut payload_str, "groups");
+        payload_str.push('[');
+        for (i, (k, e)) in self.groups.iter().enumerate() {
+            if i > 0 {
+                payload_str.push(',');
+            }
+            e.write_json_compact(k, &mut payload_str);
+        }
+        payload_str.push(']');
+        push_key(&mut payload_str, "has_retraction");
+        payload_str.push_str(if self.has_retraction { "true" } else { "false" });
+        push_key(&mut payload_str, "mv");
+        crate::codec::json::write_escaped_str(&self.def.name, &mut payload_str);
+        if !runs.is_empty() {
+            push_key(&mut payload_str, "seen_runs");
+            payload_str.push('[');
+            for (i, r) in runs.iter().enumerate() {
+                if i > 0 {
+                    payload_str.push(',');
+                }
+                let _ = write!(payload_str, "[{},{}]", r.seq as i64, r.level as i64);
+            }
+            payload_str.push(']');
+        }
+        push_key(&mut payload_str, "seen_sst_seq");
+        let _ = write!(
+            payload_str,
+            "{}",
+            runs.last().map_or(0i64, |r| r.seq as i64)
+        );
+        if self.state_corrupt {
+            push_key(&mut payload_str, "state_corrupt");
+            payload_str.push_str("true");
+        }
+        payload_str.push('}');
+
+        let payload = payload_str.into_bytes();
         let checksum = crc32c(&payload);
 
         // v2 header (28 bytes): [MAGIC:4][version=2:4][checkpoint_wal_seq:8][payload_len:8][crc32c:4]
@@ -4302,6 +4402,7 @@ impl LoadedMv {
         self.checkpoint_wal_seq = hdr_wal_seq;
         self.wal_seq = hdr_wal_seq;
         self.batches_since_checkpoint = 0;
+        self.wal_groups_since_checkpoint = 0;
         self.recompute_total_count_rows();
         Ok(())
     }
@@ -4381,6 +4482,59 @@ pub struct MvWorkStats {
 }
 
 
+/// Immutable definition lookup snapshot rebuilt only on MV DDL, open, or import.
+/// Decouples query-time MV name/target resolution and attribute-dependency checks from `mvs`
+/// write locks held during span/score/custom-table ingestion.
+#[derive(Default)]
+struct MvDefIndex {
+    by_name: HashMap<String, Arc<MaterializedViewDef>>,
+    by_target: HashMap<String, Arc<MaterializedViewDef>>,
+    span_defs: Vec<Arc<MaterializedViewDef>>,
+    custom_sources: HashSet<String>,
+    all_sorted: Vec<Arc<MaterializedViewDef>>,
+}
+
+impl MvDefIndex {
+    fn from_registry(registry: &MvRegistry) -> Self {
+        let mut by_name = HashMap::with_capacity(registry.views.len());
+        let mut span_defs = Vec::new();
+        let mut custom_sources = HashSet::new();
+        let mut all_sorted = Vec::with_capacity(registry.views.len());
+        for (name, mv) in &registry.views {
+            let def = Arc::new(mv.def.clone());
+            if def.source_table == MvSourceTable::Spans {
+                span_defs.push(Arc::clone(&def));
+            } else if let MvSourceTable::Custom(ref t) = def.source_table {
+                custom_sources.insert(t.clone());
+            }
+            all_sorted.push(Arc::clone(&def));
+            by_name.insert(name.clone(), def);
+        }
+        all_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut by_target = HashMap::with_capacity(registry.by_target.len());
+        for (target, names) in &registry.by_target {
+            if let Some(first_name) = names.first()
+                && let Some(def) = by_name.get(first_name)
+            {
+                by_target.insert(target.clone(), Arc::clone(def));
+            }
+        }
+        Self {
+            by_name,
+            by_target,
+            span_defs,
+            custom_sources,
+            all_sorted,
+        }
+    }
+
+    fn get(&self, name_or_target: &str) -> Option<&Arc<MaterializedViewDef>> {
+        self.by_name
+            .get(name_or_target)
+            .or_else(|| self.by_target.get(name_or_target))
+    }
+}
+
 /// Catalog and incremental execution engine for `AggregatingMergeTree` Materialized Views.
 pub struct MaterializedViewCatalog {
     catalog_log: super::catalog_log::CatalogLog,
@@ -4388,6 +4542,7 @@ pub struct MaterializedViewCatalog {
     data_dir: PathBuf,
     states_dir: PathBuf,
     checkpoint_every: AtomicUsize,
+    checkpoint_every_explicit: AtomicBool,
     mv_count: AtomicUsize,
     span_mv_count: AtomicUsize,
     span_coverage_valid: AtomicBool,
@@ -4400,8 +4555,11 @@ pub struct MaterializedViewCatalog {
     /// to the base rows, and no later settled rebuild has recorded a newer position.
     span_erasure_unsettled: AtomicBool,
     /// Cached sorted list of `Arc<MaterializedViewDef>` for unfiltered `spans`-sourced MVs with
-    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import (`TRA-288`).
+    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import.
     span_rewrite_defs_cache: RwLock<Arc<Vec<Arc<MaterializedViewDef>>>>,
+    /// Immutable definition lookup index rebuilt only on MV DDL/open/import so `get_mv`,
+    /// `has_mv`, `list_mvs`, and attribute checks never contend with `mvs` ingest locks.
+    defs_index_cache: RwLock<Arc<MvDefIndex>>,
     /// Serializes MV disk persistence (`.seen.*.sst`, `.bin`, `.wal`) and hot backup snapshots
     /// before taking `mvs`. Normal ingest and flush release the catalog write lock
     /// during SST I/O. An erasure rebuild also releases it while it scans and writes:
@@ -4617,6 +4775,7 @@ impl MaterializedViewCatalog {
                 .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
         let init_rewrite_defs = Self::build_span_rewrite_defs_cache(&mvs);
         let mvs = MvRegistry::from_views(mvs);
+        let init_defs_index = MvDefIndex::from_registry(&mvs);
         let catalog = Self {
             data_dir,
             states_dir,
@@ -4631,6 +4790,7 @@ impl MaterializedViewCatalog {
             span_count: AtomicUsize::new(mvs.count(&MvSourceTable::Spans)),
             score_count: AtomicUsize::new(mvs.count(&MvSourceTable::Scores)),
             checkpoint_every: AtomicUsize::new(DEFAULT_MV_CHECKPOINT_EVERY),
+            checkpoint_every_explicit: AtomicBool::new(false),
             mv_count: AtomicUsize::new(init_count),
             span_mv_count: AtomicUsize::new(init_span_count),
             span_coverage_valid: AtomicBool::new(init_span_cov),
@@ -4638,6 +4798,7 @@ impl MaterializedViewCatalog {
             span_rebuild_error: std::sync::Mutex::new(None),
             span_erasure_unsettled: AtomicBool::new(false),
             span_rewrite_defs_cache: RwLock::new(Arc::new(init_rewrite_defs)),
+            defs_index_cache: RwLock::new(Arc::new(init_defs_index)),
             io_lock: std::sync::Mutex::new(()),
             score_io: std::sync::Mutex::new(()),
             mvs: RwLock::new(mvs),
@@ -5133,6 +5294,8 @@ impl MaterializedViewCatalog {
     pub fn set_checkpoint_every(&self, n: usize) {
         self.checkpoint_every
             .store(n.max(1), AtomicOrdering::Relaxed);
+        self.checkpoint_every_explicit
+            .store(true, AtomicOrdering::Release);
     }
 
     fn validate_definition(def: &MaterializedViewDef) -> Result<()> {
@@ -5340,28 +5503,49 @@ impl MaterializedViewCatalog {
 
     /// List all registered Materialized View definitions sorted by name.
     pub fn list_mvs(&self) -> Result<Vec<MaterializedViewDef>> {
-        let guard = self
-            .mvs
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
+        let idx = self
+            .defs_index_cache
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        self.definitions_cloned.fetch_add(guard.views.len(), AtomicOrdering::Relaxed);
-        let mut out: Vec<MaterializedViewDef> = guard.views.values().map(|m| m.def.clone()).collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
+        self.definitions_cloned
+            .fetch_add(idx.all_sorted.len(), AtomicOrdering::Relaxed);
+        Ok(idx.all_sorted.iter().map(|d| (**d).clone()).collect())
     }
 
-    /// Look up a Materialized View definition by MV name or `TO <target_table>` name.
+    /// O(1) contention-free check whether an MV or `TO <target_table>` exists by exact name,
+    /// without acquiring `mvs` locks or cloning definitions.
+    #[inline]
+    pub fn has_mv(&self, name_or_target: &str) -> bool {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0
+            || is_reserved_table_name(name_or_target)
+        {
+            return false;
+        }
+        self.defs_index_cache
+            .read()
+            .map(|idx| idx.get(name_or_target).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Look up a Materialized View definition by MV name or `TO <target_table>` name without
+    /// acquiring `mvs` ingest/checkpoint locks.
     pub fn get_mv(&self, name_or_target: &str) -> Result<Option<MaterializedViewDef>> {
-        let guard = self
-            .mvs
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0
+            || is_reserved_table_name(name_or_target)
+        {
+            return Ok(None);
+        }
+        let idx = self
+            .defs_index_cache
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        Ok(find_mv_key(&guard, name_or_target)
-            .and_then(|k| guard.views.get(&k))
-            .map(|m| {
-                self.definitions_cloned.fetch_add(1, AtomicOrdering::Relaxed);
-                m.def.clone()
-            }))
+        Ok(idx.get(name_or_target).map(|def| {
+            self.definitions_cloned.fetch_add(1, AtomicOrdering::Relaxed);
+            (**def).clone()
+        }))
     }
 
     /// O(1) lock-free check whether at least one `spans`-sourced incremental MV is registered.
@@ -5379,7 +5563,11 @@ impl MaterializedViewCatalog {
             return false;
         }
         let source = MvSourceTable::Custom(table.to_owned());
-        self.populations.active(&source) || self.mvs.read().map_or(true, |g| g.count(&source) > 0)
+        self.populations.active(&source)
+            || self
+                .defs_index_cache
+                .read()
+                .map_or(true, |idx| idx.custom_sources.contains(table))
     }
 
     fn update_source_counts(&self, registry: &MvRegistry) {
@@ -5387,6 +5575,10 @@ impl MaterializedViewCatalog {
         self.score_count.store(registry.count(&MvSourceTable::Scores), AtomicOrdering::Release);
         self.mv_count.store(registry.views.len(), AtomicOrdering::Release);
         self.refresh_span_rewrite_cache_locked(&registry.views);
+        let index = MvDefIndex::from_registry(registry);
+        if let Ok(mut cache) = self.defs_index_cache.write() {
+            *cache = Arc::new(index);
+        }
     }
 
     pub fn work_stats(&self) -> MvWorkStats {
@@ -5423,24 +5615,27 @@ impl MaterializedViewCatalog {
     }
 
     fn spans_mvs_reference_any_key(&self, keys: &[&str]) -> bool {
-        let Ok(guard) = self.mvs.read() else {
+        if self.span_mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return false;
+        }
+        let Ok(idx) = self.defs_index_cache.read() else {
             return true;
         };
-        let names = guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten();
-        Self::span_defs_reference_any_key(names.map(|name| &guard.views[name].def), keys, false)
+        Self::span_defs_reference_any_key(idx.span_defs.iter().map(|d| d.as_ref()), keys, false)
     }
 
     /// Whether any span view, including its RLS scope, reads attribute `key`. Callers use this
     /// to hydrate or keep raw values that Merkle offload would replace with a pointer.
-    /// Never call it while holding the registry write lock.
     pub(crate) fn spans_mvs_read_attribute(&self, key: &str) -> bool {
-        let Ok(guard) = self.mvs.read() else {
+        if self.span_mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return false;
+        }
+        let Ok(idx) = self.defs_index_cache.read() else {
             return true;
         };
         let key = key.to_ascii_lowercase();
-        let names = guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten();
         Self::span_defs_reference_any_key(
-            names.map(|name| &guard.views[name].def),
+            idx.span_defs.iter().map(|d| d.as_ref()),
             &[key.as_str()],
             true,
         )
@@ -5667,10 +5862,9 @@ impl MaterializedViewCatalog {
         let seq = mv.wal_seq;
         mv.wal_seq = mv.wal_seq.saturating_add(1);
         mv.batches_since_checkpoint += 1;
-        if populate
-            || mv.batches_since_checkpoint >= checkpoint_every
-            || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
-        {
+        mv.wal_groups_since_checkpoint = mv.wal_groups_since_checkpoint.saturating_add(groups.len());
+        let explicit_cadence = self.checkpoint_every_explicit.load(AtomicOrdering::Acquire);
+        if populate || mv.should_auto_checkpoint(checkpoint_every, explicit_cadence) {
             drop(guard);
             self.checkpoint_one(name, kr)?;
         } else {
@@ -5708,6 +5902,7 @@ impl MaterializedViewCatalog {
             mv.seen_store = store;
             mv.checkpoint_wal_seq = seq;
             mv.batches_since_checkpoint = 0;
+            mv.wal_groups_since_checkpoint = 0;
             mv.upgrade_snapshot = false;
         }
         self.reset_wal(name)?;
@@ -5753,10 +5948,11 @@ impl MaterializedViewCatalog {
         let frame_seq = mv.wal_seq;
         mv.wal_seq = mv.wal_seq.saturating_add(1);
         mv.batches_since_checkpoint += 1;
-        if populate
-            || mv.batches_since_checkpoint >= checkpoint_every
-            || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
-        {
+        mv.wal_groups_since_checkpoint = mv
+            .wal_groups_since_checkpoint
+            .saturating_add(touched_groups.len());
+        let explicit_cadence = self.checkpoint_every_explicit.load(AtomicOrdering::Acquire);
+        if populate || mv.should_auto_checkpoint(checkpoint_every, explicit_cadence) {
             drop(guard);
             self.checkpoint_one(name, kr)?;
         } else {
@@ -5860,9 +6056,11 @@ impl MaterializedViewCatalog {
                 let frame_seq = mv.wal_seq;
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
                 mv.batches_since_checkpoint += 1;
-                if mv.batches_since_checkpoint >= checkpoint_every
-                    || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
-                {
+                mv.wal_groups_since_checkpoint = mv
+                    .wal_groups_since_checkpoint
+                    .saturating_add(touched_groups.len());
+                let explicit_cadence = self.checkpoint_every_explicit.load(AtomicOrdering::Acquire);
+                if mv.should_auto_checkpoint(checkpoint_every, explicit_cadence) {
                     drop(guard);
                     self.checkpoint_one(&name, active_kr.as_ref())?;
                 } else {
@@ -5901,10 +6099,12 @@ impl MaterializedViewCatalog {
             prev_wal_seq: u64,
             prev_checkpoint_wal_seq: u64,
             prev_batches: usize,
+            prev_wal_groups: usize,
             prev_raft_indices: BTreeMap<u32, u64>,
             prev_raft_steps: BTreeMap<u32, (u64, u32)>,
         }
         let mut dirty_deltas: Vec<PendingMvDelta> = Vec::new();
+        let explicit_cadence = self.checkpoint_every_explicit.load(AtomicOrdering::Acquire);
 
         let MvRegistry { views, by_source, .. } = &mut *guard;
         let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
@@ -5922,6 +6122,7 @@ impl MaterializedViewCatalog {
             let prev_wal_seq = mv.wal_seq;
             let prev_checkpoint_wal_seq = mv.checkpoint_wal_seq;
             let prev_batches = mv.batches_since_checkpoint;
+            let prev_wal_groups = mv.wal_groups_since_checkpoint;
             let prev_raft_indices = mv.applied_raft_indices.clone();
             let prev_raft_steps = mv.applied_raft_steps.clone();
             let mut prev_groups = HashMap::new();
@@ -5945,10 +6146,14 @@ impl MaterializedViewCatalog {
                 let frame_seq = mv.wal_seq;
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
                 mv.batches_since_checkpoint += 1;
-                let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
+                mv.wal_groups_since_checkpoint = mv
+                    .wal_groups_since_checkpoint
+                    .saturating_add(touched_groups.len());
+                let needs_checkpoint = mv.should_auto_checkpoint(checkpoint_every, explicit_cadence);
                 let payload = if needs_checkpoint {
                     mv.checkpoint_wal_seq = mv.wal_seq;
                     mv.batches_since_checkpoint = 0;
+                    mv.wal_groups_since_checkpoint = 0;
                     mv.encode_state_bin()
                 } else {
                     mv.encode_wal_delta_payload(&touched_groups, &[])
@@ -5962,6 +6167,7 @@ impl MaterializedViewCatalog {
                     prev_wal_seq,
                     prev_checkpoint_wal_seq,
                     prev_batches,
+                    prev_wal_groups,
                     prev_raft_indices,
                     prev_raft_steps,
                 });
@@ -5979,7 +6185,7 @@ impl MaterializedViewCatalog {
             };
             if let Err(err) = write_res {
                 // Roll back in-memory state of this and all subsequent unpersisted MVs so an
-                // in-process retry applies and persists them exactly once (`TRA-63`).
+                // in-process retry applies and persists them exactly once.
                 if let Ok(mut guard) = self.mvs.write() {
                     for pending in dirty_deltas.drain(idx..) {
                         if let Some(mv) = guard.views.get_mut(&pending.name) {
@@ -5994,6 +6200,7 @@ impl MaterializedViewCatalog {
                             mv.wal_seq = pending.prev_wal_seq;
                             mv.checkpoint_wal_seq = pending.prev_checkpoint_wal_seq;
                             mv.batches_since_checkpoint = pending.prev_batches;
+                            mv.wal_groups_since_checkpoint = pending.prev_wal_groups;
                             mv.applied_raft_indices = pending.prev_raft_indices;
                             mv.applied_raft_steps = pending.prev_raft_steps;
                         }
