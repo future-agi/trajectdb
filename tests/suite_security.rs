@@ -24,6 +24,8 @@ mod e2e_gdpr_vacuum_purge_visibility;
 #[cfg(feature = "full")]
 #[path = "e2e_perf_compliance_sdk_regressions.rs"]
 mod e2e_perf_compliance_sdk_regressions;
+#[path = "e2e_prove_trace_index_lookup.rs"]
+mod e2e_prove_trace_index_lookup;
 #[path = "e2e_security_durability_cli.rs"]
 mod e2e_security_durability_cli;
 #[path = "e2e_shred_key_wal_coord_cache_and_score_rls.rs"]

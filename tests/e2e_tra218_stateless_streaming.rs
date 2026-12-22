@@ -380,18 +380,41 @@ fn cancellation_stops_fetching_before_the_fourth_segment() {
         assert!((3..=4).contains(&touched));
     });
 }
-/// SQL `PROVE TRACE` scans the bucket on a stateless server: without TENANT to resolve the
-/// trace's tenant, with TENANT to collect that tenant's traces. Both scans must run under the
-/// statement's own context, so KILL QUERY (the cancel flag) stops them part way instead of
-/// after every segment has been fetched.
+/// SQL `PROVE TRACE` resolves the target trace through the per-segment Bloom filter and trace
+/// index (skipping unrelated segments for missing traces), then scans the active segments to
+/// collect the tenant's spans and build the Merkle proof. Both phases run under the statement's
+/// own context, so KILL QUERY (the cancel flag) stops the proof scan part way instead of after
+/// every segment is fetched.
 #[test]
 fn prove_trace_scans_obey_the_statement_cancel_flag() {
     for tenant_clause in ["", " TENANT 'default'"] {
         run(3, 20, 128, |db, store| {
-            let sql = format!(
+            let missing_sql = format!(
                 "PROVE TRACE '{}'{tenant_clause}",
                 TraceId::new_random().to_hex()
             );
+            let miss_err = db.query(&missing_sql).unwrap_err();
+            assert!(
+                matches!(miss_err, trajectdb::error::DbError::NotFound(_)),
+                "{missing_sql}: expected NotFound, got {miss_err}"
+            );
+            let miss_touched = store.seen.lock().unwrap().len();
+            assert!(
+                miss_touched < 3,
+                "{missing_sql}: expected indexed lookup to prune unrelated segments, touched {miss_touched}"
+            );
+            store.seen.lock().unwrap().clear();
+            store.cancel.store(false, Ordering::SeqCst);
+
+            let target = TraceId::new_random();
+            db.stateless_s3()
+                .unwrap()
+                .ingest(vec![Span {
+                    trace_id: target,
+                    ..sample(0)
+                }])
+                .unwrap();
+            let sql = format!("PROVE TRACE '{}'{tenant_clause}", target.to_hex());
             let e = db
                 .query_with_cancel(&sql, None, "prove-cancel", Some(store.cancel.clone()))
                 .unwrap_err();
