@@ -8271,6 +8271,7 @@ fn route_span_write(
         .collect();
 
     let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
+    let spans_already_validated = enforce_policy || lww_scope.is_some();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shard_jobs
@@ -8300,7 +8301,12 @@ fn route_span_write(
                         if allow_direct_multiraft {
                             let mut parsed = Vec::with_capacity(batch.len());
                             for item in batch {
-                                match Span::from_internal_json(item) {
+                                let res_sp = if spans_already_validated {
+                                    Span::from_internal_json(item)
+                                } else {
+                                    Span::from_json(item)
+                                };
+                                match res_sp {
                                     Ok(sp) => parsed.push(sp),
                                     Err(e) => {
                                         return (
@@ -8311,6 +8317,14 @@ fn route_span_write(
                                         );
                                     }
                                 }
+                            }
+                            if let Err(e) = crate::engine::validate_spans_i64_timestamps(&parsed) {
+                                return (
+                                    sid,
+                                    is_dual,
+                                    cnt,
+                                    Ok((400, format!("invalid span JSON: {e}").into_bytes())),
+                                );
                             }
                             let res = match router.propose_span_batch_quorum(
                                 sid,
@@ -16293,7 +16307,7 @@ fn route_clickhouse_jsoneachrow_insert(
         if l.is_empty() {
             continue;
         }
-        match json::parse(l) {
+        match json::parse_preserving_large_u64(l) {
             Ok(v) => rows_json.push(v),
             Err(e) => {
                 return HttpResponse::bytes(
@@ -17644,9 +17658,9 @@ fn scatter_gather_clickhouse(
             return JsonValue::String(dt);
         }
         if let JsonValue::Bool(b) = v
-            && ch_col_types
-                .get(idx)
-                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+            && ch_col_types.get(idx).is_some_and(|t| {
+                t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+            })
         {
             return JsonValue::Int(i64::from(b));
         }
@@ -17746,9 +17760,10 @@ fn scatter_gather_clickhouse(
                         }) {
                             JsonValue::String(dt)
                         } else if let JsonValue::Bool(b) = v
-                            && types_owned
-                                .get(idx)
-                                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+                            && types_owned.get(idx).is_some_and(|t| {
+                                t.eq_ignore_ascii_case("UInt8")
+                                    || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                            })
                         {
                             JsonValue::Int(i64::from(b))
                         } else {

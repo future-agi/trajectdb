@@ -232,11 +232,34 @@ impl Binder<'_> {
         }
         if let Some(name) = raw {
             let low = name.to_ascii_lowercase();
-            if low.starts_with("system.")
-                || low.starts_with("pg_catalog.")
-                || low.starts_with("information_schema.")
-            {
+            if low.starts_with("system.") {
                 return Ok(());
+            }
+            if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+                && let Some((db_pfx, bare_tbl)) = name.split_once('.')
+                && (db_pfx.eq_ignore_ascii_case("pg_catalog")
+                    || db_pfx.eq_ignore_ascii_case("information_schema"))
+            {
+                let bare_low = bare_tbl.to_ascii_lowercase();
+                let is_known_virtual = if db_pfx.eq_ignore_ascii_case("pg_catalog") {
+                    crate::server::pgwire::is_known_virtual_pg_catalog_table(&bare_low)
+                } else {
+                    crate::server::pgwire::is_known_virtual_information_schema_table(&bare_low)
+                };
+                // Prefer any physical user table in a database named `pg_catalog` or
+                // `information_schema`; only route to a known virtual catalog view if none exists.
+                let has_physical = matches!(
+                    self.db
+                        .custom_tables()
+                        .resolve_sql_source(bare_tbl, Some(db_pfx)),
+                    Ok(true)
+                );
+                if is_known_virtual && !has_physical {
+                    let canonical = format!("{}.{bare_low}", db_pfx.to_ascii_lowercase());
+                    *name = canonical.clone();
+                    *table = TableRef::MaterializedView(canonical);
+                    return Ok(());
+                }
             }
             if !self.ctes.is_empty() && !name.contains('.')
                 && self.ctes.iter().any(|c| c.eq_ignore_ascii_case(name))

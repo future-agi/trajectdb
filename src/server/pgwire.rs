@@ -4873,61 +4873,16 @@ fn handle_pg_copy_from_stdin(
         None
     };
 
-    // Resolve target table schema (legacy relational UserTable, custom MergeTree table, or spans).
-    let target = if bare_table.eq_ignore_ascii_case("spans") && explicit_db.is_none() {
-        let cols = spec.columns.clone().unwrap_or_else(|| {
-            vec![
-                "trace_id".into(),
-                "span_id".into(),
-                "name".into(),
-                "kind".into(),
-            ]
-        });
-        PgCopyTarget::Spans { cols }
-    } else if let Some(user_cols) = db
-        .list_user_table_schemas()
-        .into_iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(&bare_table))
-    {
-        let (actual_name, all_cols) = user_cols;
-        if let Some(ref eff_role) = caller_role
-            && !eff_role.is_superuser
-            && !eff_role.allows_write(&actual_name.to_ascii_lowercase())
-        {
-            fail_tx(tx_state);
-            return Err((
-                "42501".into(),
-                format!("permission denied for COPY into table \"{}\"", actual_name),
-            ));
-        }
-        let selected = if let Some(ref wanted) = spec.columns {
-            let mut out = Vec::with_capacity(wanted.len());
-            for w in wanted {
-                let Some((cn, ct)) = all_cols
-                    .iter()
-                    .find(|(cn, _)| cn.eq_ignore_ascii_case(w))
-                else {
-                    fail_tx(tx_state);
-                    return Err((
-                        "42703".into(),
-                        format!("column \"{w}\" of relation \"{actual_name}\" does not exist"),
-                    ));
-                };
-                out.push((cn.clone(), ct.clone()));
-            }
-            out
-        } else {
-            all_cols
-        };
-        PgCopyTarget::UserTable {
-            table_name: actual_name,
-            cols: selected,
-        }
-    } else if let Some(ct_schema) = db.custom_tables().list_tables().ok().and_then(|tables| {
+    // Resolve target table schema in the exact same precedence as SQL `INSERT`:
+    // 1. Custom MergeTree tables in `eff_db` (honoring explicit database qualifiers),
+    // 2. Built-in `spans` in `default`,
+    // 3. Legacy relational `UserTable` (only in `default`, never shadowing an explicit non-default DB).
+    let is_default_db = eff_db.eq_ignore_ascii_case("default");
+    let target = if let Some(ct_schema) = db.custom_tables().list_tables().ok().and_then(|tables| {
         tables.into_iter().find(|t| {
             t.name.eq_ignore_ascii_case(&bare_table)
                 && (t.database.eq_ignore_ascii_case(eff_db)
-                    || (eff_db.eq_ignore_ascii_case("default") && t.database.is_empty()))
+                    || (is_default_db && t.database.is_empty()))
         })
     }) {
         if let Some(ref eff_role) = caller_role {
@@ -4981,6 +4936,56 @@ fn handle_pg_copy_from_stdin(
             table_name: ct_schema.name.clone(),
             cols: selected,
         }
+    } else if bare_table.eq_ignore_ascii_case("spans") && is_default_db {
+        let cols = spec.columns.clone().unwrap_or_else(|| {
+            vec![
+                "trace_id".into(),
+                "span_id".into(),
+                "name".into(),
+                "kind".into(),
+            ]
+        });
+        PgCopyTarget::Spans { cols }
+    } else if is_default_db
+        && let Some(user_cols) = db
+            .list_user_table_schemas()
+            .into_iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&bare_table))
+    {
+        let (actual_name, all_cols) = user_cols;
+        if let Some(ref eff_role) = caller_role
+            && !eff_role.is_superuser
+            && !eff_role.allows_write(&actual_name.to_ascii_lowercase())
+        {
+            fail_tx(tx_state);
+            return Err((
+                "42501".into(),
+                format!("permission denied for COPY into table \"{}\"", actual_name),
+            ));
+        }
+        let selected = if let Some(ref wanted) = spec.columns {
+            let mut out = Vec::with_capacity(wanted.len());
+            for w in wanted {
+                let Some((cn, ct)) = all_cols
+                    .iter()
+                    .find(|(cn, _)| cn.eq_ignore_ascii_case(w))
+                else {
+                    fail_tx(tx_state);
+                    return Err((
+                        "42703".into(),
+                        format!("column \"{w}\" of relation \"{actual_name}\" does not exist"),
+                    ));
+                };
+                out.push((cn.clone(), ct.clone()));
+            }
+            out
+        } else {
+            all_cols
+        };
+        PgCopyTarget::UserTable {
+            table_name: actual_name,
+            cols: selected,
+        }
     } else {
         fail_tx(tx_state);
         return Err((
@@ -4988,6 +4993,22 @@ fn handle_pg_copy_from_stdin(
             format!("relation \"{}\" does not exist", spec.table),
         ));
     };
+
+    // Match SQL executor's transactional safety guarantee: custom MergeTree tables and spans
+    // do not participate in session transaction staging, so refuse COPY FROM STDIN into them
+    // inside an explicit transaction block so ROLLBACK can never silently retain copied rows.
+    if (*tx_state == PgTxState::InTx || engine_in_tx)
+        && matches!(
+            target,
+            PgCopyTarget::CustomTable { .. } | PgCopyTarget::Spans { .. }
+        )
+    {
+        fail_tx(tx_state);
+        return Err((
+            "0A000".into(),
+            "COPY FROM STDIN into custom tables or spans is not supported inside an explicit transaction block; commit or roll back first".into(),
+        ));
+    }
 
     let num_cols = match &target {
         PgCopyTarget::UserTable { cols, .. } => cols.len(),
@@ -7286,12 +7307,23 @@ fn ch_or_sql_type_to_pg(raw_dtype: &str) -> (&'static str, &'static str, u32) {
         || low.starts_with("datetime(")
         || low == "datetime"
         || low == "timestamptz"
+        || low.starts_with("timestamptz(")
         || low == "timestamp with time zone"
+        || (low.starts_with("timestamp(") && low.ends_with("with time zone"))
     {
         return ("timestamp with time zone", "timestamptz", OID_TIMESTAMPTZ);
     }
-    if low == "timestamp" || low == "timestamp without time zone" {
+    if low == "timestamp"
+        || low == "timestamp without time zone"
+        || (low.starts_with("timestamp(") && !low.ends_with("with time zone"))
+    {
         return ("timestamp without time zone", "timestamp", OID_TIMESTAMP);
+    }
+    if low == "time"
+        || low == "time without time zone"
+        || (low.starts_with("time(") && !low.ends_with("with time zone"))
+    {
+        return ("time without time zone", "time", OID_TIME);
     }
     if low.starts_with("fixedstring(") || low == "bpchar" || low == "char" || low == "character" {
         return ("character", "bpchar", OID_BPCHAR);
@@ -10191,23 +10223,34 @@ fn try_handle_pg_catalog_query(
     // `information_schema.*` tables so every client (SQLAlchemy 2, pgjdbc, psql, BI tools) gets
     // full SQL join, OID projection, alias, ordering, and expression semantics from ONE engine.
     let from_tail_trimmed = trimmed.get(fp + 4..).map(str::trim_start).unwrap_or("");
-    // If the query references a bare (unqualified) `pg_*` name and a user relation (custom table,
-    // legacy table, or materialized view) exists with that exact name, never hijack it to the
-    // virtual catalog.
-    if from_tables.len() == 1 && !from_tables[0].contains('.') {
-        let bare = &from_tables[0];
-        let has_user_rel = db
-            .custom_tables()
-            .list_tables()
-            .ok()
-            .is_some_and(|ts| ts.iter().any(|t| t.name.eq_ignore_ascii_case(bare)))
-            || db
-                .list_user_table_schemas()
-                .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case(bare))
-            || db.mv_catalog().get_mv(bare).ok().flatten().is_some();
-        if has_user_rel {
+    // If the query references a bare `pg_*` name or a `pg_catalog.*`/`information_schema.*` name
+    // that matches a real physical user relation, never hijack it to the virtual catalog.
+    if from_tables.len() == 1 {
+        if let Some((db_pfx, bare)) = from_tables[0].split_once('.')
+            && (db_pfx.eq_ignore_ascii_case("pg_catalog")
+                || db_pfx.eq_ignore_ascii_case("information_schema"))
+            && matches!(
+                db.custom_tables().resolve_sql_source(bare, Some(db_pfx)),
+                Ok(true)
+            )
+        {
             return None;
+        }
+        if !from_tables[0].contains('.') {
+            let bare = &from_tables[0];
+            let has_user_rel = db
+                .custom_tables()
+                .list_tables()
+                .ok()
+                .is_some_and(|ts| ts.iter().any(|t| t.name.eq_ignore_ascii_case(bare)))
+                || db
+                    .list_user_table_schemas()
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(bare))
+                || db.mv_catalog().get_mv(bare).ok().flatten().is_some();
+            if has_user_rel {
+                return None;
+            }
         }
     }
     if from_tables.len() > 1
@@ -11207,6 +11250,7 @@ struct PgCatalogCol {
     oid: u32,
     scale: Option<u8>,
     is_nullable: bool,
+    default_expr: Option<String>,
 }
 
 struct PgCatalogRelation {
@@ -11240,6 +11284,7 @@ fn collect_pg_catalog_relations(
                         oid,
                         scale: None,
                         is_nullable: true,
+                        default_expr: None,
                     }
                 })
                 .collect();
@@ -11249,6 +11294,12 @@ fn collect_pg_catalog_relations(
                     .any(|c| c.name.eq_ignore_ascii_case(&ext.name))
                 {
                     let (dt, udt, oid, nullable) = custom_col_type_to_pg(&ext.col_type);
+                    let default_expr = ext.default_expr.clone().or_else(|| {
+                        ext.default_value.as_ref().map(|v| match v {
+                            JsonValue::String(s) => format!("'{}'", s.replace('\'', "''")),
+                            other => other.to_canonical_string(),
+                        })
+                    });
                     cdefs.push(PgCatalogCol {
                         name: ext.name,
                         pg_data_type: dt,
@@ -11256,6 +11307,7 @@ fn collect_pg_catalog_relations(
                         oid,
                         scale: numeric_column_scale(&ext.col_type),
                         is_nullable: nullable,
+                        default_expr,
                     });
                 }
             }
@@ -11284,6 +11336,7 @@ fn collect_pg_catalog_relations(
                         oid,
                         scale,
                         is_nullable: true,
+                        default_expr: None,
                     }
                 })
                 .collect();
@@ -11308,6 +11361,12 @@ fn collect_pg_catalog_relations(
                     .into_iter()
                     .map(|col| {
                         let (dt, udt, oid, nullable) = custom_col_type_to_pg(&col.col_type);
+                        let default_expr = col.default_expr.clone().or_else(|| {
+                            col.default_value.as_ref().map(|v| match v {
+                                JsonValue::String(s) => format!("'{}'", s.replace('\'', "''")),
+                                other => other.to_canonical_string(),
+                            })
+                        });
                         PgCatalogCol {
                             name: col.name,
                             pg_data_type: dt,
@@ -11315,6 +11374,7 @@ fn collect_pg_catalog_relations(
                             oid,
                             scale: numeric_column_scale(&col.col_type),
                             is_nullable: nullable,
+                            default_expr,
                         }
                     })
                     .collect();
@@ -11342,6 +11402,7 @@ fn collect_pg_catalog_relations(
                         oid: OID_TEXT,
                         scale: None,
                         is_nullable: true,
+                        default_expr: None,
                     });
                 }
                 for agg in &mv.aggregates {
@@ -11352,6 +11413,7 @@ fn collect_pg_catalog_relations(
                         oid: OID_FLOAT8,
                         scale: None,
                         is_nullable: true,
+                        default_expr: None,
                     });
                 }
                 rels.push(PgCatalogRelation {
@@ -11676,7 +11738,7 @@ pub(crate) fn materialize_pg_catalog_table(
                         JsonValue::String(if typlen < 0 { "x" } else { "p" }.into()),
                         JsonValue::String(String::new()),
                         JsonValue::Bool(!col.is_nullable),
-                        JsonValue::Bool(false),
+                        JsonValue::Bool(col.default_expr.is_some()),
                         JsonValue::Bool(false),
                         JsonValue::String(String::new()),
                         JsonValue::String(String::new()),
@@ -11722,7 +11784,24 @@ pub(crate) fn materialize_pg_catalog_table(
         }
         "pg_attrdef" => {
             let cols = ["oid", "adrelid", "adnum", "adbin", "adsrc"];
-            Ok(to_maps(&cols, Vec::new()))
+            let rels = collect_pg_catalog_relations(db, &catalog_access);
+            let mut rows = Vec::new();
+            let mut def_oid = 40000i64;
+            for rel in rels {
+                for (i, col) in rel.columns.into_iter().enumerate() {
+                    if let Some(def_expr) = col.default_expr {
+                        rows.push(vec![
+                            JsonValue::Int(def_oid),
+                            JsonValue::Int(rel.oid),
+                            JsonValue::Int((i + 1) as i64),
+                            JsonValue::String(def_expr.clone()),
+                            JsonValue::String(def_expr),
+                        ]);
+                        def_oid += 1;
+                    }
+                }
+            }
+            Ok(to_maps(&cols, rows))
         }
         "pg_description" => {
             let cols = ["objoid", "classoid", "objsubid", "description"];
@@ -11957,8 +12036,51 @@ pub(crate) fn materialize_pg_catalog_table(
         )),
         "pg_proc" | "pg_trigger" | "pg_depend" | "pg_shdepend" | "pg_rewrite" | "pg_extension"
         | "pg_sequence" => Ok(to_maps(&["oid"], Vec::new())),
-        _ => Ok(to_maps(&["oid"], Vec::new())),
+        _ => Err(crate::error::DbError::NotFound(format!(
+            "table 'pg_catalog.{table_lower}' not found"
+        ))),
     }
+}
+
+/// Returns `true` when `table_lower` is one of the supported virtual `pg_catalog` relations.
+pub(crate) fn is_known_virtual_pg_catalog_table(table_lower: &str) -> bool {
+    matches!(
+        table_lower,
+        "pg_namespace"
+            | "pg_class"
+            | "pg_attribute"
+            | "pg_type"
+            | "pg_attrdef"
+            | "pg_description"
+            | "pg_index"
+            | "pg_constraint"
+            | "pg_enum"
+            | "pg_range"
+            | "pg_inherits"
+            | "pg_am"
+            | "pg_tablespace"
+            | "pg_roles"
+            | "pg_authid"
+            | "pg_user"
+            | "pg_database"
+            | "pg_tables"
+            | "pg_views"
+            | "pg_matviews"
+            | "pg_settings"
+            | "pg_collation"
+            | "pg_proc"
+            | "pg_trigger"
+            | "pg_depend"
+            | "pg_shdepend"
+            | "pg_rewrite"
+            | "pg_extension"
+            | "pg_sequence"
+    )
+}
+
+/// Returns `true` when `table_lower` is one of the supported virtual `information_schema` views.
+pub(crate) fn is_known_virtual_information_schema_table(table_lower: &str) -> bool {
+    matches!(table_lower, "tables" | "columns" | "schemata")
 }
 
 /// Materialize a virtual `information_schema.<table>` relation for the SQL executor.
@@ -12021,7 +12143,9 @@ pub(crate) fn materialize_information_schema_table(
                         JsonValue::String(rel.name.clone()),
                         JsonValue::String(col.name),
                         JsonValue::Int((i + 1) as i64),
-                        JsonValue::Null,
+                        col.default_expr
+                            .map(JsonValue::String)
+                            .unwrap_or(JsonValue::Null),
                         JsonValue::String(if col.is_nullable { "YES" } else { "NO" }.into()),
                         JsonValue::String(col.pg_data_type.into()),
                         JsonValue::String(col.pg_udt_name.into()),
@@ -12063,7 +12187,9 @@ pub(crate) fn materialize_information_schema_table(
                 ],
             ],
         )),
-        _ => Ok(to_maps(&["table_name"], Vec::new())),
+        _ => Err(crate::error::DbError::NotFound(format!(
+            "table 'information_schema.{table_lower}' not found"
+        ))),
     }
 }
 

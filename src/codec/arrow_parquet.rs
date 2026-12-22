@@ -804,29 +804,32 @@ fn value_fits_declared_arrow_type(
                             )
                         })
                 };
+                let check_obj = |m: &std::collections::BTreeMap<String, JsonValue>| {
+                    if m.is_empty() {
+                        return fields.is_empty();
+                    }
+                    // Every key in the object must correspond to a declared struct field so
+                    // arbitrary JSON objects stored in unnamed `Tuple(...)` columns are never
+                    // silently projected as all-NULL structs.
+                    m.keys()
+                        .all(|k| fields.iter().any(|f| f.name() == k.as_str()))
+                        && fields.iter().enumerate().all(|(fi, f)| {
+                            m.get(f.name()).is_none_or(|v| {
+                                value_fits_declared_arrow_type(
+                                    v,
+                                    f.data_type(),
+                                    dt64_meta.struct_field(fi),
+                                )
+                            })
+                        })
+                };
                 match val {
                     JsonValue::Array(elems) => check_arr(elems),
-                    JsonValue::Object(m) => fields.iter().enumerate().all(|(fi, f)| {
-                        m.get(f.name()).is_none_or(|v| {
-                            value_fits_declared_arrow_type(
-                                v,
-                                f.data_type(),
-                                dt64_meta.struct_field(fi),
-                            )
-                        })
-                    }),
+                    JsonValue::Object(m) => check_obj(m),
                     JsonValue::String(s) => crate::codec::json::parse(s.trim()).ok().is_some_and(
                         |p| match p {
                             JsonValue::Array(ref elems) => check_arr(elems),
-                            JsonValue::Object(ref m) => fields.iter().enumerate().all(|(fi, f)| {
-                                m.get(f.name()).is_none_or(|v| {
-                                    value_fits_declared_arrow_type(
-                                        v,
-                                        f.data_type(),
-                                        dt64_meta.struct_field(fi),
-                                    )
-                                })
-                            }),
+                            JsonValue::Object(ref m) => check_obj(m),
                             _ => false,
                         },
                     ),

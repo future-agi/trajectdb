@@ -3400,6 +3400,8 @@ impl Parser<'_> {
     fn parse_select_with_ctes_and_set_ops(&mut self) -> Result<Box<SelectStmt>> {
         const MAX_SET_OPS: usize = 32;
         self.enter_depth()?;
+        let prev_in_where_or_on = self.in_where_or_on;
+        self.in_where_or_on = false;
         let res = (|| -> Result<Box<SelectStmt>> {
             let ctes = if self.eat_kw("WITH") {
                 self.parse_ctes()?
@@ -3526,6 +3528,7 @@ impl Parser<'_> {
             }
             Ok(base)
         })();
+        self.in_where_or_on = prev_in_where_or_on;
         self.leave_depth();
         res
     }
@@ -4292,9 +4295,8 @@ impl Parser<'_> {
         const MAX_TYPE_DEPTH: usize = 32;
         let mut out = self.expect_str_or_ident()?;
         // Support schema-qualified PostgreSQL type names such as `pg_catalog.int4` or `pg_catalog.regclass`.
-        if !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_PG_ARRAY_CAST_AND_QUANTIFIED,
-        ) && out.eq_ignore_ascii_case("pg_catalog")
+        if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+            && out.eq_ignore_ascii_case("pg_catalog")
             && matches!(self.peek(), Token::Dot)
         {
             self.advance();
@@ -4431,32 +4433,35 @@ impl Parser<'_> {
             }
             _ => ty,
         };
-        // Consume PostgreSQL array suffixes `[]` or `ARRAY` (never consuming `ARRAY JOIN`!).
-        let mut arr_depth = 0usize;
-        loop {
-            if matches!(self.peek(), Token::LBracket)
-                && matches!(self.peek_at(1), Token::RBracket)
-            {
-                arr_depth += 1;
-                if arr_depth > 8 {
-                    return Err(DbError::QueryParse(
-                        "excessive array type nesting depth (max 8)".into(),
-                    ));
+        // Consume PostgreSQL array suffixes `[]` or `ARRAY` (never consuming `ARRAY JOIN`!)
+        // at level 2+ (level-1 replicated apply preserves the earlier refusal).
+        if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active() {
+            let mut arr_depth = 0usize;
+            loop {
+                if matches!(self.peek(), Token::LBracket)
+                    && matches!(self.peek_at(1), Token::RBracket)
+                {
+                    arr_depth += 1;
+                    if arr_depth > 8 {
+                        return Err(DbError::QueryParse(
+                            "excessive array type nesting depth (max 8)".into(),
+                        ));
+                    }
+                    self.advance();
+                    self.advance();
+                    resolved = format!("Array({resolved})");
+                } else if self.peek_kw("ARRAY") && !self.peek_kw_at(1, "JOIN") {
+                    arr_depth += 1;
+                    if arr_depth > 8 {
+                        return Err(DbError::QueryParse(
+                            "excessive array type nesting depth (max 8)".into(),
+                        ));
+                    }
+                    self.advance();
+                    resolved = format!("Array({resolved})");
+                } else {
+                    break;
                 }
-                self.advance();
-                self.advance();
-                resolved = format!("Array({resolved})");
-            } else if self.peek_kw("ARRAY") && !self.peek_kw_at(1, "JOIN") {
-                arr_depth += 1;
-                if arr_depth > 8 {
-                    return Err(DbError::QueryParse(
-                        "excessive array type nesting depth (max 8)".into(),
-                    ));
-                }
-                self.advance();
-                resolved = format!("Array({resolved})");
-            } else {
-                break;
             }
         }
         Ok(resolved)
@@ -6273,22 +6278,12 @@ impl Parser<'_> {
             name.push('.');
             name.push_str(&table);
         }
-        if let Some((db_pfx, tbl)) = name.split_once('.') {
-            if db_pfx.eq_ignore_ascii_case("system") {
-                let sys_tbl = tbl.to_ascii_lowercase();
-                let raw_sys = format!("system.{sys_tbl}");
-                return Ok((TableRef::MaterializedView(raw_sys.clone()), Some(raw_sys)));
-            }
-            if db_pfx.eq_ignore_ascii_case("pg_catalog") {
-                let pg_tbl = tbl.to_ascii_lowercase();
-                let raw_pg = format!("pg_catalog.{pg_tbl}");
-                return Ok((TableRef::MaterializedView(raw_pg.clone()), Some(raw_pg)));
-            }
-            if db_pfx.eq_ignore_ascii_case("information_schema") {
-                let info_tbl = tbl.to_ascii_lowercase();
-                let raw_info = format!("information_schema.{info_tbl}");
-                return Ok((TableRef::MaterializedView(raw_info.clone()), Some(raw_info)));
-            }
+        if let Some((db_pfx, tbl)) = name.split_once('.')
+            && db_pfx.eq_ignore_ascii_case("system")
+        {
+            let sys_tbl = tbl.to_ascii_lowercase();
+            let raw_sys = format!("system.{sys_tbl}");
+            return Ok((TableRef::MaterializedView(raw_sys.clone()), Some(raw_sys)));
         }
         let bare_name = name
             .rsplit_once('.')
@@ -6850,9 +6845,7 @@ impl Parser<'_> {
     }
 
     fn try_parse_quantified_rhs(&mut self, left: Expr, op_tag: &str) -> Result<Option<Expr>> {
-        if crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_PG_ARRAY_CAST_AND_QUANTIFIED,
-        ) {
+        if crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active() {
             return Ok(None);
         }
         let (fn_name, is_any_kw) = if self.peek_kw("ANY") && matches!(self.peek_at(1), Token::LParen)
@@ -6875,13 +6868,17 @@ impl Parser<'_> {
                 "expected ')' closing ANY/SOME/ALL comparison".into(),
             ));
         }
-        // Disambiguate ClickHouse's `any(expr)` aggregate (e.g. `SELECT any(hay) ~ any(pat) FROM t`)
-        // from PostgreSQL's quantified array comparison (`col = ANY($1)` / `ANY(ARRAY[...])`):
-        // outside `WHERE`/`ON`, `ANY(expr)` is parsed as quantified only when `expr` is an array,
-        // cast, subquery, parameter, or array-returning function (never a bare scalar column).
+        // Disambiguate ClickHouse's `any(expr)` aggregate (e.g. `SELECT any(hay) ~ any(pat) FROM t`
+        // or `HAVING max(v) > any(v)`) from PostgreSQL's quantified array comparison
+        // (`col = ANY($1)` / `ANY(ARRAY[...])`): outside `WHERE`/`ON`, `ANY(expr)` is parsed as
+        // quantified only when `expr` is explicitly an array cast, parameter, or array-returning
+        // function (never a scalar column, scalar cast, or scalar subquery).
         if is_any_kw && !self.in_where_or_on {
             let is_pg_quantified_operand = match &right {
-                Expr::ScalarSubquery(_) | Expr::Cast { .. } => true,
+                Expr::Cast { target_type, .. } => {
+                    let up = target_type.trim().to_ascii_uppercase();
+                    up.starts_with("ARRAY(") || up.ends_with("[]")
+                }
                 Expr::Column(c) => {
                     c.starts_with('$') || c.starts_with("__tdb_pg_param_")
                 }
@@ -7261,21 +7258,65 @@ impl Parser<'_> {
                     expr: Box::new(expr),
                     target_type,
                 };
-            } else if self.peek_kw("COLLATE") {
+            } else if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+                && self.peek_kw("COLLATE")
+                && match self.peek_at(1) {
+                    Token::StringLit(_) | Token::QuotedIdent(_) => true,
+                    Token::Ident(next_kw) => !matches!(
+                        next_kw.to_ascii_uppercase().as_str(),
+                        "FROM"
+                            | "WHERE"
+                            | "GROUP"
+                            | "ORDER"
+                            | "HAVING"
+                            | "LIMIT"
+                            | "OFFSET"
+                            | "UNION"
+                            | "INTERSECT"
+                            | "EXCEPT"
+                            | "INTO"
+                            | "AS"
+                            | "ON"
+                            | "JOIN"
+                            | "INNER"
+                            | "LEFT"
+                            | "RIGHT"
+                            | "FULL"
+                            | "CROSS"
+                            | "SET"
+                            | "VALUES"
+                            | "FORMAT"
+                            | "SETTINGS"
+                            | "WINDOW"
+                            | "QUALIFY"
+                            | "PREWHERE"
+                            | "FETCH"
+                            | "FOR"
+                            | "END"
+                            | "THEN"
+                            | "ELSE"
+                            | "WHEN"
+                            | "AND"
+                            | "OR"
+                            | "ASC"
+                            | "DESC"
+                            | "NULLS"
+                    ),
+                    _ => false,
+                }
+            {
                 self.advance(); // COLLATE
                 // Ignore PostgreSQL collation qualifiers such as `COLLATE "C"` or
                 // `COLLATE pg_catalog."default"` so catalog reflection queries parse cleanly.
-                match self.peek() {
-                    Token::Ident(_) | Token::StringLit(_) => {
+                self.advance();
+                if matches!(self.peek(), Token::Dot) {
+                    self.advance();
+                    if matches!(
+                        self.peek(),
+                        Token::Ident(_) | Token::QuotedIdent(_) | Token::StringLit(_)
+                    ) {
                         self.advance();
-                        if matches!(self.peek(), Token::Dot) {
-                            self.advance();
-                            if matches!(self.peek(), Token::Ident(_) | Token::StringLit(_)) {
-                                self.advance();
-                            }
-                        }
                     }
-                    _ => {}
                 }
             } else {
                 break;
@@ -7358,7 +7399,8 @@ impl Parser<'_> {
                 self.advance();
                 // Support PostgreSQL schema-qualified catalog function calls like
                 // `pg_catalog.pg_get_expr(...)`, `pg_catalog.format_type(...)`, etc.
-                if name.eq_ignore_ascii_case("pg_catalog")
+                if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+                    && name.eq_ignore_ascii_case("pg_catalog")
                     && matches!(self.peek(), Token::Dot)
                     && matches!(self.peek_at(1), Token::Ident(_))
                     && matches!(self.peek_at(2), Token::LParen)

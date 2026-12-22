@@ -64,7 +64,9 @@ pub(crate) fn json_strings_cell(v: &JsonValue, col_type: Option<&str>) -> JsonVa
         }
         JsonValue::Float(f) => JsonValue::String(crate::codec::json::format_f64_shortest(*f)),
         JsonValue::Bool(b) => {
-            if col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8")) {
+            if col_type.is_some_and(|t| {
+                t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+            }) {
                 JsonValue::String(if *b { "1" } else { "0" }.into())
             } else {
                 JsonValue::String(b.to_string())
@@ -108,7 +110,9 @@ fn typed_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
         return JsonValue::String(date);
     }
     if let JsonValue::Bool(b) = v
-        && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+        && col_type.is_some_and(|t| {
+            t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+        })
     {
         return JsonValue::Int(i64::from(*b));
     }
@@ -128,10 +132,9 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
             },
             JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
             JsonValue::Bool(b) => {
-                if types
-                    .get(idx)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
-                {
+                if types.get(idx).is_some_and(|t| {
+                    t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                }) {
                     if *b { "1".into() } else { "0".into() }
                 } else {
                     b.to_string()

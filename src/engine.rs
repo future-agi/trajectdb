@@ -28020,6 +28020,20 @@ impl TrajectDb {
     /// `_peerdb_version` updates & `is_deleted` / `_peerdb_is_deleted` tombstones while skipping
     /// identical/stale replays) and returns the inserted/updated live `(TraceId, SpanId)` list.
     pub fn ingest_spans_dedup(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        ) {
+            validate_spans_i64_timestamps(&spans)?;
+        }
+        self.ingest_spans_dedup_trusted(spans)
+    }
+
+    /// Trusted internal version-aware idempotent span import for shard rebalancing without
+    /// rejecting historical stored spans.
+    pub(crate) fn ingest_spans_dedup_trusted(
+        &self,
+        spans: Vec<Span>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
         // Shard rebalancing and internal shard imports move rows that were already queued for
         // WAN peers where they were first written; queueing them again with new stamps could
         // bring back rows a peer has since deleted.
@@ -30851,7 +30865,7 @@ const MAX_LWW_SCOPE_BYTES: usize = 1024;
 /// column or value, a column that is not a name of ASCII letters, digits, `_` or `.`, a reserved
 /// `__trajectdb` column, a value containing `=`, a column named twice, and a scope longer than
 /// 1024 bytes.
-fn validate_spans_i64_timestamps(spans: &[Span]) -> Result<()> {
+pub(crate) fn validate_spans_i64_timestamps(spans: &[Span]) -> Result<()> {
     for sp in spans {
         if sp.start_ns > i64::MAX as u64 {
             return Err(DbError::InvalidArgument(format!(

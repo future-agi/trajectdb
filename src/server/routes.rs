@@ -7766,6 +7766,7 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
     use crate::server::clickhouse_tcp::{
         CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_CORRUPTED_DATA,
         CH_ERR_MEMORY_LIMIT_EXCEEDED, CH_ERR_NOT_ENOUGH_SPACE, CH_ERR_QUERY_WAS_CANCELLED,
+        CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH,
         CH_ERR_SYNTAX_ERROR, CH_ERR_TIMEOUT_EXCEEDED, CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES,
         CH_ERR_UNKNOWN_TABLE,
     };
@@ -7810,6 +7811,10 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
                 || low.contains("permission")
             {
                 (403, CH_ERR_ACCESS_DENIED)
+            } else if low.contains("different array size")
+                || low.contains("sizes_of_arrays_dont_match")
+            {
+                (400, CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH)
             } else {
                 (400, CH_ERR_BAD_ARGUMENTS)
             }
@@ -9128,7 +9133,9 @@ fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue 
         return JsonValue::String(dt);
     }
     if let JsonValue::Bool(b) = v
-        && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+        && col_type.is_some_and(|t| {
+            t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+        })
     {
         return JsonValue::Int(i64::from(*b));
     }
@@ -9152,10 +9159,10 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                 },
                 JsonValue::Float(f) => format!("{f}"),
                 JsonValue::Bool(b) => {
-                    if col_types
-                        .get(idx)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
-                    {
+                    if col_types.get(idx).is_some_and(|t| {
+                        t.eq_ignore_ascii_case("UInt8")
+                            || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                    }) {
                         if *b { "1".into() } else { "0".into() }
                     } else {
                         b.to_string()
@@ -11519,18 +11526,41 @@ fn handle_vectors_build(db: &TrajectDb, req: &HttpRequest, is_admin: bool) -> Ht
     let Some(items_arr) = val.get("items").and_then(|v| v.as_array()) else {
         return HttpResponse::error_json(400, "expected JSON 'items' array");
     };
+    let allow_raw_ids = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_ARBITRARY_RAW_IDS,
+    );
     let mut items = Vec::with_capacity(items_arr.len());
     let mut raw_ids: Vec<(Option<String>, Option<String>)> = Vec::with_capacity(items_arr.len());
     let mut has_any_raw_id = false;
     let mut inferred_dim = 0usize;
     for (idx, it) in items_arr.iter().enumerate() {
-        let (tid, raw_tid) = match it.get("trace_id").and_then(|v| v.as_str()).map(str::trim) {
-            Some(s) if !s.is_empty() => TraceId::parse_lossless(s),
-            _ => (TraceId::new_random(), None),
+        let (tid, raw_tid) = if allow_raw_ids {
+            match it.get("trace_id").and_then(|v| v.as_str()) {
+                Some(s) if s.trim().is_empty() => (TraceId::ZERO, None),
+                Some(s) => TraceId::parse_lossless(s.trim()),
+                None => (TraceId::new_random(), None),
+            }
+        } else {
+            let t = it
+                .get("trace_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| TraceId::parse_flexible(s).ok())
+                .unwrap_or_else(TraceId::new_random);
+            (t, None)
         };
-        let (sid, raw_sid) = match it.get("span_id").and_then(|v| v.as_str()).map(str::trim) {
-            Some(s) if !s.is_empty() => SpanId::parse_lossless(s),
-            _ => (SpanId::new_random(), None),
+        let (sid, raw_sid) = if allow_raw_ids {
+            match it.get("span_id").and_then(|v| v.as_str()) {
+                Some(s) if s.trim().is_empty() => (SpanId::ZERO, None),
+                Some(s) => SpanId::parse_lossless(s.trim()),
+                None => (SpanId::new_random(), None),
+            }
+        } else {
+            let s = it
+                .get("span_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| SpanId::parse_flexible(s).ok())
+                .unwrap_or_else(SpanId::new_random);
+            (s, None)
         };
         if raw_tid.is_some() || raw_sid.is_some() {
             has_any_raw_id = true;
@@ -11589,8 +11619,13 @@ fn handle_vectors_build(db: &TrajectDb, req: &HttpRequest, is_admin: bool) -> Ht
         store_exact_f32,
         ..crate::storage::ivf_vector::IvfBuildConfig::default()
     };
-    let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
-    match db.build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg) {
+    let raw_slice = (allow_raw_ids && has_any_raw_id).then_some(raw_ids.as_slice());
+    let build_res = if let Some(slice) = raw_slice {
+        db.build_ivf_vector_index_with_raw_ids(&items, Some(slice), &cfg)
+    } else {
+        db.build_ivf_vector_index(&items, &cfg)
+    };
+    match build_res {
         Ok(sum) => {
             let mut m = BTreeMap::new();
             m.insert("dim".into(), JsonValue::Int(sum.dim as i64));
@@ -11990,25 +12025,45 @@ fn handle_post_annotation(
     let Ok(val) = json::parse(s) else {
         return HttpResponse::error_json(400, "invalid json");
     };
-    let Some(tid_s) = val
-        .get("trace_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return HttpResponse::error_json(400, "missing trace_id");
+    let allow_raw_ids = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_ARBITRARY_RAW_IDS,
+    );
+    let (tid, raw_tid) = if allow_raw_ids {
+        let Some(tid_s) = val
+            .get("trace_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return HttpResponse::error_json(400, "missing trace_id");
+        };
+        TraceId::parse_lossless(tid_s)
+    } else {
+        let Some(tid_s) = val.get("trace_id").and_then(|v| v.as_str()) else {
+            return HttpResponse::error_json(400, "missing trace_id");
+        };
+        let Ok(tid) = TraceId::parse_flexible(tid_s) else {
+            return HttpResponse::error_json(400, "invalid trace_id");
+        };
+        (tid, None)
     };
-    let (tid, raw_tid) = TraceId::parse_lossless(tid_s);
     let (span_id, raw_sid): (Option<SpanId>, Option<String>) = match val.get("span_id") {
         None | Some(JsonValue::Null) => (None, None),
         Some(v) => match v.as_str().map(str::trim) {
             Some("") => (None, None),
             Some(sid_s) => {
-                if crate::model::span::is_nil_uuid_or_zero_hex(sid_s) {
-                    (None, None)
+                if allow_raw_ids {
+                    if crate::model::span::is_nil_uuid_or_zero_hex(sid_s) {
+                        (None, None)
+                    } else {
+                        let (sid, raw) = SpanId::parse_lossless(sid_s);
+                        (Some(sid), raw)
+                    }
                 } else {
-                    let (sid, raw) = SpanId::parse_lossless(sid_s);
-                    (Some(sid), raw)
+                    match SpanId::parse_flexible(sid_s) {
+                        Ok(sid) => (Some(sid), None),
+                        Err(_) => return HttpResponse::error_json(400, "invalid span_id"),
+                    }
                 }
             }
             None => return HttpResponse::error_json(400, "invalid span_id"),
@@ -12048,39 +12103,67 @@ fn handle_post_annotation(
         .get("timestamp_ns")
         .or_else(|| val.get("created_ns"))
         .and_then(|v| v.as_u64());
-    match db.add_annotation_with_raw_ids(
-        tid,
-        span_id,
-        raw_tid.as_deref(),
-        raw_sid.as_deref(),
-        name,
-        label,
-        score,
-        comment,
-        annotator,
-        explicit_id,
-        explicit_ts,
-    ) {
+    let add_res = if allow_raw_ids {
+        db.add_annotation_with_raw_ids(
+            tid,
+            span_id,
+            raw_tid.as_deref(),
+            raw_sid.as_deref(),
+            name,
+            label,
+            score,
+            comment,
+            annotator,
+            explicit_id,
+            explicit_ts,
+        )
+    } else {
+        db.add_annotation_with_id(
+            tid,
+            span_id,
+            name,
+            label,
+            score,
+            comment,
+            annotator,
+            explicit_id,
+            explicit_ts,
+        )
+    };
+    match add_res {
         Ok(ev) => {
-            let display_tid = ev.display_trace_id();
-            let display_sid = ev.display_span_id();
-            let display_comment = ev.display_rationale();
             let mut m = BTreeMap::new();
             m.insert("status".into(), JsonValue::String("ok".into()));
-            m.insert("annotation_id".into(), JsonValue::String(ev.score_id));
-            m.insert("trace_id".into(), JsonValue::String(display_tid));
-            if let Some(sid) = display_sid {
-                m.insert("span_id".into(), JsonValue::String(sid));
+            m.insert("annotation_id".into(), JsonValue::String(ev.score_id.clone()));
+            if allow_raw_ids {
+                let display_tid = ev.display_trace_id();
+                let display_sid = ev.display_span_id();
+                let display_comment = ev.display_rationale();
+                m.insert("trace_id".into(), JsonValue::String(display_tid));
+                if let Some(sid) = display_sid {
+                    m.insert("span_id".into(), JsonValue::String(sid));
+                }
+                m.insert("name".into(), JsonValue::String(ev.name));
+                if let Some(l) = ev.value_cat {
+                    m.insert("label".into(), JsonValue::String(l));
+                }
+                if let Some(sc) = ev.value_num {
+                    m.insert("score".into(), JsonValue::Float(sc));
+                }
+                m.insert("annotator".into(), JsonValue::String(ev.evaluator_version));
+                m.insert("comment".into(), JsonValue::String(display_comment));
+            } else {
+                m.insert("trace_id".into(), JsonValue::String(ev.trace_id.to_hex()));
+                m.insert("name".into(), JsonValue::String(ev.name));
+                if let Some(l) = ev.value_cat {
+                    m.insert("label".into(), JsonValue::String(l));
+                }
+                if let Some(sc) = ev.value_num {
+                    m.insert("score".into(), JsonValue::Float(sc));
+                }
+                m.insert("annotator".into(), JsonValue::String(ev.evaluator_version));
+                m.insert("comment".into(), JsonValue::String(ev.rationale));
             }
-            m.insert("name".into(), JsonValue::String(ev.name));
-            if let Some(l) = ev.value_cat {
-                m.insert("label".into(), JsonValue::String(l));
-            }
-            if let Some(sc) = ev.value_num {
-                m.insert("score".into(), JsonValue::Float(sc));
-            }
-            m.insert("annotator".into(), JsonValue::String(ev.evaluator_version));
-            m.insert("comment".into(), JsonValue::String(display_comment));
             HttpResponse::json(201, JsonValue::Object(m).to_canonical_string())
         }
         Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),

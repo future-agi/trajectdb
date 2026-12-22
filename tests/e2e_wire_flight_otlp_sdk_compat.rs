@@ -2397,3 +2397,584 @@ fn decode_flight_stream(flight_msgs: &[Vec<u8>]) -> (SchemaRef, Vec<RecordBatch>
     let batches = reader.map(|b| b.unwrap()).collect();
     (schema, batches)
 }
+
+// ============================================================================
+// 11. Round 3 regression coverage: COPY tx/precedence, level-1 gates,
+//     user pg_catalog DBs, ClickHouse any() in subqueries, $1::timestamp(3),
+//     JOIN Arrow types, Tuple JSON objects, Multi-Raft coordinator span bounds
+//     + JSONEachRow u64::MAX, and exact pgjdbc/SQLAlchemy/clickhouse-go queries
+// ============================================================================
+
+fn pg_cell_text(cell: &Option<Vec<u8>>) -> Option<String> {
+    cell.as_deref()
+        .map(|b| String::from_utf8_lossy(b).to_string())
+}
+
+#[test]
+fn pgwire_copy_tx_refusal_and_table_resolution_precedence() {
+    let dir = TempDir::new("pg_copy_tx_prec");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    // Create a legacy relational table `shared_t` AND a custom table `shared_t` in `default`,
+    // plus a separate legacy-only table `legacy_only`.
+    db.query("CREATE TABLE legacy_only (id INT, note TEXT)").unwrap();
+    db.query("CREATE TABLE shared_t (id INT, note TEXT)").unwrap();
+    db.query("CREATE TABLE shared_t (id Int64, note String) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut s = pg_connect(&pg.addr);
+
+    // 1. Inside an explicit BEGIN block, COPY FROM STDIN into a custom table or spans MUST be
+    //    refused with 0A000 before entering CopyIn mode so ROLLBACK never retains rows.
+    let r_beg = pg_simple(&mut s, "BEGIN");
+    assert!(r_beg.error_code.is_none());
+    let r_ct_tx = pg_simple(&mut s, "COPY shared_t (id, note) FROM STDIN");
+    assert_eq!(
+        r_ct_tx.error_code.as_deref(),
+        Some("0A000"),
+        "COPY into custom table inside BEGIN must fail with 0A000, got {:?}",
+        r_ct_tx
+    );
+    let _ = pg_simple(&mut s, "ROLLBACK");
+
+    let r_beg2 = pg_simple(&mut s, "BEGIN");
+    assert!(r_beg2.error_code.is_none());
+    let r_sp_tx = pg_simple(&mut s, "COPY spans (trace_id, span_id, name) FROM STDIN");
+    assert_eq!(
+        r_sp_tx.error_code.as_deref(),
+        Some("0A000"),
+        "COPY into spans inside BEGIN must fail with 0A000, got {:?}",
+        r_sp_tx
+    );
+    let _ = pg_simple(&mut s, "ROLLBACK");
+
+    // 2. Explicit non-default database qualifier MUST NOT fall back to a legacy default table.
+    let r_other = pg_simple(&mut s, "COPY otherdb.legacy_only (id, note) FROM STDIN");
+    assert_eq!(
+        r_other.error_code.as_deref(),
+        Some("42P01"),
+        "COPY otherdb.legacy_only must fail with 42P01 instead of writing into default legacy table"
+    );
+
+    // 3. When both custom `shared_t` and legacy `shared_t` exist in default, COPY resolves custom
+    //    table FIRST (matching SQL INSERT).
+    let q = b"COPY shared_t (id, note) FROM STDIN\0";
+    pg_write_msg(&mut s, b'Q', q);
+    let (tag, _) = pg_read_msg(&mut s);
+    assert_eq!(tag, b'G', "expected CopyInResponse");
+    pg_write_msg(&mut s, b'd', b"77\tfrom_copy\n");
+    pg_write_msg(&mut s, b'c', &[]);
+    let mut saw_done = false;
+    loop {
+        let (t, b) = pg_read_msg(&mut s);
+        if t == b'C' {
+            saw_done = String::from_utf8_lossy(&b).contains("COPY 1");
+        } else if t == b'E' {
+            panic!("unexpected copy error: {}", pg_extract_err_field(&b, b'M'));
+        } else if t == b'Z' {
+            break;
+        }
+    }
+    assert!(saw_done);
+    let ct_rows = db
+        .custom_tables()
+        .read_rows_filtered("shared_t", &[], None, None)
+        .expect("custom shared_t rows");
+    assert_eq!(ct_rows.len(), 1, "COPY must target custom table first like INSERT");
+    assert_eq!(ct_rows[0].get("id"), Some(&JsonValue::Int(77)));
+}
+
+#[test]
+fn level1_sql_gates_user_pg_catalog_db_and_collate_alias_compat() {
+    let dir = TempDir::new("l1_gates_pg_db");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    // User database named `pg_catalog` with a real physical table `pg_type` must NOT be shadowed
+    // by the virtual catalog.
+    db.query("CREATE DATABASE pg_catalog").unwrap();
+    db.query(
+        "CREATE TABLE pg_catalog.pg_type (oid Int64, typname String) ENGINE = MergeTree() ORDER BY oid",
+    )
+    .unwrap();
+    db.query("INSERT INTO pg_catalog.pg_type (oid, typname) VALUES (99999, 'user_owned_row')")
+        .unwrap();
+    let user_rows = db
+        .query("SELECT oid, typname FROM pg_catalog.pg_type")
+        .unwrap();
+    assert_eq!(user_rows.rows.len(), 1);
+    assert_eq!(user_rows.rows[0][0], JsonValue::Int(99999));
+    assert_eq!(
+        user_rows.rows[0][1],
+        JsonValue::String("user_owned_row".into())
+    );
+
+    // Unknown `pg_catalog.*` and `information_schema.*` names must return NotFound (no catch-all).
+    assert!(
+        db.query("SELECT * FROM pg_catalog.definitely_not_a_catalog_view")
+            .is_err()
+    );
+    assert!(
+        db.query("SELECT * FROM information_schema.definitely_not_a_view")
+            .is_err()
+    );
+
+    // `SELECT x collate FROM t` must treat `collate` as the column alias, NOT consume `FROM`.
+    db.query("CREATE TABLE col_alias_t (x Int64) ENGINE = MergeTree() ORDER BY x")
+        .unwrap();
+    db.query("INSERT INTO col_alias_t VALUES (42)").unwrap();
+    let alias_res = db.query("SELECT x collate FROM col_alias_t").unwrap();
+    assert_eq!(alias_res.columns, vec!["collate".to_string()]);
+    assert_eq!(alias_res.rows, vec![vec![JsonValue::Int(42)]]);
+
+    // ClickHouse `any()` inside a nested subquery HAVING inside WHERE, and with a scalar Cast
+    // operand, must NOT be hijacked into PG quantified array comparison.
+    db.query("CREATE TABLE outer_t (id Int64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE inner_u (k Int64, v Int64) ENGINE = MergeTree() ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO outer_t VALUES (1), (2)").unwrap();
+    db.query("INSERT INTO inner_u VALUES (1, 10), (1, 20), (2, 5)")
+        .unwrap();
+    let sub_any = db
+        .query(
+            "SELECT id FROM outer_t WHERE id IN (SELECT k FROM inner_u GROUP BY k HAVING max(v) > any(v))",
+        )
+        .unwrap();
+    assert_eq!(
+        sub_any.rows,
+        vec![vec![JsonValue::Int(1)]],
+        "nested subquery HAVING max(v) > any(v) must preserve ClickHouse any() aggregate"
+    );
+    let cast_any = db
+        .query("SELECT max(v) > any(CAST(v AS Int64)) FROM inner_u")
+        .unwrap();
+    assert_eq!(cast_any.rows.len(), 1);
+    assert_ne!(cast_any.rows[0][0], JsonValue::Null);
+
+    // PGwire Describe on `$1::timestamp(3)` must announce OID 1114 (timestamp), not 25 (text).
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut s = pg_connect(&pg.addr);
+    let (param_oids, _) = pg_describe_stmt(&mut s, "ts3_stmt", "SELECT $1::timestamp(3)");
+    assert_eq!(
+        param_oids,
+        vec![1114u32],
+        "$1::timestamp(3) must describe as timestamp OID 1114"
+    );
+
+    // Level-1 replicated-apply parity checks:
+    // - CAST('[1,2]' AS Array(Int64)) parses JSON array text to [1, 2]
+    // - x::Int64[], pg_catalog.lower('A'), getSetting('readonly'), to_regtype('int4') refused
+    // - toTypeName(toUInt8(1)) and toTypeName(revision()) return dev UInt64 / Int64
+    let _l1 = ApplyLevelScope::enter(1);
+    let l1_cast = db
+        .query("SELECT CAST('[1,2]' AS Array(Int64)) AS arr")
+        .unwrap();
+    assert_eq!(
+        l1_cast.rows[0][0],
+        JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]),
+        "level-1 Array CAST must keep dev JSON-array parsing"
+    );
+    assert!(
+        db.query("SELECT '[1,2]'::Int64[]").is_err(),
+        "level-1 must refuse T[] array cast syntax"
+    );
+    assert!(
+        db.query("SELECT pg_catalog.lower('A')").is_err(),
+        "level-1 must refuse pg_catalog.fn() prefix"
+    );
+    assert!(
+        db.query("SELECT getSetting('readonly')").is_err(),
+        "level-1 must refuse getSetting()"
+    );
+    assert!(
+        db.query("SELECT to_regtype('int4')").is_err(),
+        "level-1 must refuse to_regtype()"
+    );
+    let l1_tn = db
+        .query("SELECT toTypeName(toUInt8(1)), toTypeName(revision())")
+        .unwrap();
+    assert_eq!(l1_tn.rows[0][0], JsonValue::String("UInt64".into()));
+    assert_eq!(l1_tn.rows[0][1], JsonValue::String("Int64".into()));
+
+    // Level-1 annotation POST keeps level-1 canonical behavior (no raw metadata).
+    let ann_req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/annotations".into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: br#"{"trace_id":"l1-raw-trace","name":"quality","score":1.0}"#.to_vec(),
+    };
+    let ann_resp = handle_request(&db, &ann_req);
+    assert_eq!(ann_resp.status, 201);
+    let ann_v = json::parse(&String::from_utf8_lossy(&ann_resp.body)).unwrap();
+    let l1_tid = ann_v.get("trace_id").and_then(|v| v.as_str()).unwrap();
+    assert_eq!(
+        l1_tid.len(),
+        32,
+        "level-1 annotation POST must keep canonical 32-hex trace_id without raw metadata"
+    );
+    drop(_l1);
+
+    // Direct / level-2 vectors/build with empty trace_id/span_id stores deterministic ZERO IDs.
+    let vbuild_req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/vectors/build".into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: br#"{"items":[{"trace_id":"","span_id":"","tenant_id":"t0","vector":[1.0,0.0,0.0,0.0]}]}"#.to_vec(),
+    };
+    let vbuild_resp = handle_request(&db, &vbuild_req);
+    assert_eq!(vbuild_resp.status, 200);
+    let vsearch_req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/vectors/search".into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: br#"{"vector":[1.0,0.0,0.0,0.0],"k":1}"#.to_vec(),
+    };
+    let vsearch_resp = handle_request(&db, &vsearch_req);
+    assert_eq!(vsearch_resp.status, 200);
+    let vs = json::parse(&String::from_utf8_lossy(&vsearch_resp.body)).unwrap();
+    let hit0 = &vs.get("hits").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        hit0.get("trace_id").and_then(|v| v.as_str()),
+        Some("00000000000000000000000000000000")
+    );
+    assert_eq!(
+        hit0.get("span_id").and_then(|v| v.as_str()),
+        Some("0000000000000000")
+    );
+}
+
+#[test]
+fn arrow_parquet_join_qualified_types_and_tuple_object_preservation() {
+    let dir = TempDir::new("arrow_join_tuple_obj");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.query("CREATE TABLE join_a (k Int64, flag Bool) ENGINE = MergeTree() ORDER BY k")
+        .unwrap();
+    db.query("CREATE TABLE join_b (k Int64, flag Int64) ENGINE = MergeTree() ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO join_a VALUES (1, false)").unwrap();
+    db.query("INSERT INTO join_b VALUES (1, 5)").unwrap();
+
+    let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let addr = srv.addr.clone();
+
+    // JOIN projection where `a.flag` is Bool and `b.flag` is Int64 must keep each table's type!
+    let (st_join, _, arrow_bytes) = send_http(
+        &addr,
+        "POST",
+        "/api/v1/arrow/query",
+        br#"{"sql":"SELECT a.k AS k, a.flag AS a_flag, b.flag AS b_flag FROM join_a a JOIN join_b b ON a.k = b.k"}"#,
+    );
+    assert_eq!(st_join, 200, "JOIN Arrow IPC failed: {}", String::from_utf8_lossy(&arrow_bytes));
+    let reader = ArrowIpcStreamReader::try_new(Cursor::new(arrow_bytes), None).unwrap();
+    let schema = reader.schema();
+    assert_eq!(schema.field(1).data_type(), &DataType::Boolean);
+    assert_eq!(schema.field(2).data_type(), &DataType::Int64);
+    let batches: Vec<RecordBatch> = reader.map(|b| b.unwrap()).collect();
+    assert!(!batches[0].column(1).as_boolean().value(0));
+    assert_eq!(
+        batches[0]
+            .column(2)
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .value(0),
+        5
+    );
+
+    // Tuple column containing an arbitrary JSON object whose keys don't match `_1, _2` must NOT
+    // be exported as an all-NULL struct — it must fall back to Utf8 JSON text preserving keys!
+    db.query(
+        "CREATE TABLE tup_obj_t (id Int64, payload Tuple(Int64, String)) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    let mut obj = BTreeMap::new();
+    obj.insert("foo".to_string(), JsonValue::Int(123));
+    obj.insert("bar".to_string(), JsonValue::String("keep_me".into()));
+    let mut row = BTreeMap::new();
+    row.insert("id".to_string(), JsonValue::Int(1));
+    row.insert("payload".to_string(), JsonValue::Object(obj));
+    db.custom_tables().insert_rows("tup_obj_t", vec![row]).unwrap();
+
+    let (st_tup, _, tarrow) = send_http(
+        &addr,
+        "POST",
+        "/api/v1/arrow/query",
+        br#"{"sql":"SELECT id, payload FROM tup_obj_t"}"#,
+    );
+    assert_eq!(st_tup, 200, "Tuple object Arrow IPC failed: {}", String::from_utf8_lossy(&tarrow));
+    let treader = ArrowIpcStreamReader::try_new(Cursor::new(tarrow), None).unwrap();
+    assert_eq!(
+        treader.schema().field(1).data_type(),
+        &DataType::Utf8,
+        "arbitrary JSON object in Tuple column must fall back to Utf8 instead of all-NULL Struct"
+    );
+    let tbatches: Vec<RecordBatch> = treader.map(|b| b.unwrap()).collect();
+    let payload_txt = tbatches[0].column(1).as_string::<i32>().value(0);
+    assert!(payload_txt.contains("keep_me") && payload_txt.contains("123"));
+}
+
+#[test]
+fn pgjdbc_and_sqlalchemy_exact_reflection_queries_over_pgwire() {
+    let dir = TempDir::new("pgjdbc_sa_exact");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.query(
+        "CREATE TABLE bi_orders (id Int64, note Nullable(String), status String DEFAULT 'open') ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE reflection_repro (id Int64, label String) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut s = pg_connect(&pg.addr);
+
+    // 1. Exact pgjdbc DatabaseMetaData.getColumns query asserting attnotnull and adsrc!
+    let pgjdbc_cols_sql = "SELECT * FROM (\
+        SELECT n.nspname, c.relname, a.attname, a.atttypid, a.attnotnull, a.attnum, \
+               pg_catalog.pg_get_expr(def.adbin, def.adrelid) AS adsrc, \
+               t.typname \
+        FROM pg_catalog.pg_namespace n \
+        JOIN pg_catalog.pg_class c ON (c.relnamespace = n.oid) \
+        JOIN pg_catalog.pg_attribute a ON (a.attrelid = c.oid) \
+        JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) \
+        LEFT JOIN pg_catalog.pg_attrdef def ON (a.attrelid = def.adrelid AND a.attnum = def.adnum) \
+        WHERE c.relname = 'bi_orders' AND n.nspname = 'public' AND a.attnum > 0 AND NOT a.attisdropped \
+        ORDER BY a.attnum\
+    ) c";
+    let r_cols = pg_simple(&mut s, pgjdbc_cols_sql);
+    assert!(
+        r_cols.error_code.is_none(),
+        "pgjdbc getColumns failed: {:?}",
+        r_cols
+    );
+    assert_eq!(r_cols.rows.len(), 3);
+    // id: NOT NULL (attnotnull = true), no default
+    assert_eq!(pg_cell_text(&r_cols.rows[0][2]).as_deref(), Some("id"));
+    assert_eq!(pg_cell_text(&r_cols.rows[0][4]).as_deref(), Some("t"));
+    // note: Nullable (attnotnull = false)
+    assert_eq!(pg_cell_text(&r_cols.rows[1][2]).as_deref(), Some("note"));
+    assert_eq!(pg_cell_text(&r_cols.rows[1][4]).as_deref(), Some("f"));
+    // status: NOT NULL, adsrc = 'open'
+    assert_eq!(pg_cell_text(&r_cols.rows[2][2]).as_deref(), Some("status"));
+    assert_eq!(pg_cell_text(&r_cols.rows[2][4]).as_deref(), Some("t"));
+    assert!(
+        pg_cell_text(&r_cols.rows[2][6])
+            .as_deref()
+            .is_some_and(|v| v.contains("open")),
+        "expected default expression 'open' in adsrc, got {:?}",
+        pg_cell_text(&r_cols.rows[2][6])
+    );
+
+    // 2. Exact pgjdbc multi-table DatabaseMetaData.getTables query!
+    let pgjdbc_tables_sql = "SELECT NULL AS TABLE_CAT, n.nspname AS TABLE_SCHEM, c.relname AS TABLE_NAME, \
+        CASE n.nspname ~ '^pg_' OR n.nspname = 'information_schema' \
+            WHEN true THEN 'SYSTEM TABLE' ELSE 'TABLE' END AS TABLE_TYPE \
+        FROM pg_catalog.pg_namespace n, pg_catalog.pg_class c \
+        WHERE c.relnamespace = n.oid AND n.nspname = 'public' AND c.relkind IN ('r','v','m') \
+        ORDER BY TABLE_NAME";
+    let r_tbls = pg_simple(&mut s, pgjdbc_tables_sql);
+    assert!(
+        r_tbls.error_code.is_none(),
+        "pgjdbc getTables failed: {:?}",
+        r_tbls
+    );
+    let names: Vec<String> = r_tbls
+        .rows
+        .iter()
+        .filter_map(|r| pg_cell_text(&r[2]))
+        .collect();
+    assert!(names.contains(&"bi_orders".to_string()));
+    assert!(names.contains(&"reflection_repro".to_string()));
+
+    // 3. Exact SQLAlchemy 2 get_table_names + get_columns queries!
+    let sa_tables_sql = "SELECT pg_class.relname FROM pg_class \
+        JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace \
+        WHERE pg_class.relkind = ANY (ARRAY['r', 'p']) \
+        AND pg_namespace.nspname = 'public'";
+    let r_sa_tbls = pg_simple(&mut s, sa_tables_sql);
+    assert!(
+        r_sa_tbls.error_code.is_none(),
+        "SQLAlchemy get_table_names failed: {:?}",
+        r_sa_tbls
+    );
+    let sa_names: Vec<String> = r_sa_tbls
+        .rows
+        .iter()
+        .filter_map(|r| pg_cell_text(&r[0]))
+        .collect();
+    assert!(sa_names.contains(&"reflection_repro".to_string()));
+
+    let sa_cols_sql = "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), \
+        a.attnotnull, pg_catalog.pg_get_expr(d.adbin, d.adrelid) \
+        FROM pg_catalog.pg_attribute a \
+        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+        LEFT JOIN pg_catalog.pg_attrdef d ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
+        WHERE n.nspname = 'public' AND c.relname = 'reflection_repro' AND a.attnum > 0 \
+        ORDER BY a.attnum";
+    let r_sa_cols = pg_simple(&mut s, sa_cols_sql);
+    assert!(
+        r_sa_cols.error_code.is_none(),
+        "SQLAlchemy get_columns failed: {:?}",
+        r_sa_cols
+    );
+    let sa_col_names: Vec<String> = r_sa_cols
+        .rows
+        .iter()
+        .filter_map(|r| pg_cell_text(&r[0]))
+        .collect();
+    assert_eq!(sa_col_names, vec!["id".to_string(), "label".to_string()]);
+}
+
+#[test]
+fn multiraft_coordinator_rejects_oversized_span_ts_and_preserves_u64_max_json_each_row() {
+    use std::sync::Arc;
+    use trajectdb::cluster::coordinator::{
+        parse_shard_spec, spawn_coordinator_with_config, CoordinatorConfig,
+    };
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    // 1. Public `TrajectDb::ingest_spans_dedup` must reject timestamps > i64::MAX.
+    let dir_local = TempDir::new("dedup_i64_max");
+    let db_local = TrajectDb::open(DbConfig::new(&dir_local.0)).unwrap();
+    let bad_span = trajectdb::Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "bad_dedup".into(),
+        start_ns: (i64::MAX as u64) + 1,
+        ..Default::default()
+    };
+    assert!(
+        db_local.ingest_spans_dedup(vec![bad_span]).is_err(),
+        "public ingest_spans_dedup must reject start_ns > i64::MAX"
+    );
+
+    // 2. Direct Multi-Raft coordinator (open auth AND admin-key-only) must reject
+    //    `start_ns = 9223372036854775808` before acknowledgement and never store it negative,
+    //    and preserve `u64::MAX` on HTTP JSONEachRow custom-table inserts!
+    let dir = TempDir::new("mr_coord_ts_u64");
+    let mut cfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir.0.join("mr_1"));
+    cfg.heartbeat_ms = 25;
+    cfg.election_timeout_ms = 120;
+    let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.0.join("db_1"))).unwrap());
+    node.add_shard(0, HashMap::new(), Arc::clone(&db), None)
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if node
+            .shard_status(0)
+            .is_ok_and(|s| s.role == RaftRole::Leader && s.commit_index >= 1)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(node
+        .shard_status(0)
+        .is_ok_and(|s| s.role == RaftRole::Leader));
+
+    let mut topo = HashMap::new();
+    topo.insert(
+        0u32,
+        vec![ShardReplicaEndpoint {
+            node_id: 1,
+            shard_id: 0,
+            raft_addr: node.addr().to_string(),
+            http_addr: node.addr().to_string(),
+        }],
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
+    let ring = parse_shard_spec(&format!("0=http://{}", node.addr())).unwrap();
+
+    // Test both open-auth and admin-key-only Multi-Raft coordinators
+    for admin_key in [None, Some("coord-admin-secret")] {
+        let mut ccfg =
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::clone(&router));
+        if let Some(k) = admin_key {
+            let keys = vec![k.to_string()];
+            ccfg = ccfg.with_api_keys(&keys).with_admin_api_keys(&keys);
+        }
+        let coord = spawn_coordinator_with_config(ring.clone(), ccfg).unwrap();
+        let headers: Vec<(&str, &str)> = match admin_key {
+            Some(k) => vec![("X-API-Key", k)],
+            None => Vec::new(),
+        };
+        let (status, body) = http_raw_post(
+            &coord.addr,
+            "/api/v1/spans",
+            &headers,
+            br#"{"trace_id":"11111111111111111111111111111111","span_id":"2222222222222222","name":"bad_ts","start_ns":9223372036854775808,"end_ns":9223372036854775808}"#,
+        );
+        assert_eq!(
+            status, 400,
+            "Multi-Raft coordinator (admin_key={admin_key:?}) must reject start_ns > i64::MAX before ack, got {status}: {body}"
+        );
+    }
+    let span_cnt = db.query("SELECT count() FROM spans").unwrap();
+    assert_eq!(span_cnt.rows[0][0], JsonValue::Int(0));
+
+    // Also verify Multi-Raft coordinator HTTP JSONEachRow preserves `u64::MAX`!
+    router
+        .propose_ddl_quorum(
+            0,
+            "CREATE TABLE mr_u64 (id UInt64) ENGINE = MergeTree() ORDER BY id".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::clone(&router)),
+    )
+    .unwrap();
+    let (st_ins, body_ins) = http_raw_post(
+        &coord.addr,
+        "/?query=INSERT%20INTO%20mr_u64%20FORMAT%20JSONEachRow",
+        &[],
+        br#"{"id":18446744073709551615}"#,
+    );
+    assert_eq!(st_ins, 200, "coord JSONEachRow u64::MAX failed: {body_ins}");
+    let qres = db.query("SELECT toString(id) FROM mr_u64").unwrap();
+    assert_eq!(
+        qres.rows,
+        vec![vec![JsonValue::String("18446744073709551615".into())]]
+    );
+}
+
+fn http_raw_post(addr: &str, path: &str, extra_headers: &[(&str, &str)], body: &[u8]) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).expect("connect http");
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let txt = String::from_utf8_lossy(&resp).to_string();
+    let status = txt
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_part = txt
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body_part)
+}
