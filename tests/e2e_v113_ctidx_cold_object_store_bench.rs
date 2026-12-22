@@ -141,6 +141,10 @@ impl CountingObjectStore {
         }
     }
 
+    fn inspect_raw(&self, key: &str) -> Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+
     fn record_read(&self, key: &str, bytes: u64) {
         if key.ends_with(".ctseg") {
             self.ctseg_gets.fetch_add(1, Ordering::SeqCst);
@@ -217,6 +221,49 @@ fn open_cold_remote_db(
     let mount_io = store.snapshot();
     store.reset_counts();
     Ok((db, mount_io, mount_ms))
+}
+
+/// Parse an unencrypted `.ctseg` binary directory into `col_name -> (offset, compressed_len)`.
+fn parse_ctseg_col_ranges(raw: &[u8]) -> BTreeMap<String, (u64, u64)> {
+    assert!(raw.len() >= 72, ".ctseg too short");
+    let dir_len = u32::from_le_bytes(raw[56..60].try_into().unwrap()) as usize;
+    let dir = &raw[64..64 + dir_len];
+    let count = u32::from_le_bytes(dir[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        pos += 4; // col_id
+        let name_len = u16::from_le_bytes(dir[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        let col_name = std::str::from_utf8(&dir[pos..pos + name_len])
+            .unwrap()
+            .to_string();
+        pos += name_len;
+        let type_len = u16::from_le_bytes(dir[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2 + type_len;
+        pos += 4; // non_null_count
+        let offset = u64::from_le_bytes(dir[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let comp_len = u32::from_le_bytes(dir[pos..pos + 4].try_into().unwrap()) as u64;
+        pos += 4;
+        pos += 4; // uncompressed_len
+        pos += 4; // block_crc32c
+        let zm_tag = dir[pos];
+        pos += 1;
+        match zm_tag {
+            0 => {}
+            1..=3 => pos += 16,
+            4 => {
+                let min_len = u32::from_le_bytes(dir[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4 + min_len;
+                let max_len = u32::from_le_bytes(dir[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4 + max_len;
+            }
+            other => panic!("unexpected zone map tag {other}"),
+        }
+        out.insert(col_name, (offset, comp_len));
+    }
+    out
 }
 
 // =============================================================================
@@ -360,14 +407,22 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
 
     let keys = counting.list(prefix).unwrap();
     let mut total_ctseg_bytes: u64 = 0;
+    let mut total_ctidx_bytes: u64 = 0;
+    let mut total_body_col_bytes: u64 = 0;
+    let mut total_ts_col_bytes: u64 = 0;
     let mut ctseg_count = 0usize;
     let mut ctidx_count = 0usize;
     for k in &keys {
         let sz = counting.head_size(k).unwrap().unwrap_or(0);
         if k.ends_with(".ctseg") {
             total_ctseg_bytes += sz;
+            let raw = counting.inspect_raw(k).unwrap();
+            let cols = parse_ctseg_col_ranges(&raw);
+            total_body_col_bytes += cols["Body"].1;
+            total_ts_col_bytes += cols["Timestamp"].1;
             ctseg_count += 1;
         } else if k.ends_with(".ctidx") {
+            total_ctidx_bytes += sz;
             ctidx_count += 1;
         }
     }
@@ -377,8 +432,45 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         total_ctseg_bytes > 1_000_000,
         "expected multi-MiB published .ctseg corpus, got {total_ctseg_bytes} B"
     );
+    assert!(
+        total_body_col_bytes > 0 && total_body_col_bytes < total_ctseg_bytes,
+        "expected non-empty Body column strictly smaller than full .ctseg corpus"
+    );
+    assert!(
+        total_ts_col_bytes > 0 && total_body_col_bytes + total_ts_col_bytes < total_ctseg_bytes,
+        "expected non-empty Timestamp column with Body+Timestamp strictly smaller than full .ctseg corpus"
+    );
 
-    // 3. Q01: `hasToken(Body, 'error')` => 0 `.ctseg` GETs AND 0 `.ctidx` posting GETs (Tier-0 df only!).
+    // 3. Q01: `hasAllTokens(Body, ['error'])` => 0 `.ctseg` GETs AND 0 `.ctidx` posting GETs (Tier-0 df only!).
+    {
+        let (db, _mount_io, _) = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query("SELECT count() FROM otel_logs WHERE hasAllTokens(Body, ['error'])")
+            .unwrap();
+        let io = counting.snapshot();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][0].as_i64(), Some(expected_error_total));
+        assert_eq!(
+            io.ctseg_gets, 0,
+            "Q01 hasAllTokens must hit 0 .ctseg GETs on cold ObjectStore, got {io:?}"
+        );
+        assert_eq!(
+            io.ctseg_bytes, 0,
+            "Q01 hasAllTokens must read 0 .ctseg bytes on cold ObjectStore, got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_gets, 0,
+            "Q01 hasAllTokens must hit 0 .ctidx posting GETs (Tier-0 exact df only!), got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_bytes, 0,
+            "Q01 hasAllTokens must read 0 .ctidx posting bytes (Tier-0 exact df only!), got {io:?}"
+        );
+    }
+
+    // 3b. Q01 (case-sensitive `hasToken`): `.ctidx` pre-filters candidates and exact-case
+    //     residual recheck scans bounded candidate `Body` tiles from `.ctseg` (unlike Tier-0
+    //     `hasAllTokens`).
     {
         let (db, _mount_io, _) = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
@@ -388,24 +480,68 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         assert_eq!(res.rows.len(), 1);
         assert_eq!(res.rows[0][0].as_i64(), Some(expected_error_total));
         assert_eq!(
-            io.ctseg_gets, 0,
-            "Q01 must hit 0 .ctseg GETs on cold ObjectStore, got {io:?}"
+            io.ctseg_gets,
+            NUM_SEGS as u64,
+            "Q01 hasToken must issue exactly 1 Body .ctseg GET per segment ({NUM_SEGS}), got {io:?}"
         );
         assert_eq!(
-            io.ctseg_bytes, 0,
-            "Q01 must read 0 .ctseg bytes on cold ObjectStore, got {io:?}"
+            io.ctseg_bytes,
+            total_body_col_bytes,
+            "Q01 hasToken must read exactly the summed Body column bytes ({total_body_col_bytes} B, 0 B of Timestamp/ServiceName/SeverityText), got {io:?}"
         );
         assert_eq!(
-            io.ctidx_gets, 0,
-            "Q01 must hit 0 .ctidx posting GETs (Tier-0 exact df only!), got {io:?}"
+            io.ctidx_gets,
+            NUM_SEGS as u64,
+            "Q01 hasToken must issue exactly 1 .ctidx posting GET per segment ({NUM_SEGS}), got {io:?}"
+        );
+        assert!(
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 256 && io.ctidx_bytes * 1000 < total_ctidx_bytes,
+            "Q01 hasToken .ctidx posting bytes must be > 0, <= 256 B, and < 0.1% of total_ctidx_bytes ({total_ctidx_bytes}), got {io:?}"
         );
         assert_eq!(
-            io.ctidx_bytes, 0,
-            "Q01 must read 0 .ctidx posting bytes (Tier-0 exact df only!), got {io:?}"
+            io.other_gets, 0,
+            "Q01 hasToken must not read non-segment objects, got {io:?}"
+        );
+        let upper_res = db
+            .query("SELECT count() FROM otel_logs WHERE hasToken(Body, 'ERROR')")
+            .unwrap();
+        assert_eq!(
+            upper_res.rows[0][0].as_i64(),
+            Some(0),
+            "case-sensitive hasToken(Body, 'ERROR') must not match lowercase 'error'"
         );
     }
 
-    // 4. Q61: `GROUP BY toStartOfMinute(Timestamp)` => 0 `.ctseg` GETs (0 bytes of Timestamp, 0 bytes of Body!).
+    // 4. Q61: `hasAllTokens` + `GROUP BY toStartOfMinute(Timestamp)` => 0 `.ctseg` GETs.
+    {
+        let (db, _mount_io, _) = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query(
+                "SELECT toStartOfMinute(Timestamp) AS minute, count() AS cnt \
+                 FROM otel_logs \
+                 WHERE hasAllTokens(Body, ['error']) \
+                 GROUP BY minute ORDER BY minute",
+            )
+            .unwrap();
+        let io = counting.snapshot();
+        let got_by_min: BTreeMap<i64, i64> = res
+            .rows
+            .iter()
+            .map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(got_by_min, expected_error_by_minute);
+        assert_eq!(
+            io.ctseg_gets, 0,
+            "Q61 hasAllTokens must hit 0 .ctseg GETs (0 bytes of Timestamp & Body!), got {io:?}"
+        );
+        assert_eq!(
+            io.ctseg_bytes, 0,
+            "Q61 hasAllTokens must read 0 .ctseg bytes (0 bytes of Timestamp & Body!), got {io:?}"
+        );
+    }
+
+    // 4b. Q61 (case-sensitive `hasToken`): exact-case residual recheck reads bounded `.ctseg`
+    //     and `.ctidx` GETs.
     {
         let (db, _mount_io, _) = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
@@ -424,12 +560,42 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
             .collect();
         assert_eq!(got_by_min, expected_error_by_minute);
         assert_eq!(
-            io.ctseg_gets, 0,
-            "Q61 must hit 0 .ctseg GETs (0 bytes of Timestamp & Body!), got {io:?}"
+            io.ctseg_gets,
+            (NUM_SEGS as u64) * 2,
+            "Q61 hasToken must issue exactly 2 .ctseg GETs per segment (Body + Timestamp = {}), got {io:?}",
+            (NUM_SEGS as u64) * 2
         );
         assert_eq!(
-            io.ctseg_bytes, 0,
-            "Q61 must read 0 .ctseg bytes (0 bytes of Timestamp & Body!), got {io:?}"
+            io.ctseg_bytes,
+            total_body_col_bytes + total_ts_col_bytes,
+            "Q61 hasToken must read exactly the summed Body + Timestamp column bytes ({} B, 0 B of ServiceName/SeverityText), got {io:?}",
+            total_body_col_bytes + total_ts_col_bytes
+        );
+        assert_eq!(
+            io.ctidx_gets,
+            NUM_SEGS as u64,
+            "Q61 hasToken must issue exactly 1 .ctidx posting GET per segment ({NUM_SEGS}), got {io:?}"
+        );
+        assert!(
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 256 && io.ctidx_bytes * 1000 < total_ctidx_bytes,
+            "Q61 hasToken .ctidx posting bytes must be > 0, <= 256 B, and < 0.1% of total_ctidx_bytes ({total_ctidx_bytes}), got {io:?}"
+        );
+        assert_eq!(
+            io.other_gets, 0,
+            "Q61 hasToken must not read non-segment objects, got {io:?}"
+        );
+        let upper_res = db
+            .query(
+                "SELECT toStartOfMinute(Timestamp) AS minute, count() AS cnt \
+                 FROM otel_logs \
+                 WHERE hasToken(Body, 'ERROR') \
+                 GROUP BY minute ORDER BY minute",
+            )
+            .unwrap();
+        assert!(
+            upper_res.rows.is_empty(),
+            "case-sensitive Q61 hasToken(Body, 'ERROR') must return 0 groups, got {:?}",
+            upper_res.rows
         );
     }
 
