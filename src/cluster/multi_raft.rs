@@ -18466,19 +18466,29 @@ fn lookup_table_temporal_columns_with_overlay(
 /// ADD|MODIFY|DROP|RENAME COLUMN` DDL statement from an in-flight migration into `pending_tables`
 /// (keyed by `(database, table)`) so later `INSERT`/`UPDATE` statements in the SAME migration body
 /// resolve exact column positions and temporal types without falling through to a stale
-/// pre-migration catalog. Fails safe to `untracked` on `USE <db>` or any other untracked
-/// non-read-only statement.
+/// pre-migration catalog. Recurses through `EXPLAIN ANALYZE <stmt>`, treats schema-neutral
+/// statements (including `SYSTEM`, `CREATE INDEX`, `CREATE ROLE`, and stateless `USE <db>`) as
+/// no-ops, and fails safe to `untracked` only on `ExecutePrepared`, `RestorePitr`,
+/// `RestoreFromTape`, and `MergeBranch`.
 fn track_migration_pending_table_ddl(
     db: &TrajectDb,
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
     pending_tables: &mut PendingTemporalOverlay,
 ) {
-    use crate::query::ast::{AlterColumnPosition, AlterTableAction, Statement};
-    use crate::storage::custom_tables::temporal_kind_for_type_name;
     let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, dialect) else {
         return;
     };
+    track_migration_pending_table_ddl_stmt(db, stmt, pending_tables);
+}
+
+fn track_migration_pending_table_ddl_stmt(
+    db: &TrajectDb,
+    stmt: crate::query::ast::Statement,
+    pending_tables: &mut PendingTemporalOverlay,
+) {
+    use crate::query::ast::{AlterColumnPosition, AlterTableAction, Statement};
+    use crate::storage::custom_tables::temporal_kind_for_type_name;
     if pending_tables.untracked {
         return;
     }
@@ -18686,20 +18696,25 @@ fn track_migration_pending_table_ddl(
                 }
             }
         }
+        // `EXPLAIN ANALYZE <stmt>` executes `*inner` in `execute_statement_inner`, so recurse to
+        // track any inner DDL (or fail safe if `*inner` is untracked).
+        Statement::ExplainAnalyze(inner) => {
+            track_migration_pending_table_ddl_stmt(db, *inner, pending_tables);
+        }
         // Statements that can execute arbitrary DDL or restore/merge catalog state: fail safe so
         // later DML never guesses a stale schema.
         Statement::ExecutePrepared { .. }
         | Statement::RestorePitr { .. }
         | Statement::RestoreFromTape { .. }
-        | Statement::MergeBranch { .. }
-        | Statement::SystemCmd(_) => {
+        | Statement::MergeBranch { .. } => {
             pending_tables.untracked = true;
         }
-        // Exhaustive list of schema-neutral and read-only statements (including `CREATE INDEX`,
-        // `CREATE ROLE`, `CREATE POLICY`, `USE <db>` in stateless migrations, DML, maintenance,
-        // and queries): none of these mutate table columns or existence.
+        // Exhaustive list of schema-neutral and read-only statements (including `SYSTEM`,
+        // `CREATE INDEX`, `CREATE ROLE`, `CREATE POLICY`, `USE <db>` in stateless migrations,
+        // DML, maintenance, and queries): none of these mutate table columns or existence.
         Statement::Select(_)
         | Statement::SetOp { .. }
+        | Statement::SystemCmd(_)
         | Statement::BeginTx { .. }
         | Statement::CommitTx { .. }
         | Statement::RollbackTx { .. }
@@ -18817,7 +18832,6 @@ fn track_migration_pending_table_ddl(
         | Statement::ShowGeoResidencyPolicies
         | Statement::ShowReplicationStatus
         | Statement::Explain(_)
-        | Statement::ExplainAnalyze(_)
         | Statement::ExplainEstimate(_)
         | Statement::Stats
         | Statement::Flush
@@ -35147,6 +35161,122 @@ mod tests {
             neutral_rows[0][1],
             JsonValue::String("now".into()),
             "String column after schema-neutral statements must stay literal 'now'"
+        );
+
+        // `SYSTEM COMPACT <table>` is schema-neutral and must NOT poison the migration overlay:
+        // subsequent `INSERT ... 'now'` into a temporal column must materialize and succeed at
+        // apply level 2.
+        let sys_compact_body = JsonValue::Object(BTreeMap::from([
+            (
+                "version".into(),
+                JsonValue::String("v_r13_system_compact".into()),
+            ),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String(
+                        "CREATE TABLE mig_sys_r13 (ts DateTime64(6), id Int64) \
+                         ENGINE=MergeTree ORDER BY id"
+                            .into(),
+                    ),
+                    JsonValue::String("SYSTEM COMPACT mig_sys_r13".into()),
+                    JsonValue::String("INSERT INTO mig_sys_r13 VALUES ('now', 1)".into()),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        let sys_compact_mat =
+            materialize_migration_temporal_keywords_body(&db2, sys_compact_body.as_bytes())
+                .expect("SYSTEM COMPACT must not suppress temporal materialization");
+        let sys_compact_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: sys_compact_mat,
+                },
+            )
+        };
+        assert_eq!(
+            sys_compact_resp.status,
+            200,
+            "migration with SYSTEM COMPACT + INSERT 'now' must apply at level 2: {}",
+            String::from_utf8_lossy(&sys_compact_resp.body)
+        );
+        let sys_rows = db2
+            .query("SELECT ts FROM mig_sys_r13 WHERE id = 1")?
+            .rows;
+        assert_eq!(sys_rows.len(), 1);
+        assert!(
+            sys_rows[0][0]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+            "temporal column after SYSTEM COMPACT must materialize to ISO UTC timestamp: {:?}",
+            sys_rows[0]
+        );
+
+        // `EXPLAIN ANALYZE <DDL>` executes the inner DDL, so the overlay must recurse on `*inner`:
+        // dropping `ts` via `EXPLAIN ANALYZE ALTER TABLE ... DROP COLUMN ts` shifts `note String`
+        // to slot 0, so a following `INSERT INTO ... VALUES ('now', 1)` must preserve literal `'now'`.
+        db2.query(
+            "CREATE TABLE mig_ea_r13 (ts DateTime64(6), note String, id Int64) \
+             ENGINE=MergeTree ORDER BY id",
+        )?;
+        let ea_drop_body = JsonValue::Object(BTreeMap::from([
+            (
+                "version".into(),
+                JsonValue::String("v_r13_explain_analyze_ddl".into()),
+            ),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String(
+                        "EXPLAIN ANALYZE ALTER TABLE mig_ea_r13 DROP COLUMN ts".into(),
+                    ),
+                    JsonValue::String("INSERT INTO mig_ea_r13 VALUES ('now', 1)".into()),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        assert!(
+            materialize_migration_temporal_keywords_body(&db2, ea_drop_body.as_bytes()).is_none(),
+            "EXPLAIN ANALYZE ALTER TABLE DROP COLUMN ts must update overlay so String 'now' is NOT rewritten"
+        );
+        let ea_drop_resp = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                LEVEL_STRICT_TEMPORAL_VALUES,
+            );
+            crate::server::routes::handle_request(
+                &db2,
+                &crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: ea_drop_body.into_bytes(),
+                },
+            )
+        };
+        assert_eq!(
+            ea_drop_resp.status,
+            200,
+            "EXPLAIN ANALYZE ALTER TABLE DROP COLUMN + INSERT 'now' must apply at level 2: {}",
+            String::from_utf8_lossy(&ea_drop_resp.body)
+        );
+        let ea_rows = db2
+            .query("SELECT note FROM mig_ea_r13 WHERE id = 1")?
+            .rows;
+        assert_eq!(ea_rows.len(), 1);
+        assert_eq!(
+            ea_rows[0][0],
+            JsonValue::String("now".into()),
+            "String column after EXPLAIN ANALYZE DROP COLUMN ts must stay literal 'now'"
         );
 
         // `RENAME TABLE` overlay database scoping:
