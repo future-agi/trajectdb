@@ -8009,8 +8009,13 @@ fn route_edge_sync_push(
     let mut meta_nodes_by_shard: BTreeMap<u32, Vec<JsonValue>> = BTreeMap::new();
     let mut meta_node_seen: HashSet<(u32, Hash256)> = HashSet::new();
     if let Some(meta) = coord_meta {
+        let stored_chunk_json_cache: std::cell::RefCell<HashMap<Hash256, JsonValue>> =
+            std::cell::RefCell::new(HashMap::new());
         let make_chunk_json = |p: &Hash256| -> std::result::Result<JsonValue, (u16, String)> {
             if let Some(cj) = pushed_chunk_json.get(p) {
+                return Ok(cj.clone());
+            }
+            if let Some(cj) = stored_chunk_json_cache.borrow().get(p) {
                 return Ok(cj.clone());
             }
             match read_stored(p)? {
@@ -8031,7 +8036,9 @@ fn route_edge_sync_push(
                             JsonValue::String(crate::codec::base64::base64_encode(&raw)),
                         );
                     }
-                    Ok(JsonValue::Object(cobj))
+                    let val = JsonValue::Object(cobj);
+                    stored_chunk_json_cache.borrow_mut().insert(*p, val.clone());
+                    Ok(val)
                 }
                 None => Err((
                     400,
@@ -8368,10 +8375,21 @@ fn route_edge_sync_push(
             return vec![part.to_canonical_string().into_bytes()];
         };
         let whole = part.to_canonical_string().into_bytes();
+        let is_mr = state.multi_raft_router.is_some();
+        let (max_part_body_bytes, target_cap) = if is_mr {
+            (4 * 1024 * 1024, 2 * 1024 * 1024)
+        } else {
+            (MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_BODY_BYTES / 2)
+        };
+        let blob_cap = if is_mr { 2_000 } else { 5_000 };
+        let merkle_node_cap = if is_mr { 2_000 } else { 5_000 };
+        let span_cap = if is_mr { 2_500 } else { MAX_EDGE_SYNC_SPANS };
         let within_item_caps = [
             ("chunks", MAX_EDGE_SYNC_CHUNKS),
+            ("blobs", blob_cap),
+            ("merkle_nodes", merkle_node_cap),
             ("memories", MAX_EDGE_SYNC_MEMORIES),
-            ("spans", MAX_EDGE_SYNC_SPANS),
+            ("spans", span_cap),
         ]
         .iter()
         .all(|(k, cap)| {
@@ -8387,32 +8405,7 @@ fn route_edge_sync_push(
                     .fold(0usize, |acc, it| acc.saturating_add(chunk_raw_est(it)))
                     <= MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES
             });
-        // Multi-Raft `ApplyLocalHttpWrite` base64-encodes the HTTP JSON body (~4/3x) under the
-        // 8 MiB AppendEntries RPC cap and applies each entry synchronously on the shard leader, so
-        // keep Multi-Raft sub-batches compact (<= 2 MiB JSON / <= 2,000 Merkle nodes / <= 2,500
-        // spans) so every Raft proposal commits well within RPC timeouts.
-        let is_mr = state.multi_raft_router.is_some();
-        let (max_part_body_bytes, target_cap) = if is_mr {
-            (4 * 1024 * 1024, 2 * 1024 * 1024)
-        } else {
-            (MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_BODY_BYTES / 2)
-        };
-        let merkle_node_cap = if is_mr { 2_000 } else { MAX_EDGE_SYNC_SPANS * 4 };
-        let span_cap = if is_mr { 2_500 } else { MAX_EDGE_SYNC_SPANS };
-        let within_mr_item_caps = !is_mr
-            || (obj
-                .get("merkle_nodes")
-                .and_then(|v| v.as_array())
-                .is_none_or(|a| a.len() <= merkle_node_cap)
-                && obj
-                    .get("spans")
-                    .and_then(|v| v.as_array())
-                    .is_none_or(|a| a.len() <= span_cap));
-        if whole.len() <= max_part_body_bytes
-            && within_item_caps
-            && within_mr_item_caps
-            && within_chunk_raw
-        {
+        if whole.len() <= max_part_body_bytes && within_item_caps && within_chunk_raw {
             return vec![whole];
         }
         let base: BTreeMap<String, JsonValue> = obj
@@ -8428,7 +8421,7 @@ fn route_edge_sync_push(
         let mut out = Vec::new();
         for (kind, item_cap) in [
             ("chunks", MAX_EDGE_SYNC_CHUNKS),
-            ("blobs", MAX_EDGE_SYNC_CHUNKS * 4),
+            ("blobs", blob_cap),
             ("merkle_nodes", merkle_node_cap),
             ("memories", MAX_EDGE_SYNC_MEMORIES),
             ("spans", span_cap),

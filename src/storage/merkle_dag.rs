@@ -3057,6 +3057,8 @@ struct MerkleReadIndex {
     staged_index: HashMap<Hash256, (usize, usize)>,
     /// True byte- and entry-bounded LRU cache (`hash -> (payload, last_access_tick)`).
     blob_cache: HashMap<Hash256, (Vec<u8>, u64)>,
+    /// Ordered `(last_access_tick, hash)` index for O(log N) exact LRU eviction from `blob_cache`.
+    blob_cache_lru: std::collections::BTreeSet<(u64, Hash256)>,
     /// Byte-bounded LRU cache of decompressed solid Zstd blocks (`(pack_id, offset) -> (Arc<raw>, tick)`).
     #[allow(clippy::type_complexity)]
     solid_block_cache: HashMap<(u32, u64), (Arc<Vec<u8>>, u64)>,
@@ -3089,15 +3091,17 @@ impl MerkleReadIndex {
         }
         self.lru_tick = self.lru_tick.wrapping_add(1);
         let tick = self.lru_tick;
-        if let Some((old, _)) = self.blob_cache.insert(hash, (data, tick)) {
+        if let Some((old, old_tick)) = self.blob_cache.insert(hash, (data, tick)) {
+            self.blob_cache_lru.remove(&(old_tick, hash));
             self.cache_bytes = self.cache_bytes.saturating_sub(old.len());
         }
+        self.blob_cache_lru.insert((tick, hash));
         self.cache_bytes = self.cache_bytes.saturating_add(len);
         // Evict strictly the oldest (least-recently-used) entries until within both caps!
         while self.blob_cache.len() > self.max_cache_entries
             || self.cache_bytes > self.max_cache_bytes
         {
-            let Some((&victim, _)) = self.blob_cache.iter().min_by_key(|(_, (_, t))| *t) else {
+            let Some((_, victim)) = self.blob_cache_lru.pop_first() else {
                 break;
             };
             if let Some((evicted, _)) = self.blob_cache.remove(&victim) {
@@ -3550,6 +3554,7 @@ impl MerkleReadHandle {
     pub fn clear_solid_caches(&self) {
         if let Ok(mut idx) = self.index.write() {
             idx.blob_cache.clear();
+            idx.blob_cache_lru.clear();
             idx.cache_bytes = 0;
             idx.solid_block_cache.clear();
             idx.dict_meta_cache.clear();
@@ -4965,7 +4970,10 @@ impl MerkleReadHandle {
                     w.lru_tick = w.lru_tick.wrapping_add(1);
                     let tick = w.lru_tick;
                     if let Some((_, t)) = w.blob_cache.get_mut(&hash) {
+                        let old_tick = *t;
                         *t = tick;
+                        w.blob_cache_lru.remove(&(old_tick, hash));
+                        w.blob_cache_lru.insert((tick, hash));
                     }
                 }
                 return Ok(hit);
@@ -6504,6 +6512,7 @@ impl MerkleDagStore {
                 staged_entries: Vec::new(),
                 staged_index: HashMap::new(),
                 blob_cache: HashMap::new(),
+                blob_cache_lru: std::collections::BTreeSet::new(),
                 solid_block_cache: HashMap::new(),
                 dict_meta_cache: HashMap::new(),
                 solid_frame_cache: HashMap::new(),

@@ -1982,7 +1982,7 @@ fn edge_sync_quadratic_conversation_history_100_traces_x_50_turns_succeeds() {
     }
 
     // 1. Paginated SDK sync via `build_sync_delta_page`.
-    let tdb_paged = TempDb::open("edge_sync_n1_paged");
+    let tdb_paged = TempDb::open("edge_sync_deep_history_paged");
     let http_paged = spawn_server(tdb_paged.db.clone(), "127.0.0.1:0", 2).expect("spawn paged");
     let known = HashSet::new();
     let mut cursor = 0usize;
@@ -2003,7 +2003,7 @@ fn edge_sync_quadratic_conversation_history_100_traces_x_50_turns_succeeds() {
             all_spans.extend(arr.iter().cloned());
         }
         let (st, resp) = http_post_json(&http_paged.addr, "/api/v1/edge/sync", &j.to_canonical_string());
-        assert_eq!(st, 200, "n1 page {pages} failed: {resp}");
+        assert_eq!(st, 200, "deep history page {pages} failed: {resp}");
         pages += 1;
         if !page.has_more {
             break;
@@ -2031,7 +2031,7 @@ fn edge_sync_quadratic_conversation_history_100_traces_x_50_turns_succeeds() {
     combined_push.insert("spans".into(), JsonValue::Array(all_spans));
     let raw_body = JsonValue::Object(combined_push).to_canonical_string();
 
-    let tdb_raw = TempDb::open("edge_sync_n1_raw");
+    let tdb_raw = TempDb::open("edge_sync_deep_history_raw");
     let http_raw = spawn_server(tdb_raw.db.clone(), "127.0.0.1:0", 2).expect("spawn raw");
     let (st_node, r_node) = http_post_json(&http_raw.addr, "/api/v1/edge/sync", &raw_body);
     assert_eq!(st_node, 200, "127,500-turn single push must 200 on node: {r_node}");
@@ -2047,7 +2047,7 @@ fn edge_sync_quadratic_conversation_history_100_traces_x_50_turns_succeeds() {
     http_raw.stop();
 
     // Level-1 Multi-Raft coordinator must also accept the 127,500-turn page with 200.
-    let mr_dir = make_temp_dir("n1_mr_lvl1");
+    let mr_dir = make_temp_dir("deep_history_mr_lvl1");
     let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", mr_dir.join("mr"));
     ncfg.heartbeat_ms = 25;
     ncfg.election_timeout_ms = 140;
@@ -2736,18 +2736,18 @@ fn edge_sync_order_a_rolling_upgrade_v112_raft_coordinator_with_upgraded_shards(
     h1.stop();
 }
 
-/// Regression for A6(a) and A6(b):
+/// Oversized single-span prompt chain and high-count distinct-output page:
 /// - A single 600-turn span (~65.7 MiB resolved, > 64 MiB) succeeds with 200 on both a single
 ///   node and a 2-shard coordinator.
 /// - A v1.12.0-style spans page of 10,000 spans referencing distinct compressible 60 KiB outputs
 ///   (~586 MiB resolved, > 512 MiB) succeeds with 200 on both a single node and a 2-shard
 ///   coordinator.
 #[test]
-fn edge_sync_a6_oversized_66mib_single_span_and_10k_60kib_v112_page_succeed() {
-    let single = TempDb::open("a6_single");
+fn edge_sync_large_span_and_high_count_page_succeed() {
+    let single = TempDb::open("large_page_single");
     let h_single = spawn_server(single.db.clone(), "127.0.0.1:0", 2).expect("spawn single");
-    let s0 = TempDb::open("a6_s0");
-    let s1 = TempDb::open("a6_s1");
+    let s0 = TempDb::open("large_page_s0");
+    let s1 = TempDb::open("large_page_s1");
     let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
     let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
     let mut ring = ConsistentHashRing::new(128);
@@ -2888,17 +2888,17 @@ fn edge_sync_a6_oversized_66mib_single_span_and_10k_60kib_v112_page_succeed() {
     h_single.stop();
 }
 
-/// Regression for N1:
+/// Deep full-history conversation chains:
 /// - 1 trace of 1,000 full-history LLM spans with 1 KiB turns (500,500 turns, ~575 MB naive)
 ///   succeeds with 200 on both a single node and a 2-shard coordinator.
 /// - 20 traces x 500 steps (10,000 spans, 2,505,000 turns) succeeds with 200 on both a single
 ///   node and a 2-shard coordinator.
 #[test]
-fn edge_sync_n1_1000_turn_trace_and_20_traces_x_500_turns_succeed() {
-    let single = TempDb::open("n1_single");
+fn edge_sync_deep_prompt_chain_1000_turns_and_20_traces_x_500_turns_succeed() {
+    let single = TempDb::open("deep_chain_single");
     let h_single = spawn_server(single.db.clone(), "127.0.0.1:0", 2).expect("spawn single");
-    let s0 = TempDb::open("n1_s0");
-    let s1 = TempDb::open("n1_s1");
+    let s0 = TempDb::open("deep_chain_s0");
+    let s1 = TempDb::open("deep_chain_s1");
     let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
     let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
     let mut ring = ConsistentHashRing::new(128);
@@ -2987,7 +2987,7 @@ fn edge_sync_n1_1000_turn_trace_and_20_traces_x_500_turns_succeed() {
     h_single.stop();
 }
 
-/// Regression for A7 / Multi-Raft Order A boundary:
+/// Multi-Raft Order A rolling-upgrade apply-level boundary:
 /// - While Multi-Raft shard groups remain at apply level 1 (e.g. `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1`),
 ///   a v1.12.0 coordinator without a Raft control plane (no `x-trajectdb-topology-epoch` and no
 ///   `X-TrajectDB-Edge-Sync-Resolution` header) succeeds with 200 across both shard groups.
@@ -3212,4 +3212,347 @@ fn edge_sync_order_a_multiraft_level1_and_level2_boundary() {
     h21.stop();
     n2.stop();
     let _ = std::fs::remove_dir_all(&r2);
+}
+
+/// Edge-sync resource bounds against amplification within a 32 MiB request:
+/// - Multiple 256 MiB multi-part recipes reusing 2 × 4 MiB chunks are rejected with 413 once total
+///   recipe verification exceeds 512 MiB instead of hashing quadratically.
+/// - Many spans referencing a large inline `error_blob`, `attrs_blob`, or memory `content_blob`
+///   are rejected with 413 once total inline materialization exceeds 256 MiB on both a single node
+///   and a 2-shard coordinator (atomically, with zero spans or memories committed).
+/// - Many Merkle nodes referencing a multi-megabyte blob are rejected with 413 once total Merkle
+///   verification exceeds 256 MiB.
+#[test]
+fn edge_sync_rejects_recipe_and_inline_materialization_amplification_bombs() {
+    let single = TempDb::open("amp_guard_single");
+    let h_single = spawn_server(single.db.clone(), "127.0.0.1:0", 2).expect("spawn single");
+    let s0 = TempDb::open("amp_guard_s0");
+    let s1 = TempDb::open("amp_guard_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
+
+    // Build two compressible 4 MiB chunks (raw 4 MiB each, LZ4 ~16 KiB each).
+    let chunk_size = 4 * 1024 * 1024;
+    let raw_a = vec![b'A'; chunk_size];
+    let raw_b = vec![b'B'; chunk_size];
+    let hash_a = trajectdb::crypto::blake3::hash(&raw_a);
+    let hash_b = trajectdb::crypto::blake3::hash(&raw_b);
+    let hex_a = trajectdb::model::ids::Hash256(hash_a).to_hex();
+    let hex_b = trajectdb::model::ids::Hash256(hash_b).to_hex();
+    let comp_a = trajectdb::codec::lz4::compress(&raw_a);
+    let comp_b = trajectdb::codec::lz4::compress(&raw_b);
+    let b64_a = trajectdb::codec::base64::base64_encode(&comp_a);
+    let b64_b = trajectdb::codec::base64::base64_encode(&comp_b);
+    let chunk_a_json = format!(
+        r#"{{"hash":"{hex_a}","encoding":"lz4","lz4_b64":"{b64_a}","raw_len":{chunk_size}}}"#
+    );
+    let chunk_b_json = format!(
+        r#"{{"hash":"{hex_b}","encoding":"lz4","lz4_b64":"{b64_b}","raw_len":{chunk_size}}}"#
+    );
+
+    // (1) Multi-part recipe CPU amplification: 3 distinct 64-part recipes (3 × 256 MiB = 768 MiB)
+    //     over the same 2 × 4 MiB chunks -> rejected cleanly with 413 on node & coordinator.
+    let mut recipe_entries = Vec::new();
+    for mask in 1u8..=3u8 {
+        let mut hasher = trajectdb::crypto::blake3::Blake3Hasher::new();
+        let mut parts_json = Vec::with_capacity(64);
+        for bit in 0..64usize {
+            let use_b = bit < 8 && ((mask >> bit) & 1) == 1;
+            if use_b {
+                hasher.update(&raw_b);
+                parts_json.push(format!(r#""{hex_b}""#));
+            } else {
+                hasher.update(&raw_a);
+                parts_json.push(format!(r#""{hex_a}""#));
+            }
+        }
+        let rhex = trajectdb::model::ids::Hash256(hasher.finalize()).to_hex();
+        recipe_entries.push(format!(
+            r#"{{"hash":"{rhex}","chunk_hashes":[{}]}}"#,
+            parts_json.join(",")
+        ));
+    }
+    let recipe_bomb = format!(
+        r#"{{"mode":"push","chunks":[{chunk_a_json},{chunk_b_json}],"blobs":[{}],"spans":[],"memories":[]}}"#,
+        recipe_entries.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &recipe_bomb);
+        assert_eq!(st, 413, "multi-part recipe amplification bomb must 413 on {target}: {resp}");
+    }
+
+    // (2) Inline `error_blob` RAM amplification: 70 spans referencing a single 4 MiB blob
+    //     (280 MiB > 256 MiB) -> 413 atomically on node & coordinator.
+    let err_spans: Vec<String> = (0..70u64)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"c1000000000000000000000000000001","span_id":"{:016x}","name":"e{i}","kind":"llm","status":"error","start_ns":1765000000000000000,"error_blob":"{hex_a}"}}"#,
+                0xc100_0000_0000_0000u64 + i
+            )
+        })
+        .collect();
+    let err_bomb = format!(
+        r#"{{"mode":"push","chunks":[{chunk_a_json}],"spans":[{}],"memories":[]}}"#,
+        err_spans.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &err_bomb);
+        assert_eq!(st, 413, "error_blob amplification bomb must 413 on {target}: {resp}");
+    }
+
+    // (3) Inline `attrs_blob` RAM amplification: 70 spans referencing a single ~4 MiB JSON object
+    //     (280 MiB > 256 MiB) -> 413 atomically on node & coordinator.
+    let mut attrs_raw = Vec::with_capacity(chunk_size);
+    attrs_raw.extend_from_slice(br#"{"payload":""#);
+    attrs_raw.resize(chunk_size - 2, b'z');
+    attrs_raw.extend_from_slice(br#""}"#);
+    let attrs_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&attrs_raw)).to_hex();
+    let attrs_comp = trajectdb::codec::lz4::compress(&attrs_raw);
+    let attrs_b64 = trajectdb::codec::base64::base64_encode(&attrs_comp);
+    let attrs_chunk_json = format!(
+        r#"{{"hash":"{attrs_hex}","encoding":"lz4","lz4_b64":"{attrs_b64}","raw_len":{}}}"#,
+        attrs_raw.len()
+    );
+    let attrs_spans: Vec<String> = (0..70u64)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"c2000000000000000000000000000002","span_id":"{:016x}","name":"a{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"attrs_blob":"{attrs_hex}"}}"#,
+                0xc200_0000_0000_0000u64 + i
+            )
+        })
+        .collect();
+    let attrs_bomb = format!(
+        r#"{{"mode":"push","chunks":[{attrs_chunk_json}],"spans":[{}],"memories":[]}}"#,
+        attrs_spans.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &attrs_bomb);
+        assert_eq!(st, 413, "attrs_blob amplification bomb must 413 on {target}: {resp}");
+    }
+
+    // (4) Inline memory `content_blob` RAM amplification: 70 memories referencing a 4 MiB blob
+    //     (280 MiB > 256 MiB) -> 413 atomically on node & coordinator.
+    let mem_entries: Vec<String> = (0..70u64)
+        .map(|i| {
+            format!(
+                r#"{{"id":"mem_amp_{i}","user_id":"u1","content_blob":"{hex_a}","ingested_at_ms":1765000000000}}"#
+            )
+        })
+        .collect();
+    let mem_bomb = format!(
+        r#"{{"mode":"push","chunks":[{chunk_a_json}],"spans":[],"memories":[{}]}}"#,
+        mem_entries.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &mem_bomb);
+        assert_eq!(st, 413, "memory content_blob amplification bomb must 413 on {target}: {resp}");
+    }
+
+    // (5) Merkle node verification amplification: 70 Merkle nodes referencing a 4 MiB blob
+    //     (280 MiB > 256 MiB) -> 413 atomically on node & coordinator.
+    let mut node_bomb_entries = Vec::with_capacity(70);
+    for i in 0..70usize {
+        let role = format!("r{i}");
+        let nh = make_merkle_node_hash(None, &role, &raw_a);
+        let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+        node_bomb_entries.push(format!(
+            r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{hex_a}"}}"#
+        ));
+    }
+    let merkle_bomb = format!(
+        r#"{{"mode":"push","chunks":[{chunk_a_json}],"merkle_nodes":[{}],"spans":[],"memories":[]}}"#,
+        node_bomb_entries.join(",")
+    );
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &merkle_bomb);
+        assert_eq!(st, 413, "merkle_nodes amplification bomb must 413 on {target}: {resp}");
+    }
+
+    // Verify atomic rejection: zero spans committed on single node or coordinator shards.
+    assert_eq!(
+        single.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+    assert_eq!(
+        s1.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+    h_single.stop();
+}
+
+/// High-count `merkle_nodes` page (> 40,000 nodes, within the 100,000-item SDK page bound):
+/// pushes 45,000 unique Merkle nodes in a single request and verifies HTTP 200 and full span
+/// hydration on a single node, a 2-shard coordinator, and a 2-shard level-2 Multi-Raft coordinator.
+#[test]
+fn edge_sync_accepts_high_count_45k_merkle_nodes_page() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::apply_level::{
+        APPLY_LEVEL_STATE_FILE, LEVEL_EDGE_SYNC_BLOB_RESOLUTION, encode_apply_level_state,
+    };
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardRaftConfig,
+        ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let single = TempDb::open("high_nodes_single");
+    let h_single = spawn_server(single.db.clone(), "127.0.0.1:0", 2).expect("spawn single");
+    let s0 = TempDb::open("high_nodes_s0");
+    let s1 = TempDb::open("high_nodes_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
+
+    // 45,000 unique Merkle nodes reusing one small content chunk (450 chains × 100 turns, ~10 MiB JSON).
+    let raw = b"shared-turn-content";
+    let ch_hex = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(raw)).to_hex();
+    let ch_b64 = trajectdb::codec::base64::base64_encode(raw);
+    let mut node_entries = Vec::with_capacity(45_000);
+    let mut last_tip_hex = String::new();
+    for chain_idx in 0..450usize {
+        let role = format!("c{chain_idx}");
+        let mut prev: Option<[u8; 32]> = None;
+        for _ in 0..100usize {
+            let nh = make_merkle_node_hash(prev, &role, raw);
+            let nhex = trajectdb::model::ids::Hash256(nh).to_hex();
+            let pjson = prev
+                .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+                .unwrap_or_default();
+            node_entries.push(format!(
+                r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{ch_hex}"{pjson}}}"#
+            ));
+            prev = Some(nh);
+        }
+        if chain_idx == 449 {
+            last_tip_hex = trajectdb::model::ids::Hash256(prev.unwrap()).to_hex();
+        }
+    }
+    let page_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{ch_hex}","data_b64":"{ch_b64}"}}],"merkle_nodes":[{}],"spans":[],"memories":[]}}"#,
+        node_entries.join(",")
+    );
+    let tid_hex = "d5000000000000000000000000045000";
+    let follow_up_span = format!(
+        r#"{{"mode":"push","chunks":[],"spans":[{{"trace_id":"{tid_hex}","span_id":"d500000000045000","name":"tip45k","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{last_tip_hex}","output_text":"ok"}}],"memories":[]}}"#
+    );
+
+    for target in [&h_single.addr, &coord.addr] {
+        let (st, resp) = http_post_json(target, "/api/v1/edge/sync", &page_body);
+        assert_eq!(st, 200, "45,000 merkle_nodes page must 200 on {target}: {resp}");
+        let (st2, resp2) = http_post_json(target, "/api/v1/edge/sync", &follow_up_span);
+        assert_eq!(st2, 200, "follow-up span referencing 45k-node tip must 200 on {target}: {resp2}");
+    }
+    let tid = TraceId::parse_flexible(tid_hex).unwrap();
+    let got_single = single.db.get_trace_spans_hydrated(&tid).unwrap();
+    assert_eq!(got_single.len(), 1);
+    assert_eq!(got_single[0].input_messages.len(), 100);
+    let mut got_coord = s0.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    if got_coord.is_empty() {
+        got_coord = s1.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    }
+    assert_eq!(got_coord.len(), 1);
+    assert_eq!(got_coord[0].input_messages.len(), 100);
+
+    // Also verify a 2-shard level-2 Multi-Raft coordinator splits the 45,000-node page cleanly.
+    let mr_root = make_temp_dir("high_nodes_mr");
+    let raft_dir = mr_root.join("mr");
+    for sid in [0u32, 1u32] {
+        let pdir = raft_dir.join("multi_raft").join(format!("shard_{sid}"));
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+        )
+        .unwrap();
+    }
+    let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", raft_dir.clone());
+    ncfg.heartbeat_ms = 25;
+    ncfg.election_timeout_ms = 140;
+    let mr_node = MultiRaftClusterNode::spawn(ncfg).expect("spawn mr node");
+    let mr_db0 = Arc::new(TrajectDb::open(DbConfig::new(mr_root.join("db0"))).unwrap());
+    let mr_db1 = Arc::new(TrajectDb::open(DbConfig::new(mr_root.join("db1"))).unwrap());
+    let mr_h0 = spawn_server((*mr_db0).clone(), "127.0.0.1:0", 2).unwrap();
+    let mr_h1 = spawn_server((*mr_db1).clone(), "127.0.0.1:0", 2).unwrap();
+    for (sid, db) in [(0u32, mr_db0.clone()), (1u32, mr_db1.clone())] {
+        let mut scfg = ShardRaftConfig::new(
+            sid,
+            1,
+            mr_node.addr().to_string(),
+            HashMap::new(),
+            raft_dir.clone(),
+            db,
+        );
+        scfg.heartbeat_ms = 25;
+        scfg.election_timeout_ms = 140;
+        scfg.apply_level_max_override = Some(LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+        mr_node.manager().open_and_add_shard(scfg).unwrap();
+    }
+    for sid in [0u32, 1u32] {
+        wait_until(Duration::from_secs(10), "mr shard leader", || {
+            mr_node
+                .shard_status(sid)
+                .is_ok_and(|s| s.role == RaftRole::Leader && s.apply_level == LEVEL_EDGE_SYNC_BLOB_RESOLUTION)
+        });
+    }
+    let mut mr_ring = ConsistentHashRing::new(128);
+    mr_ring.add_shard(0, vec![format!("http://{}", mr_h0.addr)]);
+    mr_ring.add_shard(1, vec![format!("http://{}", mr_h1.addr)]);
+    let mut mr_topo = HashMap::new();
+    mr_topo.insert(
+        0,
+        vec![ShardReplicaEndpoint {
+            node_id: 1,
+            shard_id: 0,
+            raft_addr: mr_node.addr().to_string(),
+            http_addr: format!("http://{}", mr_h0.addr),
+        }],
+    );
+    mr_topo.insert(
+        1,
+        vec![ShardReplicaEndpoint {
+            node_id: 1,
+            shard_id: 1,
+            raft_addr: mr_node.addr().to_string(),
+            http_addr: format!("http://{}", mr_h1.addr),
+        }],
+    );
+    let mr_router = Arc::new(ShardLeaderRouter::with_replicas(mr_topo, None, "localhost"));
+    let mr_coord = spawn_coordinator_with_config(
+        mr_ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(mr_router),
+    )
+    .expect("spawn mr coord");
+    let (st_mr, resp_mr) = http_post_json(&mr_coord.addr, "/api/v1/edge/sync", &page_body);
+    assert_eq!(st_mr, 200, "45,000 merkle_nodes page must 200 on Multi-Raft coordinator: {resp_mr}");
+    let (st_mr2, resp_mr2) = http_post_json(&mr_coord.addr, "/api/v1/edge/sync", &follow_up_span);
+    assert_eq!(st_mr2, 200, "follow-up span must 200 on Multi-Raft coordinator: {resp_mr2}");
+
+    mr_coord.stop();
+    mr_h0.stop();
+    mr_h1.stop();
+    mr_node.stop();
+    let _ = std::fs::remove_dir_all(&mr_root);
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+    h_single.stop();
 }
