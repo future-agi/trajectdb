@@ -8535,16 +8535,12 @@ const MAX_EXPANDED_SQL_BYTES: usize = 16 * 1024 * 1024;
 fn push_ch_http_sql_bounded(
     out: &mut String,
     piece: &str,
-    max_out_bytes: usize,
+    max_out_bytes: Option<usize>,
 ) -> std::result::Result<(), String> {
-    if out
-        .len()
-        .checked_add(piece.len())
-        .is_none_or(|n| n > max_out_bytes)
+    if let Some(limit) = max_out_bytes
+        && out.len().checked_add(piece.len()).is_none_or(|n| n > limit)
     {
-        return Err(format!(
-            "expanded SQL query exceeds {max_out_bytes} byte limit"
-        ));
+        return Err(format!("expanded SQL query exceeds {limit} byte limit"));
     }
     out.push_str(piece);
     Ok(())
@@ -8558,22 +8554,32 @@ pub(crate) fn substitute_clickhouse_params(
     sql: &str,
     params: &BTreeMap<String, String>,
 ) -> std::result::Result<String, String> {
+    substitute_clickhouse_params_with_max_bytes(sql, params, Some(MAX_EXPANDED_SQL_BYTES))
+}
+
+/// Variant of [`substitute_clickhouse_params`] with an explicit optional byte ceiling
+/// (`Some(MAX_EXPANDED_SQL_BYTES)` for single-node HTTP and replicated apply; `None` for the
+/// coordinator front door, preserving unbounded coordinator SQL/parameter sizing).
+pub(crate) fn substitute_clickhouse_params_with_max_bytes(
+    sql: &str,
+    params: &BTreeMap<String, String>,
+    max_out_bytes: Option<usize>,
+) -> std::result::Result<String, String> {
+    if let Some(limit) = max_out_bytes
+        && sql.len() > limit
+    {
+        return Err(format!("SQL query exceeds {limit} byte limit"));
+    }
     let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
         crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
     );
-    if legacy_param_binding && sql.len() > MAX_EXPANDED_SQL_BYTES {
-        return Err(format!(
-            "SQL query exceeds {MAX_EXPANDED_SQL_BYTES} byte limit"
-        ));
-    }
-    let max_out_bytes = if legacy_param_binding {
-        MAX_EXPANDED_SQL_BYTES
-    } else {
-        sql.len().saturating_add(MAX_EXPANDED_SQL_BYTES)
-    };
     let bytes = sql.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len.saturating_add(64).min(max_out_bytes));
+    let cap = match max_out_bytes {
+        Some(limit) => len.saturating_add(64).min(limit),
+        None => len.saturating_add(64),
+    };
+    let mut out = String::with_capacity(cap);
     let mut i = 0usize;
 
     while i < len {
@@ -28877,51 +28883,54 @@ mod route_fence_http_tests {
     fn substitute_clickhouse_params_allows_large_statements_and_caps_expansion() {
         let pad = "x".repeat(MAX_EXPANDED_SQL_BYTES + 1024);
 
-        // 1. > 16 MiB statement containing `{` and `%(` inside string literals with no params.
+        // 1. Coordinator (`max_out_bytes = None`): accepts > 16 MiB statement containing `{` and
+        //    `%(` inside string literals with no params, AND > 16 MiB statement with `param_*`.
         let large_literal_sql = format!(
             "INSERT INTO t VALUES ('{{not_a_param}} %(also_literal)s {pad}')"
         );
         let empty = BTreeMap::new();
-        let out_lit = substitute_clickhouse_params(&large_literal_sql, &empty)
-            .expect("large statement with literal braces must not be rejected");
+        let out_lit = substitute_clickhouse_params_with_max_bytes(&large_literal_sql, &empty, None)
+            .expect("coordinator unbounded binder must accept >16 MiB literal statement");
         assert_eq!(out_lit, large_literal_sql);
 
-        // 2. > 16 MiB statement with a real parameter placeholder succeeds.
-        let large_param_sql = format!(
-            "INSERT INTO t VALUES ('{pad}', {{v:String}})"
-        );
+        let large_param_sql = format!("INSERT INTO t VALUES ('{pad}', {{v:String}})");
         let mut params = BTreeMap::new();
         params.insert("v".into(), r"it\'s".into());
-        let out_param = substitute_clickhouse_params(&large_param_sql, &params)
-            .expect("large statement with param must succeed");
+        let out_param =
+            substitute_clickhouse_params_with_max_bytes(&large_param_sql, &params, None)
+                .expect("coordinator unbounded binder must accept >16 MiB statement with param");
         assert!(out_param.ends_with(", 'it''s')"));
 
-        // 3. Level-1 replicated apply preserves the legacy 16 MiB cap; level 2 lifts it.
-        {
-            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
-            let err = substitute_clickhouse_params(&large_literal_sql, &empty).unwrap_err();
-            assert!(err.contains("byte limit"), "unexpected lvl1 err: {err}");
-        }
-        {
-            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
-            assert!(substitute_clickhouse_params(&large_literal_sql, &empty).is_ok());
-        }
-
-        // 4. Parameter expansion amplification > +16 MiB is still rejected.
-        let mut bomb_sql = String::from("SELECT concat(");
+        // 2. Coordinator (`max_out_bytes = None`): also accepts > 16 MiB expanded parameter output.
+        let mut expanded_sql = String::from("SELECT concat(");
         for i in 0..300 {
             if i > 0 {
-                bomb_sql.push(',');
+                expanded_sql.push(',');
             }
-            bomb_sql.push_str("{p:String}");
+            expanded_sql.push_str("{p:String}");
         }
-        bomb_sql.push(')');
-        let mut bomb_params = BTreeMap::new();
-        bomb_params.insert("p".into(), "a".repeat(64 * 1024)); // 300 * 64 KiB > 18 MiB > +16 MiB
-        let bomb_err = substitute_clickhouse_params(&bomb_sql, &bomb_params).unwrap_err();
+        expanded_sql.push(')');
+        let mut expanded_params = BTreeMap::new();
+        expanded_params.insert("p".into(), "a".repeat(64 * 1024)); // 300 * 64 KiB > 18 MiB
+        let out_big = substitute_clickhouse_params_with_max_bytes(
+            &expanded_sql,
+            &expanded_params,
+            None,
+        )
+        .expect("coordinator unbounded binder must accept >16 MiB expanded param output");
+        assert!(out_big.len() > MAX_EXPANDED_SQL_BYTES);
+
+        // 3. Standalone (`substitute_clickhouse_params` -> `Some(MAX_EXPANDED_SQL_BYTES)`): keeps
+        //    exact 16 MiB cap on both input SQL and expanded output.
+        let in_err = substitute_clickhouse_params(&large_literal_sql, &empty).unwrap_err();
         assert!(
-            bomb_err.contains("expanded SQL query exceeds"),
-            "expansion bomb must be rejected, got: {bomb_err}"
+            in_err.contains("SQL query exceeds"),
+            "standalone must enforce 16 MiB input cap, got: {in_err}"
+        );
+        let exp_err = substitute_clickhouse_params(&expanded_sql, &expanded_params).unwrap_err();
+        assert!(
+            exp_err.contains("expanded SQL query exceeds"),
+            "standalone must enforce 16 MiB expanded output cap, got: {exp_err}"
         );
     }
 }

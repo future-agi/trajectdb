@@ -38996,7 +38996,7 @@ fn substitute_clickhouse_params(
     sql: &str,
     params: &BTreeMap<String, String>,
 ) -> std::result::Result<String, String> {
-    crate::server::routes::substitute_clickhouse_params(sql, params)
+    crate::server::routes::substitute_clickhouse_params_with_max_bytes(sql, params, None)
 }
 
 fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {
