@@ -70,6 +70,13 @@ const COALESCE_FULL_SEGMENT_THRESHOLD_BYTES: u64 = 512 * 1024;
 const MAX_INLINE_TRACE_BLOOM_ITEMS: usize = 1_600;
 /// Maximum input segments merged in a single `compact_segments()` call to bound peak RAM.
 const MAX_COMPACT_INPUT_SEGMENTS: usize = 256;
+/// Target maximum live rows per compacted stateless `.tseg` output segment.
+const STATELESS_COMPACT_TARGET_ROWS: usize = 262_144;
+/// Target maximum byte size per compacted stateless `.tseg` output segment (128 MiB).
+const STATELESS_COMPACT_TARGET_BYTES: u64 = 128 * 1024 * 1024;
+/// Conservative upper bound on row groups per compacted stateless `.tseg` output segment, kept
+/// well below `MAX_TSEG_FOOTER_SECTIONS` (8,192) so every compacted segment opens cleanly.
+const STATELESS_COMPACT_MAX_ROW_GROUPS: usize = 4_096;
 
 /// Write durability mode for stateless S3-direct ingest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -430,6 +437,92 @@ fn dedup_lww_spans(ranked_spans: Vec<(usize, Span)>, retain_tombstones: bool) ->
         }
     }
     (out, tombstones_retained)
+}
+
+/// Conservative, allocation-free estimate of a span's serialized row-group payload bytes.
+fn estimate_span_row_bytes(sp: &Span) -> usize {
+    let mut bytes = 256usize
+        .saturating_add(sp.name.len())
+        .saturating_add(sp.status_message.len())
+        .saturating_add(sp.model.len())
+        .saturating_add(sp.output_text.len())
+        .saturating_add(sp.tool_name.len())
+        .saturating_add(sp.tool_args.len())
+        .saturating_add(sp.tool_result.len())
+        .saturating_add(sp.session_id.len())
+        .saturating_add(sp.user_id.len());
+    for m in &sp.input_messages {
+        bytes = bytes
+            .saturating_add(16)
+            .saturating_add(m.role.len())
+            .saturating_add(m.content.len());
+    }
+    for (k, v) in &sp.attributes {
+        bytes = bytes.saturating_add(16).saturating_add(k.len());
+        if let crate::codec::json::JsonValue::String(s) = v {
+            bytes = bytes.saturating_add(s.len());
+        } else {
+            bytes = bytes.saturating_add(64);
+        }
+    }
+    bytes
+}
+
+/// Split `spans` into contiguous slices where every emitted `.tseg` stays within
+/// `STATELESS_COMPACT_TARGET_ROWS`, `STATELESS_COMPACT_TARGET_BYTES`, and
+/// `STATELESS_COMPACT_MAX_ROW_GROUPS` (guaranteed below `MAX_TSEG_FOOTER_SECTIONS`).
+fn split_spans_into_bounded_chunks(spans: &[Span]) -> Vec<&[Span]> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks: Vec<&[Span]> = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_rows = 0usize;
+    let mut chunk_bytes = 0u64;
+    let mut chunk_rgs = 0usize;
+    let mut rg_rows = 0usize;
+    let mut rg_bytes = 0usize;
+
+    for (idx, sp) in spans.iter().enumerate() {
+        let sp_bytes = estimate_span_row_bytes(sp).saturating_add(8);
+        let starts_new_rg = rg_rows == 0
+            || rg_rows >= crate::storage::columnar_seg::ROW_GROUP_ROWS
+            || rg_bytes.saturating_add(sp_bytes)
+                > crate::storage::columnar_seg::ROW_GROUP_MAX_RAW_BYTES;
+        let next_rgs = if starts_new_rg {
+            chunk_rgs.saturating_add(1)
+        } else {
+            chunk_rgs
+        };
+        if chunk_rows > 0
+            && (chunk_rows >= STATELESS_COMPACT_TARGET_ROWS
+                || next_rgs > STATELESS_COMPACT_MAX_ROW_GROUPS
+                || chunk_bytes.saturating_add(sp_bytes as u64) > STATELESS_COMPACT_TARGET_BYTES)
+        {
+            chunks.push(&spans[chunk_start..idx]);
+            chunk_start = idx;
+            chunk_rows = 0;
+            chunk_bytes = 0;
+            chunk_rgs = 1;
+            rg_rows = 1;
+            rg_bytes = sp_bytes;
+        } else {
+            if starts_new_rg {
+                chunk_rgs = next_rgs;
+                rg_rows = 1;
+                rg_bytes = sp_bytes;
+            } else {
+                rg_rows += 1;
+                rg_bytes = rg_bytes.saturating_add(sp_bytes);
+            }
+        }
+        chunk_rows += 1;
+        chunk_bytes = chunk_bytes.saturating_add(sp_bytes as u64);
+    }
+    if chunk_start < spans.len() {
+        chunks.push(&spans[chunk_start..]);
+    }
+    chunks
 }
 
 /// Build a compact (~<= 2 KiB) inline Split-Block TraceId Bloom filter serialized as base64 for
@@ -2767,6 +2860,15 @@ impl StatelessIngestorCore {
         let tidx_path = seg_path.with_extension("tidx");
         let file_size_bytes = seg.file_size_bytes;
 
+        // Release writer handle and verify the encoded `.tseg` footer parses cleanly before
+        // uploading to object storage or committing a manifest CAS.
+        drop(seg);
+        let verified = ColumnarSegment::open_with_keyring(
+            &seg_path,
+            self.key_ring.as_deref().cloned(),
+        )?;
+        drop(verified);
+
         let tseg_bytes = fs::read(&seg_path)?;
         let tidx_bytes = if tidx_path.exists() {
             Some(fs::read(&tidx_path)?)
@@ -2774,8 +2876,7 @@ impl StatelessIngestorCore {
             None
         };
 
-        // Release handle and unlink scratch files immediately before S3 upload!
-        drop(seg);
+        // Unlink scratch files immediately before S3 upload!
         let _ = fs::remove_file(&seg_path);
         if tidx_path.exists() {
             let _ = fs::remove_file(&tidx_path);
@@ -2885,7 +2986,7 @@ impl StatelessIngestorCore {
         upload_started: Option<Instant>,
     ) -> Result<(u64, u32)> {
         self.commit_manifest_change_cas(
-            Some(new_seg),
+            std::slice::from_ref(new_seg),
             &[],
             false,
             None,
@@ -2974,85 +3075,85 @@ impl StatelessIngestorCore {
         None
     }
 
-    /// Roll back a commit of `seg` that failed its post-commit check. `queued` is true when the
+    /// Roll back a commit of `bad_segs` that failed its post-commit check. `queued` is true when the
     /// commit queued `retired_inputs` in the queued manifest format: they are then protected by
-    /// the queue, so they are restored even while `seg` is still present, and `seg` is queued.
+    /// the queue, so they are restored even while `bad_segs` are still present, and `bad_segs` are
+    /// queued.
     fn attempt_safe_rollback(
         &self,
-        seg: &StatelessManifestSegment,
+        bad_segs: &[StatelessManifestSegment],
         retired_inputs: &[StatelessManifestSegment],
         reason: &str,
         context_label: &str,
         queued: bool,
     ) -> DbError {
+        let label_key = bad_segs
+            .first()
+            .map(|s| s.object_key.as_str())
+            .unwrap_or("<empty>");
         if !retired_inputs.is_empty() {
-            // Legacy format: for a committed compaction whose output object still exists in
-            // object storage, leaving the GC-protected output in place is strictly safer than
+            // Legacy format: for a committed compaction whose output objects still exist in
+            // object storage, leaving the GC-protected outputs in place is strictly safer than
             // racing to restore unreferenced retired inputs that another pod's GC could reclaim
             // mid-CAS.
-            if !queued && self.missing_segment_object(std::slice::from_ref(seg)).is_none() {
+            if !queued && self.missing_segment_object(bad_segs).is_none() {
                 eprintln!(
-                    "[trajectdb] WARN: {context_label} skipped compaction rollback for '{}' ({reason}): committed compaction output is still present in object store",
-                    seg.object_key
+                    "[trajectdb] WARN: {context_label} skipped compaction rollback for '{label_key}' ({reason}): committed compaction output is still present in object store",
                 );
                 return DbError::Storage(format!(
-                    "{reason}; skipped compensating rollback because committed compaction output '{}' is still present in object store; no ACK returned",
-                    seg.object_key
+                    "{reason}; skipped compensating rollback because committed compaction output '{label_key}' is still present in object store; no ACK returned",
                 ));
             }
             if let Some(missing) = self.missing_segment_object(retired_inputs) {
                 eprintln!(
-                    "[trajectdb] ERROR: {context_label} skipped compaction rollback for '{}' ({reason}): retired input '{missing}' is no longer present",
-                    seg.object_key
+                    "[trajectdb] ERROR: {context_label} skipped compaction rollback for '{label_key}' ({reason}): retired input '{missing}' is no longer present",
                 );
                 return DbError::Storage(format!(
                     "{reason}; skipped compensating rollback because retired input '{missing}' is no longer present in object store; no ACK returned"
                 ));
             }
         }
-        let rb_err = match self.rollback_committed_manifest_change(seg, retired_inputs, queued) {
+        let rb_err = match self.rollback_committed_manifest_change(bad_segs, retired_inputs, queued) {
             Ok(Some((rb_ver, _))) => {
                 return DbError::Storage(format!(
                     "{reason}; rolled back {context_label} with compensating Full snapshot v{rb_ver} without ACK"
                 ));
             }
             // Queued format only: orphan GC removed an input from the queue, which it does only
-            // after checking that `seg` is listed and present, so the compaction stays committed.
-            // This is the safe outcome, not a failed rollback.
+            // after checking that the output is listed and present, so the compaction stays
+            // committed. This is the safe outcome, not a failed rollback.
             Ok(None) if queued => {
                 return DbError::Storage(format!(
-                    "{reason}; compaction kept ({context_label}): its retired inputs left the retired-segment queue after orphan GC verified that the output '{}' is listed and present; no ACK returned",
-                    seg.object_key
+                    "{reason}; compaction kept ({context_label}): its retired inputs left the retired-segment queue after orphan GC verified that the output '{label_key}' is listed and present; no ACK returned",
                 ));
             }
             Ok(None) => DbError::Storage(format!(
-                "compensating rollback of segment '{}' aborted unexpectedly",
-                seg.object_key
+                "compensating rollback of segment '{label_key}' aborted unexpectedly",
             )),
             Err(rb_err) => rb_err,
         };
         eprintln!(
-            "[trajectdb] ERROR: {context_label} rollback failed for '{}' ({reason}): {rb_err}",
-            seg.object_key
+            "[trajectdb] ERROR: {context_label} rollback failed for '{label_key}' ({reason}): {rb_err}",
         );
         DbError::Storage(format!(
             "{reason}; CRITICAL: compensating rollback ({context_label}) ALSO failed ({rb_err}); no ACK returned"
         ))
     }
 
-    /// Commit the compensating Full snapshot that retires `bad_seg` and restores `restore_segs`.
+    /// Commit the compensating Full snapshot that retires `bad_segs` and restores `restore_segs`.
     /// Returns `None`, writing nothing, when the prefix is in the queued format (`queued`) and
     /// orphan GC has already removed one of `restore_segs` from the retired-segment queue: the
     /// compaction that retired them then stays committed.
     fn rollback_committed_manifest_change(
         &self,
-        bad_seg: &StatelessManifestSegment,
+        bad_segs: &[StatelessManifestSegment],
         restore_segs: &[StatelessManifestSegment],
         queued: bool,
     ) -> Result<Option<(u64, u32)>> {
+        let bad_ids: Vec<u64> = bad_segs.iter().map(|s| s.segment_id).collect();
         self.commit_manifest_change_cas_inner(
-            None,
-            &[bad_seg.segment_id],
+            &[],
+            &bad_ids,
             &[],
             restore_segs,
             true,
@@ -3069,7 +3170,7 @@ impl StatelessIngestorCore {
 
     fn commit_manifest_change_cas(
         &self,
-        new_seg: Option<&StatelessManifestSegment>,
+        new_segs: &[StatelessManifestSegment],
         retired_inputs: &[StatelessManifestSegment],
         force_full: bool,
         required_base_version: Option<u64>,
@@ -3078,7 +3179,7 @@ impl StatelessIngestorCore {
     ) -> Result<Option<(u64, u32)>> {
         let retired_ids: Vec<u64> = retired_inputs.iter().map(|s| s.segment_id).collect();
         self.commit_manifest_change_cas_inner(
-            new_seg,
+            new_segs,
             &retired_ids,
             retired_inputs,
             &[],
@@ -3093,7 +3194,7 @@ impl StatelessIngestorCore {
     #[allow(clippy::too_many_arguments)]
     fn commit_manifest_change_cas_inner(
         &self,
-        new_seg: Option<&StatelessManifestSegment>,
+        new_segs: &[StatelessManifestSegment],
         retired_ids: &[u64],
         retired_inputs_for_already_present: &[StatelessManifestSegment],
         restore_segs: &[StatelessManifestSegment],
@@ -3154,36 +3255,45 @@ impl StatelessIngestorCore {
             let queued_format = base_queued || retire_mode == RetireMode::Finalize;
             let queue_retired = queued_format && retire_mode == RetireMode::Queue;
 
-            // Check whether a prior ambiguous attempt already landed `seg` BEFORE running the
-            // pre-CAS deadline abort so retries past the deadline always roll back cleanly (`TRA-20`).
-            if let Some(seg) = new_seg
-                && base_state
-                    .manifest
-                    .segments
-                    .iter()
-                    .any(|s| s.object_key == seg.object_key)
+            // Check whether a prior ambiguous attempt already landed `new_segs` BEFORE running the
+            // pre-CAS deadline abort so retries past the deadline always roll back cleanly.
+            if !new_segs.is_empty()
+                && new_segs.iter().all(|seg| {
+                    base_state
+                        .manifest
+                        .segments
+                        .iter()
+                        .any(|s| s.object_key == seg.object_key)
+                })
             {
-                // The manifest that lists `seg` was written no earlier than the commit that
-                // added it, so its store-time age is at least that commit's.
                 let listing_key =
                     stateless_manifest_key(&self.config.prefix, base_state.manifest.version);
-                let live_check = match self.verify_segment_live_within_deadline(
-                    seg,
-                    cas_started,
-                    Some(listing_key.as_str()),
-                ) {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(reason)) => Err(reason),
-                    Err(head_err) => Err(format!(
-                        "post-commit HEAD/existence check failed for '{}': {head_err}",
-                        seg.object_key
-                    )),
-                };
+                let mut live_check = Ok(());
+                for seg in new_segs {
+                    match self.verify_segment_live_within_deadline(
+                        seg,
+                        cas_started,
+                        Some(listing_key.as_str()),
+                    ) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(reason)) => {
+                            live_check = Err(reason);
+                            break;
+                        }
+                        Err(head_err) => {
+                            live_check = Err(format!(
+                                "post-commit HEAD/existence check failed for '{}': {head_err}",
+                                seg.object_key
+                            ));
+                            break;
+                        }
+                    }
+                }
                 if let Err(reason) = live_check {
                     self.last_manifest_version
                         .fetch_max(base_state.manifest.version, Ordering::AcqRel);
                     return Err(self.attempt_safe_rollback(
-                        seg,
+                        new_segs,
                         retired_inputs_for_already_present,
                         &reason,
                         &format!("already-present manifest v{}", base_state.manifest.version),
@@ -3199,14 +3309,16 @@ impl StatelessIngestorCore {
                 return Ok(Some((base_state.manifest.version, conflicts)));
             }
 
-            // Pre-CAS guard (`TRA-20`): abort BEFORE writing a manifest if the uploaded object was
+            // Pre-CAS guard: abort BEFORE writing a manifest if any uploaded object was
             // already reclaimed or has reached the commit deadline (`<= 30s`).
-            if let Some(seg) = new_seg
-                && let Err(reason) = self.verify_segment_live_within_deadline(seg, cas_started, None)?
-            {
-                return Err(DbError::Storage(format!(
-                    "{reason}; aborting CAS without ACK"
-                )));
+            for seg in new_segs {
+                if let Err(reason) =
+                    self.verify_segment_live_within_deadline(seg, cas_started, None)?
+                {
+                    return Err(DbError::Storage(format!(
+                        "{reason}; aborting CAS without ACK"
+                    )));
+                }
             }
 
             // Full compaction that dropped tombstones MUST abort if ANY new manifest version
@@ -3277,8 +3389,8 @@ impl StatelessIngestorCore {
                 .iter()
                 .position(|s| retired_set.contains(&s.segment_id))
                 .unwrap_or(merged_segments.len());
-            if let Some(seg) = new_seg {
-                merged_segments.insert(position, seg.clone());
+            for (idx, seg) in new_segs.iter().enumerate() {
+                merged_segments.insert(position + idx, seg.clone());
             }
             if is_rollback && !retired_segments_for_rollback.is_empty() {
                 let mut pos = position;
@@ -3300,7 +3412,7 @@ impl StatelessIngestorCore {
             } else {
                 ManifestFormat::Delta {
                     base_version: base_full_version,
-                    added_segments: new_seg.cloned().into_iter().collect(),
+                    added_segments: new_segs.to_vec(),
                     retired_segment_ids: actually_retired,
                 }
             };
@@ -3341,7 +3453,7 @@ impl StatelessIngestorCore {
                     let replaced_by = if is_rollback {
                         None
                     } else {
-                        new_seg.map(|s| s.object_key.clone())
+                        new_segs.first().map(|s| s.object_key.clone())
                     };
                     for seg in &retired_segments_for_rollback {
                         entries.push(RetiredSegmentEntry {
@@ -3450,19 +3562,28 @@ impl StatelessIngestorCore {
                 // the post-commit HEAD/existence check itself errored, publish a compensating Full
                 // snapshot retiring `seg.segment_id` AND restoring any retired compaction inputs,
                 // check its result (never silently discard with `let _ =`), and return `Err`.
-                if let Some(seg) = new_seg {
-                    let post_check = match self.verify_segment_live_within_deadline(
-                        seg,
-                        cas_started,
-                        Some(target_key.as_str()),
-                    ) {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(reason)) => Err(reason),
-                        Err(head_err) => Err(format!(
-                            "post-commit HEAD/existence check failed for '{}': {head_err}",
-                            seg.object_key
-                        )),
-                    };
+                if !new_segs.is_empty() {
+                    let mut post_check = Ok(());
+                    for seg in new_segs {
+                        match self.verify_segment_live_within_deadline(
+                            seg,
+                            cas_started,
+                            Some(target_key.as_str()),
+                        ) {
+                            Ok(Ok(())) => {}
+                            Ok(Err(reason)) => {
+                                post_check = Err(reason);
+                                break;
+                            }
+                            Err(head_err) => {
+                                post_check = Err(format!(
+                                    "post-commit HEAD/existence check failed for '{}': {head_err}",
+                                    seg.object_key
+                                ));
+                                break;
+                            }
+                        }
+                    }
                     if let Err(reason) = post_check {
                         let current_key = stateless_current_key(&self.config.prefix);
                         let _ = self
@@ -3471,7 +3592,7 @@ impl StatelessIngestorCore {
                         self.last_manifest_version
                             .fetch_max(next_version, Ordering::AcqRel);
                         return Err(self.attempt_safe_rollback(
-                            seg,
+                            new_segs,
                             &retired_segments_for_rollback,
                             &reason,
                             &format!("manifest v{next_version}"),
@@ -3521,12 +3642,13 @@ impl StatelessIngestorCore {
             if let Some((entry, queue)) = winner {
                 let mut next = base_state;
                 apply_manifest_entry(&mut next, entry, queue);
-                if let Some(seg) = new_seg
-                    && next
-                        .manifest
-                        .segments
-                        .iter()
-                        .any(|s| s.object_key == seg.object_key)
+                if !new_segs.is_empty()
+                    && new_segs.iter().any(|seg| {
+                        next.manifest
+                            .segments
+                            .iter()
+                            .any(|s| s.object_key == seg.object_key)
+                    })
                 {
                     confirmed_losses_only = false;
                 }
@@ -3543,12 +3665,14 @@ impl StatelessIngestorCore {
             }
         }
 
-        if confirmed_losses_only && let Some(seg) = new_seg {
+        if confirmed_losses_only {
             // Every conditional create was refused, and every read-back
             // identified another writer. Failed deletes remain eligible for GC.
-            let _ = self.store.delete(&seg.object_key);
-            if let Some(key) = &seg.tidx_object_key {
-                let _ = self.store.delete(key);
+            for seg in new_segs {
+                let _ = self.store.delete(&seg.object_key);
+                if let Some(key) = &seg.tidx_object_key {
+                    let _ = self.store.delete(key);
+                }
             }
         }
         Err(DbError::Storage(format!(
@@ -4217,11 +4341,14 @@ impl StatelessS3Ingestor {
         Ok(Some(receipt))
     }
 
-    /// Merge old micro-segments into a single compacted `.tseg` + `.tidx` (applying cross-segment
-    /// `SpanLwwKey` deduplication and tombstone suppression/retention), committing atomically via
-    /// optimistic CAS (`ManifestFormat::Full` checkpoint retiring the merged input segment IDs).
+    /// Merge eligible micro-segments into one or more size-bounded `.tseg` + `.tidx` outputs
+    /// (applying cross-segment `SpanLwwKey` deduplication and tombstone suppression/retention),
+    /// committing atomically via optimistic CAS (`ManifestFormat::Full` checkpoint retiring the
+    /// merged input segment IDs).
     ///
-    /// Returns `Ok(None)` if fewer than `min_segments.max(2)` segments are currently active.
+    /// Segments already at the target row or byte cap are skipped so compacted outputs never grow
+    /// unboundedly past the `.tseg` footer section limit. Returns `Ok(None)` if no eligible
+    /// contiguous run of at least `min_segments.max(2)` segments can make compaction progress.
     pub fn compact_segments(&self, min_segments: usize) -> Result<Option<StatelessCompactStats>> {
         ensure_stateless_not_rollback_pinned(self.core.store.as_ref(), &self.core.config.prefix)?;
         let threshold = min_segments.max(2);
@@ -4242,61 +4369,120 @@ impl StatelessS3Ingestor {
             return Ok(None);
         };
 
-        let total_segs = resolved.manifest.segments.len();
+        let all_segs = &resolved.manifest.segments;
+        let total_segs = all_segs.len();
         if total_segs < threshold {
             return Ok(None);
         }
 
-        let take_n = total_segs.min(MAX_COMPACT_INPUT_SEGMENTS);
-        let compacting_all = take_n == total_segs;
-        let candidates = &resolved.manifest.segments[..take_n];
-        let retired_ids: Vec<u64> = candidates.iter().map(|s| s.segment_id).collect();
+        let is_at_target = |s: &StatelessManifestSegment| -> bool {
+            s.row_count >= STATELESS_COMPACT_TARGET_ROWS as u64
+                || s.file_size_bytes >= STATELESS_COMPACT_TARGET_BYTES
+        };
 
-        let mut ranked_spans: Vec<(usize, Span)> = Vec::new();
-        let mut input_rows = 0usize;
-        let mut next_rank = 0usize;
-        for seg_meta in candidates {
-            let placeholder = remote_segment_placeholder(seg_meta.segment_id);
-            let remote_seg = ColumnarSegment::open_remote_with_keyring(
-                placeholder,
-                seg_meta.object_key.clone(),
-                seg_meta.file_size_bytes,
-                Arc::clone(&self.core.store),
-                self.core.key_ring.as_deref().cloned(),
-            )?;
-            let spans = remote_seg.read_all_spans()?;
-            input_rows = input_rows.saturating_add(spans.len());
-            for sp in spans {
-                ranked_spans.push((next_rank, sp));
-                next_rank = next_rank.saturating_add(1);
+        let mut cursor = 0usize;
+        while cursor < total_segs {
+            while cursor < total_segs && is_at_target(&all_segs[cursor]) {
+                cursor += 1;
+            }
+            let run_start = cursor;
+            while cursor < total_segs && !is_at_target(&all_segs[cursor]) {
+                cursor += 1;
+            }
+            let run_end = cursor;
+            if run_end.saturating_sub(run_start) < threshold {
+                continue;
+            }
+
+            let mut batch_start = run_start;
+            while run_end.saturating_sub(batch_start) >= threshold {
+                let mut batch_end = batch_start;
+                let mut est_rows = 0u64;
+                let mut est_bytes = 0u64;
+                while batch_end < run_end
+                    && batch_end.saturating_sub(batch_start) < MAX_COMPACT_INPUT_SEGMENTS
+                {
+                    let seg = &all_segs[batch_end];
+                    let count_so_far = batch_end.saturating_sub(batch_start);
+                    if count_so_far >= threshold
+                        && (est_rows.saturating_add(seg.row_count)
+                            > (STATELESS_COMPACT_TARGET_ROWS as u64).saturating_mul(2)
+                            || est_bytes.saturating_add(seg.file_size_bytes)
+                                > STATELESS_COMPACT_TARGET_BYTES.saturating_mul(2))
+                    {
+                        break;
+                    }
+                    est_rows = est_rows.saturating_add(seg.row_count);
+                    est_bytes = est_bytes.saturating_add(seg.file_size_bytes);
+                    batch_end += 1;
+                }
+
+                let take_n = batch_end.saturating_sub(batch_start);
+                if take_n < threshold {
+                    break;
+                }
+                let candidates = &all_segs[batch_start..batch_end];
+                let compacting_all = take_n == total_segs;
+                let retired_ids: Vec<u64> = candidates.iter().map(|s| s.segment_id).collect();
+
+                let mut ranked_spans: Vec<(usize, Span)> = Vec::new();
+                let mut input_rows = 0usize;
+                let mut next_rank = 0usize;
+                for seg_meta in candidates {
+                    let placeholder = remote_segment_placeholder(seg_meta.segment_id);
+                    let remote_seg = ColumnarSegment::open_remote_with_keyring(
+                        placeholder,
+                        seg_meta.object_key.clone(),
+                        seg_meta.file_size_bytes,
+                        Arc::clone(&self.core.store),
+                        self.core.key_ring.as_deref().cloned(),
+                    )?;
+                    let spans = remote_seg.read_all_spans()?;
+                    input_rows = input_rows.saturating_add(spans.len());
+                    for sp in spans {
+                        ranked_spans.push((next_rank, sp));
+                        next_rank = next_rank.saturating_add(1);
+                    }
+                }
+
+                // Drop winning tombstones ONLY when compacting every active segment; retain
+                // winning tombstones during partial compaction so uncompacted segments never
+                // resurrect deleted rows!
+                let retain_tombstones = !compacting_all;
+                let (output_spans, tombstones_retained) =
+                    dedup_lww_spans(ranked_spans, retain_tombstones);
+                let output_rows = output_spans.len();
+                let span_chunks = split_spans_into_bounded_chunks(&output_spans);
+
+                // Require strict reduction in segment count or row count so repeated passes
+                // always terminate even when highly compressible segments split cleanly.
+                if span_chunks.len() >= candidates.len() && output_rows >= input_rows {
+                    batch_start = batch_end;
+                    continue;
+                }
+
+                let required_base_version = compacting_all.then_some(resolved.manifest.version);
+                let Some((manifest_version, new_segments)) = self.commit_replacements(
+                    candidates,
+                    &span_chunks,
+                    required_base_version,
+                    RetireMode::Queue,
+                )?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(StatelessCompactStats {
+                    manifest_version,
+                    input_segments: take_n,
+                    input_rows,
+                    output_rows,
+                    tombstones_retained,
+                    compacted_segment_key: new_segments.into_iter().next().map(|s| s.object_key),
+                    retired_segment_ids: retired_ids,
+                }));
             }
         }
-
-        // Drop winning tombstones ONLY when compacting every active segment; retain winning
-        // tombstones during partial compaction so uncompacted segments never resurrect deleted rows!
-        let retain_tombstones = !compacting_all;
-        let (output_spans, tombstones_retained) = dedup_lww_spans(ranked_spans, retain_tombstones);
-        let output_rows = output_spans.len();
-
-        let required_base_version = compacting_all.then_some(resolved.manifest.version);
-        let Some((manifest_version, new_segment)) = self.commit_replacement(
-            candidates,
-            &output_spans,
-            required_base_version,
-            RetireMode::Queue,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(StatelessCompactStats {
-            manifest_version,
-            input_segments: take_n,
-            input_rows,
-            output_rows,
-            tombstones_retained,
-            compacted_segment_key: new_segment.map(|s| s.object_key),
-            retired_segment_ids: retired_ids,
-        }))
+        Ok(None)
     }
 
     fn commit_replacement(
@@ -4306,27 +4492,65 @@ impl StatelessS3Ingestor {
         required_base_version: Option<u64>,
         retire_mode: RetireMode,
     ) -> Result<Option<(u64, Option<StatelessManifestSegment>)>> {
+        let chunks: Vec<&[Span]> = if output_spans.is_empty() {
+            Vec::new()
+        } else {
+            split_spans_into_bounded_chunks(output_spans)
+        };
+        let Some((manifest_version, new_segs)) =
+            self.commit_replacements(retired_inputs, &chunks, required_base_version, retire_mode)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((manifest_version, new_segs.into_iter().next())))
+    }
+
+    fn commit_replacements(
+        &self,
+        retired_inputs: &[StatelessManifestSegment],
+        output_chunks: &[&[Span]],
+        required_base_version: Option<u64>,
+        retire_mode: RetireMode,
+    ) -> Result<Option<(u64, Vec<StatelessManifestSegment>)>> {
         // Compaction and DELETE/erasure rewrites count a failed segment upload or manifest CAS
-        // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner` (`TRA-346`).
+        // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner`.
         // A clean conflict abort (`Ok(None)`) is not an error and is not counted.
-        let (new_seg_opt, uploaded_bytes, cas_started) =
-            if output_spans.is_empty() {
-                (None, 0u64, None)
-            } else {
-                let (seg_entry, _, up_bytes, started) = self
-                    .core
-                    .encode_and_upload_segment(output_spans)
-                    .inspect_err(|_| {
-                        self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
-                    })?;
-                (Some(seg_entry), up_bytes, Some(started))
-            };
+        let mut new_segs: Vec<StatelessManifestSegment> = Vec::with_capacity(output_chunks.len());
+        let mut uploaded_bytes = 0u64;
+        let mut earliest_cas_started: Option<Instant> = None;
+
+        for chunk in output_chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            match self.core.encode_and_upload_segment(chunk) {
+                Ok((seg_entry, _, up_bytes, started)) => {
+                    uploaded_bytes = uploaded_bytes.saturating_add(up_bytes);
+                    earliest_cas_started = Some(match earliest_cas_started {
+                        Some(prev) => prev.min(started),
+                        None => started,
+                    });
+                    new_segs.push(seg_entry);
+                }
+                Err(e) => {
+                    for orphan in &new_segs {
+                        let _ = self.core.store.delete(&orphan.object_key);
+                        if let Some(ref tidx_key) = orphan.tidx_object_key {
+                            let _ = self.core.store.delete(tidx_key);
+                        }
+                    }
+                    self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+
         let cas_res = self.core.commit_manifest_change_cas(
-            new_seg_opt.as_ref(),
+            &new_segs,
             retired_inputs,
             true,
             required_base_version,
-            cas_started,
+            earliest_cas_started,
             retire_mode,
         );
         let Some((manifest_version, _)) = cas_res.inspect_err(|_| {
@@ -4334,8 +4558,8 @@ impl StatelessS3Ingestor {
         })?
         else {
             // Cleanly aborted due to concurrent compaction or concurrent flush while dropping
-            // tombstones: confirmed NOT committed -> safe to delete newly uploaded orphan object!
-            if let Some(ref orphan) = new_seg_opt {
+            // tombstones: confirmed NOT committed -> safe to delete newly uploaded orphan objects!
+            for orphan in &new_segs {
                 let _ = self.core.store.delete(&orphan.object_key);
                 if let Some(ref tidx_key) = orphan.tidx_object_key {
                     let _ = self.core.store.delete(tidx_key);
@@ -4351,11 +4575,13 @@ impl StatelessS3Ingestor {
         self.core
             .last_manifest_version
             .fetch_max(manifest_version, Ordering::AcqRel);
-        if new_seg_opt.is_some() {
-            self.core.segments_flushed.fetch_add(1, Ordering::Relaxed);
+        if !new_segs.is_empty() {
+            self.core
+                .segments_flushed
+                .fetch_add(new_segs.len() as u64, Ordering::Relaxed);
         }
 
-        Ok(Some((manifest_version, new_seg_opt)))
+        Ok(Some((manifest_version, new_segs)))
     }
 
     /// Count the inputs actually committed, including any intermediate
@@ -4397,7 +4623,7 @@ impl StatelessS3Ingestor {
         let (version, _) = self
             .core
             .commit_manifest_change_cas_inner(
-                None,
+                &[],
                 &[],
                 &[],
                 &[],
@@ -9413,6 +9639,97 @@ mod tests {
         let reader = StatelessS3Reader::new(Arc::clone(&store), cfg).unwrap();
         let all = reader.scan_all().unwrap();
         assert_eq!(all.len(), 2);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_stateless_compaction_splits_large_row_counts_into_bounded_segments() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_stateless_bounded_compact_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            max_batch_spans: 100_000,
+            max_batch_bytes: 256 * 1024 * 1024,
+            max_retry_bytes: 512 * 1024 * 1024,
+            flush_interval_ms: 60_000,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 64 * 1024 * 1024,
+            prefix: "bounded-compact-test".into(),
+            durability: StatelessDurability::Async,
+            ..StatelessS3Config::default()
+        };
+
+        // Positive control: small segment set (200 rows across 4 segments) compacts to 1 segment.
+        let ctrl_cfg = StatelessS3Config {
+            prefix: "bounded-compact-ctrl".into(),
+            ..cfg.clone()
+        };
+        let ctrl_ingestor = StatelessS3Ingestor::new(Arc::clone(&store), ctrl_cfg.clone());
+        for seg_idx in 0..4u64 {
+            let batch: Vec<Span> = (0..50u64)
+                .map(|i| make_span(1_000_000 + seg_idx * 1_000 + i, "gpt-4o"))
+                .collect();
+            ctrl_ingestor.ingest_spans(batch).unwrap();
+            ctrl_ingestor.flush_now().unwrap();
+        }
+        ctrl_ingestor.compact_until_idle().unwrap();
+        let ctrl_manifest =
+            load_latest_stateless_manifest(store.as_ref(), &ctrl_cfg.prefix, 0)
+                .unwrap()
+                .expect("control manifest");
+        assert_eq!(ctrl_manifest.segments.len(), 1);
+        assert_eq!(ctrl_manifest.segments[0].row_count, 200);
+
+        // Large prefix: 300,000 live spans across 6 segments (> 262,144 row target cap).
+        // Compaction must split outputs into bounded readable segments instead of merging
+        // every span into a single unbounded .tseg.
+        let ingestor = StatelessS3Ingestor::new(Arc::clone(&store), cfg.clone());
+        let total_rows = 300_000usize;
+        let per_seg = 50_000usize;
+        for seg_idx in 0..(total_rows / per_seg) {
+            let mut batch = Vec::with_capacity(per_seg);
+            for i in 0..per_seg {
+                let ts = 1_700_000_000_000_000_000u64 + (seg_idx * per_seg + i) as u64;
+                batch.push(make_span(ts, "gpt-4o"));
+            }
+            ingestor.ingest_spans(batch).unwrap();
+            ingestor.flush_now().unwrap();
+        }
+
+        ingestor.compact_until_idle().unwrap();
+        let manifest = load_latest_stateless_manifest(store.as_ref(), &cfg.prefix, 0)
+            .unwrap()
+            .expect("compacted manifest");
+        assert!(
+            manifest.segments.len() >= 2,
+            "300,000 rows must be split into multiple bounded segments, got {} segment(s)",
+            manifest.segments.len()
+        );
+        let max_rows_per_seg = 262_144u64;
+        let mut sum_rows = 0u64;
+        for seg in &manifest.segments {
+            assert!(
+                seg.row_count <= max_rows_per_seg,
+                "compacted segment {} has {} rows, exceeding cap {}",
+                seg.segment_id,
+                seg.row_count,
+                max_rows_per_seg
+            );
+            sum_rows += seg.row_count;
+            let remote = ColumnarSegment::open_remote_with_keyring(
+                remote_segment_placeholder(seg.segment_id),
+                seg.object_key.clone(),
+                seg.file_size_bytes,
+                Arc::clone(&store),
+                None,
+            )
+            .expect("every compacted segment must open cleanly");
+            assert_eq!(remote.zonemap.row_count as u64, seg.row_count);
+        }
+        assert_eq!(sum_rows, total_rows as u64);
 
         let _ = fs::remove_dir_all(&cache_dir);
     }

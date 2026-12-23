@@ -46,6 +46,10 @@ pub const ROW_GROUP_ROWS: usize = 512;
 /// row group — LZ4's sliding window is 64 KiB so 1 MiB compresses identically to 32 MiB while making
 /// `read_trace_spans` and `read_spans_at_rows` 10×-16× faster!
 pub const ROW_GROUP_MAX_RAW_BYTES: usize = 1024 * 1024;
+/// Maximum footer section directory entries accepted by `.tseg` readers (`parse_footer_sections`
+/// and `decode_section_crcs`). Writers enforce this limit before emitting a file so no unreadable
+/// segment can be produced.
+pub const MAX_TSEG_FOOTER_SECTIONS: usize = 8192;
 /// ClickHouse-style primary-key sparse granule stride inside `.tseg` (`8,192` rows per granule).
 pub const GRANULE_ROWS: usize = 8_192;
 /// Maximum parallel worker threads when opening remote `.tseg` + `.tidx` segments during cold boot.
@@ -3193,6 +3197,14 @@ impl ColumnarSegment {
             section_offsets.insert("section_crcs".to_string(), (offset, len));
         }
 
+        if section_offsets.len() > MAX_TSEG_FOOTER_SECTIONS {
+            return Err(DbError::Storage(format!(
+                ".tseg footer section count {} exceeds reader limit {}; split into smaller segments",
+                section_offsets.len(),
+                MAX_TSEG_FOOTER_SECTIONS
+            )));
+        }
+
         // Write footer directory
         let footer_offset = file_buf.len() as u64;
         varint::encode_u64(section_offsets.len() as u64, &mut file_buf);
@@ -3318,7 +3330,7 @@ impl ColumnarSegment {
     ) -> Result<BTreeMap<String, (u64, u32)>> {
         let mut pos = 0;
         let count = varint::decode_u64(fslice, &mut pos)? as usize;
-        if count > 8192 {
+        if count > MAX_TSEG_FOOTER_SECTIONS {
             return Err(DbError::Corruption("excessive section count in .tseg".into()));
         }
         let mut section_offsets = BTreeMap::new();
@@ -12088,7 +12100,7 @@ fn decode_section_crcs(raw: &[u8]) -> Result<BTreeMap<String, u32>> {
     }
     let payload = &raw[..raw.len() - 4];
     let count = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-    if count > 8192 {
+    if count > MAX_TSEG_FOOTER_SECTIONS {
         return Err(DbError::Corruption(
             "excessive section_crcs entry count in .tseg".into(),
         ));
