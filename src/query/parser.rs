@@ -4713,6 +4713,9 @@ impl Parser<'_> {
                     let _ = self.parse_partition_by_sql()?;
                 } else if self.eat_kw("TTL") {
                     let _ = self.parse_table_ttl_clause()?;
+                    return Err(DbError::InvalidArgument(
+                        "TTL clause is not supported directly on CREATE MATERIALIZED VIEW; define TTL on the target table with CREATE MATERIALIZED VIEW ... TO <target>".into(),
+                    ));
                 } else if self.eat_kw("POPULATE") {
                     populate = true;
                 } else if self.eat_kw("SETTINGS") {

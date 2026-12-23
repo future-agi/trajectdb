@@ -6118,7 +6118,7 @@ pub struct MvWorkStats {
 #[derive(Default)]
 struct MvDefIndex {
     by_name: HashMap<String, Arc<MaterializedViewDef>>,
-    by_target: HashMap<String, Arc<MaterializedViewDef>>,
+    by_target: HashMap<String, Vec<Arc<MaterializedViewDef>>>,
     span_defs: Vec<Arc<MaterializedViewDef>>,
     custom_sources: HashSet<String>,
     all_sorted: Vec<Arc<MaterializedViewDef>>,
@@ -6141,12 +6141,17 @@ impl MvDefIndex {
             by_name.insert(name.clone(), def);
         }
         all_sorted.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut by_target = HashMap::with_capacity(registry.by_target.len());
+        let mut by_target: HashMap<String, Vec<Arc<MaterializedViewDef>>> =
+            HashMap::with_capacity(registry.by_target.len());
         for (target, names) in &registry.by_target {
-            if let Some(first_name) = names.first()
-                && let Some(def) = by_name.get(first_name)
-            {
-                by_target.insert(target.clone(), Arc::clone(def));
+            let mut defs = Vec::with_capacity(names.len());
+            for mv_name in names {
+                if let Some(def) = by_name.get(mv_name) {
+                    defs.push(Arc::clone(def));
+                }
+            }
+            if !defs.is_empty() {
+                by_target.insert(target.clone(), defs);
             }
         }
         Self {
@@ -6158,10 +6163,18 @@ impl MvDefIndex {
         }
     }
 
+    fn get_exact(&self, name: &str) -> Option<&Arc<MaterializedViewDef>> {
+        self.by_name.get(name)
+    }
+
+    fn get_by_target(&self, target: &str) -> Option<&[Arc<MaterializedViewDef>]> {
+        self.by_target.get(target).map(Vec::as_slice)
+    }
+
     fn get(&self, name_or_target: &str) -> Option<&Arc<MaterializedViewDef>> {
         self.by_name
             .get(name_or_target)
-            .or_else(|| self.by_target.get(name_or_target))
+            .or_else(|| self.by_target.get(name_or_target).and_then(|v| v.first()))
     }
 }
 
@@ -7257,6 +7270,287 @@ impl MaterializedViewCatalog {
         remove_file_if_exists(&self.wal_path(&mv_name))?;
         let _ = cleanup_mv_seen_sst_files(&self.states_dir, &mv_name, &[]);
         Ok(true)
+    }
+
+    /// Drop a Materialized View strictly by view name (never by `TO <target_table>`) after
+    /// verifying `check_owner_access`.
+    pub fn drop_mv_exact_checked(
+        &self,
+        mv_name: &str,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+    ) -> Result<bool> {
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self
+            .score_io
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(mv) = guard.views.get(mv_name) else {
+            return Ok(false);
+        };
+        mv.def
+            .check_owner_access(caller_role, is_admin, caller_tenant)?;
+        drop(guard);
+        self.catalog_log
+            .append(mv_name, None, None, self.active_master_key_ring().as_ref())?;
+        let mut guard = self
+            .mvs
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard.remove(mv_name);
+        self.mark_wal_clean(mv_name)?;
+        self.update_source_counts(&guard);
+        let has_any_span = guard
+            .views
+            .values()
+            .any(|mv| mv.def.source_table == MvSourceTable::Spans);
+        let span_cov = !has_any_span
+            || guard
+                .views
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+        self.span_coverage_valid
+            .store(span_cov, AtomicOrdering::Release);
+        drop(guard);
+        remove_file_if_exists(&self.state_path(mv_name))?;
+        remove_file_if_exists(&self.wal_path(mv_name))?;
+        let _ = cleanup_mv_seen_sst_files(&self.states_dir, mv_name, &[]);
+        Ok(true)
+    }
+
+    /// Clear all accumulated aggregate groups and LWW tracking state for every incremental
+    /// materialized view whose `TO <target_table>` matches `target_name` (used by `TRUNCATE TABLE`).
+    pub fn truncate_views_for_target(&self, target_name: &str) -> Result<usize> {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(0);
+        }
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self
+            .score_io
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let matching: Vec<String> = {
+            let guard = self
+                .mvs
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard
+                .views
+                .iter()
+                .filter(|(_, mv)| {
+                    mv.def
+                        .target_table
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(target_name))
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        if matching.is_empty() {
+            return Ok(0);
+        }
+        let mut cleared_groups = 0usize;
+        {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for name in &matching {
+                if let Some(mv) = guard.views.get_mut(name) {
+                    cleared_groups = cleared_groups.saturating_add(mv.groups.len());
+                    mv.groups.clear();
+                    mv.legacy_canonical_groups.clear();
+                    mv.seen_store.mem.clear();
+                    mv.seen_store.runs.clear();
+                    mv.total_count_rows = 0;
+                    mv.empty_project_live_groups = 0;
+                    mv.has_retraction = false;
+                    mv.coverage_valid = false;
+                }
+            }
+            let has_any_span = guard
+                .views
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans);
+            let span_cov = !has_any_span
+                || guard
+                    .views
+                    .values()
+                    .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+            self.span_coverage_valid
+                .store(span_cov, AtomicOrdering::Release);
+        }
+        let kr = self.active_master_key_ring();
+        for name in &matching {
+            self.checkpoint_one(name, kr.as_ref())?;
+        }
+        Ok(cleared_groups)
+    }
+
+    /// Delete every accumulated MV group matching `pred` across all views targeting `target_name`
+    /// (used by `DELETE FROM <target>` and `ALTER TABLE <target> DELETE WHERE ...`).
+    pub fn delete_matching_groups_for_target<F>(
+        &self,
+        target_name: &str,
+        mut pred: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&BTreeMap<String, JsonValue>) -> Result<bool>,
+    {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(0);
+        }
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self
+            .score_io
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let matching: Vec<String> = {
+            let guard = self
+                .mvs
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard
+                .views
+                .iter()
+                .filter(|(_, mv)| {
+                    mv.def
+                        .target_table
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(target_name))
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        if matching.is_empty() {
+            return Ok(0);
+        }
+        let mut total_deleted = 0usize;
+        let mut modified_views: Vec<String> = Vec::new();
+        {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for name in &matching {
+                let Some(mv) = guard.views.get_mut(name) else {
+                    continue;
+                };
+                let mut to_remove: Vec<String> = Vec::new();
+                for (gkey, entry) in &mv.groups {
+                    let mut flat = entry.group_keys.clone();
+                    for (agg, state) in mv.def.aggregates.iter().zip(entry.states.iter()) {
+                        flat.insert(agg.alias.clone(), state.finalize());
+                    }
+                    if pred(&flat)? {
+                        to_remove.push(gkey.clone());
+                    }
+                }
+                if !to_remove.is_empty() {
+                    let cnt_idx = mv.unconditional_count_agg_idx();
+                    let project_key = mv.project_key.clone();
+                    for gkey in &to_remove {
+                        if let Some(removed) = mv.groups.remove(gkey) {
+                            if let Some(ci) = cnt_idx
+                                && let Some(AggregateState::Count(cs)) = removed.states.get(ci)
+                            {
+                                mv.total_count_rows =
+                                    mv.total_count_rows.saturating_sub(cs.finalize());
+                            }
+                            if is_live_empty_key_group(&removed, cnt_idx, project_key.as_deref()) {
+                                mv.empty_project_live_groups =
+                                    mv.empty_project_live_groups.saturating_sub(1);
+                            }
+                            mv.legacy_canonical_groups.remove(gkey);
+                        }
+                    }
+                    mv.coverage_valid = false;
+                    total_deleted = total_deleted.saturating_add(to_remove.len());
+                    modified_views.push(name.clone());
+                }
+            }
+            if !modified_views.is_empty() {
+                let has_any_span = guard
+                    .views
+                    .values()
+                    .any(|mv| mv.def.source_table == MvSourceTable::Spans);
+                let span_cov = !has_any_span
+                    || guard
+                        .views
+                        .values()
+                        .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+                self.span_coverage_valid
+                    .store(span_cov, AtomicOrdering::Release);
+            }
+        }
+        let kr = self.active_master_key_ring();
+        for name in &modified_views {
+            self.checkpoint_one(name, kr.as_ref())?;
+        }
+        Ok(total_deleted)
+    }
+
+    /// Look up a Materialized View definition strictly by view name (never by `TO <target_table>`).
+    pub fn get_mv_exact(&self, mv_name: &str) -> Result<Option<MaterializedViewDef>> {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0
+            || is_reserved_table_name(mv_name)
+        {
+            return Ok(None);
+        }
+        let idx = self
+            .defs_index_cache
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(idx.get_exact(mv_name).map(|def| {
+            self.definitions_cloned.fetch_add(1, AtomicOrdering::Relaxed);
+            (**def).clone()
+        }))
+    }
+
+    /// Return all registered incremental Materialized Views whose `TO <target_table>` matches
+    /// `target_name` (exact or case-insensitive match), sorted by view name.
+    pub fn get_mvs_for_target(&self, target_name: &str) -> Result<Vec<MaterializedViewDef>> {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0
+            || is_reserved_table_name(target_name)
+        {
+            return Ok(Vec::new());
+        }
+        let idx = self
+            .defs_index_cache
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(defs) = idx.get_by_target(target_name) {
+            self.definitions_cloned
+                .fetch_add(defs.len(), AtomicOrdering::Relaxed);
+            return Ok(defs.iter().map(|d| (**d).clone()).collect());
+        }
+        let mut out = Vec::new();
+        for (tgt, defs) in &idx.by_target {
+            if tgt.eq_ignore_ascii_case(target_name) {
+                for d in defs {
+                    out.push((**d).clone());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.dedup_by(|a, b| a.name == b.name);
+        self.definitions_cloned
+            .fetch_add(out.len(), AtomicOrdering::Relaxed);
+        Ok(out)
     }
 
     /// List all registered Materialized View definitions sorted by name.
