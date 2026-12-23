@@ -127426,6 +127426,7 @@ fn is_read_only_stmt(s: &Statement) -> bool {
         | Statement::ProveTrace { .. }
         | Statement::ProveErasure { .. }
         | Statement::VerifyProof { .. }
+        | Statement::RehydrateTrajectory { .. }
         | Statement::AnalyzeCompaction { .. }
         | Statement::ClusterFailures { .. }
         | Statement::HybridSearch { .. }

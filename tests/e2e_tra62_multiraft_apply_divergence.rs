@@ -1571,3 +1571,124 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_rehydrate_trajectory_is_read_only_and_never_halts_followers() {
+    use trajectdb::codec::base64;
+    use trajectdb::query::executor::is_read_only_sql_stmt;
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::{ChatMessage, Span, SpanId, SpanKind, TraceId};
+
+    // Part (a): REHYDRATE TRAJECTORY must be classified as read-only and work on a read-only node.
+    let parsed = parse_query("REHYDRATE TRAJECTORY 'abc' EXACT_LLM").unwrap();
+    assert!(
+        is_read_only_sql_stmt(&parsed),
+        "REHYDRATE TRAJECTORY must be classified as a read-only SQL statement"
+    );
+
+    let dir = make_temp_dir("rehydrate_readonly");
+    let db_path = dir.join("ro_db");
+    let tid = TraceId::new_random();
+    {
+        let db = TrajectDb::open(DbConfig::new(&db_path)).unwrap();
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            input_messages: vec![
+                ChatMessage::new("user", "hello"),
+                ChatMessage::new("assistant", "world"),
+            ],
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        // Positive control: writable DB returns both turns.
+        let rw_res = db
+            .query(&format!("REHYDRATE TRAJECTORY '{}' EXACT_LLM", tid.to_hex()))
+            .unwrap();
+        assert_eq!(rw_res.rows.len(), 2);
+    }
+    {
+        let mut ro_cfg = DbConfig::new(&db_path);
+        ro_cfg.read_only = true;
+        let ro_db = TrajectDb::open(ro_cfg).unwrap();
+        let ro_res = ro_db.query(&format!("REHYDRATE TRAJECTORY '{}' EXACT_LLM", tid.to_hex()));
+        assert!(
+            ro_res.is_ok(),
+            "REHYDRATE TRAJECTORY must succeed on a read-only DB, got: {ro_res:?}"
+        );
+        assert_eq!(ro_res.unwrap().rows.len(), 2);
+    }
+
+    // Part (b): Even if a legacy/direct ApplyLocalHttpWrite carrying REHYDRATE TRAJECTORY
+    // 'no-such-trace' enters a Multi-Raft shard log, followers must not halt apply.
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        node.add_shard(0, peers, Arc::clone(&db), None)
+            .expect("add shard");
+        dbs.push(db);
+    }
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    let sql_body = r#"{"query":"REHYDRATE TRAJECTORY 'no-such-trace' EXACT_LLM"}"#;
+    let res = leader_group.propose_cmd_local(
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64::base64_encode(sql_body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        },
+        None,
+    );
+    if let Ok(Ok((idx, term, _))) = res {
+        let _ = leader_group.wait_for_commit(idx, term, 1, Duration::from_secs(5));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while nodes
+            .iter()
+            .any(|n| n.shard_status(0).unwrap().last_applied < idx)
+        {
+            if dbs.iter().any(|db| db.is_multi_raft_apply_halted()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "followers stalled applying REHYDRATE entry");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} halted on REHYDRATE TRAJECTORY 'no-such-trace'"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

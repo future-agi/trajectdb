@@ -12285,7 +12285,17 @@ impl ShardRaftGroup {
                         &local_req,
                         resp.status,
                         &err,
-                    ) {
+                    ) || (matches!(err, DbError::NotFound(_))
+                        && extract_local_http_sql(&local_req).is_some_and(|(sql, dialect)| {
+                            crate::query::parser::parse_query_with_dialect(&sql, dialect)
+                                .is_ok_and(|s| {
+                                    matches!(
+                                        s,
+                                        crate::query::ast::Statement::RehydrateTrajectory { .. }
+                                    )
+                                })
+                        }))
+                    {
                         return Ok(ApplyEntryOutcome {
                             applied_count: 0,
                             fence_bump: None,

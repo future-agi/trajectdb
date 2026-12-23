@@ -14902,8 +14902,9 @@ fn extract_pinned_trace_id_from_stmt(stmt: &crate::query::ast::Statement) -> Opt
     use crate::query::ast::Statement;
     match stmt {
         Statement::Select(sel) => extract_pinned_trace_id_from_select(sel),
-        // A trace tree is built from that trace's spans only, which live on its owning shard.
-        Statement::ShowTree { trace_id } => is_non_zero_trace_key(trace_id),
+        // A trace tree or trajectory rehydration reads only that trace's spans and compaction edges.
+        Statement::ShowTree { trace_id }
+        | Statement::RehydrateTrajectory { trace_id, .. } => is_non_zero_trace_key(trace_id),
         Statement::Explain(inner)
         | Statement::ExplainAnalyze(inner)
         | Statement::ExplainEstimate(inner) => extract_pinned_trace_id_from_stmt(inner),
@@ -15350,6 +15351,7 @@ fn sharded_data_show_name(stmt: &crate::query::ast::Statement) -> Option<&'stati
     use crate::query::ast::Statement;
     match stmt {
         Statement::ShowTree { .. } => Some("SHOW TREE"),
+        Statement::RehydrateTrajectory { .. } => Some("REHYDRATE TRAJECTORY"),
         Statement::ShowTimeline { .. } => Some("SHOW TIMELINE"),
         Statement::ShowLineage => Some("SHOW LINEAGE"),
         Statement::ShowTrainingStreamStats { .. } => Some("SHOW TRAINING STREAM STATS"),
