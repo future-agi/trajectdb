@@ -7364,59 +7364,6 @@ fn enforce_snapshot_mv_rls(
     Ok(())
 }
 
-/// Decide whether `SELECT ... FROM traces` should target an explicitly created physical custom
-/// `traces` table or fall back to TrajectDB's built-in virtual `traces` rollup.
-///
-/// Rules:
-/// - If physical `traces` has at least 1 row (`table_has_rows`), ALWAYS query physical `traces`.
-/// - If physical `traces` exists with 0 rows (e.g. schema migration ran, only `spans` ingested),
-///   fall back to the virtual `traces` rollup when the query references virtual-only rollup columns
-///   (such as `trace_id`, `attributes`, `span_count`, `cost_usd`, `duration_ms`, `critical_path_ms`,
-///   `anomalies`, `start_ns`, `end_ns`, `total_tokens`, `avg_score`) not present in the physical
-fn expr_contains_trajectory(expr: &Expr) -> bool {
-    match expr {
-        Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => true,
-        Expr::Binary { left, right, .. } => {
-            expr_contains_trajectory(left) || expr_contains_trajectory(right)
-        }
-        Expr::Not(e)
-        | Expr::UnaryNeg(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull { expr: e, .. }
-        | Expr::CountDistinct(e)
-        | Expr::InList { expr: e, .. }
-        | Expr::NotInList { expr: e, .. }
-        | Expr::InSubquery { expr: e, .. }
-        | Expr::NotInSubquery { expr: e, .. } => expr_contains_trajectory(e),
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            expr_contains_trajectory(e)
-                || expr_contains_trajectory(low)
-                || expr_contains_trajectory(high)
-        }
-        Expr::Function { args, .. } | Expr::Window { args, .. } => {
-            args.iter().any(expr_contains_trajectory)
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|op| expr_contains_trajectory(op))
-                || branches
-                    .iter()
-                    .any(|(c, v)| expr_contains_trajectory(c) || expr_contains_trajectory(v))
-                || else_expr
-                    .as_ref()
-                    .is_some_and(|e| expr_contains_trajectory(e))
-        }
-        _ => false,
-    }
-}
-
 /// Extract top-level conjunctive `TRAJECTORY '...'` trace ID intersection from `where_clause`
 /// once `evaluate_trajectory_patterns_columnar` has populated `ctx.trajectory_traces`.
 fn extract_conjunctive_trajectory_tids(
@@ -7447,6 +7394,15 @@ fn extract_conjunctive_trajectory_tids(
     acc
 }
 
+/// Decide whether `SELECT ... FROM traces` should target an explicitly created physical custom
+/// `traces` table or fall back to TrajectDB's built-in virtual `traces` rollup.
+///
+/// Rules:
+/// - If physical `traces` has at least 1 row (`table_has_rows`), ALWAYS query physical `traces`.
+/// - If physical `traces` exists with 0 rows (e.g. schema migration ran, only `spans` ingested),
+///   fall back to the virtual `traces` rollup when the query references virtual-only rollup columns
+///   (such as `trace_id`, `attributes`, `span_count`, `cost_usd`, `duration_ms`, `critical_path_ms`,
+///   `anomalies`, `start_ns`, `end_ns`, `total_tokens`, `avg_score`) not present in the physical
 ///   table schema; otherwise query the physical `traces` table.
 fn should_use_physical_traces_table(
     db: &TrajectDb,
@@ -7456,12 +7412,9 @@ fn should_use_physical_traces_table(
     // Structural `TRAJECTORY '...'` queries ALWAYS operate on the virtual `traces` span rollup
     // (even when the physical ClickHouse `traces` metadata table has 500k+ rows!), so `LightTrajSpan`
     // columnar matching + `trace_id IN (...)` runs in < 20ms without touching `.ctseg` segments!
-    if stmt
-        .where_clause
-        .as_ref()
-        .is_some_and(expr_contains_trajectory)
-        || stmt.having.as_ref().is_some_and(expr_contains_trajectory)
-    {
+    let mut stmt_hints = PushdownHints::default();
+    collect_stmt_index_predicates(stmt, &mut stmt_hints);
+    if !stmt_hints.trajectory_patterns.is_empty() {
         return false;
     }
     let Ok(schema) = db.custom_tables().describe_table(actual_name) else {
@@ -40290,9 +40243,7 @@ fn execute_select_leaf_inner(
     let specialized_covers_rrf = !has_rrf || (rrf_calls.len() == 1
         && extract_canonical_rrf_args_key(&stmt).is_some_and(|key| rrf_calls.contains_key(&key)));
     drop(rrf_calls);
-    if let Some(w) = &stmt.where_clause {
-        collect_all_index_predicates(w, &mut all_hints);
-    }
+    collect_stmt_index_predicates(&stmt, &mut all_hints);
     // `compile_vec_pred` charges each `MATCHES` / `SIMILAR TO` hit-set copy it makes for a
     // `VecPred` through `extras.qctx`. That was set only for correlated or scalar subqueries,
     // so a plain `WHERE MATCHES` copied the whole hit set uncharged (`TRA-337`).
@@ -40808,9 +40759,8 @@ fn execute_select_leaf_inner(
             stmt.from,
             TableRef::Spans | TableRef::Traces | TableRef::ExperimentNamed { .. }
         )
-        && let Some(w) = &mut stmt.where_clause
     {
-        Some(Box::new(similarity::Ranking::new(w, &guard)?))
+        Some(Box::new(similarity::Ranking::new_for_stmt(&mut stmt, &guard)?))
     } else {
         None
     };
@@ -50218,18 +50168,134 @@ fn finish_select_with_scratch(
     })
 }
 
+fn collect_stmt_index_predicates(stmt: &SelectStmt, hints: &mut PushdownHints) {
+    if let Some(w) = &stmt.where_clause {
+        collect_all_index_predicates(w, hints);
+    }
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            collect_all_index_predicates(expr, hints);
+        }
+    }
+    for e in &stmt.group_by_exprs {
+        collect_all_index_predicates(e, hints);
+    }
+    if let Some(h) = &stmt.having {
+        collect_all_index_predicates(h, hints);
+    }
+    for ob in &stmt.order_by {
+        if let Some(e) = &ob.expr {
+            collect_all_index_predicates(e, hints);
+        }
+    }
+    if let Some((_, lb_exprs)) = &stmt.limit_by {
+        for e in lb_exprs {
+            collect_all_index_predicates(e, hints);
+        }
+    }
+    for jc in &stmt.joins {
+        if let Some(on_e) = &jc.on {
+            collect_all_index_predicates(on_e, hints);
+        }
+    }
+}
+
 fn collect_all_index_predicates(expr: &Expr, hints: &mut PushdownHints) {
     match expr {
-        Expr::Matches(q) => hints.fulltext_queries.push(q.clone()),
-        Expr::SimilarTo { text, top_k } => hints.vector_queries.push((text.clone(), *top_k)),
-        Expr::Trajectory(pat) => hints.trajectory_patterns.push(pat.clone()),
-        Expr::QualifiedTrajectory(qp) => hints.trajectory_patterns.push(qp.1.clone()),
+        Expr::Matches(q) => {
+            if !hints.fulltext_queries.contains(q) {
+                hints.fulltext_queries.push(q.clone());
+            }
+        }
+        Expr::SimilarTo { text, top_k } => {
+            if !hints
+                .vector_queries
+                .iter()
+                .any(|(t, k)| t == text && *k == *top_k)
+            {
+                hints.vector_queries.push((text.clone(), *top_k));
+            }
+        }
+        Expr::Trajectory(pat) => {
+            if !hints.trajectory_patterns.contains(pat) {
+                hints.trajectory_patterns.push(pat.clone());
+            }
+        }
+        Expr::QualifiedTrajectory(qp) => {
+            if !hints.trajectory_patterns.contains(&qp.1) {
+                hints.trajectory_patterns.push(qp.1.clone());
+            }
+        }
         Expr::Binary { left, right, .. } => {
             collect_all_index_predicates(left, hints);
             collect_all_index_predicates(right, hints);
         }
-        Expr::Not(inner) => collect_all_index_predicates(inner, hints),
-        _ => {}
+        Expr::Not(inner)
+        | Expr::UnaryNeg(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::CountDistinct(inner)
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => {
+            collect_all_index_predicates(inner, hints);
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            collect_all_index_predicates(inner, hints);
+            collect_all_index_predicates(low, hints);
+            collect_all_index_predicates(high, hints);
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_all_index_predicates(a, hints);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_all_index_predicates(op, hints);
+            }
+            for (cond, res) in branches {
+                collect_all_index_predicates(cond, hints);
+                collect_all_index_predicates(res, hints);
+            }
+            if let Some(el) = else_expr {
+                collect_all_index_predicates(el, hints);
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                collect_all_index_predicates(a, hints);
+            }
+            for e in partition_by_exprs {
+                collect_all_index_predicates(e, hints);
+            }
+            for ob in order_by {
+                if let Some(e) = &ob.expr {
+                    collect_all_index_predicates(e, hints);
+                }
+            }
+        }
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => {}
     }
 }
 
@@ -52938,28 +53004,35 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             JsonValue::Bool(matched)
         }
         Expr::Trajectory(pat) => {
+            let Some(set) = ctx.trajectory_traces.get(pat) else {
+                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                    "TRAJECTORY pattern '{pat}' was not evaluated in this query context"
+                )));
+                return JsonValue::Bool(false);
+            };
             let matched = row
                 .get("trace_id")
                 .and_then(|v| v.as_str())
                 .map(|s| TraceId::parse_lossless(s).0)
-                .map(|tid| ctx.trajectory_traces.get(pat).map(|set| set.contains(&tid)).unwrap_or(false))
+                .map(|tid| set.contains(&tid))
                 .unwrap_or(false);
             JsonValue::Bool(matched)
         }
         Expr::QualifiedTrajectory(qp) => {
             let (alias, pattern) = qp.as_ref();
+            let Some(set) = ctx.trajectory_traces.get(pattern) else {
+                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                    "TRAJECTORY pattern '{pattern}' was not evaluated in this query context"
+                )));
+                return JsonValue::Bool(false);
+            };
             let qual_tid = format!("{alias}.trace_id");
             let matched = row
                 .get(&qual_tid)
                 .or_else(|| row.get("trace_id"))
                 .and_then(|v| v.as_str())
                 .map(|s| TraceId::parse_lossless(s).0)
-                .map(|tid| {
-                    ctx.trajectory_traces
-                        .get(pattern)
-                        .map(|set| set.contains(&tid))
-                        .unwrap_or(false)
-                })
+                .map(|tid| set.contains(&tid))
                 .unwrap_or(false);
             JsonValue::Bool(matched)
         }
@@ -97282,6 +97355,7 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
     Ok(hit)
 }
 
+#[allow(dead_code)]
 pub(crate) fn eval_where_on_span_with_dialect_checked(
     expr: &Expr,
     sp: &Span,

@@ -629,3 +629,118 @@ fn test_cluster_where_trajectory_matches_and_similar_to() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_trajectory_matches_similar_in_select_having_case_orderby() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_traj_non_where_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let r1 = SpanId::new_random();
+    let r2 = SpanId::new_random();
+
+    db.ingest_spans(vec![
+        Span {
+            trace_id: t1,
+            span_id: r1,
+            kind: SpanKind::Agent,
+            start_ns: 1_000,
+            end_ns: 5_000,
+            step_index: 0,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            parent_span_id: Some(r1),
+            kind: SpanKind::Tool,
+            tool_name: "bash".into(),
+            status: SpanStatus::Error,
+            output_text: "critical timeout error".into(),
+            start_ns: 2_000,
+            end_ns: 3_000,
+            step_index: 1,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t2,
+            span_id: r2,
+            kind: SpanKind::Agent,
+            start_ns: 6_000,
+            end_ns: 9_000,
+            step_index: 0,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t2,
+            span_id: SpanId::new_random(),
+            parent_span_id: Some(r2),
+            kind: SpanKind::Tool,
+            tool_name: "read".into(),
+            status: SpanStatus::Ok,
+            output_text: "all clear".into(),
+            start_ns: 7_000,
+            end_ns: 8_000,
+            step_index: 1,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+
+    // Positive control: plain WHERE TRAJECTORY matches 1 trace.
+    let ctrl = db
+        .query("SELECT count() FROM traces WHERE TRAJECTORY 'TOOL(bash, ERROR)'")
+        .unwrap();
+    assert_eq!(ctrl.rows[0][0].as_i64(), Some(1));
+
+    // (a) countIf(TRAJECTORY ...) in SELECT list.
+    let qa = db
+        .query("SELECT countIf(TRAJECTORY 'TOOL(bash, ERROR)') AS bad, count() AS n FROM traces")
+        .unwrap();
+    assert_eq!(qa.rows[0][0].as_i64(), Some(1), "countIf(TRAJECTORY) failed: {:?}", qa.rows);
+    assert_eq!(qa.rows[0][1].as_i64(), Some(2));
+
+    // (b) Projected boolean TRAJECTORY in SELECT list + ORDER BY.
+    let qb = db
+        .query("SELECT trace_id, TRAJECTORY 'TOOL(bash)' AS hit FROM traces ORDER BY hit DESC")
+        .unwrap();
+    assert_eq!(qb.rows.len(), 2);
+    assert_eq!(qb.rows[0][1].as_bool(), Some(true), "SELECT TRAJECTORY failed: {:?}", qb.rows);
+    assert_eq!(qb.rows[1][1].as_bool(), Some(false));
+
+    // (c) HAVING TRAJECTORY on GROUP BY trace_id.
+    let qc = db
+        .query("SELECT trace_id FROM spans GROUP BY trace_id HAVING TRAJECTORY 'TOOL(bash)'")
+        .unwrap();
+    assert_eq!(qc.rows.len(), 1, "HAVING TRAJECTORY failed: {:?}", qc.rows);
+    assert_eq!(qc.rows[0][0].as_str(), Some(t1.to_hex().as_str()));
+
+    // (d) CASE WHEN TRAJECTORY inside WHERE.
+    let qd = db
+        .query("SELECT count() FROM traces WHERE CASE WHEN TRAJECTORY 'TOOL(bash)' THEN 1 ELSE 0 END = 1")
+        .unwrap();
+    assert_eq!(qd.rows[0][0].as_i64(), Some(1), "CASE WHEN TRAJECTORY failed: {:?}", qd.rows);
+
+    // (e) countIf(MATCHES ...) in SELECT list.
+    let qe = db
+        .query("SELECT countIf(MATCHES 'critical timeout') AS m, count() AS n FROM spans")
+        .unwrap();
+    assert_eq!(qe.rows[0][0].as_i64(), Some(1), "countIf(MATCHES) failed: {:?}", qe.rows);
+
+    // (f) countIf(SIMILAR_TO ...) in SELECT list.
+    let qf = db
+        .query("SELECT countIf(SIMILAR_TO 'critical timeout error' TOP 2) AS s, count() AS n FROM traces")
+        .unwrap();
+    assert!(
+        qf.rows[0][0].as_i64().unwrap_or(0) >= 1,
+        "countIf(SIMILAR_TO) failed: {:?}",
+        qf.rows
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

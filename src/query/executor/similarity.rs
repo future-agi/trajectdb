@@ -17,7 +17,7 @@ use crate::engine::{sketchable_kind, span_sketch_text};
 use crate::error::{DbError, Result};
 use crate::model::ids::{Hash256, SpanId, TraceId};
 use crate::model::span::Span;
-use crate::query::ast::{BinOp, Expr};
+use crate::query::ast::{BinOp, Expr, SelectItem, SelectStmt};
 use crate::query::simd::simd_dot_f32;
 use crate::storage::columnar_seg::{ColMask, ColumnarSegment};
 use crate::storage::merkle_dag::MerkleReadHandle;
@@ -353,7 +353,7 @@ fn references_erased_payload(sp: &Span, erased: Option<&HashSet<Hash256>>) -> bo
 }
 
 impl Ranking {
-    pub(super) fn new(w: &mut Expr, db: &crate::engine::DbInner) -> Result<Self> {
+    pub(super) fn new_for_stmt(stmt: &mut SelectStmt, db: &crate::engine::DbInner) -> Result<Self> {
         let dim = db
             .indexes
             .read()
@@ -361,7 +361,36 @@ impl Ranking {
             .vector
             .dim();
         let mut predicates = Vec::new();
-        let prefilter = bind(w, dim, &mut predicates);
+        let prefilter = stmt
+            .where_clause
+            .as_mut()
+            .and_then(|w| bind(w, dim, &mut predicates));
+        for p in &mut stmt.projections {
+            if let SelectItem::Expr { expr, .. } = p {
+                bind_unfiltered(expr, dim, &mut predicates);
+            }
+        }
+        for e in &mut stmt.group_by_exprs {
+            bind_unfiltered(e, dim, &mut predicates);
+        }
+        if let Some(ref mut h) = stmt.having {
+            bind_unfiltered(h, dim, &mut predicates);
+        }
+        for ob in &mut stmt.order_by {
+            if let Some(ref mut e) = ob.expr {
+                bind_unfiltered(e, dim, &mut predicates);
+            }
+        }
+        if let Some((_, ref mut lb_exprs)) = stmt.limit_by {
+            for e in lb_exprs {
+                bind_unfiltered(e, dim, &mut predicates);
+            }
+        }
+        for jc in &mut stmt.joins {
+            if let Some(ref mut on_e) = jc.on {
+                bind_unfiltered(on_e, dim, &mut predicates);
+            }
+        }
         Ok(Self {
             predicates,
             prefilter,
@@ -874,9 +903,153 @@ fn bind(expr: &mut Expr, dim: usize, out: &mut Vec<Predicate>) -> Option<Expr> {
         Expr::Not(inner) => {
             let _ = bind(inner, dim, out);
         }
+        Expr::Function { args, .. } => {
+            for a in args {
+                bind_unfiltered(a, dim, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                bind_unfiltered(op, dim, out);
+            }
+            for (cond, res) in branches {
+                bind_unfiltered(cond, dim, out);
+                bind_unfiltered(res, dim, out);
+            }
+            if let Some(el) = else_expr {
+                bind_unfiltered(el, dim, out);
+            }
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            bind_unfiltered(inner, dim, out);
+            bind_unfiltered(low, dim, out);
+            bind_unfiltered(high, dim, out);
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::UnaryNeg(inner)
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::CountDistinct(inner)
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => {
+            bind_unfiltered(inner, dim, out);
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                bind_unfiltered(a, dim, out);
+            }
+            for e in partition_by_exprs {
+                bind_unfiltered(e, dim, out);
+            }
+            for ob in order_by {
+                if let Some(ref mut e) = ob.expr {
+                    bind_unfiltered(e, dim, out);
+                }
+            }
+        }
         _ => {}
     }
     (start == out.len()).then(|| expr.clone())
+}
+
+/// Bind `SIMILAR_TO` occurrences outside top-level `WHERE` conjunctions without narrowing their
+/// candidate pool with sibling predicates.
+fn bind_unfiltered(expr: &mut Expr, dim: usize, out: &mut Vec<Predicate>) {
+    match expr {
+        Expr::SimilarTo { text, top_k } => {
+            let query = embed_text_sketch(text, dim);
+            *text = out.len().to_string();
+            out.push(Predicate {
+                query,
+                k: *top_k,
+                filter: None,
+                best: BinaryHeap::with_capacity(*top_k),
+                distances: FastHashMap::default(),
+            });
+        }
+        Expr::Binary { left, right, .. } => {
+            bind_unfiltered(left, dim, out);
+            bind_unfiltered(right, dim, out);
+        }
+        Expr::Not(inner)
+        | Expr::UnaryNeg(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::CountDistinct(inner)
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => {
+            bind_unfiltered(inner, dim, out);
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            bind_unfiltered(inner, dim, out);
+            bind_unfiltered(low, dim, out);
+            bind_unfiltered(high, dim, out);
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                bind_unfiltered(a, dim, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                bind_unfiltered(op, dim, out);
+            }
+            for (cond, res) in branches {
+                bind_unfiltered(cond, dim, out);
+                bind_unfiltered(res, dim, out);
+            }
+            if let Some(el) = else_expr {
+                bind_unfiltered(el, dim, out);
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                bind_unfiltered(a, dim, out);
+            }
+            for e in partition_by_exprs {
+                bind_unfiltered(e, dim, out);
+            }
+            for ob in order_by {
+                if let Some(ref mut e) = ob.expr {
+                    bind_unfiltered(e, dim, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn and(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
