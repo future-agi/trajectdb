@@ -1253,6 +1253,7 @@ impl IvfVectorIndex {
             &meta,
             &adapted,
             raw_ids,
+            None,
             cfg,
             out_path,
             workers,
@@ -1260,10 +1261,12 @@ impl IvfVectorIndex {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_and_save_from_adapted(
         items: &[PrehashedItemMeta],
         adapted: &[f32],
         raw_ids: Option<&[(Option<String>, Option<String>)]>,
+        item_is_exact: Option<&[bool]>,
         cfg: &IvfBuildConfig,
         out_path: &Path,
         workers: usize,
@@ -1419,9 +1422,13 @@ impl IvfVectorIndex {
                     });
                 }
                 // Fall back to Stage-1/SQ8-only for skewed clusters exceeding `MAX_TENSOR_ELEMS`
-                // rather than panicking or emitting an unreadable `TV01` tensor block.
+                // or clusters containing vectors reconstructed from SQ8 approximations rather than
+                // emitting an unreadable or inaccurately labeled `TV01` exact block.
                 let exact_elems = idxs.len().checked_mul(dim);
+                let all_items_exact =
+                    item_is_exact.is_none_or(|flags| idxs.iter().all(|&i| flags[i]));
                 let build_exact = cfg.store_exact_f32
+                    && all_items_exact
                     && exact_elems.is_some_and(|elems| elems <= max_exact_elems);
                 let mut exact_flat = if build_exact {
                     Vec::with_capacity(exact_elems.unwrap_or(0))
@@ -2230,19 +2237,16 @@ impl IvfVectorIndex {
         // remain in the compacted `.tivf` file. When neither is present (`TIV2` without `TV01`),
         // drop all emptied clusters so erased vectors never survive as silent centroids.
         let active_kr = self.key_ring.as_ref().filter(|kr| kr.has_master_key());
-        let can_rebuild_from_exact = self.has_exact_tv01
-            && cluster_keeps
-                .iter()
-                .zip(self.directory.iter())
-                .all(|((keep, _), dir)| keep.is_empty() || dir.exact_len > 0);
-        let can_rebuild_from_sq8 = !can_rebuild_from_exact
-            && !is_v2
-            && cluster_keeps
-                .iter()
-                .zip(self.directory.iter())
-                .all(|((keep, _), dir)| keep.is_empty() || dir.sq8_len > 0);
+        let can_rebuild = cluster_keeps
+            .iter()
+            .zip(self.directory.iter())
+            .all(|((keep, _), dir)| {
+                keep.is_empty()
+                    || (self.has_exact_tv01 && dir.exact_len > 0)
+                    || (!is_v2 && dir.sq8_len > 0)
+            });
 
-        if can_rebuild_from_exact || can_rebuild_from_sq8 {
+        if can_rebuild {
             let new_total_usize = usize::try_from(new_total)
                 .map_err(|_| DbError::Storage("TIVF compacted vector count overflow".into()))?;
             let mut meta: Vec<PrehashedItemMeta> = Vec::with_capacity(new_total_usize);
@@ -2251,6 +2255,7 @@ impl IvfVectorIndex {
                     .checked_mul(self.dim)
                     .ok_or_else(|| DbError::Storage("TIVF compacted vector buffer overflow".into()))?,
             );
+            let mut item_is_exact: Vec<bool> = Vec::with_capacity(new_total_usize);
             let preserve_raw_ids = !self.raw_id_dir.is_empty();
             let mut rebuilt_raw_ids: Vec<(Option<String>, Option<String>)> = if preserve_raw_ids {
                 Vec::with_capacity(new_total_usize)
@@ -2297,7 +2302,8 @@ impl IvfVectorIndex {
                         HashMap::new()
                     };
                 let old_cnt = dir.count as usize;
-                let exact_vals = if can_rebuild_from_exact {
+                let use_exact = self.has_exact_tv01 && dir.exact_len > 0;
+                let exact_vals = if use_exact {
                     let enc_ex = read_range(backing_file, dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
                     let pt_ex = self.decrypt_block_if_needed(cid as u32, 2, &enc_ex)?;
                     let vals = decode_f32_tensor_lossless(&pt_ex, MAX_TENSOR_ELEMS)?;
@@ -2310,7 +2316,7 @@ impl IvfVectorIndex {
                 } else {
                     None
                 };
-                let sq8_raw = if can_rebuild_from_sq8 {
+                let sq8_raw = if !use_exact {
                     let enc_sq8 = read_range(backing_file, dir.sq8_off, dir.sq8_len, dir.sq8_crc, "sq8")?;
                     let pt_sq8 = self.decrypt_block_if_needed(cid as u32, 1, &enc_sq8)?;
                     let raw = decompress_ivf_block(&pt_sq8)?;
@@ -2371,6 +2377,7 @@ impl IvfVectorIndex {
                         tenant_hash,
                     });
                     adapted.extend_from_slice(vec_slice);
+                    item_is_exact.push(use_exact);
                     if preserve_raw_ids {
                         let pair = old_raw_by_idx
                             .get(&(old_i as u32))
@@ -2395,11 +2402,12 @@ impl IvfVectorIndex {
                 }
                 return Ok(None);
             }
+            let any_exact = self.has_exact_tv01 && item_is_exact.iter().any(|&ex| ex);
             let rebuild_cfg = IvfBuildConfig {
                 dim: self.dim,
                 metric: self.metric,
                 nlist: self.nlist.min(meta.len()).max(1),
-                store_exact_f32: self.has_exact_tv01,
+                store_exact_f32: any_exact,
                 rabitq_bits: self.rabitq_bits,
                 rot_seed: self.rot_seed,
                 key_ring: active_kr.cloned(),
@@ -2413,6 +2421,7 @@ impl IvfVectorIndex {
                 &meta,
                 &adapted,
                 preserve_raw_ids.then_some(rebuilt_raw_ids.as_slice()),
+                Some(item_is_exact.as_slice()),
                 &rebuild_cfg,
                 out_path,
                 workers,
@@ -13588,6 +13597,138 @@ mod tests {
         );
         let reopened = IvfVectorIndex::open_local(&child_out).unwrap();
         assert_eq!(reopened.len(), 2_399);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compaction_mixed_skew_preserves_exact_vectors_and_does_not_label_sq8_exact() {
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_mixed_skew_compact_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let dim = 32usize;
+        let mut rng = Rng64::from_seed(0x5CE0_C105_7E40_0002);
+        let mut items = Vec::with_capacity(240);
+        for i in 0..240usize {
+            let mut v = vec![0.0f32; dim];
+            let axis = if i < 200 {
+                0
+            } else if i < 220 {
+                8
+            } else {
+                16
+            };
+            v[axis] = 10.0;
+            for x in &mut v {
+                *x += (rng.next_f64() as f32 - 0.5) * 0.2;
+            }
+            l2_normalize(&mut v);
+            items.push(IvfVectorItem {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                tenant_id: "t1".into(),
+                vector: v,
+            });
+        }
+        let orig_by_id: HashMap<(TraceId, SpanId), Vec<f32>> = items
+            .iter()
+            .map(|it| ((it.trace_id, it.span_id), it.vector.clone()))
+            .collect();
+
+        let cfg = IvfBuildConfig {
+            dim,
+            metric: DistanceMetric::Cosine,
+            nlist: 3,
+            kmeans_iters: 10,
+            store_exact_f32: true,
+            seed: 55,
+            ..IvfBuildConfig::default()
+        };
+        let mixed_path = dir.join("mixed_skew.tivf");
+        let idx = IvfVectorIndex::build_and_save_with_limits(&items, &cfg, &mixed_path, 1, 2_000)
+            .unwrap();
+        assert!(idx.summary().has_exact_tv01);
+        assert!(idx.directory.iter().any(|d| d.count > 0 && d.exact_len == 0));
+        assert!(idx.directory.iter().any(|d| d.count > 0 && d.exact_len > 0));
+
+        // Compact excluding one vector from the oversized cluster.
+        let mut excluded = HashSet::new();
+        let mut packed = [0u8; 24];
+        packed[..16].copy_from_slice(&items[0].trace_id.0);
+        packed[16..24].copy_from_slice(&items[0].span_id.0);
+        excluded.insert(packed);
+        let out_path = dir.join("mixed_skew_compacted.tivf");
+        let compacted = idx
+            .compact_excluding_ids_and_traces(&excluded, &HashSet::new(), &out_path)
+            .unwrap()
+            .expect("survivors remain")
+            .expect("index should be rewritten");
+        assert_eq!(compacted.len(), 239);
+        assert!(
+            compacted.summary().has_exact_tv01,
+            "small clusters must retain exact TV01 blocks after compaction"
+        );
+        assert!(
+            compacted
+                .directory
+                .iter()
+                .any(|d| d.count > 0 && d.exact_len == 0),
+            "clusters decoded from SQ8 must not be written as exact TV01 blocks"
+        );
+
+        // Verify every surviving vector in every exact TV01 block is bit-identical to its original.
+        let file_bytes = fs::read(&out_path).unwrap();
+        let rq_rec_len = compacted.rabitq_words * 8 + 40;
+        let mut exact_checked = 0usize;
+        for (cid, d) in compacted.directory.iter().enumerate() {
+            if d.count == 0 || d.exact_len == 0 {
+                continue;
+            }
+            let rq_start = d.rabitq_off as usize;
+            let rq_enc = &file_bytes[rq_start..rq_start + d.rabitq_len as usize];
+            let rq_raw = decompress_ivf_block(rq_enc).unwrap();
+            let ex_start = d.exact_off as usize;
+            let ex_enc = &file_bytes[ex_start..ex_start + d.exact_len as usize];
+            let vals = decode_f32_tensor_lossless(ex_enc, MAX_TENSOR_ELEMS).unwrap();
+            for i in 0..d.count as usize {
+                let off = i * rq_rec_len;
+                let tid = TraceId(rq_raw[off..off + 16].try_into().unwrap());
+                let sid = SpanId(rq_raw[off + 16..off + 24].try_into().unwrap());
+                let orig = orig_by_id.get(&(tid, sid)).unwrap();
+                let got = &vals[i * dim..(i + 1) * dim];
+                for (j, (&a, &b)) in orig.iter().zip(got.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "cluster {cid} row {i} dim {j} lost bit-exact f32 precision ({a} vs {b})"
+                    );
+                }
+                exact_checked += 1;
+            }
+        }
+        assert!(
+            exact_checked >= 35,
+            "expected small-cluster vectors to stay exact, checked only {exact_checked}"
+        );
+
+        // Positive control: search on small cluster uses exact rerank, search on oversized cluster does not.
+        let (small_hits, small_stats) = compacted
+            .search_with_stats(&items[205].vector, 5, 1, None)
+            .unwrap();
+        assert!(small_stats.used_exact_rerank);
+        assert_eq!(small_hits[0].trace_id, items[205].trace_id);
+        assert!(small_hits[0].distance <= 1e-6);
+
+        let (_skew_hits, skew_stats) = compacted
+            .search_with_stats(&items[1].vector, 5, 1, None)
+            .unwrap();
+        assert!(
+            !skew_stats.used_exact_rerank,
+            "oversized SQ8-only cluster must not report used_exact_rerank after compaction"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
