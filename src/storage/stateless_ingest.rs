@@ -2179,6 +2179,10 @@ impl IngestBuffer {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(cfg.flush_interval_ms))
     }
 
+    fn has_active_drain(&self) -> bool {
+        self.drains.values().any(|w| !w.failed)
+    }
+
     /// Take every buffered span for one flush. Returns the spans, their estimated bytes (now
     /// counted as in flight) and the drain ticket. A non-empty batch stays recorded until
     /// [`Self::finish_drain`] reports how its flush ended.
@@ -2715,18 +2719,23 @@ impl StatelessIngestorCore {
     }
 
     fn flush_if_due(&self) {
-        let batch_to_flush = {
-            let Ok(mut guard) = self.buffer.lock() else {
-                return;
+        loop {
+            let batch_to_flush = {
+                let Ok(mut guard) = self.buffer.lock() else {
+                    return;
+                };
+                if guard.should_flush(&self.config) && !guard.has_active_drain() {
+                    Some(guard.drain_for_flush())
+                } else {
+                    None
+                }
             };
-            if guard.should_flush(&self.config) {
-                Some(guard.drain_for_flush())
-            } else {
-                None
+            let Some((batch, batch_bytes, ticket)) = batch_to_flush else {
+                break;
+            };
+            if self.flush_batch(batch, batch_bytes, ticket).is_err() {
+                break;
             }
-        };
-        if let Some((batch, batch_bytes, ticket)) = batch_to_flush {
-            let _ = self.flush_batch(batch, batch_bytes, ticket);
         }
     }
 
@@ -3888,10 +3897,11 @@ impl StatelessS3Ingestor {
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(e);
             }
-            if guard.should_flush(&self.core.config) {
+            if guard.should_flush(&self.core.config) && !guard.has_active_drain() {
                 (Some(guard.drain_for_flush()), prior_len)
             } else {
-                // Spans are safely retained in the retry buffer; count accepted now.
+                // Spans are safely retained in the retry buffer (or queued behind an active
+                // in-flight drain to preserve commit ordering); count accepted now.
                 self.core
                     .spans_ingested_total
                     .fetch_add(accepted as u64, Ordering::Relaxed);
@@ -3904,10 +3914,16 @@ impl StatelessS3Ingestor {
             let flush_res = self.core.flush_batch_inner(&batch);
             match flush_res {
                 Ok(mut receipt) => {
-                    if let Ok(mut guard) = self.core.buffer.lock() {
+                    let needs_followup = if let Ok(mut guard) = self.core.buffer.lock() {
                         in_flight.disarm();
                         guard.finish_drain(batch_bytes, ticket, true);
                         self.core.drain_done.notify_all();
+                        !guard.spans.is_empty()
+                    } else {
+                        false
+                    };
+                    if needs_followup {
+                        self.ensure_bg_flusher_started();
                     }
                     self.core
                         .spans_ingested_total
@@ -4019,41 +4035,21 @@ impl StatelessS3Ingestor {
         let in_apply = crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let deadline = (!in_apply).then(|| Instant::now() + Duration::from_secs(wait_secs));
-        // The only drain round: the spans buffered now, plus a registration on every batch that
-        // other threads drained earlier and are still flushing.
-        let (own_drain, mut waiter) = {
+        // Wait for every batch that other threads drained earlier BEFORE draining and flushing
+        // any currently buffered spans so manifest commit order always matches drain order.
+        let mut waiter = {
             let mut guard = self
                 .core
                 .buffer
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let tickets = guard.watch_drains_in_flight();
-            let own_drain = if guard.spans.is_empty() {
-                None
-            } else {
-                Some(guard.drain_for_flush())
-            };
-            let waiter = DrainWaiter {
+            DrainWaiter {
                 buffer: &self.core.buffer,
                 tickets,
-            };
-            (own_drain, waiter)
-        };
-        if let Some((batch, batch_bytes, ticket)) = own_drain {
-            // On failure `flush_batch` puts the earlier spans back in the buffer.
-            if let Err(e) = self.core.flush_batch(batch, batch_bytes, ticket) {
-                if matches!(e, DbError::Unavailable { .. }) {
-                    return Err(e);
-                }
-                self.core
-                    .backpressure_rejections
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(DbError::ResourceExhausted(format!(
-                    "stateless ingest batch larger than max_retry_bytes={max_retry_bytes}B was not written because the spans buffered before it could not be flushed: {e}"
-                )));
             }
-        }
-        {
+        };
+        let own_drain = {
             let mut guard = self
                 .core
                 .buffer
@@ -4092,6 +4088,25 @@ impl StatelessS3Ingestor {
                 )));
             }
             waiter.release(&mut guard);
+            if guard.spans.is_empty() {
+                None
+            } else {
+                Some(guard.drain_for_flush())
+            }
+        };
+        if let Some((batch, batch_bytes, ticket)) = own_drain {
+            // On failure `flush_batch` puts the earlier spans back in the buffer.
+            if let Err(e) = self.core.flush_batch(batch, batch_bytes, ticket) {
+                if matches!(e, DbError::Unavailable { .. }) {
+                    return Err(e);
+                }
+                self.core
+                    .backpressure_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(DbError::ResourceExhausted(format!(
+                    "stateless ingest batch larger than max_retry_bytes={max_retry_bytes}B was not written because the spans buffered before it could not be flushed: {e}"
+                )));
+            }
         }
         match self.core.flush_batch_inner(&spans) {
             Ok(mut receipt) => {
@@ -4157,8 +4172,7 @@ impl StatelessS3Ingestor {
         if incoming_bytes > self.core.config.max_retry_bytes {
             return self.ingest_oversized_async(spans);
         }
-        // An empty drain records no batch, so the early return below leaves nothing in flight.
-        let (batch, batch_bytes, ticket) = {
+        {
             let mut guard = self
                 .core
                 .buffer
@@ -4179,24 +4193,22 @@ impl StatelessS3Ingestor {
                     .spans_ingested_total
                     .fetch_add(accepted as u64, Ordering::Relaxed);
             }
-            guard.drain_for_flush()
-        };
-        if batch.is_empty() {
-            return Ok(StatelessFlushReceipt {
-                flushed: false,
-                spans_accepted: 0,
-                spans_flushed: 0,
-                manifest_version: self.core.last_manifest_version.load(Ordering::Acquire),
-                segment_key: None,
-                tidx_key: None,
-                segment_id: None,
-                segment_bytes: 0,
-                cas_retries: 0,
-            });
         }
-        let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
-        receipt.spans_accepted = accepted;
-        Ok(receipt)
+        if let Some(mut receipt) = self.flush_now()? {
+            receipt.spans_accepted = accepted;
+            return Ok(receipt);
+        }
+        Ok(StatelessFlushReceipt {
+            flushed: accepted > 0,
+            spans_accepted: accepted,
+            spans_flushed: accepted,
+            manifest_version: self.core.last_manifest_version.load(Ordering::Acquire),
+            segment_key: None,
+            tidx_key: None,
+            segment_id: None,
+            segment_bytes: 0,
+            cas_retries: 0,
+        })
     }
 
     /// Force an immediate flush of any currently buffered spans to S3 and commit via optimistic CAS,
@@ -9436,6 +9448,130 @@ mod tests {
             if !fail_first {
                 assert!(ingestor.flush_now().unwrap().is_none());
             }
+            drop(ingestor);
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+    }
+
+    #[test]
+    fn test_async_stateless_ingest_preserves_batch_commit_order_and_retry_order() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        for fail_first in [false, true] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let mut release_guard = ReleaseOnDrop(Some(release_tx));
+            let store = Arc::new(FirstSegmentPutBlocks {
+                inner: InMemoryObjectStore::new(),
+                segment_puts: AtomicU64::new(0),
+                entered: Mutex::new(entered_tx),
+                release: Mutex::new(release_rx),
+                fail_first,
+            });
+            let cache_dir = std::env::temp_dir().join(format!(
+                "tdb_async_order_{fail_first}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let cfg = StatelessS3Config {
+                durability: StatelessDurability::Async,
+                max_batch_spans: 2,
+                max_batch_bytes: 1024 * 1024,
+                max_retry_bytes: 4 * 1024 * 1024,
+                flush_interval_ms: 20,
+                local_cache_dir: cache_dir.clone(),
+                max_cache_bytes: 1024 * 1024,
+                prefix: "async-order".into(),
+                ..StatelessS3Config::default()
+            };
+            let ingestor =
+                StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let mut v_old = make_span(1_000, "gpt-5");
+            v_old.trace_id = tid;
+            v_old.span_id = sid;
+            v_old.name = "running".into();
+
+            let mut v_new = v_old.clone();
+            v_new.name = "final".into();
+            let other = make_span(2_000, "gpt-5");
+
+            // 1. Ingest older version ("running"); wait until background timer drains it and blocks in PUT.
+            let r1 = ingestor.ingest_spans(vec![v_old]).unwrap();
+            assert!(!r1.flushed);
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first batch must reach segment PUT");
+
+            // 2. While first batch is blocked in PUT, ingest newer version ("final") in a batch
+            //    that hits max_batch_spans == 2.
+            let r2 = ingestor.ingest_spans(vec![v_new, other]).unwrap();
+            assert_eq!(r2.spans_accepted, 2);
+
+            // 3. Unblock first PUT (commits when fail_first=false, errors when fail_first=true).
+            release_guard.0.take().unwrap().send(()).unwrap();
+
+            // Wait for the background flusher to settle and flush any remaining spans.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match ingestor.flush_now() {
+                    Ok(_) => {
+                        let st = ingestor.stats();
+                        if st.spans_buffered == 0 && st.cas_commits >= 1 {
+                            break;
+                        }
+                    }
+                    Err(_) if Instant::now() < deadline => {}
+                    Err(e) => {
+                        panic!("flush_now failed after unblocking PUT (fail_first={fail_first}): {e}")
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out draining async ingestor");
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // 4. Read S before and after compaction: newer acknowledged version ("final") must win!
+            let reader =
+                StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone())
+                    .unwrap();
+            let found: Vec<Span> = reader
+                .scan_all()
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.trace_id == tid && s.span_id == sid)
+                .collect();
+            assert_eq!(
+                found.len(),
+                1,
+                "expected 1 merged span for S (fail_first={fail_first})"
+            );
+            assert_eq!(
+                found[0].name, "final",
+                "newer acknowledged version must win over older version (fail_first={fail_first})"
+            );
+
+            let _ = ingestor.compact_segments(2).unwrap();
+            let reader2 =
+                StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg).unwrap();
+            let after_compact: Vec<Span> = reader2
+                .scan_all()
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.trace_id == tid && s.span_id == sid)
+                .collect();
+            assert_eq!(after_compact.len(), 1);
+            assert_eq!(
+                after_compact[0].name, "final",
+                "newer acknowledged version must remain winner after compaction (fail_first={fail_first})"
+            );
+
             drop(ingestor);
             let _ = fs::remove_dir_all(&cache_dir);
         }
