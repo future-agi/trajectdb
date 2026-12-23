@@ -18671,6 +18671,10 @@ struct EvalContextExtras {
     hybrid_rrf_scores: Option<HybridScoreCache>,
     /// One complete vector of scores per hybrid expression, indexed by filtered row.
     ranked_rrf: Option<Arc<HashMap<String, Vec<f64>>>>,
+    /// Conversation IDs whose visible traces match a `TRAJECTORY` pattern (any-trace semantics).
+    trajectory_conversations: HashMap<String, HashSet<String>>,
+    /// User IDs whose visible traces match a `TRAJECTORY` pattern (any-trace semantics).
+    trajectory_users: HashMap<String, HashSet<String>>,
     /// `(optional_col_lower, bm25_query_string, (trace_id, span_id) -> bm25_score)`
     hybrid_bm25_scores: Option<HybridBm25ScoreCache>,
     /// `(col_name_lower, query_str) -> exact corpus-wide Okapi BM25 stats for custom tables`
@@ -41969,7 +41973,9 @@ fn execute_select_leaf_inner(
                     && matches!(
                         stmt.from,
                         TableRef::Traces | TableRef::Users | TableRef::Conversations
-                    ) && qctx.exclude_migrated_ring.is_none()
+                    ) && (all_hints.trajectory_patterns.is_empty()
+                        || matches!(stmt.from, TableRef::Traces))
+                    && qctx.exclude_migrated_ring.is_none()
                     && stmt.joins.is_empty()
                     && stmt.sample.is_none()
                     && !stmt_has_window(&stmt)
@@ -44094,20 +44100,99 @@ fn execute_select_leaf_inner(
     }
 
     if !all_hints.trajectory_patterns.is_empty() {
+        let active_db = qctx.active_database.as_deref();
+        let from_ok = table_ref_may_support_trajectory(db, &stmt.from, active_db);
+        let join_ok = stmt
+            .joins
+            .iter()
+            .any(|jc| table_ref_may_support_trajectory(db, &jc.table, active_db));
+        if !from_ok && !join_ok {
+            return Err(DbError::InvalidArgument(
+                "TRAJECTORY requires a span, trace, score, conversation, user, or trace_id-bearing table source".into(),
+            ));
+        }
+
         let missing: Vec<String> = all_hints
             .trajectory_patterns
             .iter()
             .filter(|p| !ctx.trajectory_traces.contains_key(*p))
             .cloned()
             .collect();
-        if !missing.is_empty() {
-            if !legacy_traj_eval {
-                let mut traj_prefilter_attrs: Vec<String> = Vec::new();
-                let traj_prefilter = build_trajectory_prefilter(
-                    stmt.where_clause.as_ref(),
-                    &mut traj_prefilter_attrs,
-                    &ctx,
+        let need_entity_traj_maps = matches!(
+            stmt.from,
+            TableRef::Conversations | TableRef::Users
+        ) || stmt
+            .joins
+            .iter()
+            .any(|jc| matches!(jc.table, TableRef::Conversations | TableRef::Users));
+
+        let mut aux_traj_spans: Vec<Span> = Vec::new();
+        if (!missing.is_empty() || need_entity_traj_maps) && !need_spans {
+            // Non-span FROM sources (e.g. `scores`, `scores JOIN spans`, or a custom table with
+            // `trace_id`) did not populate `loaded_spans`; scan RLS-visible spans lock-free so
+            // TRAJECTORY evaluates against the caller's visible traces rather than an empty slice.
+            let had_guard = guard_opt.take().is_some();
+            let span_filter = crate::engine::SpanScanFilter {
+                rls_policies: if span_rls_policies.is_empty() {
+                    None
+                } else {
+                    Some(span_rls_policies.as_slice())
+                },
+                ..Default::default()
+            };
+            aux_traj_spans = db.scan_spans_bounded(&span_filter)?;
+            if let Some(ref ex) = qctx.exclude_migrated_ring {
+                aux_traj_spans.retain(|sp| !ex.should_exclude_span(sp));
+            }
+            if !span_rls_policies.is_empty() {
+                let mh = {
+                    let g = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    g.merkle.read_handle()
+                };
+                let mut kept = Vec::with_capacity(aux_traj_spans.len());
+                for mut sp in aux_traj_spans {
+                    if span_policy_needs_payload
+                        || deferred_policy_value(&sp, &span_rls_policies, &span_extensions)
+                    {
+                        let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, &mh)?;
+                        if hbytes > 0 {
+                            qctx.reserve_memory(hbytes)?;
+                        }
+                    }
+                    let row = span_to_row_with_exts(&sp, &span_extensions);
+                    if row_satisfies_rls(&row, &span_rls_policies) {
+                        kept.push(sp);
+                    }
+                }
+                aux_traj_spans = kept;
+            }
+            if had_guard {
+                guard_opt = Some(
+                    db.inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
                 );
+            }
+        }
+
+        if !missing.is_empty() {
+            if !need_spans {
+                let visible_refs: Vec<&Span> = aux_traj_spans.iter().collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &visible_refs, &mut ctx)?;
+            } else if !legacy_traj_eval {
+                let mut traj_prefilter_attrs: Vec<String> = Vec::new();
+                let traj_prefilter = if matches!(stmt.from, TableRef::Spans) {
+                    build_trajectory_prefilter(
+                        stmt.where_clause.as_ref(),
+                        &mut traj_prefilter_attrs,
+                        &ctx,
+                    )
+                } else {
+                    None
+                };
                 let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
                 let needs_attr_hydrate = |sp: &Span| -> bool {
                     traj_prefilter_attrs.iter().any(|k| {
@@ -44151,6 +44236,50 @@ fn execute_select_leaf_inner(
                 let all_refs: Vec<&Span> = loaded_spans.iter().collect();
                 evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
             }
+        }
+
+        if need_entity_traj_maps {
+            let check_span_rls = need_spans && !derived_span_rollup_rls && !span_rls_policies.is_empty();
+            let entity_spans: &[Span] = if need_spans {
+                &loaded_spans
+            } else {
+                &aux_traj_spans
+            };
+            let mut traj_convs: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut traj_users: HashMap<String, HashSet<String>> = HashMap::new();
+            for (pat, matched_tids) in &ctx.trajectory_traces {
+                let mut cset = HashSet::new();
+                let mut uset = HashSet::new();
+                for sp in entity_spans {
+                    if !matched_tids.contains(&sp.trace_id) {
+                        continue;
+                    }
+                    if check_span_rls {
+                        let row = span_to_row_with_exts(sp, &span_extensions);
+                        if !row_satisfies_rls(&row, &span_rls_policies) {
+                            continue;
+                        }
+                    }
+                    let cid = if !sp.conversation_id.is_empty() {
+                        sp.conversation_id.clone()
+                    } else if !sp.session_id.is_empty() {
+                        sp.session_id.clone()
+                    } else {
+                        sp.display_trace_id().into_owned()
+                    };
+                    cset.insert(cid);
+                    if !sp.user_id.is_empty() {
+                        uset.insert(sp.user_id.clone());
+                    }
+                }
+                traj_convs.insert(pat.clone(), cset);
+                traj_users.insert(pat.clone(), uset);
+            }
+            let ex = ctx
+                .extras
+                .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+            ex.trajectory_conversations = traj_convs;
+            ex.trajectory_users = traj_users;
         }
     }
 
@@ -50168,6 +50297,76 @@ fn finish_select_with_scratch(
     })
 }
 
+/// Returns `true` when `tref` is a source that carries `trace_id`, `conversation_id`, or `user_id`
+/// for `TRAJECTORY` evaluation (or is a derived/view/CTE source whose output columns may include
+/// `trace_id`). Built-in metadata tables, tableless `__dual__`, and custom tables lacking a
+/// `trace_id` column return `false` so `TRAJECTORY` is rejected explicitly rather than silently
+/// returning zero rows.
+fn table_ref_may_support_trajectory(
+    db: &TrajectDb,
+    tref: &TableRef,
+    active_db: Option<&str>,
+) -> bool {
+    match tref {
+        TableRef::Spans
+        | TableRef::Traces
+        | TableRef::Conversations
+        | TableRef::Users
+        | TableRef::Scores
+        | TableRef::DatasetNamed { .. }
+        | TableRef::ExperimentNamed { .. }
+        | TableRef::Checkpoints
+        | TableRef::PromptCacheStats
+        | TableRef::RlSignals
+        | TableRef::SensorFrames
+        | TableRef::Plans
+        | TableRef::MediaAssets
+        | TableRef::ComputerActions
+        | TableRef::VoiceSessions
+        | TableRef::VoiceTurns
+        | TableRef::MediaTracks
+        | TableRef::Subquery(_)
+        | TableRef::ExternalParquet { .. }
+        | TableRef::ExternalIceberg { .. }
+        | TableRef::RollupView { .. }
+        | TableRef::RolloutForest { .. } => true,
+        TableRef::Datasets
+        | TableRef::Experiments
+        | TableRef::Memories
+        | TableRef::Generations
+        | TableRef::StorageTiers
+        | TableRef::QueryLog
+        | TableRef::TableStats
+        | TableRef::AttributeCatalog => false,
+        TableRef::MaterializedView(name) => {
+            let low = name.trim().to_ascii_lowercase();
+            if low.is_empty()
+                || low == "__dual__"
+                || low.starts_with("system.")
+                || low.starts_with("pg_catalog.")
+                || low.starts_with("information_schema.")
+            {
+                return false;
+            }
+            let candidates = [
+                active_db
+                    .filter(|d| !d.eq_ignore_ascii_case("default"))
+                    .map(|d| format!("{d}.{name}")),
+                Some(name.clone()),
+            ];
+            for cand in candidates.into_iter().flatten() {
+                if let Ok(schema) = db.custom_tables().describe_table(&cand) {
+                    return schema
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case("trace_id"));
+                }
+            }
+            true
+        }
+    }
+}
+
 fn collect_stmt_index_predicates(stmt: &SelectStmt, hints: &mut PushdownHints) {
     if let Some(w) = &stmt.where_clause {
         collect_all_index_predicates(w, hints);
@@ -53010,12 +53209,26 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 )));
                 return JsonValue::Bool(false);
             };
-            let matched = row
-                .get("trace_id")
-                .and_then(|v| v.as_str())
-                .map(|s| TraceId::parse_lossless(s).0)
-                .map(|tid| set.contains(&tid))
-                .unwrap_or(false);
+            let matched = if let Some(tid_str) = row.get("trace_id").and_then(|v| v.as_str()) {
+                let tid = TraceId::parse_lossless(tid_str).0;
+                set.contains(&tid)
+            } else if let Some(cid) = row.get("conversation_id").and_then(|v| v.as_str())
+                && let Some(cset) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.trajectory_conversations.get(pat))
+            {
+                cset.contains(cid)
+            } else if let Some(uid) = row.get("user_id").and_then(|v| v.as_str())
+                && let Some(uset) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.trajectory_users.get(pat))
+            {
+                uset.contains(uid)
+            } else {
+                false
+            };
             JsonValue::Bool(matched)
         }
         Expr::QualifiedTrajectory(qp) => {
@@ -53027,13 +53240,38 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 return JsonValue::Bool(false);
             };
             let qual_tid = format!("{alias}.trace_id");
-            let matched = row
+            let qual_cid = format!("{alias}.conversation_id");
+            let qual_uid = format!("{alias}.user_id");
+            let matched = if let Some(tid_str) = row
                 .get(&qual_tid)
                 .or_else(|| row.get("trace_id"))
                 .and_then(|v| v.as_str())
-                .map(|s| TraceId::parse_lossless(s).0)
-                .map(|tid| set.contains(&tid))
-                .unwrap_or(false);
+            {
+                let tid = TraceId::parse_lossless(tid_str).0;
+                set.contains(&tid)
+            } else if let Some(cid) = row
+                .get(&qual_cid)
+                .or_else(|| row.get("conversation_id"))
+                .and_then(|v| v.as_str())
+                && let Some(cset) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.trajectory_conversations.get(pattern))
+            {
+                cset.contains(cid)
+            } else if let Some(uid) = row
+                .get(&qual_uid)
+                .or_else(|| row.get("user_id"))
+                .and_then(|v| v.as_str())
+                && let Some(uset) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.trajectory_users.get(pattern))
+            {
+                uset.contains(uid)
+            } else {
+                false
+            };
             JsonValue::Bool(matched)
         }
         Expr::Binary { left, op, right } => match op {

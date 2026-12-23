@@ -744,3 +744,165 @@ fn test_trajectory_matches_similar_in_select_having_case_orderby() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_trajectory_on_scores_joins_conversations_users_and_custom_tables() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_traj_sources_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let r1 = SpanId::new_random();
+    let r2 = SpanId::new_random();
+
+    db.ingest_spans(vec![
+        Span {
+            trace_id: t1,
+            span_id: r1,
+            kind: SpanKind::Agent,
+            conversation_id: "conv_hit".into(),
+            user_id: "user_hit".into(),
+            start_ns: 1_000,
+            end_ns: 5_000,
+            step_index: 0,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            parent_span_id: Some(r1),
+            kind: SpanKind::Tool,
+            tool_name: "bash".into(),
+            status: SpanStatus::Error,
+            conversation_id: "conv_hit".into(),
+            user_id: "user_hit".into(),
+            start_ns: 2_000,
+            end_ns: 3_000,
+            step_index: 1,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t2,
+            span_id: r2,
+            kind: SpanKind::Agent,
+            conversation_id: "conv_miss".into(),
+            user_id: "user_miss".into(),
+            start_ns: 6_000,
+            end_ns: 9_000,
+            step_index: 0,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t2,
+            span_id: SpanId::new_random(),
+            parent_span_id: Some(r2),
+            kind: SpanKind::Tool,
+            tool_name: "read".into(),
+            status: SpanStatus::Ok,
+            conversation_id: "conv_miss".into(),
+            user_id: "user_miss".into(),
+            start_ns: 7_000,
+            end_ns: 8_000,
+            step_index: 1,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+
+    db.put_score(EvalScore {
+        score_id: "sc_hit".into(),
+        trace_id: t1,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.0),
+        value_bool: Some(false),
+        value_cat: None,
+        source: ScoreSource::LlmJudge,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: "exp1".into(),
+        dataset_item_id: "item1".into(),
+        created_ns: 10_000,
+        version_ns: 10_000,
+    })
+    .unwrap();
+    db.put_score(EvalScore {
+        score_id: "sc_miss".into(),
+        trace_id: t2,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(1.0),
+        value_bool: Some(true),
+        value_cat: None,
+        source: ScoreSource::LlmJudge,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: "exp1".into(),
+        dataset_item_id: "item2".into(),
+        created_ns: 11_000,
+        version_ns: 11_000,
+    })
+    .unwrap();
+
+    db.query("CREATE TABLE items (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO items (id, label) VALUES (1, 'a')")
+        .unwrap();
+
+    // Positive control: spans-first JOIN scores with s.TRAJECTORY matches t1.
+    let ctrl = db
+        .query("SELECT s.trace_id FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id WHERE s.TRAJECTORY 'TOOL(bash, ERROR)'")
+        .unwrap();
+    assert!(!ctrl.rows.is_empty());
+
+    // (a) FROM scores WHERE TRAJECTORY
+    let qa = db
+        .query("SELECT count() FROM scores WHERE TRAJECTORY 'TOOL(bash, ERROR)'")
+        .unwrap();
+    assert_eq!(qa.rows[0][0].as_i64(), Some(1), "scores WHERE TRAJECTORY failed: {:?}", qa.rows);
+
+    // (b) scores JOIN spans WHERE s.TRAJECTORY
+    let qb = db
+        .query("SELECT sc.trace_id FROM scores sc JOIN spans s ON sc.trace_id = s.trace_id WHERE s.TRAJECTORY 'TOOL(bash, ERROR)'")
+        .unwrap();
+    assert!(!qb.rows.is_empty(), "scores JOIN spans WHERE s.TRAJECTORY returned empty");
+    assert_eq!(qb.rows[0][0].as_str(), Some(t1.to_hex().as_str()));
+
+    // (c) conversations & users WHERE TRAJECTORY / NOT TRAJECTORY
+    let qc = db
+        .query("SELECT count() FROM conversations WHERE TRAJECTORY 'TOOL(bash)'")
+        .unwrap();
+    assert_eq!(qc.rows[0][0].as_i64(), Some(1), "conversations WHERE TRAJECTORY failed: {:?}", qc.rows);
+    let qc_not = db
+        .query("SELECT count() FROM conversations WHERE NOT TRAJECTORY 'TOOL(bash)'")
+        .unwrap();
+    assert_eq!(qc_not.rows[0][0].as_i64(), Some(1), "conversations WHERE NOT TRAJECTORY failed: {:?}", qc_not.rows);
+
+    let qu = db
+        .query("SELECT count() FROM users WHERE TRAJECTORY 'TOOL(bash)'")
+        .unwrap();
+    assert_eq!(qu.rows[0][0].as_i64(), Some(1), "users WHERE TRAJECTORY failed: {:?}", qu.rows);
+    let qu_not = db
+        .query("SELECT count() FROM users WHERE NOT TRAJECTORY 'TOOL(bash)'")
+        .unwrap();
+    assert_eq!(qu_not.rows[0][0].as_i64(), Some(1), "users WHERE NOT TRAJECTORY failed: {:?}", qu_not.rows);
+
+    // (d) scores WHERE NOT TRAJECTORY
+    let qd = db
+        .query("SELECT count() FROM scores WHERE NOT TRAJECTORY 'TOOL(bash, ERROR)'")
+        .unwrap();
+    assert_eq!(qd.rows[0][0].as_i64(), Some(1), "scores WHERE NOT TRAJECTORY failed: {:?}", qd.rows);
+
+    // (e) Custom table without trace_id must fail with a clear error rather than silently returning 0.
+    let qe = db.query("SELECT count() FROM items WHERE TRAJECTORY 'TOOL(bash)'");
+    assert!(
+        qe.is_err(),
+        "TRAJECTORY on a custom table without trace_id must return an error, got: {qe:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
