@@ -53375,8 +53375,17 @@ impl TrajectDb {
     /// Durably record a first-class [`CompactionEdge`] in `MerkleDagStore` (`compaction_edges.log`),
     /// enforcing fail-closed tenant ownership, DAG-node authorization, acyclicity, and chain depth
     /// bounds, returning its canonical BLAKE3 `edge_id`.
-    pub fn record_compaction_edge(&self, edge: CompactionEdge) -> Result<[u8; 32]> {
+    pub fn record_compaction_edge(&self, mut edge: CompactionEdge) -> Result<[u8; 32]> {
         self.ensure_writable()?;
+        let old_computed_id = edge.compute_canonical_id();
+        let canon_tid = crate::query::compaction::canonical_compaction_trace_id(&edge.trace_id);
+        if canon_tid != edge.trace_id {
+            let valid_id = edge.edge_id == [0u8; 32] || edge.edge_id == old_computed_id;
+            edge.trace_id = canon_tid;
+            if valid_id {
+                edge.edge_id = edge.compute_canonical_id();
+            }
+        }
         let mut referenced_hashes: Vec<[u8; 32]> =
             Vec::with_capacity(edge.compacted_turn_hashes.len() + 3);
         referenced_hashes.push(edge.pre_compaction_head);
@@ -53407,10 +53416,11 @@ impl TrajectDb {
         head: [u8; 32],
     ) -> Result<()> {
         self.ensure_writable()?;
-        self.authorize_compaction_hashes_for_tenant(trace_id, tenant_id, &[head])?;
+        let canon_tid = crate::query::compaction::canonical_compaction_trace_id(trace_id);
+        self.authorize_compaction_hashes_for_tenant(&canon_tid, tenant_id, &[head])?;
 
         let mut db = self.compaction_writer(&[head])?;
-        db.merkle.record_trace_head(trace_id, tenant_id, head)?;
+        db.merkle.record_trace_head(&canon_tid, tenant_id, head)?;
         db.merkle.sync()?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -53433,8 +53443,11 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        let edges = handle.compaction_edges_for_trace(trace_id, tenant_id)?;
-        let recorded_head = handle.trace_head(trace_id, tenant_id)?;
+        let edges = crate::query::compaction::compaction_edges_for_trace_any_spelling(
+            &handle, trace_id, tenant_id,
+        )?;
+        let recorded_head =
+            crate::query::compaction::trace_head_any_spelling(&handle, trace_id, tenant_id)?;
 
         let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
         if self.is_stateless_s3() {
@@ -53526,8 +53539,17 @@ fn is_span_head_behind_recorded_head(
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        let _ = handle.compaction_edges_for_trace(trace_id, tenant_id)?;
+        let edges = crate::query::compaction::compaction_edges_for_trace_any_spelling(
+            &handle, trace_id, tenant_id,
+        )?;
+        let recorded_head =
+            crate::query::compaction::trace_head_any_spelling(&handle, trace_id, tenant_id)?;
         let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
+        if edges.is_empty() && spans.is_empty() && recorded_head.is_none() {
+            return Err(DbError::NotFound(format!(
+                "trace '{trace_id}' not found (tenant '{tenant_id}')"
+            )));
+        }
         if self.is_stateless_s3() {
             handle.index_inline_prompts(&mut spans, true);
         }
@@ -54721,7 +54743,11 @@ fn is_span_head_behind_recorded_head(
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        let _ = handle.compaction_edges_for_trace(trace_id, merkle_tenant_id)?;
+        let _ = crate::query::compaction::compaction_edges_for_trace_any_spelling(
+            &handle,
+            trace_id,
+            merkle_tenant_id,
+        )?;
         handle.index_inline_prompts(&mut spans, true);
         let head_override = spans.iter().rev().find_map(|sp| sp.context_dag_head);
         rehydrate_trajectory_with_handle(

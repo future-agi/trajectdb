@@ -343,6 +343,90 @@ pub fn rehydrate_trajectory_from_head(
     rehydrate_trajectory_with_handle(&merkle, trace_id, tenant_id, head_override, mode)
 }
 
+/// Canonicalize hex/UUID trace IDs to lowercase 32-hex while preserving non-hex trace IDs.
+pub(crate) fn canonical_compaction_trace_id(trace_id: &str) -> String {
+    let trimmed = trace_id.trim();
+    if let Ok(tid) = crate::model::ids::TraceId::from_hex(trimmed) {
+        tid.to_hex()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Candidate trace ID spellings for compaction lookups so records written under dashed, uppercase,
+/// or plain-hex forms of the same 128-bit TraceId are always matched consistently.
+pub(crate) fn compaction_trace_id_candidates(trace_id: &str) -> Vec<String> {
+    let trimmed = trace_id.trim();
+    let mut out = Vec::with_capacity(5);
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if let Ok(tid) = crate::model::ids::TraceId::from_hex(trimmed) {
+        let hex = tid.to_hex();
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        let hex_upper = hex.to_ascii_uppercase();
+        let dashed_upper = dashed.to_ascii_uppercase();
+        push_unique(hex);
+        push_unique(trimmed.to_string());
+        push_unique(dashed);
+        push_unique(hex_upper);
+        push_unique(dashed_upper);
+    } else {
+        push_unique(trimmed.to_string());
+    }
+    out
+}
+
+/// Load tenant-verified compaction edges for `trace_id` across canonical and legacy UUID spellings.
+pub(crate) fn compaction_edges_for_trace_any_spelling(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+) -> Result<Vec<CompactionEdge>> {
+    let mut seen_ids: HashSet<[u8; 32]> = HashSet::new();
+    let mut merged: Vec<CompactionEdge> = Vec::new();
+    for cand in compaction_trace_id_candidates(trace_id) {
+        let edges = merkle.compaction_edges_for_trace(&cand, tenant_id)?;
+        for edge in edges {
+            if seen_ids.insert(edge.edge_id) {
+                merged.push(edge);
+            }
+        }
+    }
+    merged.sort_by(|a, b| {
+        a.compaction_seq
+            .cmp(&b.compaction_seq)
+            .then_with(|| a.timestamp_ns.cmp(&b.timestamp_ns))
+            .then_with(|| a.edge_id.cmp(&b.edge_id))
+    });
+    Ok(merged)
+}
+
+/// Load tenant-verified recorded trace head for `trace_id` across canonical and legacy UUID spellings.
+pub(crate) fn trace_head_any_spelling(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+) -> Result<Option<[u8; 32]>> {
+    let mut found: Option<[u8; 32]> = None;
+    for cand in compaction_trace_id_candidates(trace_id) {
+        let h = merkle.trace_head(&cand, tenant_id)?;
+        if found.is_none() {
+            found = h;
+        }
+    }
+    Ok(found)
+}
+
 /// Lock-free rehydration directly over a [`MerkleReadHandle`].
 pub fn rehydrate_trajectory_with_handle(
     merkle: &MerkleReadHandle,
@@ -352,8 +436,8 @@ pub fn rehydrate_trajectory_with_handle(
     mode: RehydrateMode,
 ) -> Result<RehydratedTrajectory> {
     // Strict fail-closed tenant validation via MerkleReadHandle.
-    let edges = merkle.compaction_edges_for_trace(trace_id, tenant_id)?;
-    let recorded_head = merkle.trace_head(trace_id, tenant_id)?;
+    let edges = compaction_edges_for_trace_any_spelling(merkle, trace_id, tenant_id)?;
+    let recorded_head = trace_head_any_spelling(merkle, trace_id, tenant_id)?;
 
     let mut node_cache: HashMap<Hash256, DagNode> = HashMap::new();
     let live_chain = resolve_live_chain_nodes(
@@ -1275,8 +1359,8 @@ pub fn analyze_compaction_with_handle(
     tenant_id: &str,
     turn_heads: &[Hash256],
 ) -> Result<CompactionAnalysis> {
-    let edges = merkle.compaction_edges_for_trace(trace_id, tenant_id)?;
-    let recorded_head = merkle.trace_head(trace_id, tenant_id)?;
+    let edges = compaction_edges_for_trace_any_spelling(merkle, trace_id, tenant_id)?;
+    let recorded_head = trace_head_any_spelling(merkle, trace_id, tenant_id)?;
     let mut node_cache: HashMap<Hash256, DagNode> = HashMap::new();
 
     // Compute exact nesting depth across trace edges iteratively.
@@ -2136,7 +2220,7 @@ pub fn analyze_fleet_compaction_causality(
         if !item.succeeded {
             total_failed += 1;
         }
-        let edges = merkle.compaction_edges_for_trace(&item.trace_id, &item.tenant_id)?;
+        let edges = compaction_edges_for_trace_any_spelling(&merkle, &item.trace_id, &item.tenant_id)?;
         if !edges.is_empty() {
             compacted_traces += 1;
             total_edges += edges.len();

@@ -1605,3 +1605,115 @@ fn test_rehydrate_sees_turns_ingested_after_recorded_trace_head() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_analyze_compaction_missing_trace_and_uuid_spelling_parity() {
+    use trajectdb::{Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("analyze_compaction_spelling");
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    // (a) Missing trace must return NotFound (both engine API and SQL).
+    let missing = db.analyze_compaction("ffffffffffffffffffffffffffffffff", "default");
+    assert!(
+        matches!(missing, Err(DbError::NotFound(_))),
+        "analyze_compaction on unknown trace must return NotFound, got: {missing:?}"
+    );
+    let missing_sql = db.query("ANALYZE COMPACTION 'ffffffffffffffffffffffffffffffff'");
+    assert!(
+        missing_sql.is_err(),
+        "SQL ANALYZE COMPACTION on unknown trace must return an error, got: {missing_sql:?}"
+    );
+
+    // (b) Trace ingested as plain hex, compaction recorded with dashed UUID spelling.
+    let hex_tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let dashed_tid = "4bf92f35-77b3-4da6-a3ce-929d0e0e4736";
+    let tid = TraceId::from_hex(hex_tid).unwrap();
+
+    let m0 = ChatMessage::new("user", "Initial question about src/engine.rs.");
+    let m1 = ChatMessage::new("assistant", "Detailed inspection of src/engine.rs.");
+    let summary = ChatMessage::new("system", "[Summary] Inspected src/engine.rs.");
+    let next_u = ChatMessage::new("user", "Follow-up question.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![m0.clone(), m1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 2_500,
+        end_ns: 2_600,
+        step_index: 2,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 3_000,
+        end_ns: 4_000,
+        step_index: 3,
+        input_messages: vec![summary.clone(), next_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    let spans = db.get_trace_spans(&tid).unwrap();
+    let pre_head = spans.iter().find(|s| s.step_index == 1).unwrap().context_dag_head.unwrap();
+    let sum_head = spans.iter().find(|s| s.step_index == 2).unwrap().context_dag_head.unwrap();
+    let post_head = spans.iter().find(|s| s.step_index == 3).unwrap().context_dag_head.unwrap();
+
+    let edge = CompactionEdge::new(
+        dashed_tid,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_head.0],
+        sum_head.0,
+        Some(post_head.0),
+        2_800,
+        200,
+        40,
+        "summary_v1",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+
+    // Positive control: dashed spelling sees the compaction edge.
+    let dashed_report = db.analyze_compaction(dashed_tid, "default").unwrap();
+    assert_eq!(dashed_report.compaction_count, 1);
+
+    // Trigger: plain hex spelling must see the exact same compaction count and full-lossless turns.
+    let hex_report = db.analyze_compaction(hex_tid, "default").unwrap();
+    assert_eq!(
+        hex_report.compaction_count, 1,
+        "ANALYZE COMPACTION with plain hex spelling must match dashed UUID compaction record"
+    );
+    let dashed_full = db
+        .rehydrate_trajectory(dashed_tid, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let hex_full = db
+        .rehydrate_trajectory(hex_tid, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    assert_eq!(
+        hex_full.turns.len(),
+        dashed_full.turns.len(),
+        "REHYDRATE FULL_LOSSLESS must return identical turns for hex vs dashed trace_id"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
