@@ -19797,10 +19797,12 @@ fn exec_merkle_scan_pii_json(
     let limit = json_opt_bounded_usize(val, &["limit"], 10_000, 1, 10_000)?;
     let eff_tenant =
         crate::query::executor::resolve_merkle_tenant_scope(db, req_tenant.as_deref(), active_role)?;
-    let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
+    let qctx = db.default_query_ctx(None);
+    let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx(
         db,
         eff_tenant.as_deref(),
         active_role,
+        &qctx,
     )?;
     let mut res = dag.scan_pii_secrets_semiring()?;
     if res.matched_trajectories.len() > limit {
@@ -19844,10 +19846,12 @@ fn exec_merkle_scan_patterns_json(
     let limit = json_opt_bounded_usize(val, &["limit"], 10_000, 1, 10_000)?;
     let eff_tenant =
         crate::query::executor::resolve_merkle_tenant_scope(db, req_tenant.as_deref(), active_role)?;
-    let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
+    let qctx = db.default_query_ctx(None);
+    let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx(
         db,
         eff_tenant.as_deref(),
         active_role,
+        &qctx,
     )?;
     let pat_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
     let mut res = dag.scan_patterns_semiring(&pat_refs, case_insensitive)?;
@@ -19879,10 +19883,12 @@ fn exec_merkle_bm25_json(
     let req_tenant = json_opt_tenant(val)?;
     let eff_tenant =
         crate::query::executor::resolve_merkle_tenant_scope(db, req_tenant.as_deref(), active_role)?;
-    let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
+    let qctx = db.default_query_ctx(None);
+    let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx(
         db,
         eff_tenant.as_deref(),
         active_role,
+        &qctx,
     )?;
     let cfg = crate::query::dag_algebra::Bm25Config { k1, b, top_k };
     let max_threads = std::thread::available_parallelism()
@@ -19911,11 +19917,7 @@ fn exec_merkle_causal_forks_json(
     let req_tenant = json_opt_tenant(val)?;
     let eff_tenant =
         crate::query::executor::resolve_merkle_tenant_scope(db, req_tenant.as_deref(), active_role)?;
-    let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
-        db,
-        eff_tenant.as_deref(),
-        active_role,
-    )?;
+    let qctx = db.default_query_ctx(None);
     let cfg = crate::query::dag_algebra::CausalForkConfig {
         min_support,
         min_failure_lift,
@@ -19925,7 +19927,13 @@ fn exec_merkle_causal_forks_json(
         only_positive_lift,
         require_multi_child_fork,
     };
-    let res = dag.discover_causal_failure_forks(&cfg)?;
+    let res = crate::query::dag_algebra::FactorizedMerkleDag::discover_causal_forks_from_db_with_ctx(
+        db,
+        eff_tenant.as_deref(),
+        active_role,
+        &cfg,
+        &qctx,
+    )?;
     Ok(res.to_json())
 }
 
@@ -19961,11 +19969,23 @@ fn exec_merkle_simulate_kv_json(
     let req_tenant = json_opt_tenant(val)?;
     let eff_tenant =
         crate::query::executor::resolve_merkle_tenant_scope(db, req_tenant.as_deref(), active_role)?;
-    let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
-        db,
-        eff_tenant.as_deref(),
-        active_role,
-    )?;
+    let qctx = db.default_query_ctx(None);
+    let dag = if strip_dynamic_root_prefix {
+        crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx(
+            db,
+            eff_tenant.as_deref(),
+            active_role,
+            &qctx,
+        )?
+    } else {
+        crate::query::dag_algebra::FactorizedMerkleDag::from_db_headers_only_with_role_and_ctx(
+            db,
+            eff_tenant.as_deref(),
+            active_role,
+            &qctx,
+        )?
+        .0
+    };
     let cfg = crate::query::dag_algebra::KvCounterfactualConfig {
         input_usd_per_1m,
         cached_input_usd_per_1m,

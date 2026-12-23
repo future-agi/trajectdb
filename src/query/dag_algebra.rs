@@ -604,12 +604,91 @@ impl FactorizedMerkleDag {
     }
 
     /// Build directly from a live [`TrajectDb`] instance with both explicit `tenant_filter`
-    /// and RBAC/RLS enforcement for `active_role`.
+    /// and RBAC/RLS enforcement for `active_role`, inheriting the database's default query
+    /// memory budget and deadline.
     pub fn from_db_with_role(
         db: &TrajectDb,
         tenant_filter: Option<&str>,
         active_role: Option<&str>,
     ) -> Result<Self> {
+        let qctx = db.default_query_ctx(None);
+        Self::from_db_with_role_and_ctx(db, tenant_filter, active_role, &qctx)
+    }
+
+    /// Build directly from a live [`TrajectDb`] instance under an explicit
+    /// [`crate::query::executor::QueryExecutionContext`], charging span scans, DAG nodes, and
+    /// prompt payload buffers against the query memory budget and checking deadline/cancellation.
+    pub fn from_db_with_role_and_ctx(
+        db: &TrajectDb,
+        tenant_filter: Option<&str>,
+        active_role: Option<&str>,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<Self> {
+        let (dag, _, _) =
+            Self::from_db_with_role_and_ctx_inner(db, tenant_filter, active_role, qctx, true)?;
+        Ok(dag)
+    }
+
+    /// Build a header-only [`FactorizedMerkleDag`] (without reading Merkle chunk payloads) under
+    /// `qctx`, returning the node-hash-to-chunk-hash map and [`crate::storage::merkle_dag::MerkleReadHandle`]
+    /// so callers such as `DISCOVER CAUSAL_FORKS` can hydrate previews only for returned rows.
+    pub fn from_db_headers_only_with_role_and_ctx(
+        db: &TrajectDb,
+        tenant_filter: Option<&str>,
+        active_role: Option<&str>,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<(
+        Self,
+        HashMap<[u8; 32], Hash256>,
+        crate::storage::merkle_dag::MerkleReadHandle,
+    )> {
+        Self::from_db_with_role_and_ctx_inner(db, tenant_filter, active_role, qctx, false)
+    }
+
+    /// Run `discover_causal_failure_forks` from live database node headers under `qctx` and hydrate
+    /// role/preview payloads only for the final top-K findings.
+    pub fn discover_causal_forks_from_db_with_ctx(
+        db: &TrajectDb,
+        tenant_filter: Option<&str>,
+        active_role: Option<&str>,
+        config: &CausalForkConfig,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<CausalForkDiscoveryResult> {
+        let (dag, node_chunks, merkle_handle) =
+            Self::from_db_headers_only_with_role_and_ctx(db, tenant_filter, active_role, qctx)?;
+        qctx.check()?;
+        let mut res = dag.discover_causal_failure_forks(config)?;
+        if !res.findings.is_empty() && !node_chunks.is_empty() {
+            let mut scratch = crate::query::executor::QueryScratch::new(qctx);
+            for finding in &mut res.findings {
+                qctx.check()?;
+                if let Some(&chunk_hash) = node_chunks.get(&finding.child_hash) {
+                    let blob = merkle_handle.read_blob(chunk_hash)?;
+                    scratch.reserve(blob.len())?;
+                    let (role, payload) = parse_merkle_chunk_role_and_payload(blob);
+                    finding.child_role = role;
+                    finding.payload_preview =
+                        preview_utf8_bytes(&payload, config.preview_max_bytes);
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    fn from_db_with_role_and_ctx_inner(
+        db: &TrajectDb,
+        tenant_filter: Option<&str>,
+        active_role: Option<&str>,
+        qctx: &crate::query::executor::QueryExecutionContext,
+        load_payloads: bool,
+    ) -> Result<(
+        Self,
+        HashMap<[u8; 32], Hash256>,
+        crate::storage::merkle_dag::MerkleReadHandle,
+    )> {
+        qctx.check()?;
+        let mut scratch = crate::query::executor::QueryScratch::new(qctx);
+
         // Phase 1: Brief read lock to resolve RBAC/RLS, Merkle handle, eval scores, and RL signals.
         let (span_pols, merkle_handle, eval_scores, rl_signals) = {
             let inner = db
@@ -643,13 +722,15 @@ impl FactorizedMerkleDag {
             (pols, handle, scores, sigs)
         };
 
-        // Phase 2: Bounded span scan with RLS policies enforced (lock released).
+        // Phase 2: Bounded span scan with RLS policies and caller query context enforced.
+        qctx.check()?;
         let scan_filter = SpanScanFilter {
             rls_policies: if span_pols.is_empty() {
                 None
             } else {
                 Some(span_pols.as_slice())
             },
+            qctx: Some(qctx),
             ..Default::default()
         };
         let all_spans = db.scan_spans_bounded(&scan_filter)?;
@@ -688,7 +769,7 @@ impl FactorizedMerkleDag {
         }
 
         if authorized_spans.is_empty() {
-            return Ok(Self::new());
+            return Ok((Self::new(), HashMap::new(), merkle_handle));
         }
 
         // Index verified RL signals and eval reward scores strictly for authorized traces.
@@ -790,11 +871,15 @@ impl FactorizedMerkleDag {
                             sp.display_span_id()
                         )));
                     };
+                    if steps.is_multiple_of(256) {
+                        qctx.check()?;
+                    }
                     if dag_nodes.len() >= MAX_DAG_NODES {
                         return Err(DbError::ResourceExhausted(format!(
                             "FactorizedMerkleDag node count reached safety cap {MAX_DAG_NODES}"
                         )));
                     }
+                    scratch.reserve(std::mem::size_of::<(Hash256, crate::storage::merkle_dag::DagNode)>() + 64)?;
                     curr = node.parent_hash;
                     dag_nodes.insert(h, node);
                 }
@@ -804,39 +889,74 @@ impl FactorizedMerkleDag {
             }
         }
 
-        // Phase 4: Deduplicated single batch chunk read for all unique DagNodes.
-        let mut unique_chunk_hashes: Vec<Hash256> = Vec::new();
-        let mut chunk_hash_idx: HashMap<Hash256, usize> = HashMap::new();
-        for node in dag_nodes.values() {
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                chunk_hash_idx.entry(node.chunk_hash)
-            {
-                let idx = unique_chunk_hashes.len();
-                e.insert(idx);
-                unique_chunk_hashes.push(node.chunk_hash);
-            }
-        }
-        let chunk_blobs = if unique_chunk_hashes.is_empty() {
-            Vec::new()
-        } else {
-            merkle_handle.read_blobs_batch(&unique_chunk_hashes)?
-        };
-        let parsed_chunks: Vec<(String, Vec<u8>)> = chunk_blobs
-            .into_iter()
-            .map(parse_merkle_chunk_role_and_payload)
-            .collect();
-
+        // Phase 4: Chunk resolution (full budgeted batches when `load_payloads`, or zero-payload
+        // headers-only mode for structure-only operators).
+        qctx.check()?;
+        let mut node_chunk_hashes: HashMap<[u8; 32], Hash256> = HashMap::new();
         let mut raw_nodes: Vec<RawDagNode> = Vec::with_capacity(dag_nodes.len());
-        for node in dag_nodes.values() {
-            let c_idx = chunk_hash_idx[&node.chunk_hash];
-            let (role, payload) = &parsed_chunks[c_idx];
-            raw_nodes.push(RawDagNode {
-                hash: node.node_hash.0,
-                parent_hash: node.parent_hash.map(|p| p.0),
-                role: role.clone(),
-                payload: payload.clone(),
-                token_count: Some(node.approx_tokens),
-            });
+        if load_payloads {
+            const CHUNK_BATCH_SIZE: usize = 64;
+            let mut unique_chunk_hashes: Vec<Hash256> = Vec::new();
+            let mut chunk_hash_idx: HashMap<Hash256, usize> = HashMap::new();
+            for node in dag_nodes.values() {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    chunk_hash_idx.entry(node.chunk_hash)
+                {
+                    let idx = unique_chunk_hashes.len();
+                    e.insert(idx);
+                    unique_chunk_hashes.push(node.chunk_hash);
+                }
+            }
+            let mut parsed_chunks: Vec<(String, Vec<u8>)> =
+                Vec::with_capacity(unique_chunk_hashes.len());
+            for hash_batch in unique_chunk_hashes.chunks(CHUNK_BATCH_SIZE) {
+                qctx.check()?;
+                let blobs = merkle_handle.read_blobs_batch(hash_batch)?;
+                for blob in blobs {
+                    let (role, payload) = parse_merkle_chunk_role_and_payload(blob);
+                    scratch.reserve(
+                        std::mem::size_of::<(String, Vec<u8>)>() + role.len() + payload.len(),
+                    )?;
+                    parsed_chunks.push((role, payload));
+                }
+            }
+
+            for (idx, node) in dag_nodes.values().enumerate() {
+                if idx.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                let c_idx = chunk_hash_idx[&node.chunk_hash];
+                let (role, payload) = &parsed_chunks[c_idx];
+                scratch.reserve(
+                    std::mem::size_of::<RawDagNode>() + role.len() + payload.len(),
+                )?;
+                raw_nodes.push(RawDagNode {
+                    hash: node.node_hash.0,
+                    parent_hash: node.parent_hash.map(|p| p.0),
+                    role: role.clone(),
+                    payload: payload.clone(),
+                    token_count: Some(node.approx_tokens),
+                });
+            }
+        } else {
+            node_chunk_hashes.reserve(dag_nodes.len());
+            for (idx, node) in dag_nodes.values().enumerate() {
+                if idx.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                scratch.reserve(
+                    std::mem::size_of::<RawDagNode>()
+                        + std::mem::size_of::<([u8; 32], Hash256)>(),
+                )?;
+                node_chunk_hashes.insert(node.node_hash.0, node.chunk_hash);
+                raw_nodes.push(RawDagNode {
+                    hash: node.node_hash.0,
+                    parent_hash: node.parent_hash.map(|p| p.0),
+                    role: String::new(),
+                    payload: Vec::new(),
+                    token_count: Some(node.approx_tokens),
+                });
+            }
         }
 
         let mut raw_trajectories: Vec<RawTrajectoryEndpoint> =
@@ -856,13 +976,20 @@ impl FactorizedMerkleDag {
             });
         }
 
+        qctx.check()?;
         let mut dag = Self::from_raw_nodes(raw_nodes, raw_trajectories)?;
 
         // Append any inline-message spans that had no persisted `context_dag_head`.
-        for mut sp in inline_fallback_spans {
+        for (idx, mut sp) in inline_fallback_spans.into_iter().enumerate() {
+            if idx.is_multiple_of(256) {
+                qctx.check()?;
+            }
             let reward = resolve_span_reward(&sp, &reward_by_trace);
             let mut parent: Option<u32> = None;
             for msg in std::mem::take(&mut sp.input_messages) {
+                scratch.reserve(
+                    std::mem::size_of::<DagPrefixNode>() + msg.role.len() + msg.content.len(),
+                )?;
                 parent = Some(dag.intern_inline_message(parent, msg)?);
             }
             if let Some(head_node) = parent {
@@ -882,7 +1009,7 @@ impl FactorizedMerkleDag {
             }
         }
 
-        Ok(dag)
+        Ok((dag, node_chunk_hashes, merkle_handle))
     }
 
     /// Verify strict topological order (`parent < v`), depth consistency, and valid trajectory heads.
@@ -3647,9 +3774,9 @@ fn build_counterfactual_compact_dag(
         let cf_parent = node.parent.map(|p| orig_to_cf[p as usize]);
         let cf_parent_hash = cf_parent.map(|cp| cf_nodes[cp as usize].hash);
 
-        let cf_hash = if strip_dynamic_root_prefix
-            && (node.depth == 1 || node.role.eq_ignore_ascii_case("system"))
-        {
+        let cf_hash = if !strip_dynamic_root_prefix {
+            node.hash
+        } else if node.depth == 1 || node.role.eq_ignore_ascii_case("system") {
             let normalized = normalize_dynamic_prompt_tokens(&node.payload);
             compute_prefix_hash(cf_parent_hash, &node.role, &normalized)
         } else {
@@ -4895,5 +5022,146 @@ mod tests {
         let bm25 = dag.search_bm25_factorized("needle_token", 5).unwrap();
         assert_eq!(bm25.hits.len(), 1);
         assert_eq!(bm25.hits[0].term_frequencies, vec![1]);
+    }
+
+    #[test]
+    fn test_merkle_dag_queries_enforce_memory_budget_and_cancel() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_dag_budget_test_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.max_query_memory_bytes = 2 * 1024 * 1024; // 2 MiB budget
+        let db = TrajectDb::open(cfg).expect("open db");
+
+        // Ingest 160 LLM spans each with a unique 20 KiB turn (~3.2 MiB unique prompt text > 2 MiB
+        // budget) organized under a shared root with two child branches so causal fork discovery
+        // has a genuine multi-child fork to report.
+        let shared_sys = ChatMessage::new("system", "shared_system_prompt_prefix");
+        let fork_ok = ChatMessage::new("user", "branch_healthy_route");
+        let fork_fail = ChatMessage::new("user", "branch_failing_route_preview");
+        let mut batch = Vec::with_capacity(160);
+        for i in 0..160usize {
+            let failing = i < 80;
+            let branch = if failing {
+                fork_fail.clone()
+            } else {
+                fork_ok.clone()
+            };
+            let unique_pad = format!("turn_{i:04}_needle_{}", "x".repeat(20 * 1024));
+            let sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("llm_{i}"),
+                kind: SpanKind::Llm,
+                status: if failing {
+                    SpanStatus::Error
+                } else {
+                    SpanStatus::Ok
+                },
+                start_ns: 1_700_000_000_000_000_000 + i as u64,
+                end_ns: 1_700_000_000_000_100_000 + i as u64,
+                input_messages: vec![
+                    shared_sys.clone(),
+                    branch,
+                    ChatMessage::new("assistant", unique_pad),
+                ],
+                ..Span::default()
+            };
+            batch.push(sp);
+        }
+        db.ingest_spans(batch).expect("ingest spans");
+        db.flush().expect("flush spans");
+
+        // Control: re-opening the same store with a generous budget succeeds for every operator.
+        drop(db);
+        {
+            let mut large_cfg = DbConfig::new(&dir);
+            large_cfg.auto_sketch_embeddings = false;
+            large_cfg.async_secondary_indexing = false;
+            large_cfg.max_query_memory_bytes = 64 * 1024 * 1024;
+            let large_db = TrajectDb::open(large_cfg).expect("open large-budget db");
+            for sql in [
+                "SCAN MERKLE_PII LIMIT 5",
+                "SCAN MERKLE_PATTERNS ('turn_0001_needle') LIMIT 5",
+                "SEARCH MERKLE_BM25 'turn_0001_needle' LIMIT 5",
+                "DISCOVER CAUSAL_FORKS MIN_SUPPORT 5 LIMIT 1",
+                "SIMULATE KV_ROUTING REPLICAS 4",
+            ] {
+                let res = large_db
+                    .query(sql)
+                    .unwrap_or_else(|e| panic!("control '{sql}' failed under 64 MiB: {e}"));
+                if sql.starts_with("DISCOVER") {
+                    assert_eq!(res.rows.len(), 1);
+                    assert!(
+                        res.rows[0][12]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("branch_failing_route_preview")
+                    );
+                }
+            }
+        }
+
+        // Under the 2 MiB budget: payload-loading operators MUST fail with ResourceExhausted.
+        let mut tight_cfg = DbConfig::new(&dir);
+        tight_cfg.auto_sketch_embeddings = false;
+        tight_cfg.async_secondary_indexing = false;
+        tight_cfg.max_query_memory_bytes = 2 * 1024 * 1024;
+        let tight_db = TrajectDb::open(tight_cfg).expect("open tight-budget db");
+
+        for sql in [
+            "SCAN MERKLE_PII LIMIT 5",
+            "SCAN MERKLE_PATTERNS ('turn_0001_needle') LIMIT 5",
+            "SEARCH MERKLE_BM25 'turn_0001_needle' LIMIT 5",
+            "SIMULATE KV_ROUTING REPLICAS 4",
+        ] {
+            let err = tight_db
+                .query(sql)
+                .expect_err(&format!("'{sql}' must enforce the 2 MiB query memory budget"));
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "expected ResourceExhausted for '{sql}', got {err:?}"
+            );
+        }
+
+        // DISCOVER CAUSAL_FORKS works from node headers and only loads previews for the returned
+        // top-K rows, so it succeeds within the 2 MiB budget and returns the exact preview.
+        let disc = tight_db
+            .query("DISCOVER CAUSAL_FORKS MIN_SUPPORT 5 LIMIT 1")
+            .expect("DISCOVER CAUSAL_FORKS LIMIT 1 must fit in 2 MiB via header-only traversal");
+        assert_eq!(disc.rows.len(), 1);
+        assert!(
+            disc.rows[0][12]
+                .as_str()
+                .unwrap_or("")
+                .contains("branch_failing_route_preview")
+        );
+
+        // Pre-cancelled query context (KILL QUERY) must cancel immediately.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let cancel_err = tight_db
+            .query_with_cancel(
+                "DISCOVER CAUSAL_FORKS MIN_SUPPORT 5 LIMIT 1",
+                None,
+                "dag_cancel_sess",
+                Some(cancelled),
+            )
+            .expect_err("cancelled DISCOVER CAUSAL_FORKS must fail");
+        assert!(
+            matches!(cancel_err, DbError::QueryCancelled(_)),
+            "expected QueryCancelled, got {cancel_err:?}"
+        );
+
+        drop(tight_db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
