@@ -50089,6 +50089,47 @@ fn finish_select_with_scratch(
         compute_window_columns(&stmt, &mut filtered, ctx, qctx, false)?;
     }
 
+    let mut pre_sliced_limit = false;
+    let mut pre_ordered = false;
+    let mut default_cols = default_cols;
+    if !has_agg
+        && !has_window
+        && !stmt.distinct
+        && stmt.limit_by.is_none()
+        && let Some(limit) = stmt.limit
+    {
+        if default_cols.is_empty() && !filtered.is_empty() {
+            default_cols = filtered[0].keys().cloned().collect();
+        }
+        if stmt.order_by.is_empty() {
+            if stmt.offset >= filtered.len() {
+                filtered.clear();
+            } else {
+                filtered = filtered.into_iter().skip(stmt.offset).take(limit).collect();
+            }
+            pre_sliced_limit = true;
+        } else if !vector_distance_order(&stmt)
+            && order_by_uses_only_source_columns(&stmt, &default_cols, &filtered)
+        {
+            let dummy: Vec<ProjectedRow> = filtered
+                .into_iter()
+                .map(|src| (Vec::new(), RowMap::new(), src))
+                .collect();
+            let sorted = sort_projected_rows(dummy, &stmt.order_by, &[], &[], ctx, qctx)?;
+            if let Some(err) = ctx.take_eval_error() {
+                return Err(err);
+            }
+            filtered = sorted
+                .into_iter()
+                .skip(stmt.offset)
+                .take(limit)
+                .map(|(_, _, src)| src)
+                .collect();
+            pre_ordered = true;
+            pre_sliced_limit = true;
+        }
+    }
+
     let mut proj_scratch = qctx.map(QueryScratch::new_scan);
     let (columns, mut result_rows): (Vec<String>, Vec<ProjectedRow>) =
         if has_agg {
@@ -50287,7 +50328,7 @@ fn finish_select_with_scratch(
 
     // ORDER BY: supports aliases, 1-based ordinals (`ORDER BY 1 DESC`), raw expressions,
     // projected columns, unprojected source columns, and explicit `NULLS FIRST` / `NULLS LAST`!
-    if !stmt.order_by.is_empty() {
+    if !stmt.order_by.is_empty() && !pre_ordered {
         result_rows = sort_projected_rows(
             result_rows,
             &stmt.order_by,
@@ -50349,12 +50390,16 @@ fn finish_select_with_scratch(
         }
     }
 
-    let sliced = result_rows
-        .into_iter()
-        .skip(stmt.offset)
-        .take(stmt.limit.unwrap_or(usize::MAX));
-
-    let rows: Vec<Vec<JsonValue>> = sliced.map(|(vals, _, _)| vals).collect();
+    let rows: Vec<Vec<JsonValue>> = if pre_sliced_limit {
+        result_rows.into_iter().map(|(vals, _, _)| vals).collect()
+    } else {
+        result_rows
+            .into_iter()
+            .skip(stmt.offset)
+            .take(stmt.limit.unwrap_or(usize::MAX))
+            .map(|(vals, _, _)| vals)
+            .collect()
+    };
 
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
@@ -50378,6 +50423,52 @@ fn finish_select_with_scratch(
         segments_pruned: plan.segments_pruned,
         text_output: None,
         extra_json: None,
+    })
+}
+
+/// Return `true` when every `ORDER BY` item in `stmt` can be evaluated directly against raw
+/// source rows without needing projected select-list aliases or 1-based positional ordinals.
+fn order_by_uses_only_source_columns(
+    stmt: &SelectStmt,
+    default_cols: &[String],
+    rows: &[RowMap],
+) -> bool {
+    let mut non_identity_aliases: HashSet<String> = HashSet::new();
+    for item in &stmt.projections {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = item
+        {
+            let is_identity = matches!(
+                expr,
+                Expr::Column(c) if c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(al)
+            );
+            if !is_identity {
+                non_identity_aliases.insert(al.to_ascii_lowercase());
+            }
+        }
+    }
+    let is_source_col = |name: &str| -> bool {
+        let bare = name.rsplit('.').next().unwrap_or(name);
+        let low = bare.to_ascii_lowercase();
+        if non_identity_aliases.contains(&low) {
+            return false;
+        }
+        default_cols.iter().any(|c| c.eq_ignore_ascii_case(bare))
+            || rows
+                .first()
+                .is_some_and(|r| r.contains_key(name) || r.contains_key(bare) || r.contains_key(&low))
+    };
+    stmt.order_by.iter().all(|ob| {
+        if ob.column.trim().parse::<usize>().is_ok() {
+            return false;
+        }
+        match &ob.expr {
+            None => is_source_col(&ob.column),
+            Some(Expr::Column(c)) => is_source_col(c),
+            Some(_) => false,
+        }
     })
 }
 
@@ -147123,6 +147214,69 @@ mod tests {
                 );
             }
         });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_select_limit_skips_projecting_rows_past_limit_including_unpushable_where_and_rls() {
+        let dir = test_temp_dir("select_limit_proj_cutoff");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE ev (id Int64, s String, tenant String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO ev VALUES (1, '2026-01-01 00:00:00', 't1'), (2, 'n/a', 't1')")
+            .unwrap();
+        db.query("CREATE ROLE r_lim").unwrap();
+        db.query("GRANT SELECT ON ev TO r_lim").unwrap();
+        db.query("CREATE POLICY p_ev ON ev FOR r_lim USING (tenant = 't1')")
+            .unwrap();
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+            }
+            let r_push = db
+                .query("SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id < 10 LIMIT 1")
+                .unwrap();
+            assert_eq!(r_push.rows.len(), 1, "[{phase}] pushed WHERE LIMIT 1");
+            assert_eq!(r_push.rows[0][0].as_i64(), Some(1));
+
+            let r_unpush = db
+                .query("SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id + 0 < 10 LIMIT 1")
+                .unwrap_or_else(|e| {
+                    panic!("[{phase}] unpushable WHERE LIMIT 1 must not project row 2: {e:?}")
+                });
+            assert_eq!(r_unpush.rows.len(), 1, "[{phase}] unpushable WHERE LIMIT 1");
+            assert_eq!(r_unpush.rows[0][0].as_i64(), Some(1));
+
+            let r_order = db
+                .query("SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id + 0 < 10 ORDER BY id LIMIT 1")
+                .unwrap_or_else(|e| {
+                    panic!("[{phase}] ORDER BY source column LIMIT 1 must not project row 2: {e:?}")
+                });
+            assert_eq!(r_order.rows.len(), 1, "[{phase}] ORDER BY LIMIT 1");
+            assert_eq!(r_order.rows[0][0].as_i64(), Some(1));
+
+            let r_rls = db
+                .query_as_role(
+                    "SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id < 10 LIMIT 1",
+                    Some("r_lim"),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("[{phase}] RLS role LIMIT 1 must not project row 2: {e:?}")
+                });
+            assert_eq!(r_rls.rows.len(), 1, "[{phase}] RLS LIMIT 1");
+            assert_eq!(r_rls.rows[0][0].as_i64(), Some(1));
+
+            let r_two =
+                db.query("SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id + 0 < 10 LIMIT 2");
+            assert!(
+                r_two.is_err(),
+                "[{phase}] LIMIT 2 must still evaluate row 2 and fail on invalid timestamp"
+            );
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
