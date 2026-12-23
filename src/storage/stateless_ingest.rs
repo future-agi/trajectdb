@@ -7101,6 +7101,8 @@ impl StatelessS3ServerEngine {
 
     /// Read-only scan of all spans (including hidden/superseded rows) across buffered spans and
     /// flushed stateless segments without publishing buffered spans or mutating remote state.
+    /// Partial update rows are visited with their merged fields backfilled so user/trace
+    /// ownership checks do not misclassify partial updates as belonging to an empty user.
     /// Falls back to flushing only if an async drain is already in flight.
     pub(crate) fn scan_all_spans_read_only(
         &self,
@@ -7119,22 +7121,101 @@ impl StatelessS3ServerEngine {
                 None
             }
         };
-        match buffered {
-            Some(spans) => {
-                for span in &spans {
-                    visit(span)?;
-                }
-            }
+        let buffered_spans = match buffered {
+            Some(spans) => spans,
             None => {
                 self.flush()?;
+                Vec::new()
+            }
+        };
+        let segments = self
+            .refresh_manifest()?
+            .map(|m| m.segments)
+            .unwrap_or_default();
+
+        // Detect whether any row carries an incomplete partial presence mask so partial updates
+        // inherit omitted fields (such as `user_id`) from earlier revisions of the same LWW key.
+        let mut partial_keys: HashSet<SpanLwwKey> = HashSet::new();
+        for sp in &buffered_spans {
+            if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
+                partial_keys.insert(sp.lww_key());
             }
         }
-        let Some(manifest) = self.refresh_manifest()? else {
-            return Ok(());
-        };
-        for seg in &manifest.segments {
-            for span in self.read_spans(seg, None)? {
-                visit(&span)?;
+        for seg in &segments {
+            for sp in self.read_spans(seg, None)? {
+                if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
+                    partial_keys.insert(sp.lww_key());
+                }
+            }
+        }
+
+        let mut merged_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if !partial_keys.is_empty() {
+            let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                HashMap::with_capacity(partial_keys.len());
+            for (seg_idx, seg) in segments.iter().enumerate() {
+                for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    let key = sp.lww_key();
+                    if !partial_keys.contains(&key) {
+                        continue;
+                    }
+                    let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                    let ver = sp.lww_version();
+                    let del = sp.is_lww_deleted();
+                    match mergers.get_mut(&key) {
+                        Some(m) => {
+                            m.push(ver, del, rank, sp);
+                        }
+                        None => {
+                            mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp));
+                        }
+                    }
+                }
+            }
+            let buf_seg_idx = segments.len() as u128;
+            for (row_idx, sp) in buffered_spans.iter().enumerate() {
+                let key = sp.lww_key();
+                if !partial_keys.contains(&key) {
+                    continue;
+                }
+                let rank = (buf_seg_idx << 64) | (row_idx as u128);
+                let ver = sp.lww_version();
+                let del = sp.is_lww_deleted();
+                match mergers.get_mut(&key) {
+                    Some(m) => {
+                        m.push(ver, del, rank, sp.clone());
+                    }
+                    None => {
+                        mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp.clone()));
+                    }
+                }
+            }
+            for (key, merger) in mergers {
+                let (_, _, _, merged) = merger.finalize();
+                merged_partials.insert(key, merged);
+            }
+        }
+
+        for sp in &buffered_spans {
+            if !sp.is_lww_deleted()
+                && sp.has_incomplete_partial_mask()
+                && let Some(merged) = merged_partials.get(&sp.lww_key())
+            {
+                visit(merged)?;
+            } else {
+                visit(sp)?;
+            }
+        }
+        for seg in &segments {
+            for sp in self.read_spans(seg, None)? {
+                if !sp.is_lww_deleted()
+                    && sp.has_incomplete_partial_mask()
+                    && let Some(merged) = merged_partials.get(&sp.lww_key())
+                {
+                    visit(merged)?;
+                } else {
+                    visit(&sp)?;
+                }
             }
         }
         Ok(())
@@ -7152,7 +7233,51 @@ impl StatelessS3ServerEngine {
         };
         let mut segments = manifest.segments;
         let losers = self.superseded_rows(&segments)?;
+
+        // Identify any live winning row with an incomplete partial presence mask so predicates
+        // are evaluated against the merged visible span rather than unmerged raw columns.
+        let mut partial_winner_keys: HashSet<SpanLwwKey> = HashSet::new();
+        for (i, seg) in segments.iter().enumerate() {
+            for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                if !losers[i].contains(row as u32)
+                    && !sp.is_lww_deleted()
+                    && sp.has_incomplete_partial_mask()
+                {
+                    partial_winner_keys.insert(sp.lww_key());
+                }
+            }
+        }
+        let mut merged_winners: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if !partial_winner_keys.is_empty() {
+            let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                HashMap::with_capacity(partial_winner_keys.len());
+            for (i, seg) in segments.iter().enumerate() {
+                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    let key = sp.lww_key();
+                    if !partial_winner_keys.contains(&key) {
+                        continue;
+                    }
+                    let rank = ((i as u128) << 64) | (row as u128);
+                    let ver = sp.lww_version();
+                    let del = sp.is_lww_deleted();
+                    match mergers.get_mut(&key) {
+                        Some(m) => {
+                            m.push(ver, del, rank, sp);
+                        }
+                        None => {
+                            mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp));
+                        }
+                    }
+                }
+            }
+            for (key, merger) in mergers {
+                let (_, _, _, merged) = merger.finalize();
+                merged_winners.insert(key, merged);
+            }
+        }
+
         let mut selected = vec![RoaringBitmap32::new(); segments.len()];
+        let mut drop_loser_keys: HashSet<SpanLwwKey> = HashSet::new();
         let mut removed = 0;
         let mut matched = false;
         for (i, seg) in segments.iter().enumerate() {
@@ -7162,10 +7287,18 @@ impl StatelessS3ServerEngine {
                 if !include_hidden && (loser || tombstone) {
                     continue;
                 }
+                let key = span.lww_key();
+                if !loser
+                    && !tombstone
+                    && let Some(merged) = merged_winners.get(&key)
+                {
+                    span = merged.clone();
+                }
                 if matches(&mut span)? {
                     matched = true;
-                    // The first rewrite pass drops losers. Only remap actual
-                    // winners by key or a matching loser could delete a survivor.
+                    drop_loser_keys.insert(key);
+                    // The first rewrite pass drops losers of matched keys. Only remap actual
+                    // winners by key or a matching loser of a full rewrite could delete a survivor.
                     if !loser {
                         selected[i].insert(row as u32);
                         removed += usize::from(!tombstone);
@@ -7179,23 +7312,31 @@ impl StatelessS3ServerEngine {
         before_commit()?;
         // Inputs left with no rows are retired together, one commit per pass.
         let mut retired: Vec<StatelessSegmentMeta> = Vec::new();
-        // Retire superseded versions before deleting any winners. Even a crash
-        // between commits must not expose an older copy in another segment.
+        // Retire superseded versions ONLY for matched keys before deleting any winners.
+        // Leaving losers of unrelated keys intact preserves inherited base fields for
+        // other partially updated spans that have not yet been compacted.
         for (i, skip) in losers.into_iter().enumerate() {
             if skip.is_empty() {
                 continue;
             }
             let mut spans = self.read_spans(&segments[i], None)?;
             let mut keys = HashSet::new();
+            let mut dropped_any = false;
             let mut row = 0;
             spans.retain(|sp| {
                 if selected[i].contains(row) {
                     keys.insert(sp.lww_key());
                 }
-                let keep = !skip.contains(row);
+                let drop_row = skip.contains(row) && drop_loser_keys.contains(&sp.lww_key());
+                if drop_row {
+                    dropped_any = true;
+                }
                 row += 1;
-                keep
+                !drop_row
             });
+            if !dropped_any {
+                continue;
+            }
             if spans.is_empty() {
                 // Only superseded rows, so no selected winner needs remapping.
                 retired.push(segments[i].clone());

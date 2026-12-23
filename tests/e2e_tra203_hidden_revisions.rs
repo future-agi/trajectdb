@@ -177,3 +177,100 @@ fn same_segment_losers_do_not_select_survivors_and_full_version_is_kept() -> Res
     assert_eq!(rows.iter().filter(|s| s.user_id == "survivor").count(), 1);
     Ok(())
 }
+
+#[test]
+fn stateless_delete_user_and_delete_where_evaluate_merged_partial_rows() -> Result<()> {
+    let f = Fixture::new();
+    let db = f.open()?;
+
+    let t_alice = TraceId::new_random().to_hex();
+    let s_alice = SpanId::new_random().to_hex();
+    let t_bob = TraceId::new_random().to_hex();
+    let s_bob = SpanId::new_random().to_hex();
+
+    let parse_span = |raw: &str| -> Result<Span> {
+        let j = trajectdb::codec::json::parse(raw)?;
+        Span::from_json(&j)
+    };
+
+    // Base spans and partial updates (omitting user_id and model) ingested in separate commits.
+    let alice_base = parse_span(&format!(
+        r#"{{"trace_id":"{t_alice}","span_id":"{s_alice}","user_id":"alice","name":"chat","model":"gpt-5","start_ns":1730000000000000000}}"#
+    ))?;
+    let bob_base = parse_span(&format!(
+        r#"{{"trace_id":"{t_bob}","span_id":"{s_bob}","user_id":"bob","name":"chat","model":"model-beta","start_ns":1730000000000000000}}"#
+    ))?;
+    db.ingest_spans(vec![alice_base, bob_base])?;
+
+    let alice_partial = parse_span(&format!(
+        r#"{{"trace_id":"{t_alice}","span_id":"{s_alice}","output":"alice-private-answer"}}"#
+    ))?;
+    let bob_partial = parse_span(&format!(
+        r#"{{"trace_id":"{t_bob}","span_id":"{s_bob}","output":"bob-public-answer"}}"#
+    ))?;
+    db.ingest_spans(vec![alice_partial, bob_partial])?;
+
+    // Positive control: SELECT merges partial updates with base rows.
+    let sel_alice = db.query(&format!(
+        "SELECT user_id, model, output_text FROM spans WHERE trace_id = '{t_alice}'"
+    ))?;
+    assert_eq!(
+        sel_alice.rows,
+        vec![vec![
+            J::String("alice".into()),
+            J::String("gpt-5".into()),
+            J::String("alice-private-answer".into()),
+        ]]
+    );
+
+    // DELETE WHERE on an omitted field must evaluate the merged value ('gpt-5'/'model-beta'), not ''.
+    db.query("DELETE FROM spans WHERE model = ''")?;
+    assert_eq!(
+        db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+        Some(2),
+        "DELETE WHERE model = '' must not remove spans whose merged model is non-empty"
+    );
+
+    // DELETE USER 'alice' must erase alice's partial update payload while keeping bob's inherited fields intact.
+    db.query("DELETE USER 'alice'")?;
+    let after_alice = db.query(&format!(
+        "SELECT user_id, output_text FROM spans WHERE trace_id = '{t_alice}'"
+    ))?;
+    assert!(
+        after_alice.rows.is_empty(),
+        "erased user's partial update must not remain queryable: {:?}",
+        after_alice.rows
+    );
+    for sp in physical(&db)? {
+        assert!(
+            !sp.to_json()
+                .to_canonical_string()
+                .contains("alice-private-answer"),
+            "active segment retained erased user's partial update payload"
+        );
+    }
+
+    // Unrelated partial span for bob must retain its inherited user_id and model.
+    let sel_bob = db.query(&format!(
+        "SELECT user_id, model, output_text FROM spans WHERE trace_id = '{t_bob}'"
+    ))?;
+    assert_eq!(
+        sel_bob.rows,
+        vec![vec![
+            J::String("bob".into()),
+            J::String("model-beta".into()),
+            J::String("bob-public-answer".into()),
+        ]],
+        "deleting alice must not strip inherited base fields from bob's partial span"
+    );
+
+    // DELETE WHERE on inherited user_id must match bob's merged span.
+    db.query("DELETE FROM spans WHERE user_id = 'bob'")?;
+    assert_eq!(
+        db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+        Some(0),
+        "DELETE WHERE user_id = 'bob' must match bob's merged partial span"
+    );
+
+    Ok(())
+}
