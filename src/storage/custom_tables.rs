@@ -30559,13 +30559,27 @@ impl CustomTableStore {
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
             && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
-        if need_lww {
-            return Ok(None);
-        }
 
         let Some(col_idx) = find_schema_col_index(&state.schema, col_name) else {
             return Ok(None);
         };
+        let col_def_name = state.schema.columns[col_idx].name.clone();
+        if need_lww {
+            drop(guard);
+            let needed = [col_def_name.clone()];
+            let (rows, _) = self.read_rows_filtered_with_final_inner_ctx(
+                table,
+                apply_final,
+                &[],
+                Some(&needed),
+                None,
+                None,
+                false,
+                None,
+            )?;
+            let stats = compute_bm25_corpus_stats_from_rows(&rows, &col_def_name, clauses);
+            return Ok(Some(stats));
+        }
         let col_def = &state.schema.columns[col_idx];
         if let Some(&cleared_seq) = state.schema.col_cleared_before_seq.get(&col_def.col_id)
             && (state
@@ -30676,13 +30690,55 @@ impl CustomTableStore {
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
             && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
-        if need_lww {
-            return Ok(None);
-        }
 
         let Some(col_idx) = find_schema_col_index(&state.schema, col_name) else {
             return Ok(None);
         };
+        let col_def_name = state.schema.columns[col_idx].name.clone();
+        if need_lww {
+            drop(guard);
+            let stats_needed = [col_def_name.clone()];
+            let (corpus_rows, _) = self.read_rows_filtered_with_final_inner_ctx(
+                table,
+                apply_final,
+                &[],
+                Some(&stats_needed),
+                None,
+                None,
+                false,
+                None,
+            )?;
+            let stats = compute_bm25_corpus_stats_from_rows(&corpus_rows, &col_def_name, clauses);
+            drop(corpus_rows);
+            if limit == 0 {
+                return Ok(Some((Vec::new(), stats)));
+            }
+            let ext_needed: Option<Vec<String>> = needed_cols.map(|nc| {
+                let mut v = nc.to_vec();
+                if !v.iter().any(|c| c.eq_ignore_ascii_case(&col_def_name)) {
+                    v.push(col_def_name.clone());
+                }
+                v
+            });
+            let (matched_rows, _) = self.read_rows_filtered_with_final_inner_ctx(
+                table,
+                apply_final,
+                preds,
+                ext_needed.as_deref(),
+                None,
+                None,
+                false,
+                None,
+            )?;
+            let hits = score_and_select_bm25_topk_rows(
+                matched_rows,
+                &col_def_name,
+                &stats,
+                limit,
+                desc,
+            );
+            return Ok(Some((hits, stats)));
+        }
         let col_def = &state.schema.columns[col_idx];
         let proj_set = resolve_needed_col_set(&state.schema, needed_cols);
         let kr = self.key_ring_clone();
@@ -123233,6 +123289,178 @@ fn try_search_bm25_topk_ctidx(
         }
     }
     Ok(Some((hits, stats)))
+}
+
+/// Compute exact corpus-wide Okapi BM25 statistics (`N`, `avgdl`, `term_df`, and expanded
+/// `Term`/`Phrase`/`Prefix`/`Fuzzy` vocabulary) over materialized custom-table rows using the
+/// exact same tokenization and clause rules as `scan_custom_table_bm25_inner`.
+fn compute_bm25_corpus_stats_from_rows(
+    rows: &[CustomRow],
+    col_name: &str,
+    clauses: Vec<CtBm25Clause>,
+) -> CtBm25CorpusStats {
+    let total_docs = rows.len() as u64;
+    if total_docs == 0 || clauses.is_empty() {
+        return CtBm25CorpusStats {
+            total_docs,
+            total_tokens: 0,
+            avgdl: 0.0,
+            clauses,
+            term_df: HashMap::new(),
+            expanded_scoring_terms: Vec::new(),
+        };
+    }
+    let mut fixed_terms: Vec<String> = Vec::new();
+    let mut fixed_is_scoring: Vec<bool> = Vec::new();
+    let mut fixed_lookup: HashMap<String, usize> = HashMap::new();
+    let mut prefixes: Vec<Vec<u8>> = Vec::new();
+    let mut fuzzies: Vec<(Vec<u8>, usize)> = Vec::new();
+    for cl in &clauses {
+        match cl {
+            CtBm25Clause::Term(t) => {
+                if let Some(&id) = fixed_lookup.get(t) {
+                    fixed_is_scoring[id] = true;
+                } else {
+                    let id = fixed_terms.len();
+                    fixed_lookup.insert(t.clone(), id);
+                    fixed_terms.push(t.clone());
+                    fixed_is_scoring.push(true);
+                }
+            }
+            CtBm25Clause::Phrase(ptoks) => {
+                if ptoks.len() >= 2 {
+                    for pt in ptoks {
+                        if !fixed_lookup.contains_key(pt) {
+                            let id = fixed_terms.len();
+                            fixed_lookup.insert(pt.clone(), id);
+                            fixed_terms.push(pt.clone());
+                            fixed_is_scoring.push(false);
+                        }
+                    }
+                }
+            }
+            CtBm25Clause::Prefix(p) => prefixes.push(p.as_bytes().to_vec()),
+            CtBm25Clause::Fuzzy { term, max_edits } => {
+                fuzzies.push((term.as_bytes().to_vec(), *max_edits));
+            }
+        }
+    }
+    let has_dynamic = !prefixes.is_empty() || !fuzzies.is_empty();
+    let mut total_tokens = 0u64;
+    let mut fixed_df = vec![0u64; fixed_terms.len()];
+    let mut dyn_df: HashMap<String, u64> = HashMap::new();
+    let mut seen_fixed: Vec<bool> = vec![false; fixed_terms.len()];
+    let mut seen_dyn: HashSet<String> = HashSet::new();
+
+    for row in rows {
+        let Some(JsonValue::String(text)) = row.get(col_name) else {
+            continue;
+        };
+        let toks = ascii_alnum_tokenize_lower(text);
+        total_tokens += toks.len() as u64;
+        seen_fixed.fill(false);
+        if has_dynamic {
+            seen_dyn.clear();
+        }
+        for tok in toks {
+            let mut matched_scoring_fixed = false;
+            if let Some(&tid) = fixed_lookup.get(&tok) {
+                if !seen_fixed[tid] {
+                    seen_fixed[tid] = true;
+                    fixed_df[tid] += 1;
+                }
+                matched_scoring_fixed = fixed_is_scoring[tid];
+            }
+            if has_dynamic && !matched_scoring_fixed {
+                let tb = tok.as_bytes();
+                let mut dyn_hit = false;
+                for pfx in &prefixes {
+                    if tb.len() >= pfx.len() && &tb[..pfx.len()] == pfx.as_slice() {
+                        dyn_hit = true;
+                        break;
+                    }
+                }
+                if !dyn_hit {
+                    for (fterm, max_edits) in &fuzzies {
+                        if ascii_token_dl_within(tb, fterm, *max_edits) {
+                            dyn_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if dyn_hit && seen_dyn.insert(tok.clone()) {
+                    *dyn_df.entry(tok).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let avgdl = (total_tokens as f64) / (total_docs as f64);
+    let mut term_df: HashMap<String, u64> = HashMap::with_capacity(fixed_terms.len() + dyn_df.len());
+    let mut expanded_scoring_terms: Vec<String> = Vec::new();
+    for (tid, tstr) in fixed_terms.into_iter().enumerate() {
+        let df = fixed_df[tid];
+        if df > 0 {
+            term_df.insert(tstr.clone(), df);
+        }
+        if fixed_is_scoring[tid] {
+            expanded_scoring_terms.push(tstr);
+        }
+    }
+    let mut dyn_pairs: Vec<(String, u64)> = dyn_df.into_iter().collect();
+    dyn_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (tstr, df) in dyn_pairs {
+        term_df.entry(tstr.clone()).or_insert(df);
+        expanded_scoring_terms.push(tstr);
+    }
+    CtBm25CorpusStats {
+        total_docs,
+        total_tokens,
+        avgdl,
+        clauses,
+        term_df,
+        expanded_scoring_terms,
+    }
+}
+
+fn score_and_select_bm25_topk_rows(
+    rows: Vec<CustomRow>,
+    col_name: &str,
+    stats: &CtBm25CorpusStats,
+    limit: usize,
+    desc: bool,
+) -> Vec<CtBm25TopKHit> {
+    if limit == 0 || rows.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(f64, usize, CustomRow)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let s = row
+                .get(col_name)
+                .and_then(|v| v.as_str())
+                .map_or(0.0, |text| stats.score_text(text));
+            (s, idx, row)
+        })
+        .collect();
+    let cmp = |a: &(f64, usize, CustomRow), b: &(f64, usize, CustomRow)| {
+        let ord = if desc {
+            b.0.total_cmp(&a.0)
+        } else {
+            a.0.total_cmp(&b.0)
+        };
+        ord.then_with(|| a.1.cmp(&b.1))
+    };
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_unstable_by(cmp);
+    scored
+        .into_iter()
+        .map(|(score, _, row)| CtBm25TopKHit { row, score })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]

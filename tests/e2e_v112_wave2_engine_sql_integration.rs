@@ -1507,3 +1507,88 @@ fn test_wave2_track3a_clickhouse_ecosystem_sql_and_pgwire_tx() {
     db.query("COMMIT")
         .expect("redundant COMMIT after tx closed");
 }
+
+#[test]
+fn repro_replacing_mergetree_bm25_pending_merge_parity() {
+    let dir = TempDir::new("rmt_bm25_pending");
+    let db = TrajectDb::open(DbConfig::new(dir.path())).expect("open db");
+
+    db.query(
+        "CREATE TABLE rmt_logs (id Int64, service String, body String) ENGINE = ReplacingMergeTree() ORDER BY id",
+    )
+    .expect("create ReplacingMergeTree");
+
+    // Batch 1 (flushed into segment 1)
+    db.query(
+        "INSERT INTO rmt_logs (id, service, body) VALUES \
+         (1, 'a', 'connection timeout during upstream retry'), \
+         (2, 'a', 'timeout after connection pool exhausted'), \
+         (3, 'a', 'timeout retry timeout backoff timeline'), \
+         (4, 'b', 'connection timeout in background worker'), \
+         (5, 'b', 'healthy request completed fast')",
+    )
+    .expect("insert batch 1");
+    db.flush().expect("flush batch 1");
+
+    // Batch 2 (creates a second unmerged segment / pending merge state, plus an update to id=5)
+    db.query(
+        "INSERT INTO rmt_logs (id, service, body) VALUES \
+         (6, 'a', 'timestamp drift caused connection timeout retry'), \
+         (7, 'a', 'plain status heartbeat ok'), \
+         (8, 'b', 'connection reset retry timeout'), \
+         (5, 'b', 'connection timeout replaced row')",
+    )
+    .expect("insert batch 2");
+    db.flush().expect("flush batch 2");
+
+    let queries = [
+        ("two_words", "SELECT id, BM25_SCORE(body, 'timeout retry') AS s FROM rmt_logs WHERE service = 'a' ORDER BY s DESC, id ASC LIMIT 5"),
+        ("topk_single_order", "SELECT id, BM25_SCORE(body, 'timeout retry') AS s FROM rmt_logs WHERE service = 'a' ORDER BY s DESC LIMIT 3"),
+        ("quoted_phrase", "SELECT id, BM25_SCORE(body, '\"connection timeout\"') AS s FROM rmt_logs WHERE service = 'a' ORDER BY s DESC, id ASC LIMIT 5"),
+        ("prefix", "SELECT id, BM25_SCORE(body, 'time*') AS s FROM rmt_logs WHERE service = 'a' ORDER BY s DESC, id ASC LIMIT 5"),
+        ("fuzzy", "SELECT id, BM25_SCORE(body, 'timout~1') AS s FROM rmt_logs WHERE service = 'a' ORDER BY s DESC, id ASC LIMIT 5"),
+    ];
+
+    let mut before_results: HashMap<&str, Vec<(i64, f64)>> = HashMap::new();
+    for (label, sql) in &queries {
+        let res = db.query(sql).expect("query before optimize");
+        let rows: Vec<(i64, f64)> = res
+            .rows
+            .iter()
+            .map(|r| (json_i64(&r[0]), json_f64(&r[1])))
+            .collect();
+        before_results.insert(*label, rows);
+    }
+
+    db.query("OPTIMIZE TABLE rmt_logs FINAL")
+        .expect("optimize table final");
+
+    for (label, sql) in &queries {
+        let res = db.query(sql).expect("query after optimize");
+        let after: Vec<(i64, f64)> = res
+            .rows
+            .iter()
+            .map(|r| (json_i64(&r[0]), json_f64(&r[1])))
+            .collect();
+        let before = &before_results[*label];
+        assert!(
+            after.iter().any(|(_, s)| *s > 0.0),
+            "[{label}] positive control failed: expected positive BM25 scores after OPTIMIZE FINAL, got {after:?}"
+        );
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "[{label}] row count mismatch before ({before:?}) vs after ({after:?}) OPTIMIZE FINAL"
+        );
+        for (idx, ((bid, bs), (aid, as_))) in before.iter().zip(after.iter()).enumerate() {
+            assert_eq!(
+                bid, aid,
+                "[{label}] rank {idx} id mismatch before ({before:?}) vs after ({after:?}) OPTIMIZE FINAL"
+            );
+            assert!(
+                (bs - as_).abs() <= 1e-9,
+                "[{label}] rank {idx} score mismatch before={bs} vs after={as_} (before={before:?}, after={after:?})"
+            );
+        }
+    }
+}
