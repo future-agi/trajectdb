@@ -7348,6 +7348,7 @@ impl CompiledRegexpReplace {
 enum FastTsScale {
     Auto,
     RawNs,
+    DateDays,
     Prec(u8),
 }
 
@@ -7357,10 +7358,11 @@ impl FastTsScale {
         if force_raw_ns {
             return Self::RawNs;
         }
-        match CtTemporalKind::from_col_type(ct) {
+        match CtTemporalKind::from_col_type_for_apply(ct) {
             CtTemporalKind::DateTimePrec(p) if p >= 7 => Self::RawNs,
             CtTemporalKind::DateTimePrec(p) => Self::Prec(p),
-            CtTemporalKind::None | CtTemporalKind::DateDays => Self::Auto,
+            CtTemporalKind::DateDays => Self::DateDays,
+            CtTemporalKind::None => Self::Auto,
         }
     }
 
@@ -7368,6 +7370,13 @@ impl FastTsScale {
     fn i64_to_ns(self, v: i64) -> i64 {
         match self {
             Self::RawNs => v,
+            Self::DateDays => {
+                if v.unsigned_abs() < 10_000_000 {
+                    v.saturating_mul(86_400_000_000_000)
+                } else {
+                    scale_epoch_4band_signed(v)
+                }
+            }
             Self::Prec(p) => {
                 let factor = 10i64.pow(9 - u32::from(p));
                 v.checked_mul(factor)
@@ -7435,6 +7444,7 @@ fn epoch_i64_to_minute_of_hour(v: i64) -> i64 {
 #[inline]
 fn timestamp_bytes_to_minute_of_hour(
     b: &[u8],
+    scale: FastTsScale,
     prefix_cache: &mut Option<([u8; 16], i64)>,
 ) -> Option<i64> {
     if b.len() >= 19
@@ -7457,7 +7467,7 @@ fn timestamp_bytes_to_minute_of_hour(
         *prefix_cache = Some((pfx, m));
         return Some(m);
     }
-    let min_ns = timestamp_bytes_to_minute_ns(b, prefix_cache)?;
+    let min_ns = timestamp_bytes_to_minute_ns(b, scale, prefix_cache)?;
     Some(min_ns.div_euclid(1_000_000_000).rem_euclid(3600) / 60)
 }
 
@@ -7468,7 +7478,7 @@ fn json_value_to_minute_of_hour_with_scale(v: &JsonValue, scale: FastTsScale) ->
         JsonValue::Float(f) if f.is_finite() => Some(scale.i64_to_minute_of_hour(*f as i64)),
         JsonValue::String(s) => {
             let mut cache = None;
-            timestamp_bytes_to_minute_of_hour(s.as_bytes(), &mut cache)
+            timestamp_bytes_to_minute_of_hour(s.as_bytes(), scale, &mut cache)
         }
         _ => None,
     }
@@ -7497,7 +7507,7 @@ fn epoch_i64_to_hour_of_day(v: i64) -> i64 {
 }
 
 #[inline]
-fn timestamp_bytes_to_hour_of_day(b: &[u8]) -> Option<i64> {
+fn timestamp_bytes_to_hour_of_day(b: &[u8], scale: FastTsScale) -> Option<i64> {
     if b.len() >= 19
         && b[4] == b'-'
         && b[7] == b'-'
@@ -7514,7 +7524,7 @@ fn timestamp_bytes_to_hour_of_day(b: &[u8]) -> Option<i64> {
     }
     let s = std::str::from_utf8(b).ok()?.trim();
     if let Ok(iv) = s.parse::<i64>() {
-        return Some(epoch_i64_to_hour_of_day(iv));
+        return Some(scale.i64_to_hour_of_day(iv));
     }
     None
 }
@@ -7523,7 +7533,7 @@ fn json_value_to_hour_of_day_with_scale(v: &JsonValue, scale: FastTsScale) -> Op
     match v {
         JsonValue::Int(i) => Some(scale.i64_to_hour_of_day(*i)),
         JsonValue::Float(f) if f.is_finite() => Some(scale.i64_to_hour_of_day(*f as i64)),
-        JsonValue::String(s) => timestamp_bytes_to_hour_of_day(s.as_bytes()),
+        JsonValue::String(s) => timestamp_bytes_to_hour_of_day(s.as_bytes(), scale),
         _ => None,
     }
 }
@@ -41674,7 +41684,7 @@ fn extract_ctidx_timestamps_ns(
                     let Some(b) = view.dict_bytes_at(r)? else {
                         return Ok(None);
                     };
-                    let Some(min_ns) = timestamp_bytes_to_minute_ns(b, &mut cache) else {
+                    let Some(min_ns) = timestamp_bytes_to_minute_ns(b, scale, &mut cache) else {
                         return Ok(None);
                     };
                     out.push(min_ns);
@@ -41697,7 +41707,7 @@ fn extract_ctidx_timestamps_ns(
                         let Some(b) = cursor.bytes_at(r)? else {
                             return Ok(None);
                         };
-                        let Some(min_ns) = timestamp_bytes_to_minute_ns(b, &mut cache) else {
+                        let Some(min_ns) = timestamp_bytes_to_minute_ns(b, scale, &mut cache) else {
                             return Ok(None);
                         };
                         out.push(min_ns);
@@ -92029,6 +92039,7 @@ fn timestamp_bytes_to_ns_fast(
 
 fn timestamp_bytes_to_minute_ns(
     b: &[u8],
+    scale: FastTsScale,
     prefix_cache: &mut Option<([u8; 16], i64)>,
 ) -> Option<i64> {
     // Fast path for UTC `YYYY-MM-DD HH:MM:SS[.frac][Z]` or `YYYY-MM-DDTHH:MM:SS[.frac][Z]`
@@ -92059,7 +92070,7 @@ fn timestamp_bytes_to_minute_ns(
     let s = std::str::from_utf8(b).ok()?;
     let trimmed = s.trim();
     if let Ok(i) = trimmed.parse::<i64>() {
-        let ns = epoch_i64_to_i64_ns(i);
+        let ns = scale.i64_to_ns(i);
         return ns
             .div_euclid(NANOS_PER_MINUTE)
             .checked_mul(NANOS_PER_MINUTE);
@@ -92088,7 +92099,7 @@ fn json_value_to_minute_ns_with_scale(v: &JsonValue, scale: FastTsScale) -> Opti
         }
         JsonValue::String(s) => {
             let mut cache = None;
-            timestamp_bytes_to_minute_ns(s.as_bytes(), &mut cache)
+            timestamp_bytes_to_minute_ns(s.as_bytes(), scale, &mut cache)
         }
         _ => None,
     }
@@ -92180,13 +92191,13 @@ fn eval_view_minute_ns<'a>(
         }
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => v
             .dict_bytes_at(row)?
-            .and_then(|b| timestamp_bytes_to_minute_ns(b, minute_cache)),
+            .and_then(|b| timestamp_bytes_to_minute_ns(b, scale, minute_cache)),
         CtBlockView::ChunkedStr(_)
         | CtBlockView::TiledZstdStr(_)
         | CtBlockView::Hex32Tiled(_)
         | CtBlockView::PlainStr { .. } => cur
             .bytes_at(row)?
-            .and_then(|b| timestamp_bytes_to_minute_ns(b, minute_cache)),
+            .and_then(|b| timestamp_bytes_to_minute_ns(b, scale, minute_cache)),
         CtBlockView::Bool { .. } => None,
     })
 }
@@ -92209,13 +92220,13 @@ fn eval_view_extract_minute<'a>(
             .map(|f| scale.i64_to_minute_of_hour(f as i64)),
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => v
             .dict_bytes_at(row)?
-            .and_then(|b| timestamp_bytes_to_minute_of_hour(b, minute_cache)),
+            .and_then(|b| timestamp_bytes_to_minute_of_hour(b, scale, minute_cache)),
         CtBlockView::ChunkedStr(_)
         | CtBlockView::TiledZstdStr(_)
         | CtBlockView::Hex32Tiled(_)
         | CtBlockView::PlainStr { .. } => cur
             .bytes_at(row)?
-            .and_then(|b| timestamp_bytes_to_minute_of_hour(b, minute_cache)),
+            .and_then(|b| timestamp_bytes_to_minute_of_hour(b, scale, minute_cache)),
         CtBlockView::Bool { .. } => None,
     })
 }
@@ -92237,13 +92248,13 @@ fn eval_view_extract_hour<'a>(
             .map(|f| scale.i64_to_hour_of_day(f as i64)),
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => v
             .dict_bytes_at(row)?
-            .and_then(timestamp_bytes_to_hour_of_day),
+            .and_then(|b| timestamp_bytes_to_hour_of_day(b, scale)),
         CtBlockView::ChunkedStr(_)
         | CtBlockView::TiledZstdStr(_)
         | CtBlockView::Hex32Tiled(_)
         | CtBlockView::PlainStr { .. } => cur
             .bytes_at(row)?
-            .and_then(timestamp_bytes_to_hour_of_day),
+            .and_then(|b| timestamp_bytes_to_hour_of_day(b, scale)),
         CtBlockView::Bool { .. } => None,
     })
 }

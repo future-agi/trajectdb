@@ -2858,3 +2858,142 @@ fn datetime64_fractional_unix_seconds_values_json_and_copy_parity() {
 
     http.stop();
 }
+
+#[test]
+fn columnar_datetime64_group_by_and_extract_honors_declared_precision() {
+    let dir = DirGuard(temp_dir("dt64_gb_prec"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. DateTime64(6) integer ticks (2026-01-01 00:00:00 and 01:00:00 UTC in microseconds).
+    db.query("CREATE TABLE dt6_grp (grp String, ts DateTime64(6)) ENGINE = MergeTree ORDER BY grp")
+        .unwrap();
+    db.query("INSERT INTO dt6_grp VALUES ('a', 1767225600000000), ('b', 1767229200000000)")
+        .unwrap();
+
+    // 2. DateTime64(6) string-stored numeric tick segment (e.g. mixed ISO + numeric tick string).
+    db.query("CREATE TABLE dt6_str (id Int64, ts DateTime64(6)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.custom_tables()
+        .ingest_columnar_segment_no_wal(
+            "dt6_str",
+            2,
+            vec![
+                (
+                    "id".to_string(),
+                    trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                        values: vec![1, 2],
+                        null_bm: None,
+                    },
+                ),
+                (
+                    "ts".to_string(),
+                    trajectdb::storage::custom_tables::BulkColumnInput::Str {
+                        values: vec![
+                            "2026-01-01 00:00:00".to_string(),
+                            "1767225600000000".to_string(),
+                        ],
+                        null_bm: None,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+
+    // 3. Date column with integer day epoch (day 20000 = 2024-10-04 00:00:00 UTC -> hour 0).
+    db.query("CREATE TABLE d_days (id Int64, d Date) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO d_days VALUES (1, 20000)").unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("dt6_grp").unwrap();
+            db.custom_tables().flush_table("d_days").unwrap();
+        }
+        // Positive control: plain row-path evaluation.
+        let plain_grp = db
+            .query("SELECT grp, toHour(ts) FROM dt6_grp ORDER BY grp")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            plain_grp,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(0)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(1)],
+            ],
+            "[{phase}] plain SELECT toHour(ts)"
+        );
+
+        let gb_str_hour = db
+            .query("SELECT grp, toHour(ts), count() FROM dt6_grp GROUP BY grp, toHour(ts) ORDER BY grp")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_str_hour,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(0), JsonValue::Int(1)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(1), JsonValue::Int(1)],
+            ],
+            "[{phase}] GROUP BY grp, toHour(ts) on DateTime64(6)"
+        );
+
+        let gb_str_min = db
+            .query("SELECT toStartOfMinute(ts), count() FROM dt6_str GROUP BY toStartOfMinute(ts)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_str_min,
+            vec![vec![
+                JsonValue::Int(1_767_225_600_000_000_000),
+                JsonValue::Int(2),
+            ]],
+            "[{phase}] GROUP BY toStartOfMinute(ts) on string-encoded DateTime64(6)"
+        );
+
+        let gb_str_hr = db
+            .query("SELECT toHour(ts), count() FROM dt6_str GROUP BY toHour(ts)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_str_hr,
+            vec![vec![JsonValue::Int(0), JsonValue::Int(2)]],
+            "[{phase}] GROUP BY toHour(ts) on string-encoded DateTime64(6)"
+        );
+
+        // Date(days) GROUP BY must match plain SELECT toStartOfMinute(d) / toHour(d).
+        let plain_d = db
+            .query("SELECT toStartOfMinute(d), toHour(d) FROM d_days")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            plain_d,
+            vec![vec![
+                JsonValue::Int(20_000i64 * 86_400_000_000_000),
+                JsonValue::Int(0),
+            ]],
+            "[{phase}] plain SELECT on Date(days)"
+        );
+        let gb_d_min = db
+            .query("SELECT toStartOfMinute(d), count() FROM d_days GROUP BY toStartOfMinute(d)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_d_min,
+            vec![vec![
+                JsonValue::Int(20_000i64 * 86_400_000_000_000),
+                JsonValue::Int(1),
+            ]],
+            "[{phase}] GROUP BY toStartOfMinute(d) on Date(days)"
+        );
+        let gb_d_hr = db
+            .query("SELECT toHour(d), count() FROM d_days GROUP BY toHour(d)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_d_hr,
+            vec![vec![JsonValue::Int(0), JsonValue::Int(1)]],
+            "[{phase}] GROUP BY toHour(d) on Date(days)"
+        );
+    }
+}

@@ -4152,8 +4152,10 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
     let next_ft = AtomicUsize::new(0);
     let next_ft_ref = &next_ft;
 
+    let ts_scale = FastTsScale::from_col_type(&schema.columns[ts_col_idx].col_type, false);
+
     #[inline(always)]
-    fn fast_hour_slot(ts: i64, is_micro: bool) -> usize {
+    fn fast_hour_slot(ts: i64, is_micro: bool, ts_scale: FastTsScale) -> usize {
         if is_micro {
             if ts >= 0 {
                 (((ts as u64 / 1_000_000) % 86_400) / 3_600) as usize
@@ -4161,7 +4163,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                 epoch_us_i64_to_hour_of_day(ts) as usize
             }
         } else {
-            epoch_i64_to_hour_of_day(ts) as usize
+            ts_scale.i64_to_hour_of_day(ts) as usize
         }
     }
 
@@ -4220,7 +4222,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                                 let h_slot = if (nbm[r >> 3] & (1u8 << (r & 7))) != 0 {
                                     24
                                 } else {
-                                    fast_hour_slot(t_buf[j], is_micro)
+                                    fast_hour_slot(t_buf[j], is_micro, ts_scale)
                                 };
                                 counts[s_slot * HOURS_STRIDE + h_slot] += 1;
                             }
@@ -4231,7 +4233,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                                 } else {
                                     remap[c_buf[j] as usize] as usize
                                 };
-                                let h_slot = fast_hour_slot(t_buf[j], is_micro);
+                                let h_slot = fast_hour_slot(t_buf[j], is_micro, ts_scale);
                                 counts[s_slot * HOURS_STRIDE + h_slot] += 1;
                             }
                         }
@@ -4243,7 +4245,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                             {
                                 24
                             } else {
-                                fast_hour_slot(ts_v, is_micro)
+                                fast_hour_slot(ts_v, is_micro, ts_scale)
                             };
                             counts[null_str_slot * HOURS_STRIDE + h_slot] += 1;
                         }
@@ -4289,7 +4291,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                         null_str_slot
                     };
                     let h_slot = match t_reader.get(&ps.views[tv], row, ps.row_count) {
-                        Some(ts) => fast_hour_slot(ts, is_micro),
+                        Some(ts) => fast_hour_slot(ts, is_micro, ts_scale),
                         None => 24,
                     };
                     counts[s_slot * HOURS_STRIDE + h_slot] += 1;
