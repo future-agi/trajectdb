@@ -302,3 +302,93 @@ fn matches_exact_key_value_and_negation_over_128_bytes() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn large_json_object_attribute_escaped_chars_survive_flush_filters() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_large_json_attr_escape_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let make_obj_span = |pad_len: usize, ts: u64| {
+        let mut inner = BTreeMap::new();
+        inner.insert("code".into(), JsonValue::String(r#"print("done")"#.into()));
+        inner.insert(
+            "log".into(),
+            JsonValue::String("failed\nTraceback".into()),
+        );
+        inner.insert(
+            "path".into(),
+            JsonValue::String(r"C:\Users\demo".into()),
+        );
+        inner.insert("tab".into(), JsonValue::String("col1\tcol2".into()));
+        inner.insert("pad".into(), JsonValue::String("p".repeat(pad_len)));
+        let mut attrs = BTreeMap::new();
+        attrs.insert("request".into(), JsonValue::Object(inner));
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            parent_span_id: None,
+            name: format!("obj_{pad_len}"),
+            kind: SpanKind::Llm,
+            start_ns: ts,
+            end_ns: ts + 1000,
+            status: SpanStatus::Ok,
+            status_message: String::new(),
+            model: "gpt-4o".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: 0.0,
+            input_messages: Vec::new(),
+            output_text: String::new(),
+            tool_name: String::new(),
+            tool_args: String::new(),
+            tool_result: String::new(),
+            attributes: attrs,
+            ..Default::default()
+        }
+    };
+
+    // One large (>= 2 KiB) object attribute + one small (< 2 KiB) control span.
+    db.ingest_spans(vec![
+        make_obj_span(2100, 1_700_000_000_000_000_001),
+        make_obj_span(100, 1_700_000_000_000_000_002),
+    ])
+    .unwrap();
+
+    let nested_queries = [
+        ("like_quote", r#"SELECT span_id FROM spans WHERE attributes->'request'->>'code' LIKE '%print("done")%'"#),
+        ("pos_newline", "SELECT span_id FROM spans WHERE position(attributes->'request'->>'log', 'failed\nTraceback') > 0"),
+        ("contains_backslash", r"SELECT span_id FROM spans WHERE CONTAINS(attributes->'request'->>'path', 'C:\Users')"),
+        ("contains_tab", "SELECT span_id FROM spans WHERE CONTAINS(attributes->'request'->>'tab', 'col1\tcol2')"),
+    ];
+    let attr_scan_queries = [
+        ("any_attr_quote", r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')"#),
+        ("search_text_quote", r#"SELECT span_id FROM spans WHERE SEARCH_TEXT('print("done")')"#),
+    ];
+
+    // Before flush: nested path filters match both spans.
+    for (label, q) in &nested_queries {
+        let res = db.query(&format!("{q} LIMIT 10")).unwrap();
+        assert_eq!(res.rows.len(), 2, "before flush '{label}'");
+    }
+
+    // Flush to disk (.tseg + .tidx), then re-query with LIMIT 11 to avoid query cache reuse.
+    db.query("SYSTEM FLUSH").unwrap();
+
+    for (label, q) in nested_queries.iter().chain(attr_scan_queries.iter()) {
+        let res = db.query(&format!("{q} LIMIT 11")).unwrap();
+        assert_eq!(
+            res.rows.len(),
+            2,
+            "after flush '{label}' must still return both the >=2KiB object and the <2KiB control"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
