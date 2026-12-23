@@ -6951,6 +6951,14 @@ impl TrajectDb {
                     if entry.lsn > erasure_watermark {
                         mv_replay_invalidated_spans = true;
                     }
+                    let mut extra_superseded_roots = crate::storage::merkle_dag::MerkleRoots::default();
+                    let replay_kr = config.resolved_key_ring();
+                    MerklePurgeTarget::User(uid).collect_retained_wal_and_snapshot_roots(
+                        &config.data_dir,
+                        replay_kr.as_ref(),
+                        Some(entry.lsn),
+                        &mut extra_superseded_roots,
+                    )?;
                     MerklePurgeTarget::User(uid).replay(
                         (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                         &mut eval_lsm,
@@ -6965,6 +6973,7 @@ impl TrajectDb {
                         PurgeKeyFilter::All,
                         include_trace_linked,
                         None,
+                        Some(&extra_superseded_roots),
                     )?;
                     // Replaying an older purge against segments flushed after the purge
                     // would wrongly wipe post-purge spans.
@@ -7085,6 +7094,16 @@ impl TrajectDb {
                             Some(allowed) => PurgeKeyFilter::OnlyKeys(allowed),
                             None => PurgeKeyFilter::All,
                         };
+                        let mut extra_superseded_roots = crate::storage::merkle_dag::MerkleRoots::default();
+                        if matches!(key_filter, PurgeKeyFilter::All) {
+                            let replay_kr = config.resolved_key_ring();
+                            MerklePurgeTarget::Trace(tid).collect_retained_wal_and_snapshot_roots(
+                                &config.data_dir,
+                                replay_kr.as_ref(),
+                                Some(entry.lsn),
+                                &mut extra_superseded_roots,
+                            )?;
+                        }
                         MerklePurgeTarget::Trace(tid).replay(
                             (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                             &mut eval_lsm,
@@ -7099,6 +7118,7 @@ impl TrajectDb {
                             key_filter,
                             include_trace_linked,
                             None,
+                            Some(&extra_superseded_roots),
                         )?;
                         if entry.lsn > flushed_lsn {
                             replayed_ivf_excluded_traces.insert(tid);
@@ -22829,6 +22849,8 @@ impl TrajectDb {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
+        let pre_superseded =
+            self.pre_scan_superseded_erasure_roots(MerklePurgeTarget::User(user_id))?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
         // TRA-19: the erasure queues Merkle purge state; re-check the latch under the lock.
         self.ensure_writable()?;
@@ -23140,12 +23162,13 @@ impl TrajectDb {
                 exclusive_traces: &l.exclusive_traces,
                 erased_spans: &l.erased_spans,
             });
-        lsm_deleted += self.purge_payloads(
+        lsm_deleted += self.purge_payloads_with_pre_scan(
             &mut db,
             MerklePurgeTarget::User(user_id),
             ver,
             include_trace_linked,
             extra_links,
+            pre_superseded.as_ref(),
         )?;
         let mem_removed = db.span_memtable.retain_active(|s| !target.matches(s));
         let (segs_rewritten, seg_removed) =
@@ -24050,6 +24073,11 @@ impl TrajectDb {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
+        let pre_superseded = if snapshot_keys.is_none() {
+            self.pre_scan_superseded_erasure_roots(MerklePurgeTarget::Trace(*trace_id))?
+        } else {
+            None
+        };
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
         // TRA-19: the purge queues Merkle purge state; re-check the latch under the lock.
         self.ensure_writable()?;
@@ -24219,6 +24247,7 @@ impl TrajectDb {
             key_filter,
             include_trace_linked,
             None,
+            pre_superseded.as_ref(),
         )?;
         let mem_removed = db
             .span_memtable

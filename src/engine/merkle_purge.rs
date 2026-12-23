@@ -346,12 +346,73 @@ fn mark_eval_roots_from_snapshot(
     Ok(())
 }
 
-fn mark_wal_entries(roots: &mut MerkleRoots, entries: &[WalEntry]) -> Result<()> {
+fn collect_wal_purge_floors(
+    entries: &[WalEntry],
+    purged_users: &mut HashMap<String, u64>,
+    purged_traces: &mut HashMap<TraceId, u64>,
+) -> Result<()> {
+    for entry in entries {
+        match entry.record_type {
+            WalRecordType::GdprPurgeUser => {
+                if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                    purged_users
+                        .entry(purge.target.to_owned())
+                        .and_modify(|v| *v = (*v).max(entry.lsn))
+                        .or_insert(entry.lsn);
+                }
+            }
+            WalRecordType::GdprPurgeTrace => {
+                if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                    let (tid, _) = TraceId::parse_lossless(purge.target);
+                    if !tid.is_zero() {
+                        purged_traces
+                            .entry(tid)
+                            .and_modify(|v| *v = (*v).max(entry.lsn))
+                            .or_insert(entry.lsn);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn wal_span_covered_by_purge(
+    sp: &Span,
+    lsn: u64,
+    purged_users: &HashMap<String, u64>,
+    purged_traces: &HashMap<TraceId, u64>,
+) -> bool {
+    if purged_users.get(&sp.user_id).is_some_and(|&v| v > lsn)
+        || purged_traces.get(&sp.trace_id).is_some_and(|&v| v > lsn)
+    {
+        return true;
+    }
+    if let crate::model::span::SpanIdentity::Integer(id) =
+        crate::storage::columnar_seg::purge_identity(sp)
+    {
+        let user = id.to_string();
+        if purged_users.get(&user).is_some_and(|&v| v > lsn) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_wal_entries_with_purges(
+    roots: &mut MerkleRoots,
+    entries: &[WalEntry],
+    purged_users: &HashMap<String, u64>,
+    purged_traces: &HashMap<TraceId, u64>,
+) -> Result<()> {
     record_reclaim_scan();
     for entry in entries {
         match entry.record_type {
             WalRecordType::Span => {
-                if let Ok(sp) = Span::decode_bin(&entry.payload) {
+                if let Ok(sp) = Span::decode_bin(&entry.payload)
+                    && !wal_span_covered_by_purge(&sp, entry.lsn, purged_users, purged_traces)
+                {
                     mark_span(roots, &sp)?;
                 }
             }
@@ -385,6 +446,12 @@ fn mark_wal_entries(roots: &mut MerkleRoots, entries: &[WalEntry]) -> Result<()>
         }
     }
     Ok(())
+}
+
+fn mark_wal_entries(roots: &mut MerkleRoots, entries: &[WalEntry]) -> Result<()> {
+    let empty_u = HashMap::new();
+    let empty_t = HashMap::new();
+    mark_wal_entries_with_purges(roots, entries, &empty_u, &empty_t)
 }
 
 fn mark_snapshot_dir_roots(
@@ -620,7 +687,12 @@ impl MerklePurgeTarget<'_> {
         }
     }
 
-    fn capture(self, columnar: &ColumnarStore, memtable: &[Arc<Span>]) -> Result<PayloadPurge> {
+    fn capture(
+        self,
+        columnar: &ColumnarStore,
+        memtable: &[Arc<Span>],
+        include_deleted_roots: bool,
+    ) -> Result<PayloadPurge> {
         let mut purge = PayloadPurge::default();
         let user = match self {
             Self::User(id) => Some(SpanUserMatch::purge(id)),
@@ -629,30 +701,155 @@ impl MerklePurgeTarget<'_> {
                 None
             }
         };
-        let mut visit = |sp: &Span| -> Result<()> {
+        let mut visit = |sp: &Span, deleted_only: bool| -> Result<()> {
             if user.is_some_and(|target| target.matches(sp))
                 || matches!(self, Self::Trace(tid) if tid == sp.trace_id)
             {
-                purge.traces.insert(sp.trace_id);
-                purge.spans.insert((sp.trace_id, sp.span_id));
+                if !deleted_only {
+                    purge.traces.insert(sp.trace_id);
+                    purge.spans.insert((sp.trace_id, sp.span_id));
+                }
                 mark_span(&mut purge.roots, sp)?;
             }
             Ok(())
         };
         for sp in memtable {
-            visit(sp)?;
+            visit(sp, false)?;
         }
         for seg in &columnar.segments {
-            let rows = match self {
-                Self::Trace(id) => seg.read_trace_spans(&id)?,
+            let has_deleted = seg.live_row_count() < u64::from(seg.zonemap.row_count);
+            match self {
+                Self::Trace(id) => {
+                    for sp in seg.read_trace_spans(&id)? {
+                        visit(&sp, false)?;
+                    }
+                    if include_deleted_roots && has_deleted && seg.zonemap.may_match_trace(&id) {
+                        for (sp, is_deleted) in seg.read_all_spans_with_deleted_status()? {
+                            if is_deleted {
+                                visit(&sp, true)?;
+                            }
+                        }
+                    }
+                }
                 Self::User(_) if user.is_some_and(|target| !target.may_match(seg)) => continue,
-                Self::User(_) => seg.read_all_spans()?,
-            };
-            for sp in rows {
-                visit(&sp)?;
+                Self::User(_) if include_deleted_roots && has_deleted => {
+                    // Single decompression pass for both live rows and soft-deleted LWW revisions.
+                    for (sp, is_deleted) in seg.read_all_spans_with_deleted_status()? {
+                        visit(&sp, is_deleted)?;
+                    }
+                }
+                Self::User(_) => {
+                    for sp in seg.read_all_spans()? {
+                        visit(&sp, false)?;
+                    }
+                }
             }
         }
         Ok(purge)
+    }
+
+    pub(super) fn collect_retained_wal_and_snapshot_roots(
+        self,
+        data_dir: &Path,
+        key_ring: Option<&KeyRing>,
+        max_lsn: Option<u64>,
+        roots: &mut MerkleRoots,
+    ) -> Result<()> {
+        let user = match self {
+            Self::User(id) => Some(SpanUserMatch::purge(id)),
+            Self::Trace(_) => None,
+        };
+        let matches_span = |sp: &Span| -> bool {
+            user.is_some_and(|target| target.matches(sp))
+                || matches!(self, Self::Trace(tid) if tid == sp.trace_id)
+        };
+        if data_dir.join("wal").is_dir() || data_dir.join("wal_archive").is_dir() {
+            let wal_snap = crate::storage::wal::snapshot_wal_segments(data_dir)?;
+            crate::storage::wal::visit_wal_segment_snapshot(
+                data_dir,
+                &wal_snap,
+                key_ring,
+                |entries| {
+                    for entry in entries {
+                        if max_lsn.is_some_and(|cap| entry.lsn > cap) {
+                            continue;
+                        }
+                        if entry.record_type == WalRecordType::Span
+                            && let Ok(sp) = Span::decode_bin(&entry.payload)
+                            && matches_span(&sp)
+                        {
+                            mark_span(roots, &sp)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        let scan_snapshot_dir = |snap_dir: &Path, roots: &mut MerkleRoots| {
+            let seg_dir = snap_dir.join("segments");
+            if seg_dir.is_dir()
+                && let Ok(entries) = fs::read_dir(&seg_dir)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("tseg") {
+                        continue;
+                    }
+                    if let Ok(seg) = ColumnarSegment::open_with_keyring(&path, key_ring.cloned()) {
+                        let may_match = match self {
+                            Self::Trace(id) => seg.zonemap.may_match_trace(&id),
+                            Self::User(_) => user.is_none_or(|target| target.may_match(&seg)),
+                        };
+                        if may_match && let Ok(spans) = seg.read_all_spans_including_deleted() {
+                            for sp in spans {
+                                if matches_span(&sp) {
+                                    let _ = mark_span(roots, &sp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (snap_dir.join("wal").is_dir() || snap_dir.join("wal_archive").is_dir())
+                && let Ok(wal_snap) = crate::storage::wal::snapshot_wal_segments(snap_dir)
+            {
+                let _ = crate::storage::wal::visit_wal_segment_snapshot(
+                    snap_dir,
+                    &wal_snap,
+                    key_ring,
+                    |entries| {
+                        for entry in entries {
+                            if max_lsn.is_some_and(|cap| entry.lsn > cap) {
+                                continue;
+                            }
+                            if entry.record_type == WalRecordType::Span
+                                && let Ok(sp) = Span::decode_bin(&entry.payload)
+                                && matches_span(&sp)
+                            {
+                                mark_span(roots, &sp)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                );
+            }
+        };
+        let pitr_base = data_dir.join("pitr_base");
+        if pitr_base.is_dir() {
+            scan_snapshot_dir(&pitr_base, roots);
+        }
+        let backups_dir = data_dir.join("backups");
+        if backups_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&backups_dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("BACKUP_MANIFEST.json").is_file() {
+                    scan_snapshot_dir(&p, roots);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -722,11 +919,19 @@ impl MerklePurgeTarget<'_> {
         key_filter: PurgeKeyFilter<'_>,
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
+        extra_purge_roots: Option<&MerkleRoots>,
     ) -> Result<usize> {
         let mut purge = match spans {
-            Some((columnar, memtable)) => self.capture(columnar, memtable)?,
+            Some((columnar, memtable)) => {
+                self.capture(columnar, memtable, merkle.has_stored_objects())?
+            }
             None => PayloadPurge::default(),
         };
+        if let Some(extra) = extra_purge_roots {
+            purge.roots.heads.extend(extra.heads.iter().copied());
+            purge.roots.manifests.extend(extra.manifests.iter().copied());
+            purge.roots.chunks.extend(extra.chunks.iter().copied());
+        }
         if let Some(extra) = extra_links {
             purge.traces.extend(extra.exclusive_traces.iter().copied());
             purge.spans.extend(extra.erased_spans.iter().copied());
@@ -1133,6 +1338,55 @@ impl TrajectDb {
         }
         Ok(db)
     }
+}
+
+pub(super) struct PreScannedSupersededRoots {
+    pre_reclaim_epoch: u64,
+    roots: MerkleRoots,
+}
+
+impl TrajectDb {
+    /// Pre-scan retained WAL segments and local PITR/backup snapshots off `self.inner.write()`
+    /// before an explicit user/trace erasure acquires the exclusive flush/write locks, so
+    /// concurrent span ingests are never stalled by historical WAL I/O.
+    pub(super) fn pre_scan_superseded_erasure_roots(
+        &self,
+        target: MerklePurgeTarget<'_>,
+    ) -> Result<Option<PreScannedSupersededRoots>> {
+        if self.is_stateless_s3() {
+            return Ok(None);
+        }
+        let (data_dir, key_ring, pre_lsn, pre_reclaim_epoch, has_objects_or_snaps) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let data_dir = db.config.data_dir.clone();
+            let has_objects_or_snaps = db.merkle.has_stored_objects()
+                || data_dir.join("pitr_base").is_dir()
+                || data_dir.join("backups").is_dir();
+            (
+                data_dir,
+                db.config.resolved_key_ring(),
+                db.wal.last_lsn(),
+                db.merkle.reclaim_queue_epoch(),
+                has_objects_or_snaps,
+            )
+        };
+        let mut roots = MerkleRoots::default();
+        if has_objects_or_snaps {
+            target.collect_retained_wal_and_snapshot_roots(
+                &data_dir,
+                key_ring.as_ref(),
+                Some(pre_lsn),
+                &mut roots,
+            )?;
+        }
+        Ok(Some(PreScannedSupersededRoots {
+            pre_reclaim_epoch,
+            roots,
+        }))
+    }
 
     pub(super) fn purge_payloads(
         &self,
@@ -1149,9 +1403,31 @@ impl TrajectDb {
             PurgeKeyFilter::All,
             include_trace_linked,
             extra_links,
+            None,
         )
     }
 
+    pub(super) fn purge_payloads_with_pre_scan(
+        &self,
+        db: &mut DbInner,
+        target: MerklePurgeTarget<'_>,
+        ver: u64,
+        include_trace_linked: bool,
+        extra_links: Option<MerkleExtraLinks<'_>>,
+        pre_superseded_roots: Option<&PreScannedSupersededRoots>,
+    ) -> Result<usize> {
+        self.purge_payloads_except(
+            db,
+            target,
+            ver,
+            PurgeKeyFilter::All,
+            include_trace_linked,
+            extra_links,
+            pre_superseded_roots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn purge_payloads_except(
         &self,
         db: &mut DbInner,
@@ -1160,8 +1436,45 @@ impl TrajectDb {
         key_filter: PurgeKeyFilter<'_>,
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
+        pre_superseded_roots: Option<&PreScannedSupersededRoots>,
     ) -> Result<usize> {
         db.wal.sync()?;
+        let mut extra_superseded_roots = MerkleRoots::default();
+        if matches!(key_filter, PurgeKeyFilter::All) {
+            let has_objects_or_snaps = db.merkle.has_stored_objects()
+                || db.config.data_dir.join("pitr_base").is_dir()
+                || db.config.data_dir.join("backups").is_dir();
+            if let Some(pre) = pre_superseded_roots {
+                extra_superseded_roots
+                    .heads
+                    .extend(pre.roots.heads.iter().copied());
+                extra_superseded_roots
+                    .manifests
+                    .extend(pre.roots.manifests.iter().copied());
+                extra_superseded_roots
+                    .chunks
+                    .extend(pre.roots.chunks.iter().copied());
+                if has_objects_or_snaps
+                    && db.merkle.reclaim_queue_epoch() != pre.pre_reclaim_epoch
+                {
+                    let key_ring = db.config.resolved_key_ring();
+                    target.collect_retained_wal_and_snapshot_roots(
+                        &db.config.data_dir,
+                        key_ring.as_ref(),
+                        None,
+                        &mut extra_superseded_roots,
+                    )?;
+                }
+            } else if has_objects_or_snaps {
+                let key_ring = db.config.resolved_key_ring();
+                target.collect_retained_wal_and_snapshot_roots(
+                    &db.config.data_dir,
+                    key_ring.as_ref(),
+                    None,
+                    &mut extra_superseded_roots,
+                )?;
+            }
+        }
         let memtable = match target {
             MerklePurgeTarget::Trace(id) => db.span_memtable.spans_for_trace(&id),
             MerklePurgeTarget::User(_) => db.snapshot_all_memtable(),
@@ -1176,6 +1489,7 @@ impl TrajectDb {
             key_filter,
             include_trace_linked,
             extra_links,
+            Some(&extra_superseded_roots),
         )?;
         self.dag_node_owners.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?.clear();
         self.dag_node_owners_hydrated.store(false, Ordering::Release);
@@ -1518,11 +1832,32 @@ impl TrajectDb {
                 permanent_upload_roots.chunks.extend(acl_hashes);
                 permanent_upload_roots.chunks.extend(legacy_uploads);
                 let retention_res = (|| -> Result<()> {
+                    let mut purged_users: HashMap<String, u64> = HashMap::new();
+                    let mut purged_traces: HashMap<TraceId, u64> = HashMap::new();
                     crate::storage::wal::visit_wal_segment_snapshot(
                         &data_dir,
                         &wal_snapshot,
                         key_ring.as_ref(),
-                        |entries| mark_wal_entries(&mut transient_retention_roots, &entries),
+                        |entries| {
+                            collect_wal_purge_floors(
+                                &entries,
+                                &mut purged_users,
+                                &mut purged_traces,
+                            )
+                        },
+                    )?;
+                    crate::storage::wal::visit_wal_segment_snapshot(
+                        &data_dir,
+                        &wal_snapshot,
+                        key_ring.as_ref(),
+                        |entries| {
+                            mark_wal_entries_with_purges(
+                                &mut transient_retention_roots,
+                                &entries,
+                                &purged_users,
+                                &purged_traces,
+                            )
+                        },
                     )?;
                     let pitr_base = data_dir.join("pitr_base");
                     if pitr_base.is_dir() {

@@ -79,6 +79,7 @@ pub(super) struct ReclaimState {
     // while still referenced by retained WAL, `wal_archive`, `pitr_base`, backups, or ACLs.
     reclaim_pending: HashSet<Hash256>,
     new_reclaim_pending: Vec<u8>,
+    reclaim_queue_epoch: u64,
     // Exact candidate set dropped by an in-flight off-lock routine LWW repack. Installed
     // briefly between the off-lock delta scan and publication so concurrent writes that
     // reuse a dropped hash are rescued in O(1) without scanning eval-LSM under the write lock.
@@ -727,15 +728,20 @@ impl MerkleDagStore {
         &mut self,
         hashes: impl IntoIterator<Item = Hash256>,
     ) -> Result<()> {
+        let mut saw_any = false;
         for hash in hashes {
             if hash == Hash256::ZERO {
                 continue;
             }
+            saw_any = true;
             if self.reclaim.reclaim_pending.insert(hash) {
                 self.reclaim
                     .new_reclaim_pending
                     .extend_from_slice(&hash_record(hash));
             }
+        }
+        if saw_any {
+            self.reclaim.reclaim_queue_epoch = self.reclaim.reclaim_queue_epoch.wrapping_add(1);
         }
         if self.reclaim.new_reclaim_pending.len() >= 36 * 1024 {
             self.flush_pins()?;
@@ -1573,6 +1579,17 @@ impl MerkleDagStore {
 
     pub(crate) fn reclaim_pending(&self) -> bool {
         !self.reclaim.reclaim_pending.is_empty()
+    }
+
+    pub(crate) fn has_stored_objects(&self) -> bool {
+        self.stats.unique_chunks > 0
+            || self.stats.unique_dag_nodes > 0
+            || self.reclaim_pending()
+            || self.remote_store.is_some()
+    }
+
+    pub(crate) fn reclaim_queue_epoch(&self) -> u64 {
+        self.reclaim.reclaim_queue_epoch
     }
 
     pub(crate) fn needs_reclaim(&self) -> bool {

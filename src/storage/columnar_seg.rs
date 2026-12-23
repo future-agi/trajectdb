@@ -6486,6 +6486,26 @@ impl ColumnarSegment {
         Ok(out)
     }
 
+    fn decode_span_block_with_deleted_status(
+        raw: &[u8],
+        base_row: usize,
+        dv: Option<&DeletionVector>,
+    ) -> Result<Vec<(Span, bool)>> {
+        let mut pos = 0usize;
+        let count = varint::decode_u64(raw, &mut pos)? as usize;
+        let mut out = Vec::with_capacity(count.min(raw.len() / 8 + 1));
+        Self::visit_span_rows(raw, pos, count, base_row, None, |global_row, row| {
+            let deleted = match (dv, u32::try_from(global_row)) {
+                (Some(d), Ok(r)) => d.contains(r),
+                _ => false,
+            };
+            out.push((Span::decode_bin(row)?, deleted));
+            Ok(())
+        })?;
+        record_decoded_span_rows(out.len());
+        Ok(out)
+    }
+
     #[inline]
     fn visit_span_rows(
         raw: &[u8],
@@ -6856,6 +6876,55 @@ impl ColumnarSegment {
         }
         let raw = decompress_section(&self.read_section("rows")?)?;
         Self::decode_span_block_filtered(&raw, 0, self.deletion_vec.as_deref())
+    }
+
+    /// Read every physical span in this segment in a single decompression pass along with whether
+    /// each row is soft-deleted in `<seg_path>.tdv`.
+    pub fn read_all_spans_with_deleted_status(&self) -> Result<Vec<(Span, bool)>> {
+        if self.has_row_groups() {
+            let dir = self.read_row_group_dir()?;
+            let dir_rows: usize = dir
+                .iter()
+                .fold(0usize, |acc, rg| acc.saturating_add(rg.row_count as usize));
+            let mut out = Vec::with_capacity(dir_rows.min(65_536));
+            for rg in dir {
+                let sec = format!("rg_{}", rg.rg_idx);
+                let raw = decompress_section(&self.read_section_cow(&sec)?)?;
+                out.extend(Self::decode_span_block_with_deleted_status(
+                    &raw,
+                    rg.start_row as usize,
+                    self.deletion_vec.as_deref(),
+                )?);
+            }
+            return Ok(out);
+        }
+        let raw = decompress_section(&self.read_section("rows")?)?;
+        Self::decode_span_block_with_deleted_status(&raw, 0, self.deletion_vec.as_deref())
+    }
+
+    /// Read every physical span in this segment, including rows soft-deleted in `<seg_path>.tdv`.
+    /// Used during explicit user/trace erasure so payloads of superseded LWW revisions are
+    /// promoted into the erasure journal instead of lingering under retention roots.
+    pub fn read_all_spans_including_deleted(&self) -> Result<Vec<Span>> {
+        if self.has_row_groups() {
+            let dir = self.read_row_group_dir()?;
+            let dir_rows: usize = dir
+                .iter()
+                .fold(0usize, |acc, rg| acc.saturating_add(rg.row_count as usize));
+            let mut out = Vec::with_capacity(dir_rows.min(65_536));
+            for rg in dir {
+                let sec = format!("rg_{}", rg.rg_idx);
+                let raw = decompress_section(&self.read_section_cow(&sec)?)?;
+                out.extend(Self::decode_span_block_filtered(
+                    &raw,
+                    rg.start_row as usize,
+                    None,
+                )?);
+            }
+            return Ok(out);
+        }
+        let raw = decompress_section(&self.read_section("rows")?)?;
+        Self::decode_span_block_filtered(&raw, 0, None)
     }
 
     /// Read an exact contiguous row slice `[start_row..end_row)` from this segment using

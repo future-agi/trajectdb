@@ -3038,3 +3038,163 @@ fn open_time_epoch_rotation_clears_in_memory_erased_journal_for_new_epoch_erasur
     assert!(rm.reconstruct_messages(h_dag).is_err());
     Ok(())
 }
+
+#[test]
+fn gdpr_erasure_sweeps_superseded_lww_span_payloads_and_redacts_wal() -> Result<()> {
+    let f = Fixture::new("gdpr_superseded_lww_erase");
+    let db = TrajectDb::open(f.config())?;
+
+    // 1. User erasure path: v1 with unique output (no shared input) -> flush -> v2 overwrite -> flush.
+    let tid_alice = TraceId::new_random();
+    let sid_alice = SpanId::new_random();
+    let v1_secret = format!("alice-v1-secret-{}", pseudo_payload(0x1111_2222, 32));
+    let v2_text = format!("alice-v2-latest-{}", pseudo_payload(0x3333_4444, 32));
+    let mut alice_v1 = Span {
+        trace_id: tid_alice,
+        span_id: sid_alice,
+        user_id: "alice".into(),
+        name: "chat".into(),
+        output_text: v1_secret.clone(),
+        start_ns: 1_730_000_000_000_000_001,
+        end_ns: 1_730_000_000_000_000_002,
+        ..Span::default()
+    };
+    alice_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_spans_lww(vec![alice_v1])?;
+    db.flush()?;
+
+    let h_alice_v1 = db
+        .get_trace_spans(&tid_alice)?
+        .into_iter()
+        .next()
+        .and_then(|s| s.output_blob_ref)
+        .expect("v1 output must be offloaded to Merkle chunk");
+
+    let mut alice_v2 = Span {
+        trace_id: tid_alice,
+        span_id: sid_alice,
+        user_id: "alice".into(),
+        name: "chat".into(),
+        output_text: v2_text.clone(),
+        start_ns: 1_730_000_000_000_000_003,
+        end_ns: 1_730_000_000_000_000_004,
+        ..Span::default()
+    };
+    alice_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![alice_v2])?;
+    db.flush()?;
+
+    // 2. Trace purge sibling path: separate trace with v1 -> v2 overwrite.
+    let tid_trace_purge = TraceId::new_random();
+    let sid_trace_purge = SpanId::new_random();
+    let tp_v1_secret = format!("tracepurge-v1-secret-{}", pseudo_payload(0x5555_6666, 32));
+    let tp_v2_text = format!("tracepurge-v2-latest-{}", pseudo_payload(0x7777_8888, 32));
+    let mut tp_v1 = Span {
+        trace_id: tid_trace_purge,
+        span_id: sid_trace_purge,
+        user_id: "charlie".into(),
+        name: "chat".into(),
+        output_text: tp_v1_secret.clone(),
+        start_ns: 1_730_000_000_000_000_005,
+        end_ns: 1_730_000_000_000_000_006,
+        ..Span::default()
+    };
+    tp_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_spans_lww(vec![tp_v1])?;
+    db.flush()?;
+    let h_tp_v1 = db
+        .get_trace_spans(&tid_trace_purge)?
+        .into_iter()
+        .next()
+        .and_then(|s| s.output_blob_ref)
+        .expect("trace-purge v1 output must be offloaded");
+    let mut tp_v2 = Span {
+        trace_id: tid_trace_purge,
+        span_id: sid_trace_purge,
+        user_id: "charlie".into(),
+        name: "chat".into(),
+        output_text: tp_v2_text.clone(),
+        start_ns: 1_730_000_000_000_000_007,
+        end_ns: 1_730_000_000_000_000_008,
+        ..Span::default()
+    };
+    tp_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![tp_v2])?;
+    db.flush()?;
+
+    // 3. Positive control: unrelated live user 'bob' whose payload must remain readable.
+    let tid_bob = TraceId::new_random();
+    let bob_text = format!("bob-live-payload-{}", pseudo_payload(0x9999_AAAA, 32));
+    let bob_span = Span {
+        trace_id: tid_bob,
+        span_id: SpanId::new_random(),
+        user_id: "bob".into(),
+        name: "chat".into(),
+        output_text: bob_text.clone(),
+        start_ns: 1_730_000_000_000_000_009,
+        end_ns: 1_730_000_000_000_000_010,
+        ..Span::default()
+    };
+    db.ingest_spans_lww(vec![bob_span])?;
+    db.flush()?;
+    let h_bob = db
+        .get_trace_spans(&tid_bob)?
+        .into_iter()
+        .next()
+        .and_then(|s| s.output_blob_ref)
+        .expect("bob output must be offloaded");
+
+    // Erase user 'alice' and purge trace `tid_trace_purge`, then VACUUM (while WAL still retains v1!).
+    db.delete_user_data("alice")?;
+    db.query(&format!("PURGE TRACE '{}'", tid_trace_purge.to_hex()))?;
+    let vac = db.vacuum()?;
+    assert_eq!(
+        vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+
+    // WAL replication pull must redact BOTH v1 and v2 payloads of erased user and purged trace,
+    // while continuing to serve bob's live payload.
+    let wal_entries = db.wal_entries_since(0, 5000)?;
+    let mut saw_bob = false;
+    for entry in &wal_entries {
+        let s = String::from_utf8_lossy(&entry.payload);
+        assert!(
+            !s.contains(&v1_secret),
+            "WAL replication page still served superseded v1 payload after DELETE USER + VACUUM"
+        );
+        assert!(
+            !s.contains(&v2_text),
+            "WAL replication page still served v2 payload after DELETE USER + VACUUM"
+        );
+        assert!(
+            !s.contains(&tp_v1_secret),
+            "WAL replication page still served superseded v1 payload after PURGE TRACE + VACUUM"
+        );
+        assert!(
+            !s.contains(&tp_v2_text),
+            "WAL replication page still served v2 payload after PURGE TRACE + VACUUM"
+        );
+        if s.contains(&bob_text) {
+            saw_bob = true;
+        }
+    }
+    assert!(saw_bob, "positive control: bob's live payload must still be present in WAL pull");
+
+    // Verify physical absence of both superseded v1 chunks in chunks/, while bob's chunk survives.
+    drop(db);
+    let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+    assert!(
+        merkle.read_blob(h_alice_v1).is_err(),
+        "superseded v1 chunk for erased user must be physically removed from chunks/"
+    );
+    assert!(
+        merkle.read_blob(h_tp_v1).is_err(),
+        "superseded v1 chunk for purged trace must be physically removed from chunks/"
+    );
+    assert!(
+        merkle.read_blob(h_bob).is_ok(),
+        "positive control: bob's live chunk must remain readable in chunks/"
+    );
+    Ok(())
+}
