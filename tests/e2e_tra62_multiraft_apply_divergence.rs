@@ -1419,3 +1419,155 @@ fn test_admin_delete_by_filter_replicates_and_survives_follower_snapshot_catchup
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
+    use trajectdb::codec::base64;
+    use trajectdb::{ChatMessage, Span, SpanId, SpanKind, TraceId};
+
+    let dir = make_temp_dir("replay_missing_trace");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        node.add_shard(0, peers, Arc::clone(&db), None)
+            .expect("add shard");
+        dbs.push(db);
+    }
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    // Positive control: ingest a real trace and replay it via ApplyLocalHttpWrite -> succeeds cleanly.
+    let real_tid = TraceId::new_random();
+    let real_span = Span {
+        trace_id: real_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![ChatMessage::new("user", "hello")],
+        ..Span::default()
+    };
+    let span_json = real_span.to_json().to_canonical_string();
+    let (ing_idx, ing_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(span_json.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose span")
+        .expect("leader span");
+    leader_group
+        .wait_for_commit(ing_idx, ing_term, 1, Duration::from_secs(5))
+        .expect("commit span");
+
+    let (ok_rep_idx, ok_rep_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: format!("/api/v1/replay/{}/1", real_tid.to_hex()),
+                query: String::new(),
+                body_b64: String::new(),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose valid replay")
+        .expect("leader valid replay");
+    leader_group
+        .wait_for_commit(ok_rep_idx, ok_rep_term, 1, Duration::from_secs(5))
+        .expect("commit valid replay");
+
+    let ctrl_deadline = Instant::now() + Duration::from_secs(5);
+    while nodes
+        .iter()
+        .any(|n| n.shard_status(0).unwrap().last_applied < ok_rep_idx)
+    {
+        assert!(Instant::now() < ctrl_deadline, "replicas did not apply valid replay");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(!db.is_multi_raft_apply_halted(), "replica {i} halted on valid replay");
+    }
+
+    // Trigger 1: REST POST /api/v1/replay/<missing>/3 must be rejected before Raft commit.
+    let missing_res = leader_group.propose_cmd_local(
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/replay/00000000000000000000000000000abc/3".into(),
+            query: String::new(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        },
+        None,
+    );
+    assert!(
+        matches!(missing_res, Err(DbError::NotFound(_))),
+        "REST REPLAY for a missing trace must be rejected on the leader with NotFound before Raft commit, got: {missing_res:?}"
+    );
+
+    // Trigger 2: SQL REPLAY '<missing>' FROM STEP 3 via /api/v1/query must also be rejected before Raft commit.
+    let sql_body = r#"{"query":"REPLAY '00000000000000000000000000000abc' FROM STEP 3"}"#;
+    let missing_sql_res = leader_group.propose_cmd_local(
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64::base64_encode(sql_body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        },
+        None,
+    );
+    assert!(
+        matches!(missing_sql_res, Err(DbError::NotFound(_))),
+        "SQL REPLAY for a missing trace must be rejected on the leader with NotFound before Raft commit, got: {missing_sql_res:?}"
+    );
+
+    // Verify all followers remain completely unhalted.
+    std::thread::sleep(Duration::from_millis(200));
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} halted after missing-trace REPLAY"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

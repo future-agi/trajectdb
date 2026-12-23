@@ -13298,14 +13298,39 @@ impl ShardRaftGroup {
                         .iter()
                         .find(|s| !s.starts_with("rls:") && !s.is_empty())
                         .map(String::as_str);
-                    self.pre_check_leader_sql_objects(
-                        &stmt,
-                        principal.resolved_role.as_deref(),
-                        Some(principal.is_admin || principal.is_superuser),
-                        principal_tenant,
-                        explicit_db.as_deref(),
-                        dialect,
-                    )?;
+                    let mut replay_branch_checked = false;
+                    if let crate::query::ast::Statement::Replay { ref trace_id, .. } = stmt {
+                        let branch_opt =
+                            crate::server::routes::parse_query_param(&req.query, "branch")
+                                .or_else(|| {
+                                    req.headers
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-branch"))
+                                        .map(|(_, v)| v.trim().to_string())
+                                })
+                                .filter(|b| {
+                                    !b.is_empty() && b != crate::storage::branching::MAIN_BRANCH
+                                });
+                        if let Some(ref br) = branch_opt {
+                            self.pre_check_leader_replay_trace(
+                                trace_id,
+                                Some(br.as_str()),
+                                principal.resolved_role.as_deref(),
+                                principal_tenant,
+                            )?;
+                            replay_branch_checked = true;
+                        }
+                    }
+                    if !replay_branch_checked {
+                        self.pre_check_leader_sql_objects(
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            Some(principal.is_admin || principal.is_superuser),
+                            principal_tenant,
+                            explicit_db.as_deref(),
+                            dialect,
+                        )?;
+                    }
                 } else if (req_read_only || !principal.can_write)
                     && !crate::query::executor::is_read_only_sql_allow_parse_err(sql_to_parse)
                 {
@@ -13330,8 +13355,46 @@ impl ShardRaftGroup {
             return Ok(());
         }
 
+        // Pre-validate `POST /api/v1/replay/<trace_id>/<step>` on the leader before proposing so
+        // an invalid step or missing trace returns 400/404 immediately instead of entering the
+        // Raft log.
+        if method == "POST" {
+            let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+            if segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "replay" {
+                let decoded_tid = crate::server::routes::url_decode_path_segment(segs[3]);
+                let _ = TraceId::parse_flexible(&decoded_tid)
+                    .map_err(|_| DbError::InvalidArgument("invalid trace_id".into()))?;
+                let _step: u32 = segs[4]
+                    .parse::<u32>()
+                    .map_err(|_| DbError::InvalidArgument("invalid step".into()))?;
+                let branch_opt = crate::server::routes::parse_query_param(&req.query, "branch")
+                    .or_else(|| {
+                        req.headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-branch"))
+                            .map(|(_, v)| v.trim().to_string())
+                    })
+                    .filter(|b| !b.is_empty() && b != crate::storage::branching::MAIN_BRANCH);
+                let req_tenant = crate::server::routes::parse_query_param(&req.query, "tenant")
+                    .or_else(|| crate::server::routes::parse_query_param(&req.query, "tenant_id"))
+                    .or_else(|| {
+                        principal
+                            .tenant_scopes
+                            .iter()
+                            .find(|s| !s.starts_with("rls:") && !s.is_empty())
+                            .cloned()
+                    });
+                self.pre_check_leader_replay_trace(
+                    &decoded_tid,
+                    branch_opt.as_deref(),
+                    principal.resolved_role.as_deref(),
+                    req_tenant.as_deref(),
+                )?;
+            }
+        }
+
         // MCP `trajectdb_query_sql` executes SQL through the local request handler; pre-check
-        // dictionary lookups on the leader before proposing.
+        // dictionary lookups and replay trace existence on the leader before proposing.
         if method == "POST"
             && path == "/mcp"
             && let Ok(body_text) = std::str::from_utf8(&req.body)
@@ -13359,6 +13422,19 @@ impl ShardRaftGroup {
                     if let Ok(stmt) =
                         crate::query::parser::parse_query_with_dialect(trimmed, dialect)
                     {
+                        if let crate::query::ast::Statement::Replay { ref trace_id, .. } = stmt {
+                            let principal_tenant = principal
+                                .tenant_scopes
+                                .iter()
+                                .find(|s| !s.starts_with("rls:") && !s.is_empty())
+                                .map(String::as_str);
+                            self.pre_check_leader_replay_trace(
+                                trace_id,
+                                None,
+                                principal.resolved_role.as_deref(),
+                                principal_tenant,
+                            )?;
+                        }
                         let require_no_row_policies = self.apply_level()
                             < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
                         crate::query::executor::pre_check_statement_dict_reads_with_dialect(
@@ -14211,6 +14287,14 @@ impl ShardRaftGroup {
                     }
                 }
             }
+            Statement::Replay { trace_id, .. } => {
+                self.pre_check_leader_replay_trace(
+                    trace_id,
+                    None,
+                    active_role,
+                    principal_tenant,
+                )?;
+            }
             _ => {}
         }
         // Pre-authorize all dictionary lookup expressions (`dictGet*`, `dictHas`) on the leader
@@ -14228,6 +14312,72 @@ impl ShardRaftGroup {
             dialect,
         )?;
         Ok(())
+    }
+
+    /// Pre-check on the leader that a `REPLAY` target trace exists (has at least one span) before
+    /// proposing to Raft, waiting briefly if committed entries have not finished applying locally.
+    fn pre_check_leader_replay_trace(
+        &self,
+        trace_id: &str,
+        branch: Option<&str>,
+        active_role: Option<&str>,
+        principal_tenant: Option<&str>,
+    ) -> Result<()> {
+        let tid = TraceId::parse_flexible(trace_id)?;
+        if !self.leader_ready_for_catalog_check()? {
+            return Ok(());
+        }
+        let has_spans = || -> Result<bool> {
+            if let Some(br) = branch
+                && br != crate::storage::branching::MAIN_BRANCH
+            {
+                let scope_str = principal_tenant
+                    .unwrap_or(crate::storage::branching::DEFAULT_TENANT_ID);
+                let scope = crate::engine::BranchTenantScope {
+                    canonical: scope_str.to_string(),
+                    filter_spec: String::new(),
+                    legacy_bare: None,
+                };
+                let eff_tenant = self.db.resolve_existing_branch_tenant(br, &scope);
+                let _ = self.db.branches.get_branch(br, &eff_tenant)?;
+                let spans = self.db.get_trace_spans_hydrated_on_branch_for_role(
+                    &tid,
+                    br,
+                    &eff_tenant,
+                    active_role,
+                    &[],
+                )?;
+                return Ok(!spans.is_empty());
+            }
+            let qctx = self.db.default_query_ctx(None);
+            let spans = self.db.get_trace_spans_with_ctx(&tid, &qctx)?;
+            Ok(!spans.is_empty())
+        };
+        if has_spans()? {
+            return Ok(());
+        }
+        // Wait briefly if committed entries are still catching up on the leader before rejecting.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let caught_up = {
+                let rt = self
+                    .runtime
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if rt.node.role != RaftRole::Leader {
+                    return Ok(());
+                }
+                rt.persisted_applied_index >= rt.node.commit_index
+            };
+            if caught_up || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if has_spans()? {
+            return Ok(());
+        }
+        Err(DbError::NotFound(format!("trace {}", tid.to_hex())))
     }
 
     /// Reject a proposal whose fencing `term` is stale. A stale caller alone does not retire a
