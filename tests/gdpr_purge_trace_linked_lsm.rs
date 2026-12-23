@@ -1927,3 +1927,108 @@ fn extended_v3_wal_format_flushes_sst_for_rollback_fails_closed_on_dev_v3_decode
     );
     Ok(())
 }
+
+#[test]
+fn purge_trace_indexed_aux_removes_victim_and_preserves_survivor() -> Result<()> {
+    let dir = TestDir::new("purge_trace_indexed_aux");
+    let db = dir.open()?;
+    let victim_tid = TraceId::new_random();
+    let survivor_tid = TraceId::new_random();
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+
+    // Seed background noise across multiple traces to exercise source-trace indexing.
+    for i in 0..40u64 {
+        let bg_tid = TraceId::new_random();
+        db.put_sensor_frame(make_sensor_frame(
+            &format!("bg-frame-{i}"),
+            &format!("bg-ep-{i}"),
+            bg_tid,
+            "background-frame",
+            base_ns + i,
+        )?)?;
+        db.create_media_track(make_media_track(
+            &format!("bg-track-{i}"),
+            "bg-user",
+            bg_tid,
+            base_ns + i,
+        )?)?;
+        db.put_rl_signal(make_rl_signal(
+            &format!("bg-sig-{i}"),
+            bg_tid,
+            None,
+            "bg",
+            base_ns + i,
+        ))?;
+    }
+
+    // Seed victim & survivor spans + plans + rl_signals + sensor_frames + media_tracks.
+    db.ingest_span(make_span(victim_tid, SpanId::new_random(), "alice", "victim-op"))?;
+    db.ingest_span(make_span(survivor_tid, SpanId::new_random(), "bob", "survivor-op"))?;
+    db.put_plan(make_plan("plan-victim", victim_tid, "VICTIM_PLAN", base_ns + 100))?;
+    db.put_plan(make_plan("plan-survivor", survivor_tid, "SURVIVOR_PLAN", base_ns + 101))?;
+    db.put_rl_signal(make_rl_signal("sig-victim", victim_tid, None, "v", base_ns + 102))?;
+    db.put_rl_signal(make_rl_signal("sig-survivor", survivor_tid, None, "s", base_ns + 103))?;
+    db.put_sensor_frame(make_sensor_frame(
+        "frame-victim",
+        "ep-v",
+        victim_tid,
+        "VICTIM_FRAME",
+        base_ns + 104,
+    )?)?;
+    db.put_sensor_frame(make_sensor_frame(
+        "frame-survivor",
+        "ep-s",
+        survivor_tid,
+        "SURVIVOR_FRAME",
+        base_ns + 105,
+    )?)?;
+    db.create_media_track(make_media_track("track-victim", "alice", victim_tid, base_ns + 106)?)?;
+    db.create_media_track(make_media_track("track-survivor", "bob", survivor_tid, base_ns + 107)?)?;
+    db.flush()?;
+
+    // Run PURGE TRACE twice on different traces (exercises lazy hydration + incremental O(1) index).
+    db.query(&format!("PURGE TRACE '{}'", victim_tid.to_hex()))?;
+    assert!(db.get_trace_spans(&victim_tid)?.is_empty());
+    assert_eq!(db.get_trace_spans(&survivor_tid)?.len(), 1);
+
+    // Re-add a new frame & track on a third trace AFTER index hydration to verify incremental updates!
+    let late_tid = TraceId::new_random();
+    db.ingest_span(make_span(late_tid, SpanId::new_random(), "carol", "late-op"))?;
+    db.put_sensor_frame(make_sensor_frame(
+        "frame-late",
+        "ep-late",
+        late_tid,
+        "LATE_FRAME",
+        base_ns + 200,
+    )?)?;
+    db.create_media_track(make_media_track("track-late", "carol", late_tid, base_ns + 201)?)?;
+    db.query(&format!("PURGE TRACE '{}'", late_tid.to_hex()))?;
+
+    // Verify all victim & late-trace aux records are gone while survivor & background remain intact.
+    drop(db);
+    let reopened = dir.open()?;
+    let plans = reopened.query("SELECT plan_id FROM plans")?;
+    let plan_ids: Vec<&str> = plans.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(!plan_ids.contains(&"plan-victim"));
+    assert!(plan_ids.contains(&"plan-survivor"));
+
+    let frames = reopened.query("SELECT frame_id FROM sensor_frames")?;
+    let frame_ids: Vec<&str> = frames.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(!frame_ids.contains(&"frame-victim"));
+    assert!(!frame_ids.contains(&"frame-late"));
+    assert!(frame_ids.contains(&"frame-survivor"));
+    assert!(frame_ids.len() >= 41, "survivor + 40 background frames must remain");
+
+    let tracks = reopened.query("SELECT track_id FROM media_tracks")?;
+    let track_ids: Vec<&str> = tracks.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(!track_ids.contains(&"track-victim"));
+    assert!(!track_ids.contains(&"track-late"));
+    assert!(track_ids.contains(&"track-survivor"));
+    assert!(track_ids.len() >= 41, "survivor + 40 background tracks must remain");
+
+    let sigs = reopened.query("SELECT signal_id FROM rl_signals")?;
+    let sig_ids: Vec<&str> = sigs.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(!sig_ids.contains(&"sig-victim"));
+    assert!(sig_ids.contains(&"sig-survivor"));
+    Ok(())
+}

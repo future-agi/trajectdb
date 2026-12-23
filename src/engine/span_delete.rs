@@ -40,6 +40,10 @@ pub(super) struct SpanDeletePlan<'a> {
 
 impl SpanDeletePlan<'_> {
     pub(super) fn add_row(&mut self, id: [u8; 24], row: &[u8]) {
+        self.add_row_digest(id, crate::crypto::blake3::hash(row));
+    }
+
+    pub(super) fn add_row_digest(&mut self, id: [u8; 24], digest: [u8; 32]) {
         self.ids.insert(id);
         if self.current.len() == DELETE_FRAME_BYTES {
             let tag = self.current.first().copied().unwrap_or(DELETE_ROWS);
@@ -47,8 +51,7 @@ impl SpanDeletePlan<'_> {
                 .push(std::mem::replace(&mut self.current, vec![tag]));
         }
         self.current.extend_from_slice(&id);
-        self.current
-            .extend_from_slice(&crate::crypto::blake3::hash(row));
+        self.current.extend_from_slice(&digest);
     }
 
     pub(super) fn persist(&mut self, wal: &mut WriteAheadLog, config: &DbConfig) -> Result<()> {

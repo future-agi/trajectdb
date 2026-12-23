@@ -505,3 +505,121 @@ fn encrypted_pitr_preflights_keys_and_refuses_a_plaintext_source() -> Result<()>
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn span_delete_predicate_does_not_block_other_tenant_ingest_and_queries() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let root = test_dir();
+    let mut cfg = DbConfig::new(&root);
+    cfg.auto_sketch_embeddings = false;
+    cfg.disable_inmem_secondary_indexes = true;
+    let db = Arc::new(TrajectDb::open(cfg)?);
+
+    // Seed 24 flushed segments with ~120 spans each carrying 16 KiB Merkle outputs (~46 MiB total)
+    // so a payload-hydrated DELETE scan takes meaningful time to scan across segments.
+    let pad = "Z".repeat(16 * 1024);
+    let mut expected_deleted = 0usize;
+    for seg_i in 0..24u64 {
+        let mut batch = Vec::with_capacity(120);
+        for j in 0..120u64 {
+            let is_victim = j == 0;
+            if is_victim {
+                expected_deleted += 1;
+            }
+            let out = if is_victim {
+                format!("MARKER_DROP_ME_{seg_i}_{pad}")
+            } else {
+                format!("KEEP_ME_{seg_i}_{j}_{pad}")
+            };
+            let mut sp = span(if is_victim { "victim" } else { "survivor" }, "tenant_a");
+            sp.output_text = out;
+            sp.start_ns = 1_700_000_000_000_000_000 + seg_i * 1_000_000 + j * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            batch.push(sp);
+        }
+        db.ingest_spans(batch)?;
+        db.flush()?;
+    }
+
+    // Start a concurrent tenant_b worker doing writes AND reads continuously while DELETE runs.
+    let delete_started = Arc::new(AtomicBool::new(false));
+    let delete_done = Arc::new(AtomicBool::new(false));
+    let reads_during_delete = Arc::new(AtomicUsize::new(0));
+    let writes_during_delete = Arc::new(AtomicUsize::new(0));
+
+    let db_worker = Arc::clone(&db);
+    let started_w = Arc::clone(&delete_started);
+    let done_w = Arc::clone(&delete_done);
+    let reads_w = Arc::clone(&reads_during_delete);
+    let writes_w = Arc::clone(&writes_during_delete);
+
+    let worker = std::thread::spawn(move || {
+        while !started_w.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        // Let DELETE enter its scan phase.
+        std::thread::sleep(Duration::from_millis(20));
+        let mut seq = 0u64;
+        while !done_w.load(Ordering::Acquire) {
+            seq += 1;
+            let mut sp = span("concurrent_other_tenant", "tenant_b");
+            sp.start_ns = 1_700_000_000_900_000_000 + seq;
+            sp.end_ns = sp.start_ns + 10;
+            if db_worker.ingest_span(sp).is_ok() && !done_w.load(Ordering::Acquire) {
+                writes_w.fetch_add(1, Ordering::Relaxed);
+            }
+            if db_worker
+                .query("SELECT COUNT(*) FROM spans WHERE user_id = 'tenant_b'")
+                .is_ok()
+                && !done_w.load(Ordering::Acquire)
+            {
+                reads_w.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+
+    delete_started.store(true, Ordering::Release);
+    let t0 = Instant::now();
+    let del_res = db.query("DELETE FROM spans WHERE output_text LIKE 'MARKER_DROP_ME_%'")?;
+    let del_ms = t0.elapsed().as_millis();
+    delete_done.store(true, Ordering::Release);
+    worker.join().unwrap();
+
+    // Positive control: every matching row was deleted and zero non-matching rows were lost.
+    let deleted_cnt = del_res.rows[0]
+        .iter()
+        .find_map(JsonValue::as_i64)
+        .unwrap_or(-1) as usize;
+    assert_eq!(
+        deleted_cnt, expected_deleted,
+        "unexpected delete count (rows={:?})",
+        del_res.rows
+    );
+    let remaining_victims = db
+        .query("SELECT COUNT(*) FROM spans WHERE name = 'victim'")?
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(remaining_victims, 0, "all victim spans must be gone after DELETE");
+    let remaining_survivors = db
+        .query("SELECT COUNT(*) FROM spans WHERE name = 'survivor'")?
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(remaining_survivors as usize, 24 * 119);
+
+    let concurrent_writes = writes_during_delete.load(Ordering::Relaxed);
+    let concurrent_reads = reads_during_delete.load(Ordering::Relaxed);
+    assert!(
+        concurrent_writes > 0 && concurrent_reads > 0,
+        "other tenant's ingest and queries must NOT be paused for the entire DELETE scan \
+         (delete_ms={del_ms}, writes_during_delete={concurrent_writes}, reads_during_delete={concurrent_reads})"
+    );
+
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

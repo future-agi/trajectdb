@@ -30368,7 +30368,7 @@ pub(crate) fn replicated_write_reads_masked_media_track_stats(
     Ok(caller_masks_media_track_stats(db, caller_role)? || refresh_runs_as_masked_owner(db, stmt)?)
 }
 
-fn expr_contains_subquery_or_volatile(expr: &Expr) -> bool {
+pub(crate) fn expr_contains_subquery_or_volatile(expr: &Expr) -> bool {
     match expr {
         Expr::InSubquery { .. }
         | Expr::NotInSubquery { .. }

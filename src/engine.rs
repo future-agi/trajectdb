@@ -23357,6 +23357,129 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
+        if let Some(wc) = where_clause {
+            crate::query::executor::validate_constant_regexes_in_expr_pub(wc)?;
+        }
+        let is_replicated =
+            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let need_hydrate_for_where = where_clause
+            .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
+        let map_del_hydration_err = |e: DbError| {
+            if (is_replicated && !is_node_local_hydration_error(&e))
+                || crate::cluster::apply_level::replicated_node_local_halt_active()
+            {
+                e
+            } else {
+                map_span_hydration_error(e)
+            }
+        };
+        let is_simple_uid_fast = rls_policies.is_empty()
+            && where_clause.is_some_and(|wc| extract_simple_col_eq_str(wc, "user_id").is_some());
+        let is_simple_tid_fast = rls_policies.is_empty()
+            && where_clause.is_some_and(|wc| {
+                extract_simple_col_eq_str(wc, "trace_id")
+                    .is_some_and(|s| TraceId::parse_flexible(&s).is_ok())
+            });
+        let delete_all = where_clause.is_none() && rls_policies.is_empty();
+        let can_prematch_off_lock = !is_replicated
+            && !self.is_stateless_s3()
+            && !delete_all
+            && !is_simple_uid_fast
+            && !is_simple_tid_fast
+            && !where_clause
+                .is_some_and(crate::query::executor::expr_contains_subquery_or_volatile);
+
+        struct PrematchedDeleteRow {
+            row_idx: u32,
+            id: [u8; 24],
+            digest: [u8; 32],
+            wan_target: Option<WanSpanDeleteTarget>,
+        }
+        let mut prematched_seg_ids: HashSet<u64> = HashSet::new();
+        let mut prematched_rows: HashMap<u64, Vec<PrematchedDeleteRow>> = HashMap::new();
+
+        // Phase 1 & 2: For local non-volatile predicate/RLS deletes, snapshot immutable local
+        // segments under a brief read lock and evaluate row matching + Merkle hydration completely
+        // off the write lock so other tenants' ingest and queries continue without pausing.
+        if can_prematch_off_lock {
+            let wan_feed_on_snap = self.wan_feed_enabled();
+            let wan_oidc_col_snap = wan_feed_on_snap
+                .then(|| self.configured_oidc_tenant_col())
+                .flatten();
+            let (snap_segments, snap_merkle) = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                self.ensure_writable()?;
+                if db.columnar.has_pending_cold() {
+                    let msg = "cannot DELETE spans while cold segment(s) are detached; attach cold object store first".to_string();
+                    return Err(
+                        if crate::cluster::apply_level::replicated_node_local_halt_active() {
+                            DbError::Storage(msg)
+                        } else {
+                            DbError::InvalidArgument(msg)
+                        },
+                    );
+                }
+                db.columnar.ensure_tape_purges_ready()?;
+                let local_segs: Vec<Arc<crate::storage::columnar_seg::ColumnarSegment>> = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| !s.is_cold_remote() && s.live_row_count() > 0)
+                    .cloned()
+                    .collect();
+                (local_segs, db.merkle.read_handle())
+            };
+            verify_legacy_segment_crcs(&snap_segments)?;
+            for seg in &snap_segments {
+                if let Some(qc) = qctx {
+                    qc.check()?;
+                }
+                let sid = seg.zonemap.segment_id;
+                let mut matched = Vec::new();
+                seg.visit_live_span_bytes(|idx, row| {
+                    if let Some(qc) = qctx
+                        && (idx & 63) == 0
+                    {
+                        qc.check()?;
+                    }
+                    let mut sp = Span::decode_bin(row)?;
+                    if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
+                        return Ok(());
+                    }
+                    if let Some(wc) = where_clause {
+                        if need_hydrate_for_where {
+                            let _ = hydrate_span_with_handle(&mut sp, &snap_merkle)
+                                .map_err(&map_del_hydration_err)?;
+                        }
+                        if !crate::query::executor::eval_where_on_span_with_ctx_checked(
+                            wc, &sp, eval_ctx,
+                        )? {
+                            return Ok(());
+                        }
+                    }
+                    let wan_target = if wan_feed_on_snap {
+                        WanSpanDeleteTarget::from_span_with_oidc(&sp, wan_oidc_col_snap.as_deref())
+                    } else {
+                        None
+                    };
+                    matched.push(PrematchedDeleteRow {
+                        row_idx: idx as u32,
+                        id: pack_ivf_id(sp.trace_id, sp.span_id),
+                        digest: crate::crypto::blake3::hash(row),
+                        wan_target,
+                    });
+                    Ok(())
+                })?;
+                prematched_seg_ids.insert(sid);
+                if !matched.is_empty() {
+                    prematched_rows.insert(sid, matched);
+                }
+            }
+        }
+
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
@@ -23369,8 +23492,6 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
-        let is_replicated =
-            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         if db.columnar.has_pending_cold() {
             let msg = "cannot DELETE spans while cold segment(s) are detached; attach cold object store first".to_string();
             // Only an entry at the level that adopts the halt stops apply here; an earlier entry
@@ -23382,9 +23503,6 @@ impl TrajectDb {
             });
         }
 
-        if let Some(wc) = where_clause {
-            crate::query::executor::validate_constant_regexes_in_expr_pub(wc)?;
-        }
         // A simple user_id/trace_id delete appends to the tape ledger after its WAL record.
         // Refuse while that ledger may end in a partial frame, except in a replicated apply.
         if !is_replicated {
@@ -23435,23 +23553,25 @@ impl TrajectDb {
             return Ok(removed);
         }
         // TRA-80: a live erasure must not skip a legacy segment on an unverified zonemap or
-        // Bloom. Check before anything is logged.
-        verify_legacy_segment_crcs(&db.columnar.segments)?;
+        // Bloom. Check before anything is logged (skipping segments already verified off-lock).
+        if prematched_seg_ids.is_empty() {
+            verify_legacy_segment_crcs(&db.columnar.segments)?;
+        } else {
+            let unverified: Vec<_> = db
+                .columnar
+                .segments
+                .iter()
+                .filter(|s| !prematched_seg_ids.contains(&s.zonemap.segment_id))
+                .cloned()
+                .collect();
+            if !unverified.is_empty() {
+                verify_legacy_segment_crcs(&unverified)?;
+            }
+        }
         // Check if any unflushed memtable span matches; if so, flush memtable FIRST so `flushed_lsn`
         // advances past WAL records and deleted rows NEVER resurrect on restart, without touching
         // any pre-existing `.tseg` files!
         let merkle_handle = db.merkle.read_handle();
-        let need_hydrate_for_where = where_clause
-            .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
-        let map_del_hydration_err = |e: DbError| {
-            if (is_replicated && !is_node_local_hydration_error(&e))
-                || crate::cluster::apply_level::replicated_node_local_halt_active()
-            {
-                e
-            } else {
-                map_span_hydration_error(e)
-            }
-        };
         let mut mem_has_match = false;
         for sp in db.snapshot_all_memtable() {
             if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
@@ -23586,6 +23706,30 @@ impl TrajectDb {
                         }
                         let sid = seg.zonemap.segment_id;
                         let cold = seg.is_cold_remote();
+                        if !cold && prematched_seg_ids.contains(&sid) {
+                            // Immutable local segment already scanned off the write lock: apply
+                            // prematched rows still live in O(matched) with zero decode or I/O!
+                            if let Some(matched) = prematched_rows.remove(&sid) {
+                                let mut rows = Vec::with_capacity(matched.len());
+                                for pm in matched {
+                                    if seg.is_row_deleted(pm.row_idx as usize) {
+                                        continue;
+                                    }
+                                    plan.add_row_digest(pm.id, pm.digest);
+                                    if wan_feed_on
+                                        && let Some(t) = pm.wan_target
+                                    {
+                                        wan_targets.push(t);
+                                    }
+                                    rows.push(pm.row_idx);
+                                }
+                                if !rows.is_empty() {
+                                    let drop_all = rows.len() as u64 >= live_before;
+                                    plan.local_actions.push((sid, rows, drop_all));
+                                }
+                            }
+                            return Ok((Vec::new(), 0));
+                        }
                         if delete_all && !cold {
                             let mut id_cm = crate::storage::columnar_seg::ColMask::default();
                             id_cm.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
@@ -43655,71 +43799,51 @@ fn purge_trace_aux_in_eval_lsm(
     include_scores: bool,
 ) -> Result<usize> {
     let mut deleted = 0usize;
-    if include_scores {
-        for tid in tids {
+    for tid in tids {
+        if include_scores {
             for sc in eval_lsm.scores_for_trace(tid)? {
                 eval_lsm.delete_score(&sc.lsm_key(), ver)?;
                 deleted += 1;
             }
         }
-    }
-    for m in eval_lsm.all_memories()? {
-        if m.source_trace_id.is_some_and(|tid| tids.contains(&tid)) {
-            eval_lsm.delete_memory(&m.memory_id, ver)?;
+        for memory_id in eval_lsm.memory_ids_for_trace(tid)? {
+            eval_lsm.delete_memory(&memory_id, ver)?;
             deleted += 1;
         }
-    }
-    for s in eval_lsm.all_rl_signals()? {
-        if tids.contains(&s.trace_id) {
-            eval_lsm.delete_rl_signal(&s.lsm_key(), ver)?;
+        for sig in eval_lsm.rl_signals_for_trace(tid)? {
+            eval_lsm.delete_rl_signal(&sig.lsm_key(), ver)?;
             deleted += 1;
         }
-    }
-    for f in eval_lsm.all_sensor_frames()? {
-        if tids.contains(&f.trace_id) {
-            eval_lsm.delete_sensor_frame(&f.lsm_key(), ver)?;
+        for frame_key in eval_lsm.sensor_frame_keys_for_trace(tid)? {
+            eval_lsm.delete_sensor_frame(&frame_key, ver)?;
             deleted += 1;
         }
-    }
-    for tid in tids {
         for cp in eval_lsm.checkpoints_for_trace(tid)? {
             eval_lsm.delete_checkpoint(&cp.lsm_key(), ver)?;
             deleted += 1;
         }
-    }
-    for p in eval_lsm.all_plans()? {
-        if tids.contains(&p.trace_id) {
+        for p in eval_lsm.plans_for_trace(tid)? {
             eval_lsm.delete_plan(&p.lsm_key(), ver)?;
             deleted += 1;
         }
-    }
-    for a in eval_lsm.all_media_assets()? {
-        if tids.contains(&a.trace_id) {
+        for a in eval_lsm.media_assets_for_trace(tid)? {
             eval_lsm.delete_media_asset(&a.lsm_key(), ver)?;
             deleted += 1;
         }
-    }
-    for c in eval_lsm.all_computer_actions()? {
-        if tids.contains(&c.trace_id) {
+        for c in eval_lsm.computer_actions_for_trace(tid)? {
             eval_lsm.delete_computer_action(&c.lsm_key(), ver)?;
             deleted += 1;
         }
-    }
-    for vs in eval_lsm.all_voice_sessions()? {
-        if tids.contains(&vs.trace_id) {
+        for vs in eval_lsm.voice_sessions_for_trace(tid)? {
             eval_lsm.delete_voice_session(&vs.lsm_key(), ver)?;
             deleted += 1;
         }
-    }
-    for vt in eval_lsm.all_voice_turns()? {
-        if tids.contains(&vt.trace_id) {
+        for vt in eval_lsm.voice_turns_for_trace(tid)? {
             eval_lsm.delete_voice_turn(&vt.lsm_key(), ver)?;
             deleted += 1;
         }
-    }
-    for mt in eval_lsm.all_media_tracks()? {
-        if tids.contains(&mt.trace_id) {
-            eval_lsm.delete_media_track(&mt.lsm_key(), ver)?;
+        for track_id in eval_lsm.media_track_ids_for_trace(tid)? {
+            eval_lsm.delete_media_track(&track_id, ver)?;
             deleted += 1;
         }
     }
