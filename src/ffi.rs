@@ -476,62 +476,16 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
         let obj = val
             .as_object()
             .ok_or_else(|| DbError::InvalidArgument("build_ivf request must be JSON object".into()))?;
-        let items_arr = obj
-            .get("items")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| DbError::InvalidArgument("build_ivf requires 'items' array".into()))?;
-        let mut items = Vec::with_capacity(items_arr.len());
-        let mut inferred_dim = 0usize;
-        let mut raw_ids: Vec<(Option<String>, Option<String>)> =
-            Vec::with_capacity(items_arr.len());
-        let mut has_any_raw_id = false;
-        for it in items_arr {
-            let m = it
-                .as_object()
-                .ok_or_else(|| DbError::InvalidArgument("each IVF item must be JSON object".into()))?;
-            let (tid, raw_tid) = match m.get("trace_id").and_then(|v| v.as_str()).map(str::trim) {
-                Some(s) => TraceId::parse_lossless(s),
-                None => (TraceId::new_random(), None),
-            };
-            let (sid, raw_sid) = match m.get("span_id").and_then(|v| v.as_str()).map(str::trim) {
-                Some(s) => SpanId::parse_lossless(s),
-                None => (SpanId::new_random(), None),
-            };
-            if raw_tid.is_some() || raw_sid.is_some() {
-                has_any_raw_id = true;
-            }
-            raw_ids.push((raw_tid, raw_sid));
-            let tenant_id = m
-                .get("tenant_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let vec_arr = m
-                .get("vector")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| DbError::InvalidArgument("IVF item missing 'vector' array".into()))?;
-            let mut vector = Vec::with_capacity(vec_arr.len());
-            for x in vec_arr {
-                let f = x
-                    .as_f64()
-                    .ok_or_else(|| DbError::InvalidArgument("vector element must be number".into()))?;
-                vector.push(f as f32);
-            }
-            if inferred_dim == 0 {
-                inferred_dim = vector.len();
-            }
-            items.push(IvfVectorItem {
-                trace_id: tid,
-                span_id: sid,
-                tenant_id,
-                vector,
-            });
-        }
-        let dim = obj
-            .get("dim")
-            .and_then(|v| v.as_i64())
-            .map(|d| d as usize)
-            .unwrap_or(inferred_dim);
+        let source_spans = obj
+            .get("source")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("spans"))
+            || obj
+                .get("from_spans")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || obj.get("items").is_none()
+            || matches!(obj.get("items"), Some(JsonValue::Null));
         let metric = match obj
             .get("metric")
             .and_then(|v| v.as_str())
@@ -539,8 +493,8 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             .to_ascii_lowercase()
             .as_str()
         {
-            "l2" => DistanceMetric::L2,
-            "dot" => DistanceMetric::Dot,
+            "l2" | "euclidean" => DistanceMetric::L2,
+            "dot" | "ip" => DistanceMetric::Dot,
             _ => DistanceMetric::Cosine,
         };
         let nlist = obj
@@ -552,19 +506,122 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             .get("store_exact_f32")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let cfg = IvfBuildConfig {
-            dim,
-            metric,
-            nlist,
-            store_exact_f32,
-            ..IvfBuildConfig::default()
+        let rabitq_bits = match obj.get("rabitq_bits") {
+            None | Some(JsonValue::Null) => {
+                if source_spans {
+                    crate::storage::ivf_vector::IvfQuantBits::Bits4
+                } else {
+                    crate::storage::ivf_vector::IvfQuantBits::Bits1
+                }
+            }
+            Some(v) => {
+                let bits = v
+                    .as_u64()
+                    .and_then(|b| u8::try_from(b).ok())
+                    .ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "invalid 'rabitq_bits' (expected 1, 2, or 4)".into(),
+                        )
+                    })?;
+                crate::storage::ivf_vector::IvfQuantBits::from_u8(bits)?
+            }
         };
-        let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
-        let sum = h.db_ref()?.build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg)?;
+        let sum = if source_spans {
+            let dim = obj
+                .get("dim")
+                .and_then(|v| v.as_i64())
+                .map(|d| d.max(0) as usize)
+                .unwrap_or(0);
+            let cfg = IvfBuildConfig {
+                dim,
+                metric,
+                nlist,
+                store_exact_f32,
+                rabitq_bits,
+                ..IvfBuildConfig::default()
+            };
+            h.db_ref()?.build_ivf_vector_index_from_spans(&cfg)?
+        } else {
+            let items_arr = obj
+                .get("items")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| DbError::InvalidArgument("build_ivf requires 'items' array".into()))?;
+            let mut items = Vec::with_capacity(items_arr.len());
+            let mut inferred_dim = 0usize;
+            let mut raw_ids: Vec<(Option<String>, Option<String>)> =
+                Vec::with_capacity(items_arr.len());
+            let mut has_any_raw_id = false;
+            for it in items_arr {
+                let m = it.as_object().ok_or_else(|| {
+                    DbError::InvalidArgument("each IVF item must be JSON object".into())
+                })?;
+                let (tid, raw_tid) = match m.get("trace_id").and_then(|v| v.as_str()).map(str::trim)
+                {
+                    Some(s) => TraceId::parse_lossless(s),
+                    None => (TraceId::new_random(), None),
+                };
+                let (sid, raw_sid) = match m.get("span_id").and_then(|v| v.as_str()).map(str::trim)
+                {
+                    Some(s) => SpanId::parse_lossless(s),
+                    None => (SpanId::new_random(), None),
+                };
+                if raw_tid.is_some() || raw_sid.is_some() {
+                    has_any_raw_id = true;
+                }
+                raw_ids.push((raw_tid, raw_sid));
+                let tenant_id = m
+                    .get("tenant_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let vec_arr = m
+                    .get("vector")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        DbError::InvalidArgument("IVF item missing 'vector' array".into())
+                    })?;
+                let mut vector = Vec::with_capacity(vec_arr.len());
+                for x in vec_arr {
+                    let f = x.as_f64().ok_or_else(|| {
+                        DbError::InvalidArgument("vector element must be number".into())
+                    })?;
+                    vector.push(f as f32);
+                }
+                if inferred_dim == 0 {
+                    inferred_dim = vector.len();
+                }
+                items.push(IvfVectorItem {
+                    trace_id: tid,
+                    span_id: sid,
+                    tenant_id,
+                    vector,
+                });
+            }
+            let dim = obj
+                .get("dim")
+                .and_then(|v| v.as_i64())
+                .map(|d| d as usize)
+                .unwrap_or(inferred_dim);
+            let cfg = IvfBuildConfig {
+                dim,
+                metric,
+                nlist,
+                store_exact_f32,
+                rabitq_bits,
+                ..IvfBuildConfig::default()
+            };
+            let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
+            h.db_ref()?
+                .build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg)?
+        };
         let mut out = BTreeMap::new();
         out.insert("dim".into(), JsonValue::Int(sum.dim as i64));
         out.insert("total_vectors".into(), JsonValue::Int(sum.total_vectors as i64));
         out.insert("nlist".into(), JsonValue::Int(sum.nlist as i64));
+        out.insert(
+            "rabitq_bits".into(),
+            JsonValue::Int(sum.rabitq_bits.bits() as i64),
+        );
         out.insert("ram_bytes".into(), JsonValue::Int(sum.ram_bytes as i64));
         out.insert("file_bytes".into(), JsonValue::Int(sum.file_bytes as i64));
         out.insert("raw_f32_bytes".into(), JsonValue::Int(sum.raw_f32_bytes as i64));

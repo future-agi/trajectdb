@@ -2036,3 +2036,247 @@ fn filtered_and_rls_sql_vector_search_uses_ivf_index_on_broad_filters() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn build_ivf_from_stored_spans_http_c_abi_4bit_and_cluster() {
+    use std::ffi::{CStr, CString};
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_build_ivf_from_spans_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Ingest 24 spans with 8-d explicit embeddings and tenant tags across two tenants.
+    let mut target_a_sid = String::new();
+    let mut target_b_sid = String::new();
+    let mut spans = Vec::with_capacity(24);
+    for i in 0..24u64 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let tenant = if i % 2 == 0 { "acme" } else { "globex" };
+        let vec = if i == 0 {
+            target_a_sid = sid.to_hex();
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        } else if i == 1 {
+            target_b_sid = sid.to_hex();
+            vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        } else {
+            let a = (i as f32) * 0.21;
+            vec![0.0, 0.0, a.cos(), a.sin(), 0.1, 0.0, 0.0, 0.0]
+        };
+        let mut attrs = BTreeMap::new();
+        attrs.insert("tenant_id".into(), JsonValue::String(tenant.into()));
+        spans.push(Span {
+            trace_id: tid,
+            span_id: sid,
+            name: format!("stored_vec_{i}"),
+            embedding: Some(vec),
+            attributes: attrs,
+            start_ns: 1_700_000_000_000_000_000 + i * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + i * 1_000,
+            ..Span::default()
+        });
+    }
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let addr = srv.addr.to_string();
+
+    // 1. HTTP POST /api/v1/vectors/build from stored spans (NO items array uploaded) with 4-bit RaBitQ!
+    let (st, body) = http_request_raw(
+        &addr,
+        "POST",
+        "/api/v1/vectors/build",
+        r#"{"source":"spans","metric":"cosine","nlist":4,"rabitq_bits":4}"#,
+    );
+    assert_eq!(st, 200, "build from stored spans over HTTP failed: {st} {body}");
+    let summary = json::parse(&body).unwrap();
+    assert_eq!(summary.get("dim").and_then(|v| v.as_i64()), Some(8));
+    assert_eq!(summary.get("total_vectors").and_then(|v| v.as_i64()), Some(24));
+    assert_eq!(summary.get("rabitq_bits").and_then(|v| v.as_i64()), Some(4));
+
+    // Verify IVF search uses tenant tags extracted automatically from stored spans!
+    let (st_a, body_a) = http_request_raw(
+        &addr,
+        "POST",
+        "/api/v1/vectors/search",
+        r#"{"vector":[1,0,0,0,0,0,0,0],"k":3,"nprobe":4,"tenant_id":"acme","require_index":"ivf"}"#,
+    );
+    assert_eq!(st_a, 200, "tenant acme search failed: {st_a} {body_a}");
+    let parsed_a = json::parse(&body_a).unwrap();
+    assert_eq!(parsed_a.get("index").and_then(|v| v.as_str()), Some("ivf"));
+    let hits_a = parsed_a.get("hits").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(
+        hits_a.first().and_then(|h| h.get("span_id")).and_then(|v| v.as_str()),
+        Some(target_a_sid.as_str())
+    );
+    // Negative cross-tenant control: searching acme for globex's vector must not return globex's span.
+    let (st_cross, body_cross) = http_request_raw(
+        &addr,
+        "POST",
+        "/api/v1/vectors/search",
+        r#"{"vector":[0,1,0,0,0,0,0,0],"k":5,"nprobe":4,"tenant_id":"acme","require_index":"ivf"}"#,
+    );
+    assert_eq!(st_cross, 200, "cross-tenant search failed: {st_cross} {body_cross}");
+    let parsed_cross = json::parse(&body_cross).unwrap();
+    let hits_cross = parsed_cross.get("hits").and_then(|v| v.as_array()).unwrap();
+    assert!(
+        !hits_cross
+            .iter()
+            .any(|h| h.get("span_id").and_then(|v| v.as_str()) == Some(target_b_sid.as_str())),
+        "tenant acme must not see globex span: {body_cross}"
+    );
+    srv.stop();
+    drop(db);
+
+    // 2. C ABI trajectdb_build_ivf_json with source=spans and rabitq_bits=4.
+    unsafe {
+        let c_path = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let h = trajectdb::ffi::trajectdb_open(c_path.as_ptr());
+        assert!(!h.is_null());
+        let build_req = CString::new(
+            r#"{"source":"spans","metric":"cosine","nlist":4,"rabitq_bits":4}"#,
+        )
+        .unwrap();
+        let built_ptr = trajectdb::ffi::trajectdb_build_ivf_json(h, build_req.as_ptr());
+        assert!(
+            !built_ptr.is_null(),
+            "C ABI build from stored spans failed: {:?}",
+            CStr::from_ptr(trajectdb::ffi::trajectdb_last_error())
+        );
+        let built_str = CStr::from_ptr(built_ptr).to_str().unwrap().to_string();
+        trajectdb::ffi::trajectdb_free_string(built_ptr);
+        let built_json = json::parse(&built_str).unwrap();
+        assert_eq!(built_json.get("total_vectors").and_then(|v| v.as_i64()), Some(24));
+        assert_eq!(built_json.get("rabitq_bits").and_then(|v| v.as_i64()), Some(4));
+
+        let search_req = CString::new(
+            r#"{"vector":[0,1,0,0,0,0,0,0],"k":3,"nprobe":4,"tenant_id":"globex","require_index":"ivf"}"#,
+        )
+        .unwrap();
+        let res_ptr = trajectdb::ffi::trajectdb_vector_search_json(h, search_req.as_ptr());
+        assert!(!res_ptr.is_null());
+        let res_str = CStr::from_ptr(res_ptr).to_str().unwrap().to_string();
+        trajectdb::ffi::trajectdb_free_string(res_ptr);
+        assert_eq!(trajectdb::ffi::trajectdb_close(h), 0);
+
+        let res_json = json::parse(&res_str).unwrap();
+        let hits = res_json.get("hits").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(
+            hits.first().and_then(|h| h.get("span_id")).and_then(|v| v.as_str()),
+            Some(target_b_sid.as_str())
+        );
+    }
+
+    // 3. Multi-shard cluster: Coordinator POST /api/v1/vectors/build from stored spans MUST build
+    //    on ALL shards (not just shard 0!).
+    let cdir = std::env::temp_dir().join(format!(
+        "tdb_cluster_ivf_from_spans_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&cdir).unwrap();
+    let mut cfg0 = DbConfig::new(cdir.join("s0"));
+    cfg0.auto_sketch_embeddings = false;
+    let mut cfg1 = DbConfig::new(cdir.join("s1"));
+    cfg1.auto_sketch_embeddings = false;
+    let db0 = TrajectDb::open(cfg0).unwrap();
+    let db1 = TrajectDb::open(cfg1).unwrap();
+    let s0_sid = SpanId::new_random();
+    let s1_sid = SpanId::new_random();
+    let mut a0 = BTreeMap::new();
+    a0.insert("tenant_id".into(), JsonValue::String("cluster_t".into()));
+    db0.ingest_spans(vec![
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: s0_sid,
+            name: "s0_target".into(),
+            embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            attributes: a0.clone(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            ..Span::default()
+        },
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s0_bg".into(),
+            embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+            attributes: a0.clone(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+    db0.flush().unwrap();
+    db1.ingest_spans(vec![
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: s1_sid,
+            name: "s1_target".into(),
+            embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+            attributes: a0.clone(),
+            start_ns: 5_000,
+            end_ns: 6_000,
+            ..Span::default()
+        },
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s1_bg".into(),
+            embedding: Some(vec![0.0, 0.0, 0.0, 1.0]),
+            attributes: a0,
+            start_ns: 7_000,
+            end_ns: 8_000,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+    db1.flush().unwrap();
+
+    let srv0 = spawn_server(db0.clone(), "127.0.0.1:0", 4).unwrap();
+    let srv1 = spawn_server(db1.clone(), "127.0.0.1:0", 4).unwrap();
+    let ring = parse_shard_spec(&format!("0=http://{},1=http://{}", srv0.addr, srv1.addr)).unwrap();
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let coord_addr = coord.addr.to_string();
+
+    let (st_cb, body_cb) = http_request_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/vectors/build",
+        r#"{"source":"spans","metric":"cosine","nlist":2,"rabitq_bits":4}"#,
+    );
+    assert_eq!(st_cb, 200, "cluster build from spans failed: {st_cb} {body_cb}");
+    let cb_json = json::parse(&body_cb).unwrap();
+    assert_eq!(cb_json.get("total_vectors").and_then(|v| v.as_i64()), Some(4));
+    assert_eq!(cb_json.get("shards_built").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(cb_json.get("rabitq_bits").and_then(|v| v.as_i64()), Some(4));
+
+    // Confirm BOTH shard 0 and shard 1 now have attached IVF indexes serving require_index=ivf!
+    let (st_s1, body_s1) = http_request_raw(
+        &srv1.addr.to_string(),
+        "POST",
+        "/api/v1/vectors/search",
+        r#"{"vector":[0,1,0,0],"k":2,"nprobe":2,"tenant_id":"cluster_t","require_index":"ivf"}"#,
+    );
+    assert_eq!(st_s1, 200, "shard 1 IVF search after cluster build failed: {st_s1} {body_s1}");
+    let s1_json = json::parse(&body_s1).unwrap();
+    assert_eq!(s1_json.get("index").and_then(|v| v.as_str()), Some("ivf"));
+    let s1_hits = s1_json.get("hits").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(
+        s1_hits.first().and_then(|h| h.get("span_id")).and_then(|v| v.as_str()),
+        Some(s1_sid.to_hex().as_str())
+    );
+
+    drop(coord);
+    srv0.stop();
+    srv1.stop();
+    drop(db0);
+    drop(db1);
+    let _ = fs::remove_dir_all(&cdir);
+    let _ = fs::remove_dir_all(&dir);
+}

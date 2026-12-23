@@ -7488,8 +7488,8 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/security/kms/rotate") => broadcast_write_all_shards(state, req, &fwd_hdrs),
         ("POST", "/api/v1/security/oidc") => broadcast_oidc_settings(state, req, &fwd_hdrs),
         ("POST", "/api/v1/datasets/promote") => coordinator_promote_dataset(state, req, &fwd_hdrs),
-        ("POST", "/api/v1/vectors/build")
-        | ("POST", "/api/v1/rl/mine/dpo")
+        ("POST", "/api/v1/vectors/build") => broadcast_vectors_build(state, req, &fwd_hdrs),
+        ("POST", "/api/v1/rl/mine/dpo")
         | ("POST", "/api/v1/rl/mine/grpo") => forward_write_to_first_shard(state, req, &fwd_hdrs),
         ("GET", "/api/v1/datasets") => fanout_merge_datasets_list(state, req, &fwd_hdrs),
         // Each shard keeps its own audit ledger: read and verify all of them, not shard 0 only.
@@ -12233,6 +12233,150 @@ fn fanout_first_ok(
         return HttpResponse::bytes(status, "application/json; charset=utf-8", body);
     }
     HttpResponse::error_json(502, &last_err.unwrap_or_else(|| "shard fan-out failed".into()))
+}
+
+fn broadcast_vectors_build(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(500, &e),
+    };
+    let mut shards: Vec<(u32, Vec<String>)> = ring
+        .all_shards()
+        .into_iter()
+        .map(|s| (s.shard_id, s.endpoints.clone()))
+        .collect();
+    if let Some((new_sid, new_eps, _)) = dual_write_target
+        && !shards.iter().any(|(sid, _)| *sid == new_sid)
+    {
+        shards.push((new_sid, new_eps));
+    }
+    shards.sort_by_key(|(sid, _)| *sid);
+    if shards.is_empty() {
+        return HttpResponse::error_json(503, "coordinator has no shards configured");
+    }
+
+    let parsed_req = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| {
+            if s.trim().is_empty() {
+                Some(JsonValue::Object(BTreeMap::new()))
+            } else {
+                json::parse(s).ok()
+            }
+        });
+    let is_stored_spans = parsed_req.as_ref().is_some_and(|v| {
+        v.get("source")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("spans"))
+            || v.get("from_spans").and_then(|x| x.as_bool()).unwrap_or(false)
+            || v.get("items").is_none()
+            || matches!(v.get("items"), Some(JsonValue::Null))
+    });
+    let caller_allow_empty = parsed_req
+        .as_ref()
+        .and_then(|v| v.get("allow_empty"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let forward_body: Vec<u8> = if is_stored_spans
+        && let Some(JsonValue::Object(mut obj)) = parsed_req
+    {
+        obj.insert("allow_empty".into(), JsonValue::Bool(true));
+        JsonValue::Object(obj).to_canonical_string().into_bytes()
+    } else {
+        req.body.clone()
+    };
+
+    let path = full_target_path(req);
+    let mut total_vectors = 0i64;
+    let mut total_nlist = 0i64;
+    let mut total_ram = 0i64;
+    let mut total_raw = 0i64;
+    let mut total_rabitq = 0i64;
+    let mut total_file = 0i64;
+    let mut dim = 0i64;
+    let mut rabitq_bits = 0i64;
+    let mut has_exact_tv01 = false;
+    let mut shards_built = 0i64;
+    let mut first_ok: Option<(u16, Vec<u8>)> = None;
+
+    for (sid, eps) in shards {
+        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+        match send_shard_write(state, sid, &eps, &req.method, &path, &forward_body, &sh_hdrs) {
+            Ok((status, resp_body)) if (200..300).contains(&status) => {
+                if let Ok(s) = std::str::from_utf8(&resp_body)
+                    && let Ok(v) = json::parse(s)
+                {
+                    let sv = v.get("total_vectors").and_then(JsonValue::as_i64).unwrap_or(0);
+                    total_vectors += sv;
+                    if sv > 0 {
+                        shards_built += 1;
+                    }
+                    if dim == 0 {
+                        dim = v.get("dim").and_then(JsonValue::as_i64).unwrap_or(0);
+                    }
+                    if rabitq_bits == 0 {
+                        rabitq_bits = v.get("rabitq_bits").and_then(JsonValue::as_i64).unwrap_or(0);
+                    }
+                    total_nlist += v.get("nlist").and_then(JsonValue::as_i64).unwrap_or(0);
+                    total_ram += v.get("ram_bytes").and_then(JsonValue::as_i64).unwrap_or(0);
+                    total_raw += v
+                        .get("raw_f32_bytes")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    total_rabitq += v
+                        .get("rabitq_bytes")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    total_file += v.get("file_bytes").and_then(JsonValue::as_i64).unwrap_or(0);
+                    has_exact_tv01 |= v
+                        .get("has_exact_tv01")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                }
+                if first_ok.is_none() {
+                    first_ok = Some((status, resp_body));
+                }
+            }
+            Ok((status, resp_body)) => {
+                return HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("413") { 413 } else { 502 };
+                return HttpResponse::error_json(code, &msg);
+            }
+        }
+    }
+    state.routed_writes.fetch_add(1, Ordering::Relaxed);
+    if is_stored_spans {
+        if total_vectors == 0 && !caller_allow_empty {
+            return HttpResponse::error_json(
+                400,
+                "no stored spans with matching embeddings found to build .tivf index",
+            );
+        }
+        let mut m = BTreeMap::new();
+        m.insert("dim".into(), JsonValue::Int(dim));
+        m.insert("total_vectors".into(), JsonValue::Int(total_vectors));
+        m.insert("nlist".into(), JsonValue::Int(total_nlist));
+        m.insert("rabitq_bits".into(), JsonValue::Int(rabitq_bits));
+        m.insert("ram_bytes".into(), JsonValue::Int(total_ram));
+        m.insert("raw_f32_bytes".into(), JsonValue::Int(total_raw));
+        m.insert("rabitq_bytes".into(), JsonValue::Int(total_rabitq));
+        m.insert("file_bytes".into(), JsonValue::Int(total_file));
+        m.insert("has_exact_tv01".into(), JsonValue::Bool(has_exact_tv01));
+        m.insert("shards_built".into(), JsonValue::Int(shards_built));
+        return HttpResponse::json(200, JsonValue::Object(m).to_canonical_string());
+    }
+    if let Some((status, resp_body)) = first_ok {
+        HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
+    } else {
+        HttpResponse::json(200, r#"{"status":"OK"}"#.into())
+    }
 }
 
 fn broadcast_write_all_shards(

@@ -30846,7 +30846,246 @@ impl TrajectDb {
                 }
             }
         }
-        run_ivf_build_before_install_hook(&data_dir);
+        self.install_built_ivf_temp_file(
+            &idx_dir,
+            &data_dir,
+            &tivf_path,
+            &tmp_tivf_path,
+            eff_cfg.key_ring,
+            candidate_covered,
+            capture,
+        )
+    }
+
+    /// Build and attach `indexes/vectors.tivf` directly from live spans already stored in this
+    /// database (columnar segments plus in-memory buffer), resolving LWW versions/tombstones,
+    /// extracting tenant tags from span attributes, and computing segment coverage in a single
+    /// off-lock pass. When `cfg.dim == 0`, the target dimension is inferred from the first live
+    /// span carrying a finite explicit embedding.
+    pub fn build_ivf_vector_index_from_spans(&self, cfg: &IvfBuildConfig) -> Result<IvfIndexSummary> {
+        self.ensure_writable()?;
+        self.sync_secondary_indexes();
+        let (
+            idx_dir,
+            data_dir,
+            db_key_ring,
+            seg_snapshot,
+            mem_snapshot,
+            lww,
+            lww_tombstones,
+            capture,
+        ) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let (mem, mem_lww) = db.span_memtable.snapshot_all_with_lww_flag();
+            let lww = mem_lww || db.lww_read_dedup_needed.load(Ordering::Acquire);
+            let lww_tombstones =
+                if db.use_durable_lww_tombstones() && lww && !db.lww_tombstones.is_empty() {
+                    db.lww_tombstones.snapshot()
+                } else {
+                    LwwTombstoneSnapshot::default()
+                };
+            (
+                db.config.data_dir.join("indexes"),
+                db.config.data_dir.clone(),
+                db.config.resolved_key_ring(),
+                db.columnar.segments.clone(),
+                mem,
+                lww,
+                lww_tombstones,
+                IvfBuildCapture::begin(&db.config.data_dir),
+            )
+        };
+
+        // Resolve LWW winners off-lock when LWW dedup is active so superseded or deleted
+        // span versions never enter the built `.tivf` index.
+        let mut lww_winners: HashMap<SpanLwwKey, (u64, bool, u64, usize)> = HashMap::new();
+        if lww {
+            for seg in &seg_snapshot {
+                let sid = seg.zonemap.segment_id;
+                let spans = seg.read_all_spans()?;
+                for (row_idx, sp) in spans.iter().enumerate() {
+                    let key = sp.lww_key();
+                    let rank = (span_lww_version(sp), span_is_deleted(sp), sid, row_idx);
+                    lww_winners
+                        .entry(key)
+                        .and_modify(|old| {
+                            if rank > *old {
+                                *old = rank;
+                            }
+                        })
+                        .or_insert(rank);
+                }
+            }
+            for (i, sp) in mem_snapshot.iter().enumerate() {
+                let key = sp.lww_key();
+                let rank = (span_lww_version(sp), span_is_deleted(sp), u64::MAX, i);
+                lww_winners
+                    .entry(key)
+                    .and_modify(|old| {
+                        if rank > *old {
+                            *old = rank;
+                        }
+                    })
+                    .or_insert(rank);
+            }
+            if !lww_tombstones.is_empty() && !lww_winners.is_empty() {
+                let tombs = lww_tombstones.lookup_many(lww_winners.keys(), db_key_ring.as_ref())?;
+                if !tombs.is_empty() {
+                    lww_winners
+                        .retain(|k, &mut (ver, _, _, _)| tombs.get(k).is_none_or(|&tv| ver > tv));
+                }
+            }
+        }
+
+        let is_live = |sp: &Span, seg_id: u64, row_idx: usize| -> bool {
+            if !lww {
+                return !span_is_deleted(sp);
+            }
+            let rank = (span_lww_version(sp), span_is_deleted(sp), seg_id, row_idx);
+            !span_is_deleted(sp) && lww_winners.get(&sp.lww_key()) == Some(&rank)
+        };
+
+        let extract_tenant = |sp: &Span| -> String {
+            for key in [
+                "project_id",
+                "org_id",
+                "workspace_id",
+                "customer_id",
+                "tenant_id",
+            ] {
+                if let Some(val) = sp.attributes.get(key).and_then(|v| v.as_str()) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+
+        let mut target_dim = cfg.dim;
+        let mut items: Vec<IvfVectorItem> = Vec::new();
+        let mut raw_ids: Vec<(Option<String>, Option<String>)> = Vec::new();
+        let mut has_any_raw_id = false;
+        let mut seen_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut candidate_covered: HashSet<u64> = HashSet::new();
+
+        let mut push_span = |sp: &Span| -> bool {
+            let Some(emb) = sp.embedding.as_deref() else {
+                return true;
+            };
+            if emb.is_empty() || !emb.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            if target_dim == 0 {
+                target_dim = emb.len();
+            }
+            if emb.len() != target_dim {
+                return true;
+            }
+            let packed = pack_ivf_id(sp.trace_id, sp.span_id);
+            if !seen_ids.insert(packed) {
+                return true;
+            }
+            let raw_tid = sp.raw_trace_id().map(str::to_string);
+            let raw_sid = sp.raw_span_id().map(str::to_string);
+            if raw_tid.is_some() || raw_sid.is_some() {
+                has_any_raw_id = true;
+            }
+            raw_ids.push((raw_tid, raw_sid));
+            items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                tenant_id: extract_tenant(sp),
+                vector: emb.to_vec(),
+            });
+            true
+        };
+
+        // Scan memtable first when `lww` is off so duplicate IDs favor the newest write,
+        // and scan segments in reverse ID order so newer segments win while computing coverage
+        // in the same pass (no second full segment read).
+        for (i, sp) in mem_snapshot.iter().enumerate() {
+            if is_live(sp, u64::MAX, i) {
+                let _ = push_span(sp);
+            }
+        }
+        for seg in seg_snapshot.iter().rev() {
+            let sid = seg.zonemap.segment_id;
+            let spans = seg.read_all_spans()?;
+            let mut all_covered = true;
+            for (row_idx, sp) in spans.iter().enumerate() {
+                if !is_live(sp, sid, row_idx) {
+                    continue;
+                }
+                if !push_span(sp) {
+                    all_covered = false;
+                }
+            }
+            if all_covered {
+                candidate_covered.insert(sid);
+            }
+        }
+
+        if items.is_empty() || target_dim == 0 {
+            return Err(DbError::InvalidArgument(
+                "no stored spans with matching embeddings found to build .tivf index".into(),
+            ));
+        }
+
+        fs::create_dir_all(&idx_dir)?;
+        let tivf_path = idx_dir.join("vectors.tivf");
+        let tmp_tivf_path = idx_dir.join(format!(
+            "vectors.tivf.build.{}.{}.tmp",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let mut eff_cfg = cfg.clone();
+        eff_cfg.dim = target_dim;
+        if eff_cfg.key_ring.is_none() {
+            eff_cfg.key_ring = db_key_ring.filter(|kr| kr.has_master_key());
+        }
+        let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
+        let built_tmp = match IvfVectorIndex::build_and_save_with_raw_ids(
+            &items,
+            raw_slice,
+            &eff_cfg,
+            &tmp_tivf_path,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_tivf_path);
+                return Err(e);
+            }
+        };
+        drop(built_tmp);
+
+        self.install_built_ivf_temp_file(
+            &idx_dir,
+            &data_dir,
+            &tivf_path,
+            &tmp_tivf_path,
+            eff_cfg.key_ring,
+            candidate_covered,
+            capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_built_ivf_temp_file(
+        &self,
+        idx_dir: &Path,
+        data_dir: &Path,
+        tivf_path: &Path,
+        tmp_tivf_path: &Path,
+        key_ring: Option<KeyRing>,
+        candidate_covered: HashSet<u64>,
+        capture: IvfBuildCapture,
+    ) -> Result<IvfIndexSummary> {
+        run_ivf_build_before_install_hook(data_dir);
 
         // Fence final atomic swap + journal reset + in-memory install under `inner.write()` so
         // no concurrent delete/purge/compaction can read stale offsets or lose an exclusion!
@@ -30864,18 +31103,15 @@ impl TrajectDb {
             if !raced.is_empty() {
                 // Make them durable before the new file becomes visible: a crash between the
                 // rename and the journal rewrite below must still compact them out on reopen.
-                let mut pending = load_ivf_exclusions(&data_dir, journal_kr.as_ref())?;
+                let mut pending = load_ivf_exclusions(data_dir, journal_kr.as_ref())?;
                 pending.excluded_ids.extend(raced.ids.iter().copied());
                 pending.excluded_traces.extend(raced.traces.iter().copied());
                 pending.applied_fp = None;
-                save_ivf_exclusions_atomic(&data_dir, &pending, journal_kr.as_ref())?;
+                save_ivf_exclusions_atomic(data_dir, &pending, journal_kr.as_ref())?;
             }
-            fs::rename(&tmp_tivf_path, &tivf_path)?;
-            let _ = crate::storage::kernel_io::sync_dir(&idx_dir);
-            let built = Arc::new(IvfVectorIndex::open_with_keyring(
-                &tivf_path,
-                eff_cfg.key_ring.clone(),
-            )?);
+            fs::rename(tmp_tivf_path, tivf_path)?;
+            let _ = crate::storage::kernel_io::sync_dir(idx_dir);
+            let built = Arc::new(IvfVectorIndex::open_with_keyring(tivf_path, key_ring)?);
             if !raced.is_empty() {
                 built.mark_deleted_packed(&raced.ids);
                 built.mark_deleted_traces(&raced.traces);
@@ -30891,16 +31127,16 @@ impl TrajectDb {
                 .into_iter()
                 .filter(|sid| live_seg_ids.contains(sid))
                 .collect();
-            if let Ok(fp) = IvfVectorIndex::file_fingerprint(&tivf_path) {
+            if let Ok(fp) = IvfVectorIndex::file_fingerprint(tivf_path) {
                 let _ = save_ivf_coverage_with_lsn(
-                    &data_dir,
+                    data_dir,
                     fp,
                     &covered_segments,
                     db.wal.last_lsn(),
                 );
             }
             if raced.is_empty() {
-                let _ = clear_ivf_exclusions(&data_dir);
+                let _ = clear_ivf_exclusions(data_dir);
             } else {
                 // Only the raced exclusions apply to the new file. Leave them pending
                 // (`applied_fp = None`) so the next rebuild or reopen compacts them out. If
@@ -30910,7 +31146,7 @@ impl TrajectDb {
                     excluded_ids: raced.ids,
                     excluded_traces: raced.traces,
                 };
-                let _ = save_ivf_exclusions_atomic(&data_dir, &raced_journal, journal_kr.as_ref());
+                let _ = save_ivf_exclusions_atomic(data_dir, &raced_journal, journal_kr.as_ref());
             }
             let mut idx = db
                 .indexes
@@ -30938,12 +31174,12 @@ impl TrajectDb {
             idx.remote_excluded_traces.clear();
             idx.ivf_vector = Some(built);
             idx.ivf_covered_segments = covered_segments;
-            clear_ivf_dropped(&data_dir);
+            clear_ivf_dropped(data_dir);
             // The local file now journals exclusions on its own; a remote index it replaced no
             // longer needs its descriptor. A failed removal only keeps journaling on.
-            let _ = clear_remote_ivf_descriptor(&data_dir);
+            let _ = clear_remote_ivf_descriptor(data_dir);
             let _ = save_ivf_delta_for_indexes(
-                &data_dir,
+                data_dir,
                 &idx,
                 db.columnar.flushed_lsn.max(db.wal.last_lsn()),
                 journal_kr.as_ref(),
@@ -30953,7 +31189,7 @@ impl TrajectDb {
             Ok(summary)
         })();
         if install_res.is_err() {
-            let _ = fs::remove_file(&tmp_tivf_path);
+            let _ = fs::remove_file(tmp_tivf_path);
         }
         install_res
     }
