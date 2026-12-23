@@ -380,3 +380,154 @@ fn multi_raft_checks_all_voters_even_with_one_read_endpoint() {
     );
     c.check_repaired();
 }
+
+/// Plain HTTP/1.1 POST returning the status code and body.
+fn http_post_json(addr: &str, path: &str, body: &str) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .ok()?;
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, resp_body) = raw.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, resp_body.to_string()))
+}
+
+#[test]
+fn single_shard_multiraft_readonly_diff_detect_discover_skip_raft_log() {
+    let mut c = Cluster::fixture();
+    let raft: Vec<String> = (0..3).map(|_| free_addr()).collect();
+    let peers = format!("1={},2={},3={}", raft[0], raft[1], raft[2]);
+    for (i, addr) in raft.iter().enumerate() {
+        let data = c.dir.join(format!("raft_ro_{i}"));
+        let node_id = (i + 1).to_string();
+        let url = c.spawn(&[
+            "serve",
+            "--data",
+            data.to_str().unwrap(),
+            "--multi-raft-shard-id",
+            "0",
+            "--multi-raft-node-id",
+            &node_id,
+            "--multi-raft-bind",
+            addr,
+            "--multi-raft-peers",
+            &peers,
+            "--multi-raft-heartbeat-ms",
+            "40",
+            "--multi-raft-election-timeout-ms",
+            "300",
+        ]);
+        c.endpoints.push(url);
+    }
+    for url in &c.endpoints {
+        wait_healthy(url);
+    }
+    wait_until(Duration::from_secs(30), "a shard 0 Raft leader", || {
+        raft.iter().any(|addr| {
+            http_get(addr, "/raft/group/0/status")
+                .filter(|(code, _)| *code == 200)
+                .and_then(|(_, body)| json::parse(&body).ok())
+                .is_some_and(|st| {
+                    st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                        && st
+                            .get("commit_index")
+                            .and_then(JsonValue::as_u64)
+                            .unwrap_or(0)
+                            >= 1
+                })
+        })
+    });
+
+    let map = format!(
+        "0=1@{}|{}+2@{}|{}+3@{}|{}",
+        c.endpoints[0], raft[0], c.endpoints[1], raft[1], c.endpoints[2], raft[2]
+    );
+    let reads = format!(
+        "0={}|{}|{}",
+        c.endpoints[0], c.endpoints[1], c.endpoints[2]
+    );
+    c.start_coordinator(&["--multi-raft-shards", &map, "--shards", &reads]);
+    let coord_addr = c.coord.strip_prefix("http://").unwrap().to_string();
+
+    let max_commit_index = || -> u64 {
+        raft.iter()
+            .filter_map(|addr| {
+                let (code, body) = http_get(addr, "/raft/group/0/status")?;
+                if code != 200 {
+                    return None;
+                }
+                json::parse(&body)
+                    .ok()?
+                    .get("commit_index")
+                    .and_then(JsonValue::as_u64)
+            })
+            .max()
+            .unwrap_or(0)
+    };
+
+    // Wait for followers to catch up with the leader's initial no-op index.
+    let initial_idx = max_commit_index();
+    wait_until(Duration::from_secs(10), "all replicas at initial_idx", || {
+        raft.iter().all(|addr| {
+            http_get(addr, "/raft/group/0/status")
+                .filter(|(code, _)| *code == 200)
+                .and_then(|(_, body)| json::parse(&body).ok())
+                .and_then(|st| st.get("last_applied").and_then(JsonValue::as_u64))
+                .unwrap_or(0)
+                >= initial_idx
+        })
+    });
+
+    // Positive control: plain SELECT 1 succeeds without advancing the Raft log.
+    let (sel_status, sel_body) =
+        http_post_json(&coord_addr, "/api/v1/query", r#"{"query":"SELECT 1"}"#)
+            .expect("SELECT 1 through coordinator");
+    assert_eq!(sel_status, 200, "{sel_body}");
+    assert_eq!(max_commit_index(), initial_idx);
+
+    // Unknown trace IDs in DIFF TRAJECTORIES must return a client error directly on the read
+    // path without committing a Raft log entry or halting followers.
+    let (diff_status, diff_body) = http_post_json(
+        &coord_addr,
+        "/api/v1/query",
+        r#"{"query":"DIFF TRAJECTORIES '00000000000000000000000000000001' VS '00000000000000000000000000000002'"}"#,
+    )
+    .expect("DIFF TRAJECTORIES through coordinator");
+    assert!(
+        diff_status == 400 || diff_status == 404,
+        "expected 400/404 for unknown trace IDs, got {diff_status}: {diff_body}"
+    );
+    assert_eq!(
+        max_commit_index(),
+        initial_idx,
+        "read-only DIFF TRAJECTORIES must not commit an entry to the Raft log"
+    );
+
+    // Read-only DETECT and DISCOVER statements must also execute without entering the Raft log.
+    for sql in ["DETECT AGENT_LOOPS", "DISCOVER CAUSAL_FORKS LIMIT 5"] {
+        let payload = format!(r#"{{"query":"{sql}"}}"#);
+        let (st, body) = http_post_json(&coord_addr, "/api/v1/query", &payload)
+            .unwrap_or_else(|| panic!("{sql} failed"));
+        assert_eq!(st, 200, "{sql}: {body}");
+        assert_eq!(
+            max_commit_index(),
+            initial_idx,
+            "read-only '{sql}' must not advance Raft commit_index"
+        );
+    }
+
+    // Verify no follower halted apply: every replica remains healthy on /readyz.
+    for ep in &c.endpoints {
+        let addr = ep.strip_prefix("http://").unwrap();
+        let (st, body) = http_get(addr, "/readyz").expect("/readyz");
+        assert_eq!(st, 200, "replica {ep} /readyz not 200: {body}");
+    }
+}

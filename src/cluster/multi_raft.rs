@@ -13275,18 +13275,22 @@ impl ShardRaftGroup {
                 if let Ok(stmt) =
                     crate::query::parser::parse_query_with_dialect(sql_to_parse, dialect)
                 {
-                    if !crate::query::executor::is_read_only_sql_stmt(&stmt) {
-                        if req_read_only {
-                            return Err(DbError::PermissionDenied(
-                                "read-only request: mutating SQL statements are not permitted"
-                                    .into(),
-                            ));
-                        }
-                        if !principal.can_write {
-                            return Err(DbError::PermissionDenied(
-                                "forbidden: role lacks write privileges".into(),
-                            ));
-                        }
+                    if crate::query::executor::is_read_only_sql_stmt(&stmt) {
+                        return Err(DbError::InvalidArgument(
+                            "read-only SQL statements must not be proposed to the Raft write log"
+                                .into(),
+                        ));
+                    }
+                    if req_read_only {
+                        return Err(DbError::PermissionDenied(
+                            "read-only request: mutating SQL statements are not permitted"
+                                .into(),
+                        ));
+                    }
+                    if !principal.can_write {
+                        return Err(DbError::PermissionDenied(
+                            "forbidden: role lacks write privileges".into(),
+                        ));
                     }
                     crate::query::executor::pre_check_ddl_authorization(
                         &self.db,
