@@ -2773,3 +2773,88 @@ fn datetime64_storage_topk_malformed_offset_does_not_false_prune() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn datetime64_fractional_unix_seconds_values_json_and_copy_parity() {
+    let dir = DirGuard(temp_dir("dt64_frac_secs"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+
+    for (tbl, prec, whole_tick_f) in [
+        ("dt_p3", 3u8, "1704067200500.0"),
+        ("dt_p6", 6u8, "1704067200500000.0"),
+        ("dt_p9", 9u8, "1704067200500000000.0"),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, ts DateTime64({prec})) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        // Fractional float, decimal string, ISO positive control, and whole-tick float control.
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES \
+             (1, 1704067200.5), \
+             (2, '1704067200.5'), \
+             (3, '2024-01-01 00:00:00.500'), \
+             (4, {whole_tick_f})"
+        ))
+        .unwrap();
+
+        // JSONEachRow fractional Unix seconds (Python time.time() style).
+        let (st, body) = send_http(
+            &http.addr,
+            &format!("/?query=INSERT%20INTO%20{tbl}%20FORMAT%20JSONEachRow"),
+            Some("application/json"),
+            "{\"id\":5,\"ts\":1704067200.5}\n",
+        );
+        assert_eq!(st, 200, "{tbl} JSONEachRow insert failed: {body}");
+
+        // COPY CSV with both `.0` and `.5` fractional Unix seconds.
+        let export_dir = dir.0.join("exports");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let csv_path = export_dir.join(format!("{tbl}.csv"));
+        std::fs::write(&csv_path, "id,ts\n6,1704067200.0\n7,1704067200.5\n").unwrap();
+        db.query(&format!(
+            "COPY {tbl} FROM '{}' FORMAT CSV",
+            csv_path.display()
+        ))
+        .unwrap();
+
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.custom_tables().flush_table(tbl).unwrap();
+            }
+            let rows = db
+                .query(&format!(
+                    "SELECT id, toYear(ts), toUnixTimestamp(ts), ts = '2024-01-01 00:00:00.500' \
+                     FROM {tbl} WHERE ts >= '2024-01-01 00:00:00' ORDER BY id"
+                ))
+                .unwrap()
+                .rows;
+            let ids: Vec<i64> = rows.iter().filter_map(|r| r[0].as_i64()).collect();
+            assert_eq!(
+                ids,
+                vec![1, 2, 3, 4, 5, 6, 7],
+                "{tbl} [{phase}]: every 2024 row must satisfy ts >= 2024-01-01"
+            );
+            for r in &rows {
+                let id = r[0].as_i64().unwrap();
+                assert_eq!(r[1].as_i64(), Some(2024), "{tbl} [{phase}] id={id} toYear");
+                assert_eq!(
+                    r[2].as_i64(),
+                    Some(1_704_067_200),
+                    "{tbl} [{phase}] id={id} toUnixTimestamp"
+                );
+                let expect_half = id != 6;
+                assert_eq!(
+                    json_cell_bool(&r[3]),
+                    expect_half,
+                    "{tbl} [{phase}] id={id} half-second equality"
+                );
+            }
+        }
+    }
+
+    http.stop();
+}

@@ -51170,6 +51170,11 @@ fn temporal_value_to_unix_ns_for_col(v: &JsonValue, ct: &CustomColType) -> Optio
             {
                 return kind.i64_to_ns_signed(i);
             }
+            if let Some(ns) =
+                crate::storage::custom_tables::parse_decimal_epoch_str_to_unix_ns_signed(t)
+            {
+                return Some(ns);
+            }
             parse_iso_str_to_unix_ns_signed(t)
         }
         _ => None,
@@ -51207,6 +51212,11 @@ fn temporal_value_to_unix_ns_i128_for_col(v: &JsonValue, ct: &CustomColType) -> 
                     .i64_to_ns_u64_exact(i)
                     .map(i128::from)
                     .or_else(|| kind.i64_to_ns_signed(i).map(i128::from));
+            }
+            if let Some(ns) =
+                crate::storage::custom_tables::parse_decimal_epoch_str_to_unix_ns_signed(t)
+            {
+                return Some(i128::from(ns));
             }
             parse_iso_str_to_unix_ns_signed(t).map(i128::from)
         }

@@ -8703,9 +8703,9 @@ impl CustomColType {
             CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
                 inner.coerce_write_value(val)
             }
-            CustomColType::DateTime(_) => coerce_datetime_value(val, 0),
+            CustomColType::DateTime(_) => coerce_datetime_value(val, 0, false),
             CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
-                coerce_datetime_value(val, *p)
+                coerce_datetime_value(val, *p, true)
             }
             _ => self.coerce_value(val),
         }
@@ -8943,7 +8943,108 @@ fn is_exact_overflow_unix_ns_str(s: &str) -> bool {
         )
 }
 
-fn coerce_datetime_value(val: &JsonValue, prec: u8) -> JsonValue {
+#[inline]
+fn dt64_effective_tick_prec(prec: u8) -> u32 {
+    if prec >= 7 { 9 } else { u32::from(prec) }
+}
+
+/// Convert a finite fractional Unix-seconds float (`f.fract() != 0.0`) into signed 64-bit
+/// `DateTime64(prec)` ticks (`10^-p` s for `prec <= 6`, `10^-9` s for `prec >= 7`).
+fn f64_fractional_unix_seconds_to_dt64_ticks(f: f64, prec: u8) -> Result<i64> {
+    let eff_prec = dt64_effective_tick_prec(prec);
+    let ticks_per_sec = 10i128.pow(eff_prec);
+    let whole_f = f.trunc();
+    if whole_f < (i64::MIN as f64) || whole_f >= 9223372036854775808.0 {
+        return Err(DbError::InvalidArgument(format!(
+            "DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
+        )));
+    }
+    let whole = whole_f as i128;
+    let frac = f - whole_f;
+    let frac_ticks = if eff_prec == 0 {
+        0i128
+    } else {
+        (frac * (ticks_per_sec as f64)).round() as i128
+    };
+    whole
+        .checked_mul(ticks_per_sec)
+        .and_then(|w| w.checked_add(frac_ticks))
+        .and_then(|t| i64::try_from(t).ok())
+        .ok_or_else(|| {
+            DbError::InvalidArgument(format!(
+                "DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
+            ))
+        })
+}
+
+/// Parse a signed decimal Unix-seconds string (e.g. `"1704067200.5"`, `"1704067200.0"`, `"-0.5"`)
+/// whose integer part has `|whole| < 10_000_000_000` into exact `DateTime64(prec)` ticks.
+/// Returns `None` if `s` is not a decimal Unix-seconds string (e.g. ISO string, pure integer,
+/// or millisecond/microsecond magnitude decimal string).
+fn parse_decimal_unix_seconds_to_dt64_ticks(s: &str, prec: u8) -> Option<Result<i64>> {
+    let t = s.trim();
+    let (int_raw, frac_part) = t.split_once('.')?;
+    if int_raw.is_empty()
+        || frac_part.is_empty()
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (neg, int_digits) = if let Some(r) = int_raw.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = int_raw.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, int_raw)
+    };
+    if int_digits.is_empty() || !int_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole_abs = int_digits.parse::<u128>().ok()?;
+    if whole_abs >= 10_000_000_000 {
+        return None;
+    }
+    let eff_prec = dt64_effective_tick_prec(prec);
+    let ticks_per_sec = 10i128.pow(eff_prec);
+    let mut frac_ticks = 0i128;
+    let frac_bytes = frac_part.as_bytes();
+    for i in 0..(eff_prec as usize) {
+        let d = if i < frac_bytes.len() {
+            (frac_bytes[i] - b'0') as i128
+        } else {
+            0
+        };
+        frac_ticks = frac_ticks * 10 + d;
+    }
+    let abs_ticks = (whole_abs as i128)
+        .checked_mul(ticks_per_sec)
+        .and_then(|w| w.checked_add(frac_ticks));
+    let signed_ticks = abs_ticks.and_then(|v| if neg { v.checked_neg() } else { Some(v) });
+    Some(
+        signed_ticks
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "DateTime64({prec}) value '{t}' is outside signed 64-bit range"
+                ))
+            }),
+    )
+}
+
+/// Parse a signed decimal Unix-epoch string (e.g. `"1704067200.5"`, `"-0.5"`) into signed Unix
+/// nanoseconds for temporal readers when pre-existing decimal strings are stored on disk.
+pub(crate) fn parse_decimal_epoch_str_to_unix_ns_signed(s: &str) -> Option<i64> {
+    if let Some(res) = parse_decimal_unix_seconds_to_dt64_ticks(s, 9) {
+        return res.ok();
+    }
+    let t = s.trim();
+    if t.contains('.') && t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return parse_timestamp_str_to_ns(t).and_then(|u| i64::try_from(u).ok());
+    }
+    None
+}
+
+fn coerce_datetime_value(val: &JsonValue, prec: u8, is_dt64: bool) -> JsonValue {
     if crate::cluster::apply_level::epoch_datetime_compare_active()
         && let JsonValue::String(s) = val
         && let Ok(u) = s.trim().parse::<u64>()
@@ -8986,6 +9087,25 @@ fn coerce_datetime_value(val: &JsonValue, prec: u8) -> JsonValue {
             Some(d) => JsonValue::Int((u / d) as i64),
             None => JsonValue::String(u.to_string()),
         };
+    }
+    if is_dt64
+        && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_DATETIME64_RANGE,
+        )
+    {
+        match val {
+            JsonValue::Float(f) if f.is_finite() && f.fract() != 0.0 => {
+                if let Ok(ticks) = f64_fractional_unix_seconds_to_dt64_ticks(*f, prec) {
+                    return JsonValue::Int(ticks);
+                }
+            }
+            JsonValue::String(s) => {
+                if let Some(Ok(ticks)) = parse_decimal_unix_seconds_to_dt64_ticks(s, prec) {
+                    return JsonValue::Int(ticks);
+                }
+            }
+            _ => {}
+        }
     }
     coerce_i64_or_preserve(val)
 }
@@ -12123,11 +12243,26 @@ fn validate_datetime64_value(col_name: &str, prec: u8, value: &JsonValue) -> Res
                     "column '{col_name}' DateTime64({prec}) numeric value is outside signed 64-bit range"
                 )));
             }
+            if f.fract() != 0.0 {
+                f64_fractional_unix_seconds_to_dt64_ticks(*f, prec).map_err(|_| {
+                    DbError::InvalidArgument(format!(
+                        "column '{col_name}' DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
+                    ))
+                })?;
+            }
             Ok(())
         }
         JsonValue::String(s) => {
             let t = s.trim();
             if t.is_empty() {
+                return Ok(());
+            }
+            if let Some(res) = parse_decimal_unix_seconds_to_dt64_ticks(t, prec) {
+                res.map_err(|_| {
+                    DbError::InvalidArgument(format!(
+                        "column '{col_name}' DateTime64({prec}) value '{t}' exceeds signed 64-bit range"
+                    ))
+                })?;
                 return Ok(());
             }
             // Pure integer string: verify signed 64-bit range without changing in-range semantics.
@@ -61277,6 +61412,9 @@ impl CtTemporalKind {
         {
             return self.i64_to_ns_u64_exact(i);
         }
+        if let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(t) {
+            return u64::try_from(ns).ok();
+        }
         crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
             .and_then(|ns| u64::try_from(ns).ok())
     }
@@ -61324,6 +61462,9 @@ impl CtTemporalKind {
             && let Ok(i) = t.parse::<i64>()
         {
             return self.i64_to_ns_signed(i);
+        }
+        if let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(t) {
+            return Some(ns);
         }
         crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
     }
