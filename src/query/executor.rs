@@ -45783,9 +45783,27 @@ fn execute_select_leaf_inner(
                 }
                 prepare_numeric_predicates(&mut stmt, Some(&schema))?;
                 let mut cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-                ctx.bind_subscript_types(&schema, stmt.from_alias.as_deref().unwrap_or(&actual_name));
+                let aliased_schema_for_ctx: Option<CustomTableSchema> =
+                    if !stmt.from_column_aliases.is_empty()
+                        && stmt.from_column_aliases.len() == schema.columns.len()
+                    {
+                        let mut s = schema.clone();
+                        for (c, alias_name) in s.columns.iter_mut().zip(&stmt.from_column_aliases) {
+                            c.name = alias_name.clone();
+                        }
+                        Some(s)
+                    } else {
+                        None
+                    };
+                if let Some(effective_schema) = aliased_schema_for_ctx
+                    .as_ref()
+                    .or_else(|| stmt.from_column_aliases.is_empty().then_some(&schema))
                 {
-                    let ns_cols: HashSet<String> = schema
+                    ctx.bind_subscript_types(
+                        effective_schema,
+                        stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                    );
+                    let ns_cols: HashSet<String> = effective_schema
                         .columns
                         .iter()
                         .filter(|c| {
@@ -45807,12 +45825,16 @@ fn execute_select_leaf_inner(
                     || matches!(schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
 
                 // Extract zero-RowMap `.ctseg` columnar pushdown predicates (`CtColPred`) up front!
+                // When a `FROM t AS x(col, ...)` column alias list is present, skip physical-name
+                // predicate pushdown so `WHERE` evaluates after the positional rename.
                 // For join queries (all INNER/LEFT), extract necessary single-alias filters
                 // (including disjunctive OR branches) while keeping `all_where_pushed = false`
                 // so full post-join `WHERE` still evaluates afterward.
                 let select_aliases = collect_select_alias_names(&stmt.projections);
                 let select_aliases_opt = (!select_aliases.is_empty()).then_some(&select_aliases);
-                let (mut ct_preds, all_where_pushed) = if stmt.joins.is_empty() {
+                let (mut ct_preds, all_where_pushed) = if !stmt.from_column_aliases.is_empty() {
+                    (Vec::new(), stmt.where_clause.is_none())
+                } else if stmt.joins.is_empty() {
                     extract_custom_ct_predicates_with_extras_and_aliases(
                         stmt.where_clause.as_ref(),
                         stmt.from_alias.as_deref(),
@@ -46005,6 +46027,7 @@ fn execute_select_leaf_inner(
                                     .any(|c| c.eq_ignore_ascii_case(&p.filter_column))
                             })));
                 if !rls_applies_to_custom
+                    && stmt.from_column_aliases.is_empty()
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46067,6 +46090,7 @@ fn execute_select_leaf_inner(
                     }
                 }
                 if !rls_applies_to_custom
+                    && stmt.from_column_aliases.is_empty()
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46641,7 +46665,8 @@ fn execute_select_leaf_inner(
                     return Ok(lj_res);
                 }
 
-                let custom_proj: Option<Vec<String>> = if stmt.joins.is_empty()
+                let custom_proj: Option<Vec<String>> = if stmt.from_column_aliases.is_empty()
+                    && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !ctx.has_correlated_subqueries
                 {
@@ -47002,7 +47027,8 @@ fn execute_select_leaf_inner(
                     } else {
                         Some(cols_needed.into_iter().collect())
                     }
-                } else if !stmt.joins.is_empty()
+                } else if stmt.from_column_aliases.is_empty()
+                    && !stmt.joins.is_empty()
                     && stmt.joins.iter().all(|j| j.using_cols.is_empty())
                     && stmt.array_joins.is_empty()
                     && !ctx.has_correlated_subqueries
@@ -47061,6 +47087,7 @@ fn execute_select_leaf_inner(
                 });
                 let push_limit: Option<usize> = if all_where_pushed
                     && !rls_applies_to_custom
+                    && stmt.from_column_aliases.is_empty()
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -47081,6 +47108,7 @@ fn execute_select_leaf_inner(
                 type TopkColSpec = (String, bool, Option<bool>);
                 let push_topk: Option<(Vec<TopkColSpec>, usize)> = if all_where_pushed
                     && !rls_applies_to_custom
+                    && stmt.from_column_aliases.is_empty()
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -47253,10 +47281,15 @@ fn execute_select_leaf_inner(
                 if all_where_pushed && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
                     streamed_where_applied = true;
                 }
-                ctx.comparison_sources.bind_col_classes_schema(
-                    &schema,
-                    stmt.from_alias.as_deref().unwrap_or(&actual_name),
-                );
+                if let Some(effective_schema) = aliased_schema_for_ctx
+                    .as_ref()
+                    .or_else(|| stmt.from_column_aliases.is_empty().then_some(&schema))
+                {
+                    ctx.comparison_sources.bind_col_classes_schema(
+                        effective_schema,
+                        stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                    );
+                }
                 if let Ok((total, pruned, scanned)) = db
                     .custom_tables()
                     .explain_segment_counts(&actual_name, &ct_preds, apply_final)
@@ -145208,13 +145241,13 @@ mod tests {
         let str_swapped_sql = "SELECT b FROM t_fp_str AS x(b, a)";
 
         // Direct queries use the strict level-2 guards: column aliases fall back to slow path
-        // (no longer returning t_fp.b = 20), alias-count mismatches error, and unknown qualifiers
-        // fall back to slow path (returning NULL instead of 20).
+        // (returning physical t_fp.a = 10 under alias b), alias-count mismatches error, and unknown
+        // qualifiers fall back to slow path (returning NULL instead of 20).
         let direct_swapped = db.query(swapped_sql).unwrap();
-        assert_ne!(
+        assert_eq!(
             direct_swapped.rows,
-            vec![vec![JsonValue::Int(20)]],
-            "direct query must fall back to slow path instead of fast-pathing t_fp.b"
+            vec![vec![JsonValue::Int(10)]],
+            "direct query must return physical column a (10) under swapped alias b"
         );
         let direct_mismatch = db.query(mismatch_sql);
         assert!(
@@ -145224,9 +145257,9 @@ mod tests {
         let direct_wrong_qual = db.query(wrong_qual_sql).unwrap();
         assert_eq!(direct_wrong_qual.rows, vec![vec![JsonValue::Null]]);
         let direct_str_swapped = db.query(str_swapped_sql).unwrap();
-        assert_ne!(
+        assert_eq!(
             direct_str_swapped.rows,
-            vec![vec![JsonValue::String("bb".into())]]
+            vec![vec![JsonValue::String("aa".into())]]
         );
 
         // Level-1 replicated apply preserves exact dev behavior (`Int*` takes fast path even with

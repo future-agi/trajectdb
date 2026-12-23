@@ -1368,3 +1368,92 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     let _ = fs::remove_dir_all(&s3_writer_dir);
     let _ = fs::remove_dir_all(&s3_reader_dir);
 }
+
+#[test]
+fn custom_table_from_column_alias_where_projection_and_topk() {
+    let dir = temp_dir("from_col_alias");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE t_alias (a Int64, b Int64) ENGINE = MergeTree ORDER BY a")
+        .unwrap();
+    db.query("INSERT INTO t_alias VALUES (10, 20), (5, 1)")
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("t_alias").unwrap();
+        }
+        // Positive control without column aliases.
+        let ctrl = db
+            .query("SELECT a, b FROM t_alias ORDER BY a")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            ctrl,
+            vec![
+                vec![JsonValue::Int(5), JsonValue::Int(1)],
+                vec![JsonValue::Int(10), JsonValue::Int(20)],
+            ],
+            "{phase}: positive control without column alias list"
+        );
+
+        // Projection pruning must not drop physical column `a` when selecting alias `b`.
+        let proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            proj,
+            vec![vec![JsonValue::Int(5)], vec![JsonValue::Int(10)]],
+            "{phase}: SELECT b FROM t_alias AS x(b, a)"
+        );
+
+        // WHERE predicate on aliased column `b` must filter physical column `a`, not `b`.
+        let filtered = db
+            .query("SELECT a FROM t_alias AS x(b, a) WHERE b = 10")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            filtered,
+            vec![vec![JsonValue::Int(20)]],
+            "{phase}: SELECT a FROM t_alias AS x(b, a) WHERE b = 10"
+        );
+
+        // Qualified alias WHERE predicate.
+        let qual_filtered = db
+            .query("SELECT x.a FROM t_alias AS x(b, a) WHERE x.b = 10")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            qual_filtered,
+            vec![vec![JsonValue::Int(20)]],
+            "{phase}: SELECT x.a FROM t_alias AS x(b, a) WHERE x.b = 10"
+        );
+
+        // Top-K ORDER BY + LIMIT must sort by aliased column `b` (physical `a`).
+        let topk = db
+            .query("SELECT b, a FROM t_alias AS x(b, a) ORDER BY b LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            topk,
+            vec![vec![JsonValue::Int(5), JsonValue::Int(1)]],
+            "{phase}: ORDER BY b LIMIT 1 with swapped column aliases"
+        );
+
+        // Fast aggregate must also respect column alias list.
+        let agg = db
+            .query("SELECT SUM(b) FROM t_alias AS x(b, a)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            agg,
+            vec![vec![JsonValue::Int(15)]],
+            "{phase}: SUM(b) with swapped column aliases"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
