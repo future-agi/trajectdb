@@ -4869,7 +4869,6 @@ fn enforce_statement_privileges(
             | Statement::SyncMultimodal { .. }
             | Statement::DiffExperiments { .. }
             | Statement::Replay { .. }
-            | Statement::HybridSearch { .. }
             | Statement::MineDpo { .. }
             | Statement::MineGrpo { .. }
             | Statement::RecallMemory { .. }
@@ -4906,6 +4905,16 @@ fn enforce_statement_privileges(
     if needs_admin && !role.can_admin {
         return Err(DbError::InvalidArgument(format!(
             "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
+        )));
+    }
+    if matches!(stmt, Statement::HybridSearch { .. })
+        && !role.is_superuser
+        && !role.can_admin
+        && !role.allowed_tables.contains("spans")
+        && !role.allowed_tables.contains("*")
+    {
+        return Err(DbError::InvalidArgument(format!(
+            "permission denied for role '{role_name}' on table 'spans'"
         )));
     }
 
@@ -16903,24 +16912,176 @@ fn execute_statement_inner_body(
             })
         }
         Statement::HybridSearch { query, limit } => {
-            let hits = db.search_hybrid_with_filter(
-                &query,
-                limit,
-                qctx.exclude_migrated_ring.as_deref(),
-            )?;
-            let rows = hits
-                .iter()
-                .map(|h| {
-                    vec![
-                        JsonValue::String(h.trace_id.to_hex()),
-                        JsonValue::String(h.span_id.to_hex()),
-                        JsonValue::Float(h.rrf_score),
-                        h.bm25_rank.map(|r| JsonValue::Int(r as i64)).unwrap_or(JsonValue::Null),
-                        h.vector_rank.map(|r| JsonValue::Int(r as i64)).unwrap_or(JsonValue::Null),
-                        JsonValue::String(h.span_preview.clone()),
-                    ]
-                })
-                .collect();
+            let caller = resolve_caller_identity(db, active_role)?;
+            let span_rls: Vec<RlsPolicy> = if caller.is_admin {
+                Vec::new()
+            } else if let Some(role_name) = active_role {
+                let g = db
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                g.all_policies_effective()?
+                    .into_iter()
+                    .filter(|p| {
+                        p.role_name.eq_ignore_ascii_case(role_name)
+                            && p.table_name.eq_ignore_ascii_case("spans")
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let rows = if span_rls.is_empty() {
+                let hits = db.search_hybrid_with_filter(
+                    &query,
+                    limit,
+                    qctx.exclude_migrated_ring.as_deref(),
+                )?;
+                hits.iter()
+                    .map(|h| {
+                        vec![
+                            JsonValue::String(h.trace_id.to_hex()),
+                            JsonValue::String(h.span_id.to_hex()),
+                            JsonValue::Float(h.rrf_score),
+                            h.bm25_rank
+                                .map(|r| JsonValue::Int(r as i64))
+                                .unwrap_or(JsonValue::Null),
+                            h.vector_rank
+                                .map(|r| JsonValue::Int(r as i64))
+                                .unwrap_or(JsonValue::Null),
+                            JsonValue::String(h.span_preview.clone()),
+                        ]
+                    })
+                    .collect()
+            } else {
+                // Tenant-scoped HYBRID SEARCH: enforce spans RLS strictly before computing BM25
+                // statistics and vector distances so other tenants' rows and vocabulary never leak.
+                validate_fulltext_query_operands("search_hybrid", &query)?;
+                let lim = limit.clamp(1, 1000);
+                let parsed = crate::storage::fulltext::ParsedBm25Query::parse(&query);
+                let (segs, mem, merkle, vec_dim) = {
+                    let g = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    let dim = g
+                        .indexes
+                        .read()
+                        .map(|idx| idx.vector.dim())
+                        .unwrap_or(g.config.vector_dim);
+                    (
+                        g.columnar.segments.clone(),
+                        g.snapshot_all_memtable(),
+                        g.merkle.read_handle(),
+                        dim,
+                    )
+                };
+                let qvec = crate::storage::vector::embed_text_sketch(&query, vec_dim);
+                let mut visible_spans: Vec<Span> = Vec::new();
+                for seg in &segs {
+                    qctx.check()?;
+                    for mut sp in seg.read_all_spans()? {
+                        if let Some(ref ex) = qctx.exclude_migrated_ring
+                            && ex.should_exclude_trace_id(&sp.trace_id)
+                        {
+                            continue;
+                        }
+                        let row = span_to_row(&sp);
+                        if row_satisfies_rls(&row, &span_rls) {
+                            crate::engine::hydrate_span_with_handle(&mut sp, &merkle)?;
+                            visible_spans.push(sp);
+                        }
+                    }
+                }
+                for sp_arc in &mem {
+                    qctx.check()?;
+                    let mut sp = (**sp_arc).clone();
+                    if let Some(ref ex) = qctx.exclude_migrated_ring
+                        && ex.should_exclude_trace_id(&sp.trace_id)
+                    {
+                        continue;
+                    }
+                    let row = span_to_row(&sp);
+                    if row_satisfies_rls(&row, &span_rls) {
+                        crate::engine::hydrate_span_with_handle(&mut sp, &merkle)?;
+                        visible_spans.push(sp);
+                    }
+                }
+                let mut acc = parsed.new_accum();
+                let mut jpaths = Vec::new();
+                let mut vec_ranked: Vec<(TraceId, SpanId, f32)> = Vec::new();
+                let mut previews: HashMap<(TraceId, SpanId), String> =
+                    HashMap::with_capacity(visible_spans.len());
+                for sp in &visible_spans {
+                    accumulate_span_bm25(&parsed, &mut acc, sp, None, &mut jpaths, true);
+                    let dist = sp
+                        .embedding
+                        .as_deref()
+                        .and_then(|e| {
+                            exact_vector_distance(
+                                e,
+                                &qvec,
+                                crate::query::ast::VectorDistanceOp::Cosine,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            let sketch_text = if !sp.output_text.is_empty() {
+                                sp.output_text.as_str()
+                            } else {
+                                sp.name.as_str()
+                            };
+                            let sv =
+                                crate::storage::vector::embed_text_sketch(sketch_text, vec_dim);
+                            exact_vector_distance(
+                                &sv,
+                                &qvec,
+                                crate::query::ast::VectorDistanceOp::Cosine,
+                            )
+                            .unwrap_or(1.0)
+                        });
+                    vec_ranked.push((sp.trace_id, sp.span_id, dist));
+                    let preview = if !sp.output_text.is_empty() {
+                        sp.output_text.chars().take(120).collect::<String>()
+                    } else {
+                        sp.name.clone()
+                    };
+                    previews.insert((sp.trace_id, sp.span_id), preview);
+                }
+                let bm25_hits = parsed.finalize_bm25_topk_filtered(
+                    vec![acc],
+                    None,
+                    visible_spans.len().max(1),
+                    true,
+                );
+                vec_ranked.sort_by(|a, b| a.2.total_cmp(&b.2));
+                let fused = crate::storage::fulltext::fuse_hybrid_rrf(
+                    &bm25_hits,
+                    &vec_ranked,
+                    lim,
+                    60.0,
+                    1.0,
+                    1.0,
+                );
+                fused
+                    .into_iter()
+                    .map(|h| {
+                        let prev = previews
+                            .remove(&(h.trace_id, h.span_id))
+                            .unwrap_or_default();
+                        vec![
+                            JsonValue::String(h.trace_id.to_hex()),
+                            JsonValue::String(h.span_id.to_hex()),
+                            JsonValue::Float(h.rrf_score),
+                            h.bm25_rank
+                                .map(|r| JsonValue::Int(r as i64))
+                                .unwrap_or(JsonValue::Null),
+                            h.vector_rank
+                                .map(|r| JsonValue::Int(r as i64))
+                                .unwrap_or(JsonValue::Null),
+                            JsonValue::String(prev),
+                        ]
+                    })
+                    .collect()
+            };
             Ok(QueryResult {
                 columns: vec![
                     "trace_id".into(),
@@ -46087,9 +46248,9 @@ fn execute_select_leaf_inner(
                     }
                 }
 
-                // Zero-RowMap exact corpus-wide Okapi BM25 Top-K fast path for custom tables
-                // (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`, SearchBench Q33–Q53!).
-                if !rls_applies_to_custom
+                // Zero-RowMap exact corpus-wide (or tenant RLS-scoped) Okapi BM25 Top-K fast path
+                // for custom tables (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`).
+                if (!rls_applies_to_custom || stmt.from_column_aliases.is_empty())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46102,18 +46263,71 @@ fn execute_select_leaf_inner(
                     && !stmt_has_window(&stmt)
                     && stmt.limit_by.is_none()
                     && !stmt.projections.is_empty()
-                    && let Some(bm25_res) = try_custom_table_bm25_topk(
+                {
+                    let mut topk_rls_preds: Vec<CtColPred> = Vec::new();
+                    if rls_applies_to_custom {
+                        push_rls_ct_preds(
+                            &schema,
+                            &rls_policies,
+                            &span_rls_policies,
+                            caller_is_admin,
+                            caller_id.is_admin,
+                            &mut topk_rls_preds,
+                        );
+                    }
+                    let topk_declared_span_rls: Vec<&RlsPolicy> =
+                        if rls_applies_to_custom && !caller_id.is_admin {
+                            span_rls_policies
+                                .iter()
+                                .filter(|p| {
+                                    schema
+                                        .columns
+                                        .iter()
+                                        .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    let topk_apply_table_rls =
+                        rls_applies_to_custom && !caller_is_admin && !rls_policies.is_empty();
+                    let topk_rls_filter = |row: &CustomRow| -> bool {
+                        if topk_apply_table_rls && !row_satisfies_rls(row, &rls_policies) {
+                            return false;
+                        }
+                        topk_declared_span_rls.iter().all(|pol| {
+                            row.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+                        })
+                    };
+                    let topk_has_row_filter =
+                        topk_apply_table_rls || !topk_declared_span_rls.is_empty();
+                    let topk_rls_scope = CtRlsScope {
+                        row_filter: if topk_has_row_filter {
+                            Some(&topk_rls_filter)
+                        } else {
+                            None
+                        },
+                    };
+                    if let Some(bm25_res) = try_custom_table_bm25_topk(
                         db,
                         &actual_name,
                         &schema,
                         apply_final,
+                        &topk_rls_preds,
                         &ct_preds,
+                        if rls_applies_to_custom {
+                            Some(&topk_rls_scope)
+                        } else {
+                            None
+                        },
                         &stmt,
                         &ctx,
                         start,
-                    )?
-                {
-                    return Ok(bm25_res);
+                    )? {
+                        return Ok(bm25_res);
+                    }
                 }
 
                 // Vectorized `.ctidx`-driven `COUNT(DISTINCT a.key)` semi-join (`Q84–Q92`):
@@ -46947,15 +47161,96 @@ fn execute_select_leaf_inner(
                         });
                     }
                 }
-                if !rls_applies_to_custom && stmt.joins.is_empty() {
-                    populate_custom_bm25_stats_in_ctx(
-                        db,
-                        &actual_name,
-                        &schema,
-                        apply_final,
-                        &stmt,
-                        &mut ctx,
-                    )?;
+                if stmt.joins.is_empty() {
+                    if rls_applies_to_custom {
+                        let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
+                            &rls_policies
+                        } else {
+                            &[]
+                        };
+                        let mut rls_only_preds: Vec<CtColPred> = Vec::new();
+                        push_rls_ct_preds(
+                            &schema,
+                            ct_push_rls,
+                            &span_rls_policies,
+                            caller_is_admin,
+                            caller_id.is_admin,
+                            &mut rls_only_preds,
+                        );
+                        let declared_span_rls: Vec<&RlsPolicy> = if !caller_id.is_admin {
+                            span_rls_policies
+                                .iter()
+                                .filter(|p| {
+                                    schema
+                                        .columns
+                                        .iter()
+                                        .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let apply_table_rls = !caller_is_admin
+                            && !rls_policies.is_empty()
+                            && (stmt.from_column_aliases.is_empty()
+                                || (!schema.allow_extra_columns
+                                    && stmt.from_column_aliases.len() == cols.len()));
+                        let ct_cols_have_dups = apply_table_rls
+                            && !stmt.from_column_aliases.is_empty()
+                            && has_ci_duplicate_cols(&cols);
+                        let rls_filter = |row: &CustomRow| -> bool {
+                            if apply_table_rls {
+                                let visible = if stmt.from_column_aliases.is_empty() {
+                                    row_satisfies_rls(row, &rls_policies)
+                                } else {
+                                    row_satisfies_rls_aliased(
+                                        row,
+                                        &cols,
+                                        &stmt.from_column_aliases,
+                                        &rls_policies,
+                                        ct_cols_have_dups,
+                                    )
+                                };
+                                if !visible {
+                                    return false;
+                                }
+                            }
+                            declared_span_rls.iter().all(|pol| {
+                                row.iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                    .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+                            })
+                        };
+                        let has_row_filter = apply_table_rls || !declared_span_rls.is_empty();
+                        let rls_scope = CtRlsScope {
+                            row_filter: if has_row_filter {
+                                Some(&rls_filter)
+                            } else {
+                                None
+                            },
+                        };
+                        populate_custom_bm25_stats_in_ctx(
+                            db,
+                            &actual_name,
+                            &schema,
+                            apply_final,
+                            &rls_only_preds,
+                            Some(&rls_scope),
+                            &stmt,
+                            &mut ctx,
+                        )?;
+                    } else {
+                        populate_custom_bm25_stats_in_ctx(
+                            db,
+                            &actual_name,
+                            &schema,
+                            apply_final,
+                            &[],
+                            None,
+                            &stmt,
+                            &mut ctx,
+                        )?;
+                    }
                 }
                 (cols, rows)
             } else if let Some(mv) = guard.eval_lsm.get_materialized_view(&low)? {
@@ -77076,7 +77371,9 @@ fn try_custom_table_bm25_topk(
     table: &str,
     schema: &CustomTableSchema,
     apply_final: bool,
+    rls_preds: &[CtColPred],
     ct_preds: &[CtColPred],
+    rls_scope: Option<&CtRlsScope<'_>>,
     stmt: &SelectStmt,
     ctx: &EvalContext,
     start: Instant,
@@ -77180,12 +77477,14 @@ fn try_custom_table_bm25_topk(
         Some(need_cols.into_iter().collect())
     };
 
-    let Some((hits, stats)) = db.custom_tables().search_bm25_topk_columnar(
+    let Some((hits, stats)) = db.custom_tables().search_bm25_topk_columnar_with_rls(
         table,
         apply_final,
         &bm25_col,
         &bm25_query,
+        rls_preds,
         ct_preds,
+        rls_scope,
         needed_vec.as_deref(),
         k,
         ob.desc,
@@ -77222,7 +77521,7 @@ fn try_custom_table_bm25_topk(
         }
         if let Some(other_stats) = db
             .custom_tables()
-            .compute_bm25_corpus_stats(table, apply_final, &col, &q)?
+            .compute_bm25_corpus_stats_with_rls(table, apply_final, &col, &q, rls_preds, rls_scope)?
         {
             stats_map.insert(key, other_stats);
         }
@@ -77358,11 +77657,14 @@ fn collect_bm25_calls_in_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn populate_custom_bm25_stats_in_ctx(
     db: &TrajectDb,
     table: &str,
     schema: &CustomTableSchema,
     apply_final: bool,
+    rls_preds: &[CtColPred],
+    rls_scope: Option<&CtRlsScope<'_>>,
     stmt: &SelectStmt,
     ctx: &mut EvalContext,
 ) -> Result<()> {
@@ -77392,7 +77694,7 @@ fn populate_custom_bm25_stats_in_ctx(
     for (col, q) in pairs {
         if let Some(stats) = db
             .custom_tables()
-            .compute_bm25_corpus_stats(table, apply_final, &col, &q)?
+            .compute_bm25_corpus_stats_with_rls(table, apply_final, &col, &q, rls_preds, rls_scope)?
         {
             stats_map.insert((col.to_ascii_lowercase(), q), stats);
         }
@@ -129362,7 +129664,7 @@ fn try_execute_cbo_hybrid_search(
     // Snapshot storage handles under `db.inner.read()` and release the lock before
     // evaluating any WHERE/correlated-subquery predicates so inner queries cannot
     // re-enter `db.inner.read()` while a writer is queued on `std::sync::RwLock`.
-    let rls_active = !caller_is_admin || !rls_policies.is_empty();
+    let rls_active = !rls_policies.is_empty();
     let (
         segments_snap,
         mem_snap_all,

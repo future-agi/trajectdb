@@ -30552,6 +30552,20 @@ impl CustomTableStore {
         col_name: &str,
         query: &str,
     ) -> Result<Option<CtBm25CorpusStats>> {
+        self.compute_bm25_corpus_stats_with_rls(table, apply_final, col_name, query, &[], None)
+    }
+
+    /// Compute exact corpus-wide (or per-tenant RLS-scoped) Okapi BM25 statistics over a custom
+    /// table's declared string column before `WHERE` predicates are applied.
+    pub(crate) fn compute_bm25_corpus_stats_with_rls(
+        &self,
+        table: &str,
+        apply_final: bool,
+        col_name: &str,
+        query: &str,
+        rls_preds: &[CtColPred],
+        rls_scope: Option<&CtRlsScope<'_>>,
+    ) -> Result<Option<CtBm25CorpusStats>> {
         let clauses = parse_bm25_clauses(query);
         let guard = self.tables.get(table)?;
         let state = &*guard;
@@ -30559,23 +30573,29 @@ impl CustomTableStore {
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
             && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
+        let has_rls = !rls_preds.is_empty() || rls_scope.is_some();
 
         let Some(col_idx) = find_schema_col_index(&state.schema, col_name) else {
             return Ok(None);
         };
         let col_def_name = state.schema.columns[col_idx].name.clone();
-        if need_lww {
+        if need_lww || has_rls {
             drop(guard);
-            let needed = [col_def_name.clone()];
+            let single_col = [col_def_name.clone()];
+            let needed = if rls_scope.and_then(|s| s.row_filter).is_some() {
+                None
+            } else {
+                Some(single_col.as_slice())
+            };
             let (rows, _) = self.read_rows_filtered_with_final_inner_ctx(
                 table,
                 apply_final,
-                &[],
-                Some(&needed),
+                rls_preds,
+                needed,
                 None,
                 None,
-                false,
-                None,
+                rls_scope.is_some(),
+                rls_scope.and_then(|s| s.row_filter),
             )?;
             let stats = compute_bm25_corpus_stats_from_rows(&rows, &col_def_name, clauses);
             return Ok(Some(stats));
@@ -30657,13 +30677,43 @@ impl CustomTableStore {
         limit: usize,
         desc: bool,
     ) -> Result<Option<(Vec<CtBm25TopKHit>, CtBm25CorpusStats)>> {
+        self.search_bm25_topk_columnar_with_rls(
+            table,
+            apply_final,
+            col_name,
+            query,
+            &[],
+            preds,
+            None,
+            needed_cols,
+            limit,
+            desc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_bm25_topk_columnar_with_rls(
+        &self,
+        table: &str,
+        apply_final: bool,
+        col_name: &str,
+        query: &str,
+        rls_preds: &[CtColPred],
+        preds: &[CtColPred],
+        rls_scope: Option<&CtRlsScope<'_>>,
+        needed_cols: Option<&[String]>,
+        limit: usize,
+        desc: bool,
+    ) -> Result<Option<(Vec<CtBm25TopKHit>, CtBm25CorpusStats)>> {
         self.run_with_heavy_scan_gate_for_preds_res(table, preds, false, || {
             self.search_bm25_topk_columnar_inner(
                 table,
                 apply_final,
                 col_name,
                 query,
+                rls_preds,
                 preds,
+                rls_scope,
                 needed_cols,
                 limit,
                 desc,
@@ -30678,7 +30728,9 @@ impl CustomTableStore {
         apply_final: bool,
         col_name: &str,
         query: &str,
+        rls_preds: &[CtColPred],
         preds: &[CtColPred],
+        rls_scope: Option<&CtRlsScope<'_>>,
         needed_cols: Option<&[String]>,
         limit: usize,
         desc: bool,
@@ -30690,45 +30742,59 @@ impl CustomTableStore {
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
             && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
+        let has_rls = !rls_preds.is_empty() || rls_scope.is_some();
 
         let Some(col_idx) = find_schema_col_index(&state.schema, col_name) else {
             return Ok(None);
         };
         let col_def_name = state.schema.columns[col_idx].name.clone();
-        if need_lww {
+        if need_lww || has_rls {
             drop(guard);
-            let stats_needed = [col_def_name.clone()];
+            let single_col = [col_def_name.clone()];
+            let stats_needed = if rls_scope.and_then(|s| s.row_filter).is_some() {
+                None
+            } else {
+                Some(single_col.as_slice())
+            };
             let (corpus_rows, _) = self.read_rows_filtered_with_final_inner_ctx(
                 table,
                 apply_final,
-                &[],
-                Some(&stats_needed),
+                rls_preds,
+                stats_needed,
                 None,
                 None,
-                false,
-                None,
+                rls_scope.is_some(),
+                rls_scope.and_then(|s| s.row_filter),
             )?;
             let stats = compute_bm25_corpus_stats_from_rows(&corpus_rows, &col_def_name, clauses);
             drop(corpus_rows);
             if limit == 0 {
                 return Ok(Some((Vec::new(), stats)));
             }
-            let ext_needed: Option<Vec<String>> = needed_cols.map(|nc| {
-                let mut v = nc.to_vec();
-                if !v.iter().any(|c| c.eq_ignore_ascii_case(&col_def_name)) {
-                    v.push(col_def_name.clone());
-                }
-                v
-            });
+            let mut combined_preds = Vec::with_capacity(rls_preds.len() + preds.len());
+            combined_preds.extend_from_slice(rls_preds);
+            combined_preds.extend_from_slice(preds);
+            let ext_needed: Option<Vec<String>> =
+                if rls_scope.and_then(|s| s.row_filter).is_some() {
+                    None
+                } else {
+                    needed_cols.map(|nc| {
+                        let mut v = nc.to_vec();
+                        if !v.iter().any(|c| c.eq_ignore_ascii_case(&col_def_name)) {
+                            v.push(col_def_name.clone());
+                        }
+                        v
+                    })
+                };
             let (matched_rows, _) = self.read_rows_filtered_with_final_inner_ctx(
                 table,
                 apply_final,
-                preds,
+                &combined_preds,
                 ext_needed.as_deref(),
                 None,
                 None,
-                false,
-                None,
+                rls_scope.is_some(),
+                rls_scope.and_then(|s| s.row_filter),
             )?;
             let hits = score_and_select_bm25_topk_rows(
                 matched_rows,

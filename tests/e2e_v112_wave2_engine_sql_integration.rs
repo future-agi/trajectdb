@@ -1592,3 +1592,196 @@ fn repro_replacing_mergetree_bm25_pending_merge_parity() {
         }
     }
 }
+
+#[test]
+fn repro_tenant_rls_bm25_parity_and_isolation() {
+    let dir_shared = TempDir::new("tenant_bm25_shared");
+    let mut cfg_s = DbConfig::new(dir_shared.path());
+    cfg_s.vector_dim = 8;
+    let db = TrajectDb::open(cfg_s).expect("open shared db");
+
+    let dir_ctrl = TempDir::new("tenant_bm25_ctrl");
+    let mut cfg_c = DbConfig::new(dir_ctrl.path());
+    cfg_c.vector_dim = 8;
+    let ctrl = TrajectDb::open(cfg_c).expect("open control db");
+
+    let create_sql =
+        "CREATE TABLE tenant_docs (id Int64, tenant String, service String, body String) ENGINE = MergeTree() ORDER BY id";
+    db.query(create_sql).unwrap();
+    ctrl.query(create_sql).unwrap();
+
+    let alpha_insert = "INSERT INTO tenant_docs (id, tenant, service, body) VALUES \
+        (1, 'alpha', 'api', 'connection timeout during upstream retry'), \
+        (2, 'alpha', 'api', 'timeout after connection pool drained'), \
+        (3, 'alpha', 'api', 'connector retry backoff succeeded'), \
+        (4, 'alpha', 'worker', 'connection timeout background job'), \
+        (5, 'alpha', 'worker', 'healthy heartbeat ok')";
+    db.query(alpha_insert).unwrap();
+    ctrl.query(alpha_insert).unwrap();
+
+    // Heavy skewed beta vocabulary ONLY in shared DB (must NOT distort alpha's IDF/avgdl!).
+    let mut beta_vals = Vec::new();
+    for i in 100..160 {
+        beta_vals.push(format!(
+            "({i}, 'beta', 'api', 'timeout timeout connection retry connector extra words payload {i}')"
+        ));
+    }
+    db.query(&format!(
+        "INSERT INTO tenant_docs (id, tenant, service, body) VALUES {}",
+        beta_vals.join(",")
+    ))
+    .unwrap();
+
+    let norm_vec = |raw: [f32; 8]| -> Vec<f32> {
+        let mut v = raw.to_vec();
+        l2_normalize(&mut v);
+        v
+    };
+
+    let mut alpha_spans = Vec::new();
+    let mut shared_spans = Vec::new();
+    for (idx, (svc, text)) in [
+        ("api", "connection timeout during upstream retry"),
+        ("api", "timeout after connection pool drained"),
+        ("worker", "connection timeout background job"),
+        ("worker", "healthy heartbeat ok"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let emb = norm_vec([1.0, idx as f32 * 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let sp = make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "alpha",
+            "gpt-4o",
+            svc,
+            "prompt",
+            text,
+            0.01,
+            1_000_000,
+            20,
+            Some(emb),
+        );
+        alpha_spans.push(sp.clone());
+        shared_spans.push(sp);
+    }
+    for i in 0..40 {
+        let emb = norm_vec([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let sp = make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "beta",
+            "gpt-4o",
+            "api",
+            "prompt",
+            &format!("timeout connection retry beta skew document {i}"),
+            0.01,
+            1_000_000,
+            20,
+            Some(emb),
+        );
+        shared_spans.push(sp);
+    }
+    ctrl.ingest_spans(alpha_spans).unwrap();
+    db.ingest_spans(shared_spans).unwrap();
+    db.flush().unwrap();
+    ctrl.flush().unwrap();
+
+    db.create_role(RoleDef {
+        role_name: "alpha_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["tenant_docs".to_string(), "spans".to_string()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "alpha_docs_rls".into(),
+        table_name: "tenant_docs".into(),
+        role_name: "alpha_reader".into(),
+        filter_column: "tenant".into(),
+        filter_value: "alpha".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "alpha_spans_rls".into(),
+        table_name: "spans".into(),
+        role_name: "alpha_reader".into(),
+        filter_column: "project_id".into(),
+        filter_value: "alpha".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // 1. Custom table BM25 parity for words, top-k single-order, quoted phrase, prefix*, fuzzy~1!
+    for (label, sql) in [
+        ("words", "SELECT id, BM25_SCORE(body, 'timeout retry') AS s FROM tenant_docs WHERE service = 'api' ORDER BY s DESC, id ASC LIMIT 5"),
+        ("topk_single_order", "SELECT id, BM25_SCORE(body, 'timeout retry') AS s FROM tenant_docs WHERE service = 'api' ORDER BY s DESC LIMIT 3"),
+        ("phrase", "SELECT id, BM25_SCORE(body, '\"connection timeout\"') AS s FROM tenant_docs WHERE service = 'api' ORDER BY s DESC, id ASC LIMIT 5"),
+        ("prefix", "SELECT id, BM25_SCORE(body, 'conn*') AS s FROM tenant_docs WHERE service = 'api' ORDER BY s DESC, id ASC LIMIT 5"),
+        ("fuzzy", "SELECT id, BM25_SCORE(body, 'timout~1') AS s FROM tenant_docs WHERE service = 'api' ORDER BY s DESC, id ASC LIMIT 5"),
+    ] {
+        let tenant_res = db
+            .query_as_role(sql, Some("alpha_reader"))
+            .expect("tenant custom table BM25 query");
+        let ctrl_res = ctrl.query(sql).expect("control custom table BM25 query");
+        assert!(
+            ctrl_res.rows.iter().any(|r| json_f64(&r[1]) > 0.0),
+            "[{label}] positive control: expected positive BM25 scores"
+        );
+        assert_eq!(tenant_res.rows.len(), ctrl_res.rows.len(), "[{label}] row count mismatch");
+        for (idx, (tr, cr)) in tenant_res.rows.iter().zip(ctrl_res.rows.iter()).enumerate() {
+            assert_eq!(json_i64(&tr[0]), json_i64(&cr[0]), "[{label}] rank {idx} id mismatch");
+            let ts = json_f64(&tr[1]);
+            let cs = json_f64(&cr[1]);
+            assert!(
+                (ts - cs).abs() <= 1e-6,
+                "[{label}] rank {idx} score mismatch: tenant={ts} vs isolated_control={cs}"
+            );
+        }
+    }
+
+    // 2. Span BM25 with WHERE under tenant RLS must match isolated alpha control DB!
+    let span_sql =
+        "SELECT name, BM25_SCORE(output_text, 'timeout retry') AS s FROM spans WHERE name = 'api' ORDER BY s DESC LIMIT 5";
+    let t_span = db
+        .query_as_role(span_sql, Some("alpha_reader"))
+        .expect("tenant span BM25");
+    let c_span = ctrl.query(span_sql).expect("control span BM25");
+    assert_eq!(t_span.rows.len(), c_span.rows.len());
+    for (idx, (tr, cr)) in t_span.rows.iter().zip(c_span.rows.iter()).enumerate() {
+        let ts = json_f64(&tr[1]);
+        let cs = json_f64(&cr[1]);
+        assert!(
+            (ts - cs).abs() <= 1e-6,
+            "[spans] rank {idx} score mismatch: tenant={ts} vs isolated_control={cs}"
+        );
+    }
+
+    // 3. Tenant-scoped HYBRID SEARCH must succeed for non-admin role and return zero beta rows!
+    let hs = db
+        .query_as_role("HYBRID SEARCH 'timeout retry' LIMIT 5", Some("alpha_reader"))
+        .expect("tenant-scoped HYBRID SEARCH must succeed for non-admin with RLS");
+    assert!(
+        !hs.rows.is_empty(),
+        "positive control: tenant HYBRID SEARCH must return matching alpha spans"
+    );
+    let alpha_tids: HashSet<String> = ctrl
+        .query("SELECT trace_id FROM spans")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| json_str(&r[0]).to_string())
+        .collect();
+    for row in &hs.rows {
+        let tid = json_str(&row[0]);
+        assert!(
+            alpha_tids.contains(tid),
+            "HYBRID SEARCH returned non-alpha trace_id {tid}"
+        );
+    }
+}
