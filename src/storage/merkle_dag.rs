@@ -5813,15 +5813,9 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let bytes = if crate::cluster::apply_level::replicated_node_local_halt_active() {
-            self.read_blob(hash)
-                .map_err(crate::engine::map_replicated_hydration_error)?
-        } else {
-            let Some(bytes) = self.read_blob_optional(hash)? else {
-                return Ok(false);
-            };
-            bytes
-        };
+        let bytes = self
+            .read_blob(hash)
+            .map_err(crate::engine::map_replicated_hydration_error)?;
         Ok(contains_ascii_ci(&bytes, needle_lower))
     }
 
@@ -5836,33 +5830,20 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let replicated = crate::cluster::apply_level::replicated_node_local_halt_active();
-        let manifest = if replicated {
-            self.read_blob(*blob_hash)
-                .map_err(crate::engine::map_replicated_hydration_error)?
-        } else {
-            let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
-                return Ok(false);
-            };
-            manifest
-        };
+        let manifest = self
+            .read_blob(*blob_hash)
+            .map_err(crate::engine::map_replicated_hydration_error)?;
         if manifest.len() < 16 || &manifest[0..4] != FASTCDC_MANIFEST_MAGIC {
-            if replicated {
-                return Err(crate::engine::map_replicated_hydration_error(
-                    DbError::Corruption("invalid FM01 manifest header".into()),
-                ));
-            }
-            return Ok(false);
+            return Err(crate::engine::map_replicated_hydration_error(
+                DbError::Corruption("invalid FM01 manifest header".into()),
+            ));
         }
         let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
         let expected_len = chunk_count.saturating_mul(32).saturating_add(16);
         if manifest.len() != expected_len {
-            if replicated {
-                return Err(crate::engine::map_replicated_hydration_error(
-                    DbError::Corruption("invalid FM01 manifest length".into()),
-                ));
-            }
-            return Ok(false);
+            return Err(crate::engine::map_replicated_hydration_error(
+                DbError::Corruption("invalid FM01 manifest length".into()),
+            ));
         }
         let overlap = needle_lower.len().saturating_mul(4);
         let mut tail: Vec<u8> = Vec::with_capacity(overlap);
@@ -5872,15 +5853,9 @@ impl MerkleReadHandle {
             let base = 16 + i * 32;
             let mut ch = [0u8; 32];
             ch.copy_from_slice(&manifest[base..base + 32]);
-            let chunk = if replicated {
-                self.read_blob(Hash256(ch))
-                    .map_err(crate::engine::map_replicated_hydration_error)?
-            } else {
-                let Some(chunk) = self.read_blob_optional(Hash256(ch))? else {
-                    continue;
-                };
-                chunk
-            };
+            let chunk = self
+                .read_blob(Hash256(ch))
+                .map_err(crate::engine::map_replicated_hydration_error)?;
             if !tail.is_empty() && overlap > 0 {
                 boundary_buf.clear();
                 boundary_buf.extend_from_slice(&tail);
@@ -5930,15 +5905,9 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let bytes = if crate::cluster::apply_level::replicated_node_local_halt_active() {
-            self.read_blob(chunk_hash)
-                .map_err(crate::engine::map_replicated_hydration_error)?
-        } else {
-            let Some(bytes) = self.read_blob_optional(chunk_hash)? else {
-                return Ok(false);
-            };
-            bytes
-        };
+        let bytes = self
+            .read_blob(chunk_hash)
+            .map_err(crate::engine::map_replicated_hydration_error)?;
         Ok(message_chunk_values_contain_ascii_ci(&bytes, needle_lower))
     }
 
@@ -13765,6 +13734,119 @@ mod tests {
         assert_eq!(reader.read_blob(h3).unwrap()[8], 0x33);
 
         drop(reader);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_streaming_text_filters_error_on_unreadable_remote_or_missing_payload() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_text_filter_err_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let _ = fs::remove_dir_all(&base);
+
+        {
+            let mut store = MerkleDagStore::open(&writer_dir).unwrap();
+            let real = b"contains refund keyword";
+            let h_real = store.intern_blob(real).unwrap();
+            assert!(store.read_handle().blob_contains_ascii_ci(h_real, b"refund").unwrap());
+            assert!(!store.read_handle().blob_contains_ascii_ci(h_real, b"nomatch").unwrap());
+
+            let missing = Hash256([0xEE; 32]);
+            assert!(
+                store
+                    .read_handle()
+                    .blob_contains_ascii_ci(missing, b"refund")
+                    .is_err(),
+                "missing blob hash in blob_contains_ascii_ci must error rather than return Ok(false)"
+            );
+            assert!(
+                store
+                    .read_handle()
+                    .message_chunk_values_contain_ascii_ci(missing, b"refund")
+                    .is_err(),
+                "missing chunk hash in message_chunk_values_contain_ascii_ci must error"
+            );
+            assert!(
+                store
+                    .read_handle()
+                    .fastcdc_blob_contains_ascii_ci(&missing, b"refund")
+                    .is_err(),
+                "missing manifest hash in fastcdc_blob_contains_ascii_ci must error"
+            );
+            let bad_manifest_hash = store.intern_blob(b"NOT_AN_FM01_MANIFEST_HEADER").unwrap();
+            assert!(
+                store
+                    .read_handle()
+                    .fastcdc_blob_contains_ascii_ci(&bad_manifest_hash, b"refund")
+                    .is_err(),
+                "corrupt FM01 manifest in fastcdc_blob_contains_ascii_ci must error"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        let fault_store = Arc::new(FaultableObjectStore::new());
+        let obj_store: Arc<dyn ObjectStore> = fault_store.clone();
+        let prefix = "text_filter_err_e2e";
+
+        let mut wcfg = crate::DbConfig::new(&writer_dir);
+        wcfg.cold_store = Some(Arc::clone(&obj_store));
+        wcfg.object_store_primary = true;
+        wcfg.object_store_prefix = prefix.into();
+        let writer = crate::TrajectDb::open(wcfg).unwrap();
+        let sp = crate::model::span::Span {
+            trace_id: TraceId([0x41; 16]),
+            span_id: SpanId([0x42; 8]),
+            name: "checkout".into(),
+            model: "gpt-4o".into(),
+            output_text: "customer requested a full refund for order 9981".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_500_000_000,
+            ..Default::default()
+        };
+        writer.ingest_spans(vec![sp]).unwrap();
+        writer.flush().unwrap();
+
+        *fault_store.fail_list_prefix.lock().unwrap() = Some("merkle/packs/".into());
+        fault_store.fail_list_remaining.store(4, Ordering::SeqCst);
+
+        let mut rcfg = crate::DbConfig::new(&reader_dir);
+        rcfg.cold_store = Some(Arc::clone(&obj_store));
+        rcfg.object_store_primary = true;
+        rcfg.object_store_prefix = prefix.into();
+        rcfg.read_only = true;
+        let reader = crate::TrajectDb::open(rcfg).unwrap();
+
+        fault_store.fail_list_remaining.store(4, Ordering::SeqCst);
+        let pos_res = reader.query(
+            "SELECT span_id FROM spans WHERE positionCaseInsensitive(output, 'refund') > 0",
+        );
+        assert!(
+            pos_res.is_err(),
+            "positionCaseInsensitive over failed remote pack-dir refresh must error instead of silently returning 0 rows, got {pos_res:?}"
+        );
+
+        fault_store.fail_list_remaining.store(4, Ordering::SeqCst);
+        let like_res = reader.query("SELECT span_id FROM spans WHERE output LIKE '%refund%'");
+        assert!(
+            like_res.is_err(),
+            "LIKE over failed remote pack-dir refresh must also error, got {like_res:?}"
+        );
+
+        fault_store.fail_list_remaining.store(0, Ordering::SeqCst);
+        let ok_pos = reader
+            .query("SELECT span_id FROM spans WHERE positionCaseInsensitive(output, 'refund') > 0")
+            .unwrap();
+        assert_eq!(ok_pos.rows.len(), 1);
+        let ok_like = reader
+            .query("SELECT span_id FROM spans WHERE output LIKE '%refund%'")
+            .unwrap();
+        assert_eq!(ok_like.rows.len(), 1);
+
+        drop(reader);
+        drop(writer);
         let _ = fs::remove_dir_all(&base);
     }
 }
