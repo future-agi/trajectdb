@@ -10233,6 +10233,9 @@ impl RowAccessor for CustomRowAccessor<'_> {
         if field == "1" {
             return Some(JsonValue::Int(1));
         }
+        if crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+            return self.0.get(field).cloned();
+        }
         self.0.get(field).cloned().or_else(|| {
             self.0
                 .iter()
@@ -10543,20 +10546,26 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                 });
             }
             "coalesce" | "ifnull" => {
+                let legacy_mv =
+                    crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
                 for a in &args {
                     match eval_mv_expr_outcome_depth(a, row, depth + 1) {
                         MvEvalOutcome::Value(v) if !matches!(v, JsonValue::Null) => {
                             return MvEvalOutcome::Value(v);
                         }
                         MvEvalOutcome::Value(_) | MvEvalOutcome::Missing => {}
+                        MvEvalOutcome::Unsupported(_) if legacy_mv => {}
                         u @ MvEvalOutcome::Unsupported(_) => return u,
                     }
                 }
                 return MvEvalOutcome::Value(JsonValue::Null);
             }
             "if" if args.len() == 3 => {
+                let legacy_mv =
+                    crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
                 let cond = match eval_mv_condition_outcome(args[0], row, depth + 1) {
                     Ok(b) => b,
+                    Err(_) if legacy_mv => false,
                     Err(msg) => return MvEvalOutcome::Unsupported(msg),
                 };
                 return if cond {
@@ -10638,7 +10647,10 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                         "function '{func_name}' requires an argument"
                     ));
                 };
+                let legacy_mv =
+                    crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
                 let is_empty = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Unsupported(_) if legacy_mv => true,
                     MvEvalOutcome::Unsupported(msg) => return MvEvalOutcome::Unsupported(msg),
                     MvEvalOutcome::Missing | MvEvalOutcome::Value(JsonValue::Null) => true,
                     MvEvalOutcome::Value(JsonValue::String(st)) => st.is_empty(),
@@ -10653,7 +10665,10 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                         "function '{func_name}' requires an argument"
                     ));
                 };
+                let legacy_mv =
+                    crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
                 let is_non_empty = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Unsupported(_) if legacy_mv => false,
                     MvEvalOutcome::Unsupported(msg) => return MvEvalOutcome::Unsupported(msg),
                     MvEvalOutcome::Missing | MvEvalOutcome::Value(JsonValue::Null) => false,
                     MvEvalOutcome::Value(JsonValue::String(st)) => !st.is_empty(),
@@ -10677,6 +10692,32 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                     }
                 };
                 let col = strip_outer_parens(args[0].trim()).trim_matches('`');
+                if crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+                    let bare = col.rsplit('.').next().unwrap_or(col);
+                    if matches!(
+                        bare.to_ascii_lowercase().as_str(),
+                        "attributes"
+                            | "attrs_string"
+                            | "attrs_num"
+                            | "attrs_bool"
+                            | "metadata"
+                            | "resource_attrs"
+                            | "attr"
+                    ) {
+                        return MvEvalOutcome::Value(
+                            row.get_attribute(key_str)
+                                .unwrap_or_else(|| JsonValue::String(String::new())),
+                        );
+                    }
+                    if let Some(JsonValue::Object(map)) = row.get_value(col) {
+                        return MvEvalOutcome::Value(
+                            map.get(key_str).cloned().unwrap_or(JsonValue::Null),
+                        );
+                    }
+                    return MvEvalOutcome::Value(
+                        row.get_attribute(key_str).unwrap_or(JsonValue::Null),
+                    );
+                }
                 let bare = col.rsplit('.').next().unwrap_or(col).trim_matches('`');
                 if row.is_span_row() {
                     if matches!(

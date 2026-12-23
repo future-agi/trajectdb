@@ -9064,15 +9064,16 @@ impl ShardRaftGroup {
 
     /// If this replica is the shard leader, `preserve_downgrade` is off, the shard's effective
     /// apply level is below this replica's highest supported level, and every voting peer has
-    /// reported support for that level in the current term (with the leader's current-term no-op
-    /// applied and no unconfirmed peer RPC failure), append a replicated
-    /// [`MultiRaftCmd::AdoptApplyLevel`] entry (preceded by a routed-replication barrier if this
-    /// term has not written one yet). Returns `Ok(true)` when an adoption entry was appended.
+    /// reported support for a higher level (up to this replica's highest supported level) in the
+    /// current term (with the leader's current-term no-op applied and no unconfirmed peer RPC
+    /// failure), append a replicated [`MultiRaftCmd::AdoptApplyLevel`] entry for the highest
+    /// mutually supported level (preceded by a routed-replication barrier if this term has not
+    /// written one yet). Returns `Ok(true)` when an adoption entry was appended.
     pub fn maybe_propose_apply_level_adoption(&self) -> Result<bool> {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let target = self.apply_level_max();
+        let max_supported = self.apply_level_max();
         let is_single_node = {
             let mut rt = self
                 .runtime
@@ -9082,12 +9083,15 @@ impl ShardRaftGroup {
                 return Ok(false);
             }
             let current = rt.effective_apply_level();
-            if target <= current {
+            if max_supported <= current {
                 return Ok(false);
             }
-            if Self::check_voters_support_apply_level_locked(&rt, target).is_err() {
+            let Some(target) = ((current + 1)..=max_supported)
+                .rev()
+                .find(|&lvl| Self::check_voters_support_apply_level_locked(&rt, lvl).is_ok())
+            else {
                 return Ok(false);
-            }
+            };
             let cur_term = rt.node.current_term;
             if self
                 .validate_fencing_term(cur_term, Some(self.node_id))
@@ -62087,7 +62091,7 @@ mod tests {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
         };
-        assert_eq!(APPLY_LEVEL_MAX, 2);
+        assert_eq!(APPLY_LEVEL_MAX, 3);
         let dir = temp_dir("apply_level_2_voter_gated");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         let mut peers = HashMap::new();

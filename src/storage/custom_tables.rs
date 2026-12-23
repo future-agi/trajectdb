@@ -22257,9 +22257,14 @@ impl CustomTableStore {
         let order_tkind = order_col_idx.map_or(CtTemporalKind::None, |idx| {
             CtTemporalKind::from_col_type(&state.schema.columns[idx].col_type)
         });
-        let order_wide = order_col_idx.map_or(CtWideIntKind::None, |idx| {
-            CtWideIntKind::from_col_type(&state.schema.columns[idx].col_type)
-        });
+        let legacy_wide_topk = crate::cluster::apply_level::legacy_wide_int_topk_active();
+        let order_wide = if legacy_wide_topk {
+            CtWideIntKind::None
+        } else {
+            order_col_idx.map_or(CtWideIntKind::None, |idx| {
+                CtWideIntKind::from_col_type(&state.schema.columns[idx].col_type)
+            })
+        };
         let order_is_temporal = order_tkind.is_temporal();
         let order_canonical_name: String = order_col_idx
             .map(|idx| state.schema.columns[idx].name.clone())
@@ -24670,14 +24675,19 @@ impl CustomTableStore {
             .map(|&(_, d, nf)| (d, nf))
             .collect::<Vec<_>>()
             .into();
+        let legacy_wide_topk = crate::cluster::apply_level::legacy_wide_int_topk_active();
         for (col_name, _, _) in order_by {
             let idx = find_schema_col_index(&state.schema, col_name);
             ord_temporal_kinds.push(idx.map_or(CtTemporalKind::None, |i| {
                 CtTemporalKind::from_col_type(&state.schema.columns[i].col_type)
             }));
-            ord_wide_kinds.push(idx.map_or(CtWideIntKind::None, |i| {
-                CtWideIntKind::from_col_type(&state.schema.columns[i].col_type)
-            }));
+            ord_wide_kinds.push(if legacy_wide_topk {
+                CtWideIntKind::None
+            } else {
+                idx.map_or(CtWideIntKind::None, |i| {
+                    CtWideIntKind::from_col_type(&state.schema.columns[i].col_type)
+                })
+            });
             ord_canonical_names.push(
                 idx.map(|i| state.schema.columns[i].name.clone())
                     .unwrap_or_else(|| col_name.clone()),
@@ -126684,7 +126694,7 @@ impl TopKKey {
                 }
                 TopKKey::Int(*v)
             }
-            JsonValue::UInt(v) => {
+            JsonValue::UInt(v) if !crate::cluster::apply_level::legacy_wide_int_topk_active() => {
                 if tkind.is_temporal()
                     && let Some((lo, _)) = temporal_uint_ns_bounds(*v, *v)
                 {

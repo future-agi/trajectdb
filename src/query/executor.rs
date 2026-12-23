@@ -21589,6 +21589,18 @@ pub(crate) fn expr_to_sql(expr: &Expr) -> String {
                 BinOp::Ge => ">=",
                 BinOp::And => "AND",
                 BinOp::Or => "OR",
+                BinOp::Like
+                | BinOp::ILike
+                | BinOp::NotLike
+                | BinOp::NotILike
+                | BinOp::Regex
+                | BinOp::IRegex
+                | BinOp::NotRegex
+                | BinOp::NotIRegex
+                    if crate::cluster::apply_level::legacy_expr_to_sql_like_regex_active() =>
+                {
+                    "="
+                }
                 BinOp::Like => "LIKE",
                 BinOp::ILike => "ILIKE",
                 BinOp::NotLike => "NOT LIKE",
@@ -22142,7 +22154,9 @@ fn resolve_custom_pred_col_with_aliases<'a>(
         ));
     }
     if schema.allow_extra_columns {
-        if blocked_extra_aliases.is_some_and(|s| s.contains(&raw_col.to_ascii_lowercase())) {
+        if !crate::cluster::apply_level::legacy_select_alias_pred_pushdown_active()
+            && blocked_extra_aliases.is_some_and(|s| s.contains(&raw_col.to_ascii_lowercase()))
+        {
             return None;
         }
         return Some((raw_col.to_string(), None, false));
@@ -24390,6 +24404,12 @@ fn mv_body_eval_check_skipped() -> bool {
     )
 }
 
+fn mv_filter_eval_check_skipped() -> bool {
+    crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_MV_FILTER_OPERAND_CHECKS,
+    )
+}
+
 /// Nesting limit of the per-row MV evaluator (`eval_mv_expr_depth` in materialized_views.rs).
 const MV_EVAL_MAX_DEPTH: usize = 16;
 
@@ -24734,10 +24754,11 @@ fn build_mv_def_from_select(
         _ => MvSourceTable::parse(&source_name),
     };
     let eval_check = !mv_body_eval_check_skipped();
+    let filter_eval_check = !mv_filter_eval_check_skipped();
     let where_filter = match &select.where_clause {
         Some(w) => {
             validate_mv_select_expr(w, &allowed_qualifiers, "WHERE clause")?;
-            Some(expr_to_mv_filter(w, eval_check, "WHERE clause")?)
+            Some(expr_to_mv_filter(w, filter_eval_check, "WHERE clause")?)
         }
         None => None,
     };
@@ -24752,7 +24773,7 @@ fn build_mv_def_from_select(
             continue;
         };
         let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-        if let Some(agg) = try_parse_mv_aggregate_spec(expr, &out_name, eval_check)? {
+        if let Some(agg) = try_parse_mv_aggregate_spec(expr, &out_name, filter_eval_check)? {
             match expr {
                 Expr::Function { args, .. } => {
                     for a in args {
@@ -31214,47 +31235,49 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
 
     // Bail out when any outer clause contains a JSON path or dotted column reference rooted at a
     // derived-table projection that cannot be flattened soundly into the inner table.
-    let pre_outer_aliases: HashSet<String> = stmt
-        .projections
-        .iter()
-        .filter_map(|p| match p {
-            SelectItem::Expr {
-                alias: Some(al), ..
-            } => Some(al.to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    if stmt.projections.iter().any(|p| {
-        matches!(p, SelectItem::Expr { expr, .. } if expr_has_unrewritable_derived_ref(expr, &subst, None))
-    }) || stmt
-        .where_clause
-        .as_ref()
-        .is_some_and(|w| expr_has_unrewritable_derived_ref(w, &subst, None))
-        || stmt
-            .group_by
+    if !crate::cluster::apply_level::legacy_derived_json_no_merge_active() {
+        let pre_outer_aliases: HashSet<String> = stmt
+            .projections
             .iter()
-            .any(|g| col_name_has_unrewritable_derived_ref(g, &subst, Some(&pre_outer_aliases)))
-        || stmt
-            .group_by_exprs
-            .iter()
-            .any(|ge| expr_has_unrewritable_derived_ref(ge, &subst, Some(&pre_outer_aliases)))
-        || stmt
-            .having
+            .filter_map(|p| match p {
+                SelectItem::Expr {
+                    alias: Some(al), ..
+                } => Some(al.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        if stmt.projections.iter().any(|p| {
+            matches!(p, SelectItem::Expr { expr, .. } if expr_has_unrewritable_derived_ref(expr, &subst, None))
+        }) || stmt
+            .where_clause
             .as_ref()
-            .is_some_and(|h| expr_has_unrewritable_derived_ref(h, &subst, Some(&pre_outer_aliases)))
-        || stmt.order_by.iter().any(|ob| {
-            ob.expr.as_ref().is_some_and(|oe| {
-                expr_has_unrewritable_derived_ref(oe, &subst, Some(&pre_outer_aliases))
-            }) || (ob.expr.is_none()
-                && !ob.column.is_empty()
-                && col_name_has_unrewritable_derived_ref(
-                    &ob.column,
-                    &subst,
-                    Some(&pre_outer_aliases),
-                ))
-        })
-    {
-        return false;
+            .is_some_and(|w| expr_has_unrewritable_derived_ref(w, &subst, None))
+            || stmt
+                .group_by
+                .iter()
+                .any(|g| col_name_has_unrewritable_derived_ref(g, &subst, Some(&pre_outer_aliases)))
+            || stmt
+                .group_by_exprs
+                .iter()
+                .any(|ge| expr_has_unrewritable_derived_ref(ge, &subst, Some(&pre_outer_aliases)))
+            || stmt
+                .having
+                .as_ref()
+                .is_some_and(|h| expr_has_unrewritable_derived_ref(h, &subst, Some(&pre_outer_aliases)))
+            || stmt.order_by.iter().any(|ob| {
+                ob.expr.as_ref().is_some_and(|oe| {
+                    expr_has_unrewritable_derived_ref(oe, &subst, Some(&pre_outer_aliases))
+                }) || (ob.expr.is_none()
+                    && !ob.column.is_empty()
+                    && col_name_has_unrewritable_derived_ref(
+                        &ob.column,
+                        &subst,
+                        Some(&pre_outer_aliases),
+                    ))
+            })
+        {
+            return false;
+        }
     }
 
     // Guard against ClickHouse horizontal SELECT alias shadowing after merge (e.g.
@@ -65020,6 +65043,18 @@ fn default_expr_name(expr: &Expr) -> String {
                 BinOp::Div => "/",
                 BinOp::Mod => "%",
                 BinOp::Concat => "||",
+                BinOp::Like
+                | BinOp::ILike
+                | BinOp::NotLike
+                | BinOp::NotILike
+                | BinOp::Regex
+                | BinOp::IRegex
+                | BinOp::NotRegex
+                | BinOp::NotIRegex
+                    if crate::cluster::apply_level::legacy_expr_to_sql_like_regex_active() =>
+                {
+                    "="
+                }
                 BinOp::Like => "LIKE",
                 BinOp::ILike => "ILIKE",
                 BinOp::NotLike => "NOT LIKE",
@@ -135395,6 +135430,8 @@ mod tests {
             let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_worker_flags(true, true);
             let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_worker_flags(false, true);
+            let _lvl_max = ApplyLevelScope::enter(crate::cluster::apply_level::APPLY_LEVEL_MAX);
             assert_worker_flags(false, false);
         }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {
