@@ -47705,7 +47705,7 @@ fn execute_select_leaf_inner(
                 let mut best: Option<&JsonValue> = None;
                 for row in &v_res.rows {
                     let v = &row[ci];
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(v) {
                         continue;
                     }
                     best = match best {
@@ -63423,6 +63423,15 @@ fn eval_regexp_replace_checked(
     }
 }
 
+#[inline]
+fn agg_minmax_skip_val(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Null)
+        || (matches!(v, JsonValue::Float(f) if f.is_nan())
+            && !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+            ))
+}
+
 pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
     match (a, b) {
         (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
@@ -69511,7 +69520,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -69537,7 +69546,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -69568,7 +69577,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(&v) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -69598,7 +69607,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(&v) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70428,7 +70437,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if matches!(item, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&item) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -70448,7 +70457,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if matches!(item, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&item) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -70512,14 +70521,14 @@ fn eval_agg_expr(
                         "MINFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .min_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
                         "MAXFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .max_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
@@ -123112,7 +123121,7 @@ fn compute_window_columns(
                 if need_float_sum {
                     pref_float_sum[i + 1] = pref_float_sum[i] + v.as_f64().unwrap_or(0.0);
                 }
-                if is_nn {
+                if !agg_minmax_skip_val(v) {
                     cur_min = Some(match cur_min {
                         Some(m) if compare_json_total(&m, v) != Ordering::Greater => m,
                         _ => v.clone(),
@@ -123591,7 +123600,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !matches!(v, JsonValue::Null)
+                                if !agg_minmax_skip_val(v)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Less
                                     })
@@ -123612,7 +123621,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !matches!(v, JsonValue::Null)
+                                if !agg_minmax_skip_val(v)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Greater
                                     })

@@ -4734,7 +4734,12 @@ impl SpillGroupAcc {
                 0
             }
             (Self::Min(cur), AggInput::Min(v)) => {
-                if matches!(v, JsonValue::Null) {
+                if matches!(v, JsonValue::Null)
+                    || (matches!(v, JsonValue::Float(f) if f.is_nan())
+                        && !crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+                        ))
+                {
                     return 0;
                 }
                 match cur {
@@ -4756,7 +4761,12 @@ impl SpillGroupAcc {
                 }
             }
             (Self::Max(cur), AggInput::Max(v)) => {
-                if matches!(v, JsonValue::Null) {
+                if matches!(v, JsonValue::Null)
+                    || (matches!(v, JsonValue::Float(f) if f.is_nan())
+                        && !crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+                        ))
+                {
                     return 0;
                 }
                 match cur {
@@ -4853,6 +4863,10 @@ impl SpillGroupAcc {
             (Self::Min(a), Self::Min(b)) => {
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
+                    && !(matches!(bv, JsonValue::Float(f) if f.is_nan())
+                        && !crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+                        ))
                 {
                     match a {
                         None => {
@@ -4875,6 +4889,10 @@ impl SpillGroupAcc {
             (Self::Max(a), Self::Max(b)) => {
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
+                    && !(matches!(bv, JsonValue::Float(f) if f.is_nan())
+                        && !crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+                        ))
                 {
                     match a {
                         None => {

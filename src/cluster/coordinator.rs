@@ -32704,11 +32704,16 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::Min => {
+                let skip_in = matches!(incoming, JsonValue::Null)
+                    || (matches!(incoming, JsonValue::Float(f) if f.is_nan())
+                        && !crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+                        ));
                 if matches!(acc[ci].as_cell(), JsonValue::Null) {
-                    if !matches!(incoming, JsonValue::Null) {
+                    if !skip_in {
                         acc[ci] = DremelAcc::Cell(incoming.clone());
                     }
-                } else if !matches!(incoming, JsonValue::Null) {
+                } else if !skip_in {
                     match (acc[ci].as_cell(), incoming) {
                         (JsonValue::Int(a), JsonValue::Int(b)) => {
                             acc[ci] = DremelAcc::Cell(JsonValue::Int((*a).min(*b)));
@@ -32742,11 +32747,16 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::Max => {
+                let skip_in = matches!(incoming, JsonValue::Null)
+                    || (matches!(incoming, JsonValue::Float(f) if f.is_nan())
+                        && !crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+                        ));
                 if matches!(acc[ci].as_cell(), JsonValue::Null) {
-                    if !matches!(incoming, JsonValue::Null) {
+                    if !skip_in {
                         acc[ci] = DremelAcc::Cell(incoming.clone());
                     }
-                } else if !matches!(incoming, JsonValue::Null) {
+                } else if !skip_in {
                     match (acc[ci].as_cell(), incoming) {
                         (JsonValue::Int(a), JsonValue::Int(b)) => {
                             acc[ci] = DremelAcc::Cell(JsonValue::Int((*a).max(*b)));
@@ -33703,7 +33713,13 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float(b);
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+                        )
+                    {
+                        *self = InlineScalarAcc::Float(b);
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Bool(b)) => {
@@ -33748,7 +33764,13 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float(b);
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
+                        )
+                    {
+                        *self = InlineScalarAcc::Float(b);
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Bool(b)) => {
