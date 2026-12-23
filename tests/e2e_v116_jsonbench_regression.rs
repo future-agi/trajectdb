@@ -584,3 +584,75 @@ fn test_jsonbench_many_segments_gt_workers_parity() {
     assert_eq!(db.stats().unwrap().query_cache_hits, 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn json_dotted_literal_key_vs_nested_path_flush_parity() {
+    let dir = temp_test_dir("dotted_vs_nested");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE t_dot (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO t_dot VALUES \
+         (1, '{\"http\":{\"status\":200}}'), \
+         (2, '{\"http.status\":500}'), \
+         (3, '{\"a.b\":42,\"a\":{\"b\":7}}')",
+    )
+    .unwrap();
+
+    // Positive control table with only nested objects (no dotted literal keys).
+    db.query("CREATE TABLE t_nested_only (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_nested_only VALUES (1, '{\"http\":{\"status\":200}}')")
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("t_dot").unwrap();
+            db.custom_tables().flush_table("t_nested_only").unwrap();
+        }
+        let lit_cnt = db
+            .query("SELECT count() FROM t_dot WHERE payload.http.status = 500")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&lit_cnt[0][0]),
+            1,
+            "[{phase}] payload.http.status = 500 must match literal dotted key"
+        );
+
+        let extract_cnt = db
+            .query("SELECT count() FROM t_dot WHERE JSONExtractInt(payload, 'http.status') = 200")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&extract_cnt[0][0]),
+            1,
+            "[{phase}] JSONExtractInt(payload, 'http.status') = 200 must fall back to nested key"
+        );
+
+        let both_sum = db
+            .query("SELECT sum(payload.a.b) FROM t_dot WHERE id = 3")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&both_sum[0][0]),
+            42,
+            "[{phase}] literal dotted key a.b must win over nested a.b in aggregates"
+        );
+
+        let ctrl_cnt = db
+            .query("SELECT count() FROM t_nested_only WHERE payload.http.status = 200")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&ctrl_cnt[0][0]),
+            1,
+            "[{phase}] nested-only positive control"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

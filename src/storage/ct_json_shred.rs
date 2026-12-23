@@ -1994,6 +1994,74 @@ fn shred_ndjson_obj_streaming(
     }
 }
 
+/// Return all alternate encodings of `escaped_path` obtained by toggling each path separator
+/// between nested `'.'` and literal-key `JSON_SHRED_KEY_DOT_ESC` (`'\x1e'`), excluding
+/// `escaped_path` itself. Returns `None` if `escaped_path` has more than 10 separator positions
+/// so the caller conservatively declines the shredded fast path.
+fn alternate_dotted_jshred_spellings(escaped_path: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = escaped_path
+        .split(['.', JSON_SHRED_KEY_DOT_ESC])
+        .collect();
+    if parts.len() <= 1 {
+        return Some(Vec::new());
+    }
+    let sep_count = parts.len() - 1;
+    if sep_count > 10 {
+        return None;
+    }
+    let total = 1usize << sep_count;
+    let mut alts = Vec::with_capacity(total - 1);
+    for mask in 0..total {
+        let mut s = String::with_capacity(escaped_path.len());
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                if (mask & (1usize << (i - 1))) != 0 {
+                    s.push(JSON_SHRED_KEY_DOT_ESC);
+                } else {
+                    s.push('.');
+                }
+            }
+            s.push_str(part);
+        }
+        if s != escaped_path {
+            alts.push(s);
+        }
+    }
+    Some(alts)
+}
+
+#[inline]
+fn seg_has_jshred_alt_spelling(
+    seg: &CtsegMeta,
+    parent_col_id: u32,
+    alt_spellings: &[String],
+) -> bool {
+    if alt_spellings.is_empty() {
+        return false;
+    }
+    let bloom = seg.json_residual_blooms.get(&parent_col_id);
+    for alt in alt_spellings {
+        if seg
+            .json_subcols
+            .contains_key(&(parent_col_id, alt.clone()))
+        {
+            return true;
+        }
+        if seg.json_subcols.keys().any(|(pid, p)| {
+            *pid == parent_col_id
+                && p.len() > alt.len()
+                && p.starts_with(alt.as_str())
+                && p.as_bytes()[alt.len()] == b'.'
+        }) {
+            return true;
+        }
+        if bloom.is_none_or(|b| b.may_contain_path(alt)) {
+            return true;
+        }
+    }
+    false
+}
+
 impl CustomTableStore {
     /// Streaming zero-AST bulk NDJSON loader for a declared `CustomColType::Json` column!
     ///
@@ -2529,6 +2597,7 @@ impl CustomTableStore {
             }
         }
 
+        let alt_spellings = alternate_dotted_jshred_spellings(escaped_path)?;
         let mut unified_type: Option<CustomColType> = None;
         let mut any_non_empty = false;
         let mut all_non_null = true;
@@ -2538,6 +2607,9 @@ impl CustomTableStore {
                 continue;
             }
             any_non_empty = true;
+            if seg_has_jshred_alt_spelling(seg, parent_def.col_id, &alt_spellings) {
+                return None;
+            }
             if let Some(meta) = seg.json_subcols.get(&lookup_key) {
                 if meta.has_overflow {
                     return None;
@@ -2666,12 +2738,16 @@ pub(super) fn resolve_fast_agg_schema_and_cols(
                     }
                 }
             }
+            let alt_spellings = alternate_dotted_jshred_spellings(escaped_path)?;
             let lookup_key = (parent_def.col_id, escaped_path.to_string());
             let mut unified_type: Option<CustomColType> = None;
             let mut unified_sub_id: Option<u32> = None;
             for seg in &state.segments {
                 if seg.row_count == 0 {
                     continue;
+                }
+                if seg_has_jshred_alt_spelling(seg, parent_def.col_id, &alt_spellings) {
+                    return None;
                 }
                 if let Some(meta) = seg.json_subcols.get(&lookup_key) {
                     if meta.has_overflow {
