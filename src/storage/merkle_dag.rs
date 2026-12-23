@@ -67,7 +67,42 @@ const MAX_COMPACTED_TURN_HASHES: usize = 131_072;
 const MAX_COMPACTION_METADATA_ENTRIES: usize = 256;
 const MAX_COMPACTION_STRING_LEN: usize = 65_536;
 const MAX_COMPACTION_ID_LEN: usize = 512;
-const MAX_COMPACTION_INDEX_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_COMPACTION_INDEX_MIN_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_COMPACTION_INDEX_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Size the default compaction edge index memory budget from host / cgroup RAM (`RAM / 32`,
+/// clamped to `[256 MiB, 2 GiB]`, falling back to `256 MiB` if system memory cannot be read).
+pub fn default_compaction_index_max_bytes() -> usize {
+    let host_mem: Option<u64> = fs::read_to_string("/proc/meminfo").ok().and_then(|txt| {
+        txt.lines().find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            kb.checked_mul(1024)
+        })
+    });
+    let cgroup_mem: Option<u64> = fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| {
+            fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        });
+    let effective_mem = match (host_mem, cgroup_mem) {
+        (Some(h), Some(c)) if c > 0 && c < h => Some(c),
+        (Some(h), _) => Some(h),
+        (None, Some(c)) if c > 0 && c < (1u64 << 50) => Some(c),
+        _ => None,
+    };
+    let Some(mem) = effective_mem else {
+        return DEFAULT_COMPACTION_INDEX_MIN_BYTES;
+    };
+    let share = (mem / 32).min(usize::MAX as u64) as usize;
+    share.clamp(
+        DEFAULT_COMPACTION_INDEX_MIN_BYTES,
+        DEFAULT_COMPACTION_INDEX_MAX_BYTES,
+    )
+}
 
 /// Maximum target size for one batched remote `.tpak` Merkle packfile (`64 MiB`).
 pub const MAX_REMOTE_TPAK_BYTES: usize = 64 * 1024 * 1024;
@@ -2013,14 +2048,19 @@ impl CompactionEdge {
 
     /// Deserialize a `CompactionEdge` from `JsonValue` (computing `edge_id` when omitted).
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let id_cap = if crate::cluster::apply_level::legacy_compaction_id_cap_active() {
+            MAX_COMPACTION_STRING_LEN
+        } else {
+            MAX_COMPACTION_ID_LEN
+        };
         let trace_id = v
             .get("trace_id")
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge trace_id".into()))?
             .to_string();
-        if trace_id.len() > MAX_COMPACTION_ID_LEN {
+        if trace_id.len() > id_cap {
             return Err(DbError::PayloadTooLarge(format!(
-                "CompactionEdge trace_id length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                "CompactionEdge trace_id length {} exceeds cap {id_cap}",
                 trace_id.len()
             )));
         }
@@ -2029,9 +2069,9 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge tenant_id".into()))?
             .to_string();
-        if tenant_id.len() > MAX_COMPACTION_ID_LEN {
+        if tenant_id.len() > id_cap {
             return Err(DbError::PayloadTooLarge(format!(
-                "CompactionEdge tenant_id length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                "CompactionEdge tenant_id length {} exceeds cap {id_cap}",
                 tenant_id.len()
             )));
         }
@@ -2089,9 +2129,9 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .unwrap_or("sliding_summary")
             .to_string();
-        if strategy.len() > MAX_COMPACTION_ID_LEN {
+        if strategy.len() > id_cap {
             return Err(DbError::PayloadTooLarge(format!(
-                "CompactionEdge strategy length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                "CompactionEdge strategy length {} exceeds cap {id_cap}",
                 strategy.len()
             )));
         }
@@ -2349,10 +2389,13 @@ struct CompactionEdgeIndex {
     summary_depth: HashMap<Arc<str>, HashMap<[u8; 32], usize>>,
     approx_mem_bytes: usize,
     max_mem_bytes: usize,
+    per_tenant_max_mem_bytes: usize,
+    tenant_mem_bytes: HashMap<Arc<str>, usize>,
 }
 
 impl Default for CompactionEdgeIndex {
     fn default() -> Self {
+        let total = default_compaction_index_max_bytes();
         Self {
             edges_by_id: HashMap::new(),
             by_trace: HashMap::new(),
@@ -2363,17 +2406,32 @@ impl Default for CompactionEdgeIndex {
             by_trace_referenced: HashMap::new(),
             summary_depth: HashMap::new(),
             approx_mem_bytes: 0,
-            max_mem_bytes: MAX_COMPACTION_INDEX_BYTES,
+            max_mem_bytes: total,
+            per_tenant_max_mem_bytes: (total / 4).max(1),
+            tenant_mem_bytes: HashMap::new(),
         }
     }
 }
 
 impl CompactionEdgeIndex {
+    #[inline]
+    fn effective_per_tenant_cap(&self) -> usize {
+        self.per_tenant_max_mem_bytes.min(self.max_mem_bytes).max(1)
+    }
+
     fn intern_trace_id(&self, trace_id: &str) -> Arc<str> {
         if let Some((existing, _)) = self.trace_owner_tenant.get_key_value(trace_id) {
             Arc::clone(existing)
         } else {
             Arc::<str>::from(trace_id)
+        }
+    }
+
+    fn intern_tenant_id(&self, tenant_id: &str) -> Arc<str> {
+        if let Some((existing, _)) = self.tenant_mem_bytes.get_key_value(tenant_id) {
+            Arc::clone(existing)
+        } else {
+            Arc::<str>::from(tenant_id)
         }
     }
 
@@ -2402,29 +2460,91 @@ impl CompactionEdgeIndex {
 
     pub(crate) fn recompute_approx_mem_bytes(&mut self) {
         let mut total = 0usize;
+        let mut by_tenant: HashMap<Arc<str>, usize> = HashMap::new();
         for (trace, owner) in &self.trace_owner_tenant {
-            total = total
-                .saturating_add(trace.len())
+            let sz = trace
+                .len()
                 .saturating_add(owner.len())
                 .saturating_add(512);
+            total = total.saturating_add(sz);
+            let entry = by_tenant.entry(Arc::clone(owner)).or_insert(0);
+            *entry = entry.saturating_add(sz);
         }
         for edge in self.edges_by_id.values() {
-            total = total.saturating_add(Self::estimate_edge_mem_bytes(edge, false));
+            let sz = Self::estimate_edge_mem_bytes(edge, false);
+            total = total.saturating_add(sz);
+            if let Some(owner) = self.trace_owner_tenant.get(edge.trace_id.as_str()) {
+                let entry = by_tenant.entry(Arc::clone(owner)).or_insert(0);
+                *entry = entry.saturating_add(sz);
+            } else {
+                let entry = by_tenant
+                    .entry(Arc::<str>::from(edge.tenant_id.as_str()))
+                    .or_insert(0);
+                *entry = entry.saturating_add(sz);
+            }
         }
         self.approx_mem_bytes = total;
+        self.tenant_mem_bytes = by_tenant;
+    }
+
+    fn check_mem_budget(&self, tenant_id: &str, delta_mem: usize) -> Result<()> {
+        if delta_mem == 0 {
+            return Ok(());
+        }
+        let tenant_used = self.tenant_mem_bytes.get(tenant_id).copied().unwrap_or(0);
+        let tenant_cap = self.effective_per_tenant_cap();
+        if tenant_used.saturating_add(delta_mem) > tenant_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index per-tenant memory budget exceeded for tenant '{tenant_id}' ({tenant_used} + {delta_mem} > {tenant_cap} bytes)"
+            )));
+        }
+        if self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
+                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn pre_check_edge_and_head(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        if edge.trace_id.len() > MAX_COMPACTION_ID_LEN
+            || edge.tenant_id.len() > MAX_COMPACTION_ID_LEN
+            || edge.strategy.len() > MAX_COMPACTION_ID_LEN
+        {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge identifier field exceeds cap ({MAX_COMPACTION_ID_LEN} bytes)"
+            )));
+        }
+        let mut canon = edge.clone();
+        canon.edge_id = canon.compute_canonical_id();
+        if self.edges_by_id.contains_key(&canon.edge_id) {
+            return Ok(());
+        }
+        let is_new_trace = !self.trace_owner_tenant.contains_key(edge.trace_id.as_str());
+        let delta_mem = Self::estimate_edge_mem_bytes(edge, is_new_trace);
+        let _ = trace_head;
+        self.check_mem_budget(&edge.tenant_id, delta_mem)
     }
 
     fn validate_and_insert_edge(
         &mut self,
         edge: CompactionEdge,
     ) -> Result<(CompactionEdge, bool)> {
-        self.validate_and_insert_edge_with_limits(edge, true)
+        let enforce_id_cap_512 = !crate::cluster::apply_level::legacy_compaction_id_cap_active();
+        let enforce_mem_budget = !crate::cluster::apply_level::is_in_replicated_apply_scope();
+        self.validate_and_insert_edge_with_limits(edge, enforce_id_cap_512, enforce_mem_budget)
     }
 
     fn validate_and_insert_edge_with_limits(
         &mut self,
         mut edge: CompactionEdge,
-        enforce_new_write_caps: bool,
+        enforce_id_cap_512: bool,
+        enforce_mem_budget: bool,
     ) -> Result<(CompactionEdge, bool)> {
         if edge.tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2436,7 +2556,7 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a CompactionEdge".into(),
             ));
         }
-        let id_cap = if enforce_new_write_caps {
+        let id_cap = if enforce_id_cap_512 {
             MAX_COMPACTION_ID_LEN
         } else {
             MAX_COMPACTION_STRING_LEN
@@ -2515,13 +2635,8 @@ impl CompactionEdgeIndex {
         }
 
         let delta_mem = Self::estimate_edge_mem_bytes(&edge, is_new_trace);
-        if enforce_new_write_caps
-            && self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes
-        {
-            return Err(DbError::PayloadTooLarge(format!(
-                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
-                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
-            )));
+        if enforce_mem_budget {
+            self.check_mem_budget(&edge.tenant_id, delta_mem)?;
         }
 
         // Self-referential cycle & duplicate-turn checks.
@@ -2795,13 +2910,24 @@ impl CompactionEdgeIndex {
                 .then_with(|| ea.timestamp_ns.cmp(&eb.timestamp_ns))
                 .then_with(|| ea.edge_id.cmp(&eb.edge_id))
         });
+        let tenant_key = self.intern_tenant_id(&edge.tenant_id);
         self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
+        let t_used = self.tenant_mem_bytes.entry(tenant_key).or_insert(0);
+        *t_used = t_used.saturating_add(delta_mem);
 
         Ok((edge, true))
     }
 
     fn set_trace_head(&mut self, trace_id: &str, tenant_id: &str, head: [u8; 32]) -> Result<()> {
-        self.set_trace_head_with_limits(trace_id, tenant_id, head, true)
+        let enforce_id_cap_512 = !crate::cluster::apply_level::legacy_compaction_id_cap_active();
+        let enforce_mem_budget = !crate::cluster::apply_level::is_in_replicated_apply_scope();
+        self.set_trace_head_with_limits(
+            trace_id,
+            tenant_id,
+            head,
+            enforce_id_cap_512,
+            enforce_mem_budget,
+        )
     }
 
     fn set_trace_head_with_limits(
@@ -2809,7 +2935,8 @@ impl CompactionEdgeIndex {
         trace_id: &str,
         tenant_id: &str,
         head: [u8; 32],
-        enforce_new_write_caps: bool,
+        enforce_id_cap_512: bool,
+        enforce_mem_budget: bool,
     ) -> Result<()> {
         if tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2821,7 +2948,7 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a trace head".into(),
             ));
         }
-        let id_cap = if enforce_new_write_caps {
+        let id_cap = if enforce_id_cap_512 {
             MAX_COMPACTION_ID_LEN
         } else {
             MAX_COMPACTION_STRING_LEN
@@ -2849,20 +2976,20 @@ impl CompactionEdgeIndex {
         } else {
             0
         };
-        if enforce_new_write_caps
-            && self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes
-        {
-            return Err(DbError::PayloadTooLarge(format!(
-                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
-                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
-            )));
+        if enforce_mem_budget && delta_mem > 0 {
+            self.check_mem_budget(tenant_id, delta_mem)?;
         }
         let trace_key = self.intern_trace_id(trace_id);
+        let tenant_key = self.intern_tenant_id(tenant_id);
         self.trace_owner_tenant
             .entry(Arc::clone(&trace_key))
-            .or_insert_with(|| Arc::<str>::from(tenant_id));
+            .or_insert_with(|| Arc::clone(&tenant_key));
         self.trace_heads.insert(trace_key, head);
-        self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
+        if delta_mem > 0 {
+            self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
+            let t_used = self.tenant_mem_bytes.entry(tenant_key).or_insert(0);
+            *t_used = t_used.saturating_add(delta_mem);
+        }
         Ok(())
     }
 
@@ -3046,7 +3173,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log frame AAD edge_id mismatch".into(),
                     ));
                 }
-                let _ = index.validate_and_insert_edge_with_limits(edge, false)?;
+                let _ = index.validate_and_insert_edge_with_limits(edge, false, false)?;
             }
             COMPACTION_KIND_TRACE_HEAD => {
                 let (trace_id, tenant_id, head) = decode_trace_head_binary(raw_slice)?;
@@ -3056,7 +3183,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log trace_head frame AAD mismatch".into(),
                     ));
                 }
-                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false)?;
+                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false, false)?;
             }
             other => {
                 return Err(DbError::Corruption(format!(
@@ -7366,6 +7493,52 @@ impl MerkleDagStore {
             remote_prewarm_started: self.remote_prewarm_started.clone(),
             shutdown: self.shutdown.clone(),
         }
+    }
+
+    /// Configure total and per-tenant memory budgets for the in-memory compaction edge index.
+    pub fn set_compaction_index_budget(
+        &mut self,
+        max_bytes: usize,
+        per_tenant_max_bytes: Option<usize>,
+    ) {
+        if let Ok(mut idx) = self.compaction_edges.write() {
+            idx.max_mem_bytes = max_bytes.max(1024);
+            idx.per_tenant_max_mem_bytes = per_tenant_max_bytes
+                .unwrap_or_else(|| (idx.max_mem_bytes / 4).max(1024))
+                .min(idx.max_mem_bytes)
+                .max(1024);
+        }
+    }
+
+    /// Return `(approx_mem_bytes, max_mem_bytes, effective_per_tenant_cap)` for metrics & status.
+    pub fn compaction_index_mem_stats(&self) -> (usize, usize, usize) {
+        self.compaction_edges
+            .read()
+            .map(|idx| {
+                (
+                    idx.approx_mem_bytes,
+                    idx.max_mem_bytes,
+                    idx.effective_per_tenant_cap(),
+                )
+            })
+            .unwrap_or((
+                0,
+                default_compaction_index_max_bytes(),
+                default_compaction_index_max_bytes() / 4,
+            ))
+    }
+
+    /// Read-only leader pre-proposal validation of compaction identifier caps and memory budgets.
+    pub fn pre_check_compaction_record(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let idx = self
+            .compaction_edges
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        idx.pre_check_edge_and_head(edge, trace_head)
     }
 
     /// Persist a first-class [`CompactionEdge`] (`EDGE_COMPACTION_SUMMARY`) into the

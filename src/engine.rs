@@ -278,6 +278,12 @@ pub struct DbConfig {
     pub max_query_ms: Option<u64>,
     /// Per-query memory budget in bytes (default 256 MiB); queries exceeding this cap abort cleanly!
     pub max_query_memory_bytes: usize,
+    /// Optional total memory budget in bytes for the in-memory compaction edge index.
+    /// Defaults to a fraction of node/cgroup RAM (clamped to `[256 MiB, 2 GiB]`).
+    pub compaction_index_max_bytes: Option<usize>,
+    /// Optional per-tenant share in bytes of the compaction edge index memory budget
+    /// (defaults to 25% of `compaction_index_max_bytes`).
+    pub compaction_index_per_tenant_max_bytes: Option<usize>,
     /// Optional spill-to-disk threshold in bytes for external `GROUP BY` / `ORDER BY` under `<data_dir>/.spill/`.
     /// When `Some(bytes)`, large sorts and aggregations spill compressed runs to NVMe instead of failing OOM!
     pub query_spill_threshold_bytes: Option<usize>,
@@ -430,6 +436,8 @@ impl DbConfig {
             cli_bare_admin_keys: Vec::new(),
             max_query_ms: Some(30_000),
             max_query_memory_bytes: 256 * 1024 * 1024,
+            compaction_index_max_bytes: None,
+            compaction_index_per_tenant_max_bytes: None,
             query_spill_threshold_bytes: None,
             encryption_key: None,
             key_ring: None,
@@ -5543,6 +5551,12 @@ impl TrajectDb {
         } else {
             merkle
         };
+        if let Some(max_b) = config.compaction_index_max_bytes {
+            merkle.set_compaction_index_budget(max_b, config.compaction_index_per_tenant_max_bytes);
+        } else if let Some(per_t) = config.compaction_index_per_tenant_max_bytes {
+            let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
+            merkle.set_compaction_index_budget(def_total, Some(per_t));
+        }
         let mut columnar = ColumnarStore::open_with_lazy_catalog_mode(
             &segs_dir,
             key_ring.clone(),
@@ -21243,6 +21257,15 @@ impl TrajectDb {
             if let Some(cache_b) = db.config.solid_block_cache_bytes {
                 reopened_merkle = reopened_merkle.with_solid_block_cache_bytes(cache_b);
             }
+            if let Some(max_b) = db.config.compaction_index_max_bytes {
+                reopened_merkle.set_compaction_index_budget(
+                    max_b,
+                    db.config.compaction_index_per_tenant_max_bytes,
+                );
+            } else if let Some(per_t) = db.config.compaction_index_per_tenant_max_bytes {
+                let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
+                reopened_merkle.set_compaction_index_budget(def_total, Some(per_t));
+            }
             if db.config.object_store_primary
                 && let Some(cs) = db.cold_store.clone()
             {
@@ -36122,6 +36145,8 @@ impl TrajectDb {
             || stateless_ingestor.is_some_and(|i| i.manifest_faulted());
         let manifest_faults = stateless_ingestor.map_or(0, |i| i.manifest_faults_total());
         let legacy_plaintext_keys = legacy_plaintext_attestation_key_paths(&self.storage_root).len();
+        let (compaction_idx_bytes, compaction_idx_limit, compaction_idx_tenant_limit) =
+            db.merkle.compaction_index_mem_stats();
         let mut out = format!(
             "# HELP trajectdb_spans_total Total stored AI agent spans\n\
              # TYPE trajectdb_spans_total gauge\n\
@@ -36138,6 +36163,13 @@ impl TrajectDb {
              trajectdb_columnar_disk_bytes {}\n\
              # TYPE trajectdb_merkle_dedup_ratio gauge\n\
              trajectdb_merkle_dedup_ratio {:.4}\n\
+             # HELP trajectdb_compaction_index_bytes Approximate RAM used by the compaction edge index\n\
+             # TYPE trajectdb_compaction_index_bytes gauge\n\
+             trajectdb_compaction_index_bytes {compaction_idx_bytes}\n\
+             # TYPE trajectdb_compaction_index_limit_bytes gauge\n\
+             trajectdb_compaction_index_limit_bytes {compaction_idx_limit}\n\
+             # TYPE trajectdb_compaction_index_per_tenant_limit_bytes gauge\n\
+             trajectdb_compaction_index_per_tenant_limit_bytes {compaction_idx_tenant_limit}\n\
              # TYPE trajectdb_eval_scores_total gauge\n\
              trajectdb_eval_scores_total {}\n\
              # TYPE trajectdb_memories_total gauge\n\
@@ -53379,6 +53411,44 @@ impl TrajectDb {
     }
 
     // ── 1. Native AI Context Compaction Rehydration & Forensics ────────────────────────────────
+
+    /// Configure total and per-tenant memory budgets for the compaction edge index.
+    pub fn set_compaction_index_budget(
+        &self,
+        max_bytes: usize,
+        per_tenant_max_bytes: Option<usize>,
+    ) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle
+            .set_compaction_index_budget(max_bytes, per_tenant_max_bytes);
+        Ok(())
+    }
+
+    /// Return `(approx_mem_bytes, max_mem_bytes, per_tenant_limit_bytes)` for the compaction index.
+    pub fn compaction_index_mem_stats(&self) -> Result<(usize, usize, usize)> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.merkle.compaction_index_mem_stats())
+    }
+
+    /// Leader pre-proposal validation for compaction edge recording (checks 512-byte identifier
+    /// limits and the leader's global and per-tenant index budgets without mutating state).
+    pub fn pre_check_compaction_edge_proposal(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle.pre_check_compaction_record(edge, trace_head)
+    }
 
     /// Durably record a first-class [`CompactionEdge`] in `MerkleDagStore` (`compaction_edges.log`),
     /// enforcing fail-closed tenant ownership, DAG-node authorization, acyclicity, and chain depth

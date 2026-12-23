@@ -1700,6 +1700,8 @@ fn print_reader_usage() {
            --oidc-jwks-uri URL                  Live OIDC JWKS URI with TTL & unknown-kid auto-refresh (env: TRAJECTDB_OIDC_JWKS_URI)\n\
            --max-query-ms N                     Per-query deadline in milliseconds (env: TRAJECTDB_MAX_QUERY_MS)\n\
            --max-query-memory-mb N              Per-query memory budget in MiB (env: TRAJECTDB_MAX_QUERY_MEMORY_MB)\n\
+           --compaction-index-max-mb N          Total compaction edge index memory budget in MiB (env: TRAJECTDB_COMPACTION_INDEX_MAX_MB)\n\
+           --compaction-index-per-tenant-max-mb N  Per-tenant compaction edge index memory budget in MiB (env: TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB)\n\
            --rate-limit-rps N                   Per-key/peer rate limit in req/sec (env: TRAJECTDB_RATE_LIMIT_RPS)\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
            --cors-allowed-origins CSV           Comma-separated explicit cross-origin browser origins (env: TRAJECTDB_CORS_ALLOWED_ORIGINS)\n\
@@ -3736,6 +3738,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--nvme-cache-gb",
             "--max-query-ms",
             "--max-query-memory-mb",
+            "--compaction-index-max-mb",
+            "--compaction-index-per-tenant-max-mb",
             "--rate-limit-rps",
             "--cors-allow-origin",
             "--cors-allow-origins",
@@ -4241,6 +4245,24 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     {
         let mb = parse_guardrail_uint::<usize>(&raw, "--max-query-memory-mb", "megabytes")?;
         cfg.max_query_memory_bytes = mb.saturating_mul(1024 * 1024);
+    }
+    if let Some(raw) = parsed.val_or_env(
+        "--compaction-index-max-mb",
+        "TRAJECTDB_COMPACTION_INDEX_MAX_MB",
+    ) {
+        let mb = parse_guardrail_uint::<usize>(&raw, "--compaction-index-max-mb", "megabytes")?;
+        cfg.compaction_index_max_bytes = Some(mb.saturating_mul(1024 * 1024));
+    }
+    if let Some(raw) = parsed.val_or_env(
+        "--compaction-index-per-tenant-max-mb",
+        "TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB",
+    ) {
+        let mb = parse_guardrail_uint::<usize>(
+            &raw,
+            "--compaction-index-per-tenant-max-mb",
+            "megabytes",
+        )?;
+        cfg.compaction_index_per_tenant_max_bytes = Some(mb.saturating_mul(1024 * 1024));
     }
     let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
         Some(raw) => {
@@ -5055,6 +5077,8 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--raft-peer-token",
             "--max-query-ms",
             "--max-query-memory-mb",
+            "--compaction-index-max-mb",
+            "--compaction-index-per-tenant-max-mb",
             "--rate-limit-rps",
             "--cors-allow-origin",
             "--cors-allow-origins",
@@ -5255,6 +5279,30 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             }
             None => None,
         };
+    let compaction_index_max_bytes = match parsed.val_or_env(
+        "--compaction-index-max-mb",
+        "TRAJECTDB_COMPACTION_INDEX_MAX_MB",
+    ) {
+        Some(raw) => {
+            let mb = parse_guardrail_uint::<usize>(&raw, "--compaction-index-max-mb", "megabytes")?;
+            Some(mb.saturating_mul(1024 * 1024))
+        }
+        None => None,
+    };
+    let compaction_index_per_tenant_max_bytes = match parsed.val_or_env(
+        "--compaction-index-per-tenant-max-mb",
+        "TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB",
+    ) {
+        Some(raw) => {
+            let mb = parse_guardrail_uint::<usize>(
+                &raw,
+                "--compaction-index-per-tenant-max-mb",
+                "megabytes",
+            )?;
+            Some(mb.saturating_mul(1024 * 1024))
+        }
+        None => None,
+    };
     let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
         Some(raw) => {
             Some(parse_guardrail_uint::<u64>(&raw, "--rate-limit-rps", "requests per second")?)
@@ -5418,6 +5466,12 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         }
         if let Some(bytes) = max_query_memory_bytes {
             cfg.max_query_memory_bytes = bytes;
+        }
+        if let Some(bytes) = compaction_index_max_bytes {
+            cfg.compaction_index_max_bytes = Some(bytes);
+        }
+        if let Some(bytes) = compaction_index_per_tenant_max_bytes {
+            cfg.compaction_index_per_tenant_max_bytes = Some(bytes);
         }
         if let Some(ref reg) = region_id {
             cfg = cfg.with_region_id(reg.clone());
