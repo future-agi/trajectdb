@@ -272,3 +272,106 @@ fn test_replay_propagates_tool_payload_read_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_replay_from_tool_step_keeps_call_in_remaining_cassettes() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_replay_tool_step_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).unwrap();
+    let tid = TraceId::new_random();
+
+    let spans = vec![
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            input_messages: vec![
+                ChatMessage::new("system", "You are a helpful agent."),
+                ChatMessage::new("user", "Find alpha then beta."),
+            ],
+            output_text: "Calling search(a)".into(),
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "search".into(),
+            tool_args: r#"{"q":"a"}"#.into(),
+            tool_result: "A".into(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 2,
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 5_000,
+            end_ns: 6_000,
+            step_index: 3,
+            input_messages: vec![
+                ChatMessage::new("system", "You are a helpful agent."),
+                ChatMessage::new("user", "Find alpha then beta."),
+                ChatMessage::new("assistant", "Calling search(a)"),
+                ChatMessage::new("tool", "A"),
+            ],
+            output_text: "Calling search(b)".into(),
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "search".into(),
+            tool_args: r#"{"q":"b"}"#.into(),
+            tool_result: "B".into(),
+            start_ns: 7_000,
+            end_ns: 8_000,
+            step_index: 4,
+            ..Span::default()
+        },
+    ];
+    db.ingest_spans(spans).unwrap();
+
+    // Positive control 1: replay from LLM step 1 starts before call A, so remaining_cassettes starts with A.
+    let plan1 = db.create_replay_plan(&tid, 1).unwrap();
+    assert_eq!(plan1.reconstructed_messages.len(), 2);
+    assert_eq!(plan1.checkpoint.cassettes.len(), 0);
+    assert_eq!(plan1.remaining_cassettes.len(), 2);
+    assert_eq!(plan1.remaining_cassettes[0].result_text, "A");
+    assert_eq!(plan1.remaining_cassettes[1].result_text, "B");
+
+    // Positive control 2: replay from LLM step 3 already includes A in reconstructed_messages, so remaining starts with B.
+    let plan3 = db.create_replay_plan(&tid, 3).unwrap();
+    assert_eq!(plan3.reconstructed_messages.len(), 4);
+    assert_eq!(plan3.checkpoint.cassettes.len(), 1);
+    assert_eq!(plan3.checkpoint.cassettes[0].result_text, "A");
+    assert_eq!(plan3.remaining_cassettes.len(), 1);
+    assert_eq!(plan3.remaining_cassettes[0].result_text, "B");
+
+    // Trigger: replay from TOOL step 2 returns the step-1 prompt (2 messages, before call A),
+    // so call A must remain unplayed at the head of remaining_cassettes.
+    let plan2 = db.create_replay_plan(&tid, 2).unwrap();
+    assert_eq!(plan2.reconstructed_messages.len(), 2);
+    assert_eq!(
+        plan2.remaining_cassettes.first().map(|c| c.result_text.as_str()),
+        Some("A"),
+        "replaying from tool step 2 must keep step 2's cassette 'A' at the head of remaining_cassettes; got prior={:?}, remaining={:?}",
+        plan2.checkpoint.cassettes,
+        plan2.remaining_cassettes
+    );
+    assert_eq!(plan2.remaining_cassettes.len(), 2);
+    assert_eq!(plan2.remaining_cassettes[1].result_text, "B");
+
+    let _ = fs::remove_dir_all(&dir);
+}

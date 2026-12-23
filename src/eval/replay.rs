@@ -74,14 +74,19 @@ pub fn build_replay_plan_with_ctx(
         .span_id;
 
     // Pick the latest conversation across both storage forms, not the latest tool span.
-    let prompt = spans.iter_mut().rev().find(|s| {
-        s.step_index <= target_step && (s.context_dag_head.is_some() || !s.input_messages.is_empty())
+    let prompt_idx = spans.iter().rposition(|s| {
+        s.step_index <= target_step
+            && (s.context_dag_head.is_some() || !s.input_messages.is_empty())
     });
-    let dag_head = prompt.as_ref().and_then(|s| s.context_dag_head);
-    let reconstructed_messages = match prompt {
-        Some(s) if !s.input_messages.is_empty() => std::mem::take(&mut s.input_messages),
+    let dag_head = prompt_idx.and_then(|i| spans[i].context_dag_head);
+    let reconstructed_messages = match prompt_idx {
+        Some(i) if !spans[i].input_messages.is_empty() => {
+            std::mem::take(&mut spans[i].input_messages)
+        }
         _ => match dag_head {
-            Some(head) => dag.reconstruct_messages(head)?,
+            Some(head) => dag
+                .reconstruct_messages(head)
+                .map_err(crate::engine::map_replicated_hydration_error)?,
             None => Vec::new(),
         },
     };
@@ -135,7 +140,15 @@ pub fn build_replay_plan_with_ctx(
                 status: s.status,
                 duration_ns: s.duration_ns(),
             };
-            if s.step_index <= target_step {
+            // Keep tool cassettes aligned with `reconstructed_messages`: only tool calls strictly
+            // preceding the chosen prompt span are already reflected in the reconstructed history.
+            // Any tool call at or after the prompt span (such as when `target_step` itself is a
+            // tool step) stays in `remaining_cassettes`.
+            let is_prior = match prompt_idx {
+                Some(p_idx) => s.step_index <= target_step && idx < p_idx,
+                None => s.step_index <= target_step,
+            };
+            if is_prior {
                 prior_cassettes.push(cassette);
             } else {
                 remaining_cassettes.push(cassette);
