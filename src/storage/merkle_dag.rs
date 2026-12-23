@@ -3544,6 +3544,7 @@ fn spawn_remote_pack_dir_prewarm_impl(
 #[derive(Default)]
 struct RemotePackDirectory {
     loaded_pack_ids: HashSet<u32>,
+    failed_packs: HashMap<u32, String>,
     chunks: HashMap<Hash256, RemoteChunkLoc>,
     nodes: HashMap<Hash256, RemoteDagLoc>,
     /// `(real_pack_id, block_offset) -> (block_raw_len, block_comp_len)` for MTIX v2 solid blocks.
@@ -3562,6 +3563,7 @@ impl RemotePackDirectory {
         dag_locs: Vec<(Hash256, RemoteDagLoc)>,
         solid_blocks: Vec<RemoteSolidBlockLoc>,
     ) {
+        self.failed_packs.remove(&pid);
         if !self.loaded_pack_ids.insert(pid) {
             return;
         }
@@ -4183,7 +4185,7 @@ impl MerkleReadHandle {
                 store,
                 prefix,
                 |g| g.solid_blocks.get(&(real_pack_id, block_offset)).copied(),
-            );
+            )?;
         }
         let (block_raw_len, block_comp_len) = dims.ok_or_else(|| {
             DbError::Corruption(format!(
@@ -4497,7 +4499,7 @@ impl MerkleReadHandle {
                     .collect()
             };
             if loc_map.iter().any(|(_, loc)| loc.is_none()) {
-                let outcome = refresh_remote_pack_dir_inner(
+                let first_res = refresh_remote_pack_dir_inner(
                     &self.remote_packs,
                     &self.remote_refresh_gate,
                     store.as_ref(),
@@ -4505,8 +4507,7 @@ impl MerkleReadHandle {
                     None,
                     None,
                     false,
-                )
-                .ok();
+                );
                 {
                     let g = self
                         .remote_packs
@@ -4518,25 +4519,41 @@ impl MerkleReadHandle {
                         }
                     }
                 }
-                if outcome.is_some_and(|o| o.waited_on_existing)
-                    && loc_map.iter().any(|(_, loc)| loc.is_none())
-                {
-                    let _ = refresh_remote_pack_dir_inner(
-                        &self.remote_packs,
-                        &self.remote_refresh_gate,
-                        store.as_ref(),
-                        prefix,
-                        None,
-                        None,
-                        false,
-                    );
-                    let g = self
-                        .remote_packs
-                        .read()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    for (h, loc) in &mut loc_map {
-                        if loc.is_none() {
-                            *loc = g.chunks.get(h).copied();
+                if loc_map.iter().any(|(_, loc)| loc.is_none()) {
+                    match first_res {
+                        Err(e) => return Err(e),
+                        Ok(o) if o.waited_on_existing => {
+                            let second_res = refresh_remote_pack_dir_inner(
+                                &self.remote_packs,
+                                &self.remote_refresh_gate,
+                                store.as_ref(),
+                                prefix,
+                                None,
+                                None,
+                                false,
+                            );
+                            {
+                                let g = self
+                                    .remote_packs
+                                    .read()
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                for (h, loc) in &mut loc_map {
+                                    if loc.is_none() {
+                                        *loc = g.chunks.get(h).copied();
+                                    }
+                                }
+                            }
+                            if loc_map.iter().any(|(_, loc)| loc.is_none()) {
+                                let o2 = second_res?;
+                                if let Some(pe) = o2.partial_error {
+                                    return Err(pe);
+                                }
+                            }
+                        }
+                        Ok(o) => {
+                            if let Some(pe) = o.partial_error {
+                                return Err(pe);
+                            }
                         }
                     }
                 }
@@ -5244,7 +5261,7 @@ impl MerkleReadHandle {
                     store.as_ref(),
                     prefix,
                     |g| g.chunks.get(&hash).copied(),
-                );
+                )?;
             }
             if let Some(rloc) = packed_loc {
                 Self::check_blob_size(rloc.raw_len as usize, max_bytes)?;
@@ -5407,7 +5424,7 @@ impl MerkleReadHandle {
                 store.as_ref(),
                 prefix,
                 |g| g.chunks.get(&hash).copied(),
-            )
+            )?
             .is_some()
             {
                 return Ok(None);
@@ -5630,7 +5647,7 @@ impl MerkleReadHandle {
                 store.as_ref(),
                 prefix,
                 |g| g.nodes.get(&h).copied(),
-            );
+            )?;
         }
         if let Some(rloc) = packed_loc {
             let tpak_key = remote_pack_key(prefix, rloc.pack_id);
@@ -5781,7 +5798,7 @@ impl MerkleReadHandle {
                     store.as_ref(),
                     prefix,
                     |g| g.chunks.get(&hash).copied(),
-                );
+                )?;
             }
             if let Some(rloc) = packed_loc {
                 return Ok(Some(rloc.raw_len));
@@ -10208,6 +10225,7 @@ fn decode_remote_dag_record_any(rec: &[u8]) -> Result<DagNode> {
 struct RefreshRemotePackOutcome {
     loaded_count: usize,
     waited_on_existing: bool,
+    partial_error: Option<DbError>,
 }
 
 fn refresh_remote_pack_dir_for_miss<T, F>(
@@ -10216,23 +10234,56 @@ fn refresh_remote_pack_dir_for_miss<T, F>(
     store: &dyn ObjectStore,
     prefix: &str,
     mut lookup: F,
-) -> Option<T>
+) -> Result<Option<T>>
 where
     F: FnMut(&RemotePackDirectory) -> Option<T>,
 {
-    let outcome =
-        refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false).ok();
-    let found = dir_lock.read().ok().and_then(|g| lookup(&g));
+    let first_res =
+        refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false);
+    let found = {
+        let dir = dir_lock
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        lookup(&dir)
+    };
     if found.is_some() {
-        return found;
+        return Ok(found);
     }
-    // If we coalesced behind an earlier refresh whose listing predated a newly published pack,
-    // run at most ONE fresh single-flight refresh before concluding the key is absent.
-    if outcome.is_some_and(|o| o.waited_on_existing) {
-        let _ = refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false);
-        return dir_lock.read().ok().and_then(|g| lookup(&g));
+    match first_res {
+        Err(e) => Err(e),
+        Ok(outcome) if outcome.waited_on_existing => {
+            // If we coalesced behind an earlier refresh whose listing predated a newly published
+            // pack, run at most ONE fresh single-flight refresh before concluding absence/error.
+            let second_res =
+                refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false);
+            let found2 = {
+                let dir = dir_lock
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                lookup(&dir)
+            };
+            if found2.is_some() {
+                return Ok(found2);
+            }
+            match second_res {
+                Err(e) => Err(e),
+                Ok(o2) => {
+                    if let Some(pe) = o2.partial_error {
+                        Err(pe)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+        Ok(outcome) => {
+            if let Some(pe) = outcome.partial_error {
+                Err(pe)
+            } else {
+                Ok(None)
+            }
+        }
     }
-    None
 }
 
 #[allow(dead_code)]
@@ -10242,8 +10293,12 @@ fn refresh_remote_pack_dir(
     store: &dyn ObjectStore,
     prefix: &str,
 ) -> Result<usize> {
-    refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false)
-        .map(|o| o.loaded_count)
+    let outcome =
+        refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false)?;
+    if let Some(e) = outcome.partial_error {
+        return Err(e);
+    }
+    Ok(outcome.loaded_count)
 }
 
 fn refresh_remote_pack_dir_inner(
@@ -10259,6 +10314,7 @@ fn refresh_remote_pack_dir_inner(
         return Ok(RefreshRemotePackOutcome {
             loaded_count: 0,
             waited_on_existing: false,
+            partial_error: None,
         });
     }
 
@@ -10271,6 +10327,7 @@ fn refresh_remote_pack_dir_inner(
                 return Ok(RefreshRemotePackOutcome {
                     loaded_count: 0,
                     waited_on_existing: true,
+                    partial_error: None,
                 });
             }
             let wait_gen = st.generation;
@@ -10279,6 +10336,7 @@ fn refresh_remote_pack_dir_inner(
                     return Ok(RefreshRemotePackOutcome {
                         loaded_count: 0,
                         waited_on_existing: true,
+                        partial_error: None,
                     });
                 }
                 st = gate.condvar.wait(st).unwrap_or_else(|p| p.into_inner());
@@ -10286,6 +10344,7 @@ fn refresh_remote_pack_dir_inner(
             return Ok(RefreshRemotePackOutcome {
                 loaded_count: st.last_loaded,
                 waited_on_existing: true,
+                partial_error: None,
             });
         }
         st.in_flight = true;
@@ -10326,64 +10385,75 @@ fn refresh_remote_pack_dir_inner(
         return Ok(RefreshRemotePackOutcome {
             loaded_count: 0,
             waited_on_existing: false,
+            partial_error: None,
         });
     }
     to_fetch.sort_unstable_by_key(|(pid, _)| *pid);
     to_fetch.dedup_by_key(|(pid, _)| *pid);
 
-    let parsed: Vec<DecodedRemotePack> = if to_fetch.len() == 1 {
+    let (loaded_count, partial_error): (usize, Option<DbError>) = if to_fetch.len() == 1 {
         if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
             flight_guard.completed_loaded = Some(0);
             return Ok(RefreshRemotePackOutcome {
                 loaded_count: 0,
                 waited_on_existing: false,
+                partial_error: None,
             });
         }
-        let raw = store.get(&to_fetch[0].1)?;
-        vec![decode_remote_pack_tidx(&raw)?]
+        let (pid, ref key) = to_fetch[0];
+        match store.get(key).and_then(|raw| decode_remote_pack_tidx(&raw)) {
+            Ok((dec_pid, chunks, dags, solid_blocks)) => {
+                let mut g = dir_lock
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                g.insert_pack(dec_pid, chunks, dags, solid_blocks);
+                (1, None)
+            }
+            Err(e) => {
+                if let Ok(mut g) = dir_lock.write() {
+                    g.failed_packs.insert(pid, e.to_string());
+                }
+                (0, Some(e))
+            }
+        }
     } else {
         let concurrency = to_fetch.len().clamp(1, REMOTE_MERKLE_PARALLEL_CONCURRENCY);
         let next_idx = AtomicUsize::new(0);
-        let cancel = AtomicBool::new(false);
-        let slots: Vec<Mutex<Option<DecodedRemotePack>>> =
-            (0..to_fetch.len()).map(|_| Mutex::new(None)).collect();
+        let loaded_atomic = AtomicUsize::new(0);
         let first_err: Mutex<Option<DbError>> = Mutex::new(None);
 
         std::thread::scope(|scope| {
             for _ in 0..concurrency {
                 let to_fetch_ref = &to_fetch;
                 let next_ref = &next_idx;
-                let cancel_ref = &cancel;
-                let slots_ref = &slots;
+                let loaded_ref = &loaded_atomic;
                 let err_ref = &first_err;
                 scope.spawn(move || {
                     loop {
-                        if cancel_ref.load(Ordering::Acquire)
-                            || shutdown.is_some_and(|s| s.load(Ordering::Acquire))
-                        {
+                        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
                             break;
                         }
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                         if idx >= to_fetch_ref.len() {
                             break;
                         }
-                        match store
-                            .get(&to_fetch_ref[idx].1)
-                            .and_then(|raw| decode_remote_pack_tidx(&raw))
-                        {
-                            Ok(dec) => {
-                                if let Ok(mut s) = slots_ref[idx].lock() {
-                                    *s = Some(dec);
+                        let (pid, ref key) = to_fetch_ref[idx];
+                        match store.get(key).and_then(|raw| decode_remote_pack_tidx(&raw)) {
+                            Ok((dec_pid, chunks, dags, solid_blocks)) => {
+                                if let Ok(mut g) = dir_lock.write() {
+                                    g.insert_pack(dec_pid, chunks, dags, solid_blocks);
                                 }
+                                loaded_ref.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(e) => {
-                                cancel_ref.store(true, Ordering::Release);
+                                if let Ok(mut g) = dir_lock.write() {
+                                    g.failed_packs.insert(pid, e.to_string());
+                                }
                                 if let Ok(mut eg) = err_ref.lock()
                                     && eg.is_none()
                                 {
                                     *eg = Some(e);
                                 }
-                                break;
                             }
                         }
                     }
@@ -10391,47 +10461,17 @@ fn refresh_remote_pack_dir_inner(
             }
         });
 
-        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-            flight_guard.completed_loaded = Some(0);
-            return Ok(RefreshRemotePackOutcome {
-                loaded_count: 0,
-                waited_on_existing: false,
-            });
-        }
-        if let Some(e) = first_err.into_inner().ok().flatten() {
-            return Err(e);
-        }
-        let mut out = Vec::with_capacity(to_fetch.len());
-        for s in slots {
-            if let Some(dec) = s.into_inner().ok().flatten() {
-                out.push(dec);
-            }
-        }
-        out
+        let loaded = loaded_atomic.load(Ordering::Relaxed);
+        let err = first_err.into_inner().ok().flatten();
+        (loaded, err)
     };
 
-    if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-        flight_guard.completed_loaded = Some(0);
-        return Ok(RefreshRemotePackOutcome {
-            loaded_count: 0,
-            waited_on_existing: false,
-        });
-    }
-
-    let loaded_count = parsed.len();
-    {
-        let mut g = dir_lock
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        for (pid, chunks, dags, solid_blocks) in parsed {
-            g.insert_pack(pid, chunks, dags, solid_blocks);
-        }
-    }
     flight_guard.completed_loaded = Some(loaded_count);
     drop(flight_guard);
     Ok(RefreshRemotePackOutcome {
         loaded_count,
         waited_on_existing: false,
+        partial_error,
     })
 }
 
@@ -13360,5 +13400,209 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct FaultableObjectStore {
+        inner: crate::storage::object_store::InMemoryObjectStore,
+        fail_get_once_suffix: Mutex<Option<String>>,
+        fail_put_once_suffix: Mutex<Option<String>>,
+        fail_put_remaining: AtomicUsize,
+        fail_list_remaining: AtomicUsize,
+        fail_list_prefix: Mutex<Option<String>>,
+        put_keys: Mutex<Vec<String>>,
+    }
+
+    impl FaultableObjectStore {
+        fn new() -> Self {
+            Self {
+                inner: crate::storage::object_store::InMemoryObjectStore::new(),
+                fail_get_once_suffix: Mutex::new(None),
+                fail_put_once_suffix: Mutex::new(None),
+                fail_put_remaining: AtomicUsize::new(0),
+                fail_list_remaining: AtomicUsize::new(0),
+                fail_list_prefix: Mutex::new(None),
+                put_keys: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ObjectStore for FaultableObjectStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            let should_fail = {
+                let g = self.fail_put_once_suffix.lock().unwrap();
+                g.as_deref().is_some_and(|suf| key.ends_with(suf))
+            };
+            if should_fail
+                && self
+                    .fail_put_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        v.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return Err(DbError::Storage(format!(
+                    "injected PUT failure for {key}"
+                )));
+            }
+            self.put_keys.lock().unwrap().push(key.to_string());
+            self.inner.put(key, data)
+        }
+
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            let should_fail = {
+                let g = self.fail_put_once_suffix.lock().unwrap();
+                g.as_deref().is_some_and(|suf| key.ends_with(suf))
+            };
+            if should_fail
+                && self
+                    .fail_put_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        v.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                return Err(DbError::Storage(format!(
+                    "injected conditional PUT failure for {key}"
+                )));
+            }
+            self.put_keys.lock().unwrap().push(key.to_string());
+            self.inner.put_if_none_match(key, data)
+        }
+
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            let fail = {
+                let mut g = self.fail_get_once_suffix.lock().unwrap();
+                if g.as_deref().is_some_and(|suf| key.ends_with(suf)) {
+                    *g = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail {
+                return Err(DbError::Storage(format!(
+                    "injected timeout reading {key}"
+                )));
+            }
+            self.inner.get(key)
+        }
+
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            let match_pref = {
+                let g = self.fail_list_prefix.lock().unwrap();
+                g.as_deref().is_some_and(|p| prefix.contains(p))
+            };
+            if match_pref
+                && self
+                    .fail_list_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        v.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return Err(DbError::Storage(format!(
+                    "injected LIST timeout for {prefix}"
+                )));
+            }
+            self.inner.list(prefix)
+        }
+    }
+
+    #[test]
+    fn test_remote_pack_refresh_corrupt_or_timeout_tidx_preserves_other_packs_and_surfaces_error() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_tidx_partial_refresh_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let writer_dir = base.join("writer");
+        let reader1_dir = base.join("reader1");
+        let reader2_dir = base.join("reader2");
+        let _ = fs::remove_dir_all(&base);
+
+        let fault_store = Arc::new(FaultableObjectStore::new());
+        let obj_store: Arc<dyn ObjectStore> = fault_store.clone();
+        let prefix = "tidx_partial/s0";
+
+        let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&obj_store), prefix);
+        let mut blobs = Vec::new();
+        for i in 1..=5u32 {
+            let data = format!("remote_pack_{i}_payload_content_0000{i}").into_bytes();
+            let h = writer.intern_blob(&data).unwrap();
+            assert_eq!(writer.publish_remote_packs().unwrap(), 1);
+            blobs.push((h, data));
+        }
+        drop(writer);
+
+        let pack3_tidx_key = remote_pack_tidx_key(prefix, 3);
+        let orig_pack3_tidx = fault_store.inner.get(&pack3_tidx_key).unwrap();
+        let mut bad_tidx = orig_pack3_tidx.clone();
+        let last_idx = bad_tidx.len() - 1;
+        bad_tidx[last_idx] ^= 0xFF;
+        fault_store.inner.put(&pack3_tidx_key, &bad_tidx).unwrap();
+
+        let mut reader1 = MerkleDagStore::open(&reader1_dir).unwrap();
+        reader1.attach_remote_store(Arc::clone(&obj_store), prefix);
+        assert_eq!(
+            reader1
+                .read_blob(blobs[4].0)
+                .expect("pack 5 chunk must remain readable when pack 3 .tidx is corrupt"),
+            blobs[4].1
+        );
+        let p3_err = reader1
+            .read_blob(blobs[2].0)
+            .expect_err("pack 3 chunk must return error while its .tidx is corrupt");
+        assert!(
+            !matches!(p3_err, DbError::NotFound(_)),
+            "corrupt .tidx must surface refresh/corruption error rather than NotFound, got {p3_err:?}"
+        );
+
+        fault_store
+            .inner
+            .put(&pack3_tidx_key, &orig_pack3_tidx)
+            .unwrap();
+        assert_eq!(reader1.read_blob(blobs[2].0).unwrap(), blobs[2].1);
+
+        *fault_store.fail_get_once_suffix.lock().unwrap() = Some("pack_00000003.tidx".into());
+        let mut reader2 = MerkleDagStore::open(&reader2_dir).unwrap();
+        reader2.attach_remote_store(Arc::clone(&obj_store), prefix);
+        let p3_timeout_err = reader2
+            .read_blob(blobs[2].0)
+            .expect_err("pack 3 read during its .tidx timeout must fail");
+        assert!(
+            matches!(p3_timeout_err, DbError::Storage(_)),
+            "timed-out .tidx must return Storage error rather than NotFound, got {p3_timeout_err:?}"
+        );
+        let loaded_ids: HashSet<u32> = reader2
+            .remote_packs
+            .read()
+            .unwrap()
+            .loaded_pack_ids
+            .clone();
+        for intact_pid in [1u32, 2, 4, 5] {
+            assert!(
+                loaded_ids.contains(&intact_pid),
+                "intact pack {intact_pid} must stay inserted after pack 3 timed out; loaded={loaded_ids:?}"
+            );
+        }
+        assert_eq!(reader2.read_blob(blobs[4].0).unwrap(), blobs[4].1);
+        assert_eq!(reader2.read_blob(blobs[2].0).unwrap(), blobs[2].1);
+
+        drop(reader1);
+        drop(reader2);
+        let _ = fs::remove_dir_all(&base);
     }
 }
