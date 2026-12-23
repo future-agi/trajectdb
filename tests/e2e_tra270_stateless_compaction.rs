@@ -333,3 +333,155 @@ fn compactor_and_gc_honour_the_stateless_prefix_variable() {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+#[test]
+fn stateless_compaction_size_tiered_bounds_rewrite_bytes_per_cycle() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use trajectdb::model::ids::Rng64;
+
+    struct CountingStore {
+        inner: InMemoryObjectStore,
+        get_bytes: AtomicU64,
+        put_bytes: AtomicU64,
+    }
+    impl CountingStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryObjectStore::default(),
+                get_bytes: AtomicU64::new(0),
+                put_bytes: AtomicU64::new(0),
+            }
+        }
+        fn reset_counts(&self) -> (u64, u64) {
+            (
+                self.get_bytes.swap(0, Ordering::SeqCst),
+                self.put_bytes.swap(0, Ordering::SeqCst),
+            )
+        }
+    }
+    impl ObjectStore for CountingStore {
+        fn put(&self, key: &str, data: &[u8]) -> trajectdb::Result<()> {
+            self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::Result<bool> {
+            self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+            let v = self.inner.get(key)?;
+            self.get_bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
+            Ok(v)
+        }
+        fn head_size(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
+            let v = self.inner.get_range(key, start, end_inclusive)?;
+            self.get_bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
+            Ok(v)
+        }
+        fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> trajectdb::Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_stateless_tiered_compact_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let counting = Arc::new(CountingStore::new());
+    let store: Arc<dyn ObjectStore> = counting.clone();
+    let cfg = StatelessS3Config::new("tiered-lake", dir.join("cache"))
+        .with_manifest_poll_ttl_ms(0)
+        .with_snapshot_every(64);
+    let db = TrajectDb::open(
+        DbConfig::new(dir.join("data")).with_stateless_s3(store, cfg),
+    )
+    .unwrap();
+    let eng = db.stateless_s3().unwrap();
+
+    // Generate incompressible base64-like payloads (~32 KiB per span) via db.ingest_spans
+    // so each cycle's compacted segment exceeds the 16 MiB sealed target size.
+    let mut rng = Rng64::from_seed(0x57A7_E1E5_0001);
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut make_heavy_span = |idx: u64| -> Span {
+        let mut s = String::with_capacity(32_768);
+        for _ in 0..3_276 {
+            let mut v = rng.next_u64();
+            for _ in 0..10 {
+                s.push(ALPHABET[(v & 63) as usize] as char);
+                v >>= 6;
+            }
+        }
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            start_ns: idx + 1,
+            end_ns: idx + 2,
+            name: format!("heavy-{idx}"),
+            output_text: s,
+            ..Default::default()
+        }
+    };
+
+    let mut cycle_stats = Vec::new();
+    let mut next_idx = 0u64;
+    let batches_per_cycle = 16usize;
+    let spans_per_batch = 32usize; // 512 spans ~= 18+ MiB per cycle (< 32 MiB pass budget)
+    for _cycle in 0..3usize {
+        for _ in 0..batches_per_cycle {
+            let batch: Vec<Span> = (0..spans_per_batch)
+                .map(|_| {
+                    let sp = make_heavy_span(next_idx);
+                    next_idx += 1;
+                    sp
+                })
+                .collect();
+            db.ingest_spans(batch).unwrap();
+        }
+        let _ = counting.reset_counts();
+        db.compact_stateless_if_needed(8).unwrap();
+        let (get_b, put_b) = counting.reset_counts();
+        cycle_stats.push((get_b, put_b, eng.list_active_segments().unwrap().len()));
+    }
+
+    let (get1, put1, segs1) = cycle_stats[0];
+    let (get3, put3, segs3) = cycle_stats[2];
+
+    // Positive control: cycle 1 actually compacted the 16 micro-segments into 1 sealed segment.
+    assert!(
+        put1 > 16 * 1024 * 1024 && get1 > 16 * 1024 * 1024,
+        "cycle 1 must compact a >16 MiB segment: {cycle_stats:?}"
+    );
+    assert!(segs1 <= 2, "cycle 1 should compact into at most 2 segments: {cycle_stats:?}");
+    assert_eq!(
+        eng.read_all_spans(None, None).unwrap().len() as u64,
+        next_idx,
+        "all ingested spans must remain readable after tiered compaction"
+    );
+
+    // Cycle 3 must NOT re-read and re-write Cycles 1 & 2 (would be ~3x cycle 1!).
+    assert!(
+        put3 < put1.saturating_mul(2),
+        "cycle 3 compaction rewrote prior sealed segments (put1={put1}, put3={put3}, stats={cycle_stats:?})"
+    );
+    assert!(
+        get3 < get1.saturating_mul(2),
+        "cycle 3 compaction re-read prior sealed segments (get1={get1}, get3={get3}, stats={cycle_stats:?})"
+    );
+    assert!(
+        (3..=6).contains(&segs3),
+        "sealed segments must remain bounded across cycles: {cycle_stats:?}"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

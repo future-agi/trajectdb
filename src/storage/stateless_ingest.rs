@@ -68,8 +68,98 @@ const MAX_REMOTE_HANDLE_CACHE_ENTRIES: usize = 1_024;
 const COALESCE_FULL_SEGMENT_THRESHOLD_BYTES: u64 = 512 * 1024;
 /// Upper bound on unique trace capacity sized into inline manifest TraceId Bloom filters (~2 KiB max).
 const MAX_INLINE_TRACE_BLOOM_ITEMS: usize = 1_600;
-/// Maximum input segments merged in a single `compact_segments()` call to bound peak RAM.
+/// Maximum input segments merged in a single `compact_segments()` pass.
 const MAX_COMPACT_INPUT_SEGMENTS: usize = 256;
+/// Compressed `.tseg` size (`16 MiB`) at or above which a compacted stateless segment is treated
+/// as sealed and left untouched by subsequent compaction cycles.
+const COMPACT_TARGET_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+/// Row count (`65,536`) at or above which a compacted stateless segment is treated as sealed and
+/// left untouched by subsequent compaction cycles.
+const COMPACT_TARGET_SEGMENT_ROWS: u64 = 65_536;
+/// Per-pass compressed input byte budget (`32 MiB`) for stateless compaction.
+const COMPACT_MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+/// Per-pass input row budget (`131,072`) for stateless compaction.
+const COMPACT_MAX_INPUT_ROWS: u64 = 131_072;
+/// Size-tier ratio threshold used to avoid repeatedly rewriting a much larger unsealed segment
+/// into newly arrived smaller micro-segments when a smaller contiguous run can be merged first.
+const COMPACT_SIZE_TIER_RATIO: u64 = 4;
+
+#[inline]
+fn is_stateless_segment_sealed(seg: &StatelessManifestSegment) -> bool {
+    seg.file_size_bytes >= COMPACT_TARGET_SEGMENT_BYTES
+        || seg.row_count >= COMPACT_TARGET_SEGMENT_ROWS
+}
+
+/// Select the next contiguous slice `start..end` of unsealed segments to compact while preserving
+/// manifest LWW ordering and bounding decoded input bytes and rows per pass.
+fn select_stateless_compaction_run(
+    segments: &[StatelessManifestSegment],
+    threshold: usize,
+) -> Option<std::ops::Range<usize>> {
+    let min_segs = threshold.max(2);
+    if segments.len() < min_segs {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < segments.len() {
+        if is_stateless_segment_sealed(&segments[i]) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < segments.len() && !is_stateless_segment_sealed(&segments[i]) {
+            i += 1;
+        }
+        let run_end = i;
+        if run_end - run_start < 2 {
+            continue;
+        }
+
+        // Skip leading segments that are much larger than the trailing run so smaller
+        // micro-segments are coalesced into the same size tier before merging upward.
+        let mut start = run_start;
+        while start + 2 < run_end {
+            let cur = &segments[start];
+            let next = &segments[start + 1];
+            let cur_rows = cur.row_count.max(1);
+            let next_rows = next.row_count.max(1);
+            let cur_bytes = cur.file_size_bytes.max(1);
+            let next_bytes = next.file_size_bytes.max(1);
+            let is_substantial = cur_rows >= COMPACT_TARGET_SEGMENT_ROWS / 4
+                || cur_bytes >= COMPACT_TARGET_SEGMENT_BYTES / 4;
+            if is_substantial
+                && (cur_rows >= next_rows.saturating_mul(COMPACT_SIZE_TIER_RATIO)
+                    || cur_bytes >= next_bytes.saturating_mul(COMPACT_SIZE_TIER_RATIO))
+            {
+                start += 1;
+            } else {
+                break;
+            }
+        }
+
+        let max_end = run_end.min(start + MAX_COMPACT_INPUT_SEGMENTS);
+        let mut end = start;
+        let mut acc_bytes = 0u64;
+        let mut acc_rows = 0u64;
+        while end < max_end {
+            let seg = &segments[end];
+            let next_bytes = acc_bytes.saturating_add(seg.file_size_bytes);
+            let next_rows = acc_rows.saturating_add(seg.row_count);
+            if end - start >= 2
+                && (next_bytes > COMPACT_MAX_INPUT_BYTES || next_rows > COMPACT_MAX_INPUT_ROWS)
+            {
+                break;
+            }
+            acc_bytes = next_bytes;
+            acc_rows = next_rows;
+            end += 1;
+        }
+        if end - start >= 2 {
+            return Some(start..end);
+        }
+    }
+    None
+}
 
 /// Write durability mode for stateless S3-direct ingest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -4322,18 +4412,22 @@ impl StatelessS3Ingestor {
         };
 
         let total_segs = resolved.manifest.segments.len();
-        if total_segs < threshold {
+        let Some(run) = select_stateless_compaction_run(&resolved.manifest.segments, threshold)
+        else {
             return Ok(None);
-        }
+        };
 
-        let take_n = total_segs.min(MAX_COMPACT_INPUT_SEGMENTS);
-        let compacting_all = take_n == total_segs;
-        let candidates = &resolved.manifest.segments[..take_n];
+        let take_n = run.len();
+        let compacting_all = run.start == 0 && run.end == total_segs;
+        let candidates = &resolved.manifest.segments[run];
         let retired_ids: Vec<u64> = candidates.iter().map(|s| s.segment_id).collect();
 
-        let mut ranked_spans: Vec<(usize, Span)> = Vec::new();
+        // Stream input segments into the LWW merger one segment at a time so superseded rows are
+        // collapsed incrementally instead of holding every decoded input segment in RAM together.
+        let mut winners: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
+        let mut key_order: Vec<SpanLwwKey> = Vec::new();
         let mut input_rows = 0usize;
-        let mut next_rank = 0usize;
+        let mut next_rank = 0u128;
         for seg_meta in candidates {
             let placeholder = remote_segment_placeholder(seg_meta.segment_id);
             let remote_seg = ColumnarSegment::open_remote_with_keyring(
@@ -4346,7 +4440,18 @@ impl StatelessS3Ingestor {
             let spans = remote_seg.read_all_spans()?;
             input_rows = input_rows.saturating_add(spans.len());
             for sp in spans {
-                ranked_spans.push((next_rank, sp));
+                let key = sp.lww_key();
+                let ver = sp.lww_version();
+                let del = sp.is_lww_deleted();
+                match winners.get_mut(&key) {
+                    Some(merger) => {
+                        merger.push(ver, del, next_rank, sp);
+                    }
+                    None => {
+                        key_order.push(key.clone());
+                        winners.insert(key, SpanLwwMerger::new(ver, del, next_rank, sp));
+                    }
+                }
                 next_rank = next_rank.saturating_add(1);
             }
         }
@@ -4354,10 +4459,30 @@ impl StatelessS3Ingestor {
         // Drop winning tombstones ONLY when compacting every active segment; retain winning
         // tombstones during partial compaction so uncompacted segments never resurrect deleted rows!
         let retain_tombstones = !compacting_all;
-        let (output_spans, tombstones_retained) = dedup_lww_spans(ranked_spans, retain_tombstones);
+        let mut output_spans = Vec::with_capacity(winners.len());
+        let mut tombstones_retained = 0usize;
+        let mut tombstones_dropped = 0usize;
+        for key in key_order {
+            if let Some(merger) = winners.remove(&key) {
+                let (_, del, _, span) = merger.finalize();
+                if del {
+                    if retain_tombstones {
+                        tombstones_retained += 1;
+                        output_spans.push(span);
+                    } else {
+                        tombstones_dropped += 1;
+                    }
+                } else {
+                    output_spans.push(span);
+                }
+            }
+        }
         let output_rows = output_spans.len();
 
-        let required_base_version = compacting_all.then_some(resolved.manifest.version);
+        // Only require an unchanged manifest version when this pass actually dropped tombstones;
+        // otherwise concurrent append commits preserve manifest LWW rank without wasting the pass.
+        let required_base_version =
+            (compacting_all && tombstones_dropped > 0).then_some(resolved.manifest.version);
         let Some((manifest_version, new_segment)) = self.commit_replacement(
             candidates,
             &output_spans,
