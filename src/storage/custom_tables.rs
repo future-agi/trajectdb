@@ -6008,6 +6008,76 @@ impl<V: Default> FlatArenaStrMap<V> {
         }
     }
 
+    #[inline]
+    fn mem_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ArenaStrSlot<V>>())
+            .saturating_add(self.arena.capacity())
+    }
+
+    #[inline(always)]
+    fn try_get_or_insert_with_mem<F: FnOnce() -> V>(
+        &mut self,
+        bytes: &[u8],
+        hash: u64,
+        mem: &CtAtomicMemGuard,
+        init: F,
+    ) -> Result<Option<&mut V>> {
+        if (self.len + 1) * 3 >= self.slots.len() * 2 {
+            let old_slot_bytes = self
+                .slots
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ArenaStrSlot<V>>());
+            let new_cap = (self.slots.len() * 2).max(16);
+            let new_slot_bytes = new_cap.saturating_mul(std::mem::size_of::<ArenaStrSlot<V>>());
+            mem.reserve(new_slot_bytes)?;
+            self.grow();
+            mem.release(old_slot_bytes);
+        }
+        let mut idx = (hash as usize) & self.mask;
+        loop {
+            let off = self.slots[idx].off;
+            if off == u32::MAX {
+                let start = self.arena.len();
+                let Some(new_end) = start.checked_add(bytes.len()) else {
+                    return Ok(None);
+                };
+                if new_end >= u32::MAX as usize {
+                    return Ok(None);
+                }
+                if new_end > self.arena.capacity() {
+                    let old_cap = self.arena.capacity();
+                    let new_cap = new_end
+                        .next_power_of_two()
+                        .max(old_cap.saturating_mul(2))
+                        .max(4096);
+                    mem.reserve(new_cap.saturating_sub(old_cap))?;
+                    self.arena
+                        .reserve_exact(new_cap.saturating_sub(self.arena.len()));
+                }
+                self.arena.extend_from_slice(bytes);
+                let slot = &mut self.slots[idx];
+                slot.hash = hash;
+                slot.off = start as u32;
+                slot.len = bytes.len() as u32;
+                slot.val = init();
+                self.len += 1;
+                return Ok(Some(&mut self.slots[idx].val));
+            }
+            if self.slots[idx].hash == hash && self.slots[idx].len as usize == bytes.len() {
+                if bytes.is_empty() {
+                    return Ok(Some(&mut self.slots[idx].val));
+                }
+                let s = off as usize;
+                if &self.arena[s..s + bytes.len()] == bytes {
+                    return Ok(Some(&mut self.slots[idx].val));
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
     #[inline(always)]
     fn get_or_insert_with<F: FnOnce() -> V>(
         &mut self,
@@ -7059,6 +7129,161 @@ impl FlatMultiIntStrCountMap {
         }
     }
 
+    #[inline]
+    fn mem_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<FlatMultiIntStrSlot>())
+            .saturating_add(self.arena.capacity())
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_add_key_with_mem(
+        &mut self,
+        ints: [i64; 3],
+        s0: &[u8],
+        s1: &[u8],
+        nulls: u8,
+        hash: u64,
+        delta: u64,
+        mem: &CtAtomicMemGuard,
+    ) -> Result<bool> {
+        if delta == 0 {
+            return Ok(true);
+        }
+        if (self.len + 1) * 3 >= self.slots.len() * 2 {
+            let old_slot_bytes = self
+                .slots
+                .capacity()
+                .saturating_mul(std::mem::size_of::<FlatMultiIntStrSlot>());
+            let new_cap = (self.slots.len() * 2).max(16);
+            let new_slot_bytes =
+                new_cap.saturating_mul(std::mem::size_of::<FlatMultiIntStrSlot>());
+            mem.reserve(new_slot_bytes)?;
+            self.grow();
+            mem.release(old_slot_bytes);
+        }
+        let stored_hash = hash | 1;
+        let has_s0 = self.n_strs >= 1 && (nulls & (1 << 3)) == 0;
+        let has_s1 = self.n_strs >= 2 && (nulls & (1 << 4)) == 0;
+        let mut idx = (stored_hash as usize) & self.mask;
+        loop {
+            let sh = self.slots[idx].hash;
+            if sh == 0 {
+                let add0 = if has_s0 { s0.len() } else { 0 };
+                let add1 = if has_s1 { s1.len() } else { 0 };
+                let Some(end1) = self
+                    .arena
+                    .len()
+                    .checked_add(add0)
+                    .and_then(|x| x.checked_add(add1))
+                else {
+                    return Ok(false);
+                };
+                if end1 >= u32::MAX as usize {
+                    return Ok(false);
+                }
+                if end1 > self.arena.capacity() {
+                    let old_cap = self.arena.capacity();
+                    let new_cap = end1
+                        .next_power_of_two()
+                        .max(old_cap.saturating_mul(2))
+                        .max(4096);
+                    mem.reserve(new_cap.saturating_sub(old_cap))?;
+                    self.arena
+                        .reserve_exact(new_cap.saturating_sub(self.arena.len()));
+                }
+                let s0_off = if add0 > 0 {
+                    let o = self.arena.len() as u32;
+                    self.arena.extend_from_slice(s0);
+                    o
+                } else {
+                    0
+                };
+                let s1_off = if add1 > 0 {
+                    let o = self.arena.len() as u32;
+                    self.arena.extend_from_slice(s1);
+                    o
+                } else {
+                    0
+                };
+                self.slots[idx] = FlatMultiIntStrSlot {
+                    hash: stored_hash,
+                    ints,
+                    s0_off,
+                    s0_len: add0 as u32,
+                    s1_off,
+                    s1_len: add1 as u32,
+                    count: delta,
+                    nulls,
+                };
+                self.len += 1;
+                return Ok(true);
+            }
+            if sh == stored_hash
+                && self.slots[idx].nulls == nulls
+                && self.slots[idx].ints == ints
+            {
+                let slot = &self.slots[idx];
+                let s0_eq = !has_s0
+                    || (slot.s0_len as usize == s0.len()
+                        && (s0.is_empty()
+                            || &self.arena[slot.s0_off as usize..slot.s0_off as usize + s0.len()]
+                                == s0));
+                if s0_eq {
+                    let s1_eq = !has_s1
+                        || (slot.s1_len as usize == s1.len()
+                            && (s1.is_empty()
+                                || &self.arena
+                                    [slot.s1_off as usize..slot.s1_off as usize + s1.len()]
+                                    == s1));
+                    if s1_eq {
+                        self.slots[idx].count += delta;
+                        return Ok(true);
+                    }
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    fn try_merge_from_with_mem(
+        &mut self,
+        other: Self,
+        mem: &CtAtomicMemGuard,
+    ) -> Result<bool> {
+        if self.n_ints != other.n_ints || self.n_strs != other.n_strs {
+            return Ok(false);
+        }
+        let other_bytes = other.mem_bytes();
+        let mut ok = true;
+        let mut err: Option<DbError> = None;
+        for s in &other.slots {
+            if s.hash != 0 {
+                let b0 = other.s0_slice(s).unwrap_or(&[]);
+                let b1 = other.s1_slice(s).unwrap_or(&[]);
+                match self.try_add_key_with_mem(s.ints, b0, b1, s.nulls, s.hash, s.count, mem) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ok = false;
+                        break;
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        drop(other);
+        mem.release(other_bytes);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(ok)
+    }
+
     /// Add `delta` to key `(ints, s0, s1, nulls)`. Returns `false` ONLY if appending new string
     /// bytes would overflow the 4 GiB per-partition `u32` arena offset guard.
     #[inline(always)]
@@ -7217,6 +7442,7 @@ impl FlatMultiIntStrCountMap {
         true
     }
 
+    #[cfg(test)]
     fn try_merge_from(&mut self, other: Self) -> bool {
         self.try_merge_from_ref(&other)
     }
@@ -30318,9 +30544,19 @@ impl CustomTableStore {
         {
             let per_seg = (total_workers / seg_workers).max(1);
             let segs_ref = active_segs.as_slice();
+            let seg_out_mem = CtAtomicMemGuard::current();
+            let seg_out_mem_ref = &seg_out_mem;
             let results = run_scoped_map(seg_workers, segs_ref.len(), |i| {
+                seg_out_mem_ref.check()?;
                 ct_query_check()?;
-                eval_seg_time_bucket(segs_ref[i], Some(per_seg), false, None)
+                let out = eval_seg_time_bucket(segs_ref[i], Some(per_seg), false, None)?;
+                if let Some((SegmentAggOut::Mergeable(ref seg_groups), _)) = out {
+                    let est = seg_groups.len().saturating_mul(
+                        group_keys.len().saturating_mul(48).saturating_add(keys_acc_base).saturating_add(32),
+                    );
+                    seg_out_mem_ref.reserve(est)?;
+                }
+                Ok::<_, DbError>(out)
             });
             for res in results {
                 let Some((SegmentAggOut::Mergeable(seg_groups), sk)) = res? else {
@@ -88329,11 +88565,16 @@ fn execute_segment_vectorized_agg(
             if bound_aggs.len() == 1 && matches!(bound_aggs[0], BoundAggOp::CountStar) {
                 type StrCountPartial = (Vec<FlatArenaStrMap<u64>>, u64);
                 let ov_ref = &arena_overflow;
+                let str1_mem = CtAtomicMemGuard::current();
+                let str1_mem_ref = &str1_mem;
                 let partials: Vec<StrCountPartial> = if workers >= 2 {
                     run_ct_workers(workers, |_| {
                         let mut maps: Vec<FlatArenaStrMap<u64>> = (0..p_parts)
                             .map(|_| FlatArenaStrMap::with_capacity(64, 4096))
                             .collect();
+                        let init_bytes: usize =
+                            maps.iter().map(FlatArenaStrMap::mem_bytes).sum();
+                        str1_mem_ref.reserve(init_bytes)?;
                         let mut null_cnt = 0u64;
                         let mut mask_buf = Vec::new();
                         let mut sel_buf = Vec::new();
@@ -88341,7 +88582,7 @@ fn execute_segment_vectorized_agg(
                             .map(|_| CtTileStrCursor::new_empty())
                             .collect();
                         loop {
-                            if ov_ref.load(AtomicOrdering::Relaxed) {
+                            if ov_ref.load(AtomicOrdering::Relaxed) || str1_mem_ref.is_failed() {
                                 break;
                             }
                             let t = next_tile.fetch_add(1, AtomicOrdering::Relaxed);
@@ -88360,7 +88601,9 @@ fn execute_segment_vectorized_agg(
                                 &mut sel_buf,
                                 &mut str_cursors,
                                 |row, curs| {
-                                    if ov_ref.load(AtomicOrdering::Relaxed) {
+                                    if ov_ref.load(AtomicOrdering::Relaxed)
+                                        || str1_mem_ref.is_failed()
+                                    {
                                         return Ok(());
                                     }
                                     match curs[gv].bytes_at(row)? {
@@ -88368,9 +88611,12 @@ fn execute_segment_vectorized_agg(
                                         Some(b) => {
                                             let h = ct_hash_bytes(b);
                                             let p = ((h >> 56) as usize) & p_mask;
-                                            if let Some(cnt) =
-                                                maps[p].get_or_insert_with(b, h, || 0u64)
-                                            {
+                                            if let Some(cnt) = maps[p].try_get_or_insert_with_mem(
+                                                b,
+                                                h,
+                                                str1_mem_ref,
+                                                || 0u64,
+                                            )? {
                                                 *cnt += 1;
                                             } else {
                                                 ov_ref.store(true, AtomicOrdering::Relaxed);
@@ -88381,11 +88627,13 @@ fn execute_segment_vectorized_agg(
                                 },
                             )?;
                         }
+                        str1_mem_ref.check()?;
                         Ok((maps, null_cnt))
                     })?
                 } else {
                     let mut maps: Vec<FlatArenaStrMap<u64>> =
                         vec![FlatArenaStrMap::with_capacity(64, 4096)];
+                    str1_mem_ref.reserve(maps[0].mem_bytes())?;
                     let mut null_cnt = 0u64;
                     let mut mask_buf = Vec::new();
                     let mut sel_buf = Vec::new();
@@ -88415,9 +88663,12 @@ fn execute_segment_vectorized_agg(
                                     None => null_cnt += 1,
                                     Some(b) => {
                                         let h = ct_hash_bytes(b);
-                                        if let Some(cnt) =
-                                            maps[0].get_or_insert_with(b, h, || 0u64)
-                                        {
+                                        if let Some(cnt) = maps[0].try_get_or_insert_with_mem(
+                                            b,
+                                            h,
+                                            str1_mem_ref,
+                                            || 0u64,
+                                        )? {
                                             *cnt += 1;
                                         } else {
                                             ov_ref.store(true, AtomicOrdering::Relaxed);
@@ -88441,6 +88692,8 @@ fn execute_segment_vectorized_agg(
                         for (p, m) in maps.into_iter().enumerate() {
                             if !m.is_empty() {
                                 by_part[p].push(m);
+                            } else {
+                                str1_mem_ref.release(m.mem_bytes());
                             }
                         }
                     }
@@ -88457,13 +88710,34 @@ fn execute_segment_vectorized_agg(
                                 return FlatArenaStrMap::with_capacity(16, 0);
                             };
                             for m in it {
+                                if str1_mem_ref.is_failed() {
+                                    return base;
+                                }
+                                let m_bytes = m.mem_bytes();
+                                let mut stop = false;
                                 for (b, h, &c) in m.iter() {
-                                    if let Some(dst) = base.get_or_insert_with(b, h, || 0u64) {
-                                        *dst += c;
-                                    } else {
-                                        merge_ov_ref.store(true, AtomicOrdering::Relaxed);
-                                        return base;
+                                    match base.try_get_or_insert_with_mem(
+                                        b,
+                                        h,
+                                        str1_mem_ref,
+                                        || 0u64,
+                                    ) {
+                                        Ok(Some(dst)) => *dst += c,
+                                        Ok(None) => {
+                                            merge_ov_ref.store(true, AtomicOrdering::Relaxed);
+                                            stop = true;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            stop = true;
+                                            break;
+                                        }
                                     }
+                                }
+                                drop(m);
+                                str1_mem_ref.release(m_bytes);
+                                if stop {
+                                    return base;
                                 }
                             }
                             base
@@ -88477,6 +88751,7 @@ fn execute_segment_vectorized_agg(
                             })
                             .collect()
                     };
+                    str1_mem.check()?;
 
                     if !merge_ov.load(AtomicOrdering::Relaxed) {
                         let topk_spec = top_k.filter(|tk| {
@@ -88597,6 +88872,9 @@ fn execute_segment_vectorized_agg(
                         let total_groups: usize =
                             merged_maps.iter().map(|m| m.len).sum::<usize>()
                                 + usize::from(merged_null > 0);
+                        let total_arena: usize =
+                            merged_maps.iter().map(|m| m.arena.len()).sum();
+                        str1_mem.reserve(total_groups.saturating_mul(80).saturating_add(total_arena))?;
                         if finalize_direct {
                             let mut rows = Vec::with_capacity(total_groups);
                             for m in &merged_maps {
@@ -88644,6 +88922,12 @@ fn execute_segment_vectorized_agg(
                 let make_ref = &make_tile_accs;
                 let baggs_ref = &bound_aggs;
                 let ov_ref = &arena_overflow;
+                let str1b_mem = CtAtomicMemGuard::current();
+                let str1b_mem_ref = &str1b_mem;
+                let acc_entry_bytes = bound_aggs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<TileAcc>())
+                    .saturating_add(24);
                 type StrPartBucket = (FlatArenaStrMap<usize>, Vec<Vec<TileAcc>>);
                 type StrGenPartial = (Vec<StrPartBucket>, Option<Vec<TileAcc>>);
                 let partials: Vec<StrGenPartial> = if workers >= 2 {
@@ -88651,6 +88935,9 @@ fn execute_segment_vectorized_agg(
                         let mut parts: Vec<StrPartBucket> = (0..p_parts)
                             .map(|_| (FlatArenaStrMap::with_capacity(64, 4096), Vec::new()))
                             .collect();
+                        let init_bytes: usize =
+                            parts.iter().map(|(m, _)| m.mem_bytes()).sum();
+                        str1b_mem_ref.reserve(init_bytes)?;
                         let mut null_acc: Option<Vec<TileAcc>> = None;
                         let mut mask_buf = Vec::new();
                         let mut sel_buf = Vec::new();
@@ -88658,7 +88945,7 @@ fn execute_segment_vectorized_agg(
                             .map(|_| CtTileStrCursor::new_empty())
                             .collect();
                         loop {
-                            if ov_ref.load(AtomicOrdering::Relaxed) {
+                            if ov_ref.load(AtomicOrdering::Relaxed) || str1b_mem_ref.is_failed() {
                                 break;
                             }
                             let t = next_tile.fetch_add(1, AtomicOrdering::Relaxed);
@@ -88677,7 +88964,9 @@ fn execute_segment_vectorized_agg(
                                 &mut sel_buf,
                                 &mut str_cursors,
                                 |row, curs| {
-                                    if ov_ref.load(AtomicOrdering::Relaxed) {
+                                    if ov_ref.load(AtomicOrdering::Relaxed)
+                                        || str1b_mem_ref.is_failed()
+                                    {
                                         return Ok(());
                                     }
                                     match curs[gv].bytes_at(row)? {
@@ -88692,14 +88981,19 @@ fn execute_segment_vectorized_agg(
                                             let p = ((h >> 56) as usize) & p_mask;
                                             let (ref mut map, ref mut acc_vec) = parts[p];
                                             let next_id = acc_vec.len();
-                                            let Some(slot_id) =
-                                                map.get_or_insert_with(b, h, || next_id)
+                                            let Some(slot_id) = map.try_get_or_insert_with_mem(
+                                                b,
+                                                h,
+                                                str1b_mem_ref,
+                                                || next_id,
+                                            )?
                                             else {
                                                 ov_ref.store(true, AtomicOrdering::Relaxed);
                                                 return Ok(());
                                             };
                                             let sid = *slot_id;
                                             if sid == acc_vec.len() {
+                                                str1b_mem_ref.reserve(acc_entry_bytes)?;
                                                 acc_vec.push(make_ref());
                                             }
                                             let accs = &mut acc_vec[sid];
@@ -88712,11 +89006,13 @@ fn execute_segment_vectorized_agg(
                                 },
                             )?;
                         }
+                        str1b_mem_ref.check()?;
                         Ok((parts, null_acc))
                     })?
                 } else {
                     let mut parts: Vec<StrPartBucket> =
                         vec![(FlatArenaStrMap::with_capacity(64, 4096), Vec::new())];
+                    str1b_mem_ref.reserve(parts[0].0.mem_bytes())?;
                     let mut null_acc: Option<Vec<TileAcc>> = None;
                     let mut mask_buf = Vec::new();
                     let mut sel_buf = Vec::new();
@@ -88753,14 +89049,19 @@ fn execute_segment_vectorized_agg(
                                         let h = ct_hash_bytes(b);
                                         let (ref mut map, ref mut acc_vec) = parts[0];
                                         let next_id = acc_vec.len();
-                                        let Some(slot_id) =
-                                            map.get_or_insert_with(b, h, || next_id)
+                                        let Some(slot_id) = map.try_get_or_insert_with_mem(
+                                            b,
+                                            h,
+                                            str1b_mem_ref,
+                                            || next_id,
+                                        )?
                                         else {
                                             ov_ref.store(true, AtomicOrdering::Relaxed);
                                             return Ok(());
                                         };
                                         let sid = *slot_id;
                                         if sid == acc_vec.len() {
+                                            str1b_mem_ref.reserve(acc_entry_bytes)?;
                                             acc_vec.push(make_tile_accs());
                                         }
                                         let accs = &mut acc_vec[sid];
@@ -88785,6 +89086,8 @@ fn execute_segment_vectorized_agg(
                         for (p, pb) in parts.into_iter().enumerate() {
                             if !pb.0.is_empty() {
                                 by_part[p].push(pb);
+                            } else {
+                                str1b_mem_ref.release(pb.0.mem_bytes());
                             }
                         }
                         if let Some(na) = nopt {
@@ -88810,23 +89113,50 @@ fn execute_segment_vectorized_agg(
                                 return (FlatArenaStrMap::with_capacity(16, 0), Vec::new());
                             };
                             for (m, mut acc_vec) in it {
+                                if str1b_mem_ref.is_failed() {
+                                    return (base_map, base_accs);
+                                }
+                                let m_bytes = m
+                                    .mem_bytes()
+                                    .saturating_add(acc_vec.len().saturating_mul(acc_entry_bytes));
+                                let mut stop = false;
                                 for (b, h, &sid) in m.iter() {
                                     let src_accs = std::mem::take(&mut acc_vec[sid]);
                                     let next_id = base_accs.len();
-                                    let Some(dst_id) =
-                                        base_map.get_or_insert_with(b, h, || next_id)
-                                    else {
-                                        merge_ov_ref.store(true, AtomicOrdering::Relaxed);
-                                        return (base_map, base_accs);
+                                    let dst_id = match base_map.try_get_or_insert_with_mem(
+                                        b,
+                                        h,
+                                        str1b_mem_ref,
+                                        || next_id,
+                                    ) {
+                                        Ok(Some(id)) => id,
+                                        Ok(None) => {
+                                            merge_ov_ref.store(true, AtomicOrdering::Relaxed);
+                                            stop = true;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            stop = true;
+                                            break;
+                                        }
                                     };
                                     let did = *dst_id;
                                     if did == base_accs.len() {
+                                        if !str1b_mem_ref.reserve_ok(acc_entry_bytes) {
+                                            stop = true;
+                                            break;
+                                        }
                                         base_accs.push(src_accs);
                                     } else {
                                         for (d, s) in base_accs[did].iter_mut().zip(src_accs) {
                                             d.merge(s);
                                         }
                                     }
+                                }
+                                drop((m, acc_vec));
+                                str1b_mem_ref.release(m_bytes);
+                                if stop {
+                                    return (base_map, base_accs);
                                 }
                             }
                             (base_map, base_accs)
@@ -88840,11 +89170,19 @@ fn execute_segment_vectorized_agg(
                             })
                             .collect()
                     };
+                    str1b_mem.check()?;
 
                     if !merge_ov.load(AtomicOrdering::Relaxed) {
                         let total_groups: usize =
                             merged_parts.iter().map(|(m, _)| m.len).sum::<usize>()
                                 + usize::from(merged_null.is_some());
+                        let total_arena: usize =
+                            merged_parts.iter().map(|(m, _)| m.arena.len()).sum();
+                        str1b_mem.reserve(
+                            total_groups
+                                .saturating_mul(acc_entry_bytes.saturating_add(80))
+                                .saturating_add(total_arena),
+                        )?;
                         if finalize_direct {
                             let mut rows = Vec::with_capacity(total_groups);
                             for (m, acc_vec) in &merged_parts {
@@ -92651,6 +92989,7 @@ fn eval_multi_int_str_row_into_map<'a>(
     s0_buf: &mut Vec<u8>,
     maps: &mut [FlatMultiIntStrCountMap],
     p_mask: usize,
+    mem: &CtAtomicMemGuard,
 ) -> Result<bool> {
     let n_ints = int_idxs.len() as u8;
     let n_strs = str_idxs.len() as u8;
@@ -92688,7 +93027,7 @@ fn eval_multi_int_str_row_into_map<'a>(
         };
         let h = FlatMultiIntStrCountMap::hash_key(ints, n_ints, s0, &[], 1, nulls);
         let p = ((h >> 56) as usize) & p_mask;
-        return Ok(maps[p].try_add_key(ints, s0, &[], nulls, h, 1));
+        return maps[p].try_add_key_with_mem(ints, s0, &[], nulls, h, 1, mem);
     }
     // 2 string keys (e.g. Q39 `Src` and `Dst`): copy non-empty `s0` into reusable L1 scratch so `s1`
     // can borrow directly from `curs` with ZERO per-row heap allocations!
@@ -92730,7 +93069,7 @@ fn eval_multi_int_str_row_into_map<'a>(
     };
     let h = FlatMultiIntStrCountMap::hash_key(ints, n_ints, s0, s1, 2, nulls);
     let p = ((h >> 56) as usize) & p_mask;
-    Ok(maps[p].try_add_key(ints, s0, s1, nulls, h, 1))
+    maps[p].try_add_key_with_mem(ints, s0, s1, nulls, h, 1, mem)
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -94543,12 +94882,17 @@ fn execute_segment_time_bucket_agg(
         let next_tile = AtomicUsize::new(tile_start);
         let arena_ov = std::sync::atomic::AtomicBool::new(false);
         let ov_ref = &arena_ov;
+        let k5_mem = CtAtomicMemGuard::current();
+        let k5_mem_ref = &k5_mem;
 
         let partials: Vec<Vec<FlatMultiIntStrCountMap>> = if workers >= 2 {
             run_ct_workers(workers, |_| {
                 let mut maps: Vec<FlatMultiIntStrCountMap> = (0..k5_parts)
                     .map(|_| FlatMultiIntStrCountMap::with_capacity(64, 4096, n_ints, n_strs))
                     .collect();
+                let init_bytes: usize =
+                    maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
+                k5_mem_ref.reserve(init_bytes)?;
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
                 let mut scratch0 = Vec::new();
@@ -94562,7 +94906,7 @@ fn execute_segment_time_bucket_agg(
                     .map(|_| CachedI64BlockReader::new())
                     .collect();
                 loop {
-                    if ov_ref.load(AtomicOrdering::Relaxed) {
+                    if ov_ref.load(AtomicOrdering::Relaxed) || k5_mem_ref.is_failed() {
                         break;
                     }
                     let t = next_tile.fetch_add(1, AtomicOrdering::Relaxed);
@@ -94581,7 +94925,7 @@ fn execute_segment_time_bucket_agg(
                         &mut sel_buf,
                         &mut str_cursors,
                         |row, curs| {
-                            if ov_ref.load(AtomicOrdering::Relaxed) {
+                            if ov_ref.load(AtomicOrdering::Relaxed) || k5_mem_ref.is_failed() {
                                 return Ok(());
                             }
                             if !eval_multi_int_str_row_into_map(
@@ -94599,6 +94943,7 @@ fn execute_segment_time_bucket_agg(
                                 &mut s0_buf,
                                 &mut maps,
                                 k5_pmask,
+                                k5_mem_ref,
                             )? {
                                 ov_ref.store(true, AtomicOrdering::Relaxed);
                             }
@@ -94606,11 +94951,13 @@ fn execute_segment_time_bucket_agg(
                         },
                     )?;
                 }
+                k5_mem_ref.check()?;
                 Ok(maps)
             })?
         } else {
             let mut maps: Vec<FlatMultiIntStrCountMap> =
                 vec![FlatMultiIntStrCountMap::with_capacity(64, 4096, n_ints, n_strs)];
+            k5_mem_ref.reserve(maps[0].mem_bytes())?;
             let mut mask_buf = Vec::new();
             let mut sel_buf = Vec::new();
             let mut scratch0 = Vec::new();
@@ -94657,6 +95004,7 @@ fn execute_segment_time_bucket_agg(
                             &mut s0_buf,
                             &mut maps,
                             0,
+                            k5_mem_ref,
                         )? {
                             ov_ref.store(true, AtomicOrdering::Relaxed);
                         }
@@ -94675,6 +95023,8 @@ fn execute_segment_time_bucket_agg(
                 for (p, m) in maps.into_iter().enumerate() {
                     if !m.is_empty() {
                         by_part[p].push(m);
+                    } else {
+                        k5_mem_ref.release(m.mem_bytes());
                     }
                 }
             }
@@ -94690,9 +95040,18 @@ fn execute_segment_time_bucket_agg(
                         return FlatMultiIntStrCountMap::with_capacity(16, 0, n_ints, n_strs);
                     };
                     for m in it {
-                        if !base.try_merge_from(m) {
-                            merge_ov_ref.store(true, AtomicOrdering::Relaxed);
+                        if k5_mem_ref.is_failed() {
                             return base;
+                        }
+                        match base.try_merge_from_with_mem(m, k5_mem_ref) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                merge_ov_ref.store(true, AtomicOrdering::Relaxed);
+                                return base;
+                            }
+                            Err(_) => {
+                                return base;
+                            }
                         }
                     }
                     base
@@ -94707,13 +95066,30 @@ fn execute_segment_time_bucket_agg(
                     })
                     .collect()
             };
+            k5_mem.check()?;
 
             if !merge_ov.load(AtomicOrdering::Relaxed) {
                 if finalize_direct {
+                    if top_k.is_none() {
+                        let total_groups: usize = merged_maps.iter().map(|m| m.len).sum();
+                        let total_arena: usize =
+                            merged_maps.iter().map(|m| m.arena.len()).sum();
+                        k5_mem.reserve(
+                            total_groups
+                                .saturating_mul(key_order.len().saturating_mul(48).saturating_add(32))
+                                .saturating_add(total_arena),
+                        )?;
+                    }
                     let rows = finalize_multi_int_str_maps(&merged_maps, &key_order, top_k);
                     return Ok(Some(SegmentAggOut::FinalRows(rows)));
                 } else {
                     let total_groups: usize = merged_maps.iter().map(|m| m.len).sum();
+                    let total_arena: usize = merged_maps.iter().map(|m| m.arena.len()).sum();
+                    k5_mem.reserve(
+                        total_groups
+                            .saturating_mul(key_order.len().saturating_mul(48).saturating_add(32))
+                            .saturating_add(total_arena),
+                    )?;
                     let mut rows = Vec::with_capacity(total_groups);
                     for m in &merged_maps {
                         for s in m.iter_slots() {
@@ -121703,10 +122079,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
             let parsed_ref = parsed.as_slice();
             let ft_ref = flat_tiles.as_slice();
             let next_ft_ref = &next_ft;
+            let flat_k5_mem = CtAtomicMemGuard::current();
+            let flat_k5_mem_ref = &flat_k5_mem;
             let _ = run_ct_workers(workers, |wid| {
                 let mut local_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
                     .map(|_| FlatMultiIntStrCountMap::with_capacity(128, 4096, n_ints, n_strs))
                     .collect();
+                let init_bytes: usize =
+                    local_maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
+                flat_k5_mem_ref.reserve(init_bytes)?;
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
                 let mut scratch0 = Vec::new();
@@ -121953,6 +122334,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 &mut s0_buf,
                                 &mut local_maps,
                                 MULTI_SEG_SHARD_MASK,
+                                flat_k5_mem_ref,
                             )? {
                                 fb_ref.store(true, AtomicOrdering::Relaxed);
                             }
@@ -122136,6 +122518,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
             };
             let dict_hashes_ref = dict_hashes.as_slice();
             let dense_unfiltered = sels_ref.is_none() && pred_ref.is_empty();
+            let seg_k5_mem = CtAtomicMemGuard::current();
 
             let scan_shape_d =
                 |local_maps: &mut [FlatMultiIntStrCountMap]| -> Result<()> {
@@ -122369,6 +122752,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                     &mut s0_buf,
                                     local_maps,
                                     MULTI_SEG_SHARD_MASK,
+                                    &seg_k5_mem,
                                 )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }

@@ -544,3 +544,77 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
         assert_eq!(res.rows[799][1], JsonValue::String(expected_last));
     }
 }
+
+#[test]
+fn custom_table_k5_and_1str_group_by_enforces_query_memory_budget() {
+    let dir = temp_dir("ct_k5_1str_budget");
+    let mut cfg = DbConfig::new(&dir);
+    // 2 MiB budget: plenty for low-cardinality controls, far below 30,000 distinct 200-byte keys.
+    cfg.max_query_memory_bytes = 2 * 1024 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE gb_mem (ts DateTime, key String) ENGINE = MergeTree ORDER BY ts")
+        .unwrap();
+
+    const N: usize = 30_000;
+    let pad = "x".repeat(185);
+    let mut ts_vals = Vec::with_capacity(N);
+    let mut key_vals = Vec::with_capacity(N);
+    for i in 0..N {
+        ts_vals.push(1_704_067_200 + (i as i64 % 3) * 60);
+        key_vals.push(format!("k{i:010}_{pad}"));
+    }
+    db.custom_tables()
+        .ingest_columnar_segment_no_wal(
+            "gb_mem",
+            N,
+            vec![
+                (
+                    "ts".to_string(),
+                    trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                        values: ts_vals,
+                        null_bm: None,
+                    },
+                ),
+                (
+                    "key".to_string(),
+                    trajectdb::storage::custom_tables::BulkColumnInput::Str {
+                        values: key_vals,
+                        null_bm: None,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+
+    // Positive control: low-cardinality GROUP BY fits comfortably within the 2 MiB budget.
+    let ctrl = db
+        .query("SELECT toStartOfMinute(ts), count() FROM gb_mem GROUP BY toStartOfMinute(ts)")
+        .expect("low-cardinality GROUP BY control must succeed under 2 MiB budget");
+    assert_eq!(ctrl.rows.len(), 3);
+
+    // K5 path (expression key + String column + COUNT(*) with Top-K LIMIT 10):
+    // output is only 10 rows, so only internal K5 map/arena accounting triggers the budget error.
+    let k5_err = db
+        .query(
+            "SELECT toStartOfMinute(ts), key, count() FROM gb_mem \
+             GROUP BY toStartOfMinute(ts), key ORDER BY count() DESC LIMIT 10",
+        )
+        .expect_err("K5 high-cardinality GROUP BY must fail with memory budget error");
+    assert!(
+        matches!(k5_err, trajectdb::error::DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted on K5 path, got {k5_err:?}"
+    );
+
+    // Sibling Mode 1StrArenaHash path (single String column + COUNT(*) with Top-K LIMIT 10):
+    let str1_err = db
+        .query("SELECT key, count() FROM gb_mem GROUP BY key ORDER BY count() DESC LIMIT 10")
+        .expect_err("1-String arena hash GROUP BY must fail with memory budget error");
+    assert!(
+        matches!(str1_err, trajectdb::error::DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted on 1StrArenaHash path, got {str1_err:?}"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
