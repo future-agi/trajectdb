@@ -20854,7 +20854,7 @@ fn load_single_mv_rows_with_rls(
     for agg in &mv_def.aggregates {
         cols.push(agg.alias.clone());
     }
-    let mv_rows = db.mv_catalog().query_mv_rows_scoped(
+    let mv_rows = db.query_mv_rows_exact_scoped(
         &mv_def.name,
         caller_id.tenant_scope.as_deref(),
         caller_id.is_admin,
@@ -20900,7 +20900,7 @@ fn materialize_mv_into_physical_target(
     mv_def: &MaterializedViewDef,
     actual_tgt: &str,
 ) -> Result<()> {
-    let mv_rows = db.mv_catalog().query_mv_rows(&mv_def.name)?;
+    let mv_rows = db.query_mv_rows_exact_scoped(&mv_def.name, None, true)?;
     if mv_rows.is_empty() {
         return Ok(());
     }
@@ -145775,6 +145775,231 @@ mod tests {
         );
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_direct_read_returns_exact_min_max_uniq_argmin_argmax_and_quantiles_after_update() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_update_aggs_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let now_ns = 1_700_000_000_000_000_000u64;
+
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_agg_upd ENGINE = AggregatingMergeTree() ORDER BY model AS \
+             SELECT model, \
+                    count() AS cnt, \
+                    sum(cost_usd) AS sum_cost, \
+                    min(cost_usd) AS min_cost, \
+                    max(cost_usd) AS max_cost, \
+                    uniq(user_id) AS uniq_u, \
+                    quantile(0.5)(cost_usd) AS p50_cost, \
+                    argMin(name, cost_usd) AS min_name, \
+                    argMax(name, cost_usd) AS max_name \
+             FROM spans WHERE model = 'gpt-4' GROUP BY model",
+        )
+        .unwrap();
+
+        let tid = crate::model::ids::TraceId::new_random();
+        let s1 = crate::model::ids::SpanId::new_random();
+        let s2 = crate::model::ids::SpanId::new_random();
+        let s3 = crate::model::ids::SpanId::new_random();
+        let make = |sid: crate::model::ids::SpanId,
+                    name: &str,
+                    user: &str,
+                    cost: f64,
+                    ver_ns: u64| Span {
+            trace_id: tid,
+            span_id: sid,
+            model: "gpt-4".into(),
+            name: name.into(),
+            user_id: user.into(),
+            cost_usd: cost,
+            start_ns: now_ns,
+            end_ns: now_ns + ver_ns,
+            ..Span::default()
+        };
+
+        db.ingest_spans_lww(vec![
+            make(s1, "cheap", "u1", 10.0, 100),
+            make(s2, "mid", "u2", 100.0, 100),
+            make(s3, "expensive", "u3", 1000.0, 100),
+        ])
+        .unwrap();
+
+        // Positive control BEFORE any update.
+        let before = db
+            .query(
+                "SELECT cnt, sum_cost, min_cost, max_cost, uniq_u, p50_cost, min_name, max_name \
+                 FROM mv_agg_upd",
+            )
+            .unwrap();
+        assert_eq!(before.rows.len(), 1);
+        assert_eq!(before.rows[0][0].as_i64(), Some(3));
+        assert!((before.rows[0][2].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert!((before.rows[0][3].as_f64().unwrap() - 1000.0).abs() < 1e-9);
+        assert_eq!(before.rows[0][4].as_i64(), Some(3));
+        assert_eq!(before.rows[0][6].as_str(), Some("cheap"));
+        assert_eq!(before.rows[0][7].as_str(), Some("expensive"));
+
+        // Update s1 (10 -> 50, u1 -> u2, cheap -> updated_low) and s3 (1000 -> 200, u3 -> u2, expensive -> updated_high).
+        db.ingest_spans_lww(vec![
+            make(s1, "updated_low", "u2", 50.0, 200),
+            make(s3, "updated_high", "u2", 200.0, 200),
+        ])
+        .unwrap();
+
+        let check_updated = |label: &str, qdb: &TrajectDb| {
+            let after = qdb
+                .query(
+                    "SELECT cnt, sum_cost, min_cost, max_cost, uniq_u, p50_cost, min_name, max_name \
+                     FROM mv_agg_upd",
+                )
+                .unwrap();
+            assert_eq!(after.rows.len(), 1, "{label}");
+            assert_eq!(after.rows[0][0].as_i64(), Some(3), "{label}: cnt");
+            assert!(
+                (after.rows[0][1].as_f64().unwrap() - 350.0).abs() < 1e-9,
+                "{label}: sum_cost"
+            );
+            assert!(
+                (after.rows[0][2].as_f64().unwrap() - 50.0).abs() < 1e-9,
+                "{label}: min_cost must be 50.0 after update, got {:?}",
+                after.rows[0][2]
+            );
+            assert!(
+                (after.rows[0][3].as_f64().unwrap() - 200.0).abs() < 1e-9,
+                "{label}: max_cost must be 200.0 after update, got {:?}",
+                after.rows[0][3]
+            );
+            assert_eq!(
+                after.rows[0][4].as_i64(),
+                Some(1),
+                "{label}: uniq_u must be 1 after update, got {:?}",
+                after.rows[0][4]
+            );
+            let p50 = after.rows[0][5].as_f64().unwrap();
+            assert!(
+                (p50 - 100.0).abs() < 25.0,
+                "{label}: p50_cost must reflect [50, 100, 200], got {p50}"
+            );
+            assert_eq!(
+                after.rows[0][6].as_str(),
+                Some("updated_low"),
+                "{label}: argMin must update after span change"
+            );
+            assert_eq!(
+                after.rows[0][7].as_str(),
+                Some("updated_high"),
+                "{label}: argMax must update after span change"
+            );
+        };
+
+        check_updated("before_restart", &db);
+
+        // Also test `*Merge` combinator reads on the updated view!
+        let merge_res = db
+            .query(
+                "SELECT minMerge(min_cost), maxMerge(max_cost), uniqMerge(uniq_u) FROM mv_agg_upd",
+            )
+            .unwrap();
+        assert_eq!(merge_res.rows.len(), 1);
+        assert!((merge_res.rows[0][0].as_f64().unwrap() - 50.0).abs() < 1e-9);
+        assert!((merge_res.rows[0][1].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert_eq!(merge_res.rows[0][2].as_i64(), Some(1));
+
+        // Also test non-POPULATE view isolation: a pre-existing span ingested before CREATE must
+        // not appear in recomputed min/max after a later span update!
+        let mut pre_span = make(
+            crate::model::ids::SpanId::new_random(),
+            "pre_existing_tiny",
+            "u_pre",
+            0.01,
+            50,
+        );
+        pre_span.model = "gpt-4-nopop".into();
+        db.ingest_spans_lww(vec![pre_span]).unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_nopop_upd ENGINE = AggregatingMergeTree() ORDER BY model AS \
+             SELECT model, min(cost_usd) AS min_c, max(cost_usd) AS max_c \
+             FROM spans WHERE model = 'gpt-4-nopop' GROUP BY model",
+        )
+        .unwrap();
+        let np1 = crate::model::ids::SpanId::new_random();
+        let np2 = crate::model::ids::SpanId::new_random();
+        let mut sp_np1 = make(np1, "np_a", "u1", 20.0, 300);
+        sp_np1.model = "gpt-4-nopop".into();
+        let mut sp_np2 = make(np2, "np_b", "u2", 80.0, 300);
+        sp_np2.model = "gpt-4-nopop".into();
+        db.ingest_spans_lww(vec![sp_np1, sp_np2]).unwrap();
+        let mut sp_np1_upd = make(np1, "np_a_upd", "u1", 40.0, 400);
+        sp_np1_upd.model = "gpt-4-nopop".into();
+        db.ingest_spans_lww(vec![sp_np1_upd]).unwrap();
+        let np_after = db.query("SELECT min_c, max_c FROM mv_nopop_upd").unwrap();
+        assert!(
+            (np_after.rows[0][0].as_f64().unwrap() - 40.0).abs() < 1e-9,
+            "non-POPULATE view must not pull pre-creation span 0.01 into recomputed min, got {:?}",
+            np_after.rows[0][0]
+        );
+        assert!(
+            (np_after.rows[0][1].as_f64().unwrap() - 80.0).abs() < 1e-9,
+            "non-POPULATE view max must be 80.0, got {:?}",
+            np_after.rows[0][1]
+        );
+
+        // Also test a scores-sourced incremental MV after a score re-grade!
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_score_upd ENGINE = AggregatingMergeTree() ORDER BY name AS \
+             SELECT name, min(value_num) AS min_v, max(value_num) AS max_v \
+             FROM scores GROUP BY name",
+        )
+        .unwrap();
+        let make_score = |sid: &str, val: f64, ver: u64| crate::model::eval::EvalScore {
+            score_id: sid.into(),
+            trace_id: tid,
+            span_id: Some(s1),
+            name: "accuracy".into(),
+            value_num: Some(val),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Human,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now_ns,
+            version_ns: ver,
+        };
+        db.put_scores(vec![
+            make_score("sc1", 0.1, 100),
+            make_score("sc2", 0.9, 100),
+        ])
+        .unwrap();
+        db.put_scores(vec![
+            make_score("sc1", 0.4, 200),
+            make_score("sc2", 0.6, 200),
+        ])
+        .unwrap();
+        let sc_after = db.query("SELECT min_v, max_v FROM mv_score_upd").unwrap();
+        assert!(
+            (sc_after.rows[0][0].as_f64().unwrap() - 0.4).abs() < 1e-9,
+            "score MV min_v must be 0.4 after re-grade, got {:?}",
+            sc_after.rows[0][0]
+        );
+        assert!(
+            (sc_after.rows[0][1].as_f64().unwrap() - 0.6).abs() < 1e-9,
+            "score MV max_v must be 0.6 after re-grade, got {:?}",
+            sc_after.rows[0][1]
+        );
+
+        // Restart DB and verify exact values still returned!
+        drop(db);
+        let db2 = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        check_updated("after_restart", &db2);
+
+        drop(db2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

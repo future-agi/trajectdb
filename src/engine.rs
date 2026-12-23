@@ -22599,6 +22599,84 @@ impl TrajectDb {
     // `settled` means every erasure WAL record so far is reflected in the base
     // rows being scanned, so reopen may skip them. A rebuild inherited from an
     // earlier failed operation cannot claim that and keeps the older position.
+    /// Return exact tenant-scoped rows for incremental materialized view `mv_name`.
+    /// When the view has recorded a retraction and computes non-invertible aggregates (`min`,
+    /// `max`, `uniq`, `quantile*`, `argMin`, `argMax`), recomputes exact states from surviving
+    /// base rows rather than returning stale incremental sketches. Fails closed if cold segments
+    /// are detached and base spans cannot be scanned.
+    pub(crate) fn query_mv_rows_exact_scoped(
+        &self,
+        mv_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Result<Vec<crate::storage::materialized_views::MvRow>> {
+        if !self.mv_catalog.needs_non_retractable_recompute(mv_name)? {
+            return self
+                .mv_catalog
+                .query_mv_rows_scoped(mv_name, caller_tenant, is_admin);
+        }
+        let Some(def) = self.mv_catalog.get_mv_exact(mv_name)? else {
+            return self
+                .mv_catalog
+                .query_mv_rows_scoped(mv_name, caller_tenant, is_admin);
+        };
+        match def.source_table {
+            crate::storage::materialized_views::MvSourceTable::Spans => {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if db.columnar.has_pending_cold() {
+                    return Err(DbError::InvalidArgument(format!(
+                        "materialized view '{mv_name}' has retracted non-invertible aggregates and cannot be recomputed while cold segments are detached"
+                    )));
+                }
+                let kr = self.unlocked_keyring_for(&db)?;
+                self.mv_catalog.recompute_mv_rows_from_spans(
+                    mv_name,
+                    caller_tenant,
+                    is_admin,
+                    kr.as_ref(),
+                    |emit, needs_attr| {
+                        if let Some(s3) = self.stateless_s3() {
+                            return s3.visit_span_winners(|batch| {
+                                for sp in batch.iter_mut() {
+                                    restore_stateless_inline_payloads(sp);
+                                }
+                                emit(batch)
+                            });
+                        }
+                        let merkle = db.merkle.read_handle();
+                        let mut attrs: HashMap<String, bool> = HashMap::new();
+                        self.visit_local_span_winners(&db, kr.as_ref(), |batch| {
+                            hydrate_view_attributes(batch, &merkle, &mut attrs, needs_attr)?;
+                            emit(batch)
+                        })
+                    },
+                )
+            }
+            crate::storage::materialized_views::MvSourceTable::Scores => {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let kr = self.unlocked_keyring_for(&db)?;
+                let scores = db.eval_lsm.all_scores()?;
+                self.mv_catalog.recompute_mv_rows_from_scores(
+                    mv_name,
+                    caller_tenant,
+                    is_admin,
+                    kr.as_ref(),
+                    &scores,
+                )
+            }
+            crate::storage::materialized_views::MvSourceTable::Custom(_) => {
+                self.mv_catalog
+                    .query_mv_rows_scoped(mv_name, caller_tenant, is_admin)
+            }
+        }
+    }
+
     fn try_finish_span_view_rebuild(&self, db: &DbInner, settled: bool) -> Result<()> {
         if self.read_only || !self.mv_catalog.span_rebuild_pending() {
             return Ok(());
