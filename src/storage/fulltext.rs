@@ -57,6 +57,37 @@ pub struct FullTextIndex {
     legacy_ascii_format: bool,
 }
 
+/// Return `true` for internal JSON-path posting keys (`jp:...` and hashed `jp_h:...`).
+#[inline]
+fn is_json_path_term(term: &str) -> bool {
+    term.starts_with("jp:") || term.starts_with("jp_h:")
+}
+
+/// Format the exact JSON-path equality posting term for `(path_lower, val_lower)`.
+/// Values up to 128 bytes use the inline `jp:<path>=<val>` key; longer values use a fixed-width
+/// BLAKE3 digest key `jp_h:<path>=<hex>` so postings remain compact without dropping long values.
+fn exact_jp_posting_term(path_lower: &str, val_lower: &str) -> String {
+    if val_lower.len() <= 128 {
+        format!("jp:{path_lower}={val_lower}")
+    } else {
+        let digest = crate::crypto::blake3::hash(val_lower.as_bytes());
+        format!(
+            "jp_h:{path_lower}={}",
+            crate::codec::base64::hex_encode(&digest)
+        )
+    }
+}
+
+/// Format an exact JSON-path equality posting term from a raw `key=val` query operand.
+fn exact_jp_term_from_raw(raw_part: &str) -> String {
+    let lower = raw_part.to_lowercase();
+    if let Some((p, v)) = lower.split_once('=') {
+        exact_jp_posting_term(p, v)
+    } else {
+        format!("jp:{lower}")
+    }
+}
+
 impl FullTextIndex {
     pub fn new() -> Self {
         Self::default()
@@ -210,10 +241,8 @@ impl FullTextIndex {
         for (path, val) in json_paths {
             let p_lower = path.to_lowercase();
             let v_lower = val.to_lowercase();
-            if v_lower.len() <= 128 {
-                let exact_tok = format!("jp:{p_lower}={v_lower}");
-                *tf_map.entry(exact_tok).or_insert(0) += 1;
-            }
+            let exact_tok = exact_jp_posting_term(&p_lower, &v_lower);
+            *tf_map.entry(exact_tok).or_insert(0) += 1;
             for tok in tokenize(val) {
                 let field_tok = format!("jp:{p_lower}:{tok}");
                 *tf_map.entry(field_tok).or_insert(0) += 1;
@@ -271,10 +300,8 @@ impl FullTextIndex {
         for (path, val) in json_paths {
             let p_lower = path.to_lowercase();
             let v_lower = val.to_lowercase();
-            if v_lower.len() <= 128 {
-                let exact_tok = format!("jp:{p_lower}={v_lower}");
-                *tf_map.entry(exact_tok).or_insert(0) += 1;
-            }
+            let exact_tok = exact_jp_posting_term(&p_lower, &v_lower);
+            *tf_map.entry(exact_tok).or_insert(0) += 1;
             for tok in tokenize(val) {
                 let field_tok = format!("jp:{p_lower}:{tok}");
                 *tf_map.entry(field_tok).or_insert(0) += 1;
@@ -418,7 +445,7 @@ impl FullTextIndex {
     fn collect_excluded_from_parsed(&self, parsed: &ParsedBm25Query) -> HashSet<u32> {
         let mut excluded = HashSet::new();
         for (p, v) in &parsed.neg_jps {
-            let exact = format!("jp:{p}={v}");
+            let exact = exact_jp_posting_term(p, v);
             if let Some(list) = self.postings.get(&exact) {
                 for &(doc_id, _) in list {
                     if !self.deleted_docs.contains(&doc_id) {
@@ -472,7 +499,7 @@ impl FullTextIndex {
                 if !term.starts_with(pfx.as_str()) {
                     break;
                 }
-                if term.starts_with("jp:") {
+                if is_json_path_term(term) {
                     continue;
                 }
                 for &(doc_id, _) in list {
@@ -525,7 +552,7 @@ impl FullTextIndex {
             }
 
             if raw_part.contains('=') && !raw_part.starts_with('=') {
-                let exact = format!("jp:{}", raw_part.to_lowercase());
+                let exact = exact_jp_term_from_raw(raw_part);
                 let mut matched = HashSet::new();
                 if let Some(list) = self.postings.get(&exact) {
                     let live_df = self.live_df(list);
@@ -734,7 +761,7 @@ impl FullTextIndex {
             }
 
             if raw_part.contains('=') && !raw_part.starts_with('=') {
-                let exact = format!("jp:{}", raw_part.to_lowercase());
+                let exact = exact_jp_term_from_raw(raw_part);
                 let mut matched = HashSet::new();
                 if let Some(list) = self.postings.get(&exact) {
                     let live_df = self.live_df(list);
@@ -936,15 +963,18 @@ impl FullTextIndex {
     /// posting under `attr_key` (`jp:<attr_key>=...`, `jp:<attr_key>:...`, `jp:<attr_key>....`,
     /// or `jp:<attr_key>[...`).
     pub fn has_live_json_path_attr(&self, attr_key: &str) -> bool {
-        let pfx = format!("jp:{}", attr_key.to_ascii_lowercase());
-        for (term, list) in self.postings.range(pfx.clone()..) {
-            let Some(rest) = term.strip_prefix(pfx.as_str()) else {
-                break;
-            };
-            if matches!(rest.as_bytes().first(), Some(b'=' | b':' | b'.' | b'['))
-                && self.live_df(list) > 0
-            {
-                return true;
+        let key_low = attr_key.to_ascii_lowercase();
+        for kind in ["jp:", "jp_h:"] {
+            let pfx = format!("{kind}{key_low}");
+            for (term, list) in self.postings.range(pfx.clone()..) {
+                let Some(rest) = term.strip_prefix(pfx.as_str()) else {
+                    break;
+                };
+                if matches!(rest.as_bytes().first(), Some(b'=' | b':' | b'.' | b'['))
+                    && self.live_df(list) > 0
+                {
+                    return true;
+                }
             }
         }
         false
@@ -964,7 +994,7 @@ impl FullTextIndex {
                 continue;
             }
             if raw_part.contains('=') && !raw_part.starts_with('=') {
-                let exact = format!("jp:{}", raw_part.to_lowercase());
+                let exact = exact_jp_term_from_raw(raw_part);
                 let mut jp_set = HashSet::new();
                 if let Some(list) = self.postings.get(&exact) {
                     for &(doc_id, _) in list {
@@ -1079,7 +1109,7 @@ impl FullTextIndex {
             }
 
             if raw_part.contains('=') && !raw_part.starts_with('=') {
-                let exact = format!("jp:{}", raw_part.to_lowercase());
+                let exact = exact_jp_term_from_raw(raw_part);
                 let mut matched = HashSet::new();
                 if let Some(list) = self.postings.get(&exact) {
                     let scoped_df = list
@@ -1273,7 +1303,7 @@ impl FullTextIndex {
             let max_dist = if q_chars.len() <= 4 { 1 } else { 2 };
             let q_is_ascii = q.is_ascii();
             for (term, list) in &self.postings {
-                if term.contains('=') || term.starts_with("jp:") || seen.contains(term) {
+                if term.contains('=') || is_json_path_term(term) || seen.contains(term) {
                     continue;
                 }
                 if q_is_ascii && term.is_ascii() {
@@ -2006,7 +2036,7 @@ impl ParsedBm25Query {
                            neg_pfx_seen: &mut [(Vec<bool>, bool)],
                            excluded: &mut bool| {
             for (state, (leads, pfx)) in neg_pfx_seen.iter_mut().zip(self.neg_prefixes.iter()) {
-                if !tok.starts_with("jp:") && tok.starts_with(pfx.as_str()) {
+                if !is_json_path_term(tok) && tok.starts_with(pfx.as_str()) {
                     state.1 = true;
                 }
                 for (seen, lead) in state.0.iter_mut().zip(leads.iter()) {
@@ -2065,7 +2095,7 @@ impl ParsedBm25Query {
         }
 
         for (path, val) in json_paths {
-            if (!self.exact_jps.is_empty() || !self.neg_jps.is_empty()) && val.len() <= 128 {
+            if !self.exact_jps.is_empty() || !self.neg_jps.is_empty() {
                 let p_low = path.to_lowercase();
                 let v_low = val.to_lowercase();
                 for (jidx, (jp_p, jp_v, _)) in self.exact_jps.iter().enumerate() {

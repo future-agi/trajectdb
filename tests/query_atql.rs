@@ -187,3 +187,118 @@ fn test_full_sql_and_atql_suite() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn matches_exact_key_value_and_negation_over_128_bytes() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_matches_long_kv_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let url_100 = format!("https://example.test/short/{}", "a".repeat(73));
+    let url_150 = format!("https://example.test/mid/{}", "b".repeat(125));
+    let url_300 = format!("https://example.test/long/{}", "c".repeat(274));
+    assert_eq!(url_100.len(), 100);
+    assert_eq!(url_150.len(), 150);
+    assert_eq!(url_300.len(), 300);
+
+    let make_span = |url: &str, ts: u64| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("http.url".into(), JsonValue::String(url.into()));
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            parent_span_id: None,
+            name: "error".into(),
+            kind: SpanKind::Tool,
+            start_ns: ts,
+            end_ns: ts + 1000,
+            status: SpanStatus::Error,
+            status_message: "error".into(),
+            model: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0,
+            input_messages: Vec::new(),
+            output_text: "error".into(),
+            tool_name: String::new(),
+            tool_args: String::new(),
+            tool_result: String::new(),
+            attributes: attrs,
+            ..Default::default()
+        }
+    };
+
+    let check_queries = |db: &TrajectDb, stage: &str| {
+        // Control (100 bytes)
+        let r100 = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_100}'"
+            ))
+            .unwrap();
+        assert_eq!(r100.rows.len(), 1, "{stage}: 100-byte positive control");
+
+        let r100_neg = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'error -http.url={url_100}'"
+            ))
+            .unwrap();
+        assert_eq!(r100_neg.rows.len(), 2, "{stage}: 100-byte negated control");
+
+        // 150-byte URL (> 128 bytes, <= 256 bytes: index path before reopen, scan path after)
+        let r150 = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_150}'"
+            ))
+            .unwrap();
+        assert_eq!(r150.rows.len(), 1, "{stage}: 150-byte key=val match");
+
+        let r150_neg = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'error -http.url={url_150}'"
+            ))
+            .unwrap();
+        assert_eq!(r150_neg.rows.len(), 2, "{stage}: 150-byte -key=val exclusion");
+
+        // 300-byte URL (> 256 bytes: exact fallback scan path)
+        let r300 = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_300}'"
+            ))
+            .unwrap();
+        assert_eq!(r300.rows.len(), 1, "{stage}: 300-byte key=val match");
+
+        let r300_neg = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'error -http.url={url_300}'"
+            ))
+            .unwrap();
+        assert_eq!(r300_neg.rows.len(), 2, "{stage}: 300-byte -key=val exclusion");
+    };
+
+    {
+        let mut cfg = trajectdb::DbConfig::new(&dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.ingest_spans(vec![
+            make_span(&url_100, 1_700_000_000_000_000_001),
+            make_span(&url_150, 1_700_000_000_000_000_002),
+            make_span(&url_300, 1_700_000_000_000_000_003),
+        ])
+        .unwrap();
+        check_queries(&db, "before_flush");
+        db.flush().unwrap();
+        check_queries(&db, "after_flush");
+    }
+
+    // Reopen from disk to exercise exact scan path after restart as well.
+    {
+        let mut cfg = trajectdb::DbConfig::new(&dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        check_queries(&db, "after_reopen");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
