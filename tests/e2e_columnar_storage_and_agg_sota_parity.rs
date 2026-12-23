@@ -1457,3 +1457,68 @@ fn custom_table_from_column_alias_where_projection_and_topk() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn variant_column_selects_exact_fit_member_before_first_kind() {
+    let dir = temp_dir("variant_exact_fit");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query(
+        "CREATE TABLE v_fit (\
+            id Int64, \
+            x Variant(UInt8, Int64), \
+            y Variant(UInt64, Int64), \
+            z Variant(Array(UInt8), Array(Int64)), \
+            f Variant(Float32, Float64), \
+            s Variant(FixedString(4), String)\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO v_fit VALUES \
+         (1, 300, -5, [300], 1.1, 'hello world'), \
+         (2, 42, 7, [10], 1.5, 'ok')",
+    )
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("v_fit").unwrap();
+        }
+        let rows = db
+            .query("SELECT id, x, y, z, f, s FROM v_fit ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2, "{phase}: row count");
+
+        // Row 1 requires the wider second member of each Variant to store without loss.
+        assert_eq!(rows[0][1], JsonValue::Int(300), "{phase}: x Variant(UInt8, Int64)");
+        assert_eq!(rows[0][2], JsonValue::Int(-5), "{phase}: y Variant(UInt64, Int64)");
+        assert_eq!(
+            rows[0][3],
+            JsonValue::Array(vec![JsonValue::Int(300)]),
+            "{phase}: z Variant(Array(UInt8), Array(Int64))"
+        );
+        assert_eq!(rows[0][4], JsonValue::Float(1.1), "{phase}: f Variant(Float32, Float64)");
+        assert_eq!(
+            rows[0][5],
+            JsonValue::String("hello world".into()),
+            "{phase}: s Variant(FixedString(4), String)"
+        );
+
+        // Positive control: Row 2 fits the first member of every Variant cleanly.
+        assert_eq!(rows[1][1], JsonValue::Int(42), "{phase}: control x");
+        assert_eq!(rows[1][2], JsonValue::Int(7), "{phase}: control y");
+        assert_eq!(
+            rows[1][3],
+            JsonValue::Array(vec![JsonValue::Int(10)]),
+            "{phase}: control z"
+        );
+        assert_eq!(rows[1][4], JsonValue::Float(1.5), "{phase}: control f");
+        assert_eq!(rows[1][5], JsonValue::String("ok".into()), "{phase}: control s");
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

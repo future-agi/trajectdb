@@ -9177,40 +9177,155 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
     }
 }
 
-/// Select the first `Variant` member that matches `val`'s native JSON kind.
-/// Shared by write-side `coerce_value_inner` and read-side level-2 float-string coercion
-/// so `Variant` container dispatch cannot diverge between memtables, predicates, and segments.
+#[inline]
+fn variant_member_matches_kind(ty: &CustomColType, val: &JsonValue) -> bool {
+    let inner = match ty {
+        CustomColType::Nullable(i) | CustomColType::LowCardinality(i) => i.as_ref(),
+        other => other,
+    };
+    matches!(
+        (inner, val),
+        (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
+            | (CustomColType::Bool, JsonValue::Bool(_))
+            | (
+                CustomColType::Int8
+                    | CustomColType::Int16
+                    | CustomColType::Int32
+                    | CustomColType::Int64
+                    | CustomColType::Int128
+                    | CustomColType::UInt8
+                    | CustomColType::UInt16
+                    | CustomColType::UInt32
+                    | CustomColType::UInt64
+                    | CustomColType::UInt128,
+                JsonValue::Int(_) | JsonValue::UInt(_),
+            )
+            | (
+                CustomColType::Float32
+                    | CustomColType::Float64
+                    | CustomColType::Decimal { .. },
+                JsonValue::Float(_),
+            )
+            | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
+            | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
+    )
+}
+
+fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
+    if matches!(val, JsonValue::Null) {
+        return ty.is_nullable() || matches!(ty, CustomColType::Dynamic);
+    }
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            variant_member_fits_exact(inner, val)
+        }
+        CustomColType::Dynamic => true,
+        CustomColType::Bool => matches!(val, JsonValue::Bool(_)),
+        CustomColType::String => matches!(val, JsonValue::String(_)),
+        CustomColType::FixedString(max_bytes) => {
+            matches!(val, JsonValue::String(s) if s.len() <= *max_bytes)
+        }
+        CustomColType::Int8 => match val {
+            JsonValue::Int(i) => i8::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i8::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int16 => match val {
+            JsonValue::Int(i) => i16::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i16::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int32 => match val {
+            JsonValue::Int(i) => i32::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i32::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int64 => match val {
+            JsonValue::Int(_) => true,
+            JsonValue::UInt(u) => i64::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int128 => matches!(val, JsonValue::Int(_) | JsonValue::UInt(_)),
+        CustomColType::UInt8 => match val {
+            JsonValue::Int(i) => u8::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u8::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt16 => match val {
+            JsonValue::Int(i) => u16::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u16::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt32 => match val {
+            JsonValue::Int(i) => u32::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u32::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt64 | CustomColType::UInt128 => match val {
+            JsonValue::Int(i) => *i >= 0,
+            JsonValue::UInt(_) => true,
+            _ => false,
+        },
+        CustomColType::Float32 => {
+            matches!(val, JsonValue::Float(f) if f.is_nan() || ((*f as f32) as f64) == *f)
+        }
+        CustomColType::Float64 => matches!(val, JsonValue::Float(_)),
+        CustomColType::Decimal { precision, scale } => match val {
+            JsonValue::Float(f) if f.is_finite() => {
+                let factor = 10f64.powi(i32::from(*scale));
+                let scaled = *f * factor;
+                scaled.is_finite()
+                    && (scaled.round() / factor) == *f
+                    && scaled.round().abs() < 10f64.powi(i32::from(*precision))
+            }
+            _ => false,
+        },
+        CustomColType::Array(elem_ty) => match val {
+            JsonValue::Array(items) => items
+                .iter()
+                .all(|item| variant_member_fits_exact(elem_ty, item)),
+            _ => false,
+        },
+        CustomColType::Tuple(elem_tys) => match val {
+            JsonValue::Array(items) => {
+                items.len() == elem_tys.len()
+                    && items
+                        .iter()
+                        .zip(elem_tys.iter())
+                        .all(|(item, et)| variant_member_fits_exact(et, item))
+            }
+            _ => false,
+        },
+        CustomColType::Json => matches!(val, JsonValue::Object(_)),
+        CustomColType::Map(kty, vty) => match val {
+            JsonValue::Object(map) => map.iter().all(|(k, v)| {
+                variant_member_fits_exact(kty, &JsonValue::String(k.clone()))
+                    && variant_member_fits_exact(vty, v)
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Select the best `Variant` member for `val`: under apply level 2+, prefer the first
+/// kind-matching member that represents `val` losslessly (range, precision/scale, length, and
+/// nested element types) before falling back to declared order. Shared by write-side
+/// `coerce_value_inner` and read-side level-2 float-string coercion so `Variant` container
+/// dispatch cannot diverge between memtables, predicates, and segments.
 #[inline]
 fn variant_matching_member<'a>(
     types: &'a [CustomColType],
     val: &JsonValue,
 ) -> Option<&'a CustomColType> {
-    types.iter().find(|ty| {
-        matches!(
-            (ty, val),
-            (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
-                | (CustomColType::Bool, JsonValue::Bool(_))
-                | (
-                    CustomColType::Int8
-                        | CustomColType::Int16
-                        | CustomColType::Int32
-                        | CustomColType::Int64
-                        | CustomColType::UInt8
-                        | CustomColType::UInt16
-                        | CustomColType::UInt32
-                        | CustomColType::UInt64,
-                    JsonValue::Int(_),
-                )
-                | (
-                    CustomColType::Float32
-                        | CustomColType::Float64
-                        | CustomColType::Decimal { .. },
-                    JsonValue::Float(_),
-                )
-                | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
-                | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
-        )
-    })
+    if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
+        && let Some(exact) = types
+            .iter()
+            .find(|ty| variant_member_matches_kind(ty, val) && variant_member_fits_exact(ty, val))
+    {
+        return Some(exact);
+    }
+    types.iter().find(|ty| variant_member_matches_kind(ty, val))
 }
 
 #[inline]
