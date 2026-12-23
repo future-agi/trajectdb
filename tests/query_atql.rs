@@ -187,3 +187,88 @@ fn test_full_sql_and_atql_suite() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn flip_marker_in_dir(dir: &std::path::Path, marker: &[u8]) -> usize {
+    let mut flipped = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file()
+                && let Ok(mut bytes) = fs::read(&p)
+                && let Some(pos) = bytes.windows(marker.len()).position(|w| w == marker)
+            {
+                bytes[pos] ^= 0xFF;
+                fs::write(&p, &bytes).unwrap();
+                flipped += 1;
+            }
+        }
+    }
+    flipped
+}
+
+#[test]
+fn test_replay_propagates_tool_payload_read_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_replay_payload_err_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let tid = TraceId::new_random();
+    let result_marker = "replay_tool_result_unique_payload_42";
+    let args_marker = "{\"q\":\"replay_tool_args_unique_payload_77\"}";
+
+    {
+        let db = TrajectDb::open_path(&dir).unwrap();
+        let tool = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "search".into(),
+            tool_args: args_marker.into(),
+            tool_result: result_marker.into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+        db.ingest_span(tool).unwrap();
+        db.flush().unwrap();
+
+        // Positive control: uncorrupted replay returns the exact tool payload.
+        let plan = db.create_replay_plan(&tid, 1).unwrap();
+        assert_eq!(plan.checkpoint.cassettes.len(), 1);
+        assert_eq!(plan.checkpoint.cassettes[0].args_text, args_marker);
+        assert_eq!(plan.checkpoint.cassettes[0].result_text, result_marker);
+    }
+
+    // Corrupt the stored tool_result chunk (or move chunks aside if compressed) and reopen.
+    let chunks_dir = dir.join("chunks");
+    let flipped = flip_marker_in_dir(&chunks_dir, result_marker.as_bytes());
+    if flipped == 0 {
+        let backup = dir.join("chunks.bak");
+        fs::rename(&chunks_dir, &backup).unwrap();
+    }
+
+    {
+        let db = TrajectDb::open_path(&dir).unwrap();
+        let err = db.create_replay_plan(&tid, 1);
+        assert!(
+            err.is_err(),
+            "REPLAY must return an error when a tool payload chunk cannot be read, got: {err:?}"
+        );
+        let sql_err = db.query(&format!("REPLAY '{}' FROM STEP 1", tid.to_hex()));
+        assert!(
+            sql_err.is_err(),
+            "SQL REPLAY must return an error when a tool payload chunk cannot be read, got: {sql_err:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

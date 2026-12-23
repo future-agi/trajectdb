@@ -99,21 +99,31 @@ pub fn build_replay_plan_with_ctx(
             qctx.check()?;
         }
         if matches!(s.kind, SpanKind::Tool | SpanKind::Mcp) && !s.tool_name.is_empty() {
-            let args_text = match s.tool_args_ref {
-                Some(h) => dag
-                    .read_blob(h)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_else(|| s.tool_args.clone()),
-                None => s.tool_args.clone(),
+            let args_text = if s.tool_args.is_empty() {
+                match s.tool_args_ref {
+                    Some(h) => {
+                        let b = dag
+                            .read_blob(h)
+                            .map_err(crate::engine::map_replicated_hydration_error)?;
+                        String::from_utf8_lossy(&b).into_owned()
+                    }
+                    None => String::new(),
+                }
+            } else {
+                s.tool_args.clone()
             };
-            let result_text = match s.tool_result_ref {
-                Some(h) => dag
-                    .read_blob(h)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_else(|| s.tool_result.clone()),
-                None => s.tool_result.clone(),
+            let result_text = if s.tool_result.is_empty() {
+                match s.tool_result_ref {
+                    Some(h) => {
+                        let b = dag
+                            .read_blob(h)
+                            .map_err(crate::engine::map_replicated_hydration_error)?;
+                        String::from_utf8_lossy(&b).into_owned()
+                    }
+                    None => String::new(),
+                }
+            } else {
+                s.tool_result.clone()
             };
             qctx.reserve_memory(s.tool_name.len() + args_text.len() + result_text.len() + 128)?;
             let cassette = ToolCassette {
