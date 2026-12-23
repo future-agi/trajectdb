@@ -1,17 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="277" height="24" role="img" aria-label="rust source: 3,792 test attributes">
-  <title>rust source: 3,792 test attributes</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="220" height="24" role="img" aria-label="rust tests: 3,777 test fns">
+  <title>rust tests: 3,777 test fns</title>
   <defs>
-    <clipPath id="r"><rect width="277" height="24" rx="6" fill="#fff"/></clipPath>
+    <clipPath id="r"><rect width="220" height="24" rx="6" fill="#fff"/></clipPath>
   </defs>
   <g clip-path="url(#r)">
-    <rect width="98" height="24" fill="#0C0F19"/>
-    <rect x="98" width="179" height="24" fill="#10141F"/>
-    <line x1="98" y1="0" x2="98" y2="24" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    <rect width="91" height="24" fill="#0C0F19"/>
+    <rect x="91" width="129" height="24" fill="#10141F"/>
+    <line x1="91" y1="0" x2="91" y2="24" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
   </g>
-  <rect x="0.5" y="0.5" width="276" height="23" rx="5.5" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-  <circle cx="110.0" cy="12" r="2.5" fill="#8FB0FF"/>
+  <rect x="0.5" y="0.5" width="219" height="23" rx="5.5" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
+  <circle cx="103.0" cy="12" r="2.5" fill="#34D399"/>
   <g text-anchor="middle" font-family="JetBrains Mono,ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="500">
-    <text x="49.0" y="15.5" fill="#8A90A0">rust source</text>
-    <text x="195.5" y="15.5" fill="#F4F6FA">3,792 test attributes</text>
+    <text x="45.5" y="15.5" fill="#8A90A0">rust tests</text>
+    <text x="163.5" y="15.5" fill="#F4F6FA">3,777 test fns</text>
   </g>
 </svg>
