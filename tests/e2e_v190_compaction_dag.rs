@@ -1457,3 +1457,151 @@ fn test_e2e_9_concurrent_thread_safe_rehydration() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_rehydrate_sees_turns_ingested_after_recorded_trace_head() {
+    use trajectdb::{Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("rehydrate_after_recorded_head");
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let tid_with_head = TraceId::new_random();
+    let tid_without_head = TraceId::new_random();
+    let tid_with_hex = tid_with_head.to_hex();
+    let tid_without_hex = tid_without_head.to_hex();
+
+    let m0 = ChatMessage::new("system", "You are a systems assistant.");
+    let m1 = ChatMessage::new("user", "Inspect module alpha.");
+    let m2 = ChatMessage::new("assistant", "Module alpha checked.");
+    let summary = ChatMessage::new("system", "[Summary] Inspected module alpha.");
+    let post_p = ChatMessage::new("user", "Proceed to phase two.");
+    let user2 = ChatMessage::new("user", "Now check module beta.");
+    let assistant2 = ChatMessage::new("assistant", "Module beta checked.");
+
+    for (tid, tid_hex, record_head) in [
+        (tid_with_head, &tid_with_hex, true),
+        (tid_without_head, &tid_without_hex, false),
+    ] {
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            input_messages: vec![m0.clone(), m1.clone(), m2.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let pre_spans = db.get_trace_spans(&tid).unwrap();
+        let pre_head = pre_spans[0].context_dag_head.expect("pre_head");
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 2,
+            input_messages: vec![summary.clone(), post_p.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let spans_after_p = db.get_trace_spans(&tid).unwrap();
+        let p_head = spans_after_p
+            .iter()
+            .find(|s| s.step_index == 2)
+            .unwrap()
+            .context_dag_head
+            .expect("p_head");
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 2_500,
+            end_ns: 2_600,
+            step_index: 2,
+            input_messages: vec![summary.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let spans_all = db.get_trace_spans(&tid).unwrap();
+        let sum_head = spans_all
+            .iter()
+            .find(|s| s.start_ns == 2_500)
+            .unwrap()
+            .context_dag_head
+            .expect("sum_head");
+
+        let edge = CompactionEdge::new(
+            tid_hex.clone(),
+            "default",
+            1,
+            pre_head.0,
+            vec![pre_head.0],
+            sum_head.0,
+            Some(p_head.0),
+            2_900,
+            100,
+            20,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        db.record_compaction_edge(edge).unwrap();
+        if record_head {
+            db.record_compaction_trace_head(tid_hex, "default", p_head.0)
+                .unwrap();
+        }
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 5_000,
+            end_ns: 6_000,
+            step_index: 3,
+            input_messages: vec![
+                summary.clone(),
+                post_p.clone(),
+                user2.clone(),
+                assistant2.clone(),
+            ],
+            ..Span::default()
+        })
+        .unwrap();
+    }
+
+    // Positive control: trace without recorded head sees all 4 live turns.
+    let ctrl_exact = db
+        .rehydrate_trajectory(&tid_without_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    assert_eq!(ctrl_exact.turns.len(), 4);
+    let ctrl_full = db
+        .rehydrate_trajectory(&tid_without_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+
+    // Trigger: trace WITH recorded head must match the control in BOTH modes.
+    let got_exact = db
+        .rehydrate_trajectory(&tid_with_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    assert_eq!(
+        got_exact.turns.len(),
+        ctrl_exact.turns.len(),
+        "EXACT_LLM with recorded trace_head must see turns ingested after compaction"
+    );
+    let got_full = db
+        .rehydrate_trajectory(&tid_with_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    assert_eq!(
+        got_full.turns.len(),
+        ctrl_full.turns.len(),
+        "FULL_LOSSLESS with recorded trace_head must see turns ingested after compaction"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -53433,22 +53433,83 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        let _ = handle.compaction_edges_for_trace(trace_id, tenant_id)?;
+        let edges = handle.compaction_edges_for_trace(trace_id, tenant_id)?;
         let recorded_head = handle.trace_head(trace_id, tenant_id)?;
 
-        let mut head_override = None;
-        if recorded_head.is_none() || self.is_stateless_s3() {
-            let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
-            if self.is_stateless_s3() {
-                handle.index_inline_prompts(&mut spans, true);
-            }
-            if recorded_head.is_none() {
-                head_override = spans.iter().rev().find_map(|sp| sp.context_dag_head);
-            }
+        let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
+        if self.is_stateless_s3() {
+            handle.index_inline_prompts(&mut spans, true);
         }
+        let span_head = spans.iter().rev().find_map(|sp| sp.context_dag_head);
+        let head_override = match (span_head, recorded_head) {
+            (Some(sh), None) => Some(sh),
+            (Some(sh), Some(rh)) => {
+                if sh.0 == rh
+                    || Self::is_span_head_behind_recorded_head(&handle, sh, Hash256(rh), &edges)?
+                {
+                    None
+                } else {
+                    Some(sh)
+                }
+            }
+            (None, _) => None,
+        };
 
         rehydrate_trajectory_with_handle(&handle, trace_id, tenant_id, head_override, mode)
     }
+
+/// Returns `true` if `candidate` is an ancestor of (or equal to) `descendant` in the Merkle-DAG.
+fn is_dag_ancestor(
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+    candidate: Hash256,
+    descendant: Hash256,
+) -> Result<bool> {
+    let mut curr = Some(descendant);
+    let mut steps = 0usize;
+    while let Some(h) = curr {
+        if h == candidate {
+            return Ok(true);
+        }
+        steps += 1;
+        if steps > 100_000 {
+            break;
+        }
+        let Some(node) = merkle.resolve_dag_node(h)? else {
+            break;
+        };
+        curr = node.parent_hash;
+    }
+    Ok(false)
+}
+
+/// Returns `true` when the latest span's `context_dag_head` (`span_head`) represents an earlier
+/// point in the trace than `recorded_head` (either directly an ancestor of `recorded_head`, or
+/// already superseded by a compaction edge while `recorded_head` is post-compaction).
+fn is_span_head_behind_recorded_head(
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+    span_head: Hash256,
+    recorded_head: Hash256,
+    edges: &[CompactionEdge],
+) -> Result<bool> {
+    if Self::is_dag_ancestor(merkle, span_head, recorded_head)? {
+        return Ok(true);
+    }
+    if Self::is_dag_ancestor(merkle, recorded_head, span_head)? {
+        return Ok(false);
+    }
+    let is_compacted = |target: Hash256| -> Result<bool> {
+        for edge in edges {
+            if edge.pre_compaction_head == target.0
+                || edge.compacted_turn_hashes.contains(&target.0)
+                || Self::is_dag_ancestor(merkle, target, Hash256(edge.pre_compaction_head))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    Ok(is_compacted(span_head)? && !is_compacted(recorded_head)?)
+}
 
     /// Analyze context-compaction compression ratios, cumulative tokens saved, dropped-entity recall,
     /// and KV-cache cliff attribution for `trace_id` under strict fail-closed tenant isolation.
