@@ -4928,6 +4928,7 @@ struct ShardSnapshotPayload {
     mv_catalog_json: Option<String>,
     dictionaries_json: Option<String>,
     lww_tombstones: Vec<(SpanLwwKey, u64)>,
+    media_state_chunks: Vec<String>,
 }
 
 /// Whether a Multi-Raft snapshot at `apply_level` with `active_features` encodes and decodes
@@ -5053,6 +5054,18 @@ impl ShardSnapshotPayload {
             m.insert(
                 "lww_tombstones".into(),
                 encode_lww_tombstones_json(&self.lww_tombstones),
+            );
+        }
+        if !self.media_state_chunks.is_empty() {
+            m.insert(
+                "media_state_chunks".into(),
+                JsonValue::Array(
+                    self.media_state_chunks
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
             );
         }
         let effective_level =
@@ -5193,6 +5206,15 @@ impl ShardSnapshotPayload {
             .and_then(|x| x.as_str())
             .map(|s| s.to_string());
         let lww_tombstones = decode_lww_tombstones_json(&v, "multi-raft snapshot")?;
+        let media_state_chunks: Vec<String> = v
+            .get("media_state_chunks")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok((
             Self {
                 snapshot_format_version,
@@ -5209,6 +5231,7 @@ impl ShardSnapshotPayload {
                 mv_catalog_json,
                 dictionaries_json,
                 lww_tombstones,
+                media_state_chunks,
             },
             apply_level,
             use_internal_floats,
@@ -5332,6 +5355,9 @@ struct SnapshotStreamChunk {
     /// Durable LWW span tombstone watermarks `(key, deleted_version)` carried by level-2+
     /// snapshots so catch-up replicas converge on the exact durable tombstone store.
     lww_tombstones: Vec<(SpanLwwKey, u64)>,
+    /// Bounded media/ACL/video/spatial snapshot chunk (JSON envelope carrying referenced Merkle
+    /// blobs, `media_acl` grants, `video_gop` tracks, and `spatial_4d` indexes).
+    media_state_json: Option<String>,
 }
 
 /// MV catalog and dictionary state split into a definitions document and bounded parts,
@@ -5560,6 +5586,12 @@ impl SnapshotStreamChunk {
             m.insert(
                 "lww_tombstones".into(),
                 encode_lww_tombstones_json(&self.lww_tombstones),
+            );
+        }
+        if let Some(ref media_json) = self.media_state_json {
+            m.insert(
+                "media_state".into(),
+                JsonValue::String(media_json.clone()),
             );
         }
         let root = JsonValue::Object(m);
@@ -5809,6 +5841,10 @@ impl SnapshotStreamChunk {
             })
             .unwrap_or_default();
         let lww_tombstones = decode_lww_tombstones_json(&v, "stream snapshot chunk")?;
+        let media_state_json = v
+            .get("media_state")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
         let chunk = Self {
             snapshot_format_version,
             shard_id,
@@ -5829,6 +5865,7 @@ impl SnapshotStreamChunk {
             active_features,
             catalog_part,
             lww_tombstones,
+            media_state_json,
         };
         Ok(Some((chunk, stamped_level)))
     }
@@ -5933,6 +5970,7 @@ fn legacy_catalog_chunks_from_parts(
             active_features: template.active_features.clone(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let raw = chunk.to_raw_json_at_level(template_apply_level);
         if raw.len() > max_raw_bytes {
@@ -7789,6 +7827,9 @@ struct PendingStreamInstall {
     /// Sequence numbers of staged chunks that carry durable LWW tombstones, replayed once the
     /// last chunk has arrived.
     tombstone_chunks: Vec<usize>,
+    /// Sequence numbers of staged chunks that carry media blobs, media ACLs, video GOP tracks,
+    /// or spatial 4D indexes, replayed after trace reconciliation and before catalog finalize.
+    media_chunks: Vec<usize>,
     /// Total number of spans staged across `data_chunks`, used to select bounded-memory
     /// bulk replay without holding span keys in RAM during chunk staging.
     staged_span_count: usize,
@@ -10584,6 +10625,7 @@ impl ShardRaftGroup {
                     keyed_chunks: Vec::new(),
                     data_chunks: Vec::new(),
                     tombstone_chunks: Vec::new(),
+                    media_chunks: Vec::new(),
                     staged_span_count: 0,
                     fencing_term: chunk.fencing_term,
                     fencing_leader_id: chunk.fencing_leader_id,
@@ -10653,6 +10695,9 @@ impl ShardRaftGroup {
         }
         if !chunk.lww_tombstones.is_empty() {
             session.tombstone_chunks.push(chunk.chunk_seq);
+        }
+        if chunk.media_state_json.is_some() {
+            session.media_chunks.push(chunk.chunk_seq);
         }
 
         // Every chunk of a stream carries the same activated features and shard apply level;
@@ -11040,6 +11085,22 @@ impl ShardRaftGroup {
                         for (k, _) in part.lww_tombstones {
                             next_tomb_traces.insert(k.trace_id);
                         }
+                    }
+                }
+
+                // Import referenced media blobs, media ACL grants, video GOP tracks, and spatial
+                // 4D indexes AFTER trace purge reconciliation so live snapshot blobs/ACLs are
+                // never removed by purging a stale or partially-deleted local trace.
+                for (i, &seq) in session.media_chunks.iter().enumerate() {
+                    let (part, _) =
+                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                    if let Some(ref media_json) = part.media_state_json {
+                        self.db
+                            .import_snapshot_media_state_json(media_json, !shared_store)?;
+                    }
+                    drop(part);
+                    if (i + 1).is_multiple_of(32) {
+                        maybe_trim_snapshot_allocator();
                     }
                 }
 
@@ -11603,6 +11664,10 @@ impl ShardRaftGroup {
         // Restore shard-local eval scores (idempotent upsert by `EvalScore::lsm_key`)!
         if !snap.scores.is_empty() {
             self.db.put_scores(snap.scores.clone())?;
+        }
+        for media_json in &snap.media_state_chunks {
+            self.db
+                .import_snapshot_media_state_json(media_json, !shared_store)?;
         }
         let mut table_id_remap = HashMap::new();
         if let Some(ref ct_json) = snap.custom_tables_json {
@@ -27418,6 +27483,7 @@ where
                     active_features: tmpl.active_features.clone(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    media_state_json: None,
                 },
                 tmpl.apply_level,
             )
@@ -27438,6 +27504,7 @@ where
         let only_keyed = chunk.keyed_tables_json.is_some()
             && chunk.spans.is_empty()
             && chunk.scores.is_empty()
+            && chunk.media_state_json.is_none()
             && !chunk.carries_catalog();
         if only_keyed {
             continue;
@@ -28284,6 +28351,7 @@ fn compact_snapshot_io(
          databases_json: Option<String>,
          catalog_part: Option<SnapshotCatalogPart>,
          lww_tombstones: Vec<(SpanLwwKey, u64)>,
+         media_state_json: Option<String>,
          seq: usize|
          -> Result<()> {
             // Shared-database shard-scoped snapshots carry format version 4 so a node rolled back
@@ -28320,6 +28388,7 @@ fn compact_snapshot_io(
                 active_features: active_features.clone(),
                 catalog_part,
                 lww_tombstones,
+                media_state_json,
             };
             let bytes = chunk.to_bytes_at_level(Some(snapshot_apply_level));
             let disk_bytes = encrypt_snapshot_chunk_for_disk(
@@ -28369,6 +28438,7 @@ fn compact_snapshot_io(
             None,
             None,
             Vec::new(),
+            None,
             seq,
         )
     };
@@ -28566,6 +28636,7 @@ fn compact_snapshot_io(
                     None,
                     None,
                     batch,
+                    None,
                     chunk_count,
                 )?;
                 chunk_count += 1;
@@ -28573,6 +28644,31 @@ fn compact_snapshot_io(
             },
         )?;
     }
+
+    // Stream referenced media blobs (raw blobs, FastCDC manifests + chunks, lossless images),
+    // media ACL grants, video GOP tracks, and spatial 4D indexes in bounded ~1 MiB chunks so a
+    // rebuilt replica restores full multimodal/video/spatial readability and tenant ACLs.
+    db.stream_snapshot_media_state_chunks_for_shard(
+        shard_id,
+        SNAPSHOT_STREAM_KEYED_CHUNK_RAW_BYTES,
+        |media_json| {
+            write_chunk_file_with_catalog(
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Some(media_json),
+                chunk_count,
+            )?;
+            chunk_count += 1;
+            Ok(())
+        },
+    )?;
 
     // Emit each catalog component in its own dedicated chunk so large MV state, dictionaries,
     // databases, and built-in schema extensions never share a single combined chunk budget.
@@ -28588,6 +28684,7 @@ fn compact_snapshot_io(
         Some(databases_json),
         None,
         Vec::new(),
+        None,
         chunk_count,
     )?;
     chunk_count += 1;
@@ -28607,6 +28704,7 @@ fn compact_snapshot_io(
             None,
             Some(part),
             Vec::new(),
+            None,
             chunk_count,
         )?;
         chunk_count += 1;
@@ -29666,6 +29764,7 @@ mod tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         InstallSnapshotReq {
             term,
@@ -29865,6 +29964,7 @@ mod tests {
                         databases_json: None, mv_catalog_json: None, dictionaries_json: None,
                         active_features: BTreeMap::new(), catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        media_state_json: None,
                     }
                     .to_bytes()
                 } else {
@@ -29877,6 +29977,7 @@ mod tests {
                         builtin_schema_extensions_json: None, databases_json: None,
                         mv_catalog_json: None, dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        media_state_chunks: Vec::new(),
                     }
                     .to_bytes()
                 }
@@ -32341,6 +32442,7 @@ mod tests {
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    media_state_json: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -32356,6 +32458,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    media_state_chunks: Vec::new(),
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::new())?;
             }
@@ -32411,6 +32514,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         };
         let owned = group.install_snapshot_into_db(&snap1, &HashSet::new())?;
         assert!(owned.traces.contains(&TraceId::ZERO));
@@ -32432,6 +32536,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         };
         group.install_snapshot_into_db(&snap2, &owned.traces)?;
         assert!(
@@ -32541,6 +32646,7 @@ mod tests {
                         active_features: BTreeMap::new(),
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        media_state_json: None,
                     };
                     let req1 = InstallSnapshotReq {
                         term: 1,
@@ -32566,6 +32672,7 @@ mod tests {
                         mv_catalog_json: None,
                         dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        media_state_chunks: Vec::new(),
                     };
                     let owned = group.install_snapshot_into_db(&snap1, &HashSet::new())?;
                     assert!(owned.traces.contains(&tid));
@@ -32624,6 +32731,7 @@ mod tests {
                         active_features: BTreeMap::new(),
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        media_state_json: None,
                     };
                     let req2 = InstallSnapshotReq {
                         term: 1,
@@ -32649,6 +32757,7 @@ mod tests {
                         mv_catalog_json: None,
                         dictionaries_json: None,
                         lww_tombstones: Vec::new(),
+                        media_state_chunks: Vec::new(),
                     };
                     group.install_snapshot_into_db(&snap2, &HashSet::from([tid]))?;
                 }
@@ -32784,6 +32893,7 @@ mod tests {
                     active_features: BTreeMap::new(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    media_state_json: None,
                 };
                 let req1 = InstallSnapshotReq {
                     term: 1,
@@ -32809,6 +32919,7 @@ mod tests {
                     mv_catalog_json: None,
                     dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    media_state_chunks: Vec::new(),
                 };
                 let req1 = InstallSnapshotReq {
                     term: 1,
@@ -32953,6 +33064,7 @@ mod tests {
                     active_features: BTreeMap::new(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    media_state_json: None,
                 };
                 let req2 = InstallSnapshotReq {
                     term: 2,
@@ -32978,6 +33090,7 @@ mod tests {
                     mv_catalog_json: None,
                     dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    media_state_chunks: Vec::new(),
                 };
                 let req2 = InstallSnapshotReq {
                     term: 2,
@@ -33187,6 +33300,7 @@ mod tests {
                         active_features: BTreeMap::new(),
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
+                        media_state_json: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -33221,6 +33335,7 @@ mod tests {
                     active_features: BTreeMap::new(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    media_state_json: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 2,
@@ -33251,6 +33366,7 @@ mod tests {
                     mv_catalog_json: None,
                     dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    media_state_chunks: Vec::new(),
                 };
                 let req = InstallSnapshotReq {
                     term: 2,
@@ -33355,6 +33471,7 @@ mod tests {
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    media_state_json: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -33370,6 +33487,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    media_state_chunks: Vec::new(),
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::new())?;
             }
@@ -33634,6 +33752,7 @@ mod tests {
                     mv_catalog_json: None, dictionaries_json: None,
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    media_state_json: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -33649,6 +33768,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    media_state_chunks: Vec::new(),
                 };
                 group.install_snapshot_into_db(&snap, &HashSet::from([tid]))?;
                 assert!(db.get_trace_spans(&tid)?.is_empty());
@@ -33742,6 +33862,7 @@ mod tests {
             mv_catalog_json: None, dictionaries_json: None,
             active_features: BTreeMap::new(), catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let req = InstallSnapshotReq {
             term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -33860,6 +33981,7 @@ mod tests {
                 mv_catalog_json: None, dictionaries_json: None,
                 snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
                 lww_tombstones: Vec::new(),
+                media_state_chunks: Vec::new(),
             };
             group.install_snapshot_into_db(&snap, &HashSet::from([k_tid]))?;
             let after = db.stats()?;
@@ -33936,6 +34058,7 @@ mod tests {
                 mv_catalog_json: None, dictionaries_json: None,
                 active_features: BTreeMap::new(), catalog_part: None,
                 lww_tombstones: Vec::new(),
+                media_state_json: None,
             };
             InstallSnapshotReq {
                 term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -34064,6 +34187,7 @@ mod tests {
             mv_catalog_json: None, dictionaries_json: None, active_features: BTreeMap::new(),
             catalog_part,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         // A receiver that only knows the v2 tag cannot read a chunk that carries a part.
         let raw = String::from_utf8(chunk(1, Some(parts[0].clone())).to_raw_json()).unwrap();
@@ -36223,6 +36347,7 @@ mod tests {
                     active_features: BTreeMap::new(),
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
+                    media_state_json: None,
                 }
                 .to_bytes()
             } else {
@@ -36235,6 +36360,7 @@ mod tests {
                     builtin_schema_extensions_json: None, databases_json: None,
                     mv_catalog_json: None, dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    media_state_chunks: Vec::new(),
                 }
                 .to_bytes()
             };
@@ -36395,6 +36521,7 @@ mod tests {
             builtin_schema_extensions_json: None, databases_json: None,
             mv_catalog_json: None, dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         }
         .to_bytes();
         assert_eq!(
@@ -38508,6 +38635,7 @@ mod tests {
             active_features: features.iter().map(|(f, i)| ((*f).to_string(), *i)).collect(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         // A feature this build does not apply is left out on decode.
         let decoded = SnapshotStreamChunk::try_from_bytes(
@@ -57647,6 +57775,7 @@ mod tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let repair_req = InstallSnapshotReq {
             term: 1,
@@ -59663,6 +59792,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         };
         let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
         let follower_single_db = span_parts_db(&dir.join("follower_single"));
@@ -59761,6 +59891,7 @@ mod tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let lvl1_chunk_text =
             String::from_utf8(lvl1_chunk.to_raw_json_at_level(Some(APPLY_LEVEL_MIN))).unwrap();
@@ -60141,6 +60272,7 @@ mod tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         };
         let single_bytes =
             single_lvl1_feat.to_bytes_at_level_with_features(Some(APPLY_LEVEL_MIN), &active_features_map);
@@ -60434,6 +60566,7 @@ mod tests {
             mv_catalog_json: Some(assembled_l2),
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         };
         let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
         let follower_single_db = span_parts_db(&dir.join("follower_single"));
@@ -60520,6 +60653,7 @@ mod tests {
             mv_catalog_json: Some(l1_whole),
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         };
         let l1_bytes = single_l1.to_bytes_at_level(Some(APPLY_LEVEL_MIN));
         assert!(
@@ -67590,6 +67724,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -67927,6 +68062,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -68151,6 +68287,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -68218,6 +68355,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let upgrade_req = InstallSnapshotReq {
             term: 1,
@@ -71157,6 +71295,7 @@ mod routed_replication_tests {
                 String::from_utf8(src_db.dictionaries().export_state_bytes().unwrap()).unwrap(),
             ),
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         };
         group.install_snapshot_into_db(&snap, &HashSet::new()).unwrap();
         let installed_val = dst_db
@@ -73686,6 +73825,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: vec![(key_snap.clone(), 5)],
+            media_state_chunks: Vec::new(),
         };
         let mut raw_val = {
             let bytes = snap.to_bytes();
@@ -73765,6 +73905,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
+            media_state_chunks: Vec::new(),
         };
         let mut raw_val2 = {
             let bytes = snap2.to_bytes();
@@ -73914,6 +74055,7 @@ mod routed_replication_tests {
             mv_catalog_json: None,
             dictionaries_json: None,
             lww_tombstones: vec![(purged_key.clone(), 4)],
+            media_state_chunks: Vec::new(),
         };
 
         let owned = HashSet::from([tid_purged]);
@@ -74043,6 +74185,7 @@ mod routed_replication_tests {
                 mv_catalog_json: None,
                 dictionaries_json: None,
                 lww_tombstones: vec![(purged_key.clone(), 4)],
+                media_state_chunks: Vec::new(),
             };
             let owned = HashSet::new();
             let _ = group.install_snapshot_into_db_at_level(
@@ -77261,6 +77404,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let chunk1 = SnapshotStreamChunk {
             snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
@@ -77282,6 +77426,7 @@ mod routed_replication_tests {
             active_features: BTreeMap::new(),
             catalog_part: None,
             lww_tombstones: Vec::new(),
+            media_state_json: None,
         };
         let req0 = InstallSnapshotReq {
             term: 2,
@@ -77896,6 +78041,412 @@ mod routed_replication_tests {
         assert!(!db_b.is_multi_raft_apply_halted());
 
         drop((group_b, db_b, group_a, db_a));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_snapshot_transfers_media_bytes_acls_video_tracks_and_spatial_indexes() {
+        use crate::codec::media::PixelFormat;
+        use crate::codec::video_gop::VideoCodec;
+        use crate::engine::AuthenticatedPrincipal;
+        use crate::model::ids::Hash256;
+        use crate::multimodal::{MediaAsset, MediaModality, MediaTrack};
+        use crate::robotics::SensorFrame;
+        use crate::storage::spatial_4d::{BBox3D, Spatial4DEntry};
+        use crate::{RlsPolicy, RoleDef};
+
+        let dir = temp_dir("snap_media_acl_video_spatial");
+        let make_db = |name: &str| {
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join(name).join("db"))).unwrap())
+        };
+        let open_group = |name: &str, node_id: u64, peer_id: u64, db: Arc<TrajectDb>| {
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 19970 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers,
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_leader = make_db("leader");
+        let db_follower = make_db("follower");
+        let leader = open_group("leader", 1, 2, db_leader.clone());
+        let follower = open_group("follower", 2, 1, db_follower.clone());
+
+        let term = {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            let won = rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap();
+            assert!(won);
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        leader.apply_committed().unwrap();
+
+        // Create two tenant-scoped roles to verify media ACL replication.
+        let now = now_unix_nanos();
+        for (role, tenant) in [("role_a", "tenant_a"), ("role_b", "tenant_b")] {
+            db_leader
+                .create_role(RoleDef {
+                    role_name: role.into(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["*".into()]),
+                    api_key: None,
+                    created_ns: now,
+                })
+                .unwrap();
+            db_leader
+                .create_policy(RlsPolicy {
+                    policy_name: format!("pol_{role}"),
+                    table_name: "spans".into(),
+                    role_name: role.into(),
+                    filter_column: "tenant_id".into(),
+                    filter_value: tenant.into(),
+                    created_ns: now,
+                })
+                .unwrap();
+        }
+
+        let principal_a = AuthenticatedPrincipal {
+            actor: "role_a".into(),
+            resolved_role: Some("role_a".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["rls:tenant_id=tenant_a".into()],
+            auth_method: "api_key",
+            unscoped_single_tenant: false,
+            forwarding_credential: None,
+        };
+        let principal_b = AuthenticatedPrincipal {
+            actor: "role_b".into(),
+            resolved_role: Some("role_b".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["rls:tenant_id=tenant_b".into()],
+            auth_method: "api_key",
+            unscoped_single_tenant: false,
+            forwarding_credential: None,
+        };
+
+        // 1. MediaAsset + scoped ACL
+        let tid = TraceId::new_random();
+        let media_bytes = b"SCREENSHOT_PNG_BYTES_FOR_SNAPSHOT_TRANSFER".to_vec();
+        let asset = MediaAsset {
+            asset_id: "asset-snap-1".into(),
+            trace_id: tid,
+            span_id: None,
+            user_id: "user_a".into(),
+            step_index: 1,
+            timestamp_ns: now,
+            modality: MediaModality::Screenshot,
+            mime_type: "image/png".into(),
+            blob_hash: Hash256::ZERO,
+            byte_len: 0,
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+            sample_rate_hz: None,
+            fps: None,
+            codec: "png".into(),
+            transcript: String::new(),
+            caption: "test frame".into(),
+            storage_tier: "hot".into(),
+            attributes: BTreeMap::new(),
+        };
+        let stored_asset = db_leader.put_media_blob(&media_bytes, asset).unwrap();
+        db_leader
+            .record_media_owner_for_principal(&stored_asset.blob_hash.to_hex(), &principal_a)
+            .unwrap();
+
+        // 2. MediaTrack + PCM16 audio chunk + track ACL
+        let track = MediaTrack {
+            track_id: "audio-trk-1".into(),
+            trace_id: tid,
+            session_id: "sess-1".into(),
+            user_id: "user_a".into(),
+            track_name: "user_audio".into(),
+            modality: "AUDIO".into(),
+            codec: "pcm16".into(),
+            sample_rate_hz: Some(16_000),
+            channels: Some(1),
+            fps: None,
+            width: None,
+            height: None,
+            start_ns: now,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        };
+        db_leader.create_media_track(track).unwrap();
+        db_leader
+            .record_media_owner_for_principal("media_track:audio-trk-1", &principal_a)
+            .unwrap();
+        let pcm_samples: Vec<u8> = (0..320u16)
+            .flat_map(|i| ((i.wrapping_mul(137) as i16).wrapping_add(1000)).to_le_bytes())
+            .collect();
+        let stored_chunk = db_leader
+            .append_media_chunk("audio-trk-1", 0, 20, &pcm_samples, Some("hello"), None)
+            .unwrap();
+
+        // 3. Standalone FastCDC blob + lossless raw image + ACLs
+        let fastcdc_bytes: Vec<u8> = (0..12_000usize).map(|i| ((i * 31) & 0xFF) as u8).collect();
+        let fastcdc_info = db_leader.put_blob_fastcdc(&fastcdc_bytes).unwrap();
+        db_leader
+            .record_media_owner_for_principal(&fastcdc_info.blob_hash.to_hex(), &principal_a)
+            .unwrap();
+
+        let img_pixels: Vec<u8> = (0..(16 * 16 * 3)).map(|i| ((i * 17) & 0xFF) as u8).collect();
+        let img_info = db_leader
+            .put_raw_image_lossless(16, 16, PixelFormat::Rgb8, &img_pixels, None)
+            .unwrap();
+        db_leader
+            .record_media_owner_for_principal(&img_info.media_hash.to_hex(), &principal_a)
+            .unwrap();
+
+        // 4. SensorFrame referencing an interned Merkle blob
+        let sensor_bytes = b"LIDAR_POINT_CLOUD_FRAME_BYTES".to_vec();
+        let sensor_hash = db_leader.intern_multimodal_blob(&sensor_bytes).unwrap();
+        let sframe = SensorFrame::from_json(
+            &json::parse(&format!(
+                r#"{{"frame_id":"sf-1","embodiment_id":"bot-1","episode_id":"ep-1","trace_id":"{}","timestamp_ns":{},"step_index":0,"modal_blob_refs":{{"lidar":"{}"}}}}"#,
+                tid.to_hex(),
+                now,
+                sensor_hash.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        db_leader.put_sensor_frame(sframe).unwrap();
+
+        // 5. Video GOP track + multi-cam rig
+        let h264_stream: Vec<u8> = {
+            // Valid Annex-B Baseline SPS (16x16), PPS, IDR keyframe, and P-frame.
+            let mut s = Vec::new();
+            // SPS: profile=66, constraint=0, level=40, minimal RBSP for 16x16
+            s.extend_from_slice(&[
+                0, 0, 0, 1, 0x67, 0x42, 0x00, 0x28, 0xda, 0x0f, 0x0a, 0x68,
+            ]);
+            s.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80]);
+            s.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x01, 0x00, 0x00, 0x00, 0x00, 0xaa, 0xaa]);
+            s.extend_from_slice(&[0, 0, 1, 0x41, 0x9a, 0x01, 0x00, 0x00, 0x00, 0x01, 0x55, 0x55]);
+            s
+        };
+        let video_ts = [1_000_000_000u64, 1_033_333_333u64];
+        db_leader
+            .ingest_video_track(
+                "tenant_a",
+                "trk_front",
+                "cam_front",
+                Some("rig_snap"),
+                VideoCodec::H264,
+                &h264_stream,
+                &video_ts,
+            )
+            .unwrap();
+
+        // 6. Spatial 4D entries
+        db_leader
+            .ingest_spatial_4d(
+                "tenant_a",
+                vec![Spatial4DEntry {
+                    record_id: 42,
+                    timestamp_ns: 1_000_000_000,
+                    x: 10.0,
+                    y: 20.0,
+                    z: 1.5,
+                    class_id: 1,
+                    bbox: Some(BBox3D::new([9.0, 19.0, 1.0], [11.0, 21.0, 2.0]).unwrap()),
+                }],
+            )
+            .unwrap();
+
+        // Positive control on leader BEFORE snapshot: all 6 work on leader.
+        assert_eq!(db_leader.get_media_blob(stored_asset.blob_hash).unwrap(), media_bytes);
+        assert!(db_leader.can_read_media_for_principal(&stored_asset.blob_hash.to_hex(), &principal_a));
+        assert!(!db_leader.can_read_media_for_principal(&stored_asset.blob_hash.to_hex(), &principal_b));
+        assert_eq!(
+            db_leader
+                .get_blob_fastcdc(&fastcdc_info.blob_hash, 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            fastcdc_bytes
+        );
+        assert_eq!(
+            db_leader
+                .get_raw_image_lossless(&img_info.media_hash, 1024 * 1024)
+                .unwrap()
+                .unwrap()
+                .pixels,
+            img_pixels
+        );
+        assert_eq!(db_leader.get_media_blob(sensor_hash).unwrap(), sensor_bytes);
+        assert!(!db_leader.slice_media_track_wav("audio-trk-1", 0, 20).unwrap().is_empty());
+        assert!(
+            db_leader
+                .slice_video_track("tenant_a", "trk_front", 1_000_000_000, 1_100_000_000, "ANNEXB")
+                .is_ok()
+        );
+        assert_eq!(
+            db_leader
+                .query_spatial_4d_bbox("tenant_a", [0.0, 0.0, 0.0], [30.0, 30.0, 5.0], 0, 2_000_000_000, 10)
+                .unwrap()
+                .get("count")
+                .and_then(|v| v.as_i64()),
+            Some(1)
+        );
+
+        // Advance one committed Raft entry and force snapshot compaction on leader.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let idx = rt.node.propose(MultiRaftCmd::Noop.to_bytes()).unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+        }
+        leader.apply_committed().unwrap();
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest.chunk_count;
+            let resp = follower
+                .handle_install_snapshot_chunk(&req, seq, manifest.chunk_count, is_done)
+                .unwrap();
+            assert!(resp.success, "chunk {seq} install must succeed");
+        }
+
+        // Verify ALL 6 on rebuilt follower BEFORE and AFTER restart!
+        let verify_follower = |label: &str, db: &TrajectDb| {
+            assert_eq!(
+                db.get_media_blob(stored_asset.blob_hash)
+                    .unwrap_or_else(|e| panic!("{label}: media asset blob missing: {e}")),
+                media_bytes,
+                "{label}: media asset bytes mismatch"
+            );
+            assert_eq!(
+                db.get_media_blob(stored_chunk.blob_hash)
+                    .unwrap_or_else(|e| panic!("{label}: media chunk blob missing: {e}")),
+                db_leader.get_media_blob(stored_chunk.blob_hash).unwrap(),
+                "{label}: media chunk bytes mismatch"
+            );
+            assert!(
+                !db.slice_media_track_wav("audio-trk-1", 0, 20)
+                    .unwrap_or_else(|e| panic!("{label}: wav slice failed: {e}"))
+                    .is_empty(),
+                "{label}: wav slice empty"
+            );
+            assert_eq!(
+                db.get_blob_fastcdc(&fastcdc_info.blob_hash, 1024 * 1024)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{label}: fastcdc blob missing")),
+                fastcdc_bytes,
+                "{label}: fastcdc bytes mismatch"
+            );
+            assert_eq!(
+                db.get_raw_image_lossless(&img_info.media_hash, 1024 * 1024)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{label}: raw lossless image missing"))
+                    .pixels,
+                img_pixels,
+                "{label}: raw image pixels mismatch"
+            );
+            assert_eq!(
+                db.get_media_blob(sensor_hash)
+                    .unwrap_or_else(|e| panic!("{label}: sensor frame blob missing: {e}")),
+                sensor_bytes,
+                "{label}: sensor frame bytes mismatch"
+            );
+            assert!(
+                db.can_read_media_for_principal(&stored_asset.blob_hash.to_hex(), &principal_a),
+                "{label}: tenant_a must retain media ACL grant"
+            );
+            assert!(
+                !db.can_read_media_for_principal(&stored_asset.blob_hash.to_hex(), &principal_b),
+                "{label}: tenant_b must still be denied media ACL"
+            );
+            assert!(
+                db.can_read_media_for_principal("media_track:audio-trk-1", &principal_a),
+                "{label}: tenant_a must retain track ACL grant"
+            );
+            assert!(
+                db.slice_video_track("tenant_a", "trk_front", 1_000_000_000, 1_100_000_000, "ANNEXB")
+                    .is_ok(),
+                "{label}: video track must be present after snapshot install"
+            );
+            assert!(
+                db.slice_video_track("tenant_a", "rig_snap", 1_000_000_000, 1_100_000_000, "ANNEXB")
+                    .is_ok(),
+                "{label}: multi-cam rig index must be present after snapshot install"
+            );
+            assert_eq!(
+                db.query_spatial_4d_bbox(
+                    "tenant_a",
+                    [0.0, 0.0, 0.0],
+                    [30.0, 30.0, 5.0],
+                    0,
+                    2_000_000_000,
+                    10
+                )
+                .unwrap()
+                .get("count")
+                .and_then(|v| v.as_i64()),
+                Some(1),
+                "{label}: spatial 4D index must be present after snapshot install"
+            );
+        };
+
+        verify_follower("post_install", &db_follower);
+
+        // Restart follower DB and re-verify durability on disk!
+        drop(follower);
+        drop(db_follower);
+        let reopened_follower_db = make_db("follower");
+        verify_follower("post_restart", &reopened_follower_db);
+
+        drop((reopened_follower_db, leader, db_leader));
         let _ = fs::remove_dir_all(&dir);
     }
 }
