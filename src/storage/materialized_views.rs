@@ -2815,6 +2815,45 @@ impl AggregateState {
         )
     }
 
+    /// Verify that a `*Merge` aggregate combinator name matches this stored state kind.
+    pub fn validate_merge_combinator(&self, merge_fn_upper: &str) -> Result<()> {
+        let matches = match merge_fn_upper {
+            "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" => {
+                matches!(self, AggregateState::Count(_))
+            }
+            "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => matches!(self, AggregateState::Sum(_)),
+            "AVGMERGE" | "AVGIFMERGE" | "AVGMERGEIF" => matches!(self, AggregateState::Avg(_)),
+            "MINMERGE" | "MINIFMERGE" | "MINMERGEIF" => matches!(self, AggregateState::Min(_)),
+            "MAXMERGE" | "MAXIFMERGE" | "MAXMERGEIF" => matches!(self, AggregateState::Max(_)),
+            "UNIQMERGE" | "UNIQIFMERGE" | "UNIQMERGEIF" | "UNIQEXACTMERGE"
+            | "UNIQEXACTIFMERGE" | "UNIQEXACTMERGEIF" => matches!(self, AggregateState::Uniq(_)),
+            "QUANTILEMERGE"
+            | "QUANTILESMERGE"
+            | "QUANTILETDIGESTMERGE"
+            | "QUANTILESTDIGESTMERGE"
+            | "QUANTILEEXACTMERGE"
+            | "QUANTILESEXACTMERGE"
+            | "QUANTILEIFMERGE"
+            | "QUANTILEEXACTIFMERGE"
+            | "QUANTILEMERGEIF" => matches!(self, AggregateState::Quantile(_)),
+            "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE" | "ARGMAXMERGEIF" => {
+                matches!(self, AggregateState::ArgMax(_))
+            }
+            "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" | "ARGMINMERGEIF" => {
+                matches!(self, AggregateState::ArgMin(_))
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err(DbError::InvalidArgument(format!(
+                "aggregate function '{}' is incompatible with '{}' materialized view state",
+                merge_fn_upper,
+                self.kind_name()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn write_json_compact(&self, out: &mut String) {
         use std::fmt::Write as _;
         match self {

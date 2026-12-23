@@ -71449,6 +71449,7 @@ fn eval_agg_expr(
                     }
                     if !states.is_empty() {
                         let merged = merge_states(&states)?;
+                        merged.validate_merge_combinator(&merge_fn)?;
                         let mut m = BTreeMap::new();
                         m.insert("__tdb_mv_state__".into(), merged.to_json());
                         return Ok(JsonValue::Object(m));
@@ -71736,6 +71737,7 @@ fn eval_agg_expr(
                     }
                     if !states.is_empty() {
                         let merged = merge_states(&states)?;
+                        merged.validate_merge_combinator(name)?;
                         if is_quantile_merge
                             && eff_args.len() >= 2
                             && let AggregateState::Quantile(ref qs) = merged
@@ -147042,6 +147044,85 @@ mod tests {
             matches!(ct_mv_res, Err(DbError::InvalidArgument(_))),
             "custom-table payload->'env' in MV GROUP BY must be rejected with InvalidArgument, got {ct_mv_res:?}"
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mv_merge_combinator_rejects_mismatched_state_kind() {
+        let dir = test_temp_dir("mv_merge_kind_check");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.ingest_spans(vec![
+            Span {
+                trace_id: TraceId([0x61; 16]),
+                span_id: SpanId([0x62; 8]),
+                model: "gpt-4".into(),
+                user_id: "u1".into(),
+                cost_usd: 10.0,
+                start_ns: 1_000_000,
+                end_ns: 11_000_000,
+                ..Default::default()
+            },
+            Span {
+                trace_id: TraceId([0x63; 16]),
+                span_id: SpanId([0x64; 8]),
+                model: "gpt-4".into(),
+                user_id: "u2".into(),
+                cost_usd: 20.0,
+                start_ns: 2_000_000,
+                end_ns: 22_000_000,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_model_metrics ENGINE = AggregatingMergeTree() ORDER BY model POPULATE AS \
+             SELECT model, sumState(cost_usd) AS spend, uniqState(user_id) AS users, minState(duration_ms) AS min_lat \
+             FROM spans GROUP BY model",
+        )
+        .unwrap();
+
+        let ok_res = db
+            .query("SELECT sumMerge(spend), uniqMerge(users), minMerge(min_lat) FROM mv_model_metrics")
+            .unwrap();
+        assert_eq!(ok_res.rows.len(), 1);
+        assert_eq!(ok_res.rows[0][0].as_f64(), Some(30.0));
+        assert_eq!(ok_res.rows[0][1].as_i64(), Some(2));
+        assert_eq!(ok_res.rows[0][2].as_f64(), Some(10.0));
+
+        for bad_sql in [
+            "SELECT avgMerge(spend) FROM mv_model_metrics",
+            "SELECT sumMerge(users) FROM mv_model_metrics",
+            "SELECT maxMerge(min_lat) FROM mv_model_metrics",
+            "SELECT countMerge(spend) FROM mv_model_metrics",
+        ] {
+            let res = db.query(bad_sql);
+            assert!(
+                matches!(res, Err(DbError::InvalidArgument(_))),
+                "expected InvalidArgument for `{bad_sql}`, got {res:?}"
+            );
+        }
+
+        with_internal_dremel_aggs_allowed(true, || {
+            let ok_partial = db
+                .query("SELECT __MV_STATE_MERGE__('SUMMERGE', spend) FROM mv_model_metrics")
+                .unwrap();
+            assert_eq!(ok_partial.rows.len(), 1);
+            for bad_sql in [
+                "SELECT __MV_STATE_MERGE__('AVGMERGE', spend) FROM mv_model_metrics",
+                "SELECT __MV_STATE_MERGE__('MAXMERGE', min_lat) FROM mv_model_metrics",
+            ] {
+                let res = db.query(bad_sql);
+                assert!(
+                    matches!(res, Err(DbError::InvalidArgument(_))),
+                    "expected InvalidArgument for `{bad_sql}`, got {res:?}"
+                );
+            }
+        });
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
