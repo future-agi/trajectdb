@@ -461,3 +461,171 @@ fn test_show_tree_deep_chain_no_stack_overflow() {
     drop(db_arc);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cluster_where_trajectory_matches_and_similar_to() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_atql_where_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let r1 = SpanId::new_random();
+    let r2 = SpanId::new_random();
+
+    db.ingest_spans(vec![
+        Span {
+            trace_id: t1,
+            span_id: r1,
+            kind: SpanKind::Agent,
+            agent_name: "RetryAgent".into(),
+            start_ns: 1_000,
+            end_ns: 9_000,
+            step_index: 0,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            parent_span_id: Some(r1),
+            kind: SpanKind::Tool,
+            tool_name: "bash".into(),
+            status: SpanStatus::Error,
+            status_message: "timeout rate limit exceeded".into(),
+            output_text: "timeout rate limit exceeded".into(),
+            start_ns: 2_000,
+            end_ns: 3_000,
+            step_index: 1,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            parent_span_id: Some(r1),
+            kind: SpanKind::Tool,
+            tool_name: "bash".into(),
+            status: SpanStatus::Ok,
+            output_text: "retry succeeded".into(),
+            start_ns: 4_000,
+            end_ns: 5_000,
+            step_index: 2,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t2,
+            span_id: r2,
+            kind: SpanKind::Agent,
+            agent_name: "MathAgent".into(),
+            start_ns: 10_000,
+            end_ns: 19_000,
+            step_index: 0,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t2,
+            span_id: SpanId::new_random(),
+            parent_span_id: Some(r2),
+            kind: SpanKind::Tool,
+            tool_name: "python".into(),
+            status: SpanStatus::Error,
+            status_message: "division by zero".into(),
+            output_text: "division by zero".into(),
+            start_ns: 11_000,
+            end_ns: 12_000,
+            step_index: 1,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+
+    // Positive control: plain column predicate clusters both ERROR spans.
+    let all_err = db
+        .query("CLUSTER FAILURES K = 2 WHERE status = 'ERROR'")
+        .unwrap();
+    let total_all: i64 = all_err
+        .rows
+        .iter()
+        .map(|r| r[1].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(total_all, 2, "control CLUSTER FAILURES must cluster both errors");
+
+    // TRAJECTORY predicate: must cluster only t1's failure (count == 1).
+    let traj_pos = db
+        .query("CLUSTER FAILURES K = 2 WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash)'")
+        .unwrap();
+    let total_traj_pos: i64 = traj_pos
+        .rows
+        .iter()
+        .map(|r| r[1].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        total_traj_pos, 1,
+        "CLUSTER WHERE TRAJECTORY must match the 1 error span in the matching trace, got rows={:?}",
+        traj_pos.rows
+    );
+
+    // NOT TRAJECTORY predicate: must cluster only t2's failure (count == 1, NOT 2).
+    let traj_neg = db
+        .query("CLUSTER FAILURES K = 2 WHERE NOT TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash)'")
+        .unwrap();
+    let total_traj_neg: i64 = traj_neg
+        .rows
+        .iter()
+        .map(|r| r[1].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        total_traj_neg, 1,
+        "CLUSTER WHERE NOT TRAJECTORY must exclude matching trace and leave only 1 error, got rows={:?}",
+        traj_neg.rows
+    );
+
+    // MATCHES predicate: must cluster only t1's timeout error.
+    let match_pos = db
+        .query("CLUSTER FAILURES K = 2 WHERE MATCHES 'timeout'")
+        .unwrap();
+    let total_match_pos: i64 = match_pos
+        .rows
+        .iter()
+        .map(|r| r[1].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        total_match_pos, 1,
+        "CLUSTER WHERE MATCHES must match the 1 timeout error, got rows={:?}",
+        match_pos.rows
+    );
+
+    // NOT MATCHES predicate: must cluster only t2's error (count == 1, NOT 2).
+    let match_neg = db
+        .query("CLUSTER FAILURES K = 2 WHERE NOT MATCHES 'timeout'")
+        .unwrap();
+    let total_match_neg: i64 = match_neg
+        .rows
+        .iter()
+        .map(|r| r[1].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        total_match_neg, 1,
+        "CLUSTER WHERE NOT MATCHES must exclude timeout error and leave only 1 error, got rows={:?}",
+        match_neg.rows
+    );
+
+    // SIMILAR_TO predicate: must find clusters.
+    let sim_pos = db
+        .query("CLUSTER FAILURES K = 2 WHERE SIMILAR_TO 'timeout rate limit exceeded' TOP 5")
+        .unwrap();
+    let total_sim_pos: i64 = sim_pos
+        .rows
+        .iter()
+        .map(|r| r[1].as_i64().unwrap_or(0))
+        .sum();
+    assert!(
+        total_sim_pos >= 1,
+        "CLUSTER WHERE SIMILAR_TO must find matching failure clusters, got rows={:?}",
+        sim_pos.rows
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

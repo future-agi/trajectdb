@@ -32178,9 +32178,26 @@ impl TrajectDb {
             s.insert(ef.to_string());
             s
         });
+        let mut trajectory_patterns: Vec<String> = Vec::new();
+        let mut fulltext_queries: Vec<String> = Vec::new();
+        let mut vector_queries: Vec<(String, usize)> = Vec::new();
+        if let Some(wc) = where_clause {
+            crate::query::executor::validate_constant_regexes_in_expr_pub(wc)?;
+            crate::query::executor::collect_and_validate_cluster_where(
+                wc,
+                &mut trajectory_patterns,
+                &mut fulltext_queries,
+                &mut vector_queries,
+            )?;
+        }
+        let has_trajectory_where = !trajectory_patterns.is_empty();
         let filter = SpanScanFilter {
-            experiment_ids: exp_set.as_ref(),
-            status: if only_errors {
+            experiment_ids: if has_trajectory_where {
+                None
+            } else {
+                exp_set.as_ref()
+            },
+            status: if only_errors && !has_trajectory_where {
                 Some(SpanStatus::Error)
             } else {
                 None
@@ -32190,28 +32207,65 @@ impl TrajectDb {
             } else {
                 Some(scan_rls_policies.as_slice())
             },
-            // Only cap at 50k AFTER span RLS filtering; if an unpushed entity-only RLS policy exists,
-            // do not prematurely cap before entity-level RLS so another tenant's spans cannot starve!
-            limit: if has_deferred_entity_rls || exclude.is_some() {
+            // Only cap at 50k AFTER span RLS filtering; if an unpushed entity-only RLS policy or
+            // whole-trace TRAJECTORY predicate exists, do not prematurely cap before evaluation!
+            limit: if has_deferred_entity_rls || exclude.is_some() || has_trajectory_where {
                 None
             } else {
                 Some(50_000)
             },
             ..Default::default()
         };
-        if let Some(wc) = where_clause {
-            crate::query::executor::validate_constant_regexes_in_expr_pub(wc)?;
-        }
         let raw_spans = self.scan_spans_bounded(&filter)?;
 
+        let mut eval_ctx = crate::query::executor::span_eval_context_for_dialect(false);
         let where_needs_payload = where_clause
             .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
+        let candidate_spans: Vec<Span> = if has_trajectory_where
+            || !fulltext_queries.is_empty()
+            || !vector_queries.is_empty()
+        {
+            let mut rls_visible: Vec<Span> = Vec::with_capacity(raw_spans.len());
+            for s in raw_spans {
+                if let Some(ex) = exclude
+                    && ex.should_exclude_span(&s)
+                {
+                    continue;
+                }
+                if !span_rls_policies.is_empty()
+                    && !span_matches_rls_policies(&s, &span_rls_policies)
+                {
+                    continue;
+                }
+                rls_visible.push(s);
+            }
+            let visible_refs: Vec<&Span> = rls_visible.iter().collect();
+            crate::query::executor::populate_cluster_where_context(
+                self,
+                &trajectory_patterns,
+                &fulltext_queries,
+                &vector_queries,
+                &visible_refs,
+                &mut eval_ctx,
+            )?;
+            rls_visible
+        } else {
+            raw_spans
+        };
+
         let mut filtered: Vec<Span> = Vec::new();
-        for mut s in raw_spans {
-            if let Some(ex) = exclude
-                && ex.should_exclude_span(&s)
-            {
-                continue;
+        for mut s in candidate_spans {
+            if !has_trajectory_where && fulltext_queries.is_empty() && vector_queries.is_empty() {
+                if let Some(ex) = exclude
+                    && ex.should_exclude_span(&s)
+                {
+                    continue;
+                }
+                if !span_rls_policies.is_empty()
+                    && !span_matches_rls_policies(&s, &span_rls_policies)
+                {
+                    continue;
+                }
             }
             if only_errors && s.status != SpanStatus::Error {
                 continue;
@@ -32221,17 +32275,15 @@ impl TrajectDb {
             {
                 continue;
             }
-            if !span_rls_policies.is_empty() && !span_matches_rls_policies(&s, &span_rls_policies) {
-                continue;
-            }
             if let Some(wc) = where_clause {
                 if where_needs_payload {
                     // Hydrate Merkle payloads lock-free before payload WHERE / text sketch.
                     let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
                         .map_err(map_span_hydration_error)?;
                 }
-                if !crate::query::executor::eval_where_on_span_with_dialect_checked(wc, &s, false)?
-                {
+                if !crate::query::executor::eval_where_on_span_with_ctx_checked(
+                    wc, &s, &eval_ctx,
+                )? {
                     continue;
                 }
                 if !where_needs_payload {

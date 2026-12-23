@@ -122342,6 +122342,235 @@ fn reorder_inner_joins_with_cbo(db: &TrajectDb, stmt: &mut SelectStmt) {
     stmt.joins = ordered;
 }
 
+/// Collect `TRAJECTORY`, `MATCHES`, and `SIMILAR_TO` predicates from a `CLUSTER ... WHERE`
+/// expression while rejecting unsupported subquery, window, and aggregate expressions.
+pub(crate) fn collect_and_validate_cluster_where(
+    expr: &Expr,
+    trajectory_patterns: &mut Vec<String>,
+    fulltext_queries: &mut Vec<String>,
+    vector_queries: &mut Vec<(String, usize)>,
+) -> Result<()> {
+    match expr {
+        Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_and_validate_cluster_where(
+                    a,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            Ok(())
+        }
+        Expr::Lambda { body, .. } | Expr::UnaryNeg(body) | Expr::Not(body) => {
+            collect_and_validate_cluster_where(
+                body,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. } => collect_and_validate_cluster_where(
+            inner,
+            trajectory_patterns,
+            fulltext_queries,
+            vector_queries,
+        ),
+        Expr::Binary { left, right, .. } => {
+            collect_and_validate_cluster_where(
+                left,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                right,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            collect_and_validate_cluster_where(
+                inner,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                low,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                high,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_and_validate_cluster_where(
+                    op,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            for (cond, res) in branches {
+                collect_and_validate_cluster_where(
+                    cond,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+                collect_and_validate_cluster_where(
+                    res,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            if let Some(el) = else_expr {
+                collect_and_validate_cluster_where(
+                    el,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            Ok(())
+        }
+        Expr::Trajectory(pat) => {
+            if !trajectory_patterns.contains(pat) {
+                trajectory_patterns.push(pat.clone());
+            }
+            Ok(())
+        }
+        Expr::QualifiedTrajectory(qp) => {
+            if !trajectory_patterns.contains(&qp.1) {
+                trajectory_patterns.push(qp.1.clone());
+            }
+            Ok(())
+        }
+        Expr::Matches(q) => {
+            if !fulltext_queries.contains(q) {
+                fulltext_queries.push(q.clone());
+            }
+            Ok(())
+        }
+        Expr::SimilarTo { text, top_k } => {
+            if !vector_queries.iter().any(|(t, k)| t == text && *k == *top_k) {
+                vector_queries.push((text.clone(), *top_k));
+            }
+            Ok(())
+        }
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => Err(DbError::InvalidArgument(
+            "WHERE clause in CLUSTER does not support subqueries".into(),
+        )),
+        Expr::Window { .. } | Expr::CountDistinct(_) => Err(DbError::InvalidArgument(
+            "WHERE clause in CLUSTER cannot contain window or aggregate expressions".into(),
+        )),
+    }
+}
+
+/// Populate an [`EvalContext`] with `TRAJECTORY`, `MATCHES`, and `SIMILAR_TO` hit sets for
+/// `CLUSTER ... WHERE` evaluation over RLS-visible spans.
+pub(crate) fn populate_cluster_where_context(
+    db: &TrajectDb,
+    trajectory_patterns: &[String],
+    fulltext_queries: &[String],
+    vector_queries: &[(String, usize)],
+    visible_spans: &[&Span],
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    if !trajectory_patterns.is_empty() {
+        evaluate_trajectory_patterns_over_spans(trajectory_patterns, visible_spans, ctx)?;
+    }
+    if !fulltext_queries.is_empty() {
+        db.sync_secondary_indexes();
+        for q in fulltext_queries {
+            validate_fulltext_query_operands("MATCHES", q)?;
+            let fast_hits: Option<Vec<(TraceId, SpanId)>> = {
+                let guard = db
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let lww_dedup = guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
+                let corpus_rows = (guard.columnar.total_rows() as u64)
+                    .saturating_add(guard.total_memtable_len() as u64);
+                let idx = guard
+                    .indexes
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let ft_wan_hidden =
+                    !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                        && idx
+                            .fulltext
+                            .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
+                if db.stateless_s3().is_none()
+                    && idx.fulltext_complete
+                    && !lww_dedup
+                    && !ft_wan_hidden
+                    && (idx.fulltext.primary_doc_count() as u64) == corpus_rows
+                {
+                    Some(idx.fulltext.matching_docs(q))
+                } else {
+                    None
+                }
+            };
+            let mut sp_set = HashSet::new();
+            let mut tr_set = HashSet::new();
+            if let Some(hits) = fast_hits {
+                for (tid, sid) in hits {
+                    sp_set.insert((tid, sid));
+                    tr_set.insert(tid);
+                }
+            } else {
+                for hit in db.search_fulltext(q, 10_000)? {
+                    sp_set.insert((hit.doc_ref.trace_id, hit.doc_ref.span_id));
+                    tr_set.insert(hit.doc_ref.trace_id);
+                }
+            }
+            ctx.fulltext_hits.insert(q.clone(), sp_set);
+            ctx.fulltext_traces.insert(q.clone(), tr_set);
+        }
+    }
+    if !vector_queries.is_empty() {
+        db.sync_secondary_indexes();
+        for (q, k) in vector_queries {
+            let hits = db.search_vector_text(q, *k)?;
+            let mut sp_set = HashSet::with_capacity(hits.len());
+            let mut tr_set = HashSet::new();
+            for h in hits {
+                sp_set.insert((h.trace_id, h.span_id));
+                tr_set.insert(h.trace_id);
+            }
+            ctx.vector_hits.insert(q.clone(), sp_set);
+            ctx.vector_traces.insert(q.clone(), tr_set);
+        }
+    }
+    Ok(())
+}
+
 /// Collect `TRAJECTORY` patterns and verify that a `WHERE` expression in `ANALYZE KV_CACHE` /
 /// `DETECT AGENT_LOOPS` uses only predicates supported by direct span evaluation.
 fn collect_and_validate_analysis_where(
