@@ -1163,3 +1163,261 @@ fn ivf_delta_restored_after_remote_reattach_on_restart() {
         .unwrap();
     assert_eq!(keep_hits.first().map(|h| h.span_id), Some(keep_sid));
 }
+
+#[test]
+fn new_spans_searchable_in_rest_c_abi_and_sql_with_ivf_attached() {
+    use std::ffi::{CStr, CString};
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_ivf_new_spans_rest_cabi_sql_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let new_tid = TraceId([0xEE; 16]);
+    let new_sid = SpanId([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99]);
+    let new_tid_hex = new_tid.to_hex();
+    let new_sid_hex = new_sid.to_hex();
+    let base_target_sid_hex = SpanId(1u64.to_be_bytes()).to_hex();
+    let q_base = [1.0f32, 0.0, 0.0, 0.0];
+    let q_new = [0.0f32, 1.0, 0.0, 0.0];
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        let addr = srv.addr.to_string();
+
+        // Seed 32 spans in the (x, z) plane so [0, 1, 0, 0] is strictly orthogonal to all base vectors.
+        let mut initial_rows = String::new();
+        let mut build_items = Vec::with_capacity(32);
+        for i in 1u64..=32 {
+            let tid = TraceId([0x11; 16]);
+            let sid = SpanId(i.to_be_bytes());
+            let (x, z) = if i == 1 {
+                (1.0f32, 0.0f32)
+            } else {
+                let a = (i as f32) * 0.08 + 0.15;
+                (a.cos(), a.sin())
+            };
+            let tid_hex = tid.to_hex();
+            let sid_hex = sid.to_hex();
+            initial_rows.push_str(&format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"base_{i}","start_ns":{},"end_ns":{},"embedding":[{x},0,{z},0],"attributes":{{"tenant_id":"t_alpha"}}}}"#,
+                1000 + i * 10,
+                2000 + i * 10
+            ));
+            initial_rows.push('\n');
+            build_items.push(format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","tenant_id":"t_alpha","vector":[{x},0,{z},0]}}"#
+            ));
+        }
+
+        let (st, body) = http_post_text(
+            &addr,
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &initial_rows,
+        );
+        assert_eq!(st, 200, "initial ingest failed: {st} {body}");
+        let (st, body) = http_post_text(&addr, "/", "SYSTEM FLUSH");
+        assert_eq!(st, 200, "initial flush failed: {st} {body}");
+
+        let build_body = format!(
+            r#"{{"dim":4,"nlist":4,"metric":"cosine","items":[{}]}}"#,
+            build_items.join(",")
+        );
+        let (st, body) = http_post_json(&addr, "/api/v1/vectors/build", &build_body);
+        assert_eq!(st, 200, "vectors/build failed: {st} {body}");
+
+        // Positive control: base span is rank 1 via REST IVF search.
+        let (ctrl_hits, idx_used) = rest_ivf_search_unscoped(&addr, &q_base, 5, 4);
+        assert_eq!(idx_used, "ivf");
+        assert_eq!(ctrl_hits[0].1, base_target_sid_hex);
+        assert!(ctrl_hits[0].2 < 1e-4);
+
+        // Ingest a brand-new span (never present in the IVF index!) with vector [0, 1, 0, 0].
+        let new_row = format!(
+            r#"{{"trace_id":"{new_tid_hex}","span_id":"{new_sid_hex}","name":"brand_new","start_ns":5000,"end_ns":6000,"embedding":[0,1,0,0],"attributes":{{"tenant_id":"t_alpha"}}}}"#
+        );
+        let (st, body) = http_post_text(
+            &addr,
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &new_row,
+        );
+        assert_eq!(st, 200, "new span ingest failed: {st} {body}");
+
+        // 1. REST IVF search BEFORE flush (in memtable) must return brand-new span at rank 1.
+        let (hits_mem, idx_mem) = rest_ivf_search_unscoped(&addr, &q_new, 5, 4);
+        assert_eq!(idx_mem, "ivf", "REST must still answer via IVF");
+        assert_eq!(
+            hits_mem.first().map(|h| h.1.as_str()),
+            Some(new_sid_hex.as_str()),
+            "brand-new span missing from REST IVF search before flush: {hits_mem:?}"
+        );
+        assert!(hits_mem[0].2 < 1e-4, "expected d~0, got {}", hits_mem[0].2);
+
+        // Tenant-filtered REST IVF search must also return the brand-new span at rank 1 and exclude other tenants.
+        let t_hits = rest_ivf_search(&addr, &q_new, 5, 4, "t_alpha");
+        assert_eq!(t_hits.first().map(|h| h.1.as_str()), Some(new_sid_hex.as_str()));
+        let other_hits = rest_ivf_search(&addr, &q_new, 5, 4, "t_other");
+        assert!(
+            !other_hits.iter().any(|h| h.1 == new_sid_hex),
+            "other tenant must not see t_alpha new span: {other_hits:?}"
+        );
+
+        // SQL vector search must return brand-new span at rank 1 before flush.
+        let sql_mem = db
+            .query("SELECT span_id, COSINE_DISTANCE(embedding, [0, 1, 0, 0]) AS d FROM spans ORDER BY d ASC LIMIT 1")
+            .unwrap();
+        assert_eq!(sql_mem.rows.len(), 1);
+        assert!(format!("{:?}", sql_mem.rows[0][0]).contains(&new_sid_hex));
+
+        // 2. After SYSTEM FLUSH (brand-new span in a new uncovered segment):
+        let (st, body) = http_post_text(&addr, "/", "SYSTEM FLUSH");
+        assert_eq!(st, 200, "flush failed: {st} {body}");
+        let (hits_flushed, idx_flushed) = rest_ivf_search_unscoped(&addr, &q_new, 5, 4);
+        assert_eq!(idx_flushed, "ivf");
+        assert_eq!(
+            hits_flushed.first().map(|h| h.1.as_str()),
+            Some(new_sid_hex.as_str()),
+            "brand-new span missing from REST IVF search after flush: {hits_flushed:?}"
+        );
+        assert!(hits_flushed[0].2 < 1e-4);
+
+        let sql_flushed = db
+            .query("SELECT span_id, COSINE_DISTANCE(embedding, [0, 1, 0, 0]) AS d FROM spans ORDER BY d ASC LIMIT 1")
+            .unwrap();
+        assert_eq!(sql_flushed.rows.len(), 1);
+        assert!(format!("{:?}", sql_flushed.rows[0][0]).contains(&new_sid_hex));
+
+        srv.stop();
+    }
+
+    // 3. After restart: C ABI must also return the brand-new span at rank 1 with require_index=ivf.
+    unsafe {
+        let c_path = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let h = trajectdb::ffi::trajectdb_open(c_path.as_ptr());
+        assert!(!h.is_null(), "trajectdb_open failed");
+        let req = CString::new(
+            r#"{"vector":[0,1,0,0],"k":5,"nprobe":4,"require_index":"ivf"}"#,
+        )
+        .unwrap();
+        let ptr = trajectdb::ffi::trajectdb_vector_search_json(h, req.as_ptr());
+        assert!(!ptr.is_null(), "C ABI IVF search returned NULL");
+        let raw = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+        trajectdb::ffi::trajectdb_free_string(ptr);
+        assert_eq!(trajectdb::ffi::trajectdb_close(h), 0);
+
+        let parsed = trajectdb::codec::json::parse(&raw).unwrap();
+        assert_eq!(parsed.get("index").and_then(|v| v.as_str()), Some("ivf"));
+        let hits = parsed.get("hits").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(
+            hits.first().and_then(|h| h.get("span_id")).and_then(|v| v.as_str()),
+            Some(new_sid_hex.as_str()),
+            "brand-new span missing from C ABI IVF search after restart: {raw}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sql_vector_topk_keeps_ivf_active_during_live_ingest() {
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_sql_ivf_live_ingest_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Seed 32 spans in a flushed covered segment and build `.tivf`.
+    let mut base_spans = Vec::with_capacity(32);
+    let mut ivf_items = Vec::with_capacity(32);
+    let base_sid = SpanId(1u64.to_be_bytes());
+    for i in 1u64..=32 {
+        let tid = TraceId([0x22; 16]);
+        let sid = SpanId(i.to_be_bytes());
+        let (x, z) = if i == 1 {
+            (1.0f32, 0.0f32)
+        } else {
+            let a = (i as f32) * 0.08 + 0.15;
+            (a.cos(), a.sin())
+        };
+        let v = vec![x, 0.0, z, 0.0];
+        base_spans.push(Span {
+            trace_id: tid,
+            span_id: sid,
+            name: format!("cov_{i}"),
+            embedding: Some(v.clone()),
+            start_ns: 1_000 + i * 10,
+            end_ns: 2_000 + i * 10,
+            ..Span::default()
+        });
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: String::new(),
+            vector: v,
+        });
+    }
+    db.ingest_spans(base_spans).unwrap();
+    db.flush().unwrap();
+    db.build_ivf_vector_index(
+        &ivf_items,
+        &IvfBuildConfig {
+            dim: 4,
+            nlist: 4,
+            ..IvfBuildConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Ingest a brand-new span into the memtable (unflushed!).
+    let new_sid = SpanId(0xAAu64.to_be_bytes());
+    db.ingest_span(Span {
+        trace_id: TraceId([0x33; 16]),
+        span_id: new_sid,
+        name: "live_mem".into(),
+        embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+        start_ns: 9_000,
+        end_ns: 9_500,
+        ..Span::default()
+    })
+    .unwrap();
+
+    // SQL query while memtable is non-empty MUST still use IVF on covered segments AND find the live span!
+    let q_new = parse_query(
+        "SELECT span_id, COSINE_DISTANCE(embedding, [0, 1, 0, 0]) AS d FROM spans ORDER BY d ASC LIMIT 1",
+    )
+    .unwrap();
+    let ctx_mem = QueryExecutionContext::default();
+    let r_mem = execute_statement_with_ctx(&db, q_new.clone(), None, "", &ctx_mem).unwrap();
+    assert_eq!(r_mem.rows[0][0].as_str(), Some(new_sid.to_hex().as_str()));
+    assert!(
+        ctx_mem.exec_stats.vector_topk_ivf_uses() >= 1,
+        "SQL vector top-k must keep IVF active on covered segments while memtable is non-empty"
+    );
+
+    // Flush the new span into an uncovered segment and verify IVF stays active for both base and new queries!
+    db.flush().unwrap();
+    let ctx_uncov = QueryExecutionContext::default();
+    let r_uncov = execute_statement_with_ctx(&db, q_new, None, "", &ctx_uncov).unwrap();
+    assert_eq!(r_uncov.rows[0][0].as_str(), Some(new_sid.to_hex().as_str()));
+    assert!(
+        ctx_uncov.exec_stats.vector_topk_ivf_uses() >= 1,
+        "SQL vector top-k must keep IVF active on covered segments when uncovered segments exist"
+    );
+
+    let q_base = parse_query(
+        "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d FROM spans ORDER BY d ASC LIMIT 1",
+    )
+    .unwrap();
+    let ctx_base = QueryExecutionContext::default();
+    let r_base = execute_statement_with_ctx(&db, q_base, None, "", &ctx_base).unwrap();
+    assert_eq!(r_base.rows[0][0].as_str(), Some(base_sid.to_hex().as_str()));
+    assert!(ctx_base.exec_stats.vector_topk_ivf_uses() >= 1);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

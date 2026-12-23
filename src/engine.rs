@@ -1062,15 +1062,20 @@ impl SecondaryIndexes {
         } else {
             self.skipped_explicit_dims.insert(emb.len());
         }
-        if !append_mode
-            && track_ivf_delta
+        if track_ivf_delta
             && let Some(target_dim) = self.target_ivf_dim()
             && target_dim == emb.len()
         {
             let should_note = match &self.ivf_vector {
-                Some(ivf) => ivf.is_deleted(trace_id, span_id) || was_in_delta,
+                // While an IVF index is attached, any newly indexed live span of matching
+                // dimension is either an LWW update (old vector masked) or a brand-new span
+                // absent from the sealed `.tivf` file; both must be tracked in `ivf_delta`.
+                Some(_) => true,
                 None => {
-                    had_prev_vector
+                    // Remote IVF descriptor persisted while detached: track both updates and
+                    // brand-new spans of matching dimension so re-attaching sees them.
+                    !append_mode
+                        || had_prev_vector
                         || was_in_delta
                         || self.remote_excluded_ids.contains(&packed)
                         || self.remote_excluded_traces.contains(&trace_id)
@@ -8354,10 +8359,13 @@ impl TrajectDb {
                 let is_remote_excluded = remote_excluded_ids.contains(&packed)
                     || remote_excluded_traces.contains(&sp.trace_id);
                 let should_note_at_open = if ivf_vector.is_some() {
-                    masked_in_ivf || already_in_delta || was_reconciled_at_open
+                    // Any unflushed WAL span of matching dimension (update or brand-new span)
+                    // may be absent from the sealed `.tivf`; deduplicated on merge if already in it.
+                    true
                 } else {
-                    already_in_delta || is_remote_excluded
+                    already_in_delta || is_remote_excluded || remote_ivf_dim.is_some()
                 };
+                let _ = (masked_in_ivf, was_reconciled_at_open);
                 if should_note_at_open {
                     let tags = extract_ivf_tenant_tags(sp);
                     let overflowed = ivf_delta::note_indexed_for_dim(
@@ -30732,7 +30740,26 @@ impl TrajectDb {
             && (!idx.has_nonempty_hnsw_for_dim(query_vec.len())
                 || ivf.len() as usize > idx.vector.len())
         {
-            return ivf.search(query_vec, k.min(10_000), 0, None);
+            let k_clamped = k.min(10_000);
+            let hits = ivf.search(query_vec, k_clamped, 0, None)?;
+            if idx.ivf_delta.is_empty() {
+                return Ok(hits);
+            }
+            if let Some(prepared) = ivf.prepare_exact_query(query_vec) {
+                let mut scratch = Vec::with_capacity(ivf.dim());
+                let delta_hits = ivf_delta::hits_with_partitions(
+                    &idx.ivf_delta,
+                    &idx.ivf_delta_tenants,
+                    &idx.vector,
+                    &idx.vector_partitions,
+                    ivf.dim(),
+                    k_clamped,
+                    None,
+                    |v| ivf.exact_distance_prepared(&prepared, v, &mut scratch),
+                );
+                return Ok(ivf_delta::merge(hits, delta_hits, k_clamped));
+            }
+            return Ok(hits);
         }
         Ok(idx.search_hnsw_for_dim(query_vec, k.min(10_000)))
     }
@@ -30757,6 +30784,7 @@ impl TrajectDb {
         cfg: &IvfBuildConfig,
     ) -> Result<IvfIndexSummary> {
         self.ensure_writable()?;
+        self.sync_secondary_indexes();
         let (idx_dir, data_dir, db_key_ring, seg_snapshot, capture) = {
             let db = self
                 .inner

@@ -75,6 +75,7 @@ pub(super) struct Snapshot {
     key_ring: Option<crate::crypto::aead::KeyRing>,
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
+    ivf_covered_segments: HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -665,19 +666,26 @@ impl Snapshot {
         } else {
             None
         };
-        let ivf = if !lww && mem.is_empty() && spec.kind == HybridQueryKind::VectorOnly {
-            guard.indexes.read().ok().and_then(|idx| {
-                if segments
-                    .iter()
-                    .all(|s| idx.ivf_covered_segments.contains(&s.zonemap.segment_id))
-                {
-                    idx.ivf_vector.clone()
-                } else {
-                    None
-                }
-            })
+        let (ivf, ivf_covered_segments) = if !lww && spec.kind == HybridQueryKind::VectorOnly {
+            guard
+                .indexes
+                .read()
+                .ok()
+                .and_then(|idx| {
+                    let ivf_arc = idx.ivf_vector.as_ref()?;
+                    if !idx.ivf_covered_segments.is_empty()
+                        && segments
+                            .iter()
+                            .any(|s| idx.ivf_covered_segments.contains(&s.zonemap.segment_id))
+                    {
+                        Some((Some(Arc::clone(ivf_arc)), idx.ivf_covered_segments.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| (None, HashSet::new()))
         } else {
-            None
+            (None, HashSet::new())
         };
         let eval_lsm_snap = if spec.bm25_query.is_some() && spec.bm25_column.is_none() {
             // Budgeted: only the linked-text namespaces are cloned, each charged (`TRA-337`).
@@ -700,7 +708,24 @@ impl Snapshot {
             key_ring,
             eval_lsm_snap,
             ivf,
+            ivf_covered_segments,
         })
+    }
+
+    #[inline]
+    fn is_covered_position(&self, pos: Position) -> bool {
+        self.segments
+            .get(pos.0)
+            .is_some_and(|s| self.ivf_covered_segments.contains(&s.zonemap.segment_id))
+    }
+
+    #[inline]
+    fn has_uncovered_data(&self) -> bool {
+        !self.mem.is_empty()
+            || self
+                .segments
+                .iter()
+                .any(|s| !self.ivf_covered_segments.contains(&s.zonemap.segment_id))
     }
 
     /// The segment iterator skips deleted spans. Track physical positions for
@@ -721,8 +746,14 @@ impl Snapshot {
                 continue;
             }
             scanned += 1;
-            if let Some(ids) = candidates {
-                // Fully covered IVF search: verify only matching identities.
+            if let Some(ids) = candidates
+                && self.ivf_covered_segments.contains(&seg.zonemap.segment_id)
+            {
+                if ids.is_empty() {
+                    continue;
+                }
+                // Covered IVF segment: verify only matching identities from the index while
+                // uncovered segments and the in-memory buffer remain scanned exactly below.
                 // Keep the row buffer bounded even if many rows share a trace.
                 use crate::storage::columnar_seg::ColMask;
                 let bytes = (seg.zonemap.row_count as usize).saturating_mul(24);
@@ -833,7 +864,7 @@ impl Snapshot {
         let count = k.saturating_mul(4).max(64).min(ivf.len() as usize);
         qctx.reserve_memory(count.saturating_mul(128))?;
         let (hits, _) = ivf.search_with_prefilter_stats(qvec, count, 0, None, None, 4)?;
-        if hits.len() < k {
+        if hits.len() < k && !self.has_uncovered_data() {
             return Ok(None);
         }
         Ok(Some(
@@ -1090,10 +1121,16 @@ impl Snapshot {
             } else {
                 None
             };
+            if restrict.is_some() {
+                qctx.exec_stats.note_vector_topk_ivf_use();
+            }
             let scanned = loop {
                 let scanned = self.visit(Some(&hints), restrict.as_ref(), qctx, |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
-                    if restrict.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                    if restrict
+                        .as_ref()
+                        .is_some_and(|ids| self.is_covered_position(pos) && !ids.contains(&id))
+                    {
                         return Ok(());
                     }
                     let Some((score, dist)) = eval_row(pos, &mut sp)? else {
