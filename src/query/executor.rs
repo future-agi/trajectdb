@@ -9427,6 +9427,7 @@ fn execute_statement_inner_body(
             }
             let caller = resolve_caller_identity(db, active_role)?;
             let mut allow_shared_retry = false;
+            let mut role_allows_target = caller.is_admin;
             if let Some(role_name) = active_role {
                 let guard = db
                     .inner
@@ -9444,7 +9445,36 @@ fn execute_statement_inner_body(
                         )));
                     }
                     // WRITE alone permits creation, but not reuse of a shared table.
-                    allow_shared_retry = if_not_exists && role.allows_table(&table_lower);
+                    role_allows_target = role.allows_table(&table_lower);
+                    allow_shared_retry = if_not_exists && role_allows_target;
+                }
+            }
+            if db_name.eq_ignore_ascii_case("default") {
+                let guard = db
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let table_lower = name.to_ascii_lowercase();
+                if effective_table_exists_in(&guard, session_id, &table_lower)? {
+                    if !role_allows_target {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: table '{name}' already exists"
+                        )));
+                    }
+                    if if_not_exists {
+                        return Ok(ok_status_res(&format!("CREATE TABLE {name}"), 0, start));
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "table '{name}' already exists"
+                    )));
+                }
+                if guard.eval_lsm.get_materialized_view(&table_lower)?.is_some() {
+                    if if_not_exists {
+                        return Ok(ok_status_res(&format!("CREATE TABLE {name}"), 0, start));
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "cannot create table '{name}': name conflicts with an existing materialized view"
+                    )));
                 }
             }
             let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
@@ -146864,6 +146894,78 @@ mod tests {
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_create_table_if_not_exists_does_not_shadow_existing_relational_table_or_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_create_if_not_exists_rel_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1, 'a')").unwrap();
+
+        // Positive control: original relational row is readable.
+        let before = db.query("SELECT id, v FROM orders").unwrap();
+        assert_eq!(
+            before.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+
+        // IF NOT EXISTS on an existing relational table must be a no-op, not create a shadowing custom table.
+        db.query("CREATE TABLE IF NOT EXISTS orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        assert!(
+            db.custom_tables().resolve_table_name("orders").is_none(),
+            "CREATE TABLE IF NOT EXISTS must not create a custom table shadowing relational table 'orders'"
+        );
+        let after = db.query("SELECT id, v FROM orders").unwrap();
+        assert_eq!(
+            after.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]],
+            "existing relational rows must remain visible after CREATE TABLE IF NOT EXISTS"
+        );
+
+        // Without IF NOT EXISTS, creating a custom table with the same name must error and preserve rows.
+        let conflict =
+            db.query("CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id");
+        assert!(
+            conflict.is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing relational table must fail"
+        );
+        assert!(db.custom_tables().resolve_table_name("orders").is_none());
+        assert_eq!(
+            db.query("SELECT id, v FROM orders").unwrap().rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+
+        // Stored view collision: IF NOT EXISTS must be a no-op and plain CREATE must error.
+        db.query("CREATE VIEW orders_view AS SELECT id, v FROM orders")
+            .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS orders_view (id INT, v TEXT)")
+            .unwrap();
+        assert!(
+            db.custom_tables()
+                .resolve_table_name("orders_view")
+                .is_none(),
+            "CREATE TABLE IF NOT EXISTS must not create a custom table shadowing view 'orders_view'"
+        );
+        assert_eq!(
+            db.query("SELECT id, v FROM orders_view").unwrap().rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+        let view_conflict =
+            db.query("CREATE TABLE orders_view (id Int64, v String) ENGINE = MergeTree ORDER BY id");
+        assert!(
+            view_conflict.is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing view must fail"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
