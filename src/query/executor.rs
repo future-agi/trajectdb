@@ -93182,7 +93182,7 @@ fn compute_ctseg_left_join_key_counts(
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(bare))?;
             let kind = vj_col_type_kind(&col.col_type)?;
-            let nullable = matches!(col.col_type, CustomColType::Nullable(_));
+            let nullable = col.col_type.is_nullable();
             return Some((is_right, col.name.clone(), kind, nullable));
         }
         let in_l = left_schema
@@ -93198,13 +93198,13 @@ fn compute_ctseg_left_join_key_counts(
                 false,
                 c.name.clone(),
                 vj_col_type_kind(&c.col_type)?,
-                matches!(c.col_type, CustomColType::Nullable(_)),
+                c.col_type.is_nullable(),
             )),
             (None, Some(c)) => Some((
                 true,
                 c.name.clone(),
                 vj_col_type_kind(&c.col_type)?,
-                matches!(c.col_type, CustomColType::Nullable(_)),
+                c.col_type.is_nullable(),
             )),
             _ => None,
         }

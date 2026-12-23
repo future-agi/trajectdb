@@ -714,3 +714,68 @@ fn dimension_group_by_with_null_groups_matches_direct_computation() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn left_join_count_right_low_cardinality_nullable_skips_nulls() {
+    let dir = temp_dir("lj_lc_nullable");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE u_lc (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "CREATE TABLE o_lc (uid Int64, note LowCardinality(Nullable(String))) ENGINE = MergeTree ORDER BY uid",
+    )
+    .unwrap();
+    db.query("CREATE TABLE o_null (uid Int64, note Nullable(String)) ENGINE = MergeTree ORDER BY uid")
+        .unwrap();
+
+    db.query("INSERT INTO u_lc VALUES (1), (2), (3)").unwrap();
+    db.query("INSERT INTO o_lc VALUES (1, NULL), (2, 'ok'), (2, NULL)")
+        .unwrap();
+    db.query("INSERT INTO o_null VALUES (1, NULL), (2, 'ok'), (2, NULL)")
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("u_lc").unwrap();
+            db.custom_tables().flush_table("o_lc").unwrap();
+            db.custom_tables().flush_table("o_null").unwrap();
+        }
+        let expected = vec![
+            vec![i(1), i(0)],
+            vec![i(2), i(1)],
+            vec![i(3), i(0)],
+        ];
+        // Positive control on plain Nullable(String).
+        let ctrl = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_null.note) AS c FROM u_lc LEFT JOIN o_null ON u_lc.id = o_null.uid GROUP BY u_lc.id ORDER BY u_lc.id",
+            None,
+        );
+        assert_rows(&ctrl, &expected, &format!("{phase} Nullable(String) control"));
+
+        // Target: LowCardinality(Nullable(String)) must produce identical counts.
+        let lc = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id ORDER BY u_lc.id",
+            None,
+        );
+        assert_rows(&lc, &expected, &format!("{phase} LowCardinality(Nullable(String))"));
+
+        // Histogram wrapper form must also match.
+        let hist = run(
+            &db,
+            "SELECT c, COUNT(*) FROM (SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id) GROUP BY c ORDER BY c",
+            None,
+        );
+        assert_rows(
+            &hist,
+            &[vec![i(0), i(2)], vec![i(1), i(1)]],
+            &format!("{phase} histogram wrapper"),
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
