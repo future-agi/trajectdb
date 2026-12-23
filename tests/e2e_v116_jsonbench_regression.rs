@@ -656,3 +656,81 @@ fn json_dotted_literal_key_vs_nested_path_flush_parity() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn json_path_object_segment_not_treated_as_null_after_flush() {
+    let dir = temp_test_dir("json_obj_segment_not_null");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE t_obj (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    // Segment 1: scalar `args`.
+    db.query("INSERT INTO t_obj VALUES (1, '{\"args\":\"x\"}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj").unwrap();
+
+    // Segment 2: object `args` plus a row truly missing `args` as positive NULL control.
+    db.query("INSERT INTO t_obj VALUES (2, '{\"args\":{\"q\":1}}'), (3, '{\"other\":9}')")
+        .unwrap();
+
+    for phase in ["before_second_flush", "after_second_flush", "after_optimize"] {
+        match phase {
+            "after_second_flush" => {
+                db.custom_tables().flush_table("t_obj").unwrap();
+            }
+            "after_optimize" => {
+                db.query("OPTIMIZE TABLE t_obj FINAL").unwrap();
+            }
+            _ => {}
+        }
+
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "[{phase}] count(payload.args) must include object-valued segment"
+        );
+
+        let nn = db
+            .query("SELECT count() FROM t_obj WHERE payload.args IS NOT NULL")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&nn[0][0]),
+            2,
+            "[{phase}] WHERE payload.args IS NOT NULL must include object-valued segment"
+        );
+
+        // Positive control: row 3 genuinely lacks `args` and must be counted by IS NULL.
+        let is_null = db
+            .query("SELECT count() FROM t_obj WHERE payload.args IS NULL")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&is_null[0][0]),
+            1,
+            "[{phase}] WHERE payload.args IS NULL positive control"
+        );
+
+        let gb = db
+            .query("SELECT payload.args, count() FROM t_obj GROUP BY payload.args")
+            .unwrap()
+            .rows;
+        let null_grp_cnt: i64 = gb
+            .iter()
+            .filter(|r| matches!(r[0], JsonValue::Null))
+            .map(|r| row_i64(&r[1]))
+            .sum();
+        assert_eq!(
+            null_grp_cnt, 1,
+            "[{phase}] GROUP BY payload.args must only place row 3 in NULL group, got {gb:?}"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

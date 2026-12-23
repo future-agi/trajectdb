@@ -874,6 +874,10 @@ fn extract_ast_obj_shredded(
             if let Some(&(slot, _)) = promoted_map.get(p_str) {
                 overflows[slot] = true;
             }
+            // Record the parent object path in the residual Bloom filter even when every child
+            // field promotes cleanly, so COUNT / GROUP BY / IS NOT NULL targeting `p_str` never
+            // treats an object-valued segment as all-NULL.
+            res_bloom.insert_hash(cur_hash);
             let child_res = extract_ast_obj_shredded(
                 child,
                 prefix,
@@ -1844,6 +1848,9 @@ fn shred_ndjson_obj_streaming(
                     };
                     fnv_extend_raw_key_seg(path_hash, depth > 0, key_bytes)
                 };
+                // Record the parent object path in the residual Bloom filter even when every
+                // nested child promotes cleanly so queries on the parent path never read NULL.
+                res_bloom.insert_hash(child_hash);
                 let saved_out = res_out.len();
                 if wrote_any {
                     res_out.push(b',');
@@ -2028,6 +2035,16 @@ fn alternate_dotted_jshred_spellings(escaped_path: &str) -> Option<Vec<String>> 
         }
     }
     Some(alts)
+}
+
+#[inline]
+fn seg_has_jshred_promoted_child(seg: &CtsegMeta, parent_col_id: u32, escaped_path: &str) -> bool {
+    seg.json_subcols.keys().any(|(pid, p)| {
+        *pid == parent_col_id
+            && p.len() > escaped_path.len()
+            && p.starts_with(escaped_path)
+            && p.as_bytes()[escaped_path.len()] == b'.'
+    })
 }
 
 #[inline]
@@ -2631,7 +2648,11 @@ impl CustomTableStore {
             } else {
                 // Segment lacks a promoted sub-column for `escaped_path`: only safe to treat as
                 // all-NULL if this segment was shredded with a residual Bloom proving 0 residual
-                // occurrences of `escaped_path`!
+                // occurrences of `escaped_path` AND no promoted child sub-column sits under
+                // `escaped_path.` (covers pre-existing segments written before parent hashing).
+                if seg_has_jshred_promoted_child(seg, parent_def.col_id, escaped_path) {
+                    return None;
+                }
                 let bloom = seg.json_residual_blooms.get(&parent_def.col_id)?;
                 if bloom.may_contain_path(escaped_path) {
                     return None;
@@ -2768,6 +2789,9 @@ pub(super) fn resolve_fast_agg_schema_and_cols(
                         unified_sub_id = Some(meta.sub_col_id);
                     }
                 } else {
+                    if seg_has_jshred_promoted_child(seg, parent_def.col_id, escaped_path) {
+                        return None;
+                    }
                     let bloom = seg.json_residual_blooms.get(&parent_def.col_id)?;
                     if bloom.may_contain_path(escaped_path) {
                         return None;
