@@ -1390,6 +1390,76 @@ const CUSTOM_MV_TENANT_COLS: &[&str] = &[
 ];
 
 impl MaterializedViewDef {
+    /// Deterministic BLAKE3 fingerprint of the view's schema-defining fields (source, target,
+    /// group keys, filter, aggregates, tenant/RLS scope, and constant array joins). Used to bind
+    /// persisted `.bin` state and interrupted `POPULATE` staging directories to the exact view
+    /// definition they were built for.
+    pub(crate) fn state_fingerprint(&self) -> String {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "source_table".into(),
+            JsonValue::String(self.source_table.as_str().to_string()),
+        );
+        if let Some(ref t) = self.target_table {
+            m.insert("target_table".into(), JsonValue::String(t.clone()));
+        }
+        m.insert(
+            "group_by_keys".into(),
+            JsonValue::Array(self.group_by_keys.iter().map(|g| g.to_json()).collect()),
+        );
+        if let Some(ref f) = self.where_filter {
+            m.insert("where_filter".into(), f.to_json());
+        }
+        m.insert(
+            "aggregates".into(),
+            JsonValue::Array(self.aggregates.iter().map(|a| a.to_json()).collect()),
+        );
+        if let Some(ref owner) = self.owner_role {
+            m.insert("owner_role".into(), JsonValue::String(owner.clone()));
+        }
+        if let Some(ref ts) = self.tenant_scope {
+            m.insert("tenant_scope".into(), JsonValue::String(ts.clone()));
+        }
+        if !self.rls_filters.is_empty() {
+            m.insert(
+                "rls_filters".into(),
+                JsonValue::Array(
+                    self.rls_filters
+                        .iter()
+                        .map(|(k, v)| {
+                            JsonValue::Array(vec![
+                                JsonValue::String(k.clone()),
+                                JsonValue::String(v.clone()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        if !self.const_array_joins.is_empty() {
+            m.insert(
+                "const_array_joins".into(),
+                JsonValue::Array(
+                    self.const_array_joins
+                        .iter()
+                        .map(|(alias, vals)| {
+                            JsonValue::Array(vec![
+                                JsonValue::String(alias.clone()),
+                                JsonValue::Array(
+                                    vals.iter()
+                                        .map(|s| JsonValue::String(s.clone()))
+                                        .collect(),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        let encoded = JsonValue::Object(m).to_tagged_internal_string();
+        crate::Hash256(crate::crypto::blake3::hash(encoded.as_bytes())).to_hex()
+    }
+
     /// Return `true` if any group key, `WHERE` filter, aggregate expression/condition, or
     /// RLS filter of this view reads source column `col_name` (exact case, matching custom-table
     /// column lookup and `ALTER TABLE ... RENAME COLUMN`).
@@ -2725,6 +2795,24 @@ impl AggregateState {
             AggregateState::ArgMax(_) => "arg_max",
             AggregateState::ArgMin(_) => "arg_min",
         }
+    }
+
+    pub fn matches_mv_func(&self, func: &MvAggregateFunc) -> bool {
+        matches!(
+            (self, func),
+            (AggregateState::Count(_), MvAggregateFunc::Count)
+                | (AggregateState::Sum(_), MvAggregateFunc::Sum)
+                | (AggregateState::Avg(_), MvAggregateFunc::Avg)
+                | (AggregateState::Min(_), MvAggregateFunc::Min)
+                | (AggregateState::Max(_), MvAggregateFunc::Max)
+                | (AggregateState::Uniq(_), MvAggregateFunc::Uniq)
+                | (
+                    AggregateState::Quantile(_),
+                    MvAggregateFunc::Quantile(_) | MvAggregateFunc::Quantiles(_)
+                )
+                | (AggregateState::ArgMax(_), MvAggregateFunc::ArgMax { .. })
+                | (AggregateState::ArgMin(_), MvAggregateFunc::ArgMin { .. })
+        )
     }
 
     pub fn write_json_compact(&self, out: &mut String) {
@@ -5775,6 +5863,8 @@ impl LoadedMv {
             let _ = write!(payload_str, "{}", self.wal_seq as i64);
             push_key(&mut payload_str, "coverage_valid");
             payload_str.push_str(if self.coverage_valid { "true" } else { "false" });
+            push_key(&mut payload_str, "def_fingerprint");
+            crate::codec::json::write_escaped_str(&self.def.state_fingerprint(), &mut payload_str);
             if self.def.source_table == MvSourceTable::Spans {
                 push_key(&mut payload_str, "erasure_aware");
                 payload_str.push_str("true");
@@ -5896,10 +5986,31 @@ impl LoadedMv {
         }
         let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse_tagged_internal(text)?;
+        if let Some(stored_fp) = parsed.get("def_fingerprint").and_then(|x| x.as_str()) {
+            let expected_fp = self.def.state_fingerprint();
+            if stored_fp != expected_fp {
+                return Err(DbError::Corruption(format!(
+                    "MV '{}' state file definition fingerprint mismatch (stored {stored_fp}, expected {expected_fp})",
+                    self.def.name
+                )));
+            }
+        }
         let mut groups = BTreeMap::new();
         if let Some(arr) = parsed.get("groups").and_then(|x| x.as_array()) {
             for item in arr {
                 let (key, entry) = MvGroupEntry::from_json(item, self.def.aggregates.len())?;
+                if entry.states.len() != self.def.aggregates.len()
+                    || entry
+                        .states
+                        .iter()
+                        .zip(self.def.aggregates.iter())
+                        .any(|(st, spec)| !st.matches_mv_func(&spec.func))
+                {
+                    return Err(DbError::Corruption(format!(
+                        "MV '{}' state file aggregate layout does not match view definition",
+                        self.def.name
+                    )));
+                }
                 groups.insert(key, entry);
             }
         }
@@ -6262,6 +6373,10 @@ impl MaterializedViewCatalog {
         } else {
             Vec::new()
         };
+
+        if !read_only {
+            recover_interrupted_populate_dirs(&states_dir, &defs, active_kr)?;
+        }
 
         let mut mvs = HashMap::new();
         for def in defs {
@@ -9620,6 +9735,121 @@ fn load_mv_catalog_defs(
         }
     }
     MvLoadOutcome::Loaded(list)
+}
+
+fn recover_interrupted_populate_dirs(
+    states_dir: &Path,
+    defs: &[MaterializedViewDef],
+    active_kr: Option<&KeyRing>,
+) -> Result<()> {
+    if !states_dir.try_exists()? {
+        return Ok(());
+    }
+    let defs_by_name: HashMap<&str, &MaterializedViewDef> =
+        defs.iter().map(|d| (d.name.as_str(), d)).collect();
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(states_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with(".populate-") && fname.ends_with(".tmp") {
+            dirs.push(path);
+        }
+    }
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    let mut restored_any = false;
+    for dir_path in dirs {
+        let intent_path = dir_path.join("publish.intent");
+        if intent_path.try_exists()? {
+            if let Ok(raw) = fs::read_to_string(&intent_path)
+                && let Ok(parsed) = json::parse_tagged_internal(&raw)
+                && let Some(mv_name) = parsed.get("mv").and_then(|x| x.as_str())
+                && validate_identifier(mv_name).is_ok()
+            {
+                let new_fp = parsed.get("new_def_fp").and_then(|x| x.as_str());
+                let new_created_ns = parsed.get("new_created_ns").and_then(|x| x.as_u64());
+                let had_state = parsed
+                    .get("had_state")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let had_wal = parsed
+                    .get("had_wal")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let committed = defs_by_name.get(mv_name).is_some_and(|d| {
+                    new_fp.is_some_and(|fp| d.state_fingerprint() == fp)
+                        && new_created_ns.is_none_or(|cns| d.created_ns == cns)
+                });
+                if !committed {
+                    let live_bin = states_dir.join(format!("{mv_name}.bin"));
+                    let saved_bin = dir_path.join(format!("{mv_name}.bin"));
+                    if had_state && saved_bin.try_exists()? {
+                        fs::rename(&saved_bin, &live_bin)?;
+                    } else if !had_state {
+                        remove_file_if_exists(&live_bin)?;
+                    }
+                    let live_wal = states_dir.join(format!("{mv_name}.wal"));
+                    let saved_wal = dir_path.join(format!("{mv_name}.wal"));
+                    if had_wal && saved_wal.try_exists()? {
+                        fs::rename(&saved_wal, &live_wal)?;
+                    } else if !had_wal {
+                        remove_file_if_exists(&live_wal)?;
+                    }
+                    restored_any = true;
+                }
+            }
+        } else {
+            // Backwards-compatible recovery for an interrupted staging directory without an
+            // explicit `publish.intent`: restore saved `<mv>.bin` / `<mv>.wal` if the live
+            // `<mv>.bin` no longer matches the persisted view definition.
+            for item in fs::read_dir(&dir_path)? {
+                let item = item?;
+                let saved_path = item.path();
+                let Some(fname) = saved_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some(mv_name) = fname.strip_suffix(".bin") else {
+                    continue;
+                };
+                let Some(&def) = defs_by_name.get(mv_name) else {
+                    continue;
+                };
+                let live_bin = states_dir.join(fname);
+                let live_matches = if live_bin.try_exists()? {
+                    let mut probe = LoadedMv::new(def.clone());
+                    matches!(
+                        load_mv_state_file(&live_bin, &mut probe, active_kr),
+                        MvLoadOutcome::Loaded(())
+                    )
+                } else {
+                    false
+                };
+                if !live_matches {
+                    fs::rename(&saved_path, &live_bin)?;
+                    let saved_wal = dir_path.join(format!("{mv_name}.wal"));
+                    let live_wal = states_dir.join(format!("{mv_name}.wal"));
+                    if saved_wal.try_exists()? {
+                        fs::rename(&saved_wal, &live_wal)?;
+                    } else {
+                        remove_file_if_exists(&live_wal)?;
+                    }
+                    restored_any = true;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir_path);
+    }
+    if restored_any {
+        crate::storage::kernel_io::sync_dir(states_dir)?;
+    }
+    Ok(())
 }
 
 fn load_mv_state_file(

@@ -690,11 +690,30 @@ impl<'a> Population<'a> {
         let state = mv.encode_state_bin(catalog.canonical_non_finite_mode());
         self.ctx.check()?;
         let old = [catalog.state_path(&name), catalog.wal_path(&name)];
+        let had_state = old[0].try_exists()?;
+        let had_wal = old[1].try_exists()?;
         for path in &old {
             if path.try_exists()? {
                 fs::hard_link(path, self.staging.join(path.file_name().unwrap()))?;
             }
         }
+        // Record crash-recovery publish intent in the staging dir BEFORE touching live `.bin`/`.wal`.
+        let mut intent = BTreeMap::new();
+        intent.insert("mv".into(), JsonValue::String(name.clone()));
+        intent.insert(
+            "new_def_fp".into(),
+            JsonValue::String(mv.def.state_fingerprint()),
+        );
+        intent.insert(
+            "new_created_ns".into(),
+            JsonValue::Int(mv.def.created_ns as i64),
+        );
+        intent.insert("had_state".into(), JsonValue::Bool(had_state));
+        intent.insert("had_wal".into(), JsonValue::Bool(had_wal));
+        atomic_write_bytes(
+            &self.staging.join("publish.intent"),
+            JsonValue::Object(intent).to_tagged_internal_string().as_bytes(),
+        )?;
         let mut installed = Vec::new();
         let publish = (|| -> Result<()> {
             for handle in &mut mv.seen_store.runs {
@@ -1710,5 +1729,173 @@ mod tests {
         }
         drop(db);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_populate_replace_crash_before_catalog_commit_does_not_pair_old_def_with_new_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_populate_crash_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let old_ddl = "CREATE MATERIALIZED VIEW m TO m_t POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model";
+        let new_ddl = "CREATE OR REPLACE MATERIALIZED VIEW m TO m_t POPULATE AS SELECT name, sumState(cost_usd) AS c FROM spans GROUP BY name";
+
+        let states_dir = dir.join("mv_states");
+        let catalog_path = dir.join("mv_catalog.json");
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.ingest_spans(vec![Span {
+                trace_id: TraceId([0x11; 16]),
+                span_id: SpanId([0x22; 8]),
+                name: "op-alpha".into(),
+                model: "gpt-4".into(),
+                cost_usd: 42.5,
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_100_000_000,
+                ..Default::default()
+            }])
+            .unwrap();
+            db.flush().unwrap();
+            db.query(old_ddl).unwrap();
+            assert_eq!(
+                db.query("SELECT model, countMerge(c) FROM m_t GROUP BY model")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]]
+            );
+        }
+
+        let saved_catalog = fs::read(&catalog_path).unwrap();
+        let saved_ddls: Vec<(String, Vec<u8>)> = fs::read_dir(&states_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".ddl") {
+                    Some((name, fs::read(e.path()).unwrap()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let old_bin_bytes = fs::read(states_dir.join("m.bin")).unwrap();
+        let old_wal_bytes = fs::read(states_dir.join("m.wal")).ok();
+        let old_seen_ssts: Vec<(String, Vec<u8>)> = fs::read_dir(&states_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("m.seen.") && name.ends_with(".sst") {
+                    Some((name, fs::read(e.path()).unwrap()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                db.query(new_ddl).unwrap();
+            });
+            assert_eq!(
+                db.query("SELECT name, sumMerge(c) FROM m_t GROUP BY name")
+                    .unwrap()
+                    .rows,
+                vec![vec![
+                    JsonValue::String("op-alpha".into()),
+                    JsonValue::Float(42.5),
+                ]]
+            );
+        }
+
+        // Reproduce the exact on-disk state of a crash after `write_mv_state_file` + `reset_wal`
+        // and before `persist_definition` (so old catalog, old `.ddl`, old `m.seen.*.sst`, and the
+        // staging backup of old `m.bin`/`m.wal` are still on disk while live `m.bin` has the new
+        // view's state).
+        for entry in fs::read_dir(&states_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".ddl") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        fs::write(&catalog_path, &saved_catalog).unwrap();
+        for (fname, bytes) in &saved_ddls {
+            fs::write(states_dir.join(fname), bytes).unwrap();
+        }
+        for (fname, bytes) in &old_seen_ssts {
+            fs::write(states_dir.join(fname), bytes).unwrap();
+        }
+        let interrupted_staging = states_dir.join(".populate-crash-sim.tmp");
+        fs::create_dir_all(&interrupted_staging).unwrap();
+        fs::write(interrupted_staging.join("m.bin"), &old_bin_bytes).unwrap();
+        if let Some(wal) = old_wal_bytes {
+            fs::write(interrupted_staging.join("m.wal"), wal).unwrap();
+        }
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            assert!(
+                !db.mv_catalog().is_mv_raft_step_applied("m", 0, 77, 1),
+                "uncommitted REPLACE POPULATE raft step must not be marked applied after crash"
+            );
+            let rows = db
+                .query("SELECT model, countMerge(c) FROM m_t GROUP BY model")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]],
+                "old view definition must recover its intact pre-replace state"
+            );
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                db.query(new_ddl).unwrap();
+            });
+            let after_replay = db
+                .query("SELECT name, sumMerge(c) FROM m_t GROUP BY name")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                after_replay,
+                vec![vec![
+                    JsonValue::String("op-alpha".into()),
+                    JsonValue::Float(42.5),
+                ]]
+            );
+        }
+
+        // Also verify fingerprint rejection even when no `.populate-*.tmp` staging directory
+        // remains: pairing the old definition with the new state file must NOT load foreign
+        // aggregates or mark the uncommitted raft step applied.
+        let new_bin_bytes = fs::read(states_dir.join("m.bin")).unwrap();
+        for entry in fs::read_dir(&states_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".ddl") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        fs::write(&catalog_path, &saved_catalog).unwrap();
+        for (fname, bytes) in &saved_ddls {
+            fs::write(states_dir.join(fname), bytes).unwrap();
+        }
+        fs::write(states_dir.join("m.bin"), &new_bin_bytes).unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            assert!(
+                !db.mv_catalog().is_mv_raft_step_applied("m", 0, 77, 1),
+                "mismatched .bin without staging dir must not mark uncommitted raft step applied"
+            );
+            let q = db.query("SELECT model, countMerge(c) FROM m_t GROUP BY model");
+            assert!(
+                q.is_err(),
+                "mismatched .bin under old definition must not silently serve foreign rows, got {q:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
