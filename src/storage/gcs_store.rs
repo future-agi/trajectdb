@@ -263,6 +263,16 @@ fn read_hmac_keys_from_env() -> Option<(String, String)> {
     None
 }
 
+/// Default overall GCS HTTP transfer timeout in seconds when not overridden via
+/// `TRAJECTDB_GCS_TIMEOUT_SECS`.
+pub const DEFAULT_GCS_HTTP_TIMEOUT_SECS: u64 = 30;
+/// Default connect, TLS handshake, response-header, and idle/low-throughput stall timeout in
+/// seconds when not overridden via `TRAJECTDB_GCS_STALL_TIMEOUT_SECS`.
+pub const DEFAULT_GCS_STALL_TIMEOUT_SECS: u64 = 3;
+/// Minimum sustained streaming throughput floor (`64 KiB/s`) required for an active GCS transfer
+/// to continue extending past the stall window up to the overall `timeout_secs` transfer cap.
+pub const DEFAULT_GCS_MIN_STREAM_BYTES_PER_SEC: u64 = 64 * 1024;
+
 /// Configuration for [`GcsHttpObjectStore`].
 #[derive(Debug, Clone)]
 pub struct GcsHttpConfig {
@@ -290,6 +300,26 @@ pub struct GcsHttpConfig {
 }
 
 impl GcsHttpConfig {
+    /// Resolve the overall GCS HTTP transfer timeout in seconds from `TRAJECTDB_GCS_TIMEOUT_SECS`,
+    /// falling back to [`DEFAULT_GCS_HTTP_TIMEOUT_SECS`].
+    pub fn timeout_secs_from_env() -> u64 {
+        std::env::var("TRAJECTDB_GCS_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_GCS_HTTP_TIMEOUT_SECS)
+    }
+
+    /// Resolve the GCS HTTP connect/stall timeout in seconds from
+    /// `TRAJECTDB_GCS_STALL_TIMEOUT_SECS`, falling back to [`DEFAULT_GCS_STALL_TIMEOUT_SECS`].
+    pub fn stall_timeout_secs_from_env() -> u64 {
+        std::env::var("TRAJECTDB_GCS_STALL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_GCS_STALL_TIMEOUT_SECS)
+    }
+
     /// Construct a production HTTPS GCS config for `bucket` using the standard environment auth chain.
     pub fn new(bucket: impl Into<String>) -> Self {
         let endpoint = std::env::var("TRAJECTDB_GCS_ENDPOINT")
@@ -309,7 +339,7 @@ impl GcsHttpConfig {
             endpoint,
             bucket: bucket.into(),
             auth: GcsAuthSource::from_env(),
-            timeout_secs: 120,
+            timeout_secs: Self::timeout_secs_from_env(),
             tls_config: None,
             resumable_threshold_bytes: GCS_SIMPLE_UPLOAD_MAX_BYTES,
             resumable_chunk_bytes: GCS_RESUMABLE_CHUNK_BYTES,
@@ -896,6 +926,15 @@ impl GcsHttpInner {
         Duration::from_secs(self.cfg.timeout_secs.max(1))
     }
 
+    fn stall_timeout(&self) -> Duration {
+        Duration::from_secs(GcsHttpConfig::stall_timeout_secs_from_env())
+            .min(self.request_timeout())
+    }
+
+    fn transfer_deadline(&self) -> Instant {
+        Instant::now() + self.request_timeout()
+    }
+
     fn take_pooled_conn(&self, endpoint_key: &str) -> Option<MaybeTlsStream> {
         if self.cfg.max_idle_conns == 0 {
             return None;
@@ -967,24 +1006,36 @@ impl GcsHttpInner {
         drop(evicted);
     }
 
-    fn open_fresh_conn(&self, ep: &ParsedEndpoint) -> Result<MaybeTlsStream> {
+    fn open_fresh_conn(
+        &self,
+        ep: &ParsedEndpoint,
+        transfer_deadline: Instant,
+    ) -> Result<MaybeTlsStream> {
         let addr = ep.connect_addr();
-        let timeout = self.request_timeout();
-        let tcp = connect_tcp_with_timeout(&addr, timeout)?;
+        let stall = self.stall_timeout();
+        let connect_deadline = (Instant::now() + stall).min(transfer_deadline);
+        let tcp = connect_tcp_with_deadline(&addr, connect_deadline)?;
         let _ = tcp.set_nodelay(true);
-        tcp.set_read_timeout(Some(timeout))?;
-        tcp.set_write_timeout(Some(timeout))?;
+        let rem = transfer_deadline
+            .saturating_duration_since(Instant::now())
+            .min(stall)
+            .max(Duration::from_millis(1));
+        tcp.set_read_timeout(Some(rem))?;
+        tcp.set_write_timeout(Some(rem))?;
 
         let stream = if ep.use_tls {
             let tls_cfg = match self.tls_config.as_ref() {
                 Some(t) => t.clone(),
                 None => TlsClientConfig::from_pem_files(None, None, None)?,
             };
-            let hs_deadline = Instant::now() + timeout.min(Duration::from_secs(30));
+            let hs_deadline = (Instant::now() + stall).min(transfer_deadline);
             let s = tls_cfg.connect_with_deadline(&ep.host, tcp, hs_deadline)?;
-            // Re-apply full request read/write timeout after handshake deadline override.
-            let _ = s.set_read_timeout(Some(timeout));
-            let _ = s.set_write_timeout(Some(timeout));
+            let post_rem = transfer_deadline
+                .saturating_duration_since(Instant::now())
+                .min(stall)
+                .max(Duration::from_millis(1));
+            let _ = s.set_read_timeout(Some(post_rem));
+            let _ = s.set_write_timeout(Some(post_rem));
             s
         } else {
             MaybeTlsStream::Plain(tcp)
@@ -1013,6 +1064,7 @@ impl GcsHttpInner {
             None,
             None,
             None,
+            self.transfer_deadline(),
         )
     }
 
@@ -1029,6 +1081,7 @@ impl GcsHttpInner {
         cancel_flag: Option<&AtomicBool>,
         abandon_pool_if: Option<&AtomicBool>,
         active_sock: Option<&Arc<Mutex<Option<TcpStream>>>>,
+        transfer_deadline: Instant,
     ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
         if !ep.use_tls && !is_loopback_host(&ep.host) {
             return Err(DbError::InvalidArgument(format!(
@@ -1038,6 +1091,12 @@ impl GcsHttpInner {
         }
         if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(DbError::Storage("cancelled hedged GCS request".into()));
+        }
+        if Instant::now() >= transfer_deadline {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "GCS HTTP request exceeded overall transfer deadline",
+            )));
         }
 
         let target = if ep.base_path.is_empty() {
@@ -1067,15 +1126,13 @@ impl GcsHttpInner {
         req_head.push_str("Connection: keep-alive\r\n\r\n");
 
         let ep_key = ep.pool_key();
-        let timeout = Some(self.request_timeout());
+        let stall = self.stall_timeout();
 
         // Attempt 1: borrow a warm TLS 1.3 / HTTP/1.1 keep-alive connection from the pool
         // (skipped when `force_fresh_conn == true` so backup hedge requests bypass stalled sockets!).
         if !force_fresh_conn
             && let Some(mut pooled) = self.take_pooled_conn(&ep_key)
         {
-            let _ = pooled.set_read_timeout(timeout);
-            let _ = pooled.set_write_timeout(timeout);
             if let Some(slot) = active_sock {
                 if let Ok(mut g) = slot.lock() {
                     *g = clone_tcp_handle(&pooled);
@@ -1086,7 +1143,15 @@ impl GcsHttpInner {
                     return Err(DbError::Storage("cancelled hedged GCS request".into()));
                 }
             }
-            let exec_res = execute_http_on_stream(&mut pooled, req_head.as_bytes(), body, method);
+            let exec_res = execute_http_on_stream_with_deadlines(
+                &mut pooled,
+                req_head.as_bytes(),
+                body,
+                method,
+                stall,
+                transfer_deadline,
+                DEFAULT_GCS_MIN_STREAM_BYTES_PER_SEC,
+            );
             if let Some(slot) = active_sock
                 && let Ok(mut g) = slot.lock()
             {
@@ -1106,8 +1171,11 @@ impl GcsHttpInner {
                     }
                     return Ok((resp.status, resp.headers, resp.body));
                 }
-                Err(StreamAttemptError::BeforeResponseBytes(_)) => {
+                Err(StreamAttemptError::BeforeResponseBytes(e)) => {
                     drop(pooled);
+                    if is_gcs_timeout_error(&e) {
+                        return Err(e);
+                    }
                     if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
                         return Err(DbError::Storage("cancelled hedged GCS request".into()));
                     }
@@ -1119,7 +1187,7 @@ impl GcsHttpInner {
         }
 
         // Fresh connection path (pool empty, disabled, stale pooled socket, or `force_fresh_conn`).
-        let mut fresh = self.open_fresh_conn(ep)?;
+        let mut fresh = self.open_fresh_conn(ep, transfer_deadline)?;
         if let Some(slot) = active_sock {
             if let Ok(mut g) = slot.lock() {
                 *g = clone_tcp_handle(&fresh);
@@ -1130,7 +1198,15 @@ impl GcsHttpInner {
                 return Err(DbError::Storage("cancelled hedged GCS request".into()));
             }
         }
-        let exec_res = execute_http_on_stream(&mut fresh, req_head.as_bytes(), body, method);
+        let exec_res = execute_http_on_stream_with_deadlines(
+            &mut fresh,
+            req_head.as_bytes(),
+            body,
+            method,
+            stall,
+            transfer_deadline,
+            DEFAULT_GCS_MIN_STREAM_BYTES_PER_SEC,
+        );
         if let Some(slot) = active_sock
             && let Ok(mut g) = slot.lock()
         {
@@ -1187,11 +1263,18 @@ impl GcsHttpInner {
         active_sock: Option<&Arc<Mutex<Option<TcpStream>>>>,
     ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
         let max_attempts = if allow_retry { 3u32 } else { 1u32 };
+        let deadline = self.transfer_deadline();
         let mut last_err = DbError::Storage("GCS HTTP request failed".into());
 
         for attempt in 0..max_attempts {
             if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Err(DbError::Storage("cancelled hedged GCS request".into()));
+            }
+            if Instant::now() >= deadline {
+                return Err(DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "GCS HTTP request exceeded overall transfer deadline",
+                )));
             }
             let bearer = match self.resolve_auth()? {
                 ResolvedAuth::Bearer(t) => Some(t),
@@ -1213,6 +1296,7 @@ impl GcsHttpInner {
                 cancel_flag,
                 abandon_pool_if,
                 active_sock,
+                deadline,
             ) {
                 Ok((401, _, _)) if self.can_refresh_token() => {
                     self.clear_token_cache();
@@ -1233,6 +1317,7 @@ impl GcsHttpInner {
                         cancel_flag,
                         abandon_pool_if,
                         active_sock,
+                        deadline,
                     );
                 }
                 Ok((status, _, _))
@@ -1244,15 +1329,24 @@ impl GcsHttpInner {
                     if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
                         return Err(last_err);
                     }
-                    std::thread::sleep(Duration::from_millis(50 * (1u64 << attempt)));
+                    let backoff = Duration::from_millis(50 * (1u64 << attempt));
+                    if deadline.saturating_duration_since(Instant::now()) <= backoff {
+                        return Err(last_err);
+                    }
+                    std::thread::sleep(backoff);
                 }
                 Ok(ok) => return Ok(ok),
+                Err(e) if is_gcs_timeout_error(&e) => return Err(e),
                 Err(e) if allow_retry && attempt + 1 < max_attempts => {
                     last_err = e;
                     if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
                         return Err(last_err);
                     }
-                    std::thread::sleep(Duration::from_millis(50 * (1u64 << attempt)));
+                    let backoff = Duration::from_millis(50 * (1u64 << attempt));
+                    if deadline.saturating_duration_since(Instant::now()) <= backoff {
+                        return Err(last_err);
+                    }
+                    std::thread::sleep(backoff);
                 }
                 Err(e) => return Err(e),
             }
@@ -1504,6 +1598,9 @@ impl GcsHttpInner {
                             truncate_err_body(&resp)
                         )));
                     }
+                    Err(e) if is_gcs_timeout_error(&e) => {
+                        return Err(e);
+                    }
                     Err(e) if attempt < MAX_CHUNK_ATTEMPTS => {
                         last_err = Some(e);
                         std::thread::sleep(Duration::from_millis(100 * (1u64 << (attempt - 1))));
@@ -1680,12 +1777,21 @@ impl GcsHttpObjectStore {
         };
 
         let fetch = Arc::new(fetch);
+        let overall_deadline = Instant::now() + self.inner.request_timeout();
         let delay = tracker.hedge_delay();
         let won = Arc::new(AtomicBool::new(false));
         let was_hedged = Arc::new(AtomicBool::new(false));
         let primary_sock: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
         let backup_sock: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<(bool, Result<Vec<u8>>)>();
+        let recv_bounded = |rx: &mpsc::Receiver<(bool, Result<Vec<u8>>)>| {
+            let rem = overall_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                rx.recv_timeout(rem)
+            }
+        };
 
         // Primary leg runs over the pooled keep-alive connection (graceful sync fallback on EAGAIN).
         {
@@ -1742,7 +1848,7 @@ impl GcsHttpObjectStore {
             try_acquire_hedge_thread_slot(),
         ) else {
             drop(tx);
-            return match rx.recv() {
+            return match recv_bounded(&rx) {
                 Ok((_, res)) => {
                     won.store(true, Ordering::Release);
                     if res.is_ok() {
@@ -1750,9 +1856,18 @@ impl GcsHttpObjectStore {
                     }
                     res
                 }
-                Err(_) => Err(DbError::Io(std::io::Error::other(format!(
-                    "primary {op_label} worker exited unexpectedly"
-                )))),
+                Err(RecvTimeoutError::Timeout) => {
+                    if !won.swap(true, Ordering::AcqRel) {
+                        clear_and_shutdown_socket_slot(&primary_sock);
+                    }
+                    Err(DbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("GCS {op_label} exceeded overall transfer deadline"),
+                    )))
+                }
+                Err(RecvTimeoutError::Disconnected) => Err(DbError::Io(std::io::Error::other(
+                    format!("primary {op_label} worker exited unexpectedly"),
+                ))),
             };
         };
 
@@ -1775,7 +1890,7 @@ impl GcsHttpObjectStore {
                 .is_ok()
         };
         if !backup_spawned {
-            return match rx.recv() {
+            return match recv_bounded(&rx) {
                 Ok((_, res)) => {
                     won.store(true, Ordering::Release);
                     if res.is_ok() {
@@ -1783,9 +1898,18 @@ impl GcsHttpObjectStore {
                     }
                     res
                 }
-                Err(_) => Err(DbError::Io(std::io::Error::other(format!(
-                    "primary {op_label} worker exited unexpectedly"
-                )))),
+                Err(RecvTimeoutError::Timeout) => {
+                    if !won.swap(true, Ordering::AcqRel) {
+                        clear_and_shutdown_socket_slot(&primary_sock);
+                    }
+                    Err(DbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("GCS {op_label} exceeded overall transfer deadline"),
+                    )))
+                }
+                Err(RecvTimeoutError::Disconnected) => Err(DbError::Io(std::io::Error::other(
+                    format!("primary {op_label} worker exited unexpectedly"),
+                ))),
             };
         }
         was_hedged.store(true, Ordering::Release);
@@ -1805,9 +1929,19 @@ impl GcsHttpObjectStore {
         // Race primary vs backup: first `Ok` wins; HTTP 404 (`NotFound`) returns immediately
         // without waiting on a stalled peer; other errors fall back to the second leg.
         // Immediately shut down the losing leg's TCP socket when `won` transitions `false -> true`!
-        let first = match rx.recv() {
+        let first = match recv_bounded(&rx) {
             Ok(v) => v,
-            Err(_) => {
+            Err(RecvTimeoutError::Timeout) => {
+                if !won.swap(true, Ordering::AcqRel) {
+                    clear_and_shutdown_socket_slot(&primary_sock);
+                    clear_and_shutdown_socket_slot(&backup_sock);
+                }
+                return Err(DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("hedged GCS {op_label} exceeded overall transfer deadline"),
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
                 if !won.swap(true, Ordering::AcqRel) {
                     clear_and_shutdown_socket_slot(&primary_sock);
                     clear_and_shutdown_socket_slot(&backup_sock);
@@ -1830,7 +1964,7 @@ impl GcsHttpObjectStore {
                 finish_and_cancel_loser(is_hedge);
                 Err(e)
             }
-            (_, Err(first_err)) => match rx.recv() {
+            (_, Err(first_err)) => match recv_bounded(&rx) {
                 Ok((is_hedge, Ok(body))) => {
                     finish_and_cancel_loser(is_hedge);
                     tracker.record_latency(t0.elapsed());
@@ -2281,10 +2415,15 @@ fn fetch_gce_metadata_token(endpoint: &str) -> Result<(String, u64)> {
         "GET {path} HTTP/1.1\r\nHost: {}\r\nMetadata-Flavor: Google\r\nConnection: close\r\n\r\n",
         ep.host_header()
     );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-
-    let (status, _, body) = read_http_response(&mut stream, "GET")?;
+    let meta_deadline = Instant::now() + Duration::from_secs(5);
+    let mut meta_io = GcsDeadlineIo::new(
+        &mut stream,
+        Duration::from_secs(3),
+        meta_deadline,
+        DEFAULT_GCS_MIN_STREAM_BYTES_PER_SEC,
+    );
+    meta_io.write_all_with_deadlines(req.as_bytes())?;
+    let (status, _, body) = read_http_response(&mut meta_io, "GET")?;
     if !(200..300).contains(&status) {
         return Err(DbError::Storage(format!(
             "GCE metadata token fetch failed with HTTP {status}: {}",
@@ -2354,18 +2493,45 @@ fn resolve_cached_socket_addrs(addr: &str) -> std::io::Result<Vec<std::net::Sock
     Ok(resolved)
 }
 
-fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+fn is_gcs_timeout_error(err: &DbError) -> bool {
+    match err {
+        DbError::Timeout(_) => true,
+        DbError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ),
+        _ => false,
+    }
+}
+
+fn connect_tcp_with_deadline(addr: &str, deadline: Instant) -> std::io::Result<TcpStream> {
     let addrs = resolve_cached_socket_addrs(addr)?;
     let mut last_err = None;
-    for sa in addrs {
-        match TcpStream::connect_timeout(&sa, timeout) {
+    let total = addrs.len();
+    for (idx, sa) in addrs.into_iter().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("GCS TCP connect to '{addr}' timed out"),
+            ));
+        }
+        let remaining_addrs = (total - idx) as u32;
+        let step = if remaining_addrs > 1 {
+            (rem / remaining_addrs)
+                .max(Duration::from_millis(250))
+                .min(rem)
+        } else {
+            rem
+        };
+        match TcpStream::connect_timeout(&sa, step) {
             Ok(tcp) => return Ok(tcp),
             Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| {
         std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
+            std::io::ErrorKind::TimedOut,
             format!("failed to connect to '{addr}'"),
         )
     }))
@@ -2490,24 +2656,250 @@ enum StreamAttemptError {
     AfterResponseBytes(DbError),
 }
 
-fn execute_http_on_stream<S: Read + Write>(
-    stream: &mut S,
+fn gcs_throughput_below_floor(
+    window_bytes: u64,
+    window_elapsed: Duration,
+    min_bytes_per_sec: u64,
+) -> bool {
+    let min_needed = (u128::from(min_bytes_per_sec) * window_elapsed.as_millis()) / 1_000;
+    u128::from(window_bytes) < min_needed.max(1)
+}
+
+/// Wraps a [`MaybeTlsStream`] to enforce both an idle/low-throughput `stall_timeout` and an
+/// overall `transfer_deadline` across writes and framed HTTP reads (headers, `Content-Length`,
+/// chunked, and close-delimited bodies).
+struct GcsDeadlineIo<'a> {
+    stream: &'a mut MaybeTlsStream,
+    stall_timeout: Duration,
+    transfer_deadline: Instant,
+    min_bytes_per_sec: u64,
+    last_progress: Instant,
+    window_start: Instant,
+    window_bytes: u64,
+}
+
+impl<'a> GcsDeadlineIo<'a> {
+    fn new(
+        stream: &'a mut MaybeTlsStream,
+        stall_timeout: Duration,
+        transfer_deadline: Instant,
+        min_bytes_per_sec: u64,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            stream,
+            stall_timeout: stall_timeout.max(Duration::from_millis(1)),
+            transfer_deadline,
+            min_bytes_per_sec,
+            last_progress: now,
+            window_start: now,
+            window_bytes: 0,
+        }
+    }
+
+    fn reset_phase(&mut self) {
+        let now = Instant::now();
+        self.last_progress = now;
+        self.window_start = now;
+        self.window_bytes = 0;
+    }
+
+    fn next_step_timeout(&mut self, op_label: &str) -> std::io::Result<Duration> {
+        let now = Instant::now();
+        let transfer_rem = self.transfer_deadline.saturating_duration_since(now);
+        if transfer_rem.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("GCS HTTP {op_label} exceeded overall transfer deadline"),
+            ));
+        }
+        let idle_elapsed = now.saturating_duration_since(self.last_progress);
+        if idle_elapsed >= self.stall_timeout {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("GCS HTTP {op_label} stalled"),
+            ));
+        }
+        let window_elapsed = now.saturating_duration_since(self.window_start);
+        if window_elapsed >= self.stall_timeout {
+            if gcs_throughput_below_floor(
+                self.window_bytes,
+                window_elapsed,
+                self.min_bytes_per_sec,
+            ) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("GCS HTTP {op_label} stalled below minimum throughput floor"),
+                ));
+            }
+            self.window_start = now;
+            self.window_bytes = 0;
+        }
+        let idle_rem = self.stall_timeout.saturating_sub(idle_elapsed);
+        let window_rem = self
+            .stall_timeout
+            .saturating_sub(now.saturating_duration_since(self.window_start))
+            .max(Duration::from_millis(1));
+        Ok(idle_rem
+            .min(window_rem)
+            .min(transfer_rem)
+            .max(Duration::from_millis(1)))
+    }
+
+    fn write_all_with_deadlines(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let step = self.next_step_timeout("request write")?;
+            self.stream.set_write_timeout(Some(step))?;
+            match self.stream.write(&bytes[offset..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "GCS request stream accepted no bytes",
+                    ));
+                }
+                Ok(n) => {
+                    offset += n;
+                    self.last_progress = Instant::now();
+                    self.window_bytes = self.window_bytes.saturating_add(n as u64);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    let now = Instant::now();
+                    if now >= self.transfer_deadline
+                        || now.saturating_duration_since(self.last_progress) >= self.stall_timeout
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("GCS HTTP request write timed out: {e}"),
+                        ));
+                    }
+                    let w_el = now.saturating_duration_since(self.window_start);
+                    if w_el >= self.stall_timeout {
+                        if gcs_throughput_below_floor(
+                            self.window_bytes,
+                            w_el,
+                            self.min_bytes_per_sec,
+                        ) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "GCS HTTP request write stalled below minimum throughput floor",
+                            ));
+                        }
+                        self.window_start = now;
+                        self.window_bytes = 0;
+                        continue;
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("GCS HTTP request write timed out: {e}"),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let step = self.next_step_timeout("request flush")?;
+        self.stream.set_write_timeout(Some(step))?;
+        self.stream.flush()
+    }
+}
+
+impl Read for GcsDeadlineIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let step = self.next_step_timeout("response read")?;
+            self.stream.set_read_timeout(Some(step))?;
+            match self.stream.read(buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.last_progress = Instant::now();
+                        self.window_bytes = self.window_bytes.saturating_add(n as u64);
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    let now = Instant::now();
+                    if now >= self.transfer_deadline
+                        || now.saturating_duration_since(self.last_progress) >= self.stall_timeout
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("GCS HTTP response read timed out: {e}"),
+                        ));
+                    }
+                    let w_el = now.saturating_duration_since(self.window_start);
+                    if w_el >= self.stall_timeout {
+                        if gcs_throughput_below_floor(
+                            self.window_bytes,
+                            w_el,
+                            self.min_bytes_per_sec,
+                        ) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "GCS HTTP response read stalled below minimum throughput floor",
+                            ));
+                        }
+                        self.window_start = now;
+                        self.window_bytes = 0;
+                        continue;
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("GCS HTTP response read timed out: {e}"),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn execute_http_on_stream_with_deadlines(
+    stream: &mut MaybeTlsStream,
     req_head: &[u8],
     body: &[u8],
     method: &str,
+    stall_timeout: Duration,
+    transfer_deadline: Instant,
+    min_bytes_per_sec: u64,
 ) -> std::result::Result<HttpResponse, StreamAttemptError> {
-    if let Err(e) = stream.write_all(req_head) {
-        return Err(StreamAttemptError::BeforeResponseBytes(DbError::Io(e)));
+    let mut deadline_io = GcsDeadlineIo::new(
+        stream,
+        stall_timeout,
+        transfer_deadline,
+        min_bytes_per_sec,
+    );
+    let classify_write_err = |e: std::io::Error| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            StreamAttemptError::AfterResponseBytes(DbError::Io(e))
+        } else {
+            StreamAttemptError::BeforeResponseBytes(DbError::Io(e))
+        }
+    };
+    if let Err(e) = deadline_io.write_all_with_deadlines(req_head) {
+        return Err(classify_write_err(e));
     }
     if !body.is_empty()
-        && let Err(e) = stream.write_all(body)
+        && let Err(e) = deadline_io.write_all_with_deadlines(body)
     {
-        return Err(StreamAttemptError::BeforeResponseBytes(DbError::Io(e)));
+        return Err(classify_write_err(e));
     }
-    if let Err(e) = stream.flush() {
-        return Err(StreamAttemptError::BeforeResponseBytes(DbError::Io(e)));
-    }
-    read_http_response_framed(stream, method)
+    deadline_io.reset_phase();
+    read_http_response_framed(&mut deadline_io, method)
 }
 
 fn read_chunk_retry_eintr<R: Read>(stream: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -3514,5 +3906,144 @@ mod tests {
         assert_eq!(store_dis.new_handshakes(), 1);
         stop_dis.store(true, Ordering::Release);
         let _ = srv_dis.join();
+    }
+
+    #[test]
+    fn test_gcs_enforces_stall_and_overall_transfer_deadlines() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        // 1. Positive control: a healthy loopback server answers 200 quickly.
+        let (ok_ep, ok_stop, ok_srv) = spawn_mock_range_server(Arc::new(b"hello-gcs".to_vec()), |_| (5, 200));
+        let ok_store = GcsHttpObjectStore::new(
+            GcsHttpConfig::new("deadline-ctrl-bucket")
+                .with_endpoint(ok_ep)
+                .with_auth(GcsAuthSource::Anonymous)
+                .with_hedge_config(HedgeConfig::disabled()),
+        )
+        .unwrap();
+        assert_eq!(ok_store.get("ctrl/obj").unwrap(), b"hello-gcs");
+        ok_stop.store(true, Ordering::Release);
+        let _ = ok_srv.join();
+
+        // 2. Black-holed endpoint (accepts TCP connection and never replies): default config must
+        //    abort at the stall deadline without retrying 3x120s.
+        let bh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bh_addr = bh_listener.local_addr().unwrap();
+        let bh_stop = Arc::new(AtomicBool::new(false));
+        let bh_stop_c = Arc::clone(&bh_stop);
+        let bh_srv = std::thread::spawn(move || {
+            let _ = bh_listener.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !bh_stop_c.load(Ordering::Acquire) {
+                match bh_listener.accept() {
+                    Ok((sock, _)) => held.push(sock),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+
+        let bh_store = Arc::new(
+            GcsHttpObjectStore::new(
+                GcsHttpConfig::new("blackhole-bucket")
+                    .with_endpoint(format!("http://{bh_addr}"))
+                    .with_auth(GcsAuthSource::Anonymous)
+                    .with_hedge_config(HedgeConfig::disabled()),
+            )
+            .unwrap(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let bh_put = Arc::clone(&bh_store);
+        let t0 = Instant::now();
+        std::thread::spawn(move || {
+            let res = bh_put.put("k/blackhole", b"payload");
+            let _ = tx.send((t0.elapsed(), res));
+        });
+        let (elapsed, put_res) = rx
+            .recv_timeout(Duration::from_secs(8))
+            .expect("GCS put against black-holed peer must time out within 8s, not 360s");
+        assert!(
+            put_res.is_err(),
+            "black-holed put must fail with timeout error"
+        );
+        assert!(
+            elapsed < Duration::from_secs(7),
+            "black-holed put must fail fast at stall timeout without retrying timeouts, took {elapsed:?}"
+        );
+        bh_stop.store(true, Ordering::Release);
+        let _ = bh_srv.join();
+
+        // 3. Slow-drip endpoint (writes headers then 1 byte every 250ms): must fail at the overall
+        //    transfer/stall deadline instead of extending forever on every byte received.
+        let drip_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drip_addr = drip_listener.local_addr().unwrap();
+        let drip_stop = Arc::new(AtomicBool::new(false));
+        let drip_stop_c = Arc::clone(&drip_stop);
+        let drip_srv = std::thread::spawn(move || {
+            let _ = drip_listener.set_nonblocking(true);
+            while !drip_stop_c.load(Ordering::Acquire) {
+                match drip_listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let stop_inner = Arc::clone(&drip_stop_c);
+                        std::thread::spawn(move || {
+                            let mut req_buf = [0u8; 4096];
+                            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = sock.read(&mut req_buf);
+                            let _ = sock.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n",
+                            );
+                            for _ in 0..1000 {
+                                if stop_inner.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if sock.write_all(b"a").is_err() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(250));
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let drip_store = Arc::new(
+            GcsHttpObjectStore::new(
+                GcsHttpConfig::new("drip-bucket")
+                    .with_endpoint(format!("http://{drip_addr}"))
+                    .with_auth(GcsAuthSource::Anonymous)
+                    .with_timeout_secs(2)
+                    .with_hedge_config(HedgeConfig::disabled()),
+            )
+            .unwrap(),
+        );
+        let (tx2, rx2) = mpsc::channel();
+        let drip_get = Arc::clone(&drip_store);
+        let t1 = Instant::now();
+        std::thread::spawn(move || {
+            let res = drip_get.get("k/slowdrip");
+            let _ = tx2.send((t1.elapsed(), res));
+        });
+        let (drip_elapsed, drip_res) = rx2
+            .recv_timeout(Duration::from_secs(7))
+            .expect("GCS slow-drip get must abort at overall/stall deadline");
+        assert!(
+            drip_res.is_err(),
+            "slow-drip get must fail with timeout error"
+        );
+        assert!(
+            drip_elapsed < Duration::from_secs(6),
+            "slow-drip get must not reset deadline on each byte, took {drip_elapsed:?}"
+        );
+        drip_stop.store(true, Ordering::Release);
+        let _ = drip_srv.join();
     }
 }
