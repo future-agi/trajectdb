@@ -1,0 +1,283 @@
+//! End-to-end storage tests for persisted remote Merkle publish watermarks and bounded off-lock
+//! pack windowing across clean restarts.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::error::Result;
+use trajectdb::model::ids::SpanId;
+use trajectdb::storage::merkle_dag::MerkleDagStore;
+use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+use trajectdb::storage::wal::SyncMode;
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_merkle_wm_{}_{}",
+        tag,
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+struct CountingRemoteStore {
+    inner: InMemoryObjectStore,
+    merkle_puts: AtomicUsize,
+}
+
+impl CountingRemoteStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryObjectStore::new(),
+            merkle_puts: AtomicUsize::new(0),
+        }
+    }
+
+    fn count_merkle_key(&self, key: &str) {
+        if key.contains("/merkle/packs/") {
+            self.merkle_puts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl ObjectStore for CountingRemoteStore {
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.count_merkle_key(key);
+        self.inner.put(key, data)
+    }
+
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+        self.count_merkle_key(key);
+        self.inner.put_if_none_match(key, data)
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+
+    fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn e2e_merkle_quiet_restart_preserves_published_watermark_and_avoids_reupload() {
+    let dir = make_temp_dir("quiet_restart");
+    let remote = Arc::new(CountingRemoteStore::new());
+    let store: Arc<dyn ObjectStore> = remote.clone();
+
+    let open_db = |p: &PathBuf| {
+        let mut cfg = DbConfig::new(p);
+        cfg.object_store_primary = true;
+        cfg.wal_sync_mode = SyncMode::Always;
+        cfg.block_cache_bytes = 0;
+        let db = TrajectDb::open(cfg).expect("open db");
+        db.attach_cold_object_store(Arc::clone(&store))
+            .expect("attach remote store");
+        db
+    };
+
+    // 1. Write standalone blobs and flush to S3.
+    let blob_a = b"persisted-watermark-blob-alpha-content-0123456789".to_vec();
+    let blob_b = b"persisted-watermark-blob-beta-content-9876543210".to_vec();
+    let (hash_a, hash_b) = {
+        let db = open_db(&dir);
+        let a = db.put_blob_fastcdc(&blob_a).expect("put blob_a").blob_hash;
+        let b = db.put_blob_fastcdc(&blob_b).expect("put blob_b").blob_hash;
+        assert!(
+            db.has_unflushed_writes(),
+            "new blobs must report pending remote writes before flush"
+        );
+        db.flush().expect("initial flush");
+        assert!(
+            !db.has_unflushed_writes(),
+            "has_unflushed_writes must clear after flush"
+        );
+        assert!(
+            remote.merkle_puts.load(Ordering::SeqCst) >= 2,
+            "initial flush must publish merkle pack + tidx"
+        );
+        (a, b)
+    };
+
+    let pack_keys_before: Vec<String> = store
+        .list("trajectdb/merkle/packs/")
+        .unwrap_or_else(|_| store.list("").unwrap())
+        .into_iter()
+        .filter(|k| k.contains("/merkle/packs/"))
+        .collect();
+    assert!(!pack_keys_before.is_empty(), "remote packs must exist before restart");
+
+    // 2. Quiet restart: reopen with the same local data dir and remote store.
+    remote.merkle_puts.store(0, Ordering::SeqCst);
+    let hash_c = {
+        let db = open_db(&dir);
+        assert!(
+            !db.has_unflushed_writes(),
+            "reopened writer whose local packs were already published must report has_unflushed_writes() == false"
+        );
+        db.flush().expect("quiet restart flush");
+        assert_eq!(
+            remote.merkle_puts.load(Ordering::SeqCst),
+            0,
+            "quiet restart must NOT re-upload already-published local Merkle packs"
+        );
+
+        // Positive control: a new blob written after restart IS published incrementally.
+        let blob_c = b"post-restart-incremental-blob-gamma-content".to_vec();
+        let c = db.put_blob_fastcdc(&blob_c).expect("put blob_c").blob_hash;
+        assert!(
+            db.has_unflushed_writes(),
+            "new blob after restart must trigger pending remote writes"
+        );
+        db.flush().expect("post-restart incremental flush");
+        assert!(
+            remote.merkle_puts.load(Ordering::SeqCst) >= 2,
+            "post-restart new blob must publish a new merkle pack"
+        );
+        assert!(
+            !db.has_unflushed_writes(),
+            "watermark must clear again after incremental publish"
+        );
+        c
+    };
+
+    // 3. Cold reader must read all three blobs (original + post-restart) from the remote store.
+    let reader_dir = make_temp_dir("quiet_restart_reader");
+    {
+        let mut rcfg = DbConfig::new(&reader_dir);
+        rcfg.object_store_primary = true;
+        rcfg.block_cache_bytes = 0;
+        let reader = TrajectDb::open(rcfg).expect("open reader");
+        reader
+            .attach_cold_object_store(Arc::clone(&store))
+            .expect("attach reader store");
+        assert_eq!(
+            reader
+                .get_blob_fastcdc(&hash_a, 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            blob_a
+        );
+        assert_eq!(
+            reader
+                .get_blob_fastcdc(&hash_b, 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            blob_b
+        );
+        assert_eq!(
+            reader
+                .get_blob_fastcdc(&hash_c, 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            b"post-restart-incremental-blob-gamma-content".to_vec()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&reader_dir);
+}
+
+#[test]
+fn e2e_merkle_take_pending_remote_batch_windows_local_packs_off_lock() {
+    let dir = make_temp_dir("bounded_window");
+    let remote = Arc::new(CountingRemoteStore::new());
+    let store: Arc<dyn ObjectStore> = remote.clone();
+    let prefix = "shard_window_test/s0";
+
+    // Create 10 distinct local pack files (more than REMOTE_PUBLISH_PACK_WINDOW = 8) by writing
+    // valid small packs on disk before attaching the remote store.
+    let mut hashes = Vec::new();
+    {
+        let mut m = MerkleDagStore::open(&dir).expect("open initial merkle");
+        let payload = b"windowed-pack-payload-0001".to_vec();
+        let h = m.intern_blob(&payload).expect("intern blob 1");
+        m.sync_local_only().expect("sync pack 1");
+        hashes.push((h, payload));
+    }
+    let pack1_bytes = fs::read(dir.join("pack_000001.pak")).expect("read pack 1");
+    for pid in 2..=10u32 {
+        let mut m_tmp_dir = make_temp_dir(&format!("tmp_pack_{pid}"));
+        {
+            let mut mt = MerkleDagStore::open(&m_tmp_dir).expect("open tmp");
+            let payload = format!("windowed-pack-payload-{pid:04}").into_bytes();
+            let h = mt.intern_blob(&payload).expect("intern tmp blob");
+            mt.sync_local_only().expect("sync tmp");
+            let bytes = fs::read(m_tmp_dir.join("pack_000001.pak")).expect("read tmp pack");
+            fs::write(dir.join(format!("pack_{pid:06}.pak")), bytes).expect("write pack N");
+            hashes.push((h, payload));
+        }
+        let _ = fs::remove_dir_all(&mut m_tmp_dir);
+    }
+    assert!(!pack1_bytes.is_empty());
+
+    // Reopen over all 10 local packs, attach remote store, and take one batch:
+    // it MUST cover only the first bounded window (8 packs) and leave packs 9..=10 pending.
+    let mut m = MerkleDagStore::open(&dir).expect("reopen 10 packs");
+    m.attach_remote_store(Arc::clone(&store), prefix);
+    assert!(m.has_pending_remote_writes());
+
+    let batch1 = m
+        .take_pending_remote_batch()
+        .expect("take batch 1")
+        .expect("expected first bounded window");
+    let up1 = batch1.upload().map_err(|b| b.0).expect("upload window 1");
+    assert!(up1.packs_uploaded >= 1);
+    m.record_uploaded_remote_batch(up1);
+
+    assert!(
+        m.has_pending_remote_writes(),
+        "first bounded window must NOT drain all 10 local packs in one unbounded batch"
+    );
+
+    // Second window drains packs 9..=10 and clears pending state cleanly.
+    let batch2 = m
+        .take_pending_remote_batch()
+        .expect("take batch 2")
+        .expect("expected second bounded window");
+    let up2 = batch2.upload().map_err(|b| b.0).expect("upload window 2");
+    assert!(up2.packs_uploaded >= 1);
+    m.record_uploaded_remote_batch(up2);
+    assert!(
+        !m.has_pending_remote_writes(),
+        "after draining all bounded windows, has_pending_remote_writes() must be false"
+    );
+    drop(m);
+
+    // Reopen must keep watermark cleanly and report zero pending remote writes.
+    let mut reopened = MerkleDagStore::open(&dir).expect("reopen after full publish");
+    reopened.attach_remote_store(Arc::clone(&store), prefix);
+    assert!(
+        !reopened.has_pending_remote_writes(),
+        "reopened store must keep persisted watermark after windowed publish"
+    );
+    drop(reopened);
+
+    // Cold reader verifies every blob across all 10 original local packs landed in remote store.
+    let reader_dir = make_temp_dir("bounded_window_reader");
+    let mut reader = MerkleDagStore::open(&reader_dir).expect("open cold reader");
+    reader.attach_remote_store(Arc::clone(&store), prefix);
+    for (h, expected) in &hashes {
+        assert_eq!(reader.read_blob(*h).expect("read remote blob"), *expected);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&reader_dir);
+}

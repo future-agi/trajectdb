@@ -34825,10 +34825,31 @@ impl TrajectDb {
 
         // Phase 2 (**ZERO `self.inner` LOCK HELD!**):
         // 2a. Upload batched 64 MiB Merkle `.tpak` + `.tidx` packfiles FIRST so remote readers
-        //     NEVER observe a `.tseg` pointing to an absent Merkle chunk!
-        let uploaded_merkle = if let Some(mb) = ctx.merkle_batch {
+        //     NEVER observe a `.tseg` pointing to an absent Merkle chunk! Bounded local backfill
+        //     windows are read and uploaded off-lock one window at a time, persisting the
+        //     published watermark after each window without holding the engine write lock.
+        let mut next_merkle_batch = ctx.merkle_batch;
+        while let Some(mb) = next_merkle_batch.take() {
+            let more_windows = mb.has_more_local_windows();
             match mb.upload() {
-                Ok(u) => Some(u),
+                Ok(u) => {
+                    let mut db = self
+                        .inner
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    db.merkle.record_uploaded_remote_batch(u);
+                    if more_windows {
+                        match db.merkle.take_pending_remote_batch() {
+                            Ok(next_b) => next_merkle_batch = next_b,
+                            Err(e) => {
+                                ctx.columnar_plan.cleanup_materialized();
+                                db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                                db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
                 Err(boxed) => {
                     let (e, failed_batch) = *boxed;
                     ctx.columnar_plan.cleanup_materialized();
@@ -34840,9 +34861,7 @@ impl TrajectDb {
                     return Err(e);
                 }
             }
-        } else {
-            None
-        };
+        }
 
         // 2b. Upload local Eval LSM `.tsst` files completely off-lock!
         let uploaded_ssts = match upload_eval_ssts_offlock(
@@ -34853,10 +34872,7 @@ impl TrajectDb {
             Ok(v) => v,
             Err(e) => {
                 ctx.columnar_plan.cleanup_materialized();
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -34886,10 +34902,7 @@ impl TrajectDb {
         let mut uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
             Ok(u) => u,
             Err(e) => {
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -34979,10 +34992,7 @@ impl TrajectDb {
                 }
             }
             if !committed_ct {
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -35078,9 +35088,6 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(um) = uploaded_merkle {
-            db.merkle.record_uploaded_remote_batch(um);
-        }
         if let Err(e) = db.columnar.commit_offlock_publish(uploaded_columnar) {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);

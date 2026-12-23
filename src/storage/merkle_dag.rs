@@ -71,6 +71,8 @@ const MAX_COMPACTION_INDEX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum target size for one batched remote `.tpak` Merkle packfile (`64 MiB`).
 pub const MAX_REMOTE_TPAK_BYTES: usize = 64 * 1024 * 1024;
+const REMOTE_PUBLISHED_WATERMARK_FILE: &str = "remote_published_watermark.meta";
+const REMOTE_DAG_WINDOW_BYTES: u64 = ((MAX_REMOTE_TPAK_BYTES as u64) / 109) * 109;
 const REMOTE_TPAK_MAGIC: &[u8; 4] = b"TPAK";
 const REMOTE_TPAK_VERSION: u32 = 1;
 const REMOTE_TIDX_MAGIC: &[u8; 4] = b"MTIX";
@@ -6193,6 +6195,11 @@ pub struct PendingRemoteMerkleBatch {
     solid_blocks: Vec<PendingRemoteSolidBlock>,
     chunks: Vec<(Hash256, Vec<u8>)>,
     dags: Vec<(Hash256, [u8; 109])>,
+    local_dir: PathBuf,
+    local_pack_reads: Vec<(u32, u64, u64)>,
+    local_dag_read: Option<(u64, u64)>,
+    restore_payloads_to_ram_on_error: bool,
+    has_more_local_windows: bool,
     pub_pack_id: u32,
     pub_pack_offset: u64,
     pub_dag_offset: u64,
@@ -6236,13 +6243,134 @@ fn discover_max_remote_pack_id(
     Ok((max_id, existing_tidx_keys))
 }
 
+fn write_remote_published_watermark(
+    dir: &Path,
+    prefix: &str,
+    pack_id: u32,
+    pack_offset: u64,
+    dag_offset: u64,
+    last_remote_pack_id: u32,
+) -> Result<()> {
+    let body = format!(
+        "version=1\nprefix={prefix}\npack_id={pack_id}\npack_offset={pack_offset}\ndag_offset={dag_offset}\nlast_remote_pack_id={last_remote_pack_id}\n"
+    );
+    let tmp_name = format!(
+        "{REMOTE_PUBLISHED_WATERMARK_FILE}.tmp.{}",
+        std::process::id()
+    );
+    let tmp_path = dir.join(tmp_name);
+    let final_path = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    crate::storage::kernel_io::sync_dir(dir)?;
+    Ok(())
+}
+
+fn read_remote_published_watermark(dir: &Path, expected_prefix: &str) -> Option<(u32, u64, u64, u32)> {
+    let path = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    let text = fs::read_to_string(path).ok()?;
+    let mut version = None;
+    let mut prefix = None;
+    let mut pack_id = None;
+    let mut pack_offset = None;
+    let mut dag_offset = None;
+    let mut last_remote_pack_id = Some(0u32);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("version=") {
+            version = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("prefix=") {
+            prefix = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("pack_id=") {
+            pack_id = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("pack_offset=") {
+            pack_offset = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("dag_offset=") {
+            dag_offset = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("last_remote_pack_id=") {
+            last_remote_pack_id = v.trim().parse::<u32>().ok();
+        }
+    }
+    if version != Some(1) || prefix.as_deref() != Some(expected_prefix) {
+        return None;
+    }
+    Some((pack_id?, pack_offset?, dag_offset?, last_remote_pack_id?))
+}
+
+fn remove_remote_published_watermark(dir: &Path) {
+    let path = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+        let _ = crate::storage::kernel_io::sync_dir(dir);
+    }
+}
+
 impl PendingRemoteMerkleBatch {
+    /// Whether additional bounded local pack or DAG windows remain unpublished beyond this batch.
+    pub fn has_more_local_windows(&self) -> bool {
+        self.has_more_local_windows
+    }
+
     /// Pack pending solid blocks, standalone chunks & DAG nodes into 64 MiB `.tpak` + compact
     /// `MTIX` v1/v2 `.tidx` packfiles and upload to `ObjectStore` 8-way in parallel completely OFF
-    /// any database lock (retains full 4 MiB solid Zstd compression in GCS/S3!).
+    /// any database lock (retains full 4 MiB solid Zstd compression in GCS/S3!). Any local pack
+    /// or DAG slices planned in `take_pending_remote_batch` are read here off-lock in bounded
+    /// ranges so callers never stall on disk I/O while holding the database write lock.
     pub fn upload(
         mut self,
     ) -> std::result::Result<UploadedRemoteMerkleBatch, Box<(DbError, PendingRemoteMerkleBatch)>> {
+        if self.solid_blocks.is_empty()
+            && self.chunks.is_empty()
+            && self.dags.is_empty()
+            && self.local_pack_reads.is_empty()
+            && self.local_dag_read.is_none()
+        {
+            return Ok(UploadedRemoteMerkleBatch {
+                packs_uploaded: 0,
+                puts_issued: 0,
+                next_pack_id: self.first_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
+                pub_pack_id: self.pub_pack_id,
+                pub_pack_offset: self.pub_pack_offset,
+                pub_dag_offset: self.pub_dag_offset,
+                loaded_packs: Vec::new(),
+            });
+        }
+
+        // Perform bounded local pack & DAG file reads completely off the engine write lock.
+        let planned_pack_reads = std::mem::take(&mut self.local_pack_reads);
+        for &(pid, start_off, end_off) in &planned_pack_reads {
+            if let Err(e) = read_raw_records_from_pack_range(
+                &self.local_dir,
+                pid,
+                start_off,
+                end_off,
+                &mut self.solid_blocks,
+                &mut self.chunks,
+            ) {
+                self.local_pack_reads = planned_pack_reads;
+                return Err(Box::new((e, self)));
+            }
+        }
+        let planned_dag_read = self.local_dag_read.take();
+        if let Some((start_off, end_off)) = planned_dag_read {
+            let dag_path = self.local_dir.join("dag_nodes.log");
+            if dag_path.exists()
+                && let Err(e) =
+                    read_raw_dags_from_log_range(&dag_path, start_off, end_off, &mut self.dags)
+            {
+                self.local_dag_read = Some((start_off, end_off));
+                return Err(Box::new((e, self)));
+            }
+        }
+
         if self.solid_blocks.is_empty() && self.chunks.is_empty() && self.dags.is_empty() {
             return Ok(UploadedRemoteMerkleBatch {
                 packs_uploaded: 0,
@@ -7462,16 +7590,36 @@ impl MerkleDagStore {
         // Discover highest existing remote pack ID so restarts never overwrite sealed remote packs,
         // and capture existing `.tidx` keys to overlap background pre-warming with pod boot!
         let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
+        let mut discovered_max_id: Option<u32> = None;
         match discover_max_remote_pack_id(store.as_ref(), &eff_prefix) {
             Ok((max_id, tidx_keys)) => {
                 self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
                 self.remote_pack_id_initialized = true;
                 existing_tidx_keys = tidx_keys;
+                discovered_max_id = Some(max_id);
             }
             Err(e) => {
                 eprintln!(
                     "[trajectdb] remote merkle pack list failed during attach (uploads deferred until list succeeds): {e}"
                 );
+            }
+        }
+        // Restore persisted remote published watermark for this prefix when valid against local
+        // pack/DAG file bounds (and when the remote prefix was not confirmed empty after prior
+        // uploads), so quiet restarts avoid re-scanning and re-uploading already-published packs.
+        if let Some((wm_pack_id, wm_pack_off, wm_dag_off, wm_last_remote_id)) =
+            read_remote_published_watermark(&self.dir, &eff_prefix)
+        {
+            let remote_confirmed_empty =
+                discovered_max_id == Some(0) && wm_last_remote_id > 0;
+            let pack_bounds_ok = wm_pack_id < self.active_pack_id
+                || (wm_pack_id == self.active_pack_id && wm_pack_off <= self.active_pack_len);
+            let actual_dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+            let dag_bounds_ok = wm_dag_off <= actual_dag_len;
+            if !remote_confirmed_empty && pack_bounds_ok && dag_bounds_ok {
+                self.remote_published_pack_id = wm_pack_id;
+                self.remote_published_pack_offset = wm_pack_off;
+                self.remote_published_dag_offset = wm_dag_off;
             }
         }
         self.remote_store = Some((store, eff_prefix));
@@ -7829,6 +7977,9 @@ impl MerkleDagStore {
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.pending_remote_solid_blocks.clear();
         self.pending_remote_chunks.clear();
+        self.remote_published_pack_id = 0;
+        self.remote_published_pack_offset = 0;
+        remove_remote_published_watermark(&self.dir);
         self.key_ring = Some(ring);
         self.require_encryption = true;
 
@@ -8567,66 +8718,112 @@ impl MerkleDagStore {
         self.flush_local_batch(true)
     }
 
-    /// Collect all unpublished remote solid blocks, chunks & DAG nodes into a
+    /// Collect unpublished remote solid blocks, chunks & DAG nodes into a bounded
     /// `PendingRemoteMerkleBatch` under a brief lock so the caller can release the DB lock BEFORE
-    /// uploading `.tpak` + `.tidx` packfiles to `ObjectStore`!
+    /// reading local packs from disk and uploading `.tpak` + `.tidx` packfiles to `ObjectStore`!
     pub fn take_pending_remote_batch(&mut self) -> Result<Option<PendingRemoteMerkleBatch>> {
         let Some((store, prefix)) = self.remote_store.clone() else {
             return Ok(None);
         };
         let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut solid_blocks = std::mem::take(&mut self.pending_remote_solid_blocks);
-        let mut chunks = std::mem::take(&mut self.pending_remote_chunks);
-        let mut dags = std::mem::take(&mut self.pending_remote_dags);
+        let solid_blocks = std::mem::take(&mut self.pending_remote_solid_blocks);
+        let chunks = std::mem::take(&mut self.pending_remote_chunks);
+        let dags = std::mem::take(&mut self.pending_remote_dags);
 
-        // Also support the case where local chunks/DAGs were written BEFORE `attach_remote_store`
-        // was called: scan only local bytes beyond the last published watermark (ZERO decompression!).
+        let mut local_pack_reads: Vec<(u32, u64, u64)> = Vec::new();
+        let mut local_dag_read: Option<(u64, u64)> = None;
+        let mut pub_pack_id = self.active_pack_id;
+        let mut pub_pack_offset = self.active_pack_len;
+        let mut pub_dag_offset = dag_len;
+        let mut more_pack_windows = false;
+        let mut more_dag_windows = false;
+
+        // When RAM pending lists are empty and local packs exist past the published watermark,
+        // plan AT MOST `REMOTE_PUBLISH_PACK_WINDOW` packs of bounded byte ranges and defer all
+        // disk reads to `PendingRemoteMerkleBatch::upload()` off the engine write lock.
         if solid_blocks.is_empty()
             && chunks.is_empty()
             && (self.active_pack_id > self.remote_published_pack_id
                 || (self.active_pack_id == self.remote_published_pack_id
                     && self.active_pack_len > self.remote_published_pack_offset))
         {
-            let mut pack_ids = list_pack_ids(&self.dir)?;
+            let mut pack_ids: Vec<u32> = list_pack_ids(&self.dir)?
+                .into_iter()
+                .filter(|&pid| pid >= self.remote_published_pack_id)
+                .collect();
             pack_ids.sort_unstable();
-            for pid in pack_ids {
-                if pid < self.remote_published_pack_id {
-                    continue;
-                }
+            let window_len = pack_ids.len().min(REMOTE_PUBLISH_PACK_WINDOW);
+            more_pack_windows = pack_ids.len() > window_len;
+            let window = &pack_ids[..window_len];
+            for &pid in window {
                 let start_off = if pid == self.remote_published_pack_id {
                     self.remote_published_pack_offset
                 } else {
                     0
                 };
-                read_raw_records_from_pack(
-                    &self.dir,
-                    pid,
-                    start_off,
-                    &mut solid_blocks,
-                    &mut chunks,
-                )?;
+                let end_off = if pid == self.active_pack_id {
+                    self.active_pack_len
+                } else {
+                    let p = pack_path(&self.dir, pid);
+                    fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                };
+                if end_off > start_off {
+                    local_pack_reads.push((pid, start_off, end_off));
+                }
+            }
+            if let Some(&last_pid) = window.last() {
+                if !more_pack_windows || last_pid >= self.active_pack_id {
+                    pub_pack_id = self.active_pack_id;
+                    pub_pack_offset = self.active_pack_len;
+                } else {
+                    pub_pack_id = last_pid.saturating_add(1);
+                    pub_pack_offset = 0;
+                }
             }
         }
         if dags.is_empty() && dag_len > self.remote_published_dag_offset {
             let dag_path = self.dir.join("dag_nodes.log");
             if dag_path.exists() {
-                read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
+                let max_end = self
+                    .remote_published_dag_offset
+                    .saturating_add(REMOTE_DAG_WINDOW_BYTES);
+                let end_off = dag_len.min(max_end);
+                more_dag_windows = dag_len > end_off;
+                if end_off > self.remote_published_dag_offset {
+                    local_dag_read = Some((self.remote_published_dag_offset, end_off));
+                    pub_dag_offset = end_off;
+                }
             }
         }
 
-        if solid_blocks.is_empty() && chunks.is_empty() && dags.is_empty() {
+        if solid_blocks.is_empty()
+            && chunks.is_empty()
+            && dags.is_empty()
+            && local_pack_reads.is_empty()
+            && local_dag_read.is_none()
+        {
             return Ok(None);
         }
 
+        let local_pack_bytes: usize = local_pack_reads
+            .iter()
+            .map(|(_, s, e)| e.saturating_sub(*s) as usize)
+            .sum();
+        let local_dag_bytes: usize = local_dag_read
+            .map_or(0, |(s, e)| e.saturating_sub(s) as usize);
         let total_bytes: usize = solid_blocks
             .iter()
             .map(|b| b.record_bytes.len())
             .sum::<usize>()
-            + chunks.iter().map(|(_, b)| b.len()).sum::<usize>()
-            + dags.len().saturating_mul(109);
+            .saturating_add(chunks.iter().map(|(_, b)| b.len()).sum::<usize>())
+            .saturating_add(dags.len().saturating_mul(109))
+            .saturating_add(local_pack_bytes)
+            .saturating_add(local_dag_bytes);
         let est_packs = (total_bytes / MAX_REMOTE_TPAK_BYTES).saturating_add(1) as u32;
         let first_pack_id = self.next_remote_pack_id.max(1);
         self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
+        let restore_payloads_to_ram_on_error =
+            local_pack_reads.is_empty() && local_dag_read.is_none();
 
         Ok(Some(PendingRemoteMerkleBatch {
             store,
@@ -8636,9 +8833,14 @@ impl MerkleDagStore {
             solid_blocks,
             chunks,
             dags,
-            pub_pack_id: self.active_pack_id,
-            pub_pack_offset: self.active_pack_len,
-            pub_dag_offset: dag_len,
+            local_dir: self.dir.clone(),
+            local_pack_reads,
+            local_dag_read,
+            restore_payloads_to_ram_on_error,
+            has_more_local_windows: more_pack_windows || more_dag_windows,
+            pub_pack_id,
+            pub_pack_offset,
+            pub_dag_offset,
         }))
     }
 
@@ -8648,26 +8850,50 @@ impl MerkleDagStore {
             self.remote_pack_id_initialized = true;
         }
         self.next_remote_pack_id = self.next_remote_pack_id.max(uploaded.next_pack_id);
+        let mut watermark_changed = false;
         if uploaded.pub_pack_id > self.remote_published_pack_id
             || (uploaded.pub_pack_id == self.remote_published_pack_id
                 && uploaded.pub_pack_offset > self.remote_published_pack_offset)
         {
             self.remote_published_pack_id = uploaded.pub_pack_id;
             self.remote_published_pack_offset = uploaded.pub_pack_offset;
+            watermark_changed = true;
         }
-        self.remote_published_dag_offset = self
-            .remote_published_dag_offset
-            .max(uploaded.pub_dag_offset);
+        if uploaded.pub_dag_offset > self.remote_published_dag_offset {
+            self.remote_published_dag_offset = uploaded.pub_dag_offset;
+            watermark_changed = true;
+        }
         if let Ok(mut dir) = self.remote_packs.write() {
             for (pid, chunk_locs, dag_locs, solid_locs) in uploaded.loaded_packs {
                 dir.insert_pack(pid, chunk_locs, dag_locs, solid_locs);
             }
         }
+        if watermark_changed
+            && let Some((_, ref prefix)) = self.remote_store
+        {
+            let last_remote_id = self.next_remote_pack_id.saturating_sub(1);
+            if let Err(e) = write_remote_published_watermark(
+                &self.dir,
+                prefix,
+                self.remote_published_pack_id,
+                self.remote_published_pack_offset,
+                self.remote_published_dag_offset,
+                last_remote_id,
+            ) {
+                eprintln!(
+                    "[trajectdb] failed to persist remote merkle watermark: {e}"
+                );
+            }
+        }
     }
 
     /// Restore any un-uploaded solid blocks/chunks/DAGs if an off-lock remote upload failed so the
-    /// next flush retries cleanly.
+    /// next flush retries cleanly. Disk-backed bounded backfill windows are not copied back into
+    /// RAM because their bytes remain safely on disk above the un-advanced published watermark.
     pub fn restore_failed_remote_batch(&mut self, mut failed: PendingRemoteMerkleBatch) {
+        if !failed.restore_payloads_to_ram_on_error {
+            return;
+        }
         failed
             .solid_blocks
             .append(&mut self.pending_remote_solid_blocks);
@@ -8683,133 +8909,21 @@ impl MerkleDagStore {
     /// across multi-GiB shards!). Returns the number of remote packfiles uploaded.
     pub fn publish_remote_packs(&mut self) -> Result<usize> {
         self.sync_local_only()?;
-        let Some((store, prefix)) = self.remote_store.clone() else {
+        if self.remote_store.is_none() {
             return Ok(0);
-        };
+        }
 
         let mut total_uploaded = 0usize;
-
-        // Fast path 1: upload any already-buffered live pending records first.
-        if !self.pending_remote_solid_blocks.is_empty()
-            || !self.pending_remote_chunks.is_empty()
-            || !self.pending_remote_dags.is_empty()
-        {
-            if let Some(batch) = self.take_pending_remote_batch()? {
-                match batch.upload() {
-                    Ok(uploaded) => {
-                        total_uploaded += uploaded.packs_uploaded;
-                        self.record_uploaded_remote_batch(uploaded);
-                    }
-                    Err(boxed) => {
-                        let (e, remaining) = *boxed;
-                        self.restore_failed_remote_batch(remaining);
-                        return Err(e);
-                    }
+        while let Some(batch) = self.take_pending_remote_batch()? {
+            match batch.upload() {
+                Ok(uploaded) => {
+                    total_uploaded += uploaded.packs_uploaded;
+                    self.record_uploaded_remote_batch(uploaded);
                 }
-            }
-            return Ok(total_uploaded);
-        }
-
-        // Fast path 2 (bulk-convert --publish-only / post-attach backfill): stream local `.pak`
-        // files in bounded windows (`REMOTE_PUBLISH_PACK_WINDOW` = 8 packs ≈ 512 MiB peak RAM)
-        // with ZERO Zstd decompression/recompression and 8-way parallel GCS/S3 PUTs!
-        if self.active_pack_id > self.remote_published_pack_id
-            || (self.active_pack_id == self.remote_published_pack_id
-                && self.active_pack_len > self.remote_published_pack_offset)
-        {
-            let mut pack_ids: Vec<u32> = list_pack_ids(&self.dir)?
-                .into_iter()
-                .filter(|&pid| pid >= self.remote_published_pack_id)
-                .collect();
-            pack_ids.sort_unstable();
-
-            for window in pack_ids.chunks(REMOTE_PUBLISH_PACK_WINDOW) {
-                let mut solid_blocks = Vec::new();
-                let mut chunks = Vec::new();
-                for &pid in window {
-                    let start_off = if pid == self.remote_published_pack_id {
-                        self.remote_published_pack_offset
-                    } else {
-                        0
-                    };
-                    read_raw_records_from_pack(
-                        &self.dir,
-                        pid,
-                        start_off,
-                        &mut solid_blocks,
-                        &mut chunks,
-                    )?;
-                }
-                let last_pid = *window.last().unwrap();
-                let (next_pub_pid, next_pub_off) = if last_pid >= self.active_pack_id {
-                    (self.active_pack_id, self.active_pack_len)
-                } else {
-                    (last_pid.saturating_add(1), 0)
-                };
-                if solid_blocks.is_empty() && chunks.is_empty() {
-                    self.remote_published_pack_id = next_pub_pid;
-                    self.remote_published_pack_offset = next_pub_off;
-                    continue;
-                }
-                let first_pack_id = self.next_remote_pack_id.max(1);
-                let batch = PendingRemoteMerkleBatch {
-                    store: Arc::clone(&store),
-                    prefix: prefix.clone(),
-                    first_pack_id,
-                    pack_id_initialized: self.remote_pack_id_initialized,
-                    solid_blocks,
-                    chunks,
-                    dags: Vec::new(),
-                    pub_pack_id: next_pub_pid,
-                    pub_pack_offset: next_pub_off,
-                    pub_dag_offset: self.remote_published_dag_offset,
-                };
-                match batch.upload() {
-                    Ok(uploaded) => {
-                        total_uploaded += uploaded.packs_uploaded;
-                        self.record_uploaded_remote_batch(uploaded);
-                    }
-                    Err(boxed) => {
-                        let (e, remaining) = *boxed;
-                        self.restore_failed_remote_batch(remaining);
-                        return Err(e);
-                    }
-                }
-            }
-        }
-
-        // Finally stream unpublished `dag_nodes.log` records (109 B each).
-        let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
-        if dag_len > self.remote_published_dag_offset {
-            let dag_path = self.dir.join("dag_nodes.log");
-            if dag_path.exists() {
-                let mut dags = Vec::new();
-                read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
-                if !dags.is_empty() {
-                    let first_pack_id = self.next_remote_pack_id.max(1);
-                    let batch = PendingRemoteMerkleBatch {
-                        store,
-                        prefix,
-                        first_pack_id,
-                        pack_id_initialized: self.remote_pack_id_initialized,
-                        solid_blocks: Vec::new(),
-                        chunks: Vec::new(),
-                        dags,
-                        pub_pack_id: self.remote_published_pack_id,
-                        pub_pack_offset: self.remote_published_pack_offset,
-                        pub_dag_offset: dag_len,
-                    };
-                    match batch.upload() {
-                        Ok(uploaded) => {
-                            total_uploaded += uploaded.packs_uploaded;
-                            self.record_uploaded_remote_batch(uploaded);
-                        }
-                        Err(boxed) => {
-                            let (e, remaining) = *boxed;
-                            self.restore_failed_remote_batch(remaining);
-                            return Err(e);
-                        }
-                    }
+                Err(boxed) => {
+                    let (e, remaining) = *boxed;
+                    self.restore_failed_remote_batch(remaining);
+                    return Err(e);
                 }
             }
         }
@@ -10422,27 +10536,32 @@ fn refresh_remote_pack_dir_inner(
     })
 }
 
-/// Zero-recompression reader for local `pack_NNNNNN.pak` files: solid Zstd blocks are passed
-/// straight through intact (parsing ONLY their tiny TOC without decompressing!) while standalone
-/// records are passed through byte-for-byte.
-fn read_raw_records_from_pack(
+/// Zero-recompression bounded-range reader for local `pack_NNNNNN.pak` files: reads ONLY
+/// `[start_offset..end_offset]` so concurrent appends past `end_offset` are never read and
+/// memory remains bounded to the planned window.
+fn read_raw_records_from_pack_range(
     dir: &Path,
     pack_id: u32,
     start_offset: u64,
+    end_offset: u64,
     out_solids: &mut Vec<PendingRemoteSolidBlock>,
     out_chunks: &mut Vec<(Hash256, Vec<u8>)>,
 ) -> Result<()> {
+    if end_offset <= start_offset {
+        return Ok(());
+    }
     let path = pack_path(dir, pack_id);
     if !path.exists() {
         return Ok(());
     }
     let mut f = File::open(&path)?;
     let file_len = f.metadata()?.len();
-    if start_offset >= file_len {
+    let clamped_end = end_offset.min(file_len);
+    if start_offset >= clamped_end {
         return Ok(());
     }
     f.seek(SeekFrom::Start(start_offset))?;
-    read_raw_pack_records(f, out_solids, out_chunks)
+    read_raw_pack_records(f.take(clamped_end - start_offset), out_solids, out_chunks)
 }
 
 fn read_raw_pack_records(
@@ -10516,14 +10635,27 @@ fn read_raw_dags_from_log(
     start_offset: u64,
     out: &mut Vec<(Hash256, [u8; 109])>,
 ) -> Result<()> {
+    read_raw_dags_from_log_range(path, start_offset, u64::MAX, out)
+}
+
+fn read_raw_dags_from_log_range(
+    path: &Path,
+    start_offset: u64,
+    end_offset: u64,
+    out: &mut Vec<(Hash256, [u8; 109])>,
+) -> Result<()> {
+    if end_offset <= start_offset {
+        return Ok(());
+    }
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
-    if start_offset >= file_len {
+    let clamped_end = end_offset.min(file_len);
+    if start_offset >= clamped_end {
         return Ok(());
     }
     f.seek(SeekFrom::Start(start_offset))?;
     let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
+    f.take(clamped_end - start_offset).read_to_end(&mut data)?;
     let mut pos = 0usize;
     while pos + 109 <= data.len() {
         let rec_slice = &data[pos..pos + 109];
