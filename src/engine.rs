@@ -21839,6 +21839,7 @@ impl TrajectDb {
         // soft-deleted on main via `.tdv`), and persist both durable `SpanDelete` WAL records
         // and `ivf_exclusions.bin` BEFORE mutating tier/segment state!
         let mut expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut expired_merkle_refs: HashSet<Hash256> = HashSet::new();
         let ret_kr = db.config.resolved_key_ring();
         let mut prev_ivf_journal_snap: Option<IvfExclusionSnapshot> = None;
         if !all_expire_sids.is_empty()
@@ -21877,6 +21878,10 @@ impl TrajectDb {
                     let row_key = *span_row_id(row)?;
                     if is_full || mixed_set.is_some_and(|set| set.contains(&row_key)) {
                         expire_plan.add_row(row_key, row);
+                        if let Ok(sp) = Span::decode_bin(row) {
+                            expired_merkle_refs
+                                .extend(crate::storage::merkle_dag::span_merkle_refs(&sp));
+                        }
                     }
                     Ok(())
                 });
@@ -22049,6 +22054,17 @@ impl TrajectDb {
                     .file_size_bytes
                     .max(fs::metadata(&seg.path).map(|m| m.len()).unwrap_or(0));
                 pinned_expired_bytes = pinned_expired_bytes.saturating_add(seg_bytes);
+            }
+        }
+
+        if expired > 0 && !expired_merkle_refs.is_empty() {
+            if let Err(e) = db
+                .merkle
+                .queue_reclaim_hashes(expired_merkle_refs.iter().copied())
+            {
+                eprintln!("[trajectdb] non-fatal retention reclaim queue error: {e}");
+            } else if let Err(e) = db.merkle.flush_pins() {
+                eprintln!("[trajectdb] non-fatal retention reclaim pin flush error: {e}");
             }
         }
 

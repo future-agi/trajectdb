@@ -3038,3 +3038,227 @@ fn open_time_epoch_rotation_clears_in_memory_erased_journal_for_new_epoch_erasur
     assert!(rm.reconstruct_messages(h_dag).is_err());
     Ok(())
 }
+
+#[test]
+fn retention_expiry_reclaims_prompt_and_message_payloads() -> Result<()> {
+    use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let f = Fixture::new("retention_expiry_payload_reclaim");
+    let chunks_dir = f.0.join("chunks");
+    let shared_sys = format!(
+        "shared-system-prompt-{}",
+        pseudo_payload(0x5150_7777, 128)
+    );
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let day_ns: u64 = 86_400 * 1_000_000_000;
+
+    // 1. Full-segment expiry: old trace (day 0) + live trace (day 20) sharing a system prompt.
+    let old_tid = TraceId::new_random();
+    let live_tid = TraceId::new_random();
+    let old_out = format!("old-output-{}", pseudo_payload(0x1111_2222, 512));
+    let old_user = format!("old-user-msg-{}", pseudo_payload(0x3333_4444, 512));
+    let live_out = format!("live-output-{}", pseudo_payload(0x5555_6666, 64));
+    let live_user = format!("live-user-msg-{}", pseudo_payload(0x7777_8888, 64));
+
+    let (old_out_hash, old_dag_hash) = {
+        let db = TrajectDb::open(f.fast_config())?;
+        let mut old_spans = Vec::new();
+        for i in 0..8u64 {
+            old_spans.push(Span {
+                trace_id: old_tid,
+                span_id: SpanId::new_random(),
+                user_id: "u_old".into(),
+                name: format!("old_step_{i}"),
+                input_messages: vec![
+                    ChatMessage::new("system", shared_sys.clone()),
+                    ChatMessage::new("user", format!("{old_user}-{i}-{}", pseudo_payload(100 + i, 256))),
+                ],
+                output_text: format!("{old_out}-{i}-{}", pseudo_payload(200 + i, 256)),
+                start_ns: base_ns + i * 1_000,
+                end_ns: base_ns + i * 1_000 + 500,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(old_spans)?;
+        db.flush()?;
+        let stored_old = db.get_trace_spans(&old_tid)?;
+        let out_h = stored_old[0].output_blob_ref.expect("old output_blob_ref");
+        let dag_h = stored_old[0].context_dag_head.expect("old context_dag_head");
+
+        // Flush live trace into its own newer segment (day 20).
+        db.ingest_spans(vec![Span {
+            trace_id: live_tid,
+            span_id: SpanId::new_random(),
+            user_id: "u_live".into(),
+            name: "live_step".into(),
+            input_messages: vec![
+                ChatMessage::new("system", shared_sys.clone()),
+                ChatMessage::new("user", live_user.clone()),
+            ],
+            output_text: live_out.clone(),
+            start_ns: base_ns + 20 * day_ns,
+            end_ns: base_ns + 20 * day_ns + 500,
+            ..Span::default()
+        }])?;
+        db.flush()?;
+
+        // Configure 7-day retention and apply at day 21.
+        let pol = RetentionPolicy {
+            expire_after_secs: Some(7 * 86_400),
+            ..RetentionPolicy::default()
+        };
+        db.set_retention_policy(pol)?;
+        let ret = db.apply_retention(None, None, Some(base_ns + 21 * day_ns))?;
+        assert!(
+            ret.get("expired_spans").and_then(JsonValue::as_i64).unwrap_or(0) >= 8,
+            "old segment spans must expire: {ret:?}"
+        );
+        // Positive control: live trace remains readable right after retention.
+        let live_after_ret = db.get_trace_spans_hydrated(&live_tid)?;
+        assert_eq!(live_after_ret.len(), 1);
+        assert_eq!(live_after_ret[0].output_text, live_out);
+        assert_eq!(live_after_ret[0].input_messages[0].content, shared_sys);
+        (out_h, dag_h)
+    };
+
+    // Reopen to verify queued retention reclaim hashes survive restart, then roll WAL & VACUUM.
+    let bytes_before_vacuum = dir_size_bytes(&chunks_dir);
+    {
+        let db = TrajectDb::open(f.fast_config())?;
+        // Flush an unrelated span to advance WAL past the expired segment, then roll archive.
+        db.ingest_spans(vec![Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "wal_advance".into(),
+            start_ns: base_ns + 21 * day_ns + 1_000,
+            end_ns: base_ns + 21 * day_ns + 2_000,
+            ..Span::default()
+        }])?;
+        db.flush()?;
+        roll_over_wal_archive(&f.0)?;
+        let vac = db.vacuum()?;
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local"),
+            "VACUUM must reclaim expired retention payloads instead of returning not_needed: {vac:?}"
+        );
+        // Positive control: live trace & shared system prompt still hydrate bit-exact!
+        let live_after_vac = db.get_trace_spans_hydrated(&live_tid)?;
+        assert_eq!(live_after_vac.len(), 1);
+        assert_eq!(live_after_vac[0].output_text, live_out);
+        assert_eq!(live_after_vac[0].input_messages[0].content, shared_sys);
+        assert_eq!(live_after_vac[0].input_messages[1].content, live_user);
+    }
+    let bytes_after_vacuum = dir_size_bytes(&chunks_dir);
+    assert!(
+        bytes_after_vacuum < bytes_before_vacuum,
+        "chunks/ must shrink after retention expiry + VACUUM: before={bytes_before_vacuum}, after={bytes_after_vacuum}"
+    );
+    let merkle_check = MerkleDagStore::open(&chunks_dir)?;
+    assert!(
+        merkle_check.read_blob(old_out_hash).is_err(),
+        "expired output payload must be physically removed from Merkle store"
+    );
+    assert!(
+        merkle_check.reconstruct_messages(old_dag_hash).is_err(),
+        "expired message DAG head must be physically removed from Merkle store"
+    );
+
+    // 2. Rule-based partial segment rewrite: one segment holds both a rule-protected span and an
+    //    expired span sharing the same system prompt.
+    let f2 = Fixture::new("retention_rule_rewrite_payload_reclaim");
+    let prot_tid = TraceId::new_random();
+    let drop_tid = TraceId::new_random();
+    let prot_out = format!("protected-output-{}", pseudo_payload(0x9999_1111, 64));
+    let (drop_out_hash, drop_dag_hash) = {
+        let db = TrajectDb::open(f2.fast_config())?;
+        let mut prot_attrs = BTreeMap::new();
+        prot_attrs.insert("keep_me".into(), JsonValue::String("yes".into()));
+        db.ingest_spans(vec![
+            Span {
+                trace_id: prot_tid,
+                span_id: SpanId::new_random(),
+                name: "protected".into(),
+                input_messages: vec![
+                    ChatMessage::new("system", shared_sys.clone()),
+                    ChatMessage::new("user", "protected-user-msg"),
+                ],
+                output_text: prot_out.clone(),
+                attributes: prot_attrs,
+                start_ns: base_ns,
+                end_ns: base_ns + 500,
+                ..Span::default()
+            },
+            Span {
+                trace_id: drop_tid,
+                span_id: SpanId::new_random(),
+                name: "expiring_in_mixed_seg".into(),
+                input_messages: vec![
+                    ChatMessage::new("system", shared_sys.clone()),
+                    ChatMessage::new("user", format!("drop-user-{}", pseudo_payload(0xaaaa_bbbb, 256))),
+                ],
+                output_text: format!("drop-out-{}", pseudo_payload(0xcccc_dddd, 256)),
+                start_ns: base_ns + 1_000,
+                end_ns: base_ns + 1_500,
+                ..Span::default()
+            },
+        ])?;
+        db.flush()?;
+        let stored_drop = db.get_trace_spans(&drop_tid)?;
+        let d_out = stored_drop[0].output_blob_ref.expect("drop output_blob_ref");
+        let d_dag = stored_drop[0].context_dag_head.expect("drop context_dag_head");
+
+        let pol = RetentionPolicy {
+            expire_after_secs: Some(7 * 86_400),
+            rules: vec![RetentionRule {
+                rule_id: "keep_flagged".into(),
+                match_field: "attributes.keep_me".into(),
+                match_value: Some("yes".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            ..RetentionPolicy::default()
+        };
+        db.set_retention_policy(pol)?;
+        let ret = db.apply_retention(None, None, Some(base_ns + 21 * day_ns))?;
+        assert_eq!(ret.get("expired_spans").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(ret.get("protected_spans").and_then(JsonValue::as_i64), Some(1));
+
+        // Advance WAL and roll over archive, then VACUUM.
+        db.ingest_spans(vec![Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "wal_advance_2".into(),
+            start_ns: base_ns + 21 * day_ns + 1_000,
+            end_ns: base_ns + 21 * day_ns + 2_000,
+            ..Span::default()
+        }])?;
+        db.flush()?;
+        roll_over_wal_archive(&f2.0)?;
+        let vac = db.vacuum()?;
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local"),
+            "VACUUM must reclaim payloads from rule-based partial segment rewrite: {vac:?}"
+        );
+        // Positive control: protected span & shared system prompt stay bit-exact.
+        let kept = db.get_trace_spans_hydrated(&prot_tid)?;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].output_text, prot_out);
+        assert_eq!(kept[0].input_messages[0].content, shared_sys);
+        (d_out, d_dag)
+    };
+    let merkle_check2 = MerkleDagStore::open(f2.0.join("chunks"))?;
+    assert!(
+        merkle_check2.read_blob(drop_out_hash).is_err(),
+        "rule-expired output payload must be physically removed"
+    );
+    assert!(
+        merkle_check2.reconstruct_messages(drop_dag_hash).is_err(),
+        "rule-expired message DAG head must be physically removed"
+    );
+    Ok(())
+}
