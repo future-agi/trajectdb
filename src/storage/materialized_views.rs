@@ -10671,6 +10671,16 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
         return MvEvalOutcome::Missing;
     }
 
+    // Explicit span attribute reference (`attr:<key>`): resolve directly against `get_attribute`
+    // before literal/function/arithmetic parsing so keys matching built-in span columns or
+    // containing operators such as `-` or `/` never collide with them.
+    if let Some(attr_key) = s.strip_prefix("attr:") {
+        return match row.get_attribute(attr_key) {
+            Some(v) => MvEvalOutcome::Value(v),
+            None => MvEvalOutcome::Missing,
+        };
+    }
+
     // String literal
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         return MvEvalOutcome::Value(JsonValue::String(s[1..s.len() - 1].replace("''", "'")));
@@ -11148,6 +11158,9 @@ pub fn parse_interval_secs(raw: &str) -> Option<u64> {
 /// exactly `name`, not as a literal, a function call or `+`/`-`/`*`/`/` arithmetic. CREATE
 /// MATERIALIZED VIEW refuses other names in group keys and aggregate arguments (TRA-276).
 pub fn mv_expr_is_column_lookup(name: &str) -> bool {
+    if let Some(attr_key) = name.strip_prefix("attr:") {
+        return !attr_key.is_empty();
+    }
     !name.is_empty()
         && strip_outer_parens(name) == name
         && !name.starts_with('\'')

@@ -23759,6 +23759,32 @@ fn default_dict_value_for_type(ty: &DictionaryAttrType) -> DictValue {
     }
 }
 
+fn is_mv_span_attributes_column(col: &str) -> bool {
+    let bare = col.rsplit('.').next().unwrap_or(col).trim_matches('`');
+    matches!(
+        bare.to_ascii_lowercase().as_str(),
+        "attributes"
+            | "attrs_string"
+            | "attrs_num"
+            | "attrs_bool"
+            | "metadata"
+            | "resource_attrs"
+            | "attr"
+    )
+}
+
+fn mv_eval_col_name(expr: &Expr, source_table: &MvSourceTable) -> String {
+    match expr {
+        Expr::JsonExtract { column, path, .. }
+            if *source_table == MvSourceTable::Spans && is_mv_span_attributes_column(column) =>
+        {
+            let clean = path.trim().trim_start_matches("$.");
+            format!("attr:{clean}")
+        }
+        other => mv_expr_col_name(other),
+    }
+}
+
 fn mv_expr_col_name(expr: &Expr) -> String {
     match expr {
         Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
@@ -23790,9 +23816,14 @@ fn mv_expr_lit_f64(expr: &Expr) -> Option<f64> {
     }
 }
 
-fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilter> {
+fn expr_to_mv_filter(
+    expr: &Expr,
+    source_table: &MvSourceTable,
+    eval_check: bool,
+    ctx: &str,
+) -> Result<MvFilter> {
     let check_operand = |operand: &Expr| -> Result<()> {
-        if eval_check && let Some(part) = mv_operand_unsupported(operand) {
+        if eval_check && let Some(part) = mv_operand_unsupported(operand, source_table) {
             return Err(mv_eval_error(&part, ctx));
         }
         Ok(())
@@ -23803,23 +23834,26 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
             op: BinOp::And,
             right,
         } => Ok(MvFilter::And(vec![
-            expr_to_mv_filter(left, eval_check, ctx)?,
-            expr_to_mv_filter(right, eval_check, ctx)?,
+            expr_to_mv_filter(left, source_table, eval_check, ctx)?,
+            expr_to_mv_filter(right, source_table, eval_check, ctx)?,
         ])),
         Expr::Binary {
             left,
             op: BinOp::Or,
             right,
         } => Ok(MvFilter::Or(vec![
-            expr_to_mv_filter(left, eval_check, ctx)?,
-            expr_to_mv_filter(right, eval_check, ctx)?,
+            expr_to_mv_filter(left, source_table, eval_check, ctx)?,
+            expr_to_mv_filter(right, source_table, eval_check, ctx)?,
         ])),
         Expr::Not(inner) => Ok(MvFilter::Not(Box::new(expr_to_mv_filter(
-            inner, eval_check, ctx,
+            inner,
+            source_table,
+            eval_check,
+            ctx,
         )?))),
         Expr::IsNull { expr: inner, negated } => {
             check_operand(inner)?;
-            let field = mv_expr_col_name(inner);
+            let field = mv_eval_col_name(inner, source_table);
             if *negated {
                 Ok(MvFilter::IsNotNull(field))
             } else {
@@ -23829,22 +23863,28 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
         Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
             "NOTEMPTY" | "ISNOTEMPTY" if args.len() == 1 => {
                 check_operand(&args[0])?;
-                Ok(MvFilter::IsNotEmpty(mv_expr_col_name(&args[0])))
+                Ok(MvFilter::IsNotEmpty(mv_eval_col_name(
+                    &args[0],
+                    source_table,
+                )))
             }
             "EMPTY" | "ISEMPTY" if args.len() == 1 => {
                 check_operand(&args[0])?;
                 Ok(MvFilter::Not(Box::new(MvFilter::IsNotEmpty(
-                    mv_expr_col_name(&args[0]),
+                    mv_eval_col_name(&args[0], source_table),
                 ))))
             }
             "ISNOTNULL" if args.len() == 1 => {
                 check_operand(&args[0])?;
-                Ok(MvFilter::IsNotNull(mv_expr_col_name(&args[0])))
+                Ok(MvFilter::IsNotNull(mv_eval_col_name(
+                    &args[0],
+                    source_table,
+                )))
             }
             "ISNULL" if args.len() == 1 => {
                 check_operand(&args[0])?;
                 Ok(MvFilter::Not(Box::new(MvFilter::IsNotNull(
-                    mv_expr_col_name(&args[0]),
+                    mv_eval_col_name(&args[0], source_table),
                 ))))
             }
             _ => Err(DbError::QueryParse(format!(
@@ -23873,7 +23913,7 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
                 ));
             };
             check_operand(col_expr)?;
-            let field = mv_expr_col_name(col_expr);
+            let field = mv_eval_col_name(col_expr, source_table);
             match eff_op {
                 BinOp::Eq => {
                     let value = mv_expr_lit_string(lit_expr).ok_or_else(|| {
@@ -23929,15 +23969,17 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
 fn try_parse_mv_aggregate_spec(
     expr: &Expr,
     alias: &str,
+    source_table: &MvSourceTable,
     eval_check: bool,
 ) -> Result<Option<MvAggregateSpec>> {
     const IF_CTX: &str = "aggregate -If condition";
+    let col_name = |e: &Expr| mv_eval_col_name(e, source_table);
     let Expr::Function { name, args } = expr else {
         if let Expr::CountDistinct(inner) = expr {
             return Ok(Some(MvAggregateSpec::new(
                 alias,
                 MvAggregateFunc::Uniq,
-                mv_expr_col_name(inner),
+                col_name(inner),
             )));
         }
         return Ok(None);
@@ -23947,7 +23989,7 @@ fn try_parse_mv_aggregate_spec(
         "COUNTSTATE" | "COUNT" => {
             let col = args
                 .first()
-                .map(mv_expr_col_name)
+                .map(col_name)
                 .filter(|s| s != "*")
                 .unwrap_or_default();
             MvAggregateSpec::new(alias, MvAggregateFunc::Count, col)
@@ -23957,18 +23999,18 @@ fn try_parse_mv_aggregate_spec(
                 DbError::QueryParse("countIfState requires a condition expression".into())
             })?;
             let col = if args.len() >= 2 {
-                let c = mv_expr_col_name(&args[0]);
+                let c = col_name(&args[0]);
                 if c == "*" { String::new() } else { c }
             } else {
                 String::new()
             };
             MvAggregateSpec::new(alias, MvAggregateFunc::Count, col)
-                .with_condition(expr_to_mv_filter(cond, eval_check, IF_CTX)?)
+                .with_condition(expr_to_mv_filter(cond, source_table, eval_check, IF_CTX)?)
         }
         "SUMSTATE" | "SUM" => {
             let col = args
                 .first()
-                .map(mv_expr_col_name)
+                .map(col_name)
                 .ok_or_else(|| DbError::QueryParse("sumState requires an argument".into()))?;
             MvAggregateSpec::new(alias, MvAggregateFunc::Sum, col)
         }
@@ -23978,13 +24020,13 @@ fn try_parse_mv_aggregate_spec(
                     "sumIfState requires (expr, condition)".into(),
                 ));
             }
-            MvAggregateSpec::new(alias, MvAggregateFunc::Sum, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
+            MvAggregateSpec::new(alias, MvAggregateFunc::Sum, col_name(&args[0]))
+                .with_condition(expr_to_mv_filter(&args[1], source_table, eval_check, IF_CTX)?)
         }
         "AVGSTATE" | "AVG" => {
             let col = args
                 .first()
-                .map(mv_expr_col_name)
+                .map(col_name)
                 .ok_or_else(|| DbError::QueryParse("avgState requires an argument".into()))?;
             MvAggregateSpec::new(alias, MvAggregateFunc::Avg, col)
         }
@@ -23994,13 +24036,13 @@ fn try_parse_mv_aggregate_spec(
                     "avgIfState requires (expr, condition)".into(),
                 ));
             }
-            MvAggregateSpec::new(alias, MvAggregateFunc::Avg, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
+            MvAggregateSpec::new(alias, MvAggregateFunc::Avg, col_name(&args[0]))
+                .with_condition(expr_to_mv_filter(&args[1], source_table, eval_check, IF_CTX)?)
         }
         "MINSTATE" | "MIN" => {
             let col = args
                 .first()
-                .map(mv_expr_col_name)
+                .map(col_name)
                 .ok_or_else(|| DbError::QueryParse("minState requires an argument".into()))?;
             MvAggregateSpec::new(alias, MvAggregateFunc::Min, col)
         }
@@ -24010,13 +24052,13 @@ fn try_parse_mv_aggregate_spec(
                     "minIfState requires (expr, condition)".into(),
                 ));
             }
-            MvAggregateSpec::new(alias, MvAggregateFunc::Min, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
+            MvAggregateSpec::new(alias, MvAggregateFunc::Min, col_name(&args[0]))
+                .with_condition(expr_to_mv_filter(&args[1], source_table, eval_check, IF_CTX)?)
         }
         "MAXSTATE" | "MAX" => {
             let col = args
                 .first()
-                .map(mv_expr_col_name)
+                .map(col_name)
                 .ok_or_else(|| DbError::QueryParse("maxState requires an argument".into()))?;
             MvAggregateSpec::new(alias, MvAggregateFunc::Max, col)
         }
@@ -24026,13 +24068,13 @@ fn try_parse_mv_aggregate_spec(
                     "maxIfState requires (expr, condition)".into(),
                 ));
             }
-            MvAggregateSpec::new(alias, MvAggregateFunc::Max, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
+            MvAggregateSpec::new(alias, MvAggregateFunc::Max, col_name(&args[0]))
+                .with_condition(expr_to_mv_filter(&args[1], source_table, eval_check, IF_CTX)?)
         }
         "UNIQSTATE" | "UNIQEXACTSTATE" | "UNIQ" | "UNIQEXACT" | "UNIQ_EXACT" => {
             let col = args
                 .first()
-                .map(mv_expr_col_name)
+                .map(col_name)
                 .ok_or_else(|| DbError::QueryParse("uniqState requires an argument".into()))?;
             MvAggregateSpec::new(alias, MvAggregateFunc::Uniq, col)
         }
@@ -24043,8 +24085,8 @@ fn try_parse_mv_aggregate_spec(
                     "uniqIfState requires (expr, condition)".into(),
                 ));
             }
-            MvAggregateSpec::new(alias, MvAggregateFunc::Uniq, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
+            MvAggregateSpec::new(alias, MvAggregateFunc::Uniq, col_name(&args[0]))
+                .with_condition(expr_to_mv_filter(&args[1], source_table, eval_check, IF_CTX)?)
         }
         "QUANTILEEXACTSTATE" | "QUANTILEEXACT" | "QUANTILEEXACTSTATEIF" | "QUANTILESEXACT"
         | "QUANTILESEXACTSTATE" => {
@@ -24055,14 +24097,10 @@ fn try_parse_mv_aggregate_spec(
         "QUANTILESTATE" | "QUANTILETDIGESTSTATE" | "QUANTILE" | "QUANTILETDIGEST" => {
             if args.len() >= 2 {
                 let q = mv_expr_lit_f64(&args[0]).unwrap_or(0.5).clamp(0.0, 1.0);
-                let col = mv_expr_col_name(&args[1]);
+                let col = col_name(&args[1]);
                 MvAggregateSpec::new(alias, MvAggregateFunc::Quantile(q), col)
             } else if args.len() == 1 {
-                MvAggregateSpec::new(
-                    alias,
-                    MvAggregateFunc::Quantile(0.5),
-                    mv_expr_col_name(&args[0]),
-                )
+                MvAggregateSpec::new(alias, MvAggregateFunc::Quantile(0.5), col_name(&args[0]))
             } else {
                 return Err(DbError::QueryParse(
                     "quantileState requires (q)(col) or (col)".into(),
@@ -24077,9 +24115,9 @@ fn try_parse_mv_aggregate_spec(
                 ));
             }
             let q = mv_expr_lit_f64(&args[0]).unwrap_or(0.5).clamp(0.0, 1.0);
-            let col = mv_expr_col_name(&args[1]);
+            let col = col_name(&args[1]);
             MvAggregateSpec::new(alias, MvAggregateFunc::Quantile(q), col)
-                .with_condition(expr_to_mv_filter(&args[2], eval_check, IF_CTX)?)
+                .with_condition(expr_to_mv_filter(&args[2], source_table, eval_check, IF_CTX)?)
         }
         "QUANTILESTDIGESTSTATE" | "QUANTILESSTATE" | "QUANTILESTDIGEST" | "QUANTILES" => {
             if args.len() < 2 {
@@ -24087,7 +24125,7 @@ fn try_parse_mv_aggregate_spec(
                     "quantilesTDigestState requires (q1, ...)(col)".into(),
                 ));
             }
-            let col = mv_expr_col_name(args.last().unwrap());
+            let col = col_name(args.last().unwrap());
             let mut qs: Vec<f64> = args[..args.len() - 1]
                 .iter()
                 .filter_map(mv_expr_lit_f64)
@@ -24109,8 +24147,8 @@ fn try_parse_mv_aggregate_spec(
                     "quantilesTDigestIfState requires (q1, ...)(col, cond)".into(),
                 ));
             }
-            let cond = expr_to_mv_filter(args.last().unwrap(), eval_check, IF_CTX)?;
-            let col = mv_expr_col_name(&args[args.len() - 2]);
+            let cond = expr_to_mv_filter(args.last().unwrap(), source_table, eval_check, IF_CTX)?;
+            let col = col_name(&args[args.len() - 2]);
             let mut qs: Vec<f64> = args[..args.len() - 2]
                 .iter()
                 .filter_map(mv_expr_lit_f64)
@@ -24130,9 +24168,9 @@ fn try_parse_mv_aggregate_spec(
             MvAggregateSpec::new(
                 alias,
                 MvAggregateFunc::ArgMax {
-                    arg_expr: mv_expr_col_name(&args[1]),
+                    arg_expr: col_name(&args[1]),
                 },
-                mv_expr_col_name(&args[0]),
+                col_name(&args[0]),
             )
         }
         "ARGMAXIFSTATE" | "ARGMAXSTATEIF" | "ARGMAXIF" | "ARG_MAX_IF" => {
@@ -24144,11 +24182,11 @@ fn try_parse_mv_aggregate_spec(
             MvAggregateSpec::new(
                 alias,
                 MvAggregateFunc::ArgMax {
-                    arg_expr: mv_expr_col_name(&args[1]),
+                    arg_expr: col_name(&args[1]),
                 },
-                mv_expr_col_name(&args[0]),
+                col_name(&args[0]),
             )
-            .with_condition(expr_to_mv_filter(&args[2], eval_check, IF_CTX)?)
+            .with_condition(expr_to_mv_filter(&args[2], source_table, eval_check, IF_CTX)?)
         }
         "ARGMINSTATE" | "ARGMIN" | "ARG_MIN" => {
             if args.len() < 2 {
@@ -24159,9 +24197,9 @@ fn try_parse_mv_aggregate_spec(
             MvAggregateSpec::new(
                 alias,
                 MvAggregateFunc::ArgMin {
-                    arg_expr: mv_expr_col_name(&args[1]),
+                    arg_expr: col_name(&args[1]),
                 },
-                mv_expr_col_name(&args[0]),
+                col_name(&args[0]),
             )
         }
         "ARGMINIFSTATE" | "ARGMINSTATEIF" | "ARGMINIF" | "ARG_MIN_IF" => {
@@ -24173,18 +24211,22 @@ fn try_parse_mv_aggregate_spec(
             MvAggregateSpec::new(
                 alias,
                 MvAggregateFunc::ArgMin {
-                    arg_expr: mv_expr_col_name(&args[1]),
+                    arg_expr: col_name(&args[1]),
                 },
-                mv_expr_col_name(&args[0]),
+                col_name(&args[0]),
             )
-            .with_condition(expr_to_mv_filter(&args[2], eval_check, IF_CTX)?)
+            .with_condition(expr_to_mv_filter(&args[2], source_table, eval_check, IF_CTX)?)
         }
         _ => return Ok(None),
     };
     Ok(Some(spec))
 }
 
-fn expr_to_mv_group_key(expr: &Expr, out_name: &str) -> MvGroupKey {
+fn expr_to_mv_group_key(
+    expr: &Expr,
+    out_name: &str,
+    source_table: &MvSourceTable,
+) -> MvGroupKey {
     match expr {
         Expr::Function { name: fname, args }
             if matches!(
@@ -24206,7 +24248,7 @@ fn expr_to_mv_group_key(expr: &Expr, out_name: &str) -> MvGroupKey {
                 other => other,
             };
             MvGroupKey::TimeBucket {
-                column: mv_expr_col_name(col_expr),
+                column: mv_eval_col_name(col_expr, source_table),
                 granularity: gran,
                 alias: out_name.to_string(),
             }
@@ -24219,7 +24261,7 @@ fn expr_to_mv_group_key(expr: &Expr, out_name: &str) -> MvGroupKey {
                 crate::storage::materialized_views::parse_interval_granularity(&interval_sql)
             {
                 MvGroupKey::TimeBucket {
-                    column: mv_expr_col_name(&args[0]),
+                    column: mv_eval_col_name(&args[0], source_table),
                     granularity: gran,
                     alias: out_name.to_string(),
                 }
@@ -24589,9 +24631,9 @@ fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
     }
 }
 
-/// A whole operand the view reads through `mv_expr_col_name`: a time bucket's timestamp or an
+/// A whole operand the view reads through `mv_eval_col_name`: a time bucket's timestamp or an
 /// aggregate argument. A bare column keeps working as a span attribute lookup.
-fn mv_operand_unsupported(expr: &Expr) -> Option<String> {
+fn mv_operand_unsupported(expr: &Expr, source_table: &MvSourceTable) -> Option<String> {
     use crate::storage::materialized_views::mv_expr_is_column_lookup;
     match expr {
         Expr::Column(c) => {
@@ -24602,21 +24644,28 @@ fn mv_operand_unsupported(expr: &Expr) -> Option<String> {
                 Some(format!("column name '{c}'"))
             }
         }
-        Expr::JsonExtract { path, .. } => {
-            if mv_expr_is_column_lookup(path.trim().trim_start_matches("$.")) {
+        Expr::JsonExtract { column, path, .. } => {
+            let clean = path.trim().trim_start_matches("$.");
+            if *source_table == MvSourceTable::Spans
+                && is_mv_span_attributes_column(column)
+                && !clean.is_empty()
+            {
                 None
             } else {
-                Some(format!("attribute key '{path}'"))
+                Some(format!(
+                    "map lookup '{}' on column '{column}'",
+                    expr_to_sql(expr)
+                ))
             }
         }
-        // `mv_expr_col_name` stores the bare text, which the view then reads as a column name.
+        // `mv_eval_col_name` stores the bare text, which the view then reads as a column name.
         Expr::Literal(Literal::Str(s)) => Some(format!("string literal '{s}' as an operand")),
         other => mv_value_unsupported(other, 0),
     }
 }
 
 /// Mirror of `expr_to_mv_group_key`: which text the view evaluates for this group key.
-fn mv_group_key_unsupported(expr: &Expr) -> Option<String> {
+fn mv_group_key_unsupported(expr: &Expr, source_table: &MvSourceTable) -> Option<String> {
     match expr {
         Expr::Function { name: fname, args }
             if matches!(
@@ -24633,7 +24682,7 @@ fn mv_group_key_unsupported(expr: &Expr) -> Option<String> {
                 }
                 other => other,
             };
-            mv_operand_unsupported(col_expr)
+            mv_operand_unsupported(col_expr, source_table)
         }
         Expr::Function { name: fname, args }
             if fname == "TOSTARTOFINTERVAL"
@@ -24643,10 +24692,23 @@ fn mv_group_key_unsupported(expr: &Expr) -> Option<String> {
                 )
                 .is_some() =>
         {
-            mv_operand_unsupported(&args[0])
+            mv_operand_unsupported(&args[0], source_table)
         }
-        Expr::JsonExtract { .. } => None,
-        Expr::Column(_) => mv_operand_unsupported(expr),
+        Expr::JsonExtract { column, path, .. } => {
+            let clean = path.trim().trim_start_matches("$.");
+            if *source_table == MvSourceTable::Spans
+                && is_mv_span_attributes_column(column)
+                && !clean.is_empty()
+            {
+                None
+            } else {
+                Some(format!(
+                    "map lookup '{}' on column '{column}'",
+                    expr_to_sql(expr)
+                ))
+            }
+        }
+        Expr::Column(_) => mv_operand_unsupported(expr, source_table),
         other => mv_value_unsupported(other, 0),
     }
 }
@@ -24654,7 +24716,11 @@ fn mv_group_key_unsupported(expr: &Expr) -> Option<String> {
 /// The value arguments of an aggregate that the view evaluates per row (its value and, for
 /// `argMin`/`argMax`, its ordering argument). `-If` conditions are checked directly by
 /// `expr_to_mv_filter`, and quantile levels are literal constants.
-fn mv_aggregate_args_unsupported(expr: &Expr, spec: &MvAggregateSpec) -> Option<String> {
+fn mv_aggregate_args_unsupported(
+    expr: &Expr,
+    spec: &MvAggregateSpec,
+    source_table: &MvSourceTable,
+) -> Option<String> {
     let args: &[Expr] = match expr {
         Expr::Function { args, .. } => args,
         Expr::CountDistinct(inner) => std::slice::from_ref(&**inner),
@@ -24668,10 +24734,10 @@ fn mv_aggregate_args_unsupported(expr: &Expr, spec: &MvAggregateSpec) -> Option<
     };
     args.iter()
         .filter(|a| {
-            let rendered = mv_expr_col_name(a);
+            let rendered = mv_eval_col_name(a, source_table);
             rendered == spec.expr || Some(rendered.as_str()) == arg_expr
         })
-        .find_map(mv_operand_unsupported)
+        .find_map(|a| mv_operand_unsupported(a, source_table))
 }
 
 fn mv_eval_error(part: &str, ctx: &str) -> DbError {
@@ -24810,7 +24876,7 @@ fn build_mv_def_from_select(
     let where_filter = match &select.where_clause {
         Some(w) => {
             validate_mv_select_expr(w, &allowed_qualifiers, "WHERE clause")?;
-            Some(expr_to_mv_filter(w, eval_check, "WHERE clause")?)
+            Some(expr_to_mv_filter(w, &source_table, eval_check, "WHERE clause")?)
         }
         None => None,
     };
@@ -24825,7 +24891,9 @@ fn build_mv_def_from_select(
             continue;
         };
         let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-        if let Some(agg) = try_parse_mv_aggregate_spec(expr, &out_name, eval_check)? {
+        if let Some(agg) =
+            try_parse_mv_aggregate_spec(expr, &out_name, &source_table, eval_check)?
+        {
             match expr {
                 Expr::Function { args, .. } => {
                     for a in args {
@@ -24837,17 +24905,19 @@ fn build_mv_def_from_select(
                 }
                 _ => {}
             }
-            if eval_check && let Some(part) = mv_aggregate_args_unsupported(expr, &agg) {
+            if eval_check
+                && let Some(part) = mv_aggregate_args_unsupported(expr, &agg, &source_table)
+            {
                 return Err(mv_eval_error(&part, "aggregate argument"));
             }
             aggregates.push(agg);
             continue;
         }
         validate_mv_select_expr(expr, &allowed_qualifiers, "SELECT group key")?;
-        if eval_check && let Some(part) = mv_group_key_unsupported(expr) {
+        if eval_check && let Some(part) = mv_group_key_unsupported(expr, &source_table) {
             return Err(mv_eval_error(&part, "SELECT group key"));
         }
-        let gk = expr_to_mv_group_key(expr, &out_name);
+        let gk = expr_to_mv_group_key(expr, &out_name, &source_table);
         seen_group_exprs.insert(expr_to_sql(expr).to_ascii_lowercase());
         if seen_group_names.insert(gk.output_name().to_ascii_lowercase()) {
             group_by_keys.push(gk);
@@ -24877,10 +24947,10 @@ fn build_mv_def_from_select(
             continue;
         }
         validate_mv_select_expr(ge, &allowed_qualifiers, "GROUP BY expression")?;
-        if eval_check && let Some(part) = mv_group_key_unsupported(ge) {
+        if eval_check && let Some(part) = mv_group_key_unsupported(ge, &source_table) {
             return Err(mv_eval_error(&part, "GROUP BY expression"));
         }
-        let gk = expr_to_mv_group_key(ge, &out_name);
+        let gk = expr_to_mv_group_key(ge, &out_name, &source_table);
         if seen_group_names.insert(gk.output_name().to_ascii_lowercase()) {
             seen_group_exprs.insert(ge_sql);
             group_by_keys.push(gk);
@@ -146867,6 +146937,111 @@ mod tests {
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mv_attributes_lookup_does_not_shadow_builtin_or_custom_columns() {
+        let dir = test_temp_dir("mv_attr_shadow");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("cost".into(), JsonValue::Float(5.0));
+        attrs.insert("status".into(), JsonValue::String("failed".into()));
+        attrs.insert("http-code".into(), JsonValue::Int(502));
+        db.ingest_spans(vec![
+            Span {
+                trace_id: TraceId([0x51; 16]),
+                span_id: SpanId([0x52; 8]),
+                model: "gpt-4".into(),
+                cost_usd: 999.0,
+                status: SpanStatus::Ok,
+                attributes: attrs,
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_100_000_000,
+                ..Default::default()
+            },
+            Span {
+                trace_id: TraceId([0x53; 16]),
+                span_id: SpanId([0x54; 8]),
+                model: "gpt-4".into(),
+                cost_usd: 100.0,
+                status: SpanStatus::Error,
+                attributes: BTreeMap::from([
+                    ("cost".into(), JsonValue::Float(77.0)),
+                    ("status".into(), JsonValue::String("passed".into())),
+                    ("http-code".into(), JsonValue::Int(200)),
+                ]),
+                start_ns: 1_700_000_000_200_000_000,
+                end_ns: 1_700_000_000_300_000_000,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_attr_shadow ENGINE = AggregatingMergeTree() ORDER BY model POPULATE AS \
+             SELECT model, sumState(attributes['cost']) AS s \
+             FROM spans WHERE attributes['status'] = 'failed' GROUP BY model",
+        )
+        .unwrap();
+
+        let base_rows = db
+            .query(
+                "SELECT model, sum(attributes['cost']) AS s FROM spans WHERE attributes['status'] = 'failed' GROUP BY model",
+            )
+            .unwrap()
+            .rows;
+        let mv_rows = db
+            .query("SELECT model, sumMerge(s) FROM mv_attr_shadow GROUP BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(base_rows.len(), 1);
+        assert_eq!(base_rows[0][1].as_f64(), Some(5.0));
+        assert_eq!(
+            mv_rows.len(),
+            1,
+            "MV filtering on attributes['status'] = 'failed' must match span 1"
+        );
+        assert_eq!(
+            mv_rows[0][1].as_f64(),
+            Some(5.0),
+            "MV sumState(attributes['cost']) must read attribute cost=5, not built-in cost_usd=999"
+        );
+
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_attr_hyphen ENGINE = AggregatingMergeTree() ORDER BY model POPULATE AS \
+             SELECT model, sumState(attributes['http-code']) AS hc, countState() AS c FROM spans WHERE attributes['http-code'] = 502 GROUP BY model",
+        )
+        .unwrap();
+        let hyph_rows = db
+            .query("SELECT model, sumMerge(hc), countMerge(c) FROM mv_attr_hyphen GROUP BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            hyph_rows,
+            vec![vec![
+                JsonValue::String("gpt-4".into()),
+                JsonValue::Float(502.0),
+                JsonValue::Int(1),
+            ]]
+        );
+
+        db.query("CREATE TABLE ct_json_mv (id Int64, payload String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(r#"INSERT INTO ct_json_mv VALUES (1, '{"env":"prod"}')"#)
+            .unwrap();
+        let ct_mv_res = db.query(
+            "CREATE MATERIALIZED VIEW mv_ct_json_grp ENGINE = AggregatingMergeTree() ORDER BY env POPULATE AS \
+             SELECT payload->'env' AS env, countState() AS c FROM ct_json_mv GROUP BY payload->'env'",
+        );
+        assert!(
+            matches!(ct_mv_res, Err(DbError::InvalidArgument(_))),
+            "custom-table payload->'env' in MV GROUP BY must be rejected with InvalidArgument, got {ct_mv_res:?}"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
