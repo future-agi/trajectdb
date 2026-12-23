@@ -11,11 +11,11 @@
 //!   never emitted in `Debug` or `to_json()`), with fail-closed KMS AEAD encryption (`0600`)
 //!   on disk whenever credentials are persisted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::codec::json::{self, JsonValue};
@@ -679,12 +679,36 @@ pub fn decode_record_batches_from(raw: &[u8], min_offset: i64) -> Result<Vec<Kaf
 
 /// [`decode_record_batches_from`] plus the number of records skipped below `min_offset`.
 fn decode_record_batches_resumable(raw: &[u8], min_offset: i64) -> Result<(Vec<KafkaRecord>, usize)> {
+    let decoded = decode_record_batches_resumable_filtered(raw, min_offset, None, &[])?;
+    Ok((decoded.records, decoded.skipped_below_min))
+}
+
+struct DecodedFetchBatches {
+    records: Vec<KafkaRecord>,
+    skipped_below_min: usize,
+    aborted_skipped: usize,
+    highest_consumed_offset: Option<i64>,
+}
+
+fn decode_record_batches_resumable_filtered(
+    raw: &[u8],
+    min_offset: i64,
+    read_committed_lso: Option<i64>,
+    aborted_txs: &[KafkaAbortedTransaction],
+) -> Result<DecodedFetchBatches> {
     let mut budget = ResumableDecodeBudget {
         min_offset,
         out: Vec::new(),
         emitted_bytes: 0,
         decompressed_work: 0,
         skipped_below_min: 0,
+        aborted_skipped: 0,
+        highest_consumed_offset: None,
+        read_committed_lso,
+        active_aborted: aborted_txs
+            .iter()
+            .map(|ab| (ab.producer_id, ab.first_offset))
+            .collect(),
     };
     let mut pos = 0usize;
     while pos < raw.len() {
@@ -736,7 +760,12 @@ fn decode_record_batches_resumable(raw: &[u8], min_offset: i64) -> Result<(Vec<K
         }
         pos += entry_len;
     }
-    Ok((budget.out, budget.skipped_below_min))
+    Ok(DecodedFetchBatches {
+        records: budget.out,
+        skipped_below_min: budget.skipped_below_min,
+        aborted_skipped: budget.aborted_skipped,
+        highest_consumed_offset: budget.highest_consumed_offset,
+    })
 }
 
 struct ResumableDecodeBudget {
@@ -745,9 +774,37 @@ struct ResumableDecodeBudget {
     emitted_bytes: usize,
     decompressed_work: usize,
     skipped_below_min: usize,
+    aborted_skipped: usize,
+    highest_consumed_offset: Option<i64>,
+    read_committed_lso: Option<i64>,
+    active_aborted: Vec<(i64, i64)>,
 }
 
 impl ResumableDecodeBudget {
+    fn note_consumed_offset(&mut self, offset: i64) {
+        if offset >= self.min_offset {
+            self.highest_consumed_offset = Some(
+                self.highest_consumed_offset
+                    .map_or(offset, |cur| cur.max(offset)),
+            );
+        }
+    }
+
+    fn is_aborted(&self, producer_id: i64, offset: i64) -> bool {
+        producer_id >= 0
+            && self
+                .active_aborted
+                .iter()
+                .any(|&(pid, first_off)| pid == producer_id && offset >= first_off)
+    }
+
+    fn close_aborted_at_marker(&mut self, producer_id: i64, marker_offset: i64) {
+        if producer_id >= 0 {
+            self.active_aborted
+                .retain(|&(pid, first_off)| !(pid == producer_id && first_off <= marker_offset));
+        }
+    }
+
     /// Returns `Ok(false)` when the record does not fit in this fetch and decoding must stop;
     /// errors only when the record could never fit (nothing has been returned yet).
     fn admit(&mut self, record_bytes: usize) -> Result<bool> {
@@ -1169,7 +1226,7 @@ fn decode_record_batch_v2_resumable(
     let last_offset_delta = r.read_i32()?;
     let base_timestamp = r.read_i64()?;
     let _max_timestamp = r.read_i64()?;
-    let _producer_id = r.read_i64()?;
+    let producer_id = r.read_i64()?;
     let _producer_epoch = r.read_i16()?;
     let _base_sequence = r.read_i32()?;
     let records_count = r.read_i32()?;
@@ -1178,12 +1235,34 @@ fn decode_record_batch_v2_resumable(
             "invalid Kafka RecordBatch v2 recordsCount {records_count}"
         )));
     }
-    // Control batches (commit/abort markers, bit 5) contain no user data. A batch whose last
-    // offset is below the resume point was fully consumed earlier: skip it without decompressing.
-    if (attributes & 0x0020) != 0 {
+    let is_transactional = (attributes & 0x0010) != 0;
+    let is_control = (attributes & 0x0020) != 0;
+    let batch_last_offset = base_offset.saturating_add(i64::from(last_offset_delta.max(0)));
+    // In read_committed mode, do not expose transactional batches at or above last_stable_offset.
+    if is_transactional
+        && budget
+            .read_committed_lso
+            .is_some_and(|lso| base_offset >= lso)
+    {
+        return Ok(false);
+    }
+    // Control batches (commit/abort markers, bit 5) contain no user data. Close any aborted
+    // transaction range for this producer that started at or before this marker so a subsequent
+    // committed transaction by the same producer is preserved.
+    if is_control {
+        if is_transactional {
+            budget.close_aborted_at_marker(producer_id, base_offset);
+        }
+        budget.note_consumed_offset(batch_last_offset);
         return Ok(true);
     }
-    if base_offset.saturating_add(i64::from(last_offset_delta.max(0))) < budget.min_offset {
+    // Skip transactional batches whose producer/offset falls in the broker's aborted list.
+    if is_transactional && budget.is_aborted(producer_id, base_offset) {
+        budget.aborted_skipped = budget.aborted_skipped.saturating_add(records_count as usize);
+        budget.note_consumed_offset(batch_last_offset);
+        return Ok(true);
+    }
+    if batch_last_offset < budget.min_offset {
         budget.skipped_below_min = budget.skipped_below_min.saturating_add(records_count as usize);
         return Ok(true);
     }
@@ -1297,6 +1376,9 @@ fn decode_record_batch_v2_resumable(
         }
         let rem_body = rec_len_u - hdr_bytes;
         let offset = base_offset.saturating_add(i64::from(offset_delta));
+        if is_transactional && budget.read_committed_lso.is_some_and(|lso| offset >= lso) {
+            return Ok(false);
+        }
         if offset < budget.min_offset {
             if let Err(e) = skip_exact_bytes(&mut reader, rem_body) {
                 if reader.is_exceeded() {
@@ -1310,6 +1392,34 @@ fn decode_record_batch_v2_resumable(
                 )));
             }
             budget.skipped_below_min += 1;
+            continue;
+        }
+        if is_transactional
+            && producer_id >= 0
+            && budget
+                .active_aborted
+                .iter()
+                .any(|&(pid, first_off)| pid == producer_id && offset >= first_off)
+        {
+            if let Err(e) = skip_exact_bytes(&mut reader, rem_body) {
+                if reader.is_exceeded() {
+                    if !budget.out.is_empty() {
+                        return Ok(false);
+                    }
+                    return Err(DbError::PayloadTooLarge(e.to_string()));
+                }
+                return Err(DbError::Corruption(format!(
+                    "truncated Kafka v2 record body while skipping aborted record: {e}"
+                )));
+            }
+            budget.aborted_skipped += 1;
+            if offset >= budget.min_offset {
+                budget.highest_consumed_offset = Some(
+                    budget
+                        .highest_consumed_offset
+                        .map_or(offset, |cur| cur.max(offset)),
+                );
+            }
             continue;
         }
         let fits = budget.out.len() < MAX_KAFKA_RECORDS_PER_BATCH
@@ -1396,6 +1506,13 @@ fn decode_record_batch_v2_resumable(
             value,
             headers,
         });
+        if offset >= budget.min_offset {
+            budget.highest_consumed_offset = Some(
+                budget
+                    .highest_consumed_offset
+                    .map_or(offset, |cur| cur.max(offset)),
+            );
+        }
     }
     Ok(true)
 }
@@ -1416,6 +1533,9 @@ fn decode_message_set_entry_resumable(
     }
     let (mut records, mut bytes) = (0usize, 0usize);
     decode_message_set_v0_v1_entry(offset, magic, entry, &mut budget.out, &mut records, &mut bytes)?;
+    if let Some(last) = budget.out.last() {
+        budget.note_consumed_offset(last.offset);
+    }
     Ok(true)
 }
 
@@ -2219,6 +2339,12 @@ pub struct KafkaMetadataResponse {
     pub topics: Vec<KafkaTopicMeta>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KafkaAbortedTransaction {
+    pub producer_id: i64,
+    pub first_offset: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct KafkaFetchRequest {
     /// Supported versions: `4` (default) or `11`.
@@ -2242,7 +2368,7 @@ impl KafkaFetchRequest {
             max_wait_ms: 500,
             min_bytes: 1,
             max_bytes: 4 * 1024 * 1024,
-            isolation_level: 0,
+            isolation_level: 1,
         }
     }
 }
@@ -2255,11 +2381,16 @@ pub struct KafkaFetchResponse {
     pub error_code: i16,
     pub high_watermark: i64,
     pub last_stable_offset: i64,
+    pub aborted_transactions: Vec<KafkaAbortedTransaction>,
     /// Records at or after the requested `fetch_offset`, bounded per fetch (see
     /// [`decode_record_batches_from`]); fetch again from the next offset for the rest.
     pub records: Vec<KafkaRecord>,
     /// Records the broker re-sent from before `fetch_offset` (start of a batch), skipped.
     pub records_below_fetch_offset: usize,
+    /// Transactional records skipped because their producer/offset matched `aborted_transactions`.
+    pub aborted_records_skipped: usize,
+    /// Highest offset processed in this fetch (including skipped aborted/control batches below LSO).
+    pub highest_consumed_offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2548,48 +2679,76 @@ impl KafkaWireClient {
         partition: i32,
         timestamp: i64,
     ) -> Result<i64> {
+        self.list_offsets_with_code(topic, partition, timestamp)
+            .map_err(|(_, e)| e)
+    }
+
+    fn list_offsets_with_code(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        timestamp: i64,
+    ) -> std::result::Result<i64, (Option<i16>, DbError)> {
         let mut w = KafkaWireWriter::new();
         w.write_i32(-1); // replica_id
         w.write_i32(1); // 1 topic
-        w.write_string(topic)?;
+        w.write_string(topic).map_err(|e| (None, e))?;
         w.write_i32(1); // 1 partition
         w.write_i32(partition);
         w.write_i64(timestamp);
 
-        let resp = self.send_rpc(KAFKA_API_LIST_OFFSETS, 1, w.as_slice(), false)?;
+        let resp = self
+            .send_rpc(KAFKA_API_LIST_OFFSETS, 1, w.as_slice(), false)
+            .map_err(|e| (None, e))?;
         let mut r = KafkaWireReader::new(&resp);
-        let t_count = r.read_array_len()?;
+        let t_count = r.read_array_len().map_err(|e| (None, e))?;
         for _ in 0..t_count {
-            let t_name = r.read_string()?;
-            let p_count = r.read_array_len()?;
+            let t_name = r.read_string().map_err(|e| (None, e))?;
+            let p_count = r.read_array_len().map_err(|e| (None, e))?;
             for _ in 0..p_count {
-                let p_idx = r.read_i32()?;
-                let error_code = r.read_i16()?;
-                let _ts = r.read_i64()?;
-                let offset = r.read_i64()?;
+                let p_idx = r.read_i32().map_err(|e| (None, e))?;
+                let error_code = r.read_i16().map_err(|e| (None, e))?;
+                let _ts = r.read_i64().map_err(|e| (None, e))?;
+                let offset = r.read_i64().map_err(|e| (None, e))?;
                 if t_name == topic && p_idx == partition {
                     if error_code != 0 {
-                        return Err(DbError::Http(format!(
-                            "Kafka ListOffsets error_code={error_code} for {topic}[{partition}]"
-                        )));
+                        return Err((
+                            Some(error_code),
+                            DbError::Http(format!(
+                                "Kafka ListOffsets error_code={error_code} for {topic}[{partition}]"
+                            )),
+                        ));
                     }
                     return Ok(offset);
                 }
             }
         }
-        Err(DbError::NotFound(format!(
-            "Kafka ListOffsets missing response for {topic}[{partition}]"
-        )))
+        Err((
+            None,
+            DbError::NotFound(format!(
+                "Kafka ListOffsets missing response for {topic}[{partition}]"
+            )),
+        ))
     }
 
     /// `Fetch` (API key `1`, v4 or v11) — parses both MessageSet v0/v1 and RecordBatch v2 (CRC32C).
     pub fn fetch(&mut self, req: &KafkaFetchRequest) -> Result<KafkaFetchResponse> {
+        self.fetch_with_code(req).map_err(|(_, e)| e)
+    }
+
+    fn fetch_with_code(
+        &mut self,
+        req: &KafkaFetchRequest,
+    ) -> std::result::Result<KafkaFetchResponse, (Option<i16>, DbError)> {
         let ver = match req.api_version {
             4 | 11 => req.api_version,
             other => {
-                return Err(DbError::InvalidArgument(format!(
-                    "Kafka Fetch supports v4 or v11, got v{other}"
-                )));
+                return Err((
+                    None,
+                    DbError::InvalidArgument(format!(
+                        "Kafka Fetch supports v4 or v11, got v{other}"
+                    )),
+                ));
             }
         };
         let bounded_max = req.max_bytes.clamp(1024, (MAX_KAFKA_FRAME_BYTES - 4096) as i32);
@@ -2604,7 +2763,7 @@ impl KafkaWireClient {
             w.write_i32(-1); // session_epoch
         }
         w.write_i32(1); // topics count
-        w.write_string(&req.topic)?;
+        w.write_string(&req.topic).map_err(|e| (None, e))?;
         w.write_i32(1); // partitions count
         w.write_i32(req.partition);
         if ver == 11 {
@@ -2617,56 +2776,89 @@ impl KafkaWireClient {
         w.write_i32(bounded_max); // partition_max_bytes
         if ver == 11 {
             w.write_i32(0); // forgotten_topics_data
-            w.write_string("")?; // rack_id
+            w.write_string("").map_err(|e| (None, e))?; // rack_id
         }
 
-        let resp = self.send_rpc(KAFKA_API_FETCH, ver, w.as_slice(), false)?;
+        let resp = self
+            .send_rpc(KAFKA_API_FETCH, ver, w.as_slice(), false)
+            .map_err(|e| (None, e))?;
         let mut r = KafkaWireReader::new(&resp);
-        let throttle_time_ms = r.read_i32()?;
+        let throttle_time_ms = r.read_i32().map_err(|e| (None, e))?;
         if ver == 11 {
-            let top_err = r.read_i16()?;
-            let _session_id = r.read_i32()?;
+            let top_err = r.read_i16().map_err(|e| (None, e))?;
+            let _session_id = r.read_i32().map_err(|e| (None, e))?;
             if top_err != 0 {
-                return Err(DbError::Http(format!(
-                    "Kafka Fetch v11 top-level error_code={top_err}"
-                )));
+                return Err((
+                    Some(top_err),
+                    DbError::Http(format!("Kafka Fetch v11 top-level error_code={top_err}")),
+                ));
             }
         }
-        let t_count = r.read_array_len()?;
+        let t_count = r.read_array_len().map_err(|e| (None, e))?;
         for _ in 0..t_count {
-            let t_name = r.read_string()?;
-            let p_count = r.read_array_len()?;
+            let t_name = r.read_string().map_err(|e| (None, e))?;
+            let p_count = r.read_array_len().map_err(|e| (None, e))?;
             for _ in 0..p_count {
-                let p_idx = r.read_i32()?;
-                let error_code = r.read_i16()?;
-                let high_watermark = r.read_i64()?;
-                let last_stable_offset = r.read_i64()?;
+                let p_idx = r.read_i32().map_err(|e| (None, e))?;
+                let error_code = r.read_i16().map_err(|e| (None, e))?;
+                let high_watermark = r.read_i64().map_err(|e| (None, e))?;
+                let last_stable_offset = r.read_i64().map_err(|e| (None, e))?;
                 if ver == 11 {
-                    let _log_start_offset = r.read_i64()?;
+                    let _log_start_offset = r.read_i64().map_err(|e| (None, e))?;
                 }
-                let aborted_n = r.read_array_len()?;
+                let aborted_n = r.read_array_len().map_err(|e| (None, e))?;
+                let mut aborted_transactions = Vec::with_capacity(aborted_n);
                 for _ in 0..aborted_n {
-                    let _prod_id = r.read_i64()?;
-                    let _first_off = r.read_i64()?;
+                    let producer_id = r.read_i64().map_err(|e| (None, e))?;
+                    let first_offset = r.read_i64().map_err(|e| (None, e))?;
+                    aborted_transactions.push(KafkaAbortedTransaction {
+                        producer_id,
+                        first_offset,
+                    });
                 }
                 if ver == 11 {
-                    let _preferred_read_replica = r.read_i32()?;
+                    let _preferred_read_replica = r.read_i32().map_err(|e| (None, e))?;
                 }
-                let record_bytes = r.read_nullable_bytes()?;
+                let record_bytes = r.read_nullable_bytes().map_err(|e| (None, e))?;
                 if t_name == req.topic && p_idx == req.partition {
                     if error_code != 0 {
-                        return Err(DbError::Http(format!(
-                            "Kafka Fetch error_code={error_code} for {}[{}]",
-                            req.topic, req.partition
-                        )));
+                        return Err((
+                            Some(error_code),
+                            DbError::Http(format!(
+                                "Kafka Fetch error_code={error_code} for {}[{}]",
+                                req.topic, req.partition
+                            )),
+                        ));
                     }
-                    // Resume inside the fetched batches and never stall on large compressed
-                    // fetches: see `decode_record_batches_from`.
-                    let (records, records_below_fetch_offset) = match record_bytes {
+                    // Resume inside the fetched batches and filter aborted transactions when
+                    // `isolation_level == 1` (`read_committed`).
+                    let read_committed_lso = if req.isolation_level == 1 && last_stable_offset >= 0
+                    {
+                        Some(last_stable_offset)
+                    } else {
+                        None
+                    };
+                    let active_aborted: &[KafkaAbortedTransaction] = if req.isolation_level == 1 {
+                        &aborted_transactions
+                    } else {
+                        &[]
+                    };
+                    let decoded = match record_bytes {
                         Some(ref raw) if !raw.is_empty() => {
-                            decode_record_batches_resumable(raw, req.fetch_offset)?
+                            decode_record_batches_resumable_filtered(
+                                raw,
+                                req.fetch_offset,
+                                read_committed_lso,
+                                active_aborted,
+                            )
+                            .map_err(|e| (None, e))?
                         }
-                        _ => (Vec::new(), 0),
+                        _ => DecodedFetchBatches {
+                            records: Vec::new(),
+                            skipped_below_min: 0,
+                            aborted_skipped: 0,
+                            highest_consumed_offset: None,
+                        },
                     };
                     return Ok(KafkaFetchResponse {
                         throttle_time_ms,
@@ -2675,16 +2867,22 @@ impl KafkaWireClient {
                         error_code,
                         high_watermark,
                         last_stable_offset,
-                        records,
-                        records_below_fetch_offset,
+                        aborted_transactions,
+                        records: decoded.records,
+                        records_below_fetch_offset: decoded.skipped_below_min,
+                        aborted_records_skipped: decoded.aborted_skipped,
+                        highest_consumed_offset: decoded.highest_consumed_offset,
                     });
                 }
             }
         }
-        Err(DbError::NotFound(format!(
-            "Kafka Fetch missing response for {}[{}]",
-            req.topic, req.partition
-        )))
+        Err((
+            None,
+            DbError::NotFound(format!(
+                "Kafka Fetch missing response for {}[{}]",
+                req.topic, req.partition
+            )),
+        ))
     }
 
     /// `FindCoordinator` (API key `10`, v0) — discover the consumer group coordinator broker.
@@ -3211,11 +3409,23 @@ impl KafkaCoordinatorSession {
         ctx: &CoordinatorConnectCtx<'_>,
         group_id: &str,
         force_refresh: bool,
+        pool: Option<&KafkaSessionPool>,
     ) -> Result<()> {
         if !force_refresh && self.uses_bootstrap.is_some() {
             return Ok(());
         }
-        let coord = find_coordinator_with_retries(bootstrap_client, ctx, group_id)?;
+        let coord = if !force_refresh
+            && let Some(p) = pool
+            && let Some(cached) = p.cached_coordinator(ctx.brokers, group_id)
+        {
+            cached
+        } else {
+            let discovered = find_coordinator_with_retries(bootstrap_client, ctx, group_id)?;
+            if let Some(p) = pool {
+                p.cache_coordinator(ctx.brokers, group_id, discovered.clone());
+            }
+            discovered
+        };
         let coord_port = u16::try_from(coord.port).map_err(|_| {
             DbError::Codec(format!(
                 "Kafka FindCoordinator returned out-of-range port {}",
@@ -3236,7 +3446,11 @@ impl KafkaCoordinatorSession {
         }
         let mut coord_cfg = ctx.base_cfg.clone();
         coord_cfg.broker = format_kafka_host_port(&coord.host, coord_port);
-        match KafkaWireClient::connect(&coord_cfg, ctx.tls_cfg) {
+        let connect_res = match pool {
+            Some(p) => p.checkout(&coord_cfg, ctx.tls_cfg),
+            None => KafkaWireClient::connect(&coord_cfg, ctx.tls_cfg),
+        };
+        match connect_res {
             Ok(coord_client) => {
                 self.dedicated = Some((endpoint, coord_client));
                 self.uses_bootstrap = Some(false);
@@ -3250,6 +3464,14 @@ impl KafkaCoordinatorSession {
             }
         }
         Ok(())
+    }
+
+    fn return_to_pool(self, pool: Option<&KafkaSessionPool>, base_cfg: &KafkaClientConfig) {
+        if let (Some(p), Some(((host, port), client))) = (pool, self.dedicated) {
+            let mut cfg = base_cfg.clone();
+            cfg.broker = format_kafka_host_port(&host, port);
+            p.checkin(&cfg, client);
+        }
     }
 
     fn client_mut<'a>(
@@ -3271,17 +3493,21 @@ impl KafkaCoordinatorSession {
         group_id: &str,
         topic: &str,
         partitions: &[i32],
+        pool: Option<&KafkaSessionPool>,
     ) -> Result<BTreeMap<i32, i64>> {
         let mut force_refresh = false;
         let mut last_err: Option<DbError> = None;
         for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
-            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh)?;
+            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh, pool)?;
             match self
                 .client_mut(bootstrap_client)
                 .offset_fetch_with_code(group_id, topic, partitions)
             {
                 Ok(offsets) => return Ok(offsets),
                 Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
+                    if let Some(p) = pool {
+                        p.invalidate_coordinator(ctx.brokers, group_id);
+                    }
                     last_err = Some(err);
                     force_refresh = true;
                     if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
@@ -3289,6 +3515,16 @@ impl KafkaCoordinatorSession {
                             [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
                         std::thread::sleep(Duration::from_millis(delay));
                     }
+                }
+                Err((None, err)) if self.uses_bootstrap == Some(false) && attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS => {
+                    // Stale pooled coordinator connection: drop and reconnect once.
+                    self.dedicated = None;
+                    self.uses_bootstrap = None;
+                    if let Some(p) = pool {
+                        p.invalidate_coordinator(ctx.brokers, group_id);
+                    }
+                    last_err = Some(err);
+                    force_refresh = true;
                 }
                 Err((_, err)) => return Err(err),
             }
@@ -3310,11 +3546,12 @@ impl KafkaCoordinatorSession {
         partition: i32,
         committed_offset: i64,
         metadata: Option<&str>,
+        pool: Option<&KafkaSessionPool>,
     ) -> Result<()> {
         let mut force_refresh = false;
         let mut last_err: Option<DbError> = None;
         for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
-            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh)?;
+            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh, pool)?;
             match self.client_mut(bootstrap_client).offset_commit_with_code(
                 group_id,
                 topic,
@@ -3324,6 +3561,9 @@ impl KafkaCoordinatorSession {
             ) {
                 Ok(()) => return Ok(()),
                 Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
+                    if let Some(p) = pool {
+                        p.invalidate_coordinator(ctx.brokers, group_id);
+                    }
                     last_err = Some(err);
                     force_refresh = true;
                     if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
@@ -3331,6 +3571,15 @@ impl KafkaCoordinatorSession {
                             [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
                         std::thread::sleep(Duration::from_millis(delay));
                     }
+                }
+                Err((None, err)) if self.uses_bootstrap == Some(false) && attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS => {
+                    self.dedicated = None;
+                    self.uses_bootstrap = None;
+                    if let Some(p) = pool {
+                        p.invalidate_coordinator(ctx.brokers, group_id);
+                    }
+                    last_err = Some(err);
+                    force_refresh = true;
                 }
                 Err((_, err)) => return Err(err),
             }
@@ -3340,6 +3589,238 @@ impl KafkaCoordinatorSession {
                 "Kafka OffsetCommit failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
             ))
         }))
+    }
+}
+
+const KAFKA_META_TTL: Duration = Duration::from_secs(30);
+const KAFKA_MAX_IDLE_CONNS_PER_BROKER: usize = 16;
+
+#[inline]
+fn is_retryable_leader_error(code: i16) -> bool {
+    // 3 = UNKNOWN_TOPIC_OR_PARTITION, 5 = LEADER_NOT_AVAILABLE, 6 = NOT_LEADER_OR_FOLLOWER
+    matches!(code, 3 | 5 | 6)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BrokerPoolKey {
+    broker: String,
+    use_tls: bool,
+    tls_server_name: Option<String>,
+    sasl_username: Option<String>,
+}
+
+impl BrokerPoolKey {
+    fn from_cfg(cfg: &KafkaClientConfig) -> Self {
+        Self {
+            broker: cfg.broker.clone(),
+            use_tls: cfg.use_tls,
+            tls_server_name: cfg.tls_server_name.clone(),
+            sasl_username: cfg.sasl_plain.as_ref().map(|s| s.username.clone()),
+        }
+    }
+}
+
+/// Cached topic partition leader map discovered via Kafka `Metadata` (API key 3).
+#[derive(Debug, Clone)]
+pub(crate) struct TopicRouteSnapshot {
+    pub(crate) fetched_at: Instant,
+    pub(crate) supports_metadata: bool,
+    pub(crate) partitions: Vec<i32>,
+    pub(crate) leaders: HashMap<i32, String>,
+}
+
+/// Reusable thread-safe Kafka broker connection pool and topic metadata/coordinator cache.
+pub(crate) struct KafkaSessionPool {
+    conns: Mutex<HashMap<BrokerPoolKey, Vec<KafkaWireClient>>>,
+    meta_cache: RwLock<HashMap<(Vec<String>, String), TopicRouteSnapshot>>,
+    coord_cache: RwLock<HashMap<(Vec<String>, String), (Instant, KafkaCoordinator)>>,
+}
+
+impl Default for KafkaSessionPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KafkaSessionPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            conns: Mutex::new(HashMap::new()),
+            meta_cache: RwLock::new(HashMap::new()),
+            coord_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn checkout(
+        &self,
+        cfg: &KafkaClientConfig,
+        tls_cfg: Option<&TlsClientConfig>,
+    ) -> Result<KafkaWireClient> {
+        let key = BrokerPoolKey::from_cfg(cfg);
+        if let Ok(mut map) = self.conns.lock()
+            && let Some(bucket) = map.get_mut(&key)
+            && let Some(client) = bucket.pop()
+        {
+            return Ok(client);
+        }
+        KafkaWireClient::connect(cfg, tls_cfg)
+    }
+
+    pub(crate) fn checkin(&self, cfg: &KafkaClientConfig, client: KafkaWireClient) {
+        let key = BrokerPoolKey::from_cfg(cfg);
+        if let Ok(mut map) = self.conns.lock() {
+            let bucket = map.entry(key).or_default();
+            if bucket.len() < KAFKA_MAX_IDLE_CONNS_PER_BROKER {
+                bucket.push(client);
+            }
+        }
+    }
+
+    fn cached_coordinator(&self, brokers: &[String], group_id: &str) -> Option<KafkaCoordinator> {
+        let key = (brokers.to_vec(), group_id.to_string());
+        let guard = self.coord_cache.read().ok()?;
+        let (ts, coord) = guard.get(&key)?;
+        if ts.elapsed() < KAFKA_META_TTL {
+            Some(coord.clone())
+        } else {
+            None
+        }
+    }
+
+    fn cache_coordinator(&self, brokers: &[String], group_id: &str, coord: KafkaCoordinator) {
+        let key = (brokers.to_vec(), group_id.to_string());
+        if let Ok(mut guard) = self.coord_cache.write() {
+            guard.insert(key, (Instant::now(), coord));
+        }
+    }
+
+    fn invalidate_coordinator(&self, brokers: &[String], group_id: &str) {
+        let key = (brokers.to_vec(), group_id.to_string());
+        if let Ok(mut guard) = self.coord_cache.write() {
+            guard.remove(&key);
+        }
+    }
+
+    pub(crate) fn invalidate_topic(&self, brokers: &[String], topic: &str) {
+        let key = (brokers.to_vec(), topic.to_string());
+        if let Ok(mut guard) = self.meta_cache.write() {
+            guard.remove(&key);
+        }
+    }
+
+    pub(crate) fn resolve_topic_route(
+        &self,
+        brokers: &[String],
+        base_cfg: &KafkaClientConfig,
+        topic: &str,
+        tls_cfg: Option<&TlsClientConfig>,
+        force_refresh: bool,
+    ) -> TopicRouteSnapshot {
+        let key = (brokers.to_vec(), topic.to_string());
+        if !force_refresh
+            && let Ok(guard) = self.meta_cache.read()
+            && let Some(cached) = guard.get(&key)
+            && cached.fetched_at.elapsed() < KAFKA_META_TTL
+        {
+            return cached.clone();
+        }
+        let route = fetch_topic_route_uncached(brokers, base_cfg, topic, tls_cfg, Some(self));
+        if let Ok(mut guard) = self.meta_cache.write() {
+            guard.insert(key, route.clone());
+        }
+        route
+    }
+}
+
+fn fetch_topic_route_uncached(
+    brokers: &[String],
+    base_cfg: &KafkaClientConfig,
+    topic: &str,
+    tls_cfg: Option<&TlsClientConfig>,
+    pool: Option<&KafkaSessionPool>,
+) -> TopicRouteSnapshot {
+    let policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: base_cfg.allow_private_endpoints_for_test,
+    };
+    for broker in brokers {
+        let mut cfg = base_cfg.clone();
+        cfg.broker = broker.clone();
+        // Try a pooled connection first; if metadata fails on a stale socket, retry once fresh.
+        let first_attempt = match pool {
+            Some(p) => p.checkout(&cfg, tls_cfg),
+            None => KafkaWireClient::connect(&cfg, tls_cfg),
+        };
+        let Ok(mut client) = first_attempt else {
+            continue;
+        };
+        let meta_res = match client.metadata(Some(&[topic])) {
+            Ok(m) => {
+                if let Some(p) = pool {
+                    p.checkin(&cfg, client);
+                }
+                Ok(m)
+            }
+            Err(_) => {
+                // Retry once on a fresh socket to distinguish stale pooled TCP vs unsupported RPC.
+                if let Ok(mut fresh) = KafkaWireClient::connect(&cfg, tls_cfg) {
+                    match fresh.metadata(Some(&[topic])) {
+                        Ok(m) => {
+                            if let Some(p) = pool {
+                                p.checkin(&cfg, fresh);
+                            }
+                            Ok(m)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    continue;
+                }
+            }
+        };
+        if let Ok(meta) = meta_res {
+            let mut node_addrs: HashMap<i32, String> = HashMap::with_capacity(meta.brokers.len());
+            for b in &meta.brokers {
+                if let Ok(port) = u16::try_from(b.port)
+                    && port > 0
+                    && validate_endpoint_host_syntax_and_policy(&b.host, port, &policy).is_ok()
+                {
+                    node_addrs.insert(b.node_id, format_kafka_host_port(&b.host, port));
+                }
+            }
+            let mut leaders = HashMap::new();
+            let mut partitions = Vec::new();
+            if let Some(tmeta) = meta.topics.iter().find(|t| t.name == topic && t.error_code == 0) {
+                for pm in &tmeta.partitions {
+                    partitions.push(pm.partition_index);
+                    if pm.leader_id >= 0
+                        && let Some(addr) = node_addrs.get(&pm.leader_id)
+                    {
+                        leaders.insert(pm.partition_index, addr.clone());
+                    }
+                }
+                partitions.sort_unstable();
+                partitions.dedup();
+            }
+            return TopicRouteSnapshot {
+                fetched_at: Instant::now(),
+                supports_metadata: true,
+                partitions,
+                leaders,
+            };
+        }
+        // Connected broker closed/rejected Metadata (e.g. minimal mock); stop probing others.
+        return TopicRouteSnapshot {
+            fetched_at: Instant::now(),
+            supports_metadata: false,
+            partitions: Vec::new(),
+            leaders: HashMap::new(),
+        };
+    }
+    TopicRouteSnapshot {
+        fetched_at: Instant::now(),
+        supports_metadata: false,
+        partitions: Vec::new(),
+        leaders: HashMap::new(),
     }
 }
 
@@ -5542,7 +6023,7 @@ impl StreamSourceKind {
                             .filter_map(|x| x.as_i64().map(|p| p as i32))
                             .collect::<Vec<_>>()
                     })
-                    .unwrap_or_else(|| vec![0]);
+                    .unwrap_or_default();
                 let consumer_group = v
                     .get("consumer_group")
                     .and_then(|x| x.as_str())
@@ -6047,6 +6528,10 @@ pub struct StreamSourceCatalog {
     // Runtime failures belong to the exact registration and partition. Keep
     // them under the catalog lock, never under a second lock in reverse order.
     poll_errors: BTreeMap<(String, i32), String>,
+    /// Runtime high-watermark observed per `(source_id, partition)` for lag reporting.
+    partition_hwm: BTreeMap<(String, i32), i64>,
+    /// Runtime partition list discovered via Kafka `Metadata` when configured `partitions` is empty.
+    discovered_partitions: BTreeMap<String, Vec<i32>>,
     checkpoints: OffsetCheckpointStore,
 }
 
@@ -6058,6 +6543,8 @@ impl Default for StreamSourceCatalog {
             next_registration_gen: 1,
             stream_epoch_hwm: BTreeMap::new(),
             poll_errors: BTreeMap::new(),
+            partition_hwm: BTreeMap::new(),
+            discovered_partitions: BTreeMap::new(),
             checkpoints: OffsetCheckpointStore::new(),
         }
     }
@@ -6132,6 +6619,8 @@ impl StreamSourceCatalog {
             // registration generation so the new target ingests from scratch without colliding
             // with deterministic IDs from the earlier target or registration.
             self.checkpoints.remove_source(&def.source_id);
+            self.partition_hwm.retain(|(id, _), _| id != &def.source_id);
+            self.discovered_partitions.remove(&def.source_id);
             let reg_gen = self.allocate_registration_gen();
             self.registrations.insert(def.source_id.clone(), reg_gen);
         }
@@ -6143,6 +6632,8 @@ impl StreamSourceCatalog {
         let removed = self.sources.remove(source_id).is_some();
         self.registrations.remove(source_id);
         self.poll_errors.retain(|(id, _), _| id != source_id);
+        self.partition_hwm.retain(|(id, _), _| id != source_id);
+        self.discovered_partitions.remove(source_id);
         self.checkpoints.remove_source(source_id);
         removed
     }
@@ -6173,11 +6664,29 @@ impl StreamSourceCatalog {
         }
     }
 
+    pub(crate) fn set_partition_hwm(&mut self, id: &str, partition: i32, hwm: i64) {
+        if hwm >= 0 {
+            self.partition_hwm.insert((id.to_owned(), partition), hwm);
+        }
+    }
+
+    pub(crate) fn set_discovered_partitions(&mut self, id: &str, parts: Vec<i32>) {
+        if !parts.is_empty() {
+            self.discovered_partitions.insert(id.to_owned(), parts);
+        }
+    }
+
     pub(crate) fn status(&self, source: &StreamSourceDef) -> JsonValue {
         let mut json = source.to_json();
         let JsonValue::Object(ref mut obj) = json else { return json };
         let parts: &[i32] = match &source.kind {
             StreamSourceKind::Kafka { partitions, .. } if !partitions.is_empty() => partitions,
+            StreamSourceKind::Kafka { .. } => self
+                .discovered_partitions
+                .get(&source.source_id)
+                .filter(|p| !p.is_empty())
+                .map(Vec::as_slice)
+                .unwrap_or(&[0]),
             _ => &[0],
         };
         let mut skipped = 0u64;
@@ -6185,12 +6694,15 @@ impl StreamSourceCatalog {
         let mut latest_skip_ns = 0;
         let mut failure = None;
         let mut statuses = Vec::new();
+        let mut total_lag: i64 = 0;
+        let mut has_any_hwm = false;
         for &part in parts {
             let cp = self.checkpoints.get(&source.source_id, part);
             let stalled = self.poll_errors.get(&(source.source_id.clone(), part));
             let mut status = BTreeMap::new();
             let count = cp.map_or(0, |c| c.skipped_count);
             skipped = skipped.saturating_add(count);
+            let next_off_i64 = cp.map_or(0i64, |c| i64::try_from(c.next_offset).unwrap_or(i64::MAX));
             if let Some(cp) = cp {
                 status.insert("next_offset".into(), JsonValue::Int(cp.next_offset as i64));
                 if let Some(offset) = cp.last_skipped_offset {
@@ -6202,6 +6714,13 @@ impl StreamSourceCatalog {
                     latest_skip_ns = cp.last_skipped_ns;
                     latest_skip = Some(error);
                 }
+            }
+            if let Some(&hwm) = self.partition_hwm.get(&(source.source_id.clone(), part)) {
+                has_any_hwm = true;
+                let lag = hwm.saturating_sub(next_off_i64).max(0);
+                total_lag = total_lag.saturating_add(lag);
+                status.insert("high_watermark".into(), JsonValue::Int(hwm));
+                status.insert("lag".into(), JsonValue::Int(lag));
             }
             if let Some(error) = stalled {
                 failure = Some(error);
@@ -6216,6 +6735,9 @@ impl StreamSourceCatalog {
         obj.insert("partition_status".into(), JsonValue::Array(statuses));
         obj.insert("skipped_count".into(), JsonValue::Int(skipped as i64));
         obj.insert("stalled".into(), JsonValue::Bool(failure.is_some()));
+        if has_any_hwm {
+            obj.insert("lag".into(), JsonValue::Int(total_lag));
+        }
         let error = failure.or(latest_skip).cloned().map_or(JsonValue::Null, JsonValue::String);
         obj.insert("last_error".into(), error);
         json
@@ -6545,6 +7067,8 @@ impl StreamSourceCatalog {
                 stream_epoch_hwm,
                 checkpoints,
                 poll_errors: BTreeMap::new(),
+                partition_hwm: BTreeMap::new(),
+                discovered_partitions: BTreeMap::new(),
             })
         })();
         zeroize_bytes(&mut raw);
@@ -6617,6 +7141,36 @@ impl StreamSourceCatalog {
         F: FnOnce(&[Span]) -> Result<()>,
         P: FnOnce(&Self, &OffsetCheckpointStore, &mut dyn FnMut() -> Result<()>) -> Result<()>,
     {
+        self.poll_kafka_staged_with_options(
+            source_id,
+            partition,
+            max_bytes,
+            500,
+            tls_cfg,
+            commit_immediately,
+            None,
+            ingest_fn,
+            persist,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn poll_kafka_staged_with_options<F, P>(
+        &mut self,
+        source_id: &str,
+        partition: i32,
+        max_bytes: i32,
+        max_wait_ms: i32,
+        tls_cfg: Option<&TlsClientConfig>,
+        commit_immediately: bool,
+        pool: Option<&KafkaSessionPool>,
+        ingest_fn: F,
+        persist: P,
+    ) -> Result<KafkaPollBatch>
+    where
+        F: FnOnce(&[Span]) -> Result<()>,
+        P: FnOnce(&Self, &OffsetCheckpointStore, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+    {
         let def = self
             .sources
             .get(source_id)
@@ -6644,11 +7198,11 @@ impl StreamSourceCatalog {
             )));
         };
 
-        let broker = brokers
+        let first_broker = brokers
             .first()
             .ok_or_else(|| DbError::InvalidArgument("Kafka source has no brokers".into()))?;
-        let cfg = KafkaClientConfig {
-            broker: broker.clone(),
+        let base_cfg = KafkaClientConfig {
+            broker: first_broker.clone(),
             client_id: format!("trajectdb-{source_id}"),
             use_tls: *use_tls,
             tls_server_name: tls_server_name.clone(),
@@ -6656,13 +7210,41 @@ impl StreamSourceCatalog {
             timeout_ms: *timeout_ms,
             allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
         };
-        let mut client = KafkaWireClient::connect(&cfg, tls_cfg)?;
-        let coord_ctx = CoordinatorConnectCtx {
-            brokers,
-            base_cfg: &cfg,
-            tls_cfg,
+
+        let connect_leader = |force_refresh: bool| -> Result<(KafkaClientConfig, KafkaWireClient)> {
+            let route = match pool {
+                Some(p) => p.resolve_topic_route(brokers, &base_cfg, topic, tls_cfg, force_refresh),
+                None => fetch_topic_route_uncached(brokers, &base_cfg, topic, tls_cfg, None),
+            };
+            let mut candidates: Vec<String> = Vec::with_capacity(brokers.len() + 1);
+            if let Some(leader_addr) = route.leaders.get(&partition) {
+                candidates.push(leader_addr.clone());
+            }
+            for b in brokers {
+                if !candidates.contains(b) {
+                    candidates.push(b.clone());
+                }
+            }
+            let mut last_err: Option<DbError> = None;
+            for addr in candidates {
+                let mut cfg = base_cfg.clone();
+                cfg.broker = addr;
+                let res = match pool {
+                    Some(p) if !force_refresh => p.checkout(&cfg, tls_cfg),
+                    _ => KafkaWireClient::connect(&cfg, tls_cfg),
+                };
+                match res {
+                    Ok(c) => return Ok((cfg, c)),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                DbError::Http(format!("failed to connect to any Kafka broker for '{source_id}'"))
+            }))
         };
-        let mut coordinator = KafkaCoordinatorSession::new(&cfg)?;
+
+        let (mut leader_cfg, mut client) = connect_leader(false)?;
+        let mut coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
 
         let fetch_offset = match self.checkpoints.next_offset(source_id, partition) {
             Some(off) => off as i64,
@@ -6670,27 +7252,130 @@ impl StreamSourceCatalog {
                 // Propagate `OffsetFetch` errors fail-closed (never silently reset to EARLIEST on
                 // broker/network errors); only fall back to EARLIEST when the group has no
                 // committed offset (`-1` / absent).
+                let coord_ctx = CoordinatorConnectCtx {
+                    brokers,
+                    base_cfg: &leader_cfg,
+                    tls_cfg,
+                };
                 let fetched = coordinator.offset_fetch_with_retry(
                     &mut client,
                     &coord_ctx,
                     consumer_group,
                     topic,
                     &[partition],
+                    pool,
                 )?;
                 match fetched.get(&partition).copied() {
                     Some(off) if off >= 0 => off,
-                    _ => client.list_offsets(topic, partition, KAFKA_OFFSET_EARLIEST)?,
+                    _ => {
+                        let mut resolved = None;
+                        let mut last_err = None;
+                        for attempt in 0..3 {
+                            match client.list_offsets_with_code(topic, partition, KAFKA_OFFSET_EARLIEST)
+                            {
+                                Ok(off) => {
+                                    resolved = Some(off);
+                                    break;
+                                }
+                                Err((Some(code), err))
+                                    if is_retryable_leader_error(code) && attempt < 2 =>
+                                {
+                                    last_err = Some(err);
+                                    if let Some(p) = pool {
+                                        p.invalidate_topic(brokers, topic);
+                                    }
+                                    let (new_cfg, new_client) = connect_leader(true)?;
+                                    leader_cfg = new_cfg;
+                                    client = new_client;
+                                    coordinator.return_to_pool(pool, &base_cfg);
+                                    coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
+                                }
+                                Err((None, err)) if attempt == 0 => {
+                                    // Pooled socket may have been closed by peer; reconnect once.
+                                    last_err = Some(err);
+                                    let (new_cfg, new_client) = connect_leader(true)?;
+                                    leader_cfg = new_cfg;
+                                    client = new_client;
+                                    coordinator.return_to_pool(pool, &base_cfg);
+                                    coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
+                                }
+                                Err((_, err)) => {
+                                    coordinator.return_to_pool(pool, &base_cfg);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        match resolved {
+                            Some(off) => off,
+                            None => {
+                                coordinator.return_to_pool(pool, &base_cfg);
+                                return Err(last_err.unwrap_or_else(|| {
+                                    DbError::Http(format!(
+                                        "Kafka ListOffsets failed for {topic}[{partition}]"
+                                    ))
+                                }));
+                            }
+                        }
+                    }
                 }
             }
         };
 
         let mut req = KafkaFetchRequest::new(topic.clone(), partition, fetch_offset);
         req.max_bytes = max_bytes.max(1024);
-        let resp = client.fetch(&req)?;
+        req.max_wait_ms = max_wait_ms.max(0);
+
+        let mut resp_opt = None;
+        let mut fetch_err = None;
+        for attempt in 0..3 {
+            match client.fetch_with_code(&req) {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err((Some(code), err)) if is_retryable_leader_error(code) && attempt < 2 => {
+                    fetch_err = Some(err);
+                    if let Some(p) = pool {
+                        p.invalidate_topic(brokers, topic);
+                    }
+                    let (new_cfg, new_client) = connect_leader(true)?;
+                    leader_cfg = new_cfg;
+                    client = new_client;
+                    coordinator.return_to_pool(pool, &base_cfg);
+                    coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
+                }
+                Err((None, err)) if attempt == 0 => {
+                    // Pooled connection may have been closed while idle; reconnect once.
+                    fetch_err = Some(err);
+                    let (new_cfg, new_client) = connect_leader(true)?;
+                    leader_cfg = new_cfg;
+                    client = new_client;
+                    coordinator.return_to_pool(pool, &base_cfg);
+                    coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
+                }
+                Err((_, err)) => {
+                    coordinator.return_to_pool(pool, &base_cfg);
+                    return Err(err);
+                }
+            }
+        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => {
+                coordinator.return_to_pool(pool, &base_cfg);
+                return Err(fetch_err.unwrap_or_else(|| {
+                    DbError::Http(format!("Kafka Fetch failed for {topic}[{partition}]"))
+                }));
+            }
+        };
 
         let mut spans = Vec::new();
         let mut duplicates_skipped = resp.records_below_fetch_offset;
-        let mut highest_offset: Option<u64> = None;
+        let mut highest_offset: Option<u64> = resp
+            .highest_consumed_offset
+            .filter(|&o| o >= 0)
+            .map(|o| o as u64)
+            .filter(|&o| self.checkpoints.should_process(source_id, partition, o));
         let mut highest_ts_ns: u64 = 0;
 
         let target_key = def.kind.target_key();
@@ -6758,7 +7443,14 @@ impl StreamSourceCatalog {
         }
 
         // Run caller ingestion strictly BEFORE broker OffsetCommit, disk save, or checkpoint mutation.
-        ingest_fn(&spans)?;
+        let ingest_res = ingest_fn(&spans);
+        if let Err(e) = ingest_res {
+            coordinator.return_to_pool(pool, &base_cfg);
+            if let Some(p) = pool {
+                p.checkin(&leader_cfg, client);
+            }
+            return Err(e);
+        }
 
         if commit_immediately && let Some(max_off) = highest_offset {
             let mut staged_checkpoints = self.checkpoints.clone();
@@ -6770,7 +7462,12 @@ impl StreamSourceCatalog {
                 highest_ts_ns,
             );
             failures.apply(&mut staged_checkpoints, source_id, partition);
-            persist(self, &staged_checkpoints, &mut || {
+            let coord_ctx = CoordinatorConnectCtx {
+                brokers,
+                base_cfg: &leader_cfg,
+                tls_cfg,
+            };
+            let persist_res = persist(self, &staged_checkpoints, &mut || {
                 coordinator.offset_commit_with_retry(
                     &mut client,
                     &coord_ctx,
@@ -6779,9 +7476,19 @@ impl StreamSourceCatalog {
                     partition,
                     next_off as i64,
                     Some("trajectdb"),
+                    pool,
                 )
-            })?;
+            });
+            if let Err(e) = persist_res {
+                coordinator.return_to_pool(pool, &base_cfg);
+                return Err(e);
+            }
             self.checkpoints = staged_checkpoints;
+        }
+
+        coordinator.return_to_pool(pool, &base_cfg);
+        if let Some(p) = pool {
+            p.checkin(&leader_cfg, client);
         }
 
         Ok(KafkaPollBatch {

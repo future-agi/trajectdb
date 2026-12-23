@@ -2097,3 +2097,511 @@ fn kafka_find_coordinator_unreachable_host_falls_back_to_bootstrap() {
     stop.store(true, Ordering::Release);
     broker_thread.join().unwrap();
 }
+
+fn test_crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    !crc
+}
+
+fn patch_record_batch_v2_tx(mut batch: Vec<u8>, attributes: i16, producer_id: i64) -> Vec<u8> {
+    assert!(batch.len() >= 61, "RecordBatch v2 too short");
+    // CRC covers bytes [21..]; attributes is at [21..23], producer_id is at [43..51]
+    batch[21..23].copy_from_slice(&attributes.to_be_bytes());
+    batch[43..51].copy_from_slice(&producer_id.to_be_bytes());
+    let crc = test_crc32c(&batch[21..]);
+    batch[17..21].copy_from_slice(&crc.to_be_bytes());
+    batch
+}
+
+#[test]
+fn kafka_multi_broker_leader_routing_read_committed_parallel_and_lag() {
+    use std::sync::atomic::AtomicI8;
+
+    let dir = TempDirGuard::new("multi_broker_tx");
+    let data_dir = dir.0.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let mk_rec = |key: Option<&[u8]>, payload: Option<&[u8]>| KafkaProduceRecord {
+        key: key.map(|k| k.to_vec()),
+        value: payload.map(|v| v.to_vec()),
+        timestamp_ms: None,
+        headers: Vec::new(),
+    };
+
+    let aborted_json = br#"{"name":"aborted_tx_span","start_ns":1700000000000000100,"end_ns":1700000000000000200}"#;
+    let committed_json = br#"{"name":"committed_tx_span","start_ns":1700000000000000300,"end_ns":1700000000000000400}"#;
+    let plain_p0_json = br#"{"name":"plain_p0_span","start_ns":1700000000000000500,"end_ns":1700000000000000600}"#;
+    let broker2_p1_json = br#"{"name":"broker2_p1_span","start_ns":1700000000000000700,"end_ns":1700000000000000800}"#;
+    let failover_p1_json = br#"{"name":"failover_p1_span","start_ns":1700000000000000900,"end_ns":1700000000000001000}"#;
+
+    // Partition 0 on Broker 1:
+    // - offsets 0..2: aborted transactional batch (producer_id = 77)
+    // - offset 2: abort control marker (producer_id = 77, attributes = 0x0030, key = version 0 + type 0 ABORT)
+    // - offset 3: committed transactional batch (same producer_id = 77, after abort marker)
+    // - offset 4: plain non-transactional batch
+    let aborted_batch = patch_record_batch_v2_tx(
+        encode_record_batch_v2_with_codec(
+            0,
+            &[mk_rec(None, Some(aborted_json)), mk_rec(None, Some(aborted_json))],
+            0,
+        )
+        .unwrap(),
+        0x0010,
+        77,
+    );
+    let abort_marker = patch_record_batch_v2_tx(
+        encode_record_batch_v2_with_codec(
+            2,
+            &[mk_rec(Some(&[0, 0, 0, 0]), Some(&[0, 0, 0, 0, 0, 0]))],
+            0,
+        )
+        .unwrap(),
+        0x0030,
+        77,
+    );
+    let committed_batch = patch_record_batch_v2_tx(
+        encode_record_batch_v2_with_codec(3, &[mk_rec(None, Some(committed_json))], 0).unwrap(),
+        0x0010,
+        77,
+    );
+    let plain_p0_batch =
+        encode_record_batch_v2_with_codec(4, &[mk_rec(None, Some(plain_p0_json))], 0).unwrap();
+
+    let p1_initial_batch =
+        encode_record_batch_v2_with_codec(0, &[mk_rec(None, Some(broker2_p1_json))], 0).unwrap();
+    let p1_failover_batch =
+        encode_record_batch_v2_with_codec(1, &[mk_rec(None, Some(failover_p1_json))], 0).unwrap();
+
+    struct ClusterShared {
+        topic: String,
+        p1_leader_node: Mutex<i32>,
+        /// (partition) -> (batches, aborted_txs, hwm, lso)
+        part_data: Mutex<HashMap<i32, (Vec<(i64, Vec<u8>)>, Vec<(i64, i64)>, i64, i64)>>,
+        committed: Mutex<HashMap<i32, i64>>,
+        broker_ports: [i32; 2],
+        conn_counts: [AtomicUsize; 2],
+        last_isolation_level: AtomicI8,
+        stop: AtomicBool,
+    }
+
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    l1.set_nonblocking(true).unwrap();
+    l2.set_nonblocking(true).unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let addr2 = l2.local_addr().unwrap();
+
+    let mut part_data = HashMap::new();
+    part_data.insert(
+        0i32,
+        (
+            vec![
+                (0, aborted_batch),
+                (2, abort_marker),
+                (3, committed_batch),
+                (4, plain_p0_batch),
+            ],
+            vec![(77i64, 0i64)],
+            5i64,
+            5i64,
+        ),
+    );
+    part_data.insert(1i32, (vec![(0, p1_initial_batch)], Vec::new(), 1i64, 1i64));
+    part_data.insert(2i32, (Vec::new(), Vec::new(), 0i64, 0i64));
+
+    let shared = Arc::new(ClusterShared {
+        topic: "mb-events".into(),
+        p1_leader_node: Mutex::new(2),
+        part_data: Mutex::new(part_data),
+        committed: Mutex::new(HashMap::new()),
+        broker_ports: [i32::from(addr1.port()), i32::from(addr2.port())],
+        conn_counts: [AtomicUsize::new(0), AtomicUsize::new(0)],
+        last_isolation_level: AtomicI8::new(-1),
+        stop: AtomicBool::new(false),
+    });
+
+    let spawn_broker = |listener: TcpListener, node_id: i32, st: Arc<ClusterShared>| {
+        thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !st.stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        st.conn_counts[(node_id - 1) as usize].fetch_add(1, Ordering::AcqRel);
+                        let st_w = Arc::clone(&st);
+                        workers.push(thread::spawn(move || {
+                            let _ = sock.set_nonblocking(false);
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                            while !st_w.stop.load(Ordering::Acquire) {
+                                let mut len_buf = [0u8; 4];
+                                match sock.read_exact(&mut len_buf) {
+                                    Ok(()) => {}
+                                    Err(ref e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                                let frame_len = u32::from_be_bytes(len_buf) as usize;
+                                let mut body = vec![0u8; frame_len];
+                                if sock.read_exact(&mut body).is_err() {
+                                    break;
+                                }
+                                let mut r = KafkaWireReader::new(&body);
+                                let api_key = r.read_i16().unwrap();
+                                let _api_ver = r.read_i16().unwrap();
+                                let corr_id = r.read_i32().unwrap();
+                                let _client_id = r.read_nullable_string().unwrap();
+
+                                let mut w = KafkaWireWriter::new();
+                                w.write_i32(corr_id);
+                                let leader_for = |pidx: i32| -> i32 {
+                                    if pidx == 1 {
+                                        *st_w.p1_leader_node.lock().unwrap()
+                                    } else {
+                                        1
+                                    }
+                                };
+                                match api_key {
+                                    3 => {
+                                        // Metadata v1
+                                        w.write_i32(2); // 2 brokers
+                                        for (idx, &port) in st_w.broker_ports.iter().enumerate() {
+                                            w.write_i32((idx + 1) as i32);
+                                            w.write_string("127.0.0.1").unwrap();
+                                            w.write_i32(port);
+                                            w.write_nullable_string(None).unwrap();
+                                        }
+                                        w.write_i32(1); // controller_id
+                                        w.write_i32(1); // 1 topic
+                                        w.write_i16(0); // error_code
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i8(0); // is_internal
+                                        w.write_i32(3); // 3 partitions: 0, 1, 2
+                                        for pidx in 0..3 {
+                                            let ldr = leader_for(pidx);
+                                            w.write_i16(0);
+                                            w.write_i32(pidx);
+                                            w.write_i32(ldr);
+                                            w.write_i32(2);
+                                            w.write_i32(1);
+                                            w.write_i32(2);
+                                            w.write_i32(2);
+                                            w.write_i32(1);
+                                            w.write_i32(2);
+                                        }
+                                    }
+                                    KAFKA_API_FIND_COORDINATOR => {
+                                        let _group = r.read_string().unwrap();
+                                        w.write_i16(0);
+                                        w.write_i32(1);
+                                        w.write_string("127.0.0.1").unwrap();
+                                        w.write_i32(st_w.broker_ports[0]);
+                                    }
+                                    9 => {
+                                        let _group = r.read_string().unwrap();
+                                        let _tc = r.read_array_len().unwrap();
+                                        let _tn = r.read_string().unwrap();
+                                        let _pc = r.read_array_len().unwrap();
+                                        let pidx = r.read_i32().unwrap();
+                                        let cur = st_w
+                                            .committed
+                                            .lock()
+                                            .unwrap()
+                                            .get(&pidx)
+                                            .copied()
+                                            .unwrap_or(-1);
+                                        w.write_i32(1);
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i32(1);
+                                        w.write_i32(pidx);
+                                        w.write_i64(cur);
+                                        w.write_nullable_string(None).unwrap();
+                                        w.write_i16(0);
+                                    }
+                                    2 => {
+                                        let _rep = r.read_i32().unwrap();
+                                        let _tc = r.read_array_len().unwrap();
+                                        let _tn = r.read_string().unwrap();
+                                        let _pc = r.read_array_len().unwrap();
+                                        let pidx = r.read_i32().unwrap();
+                                        let err_code = if leader_for(pidx) == node_id { 0 } else { 6 };
+                                        w.write_i32(1);
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i32(1);
+                                        w.write_i32(pidx);
+                                        w.write_i16(err_code);
+                                        w.write_i64(-1);
+                                        w.write_i64(0);
+                                    }
+                                    1 => {
+                                        let _rep = r.read_i32().unwrap();
+                                        let max_wait_ms = r.read_i32().unwrap();
+                                        let _mb = r.read_i32().unwrap();
+                                        let _maxb = r.read_i32().unwrap();
+                                        let iso = r.read_i8().unwrap();
+                                        st_w.last_isolation_level.store(iso, Ordering::Release);
+                                        let _tc = r.read_array_len().unwrap();
+                                        let _tn = r.read_string().unwrap();
+                                        let _pc = r.read_array_len().unwrap();
+                                        let pidx = r.read_i32().unwrap();
+                                        let fetch_off = r.read_i64().unwrap();
+
+                                        let err_code = if leader_for(pidx) == node_id { 0 } else { 6 };
+                                        let mut rec_bytes = Vec::new();
+                                        let mut aborted = Vec::new();
+                                        let mut hwm = 0i64;
+                                        let mut lso = 0i64;
+                                        if err_code == 0 {
+                                            if let Some((batches, ab, h, l)) =
+                                                st_w.part_data.lock().unwrap().get(&pidx)
+                                            {
+                                                hwm = *h;
+                                                lso = *l;
+                                                for (bo, bytes) in batches {
+                                                    if *bo >= fetch_off {
+                                                        rec_bytes.extend_from_slice(bytes);
+                                                    }
+                                                }
+                                                if !rec_bytes.is_empty() && iso == 1 {
+                                                    aborted = ab.clone();
+                                                }
+                                            }
+                                            if rec_bytes.is_empty() && pidx == 2 {
+                                                let wait = (max_wait_ms.clamp(0, 250)) as u64;
+                                                if wait > 0 {
+                                                    thread::sleep(Duration::from_millis(wait));
+                                                }
+                                            }
+                                        }
+                                        w.write_i32(0); // throttle
+                                        w.write_i32(1); // 1 topic
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i32(1); // 1 partition
+                                        w.write_i32(pidx);
+                                        w.write_i16(err_code);
+                                        w.write_i64(hwm);
+                                        w.write_i64(lso);
+                                        w.write_i32(aborted.len() as i32);
+                                        for (pid, foff) in aborted {
+                                            w.write_i64(pid);
+                                            w.write_i64(foff);
+                                        }
+                                        w.write_nullable_bytes(if rec_bytes.is_empty() {
+                                            None
+                                        } else {
+                                            Some(&rec_bytes)
+                                        })
+                                        .unwrap();
+                                    }
+                                    8 => {
+                                        let _group = r.read_string().unwrap();
+                                        let _gen = r.read_i32().unwrap();
+                                        let _mem = r.read_string().unwrap();
+                                        let _ret = r.read_i64().unwrap();
+                                        let _tc = r.read_array_len().unwrap();
+                                        let _tn = r.read_string().unwrap();
+                                        let _pc = r.read_array_len().unwrap();
+                                        let pidx = r.read_i32().unwrap();
+                                        let off = r.read_i64().unwrap();
+                                        st_w.committed.lock().unwrap().insert(pidx, off);
+                                        w.write_i32(1);
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i32(1);
+                                        w.write_i32(pidx);
+                                        w.write_i16(0);
+                                    }
+                                    _ => break,
+                                }
+                                let resp = w.into_bytes();
+                                let mut framed = Vec::with_capacity(4 + resp.len());
+                                framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                                framed.extend_from_slice(&resp);
+                                if sock.write_all(&framed).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        })
+    };
+
+    let b1_handle = spawn_broker(l1, 1, Arc::clone(&shared));
+    let b2_handle = spawn_broker(l2, 2, Arc::clone(&shared));
+
+    let http_port = free_port();
+    let http_addr = format!("127.0.0.1:{http_port}");
+    let _srv = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().unwrap(),
+                "--bind",
+                &http_addr,
+                "--allow-private-stream-brokers",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn trajectdb serve"),
+    );
+    wait_ready(&http_addr);
+
+    // Omit `partitions` completely: consumer must discover partitions [0, 1, 2] via Metadata
+    // and route partition 1 to Broker 2 instead of failing against Broker 1.
+    let reg_body = format!(
+        r#"{{"source_id":"kafka_mb_tx","tenant_id":"t_mb","payload_format":"auto","kind":{{"type":"kafka","brokers":["{}","{}"],"topic":"mb-events","consumer_group":"cg-mb"}}}}"#,
+        addr1, addr2
+    );
+    let (st, resp) = send_http(
+        &http_addr,
+        "POST",
+        "/api/v1/streaming/sources",
+        reg_body.as_bytes(),
+    );
+    assert_eq!(st, 201, "register multi-broker kafka source failed ({st}): {resp}");
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        let c = shared.committed.lock().unwrap();
+        if c.get(&0).copied().unwrap_or(-1) >= 5 && c.get(&1).copied().unwrap_or(-1) >= 1 {
+            break;
+        }
+        drop(c);
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(
+        shared.last_isolation_level.load(Ordering::Acquire),
+        1,
+        "Kafka fetch must request read_committed (isolation_level=1)"
+    );
+
+    // Positive controls: committed transactional span, plain p0 span, and Broker 2 p1 span exist.
+    for expected in ["committed_tx_span", "plain_p0_span", "broker2_p1_span"] {
+        let q = format!("SELECT COUNT(*) AS c FROM spans WHERE name = '{expected}'");
+        let j = sql_query_json(&http_addr, &q);
+        let r0 = &j.get("rows").unwrap().as_array().unwrap()[0];
+        let c = r0
+            .as_array()
+            .map(|a| a[0].as_i64().unwrap())
+            .unwrap_or_else(|| r0.get("c").unwrap().as_i64().unwrap());
+        assert_eq!(c, 1, "expected span '{expected}' to be ingested");
+    }
+    // Aborted transactional span must NOT be stored.
+    {
+        let j = sql_query_json(
+            &http_addr,
+            "SELECT COUNT(*) AS c FROM spans WHERE name = 'aborted_tx_span'",
+        );
+        let r0 = &j.get("rows").unwrap().as_array().unwrap()[0];
+        let c = r0
+            .as_array()
+            .map(|a| a[0].as_i64().unwrap())
+            .unwrap_or_else(|| r0.get("c").unwrap().as_i64().unwrap());
+        assert_eq!(c, 0, "aborted transactional message must not be stored as a span");
+    }
+    assert_eq!(sql_count_spans(&http_addr), 3);
+
+    // Verify GET /api/v1/streaming/sources exposes all 3 discovered partitions, non-stalled, and lag/HWM.
+    let status_deadline = Instant::now() + Duration::from_secs(5);
+    let mut list_resp = String::new();
+    let mut p0_hwm = None;
+    let mut p0_lag = None;
+    let mut pstats_len = 0usize;
+    let mut stalled = None;
+    while Instant::now() < status_deadline {
+        let (st, resp_body) = send_http(&http_addr, "GET", "/api/v1/streaming/sources", b"");
+        assert_eq!(st, 200, "list sources failed: {resp_body}");
+        list_resp = resp_body;
+        let list_json = json::parse(&list_resp).unwrap();
+        let src = list_json
+            .get("sources")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s.get("source_id").and_then(|v| v.as_str()) == Some("kafka_mb_tx"))
+            .expect("source listed");
+        stalled = src.get("stalled").and_then(|v| v.as_bool());
+        let pstats = src.get("partition_status").unwrap().as_array().unwrap();
+        pstats_len = pstats.len();
+        if let Some(p0_stat) = pstats
+            .iter()
+            .find(|p| p.get("partition").and_then(|v| v.as_i64()) == Some(0))
+        {
+            p0_hwm = p0_stat.get("high_watermark").and_then(|v| v.as_i64());
+            p0_lag = p0_stat.get("lag").and_then(|v| v.as_i64());
+        }
+        if pstats_len == 3 && p0_hwm == Some(5) && p0_lag == Some(0) && stalled == Some(false) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(stalled, Some(false), "source must not be stalled: {list_resp}");
+    assert_eq!(
+        pstats_len, 3,
+        "all 3 Metadata-discovered partitions must appear in partition_status: {list_resp}"
+    );
+    assert_eq!(p0_hwm, Some(5), "p0 high_watermark mismatch: {list_resp}");
+    assert_eq!(p0_lag, Some(0), "p0 lag mismatch: {list_resp}");
+
+    // Connection reuse check: wait ~1s across several idle poll cycles; connection count should stay small.
+    let conns_before =
+        shared.conn_counts[0].load(Ordering::Acquire) + shared.conn_counts[1].load(Ordering::Acquire);
+    thread::sleep(Duration::from_millis(900));
+    let conns_after =
+        shared.conn_counts[0].load(Ordering::Acquire) + shared.conn_counts[1].load(Ordering::Acquire);
+    assert!(
+        conns_after.saturating_sub(conns_before) <= 2,
+        "broker connections should be reused across poll cycles (before={conns_before}, after={conns_after})"
+    );
+
+    // Leader failover: move partition 1 leadership from Broker 2 to Broker 1 and produce offset 1.
+    {
+        let mut pd = shared.part_data.lock().unwrap();
+        let entry = pd.get_mut(&1).unwrap();
+        entry.0.push((1, p1_failover_batch));
+        entry.2 = 2;
+        entry.3 = 2;
+    }
+    *shared.p1_leader_node.lock().unwrap() = 1;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if shared.committed.lock().unwrap().get(&1).copied().unwrap_or(-1) >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        sql_count_spans(&http_addr),
+        4,
+        "leader failover for partition 1 must refresh metadata and ingest new record from Broker 1"
+    );
+
+    shared.stop.store(true, Ordering::Release);
+    b1_handle.join().unwrap();
+    b2_handle.join().unwrap();
+}

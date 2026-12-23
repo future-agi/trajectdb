@@ -748,14 +748,19 @@ on each startup. Registration rejects disallowed literal addresses with `403`.
 The consumer checks hostnames at connection time. Link-local and cloud metadata
 addresses remain blocked.
 
-Kafka connects to `brokers[0]` for partition fetches and discovers the consumer-group
-coordinator via `FindCoordinator` (API key `10`), routing `OffsetFetch` (API key `9`) and
-`OffsetCommit` (API key `8`, v2) to the discovered coordinator (or falling back to `brokers[0]`
-when the broker-advertised coordinator address is unreachable, such as behind a TCP proxy or
-port-forward). Transient coordinator errors (`COORDINATOR_LOAD_IN_PROGRESS` = `14`,
-`COORDINATOR_NOT_AVAILABLE` = `15`, `NOT_COORDINATOR` = `16`) trigger bounded retries and
-coordinator refresh. Omitted `partitions` defaults to `[0]`. Specify every partition you want
-to read, for example `[0, 1, 2]`. For JetStream, provision a durable pull consumer with
+Kafka queries `Metadata` (API key `3`) to discover partition leaders and routes each
+partition's `ListOffsets` and `Fetch` requests directly to its leader broker over pooled
+persistent connections, refreshing metadata automatically on leader changes
+(`UNKNOWN_TOPIC_OR_PARTITION` = `3`, `LEADER_NOT_AVAILABLE` = `5`,
+`NOT_LEADER_OR_FOLLOWER` = `6`). Consumer-group offset state uses `FindCoordinator`
+(API key `10`), routing `OffsetFetch` (API key `9`) and `OffsetCommit` (API key `8`, v2)
+to the discovered coordinator (or falling back to bootstrap brokers when the advertised
+address is unreachable). Transient coordinator errors (`14`/`15`/`16`) trigger bounded
+retries and coordinator refresh. Fetches request `read_committed` (`isolation_level = 1`)
+by default and filter aborted transactional batches using the broker's aborted-transaction
+list and `last_stable_offset`. When `partitions` is omitted, partitions are discovered from
+broker metadata (falling back to `[0]` if metadata is unavailable); multi-partition sources
+poll partitions concurrently. For JetStream, provision a durable pull consumer with
 explicit acknowledgements.
 
 Read `GET /api/v1/streaming/sources` to distinguish a stalled source from a
@@ -763,10 +768,11 @@ source that skipped malformed messages.
 
 | Field | Meaning |
 | --- | --- |
-| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears only after a successful poll. For Kafka, the client discovers the group coordinator via `FindCoordinator` (API key `10`) and retries transient coordinator errors (`14`/`15`/`16`) with coordinator refresh (falling back to `brokers[0]` if the advertised coordinator host is unreachable); if `OffsetCommit` still fails after retries, `stalled` stays `true` and offsets do not advance. |
+| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears only after a successful poll. For Kafka, leader routing and group coordinator retries run with bounded refreshes; if `OffsetCommit` still fails after retries, `stalled` stays `true` and offsets do not advance. |
 | `skipped_count` | Persisted count of messages skipped for permanent decoding errors across the source. A multi-span message counts once. |
 | `last_error` | A current poll failure, otherwise the most recent persisted decode error, or `null`. |
-| `partition_status` | Per-partition status with the same fields, plus `partition`, `next_offset` and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
+| `lag` | Aggregate Kafka consumer lag (`sum(max(high_watermark - next_offset, 0))`) across partitions once a high watermark has been observed. |
+| `partition_status` | Per-partition status with the same fields, plus `partition`, `next_offset`, `high_watermark`, `lag`, and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
 
 For JSON, OTLP JSON, OTLP protobuf and auto-detected payloads, a decoding failure
 discards the whole malformed message. The consumer records the error class and

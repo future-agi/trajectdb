@@ -4258,6 +4258,8 @@ pub struct TrajectDb {
     stateless_rollup_unpublished: Arc<AtomicU64>,
         /// Persisted Kafka / NATS JetStream ingestion source catalog (`<storage_root>/streaming/stream_sources.tsof`).
     stream_sources: Arc<RwLock<StreamSourceCatalog>>,
+    /// Reusable Kafka broker connection pool and topic metadata/coordinator cache.
+    kafka_session_pool: Arc<crate::streaming::kafka_nats::KafkaSessionPool>,
     /// Operator-configured opt-in allowing background Kafka/NATS stream consumers to dial
     /// loopback/RFC1918 brokers (`--allow-private-stream-brokers`); cloud metadata stays blocked.
     allow_private_stream_brokers: Arc<AtomicBool>,
@@ -9047,6 +9049,7 @@ impl TrajectDb {
             stateless_rollup_checkpoints_skipped: Arc::new(AtomicU64::new(0)),
             stateless_rollup_unpublished: Arc::new(AtomicU64::new(0)),
             stream_sources,
+            kafka_session_pool: Arc::new(crate::streaming::kafka_nats::KafkaSessionPool::new()),
             allow_private_stream_brokers: Arc::new(AtomicBool::new(false)),
             stream_poll_lock: Arc::new(Mutex::new(())),
             stream_source_edits: Arc::new(Mutex::new(())),
@@ -60567,7 +60570,7 @@ impl TrajectDb {
     /// Poll all enabled registrations once. Snapshot the catalog before broker
     /// I/O, then report outcomes only if the same registration is still live.
     pub fn poll_stream_sources_once(&self) -> Result<StreamPollSummary> {
-        use crate::streaming::kafka_nats::StreamSourceKind;
+        use crate::streaming::kafka_nats::{KafkaClientConfig, StreamSourceKind};
 
         if self.read_only || self.is_multi_raft_replica_guard() {
             return Ok(StreamPollSummary::default());
@@ -60590,49 +60593,231 @@ impl TrajectDb {
                     }
                 }
             }
-            let parts: &[i32] = match &original.kind {
-                StreamSourceKind::Kafka { partitions, .. } if !partitions.is_empty() => partitions,
-                _ => &[0],
-            };
-            let mut worker_res = snapshot.spawn_poll_worker(id, def);
-            for &part in parts {
-                let result = match (&mut worker_res, &original.kind) {
-                    (Err(e), _) => Err(DbError::InvalidArgument(e.to_string())),
-                    (Ok(worker), StreamSourceKind::Kafka { .. }) => {
-                        worker.poll_kafka_staged(
-                            id, part, 1024 * 1024, None, true,
-                            |spans| self.ingest_stream_batch(spans),
-                            |_, staged, ack| self.commit_stream_checkpoint(&snapshot, id, staged, ack),
-                        ).map(|batch| {
-                            if batch.raw_records_fetched > 0 {
-                                summary.kafka_batches += 1;
-                                summary.spans_ingested += batch.spans.len();
-                            }
-                        })
+            match &def.kind {
+                StreamSourceKind::Kafka {
+                    brokers,
+                    topic,
+                    partitions,
+                    sasl_plain,
+                    use_tls,
+                    tls_server_name,
+                    timeout_ms,
+                    allow_private_endpoints_for_test,
+                    ..
+                } => {
+                    let route_opt = brokers.first().map(|first_broker| {
+                        let meta_cfg = KafkaClientConfig {
+                            broker: first_broker.clone(),
+                            client_id: format!("trajectdb-{id}"),
+                            use_tls: *use_tls,
+                            tls_server_name: tls_server_name.clone(),
+                            sasl_plain: sasl_plain.clone(),
+                            timeout_ms: *timeout_ms,
+                            allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
+                        };
+                        self.kafka_session_pool.resolve_topic_route(
+                            brokers,
+                            &meta_cfg,
+                            topic,
+                            None,
+                            false,
+                        )
+                    });
+                    let supports_parallel =
+                        route_opt.as_ref().is_some_and(|r| r.supports_metadata);
+                    let parts: Vec<i32> = if !partitions.is_empty() {
+                        partitions.clone()
+                    } else if let Some(ref route) = route_opt
+                        && !route.partitions.is_empty()
+                    {
+                        let mut cat = self
+                            .stream_sources
+                            .write()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if cat.same_registration(&snapshot, id) {
+                            cat.set_discovered_partitions(id, route.partitions.clone());
+                        }
+                        route.partitions.clone()
+                    } else {
+                        vec![0]
+                    };
+
+                    let max_wait_ms = if parts.len() > 1 { 50 } else { 150 };
+                    let mut outcomes: Vec<(i32, Result<(usize, usize, i64)>)> =
+                        Vec::with_capacity(parts.len());
+
+                    if parts.len() <= 1 || !supports_parallel {
+                        for &part in &parts {
+                            let mut worker_res = snapshot.spawn_poll_worker(id, def.clone());
+                            let res = match &mut worker_res {
+                                Err(e) => Err(DbError::InvalidArgument(e.to_string())),
+                                Ok(worker) => worker
+                                    .poll_kafka_staged_with_options(
+                                        id,
+                                        part,
+                                        1024 * 1024,
+                                        max_wait_ms,
+                                        None,
+                                        true,
+                                        Some(self.kafka_session_pool.as_ref()),
+                                        |spans| self.ingest_stream_batch(spans),
+                                        |_, staged, ack| {
+                                            self.commit_stream_checkpoint(&snapshot, id, staged, ack)
+                                        },
+                                    )
+                                    .map(|batch| {
+                                        (
+                                            batch.raw_records_fetched,
+                                            batch.spans.len(),
+                                            batch.high_watermark,
+                                        )
+                                    }),
+                            };
+                            outcomes.push((part, res));
+                        }
+                    } else {
+                        // Poll partitions concurrently (bounded chunks) so idle partitions never
+                        // head-of-line block active partitions across brokers.
+                        const MAX_CONCURRENT_PARTITIONS: usize = 16;
+                        for chunk in parts.chunks(MAX_CONCURRENT_PARTITIONS) {
+                            let chunk_outcomes: Vec<(i32, Result<(usize, usize, i64)>)> =
+                                std::thread::scope(|scope| {
+                                    let handles: Vec<_> = chunk
+                                        .iter()
+                                        .map(|&part| {
+                                            let def_c = def.clone();
+                                            let snap_ref = &snapshot;
+                                            scope.spawn(move || {
+                                                let mut worker_res =
+                                                    snap_ref.spawn_poll_worker(id, def_c);
+                                                let res = match &mut worker_res {
+                                                    Err(e) => {
+                                                        Err(DbError::InvalidArgument(e.to_string()))
+                                                    }
+                                                    Ok(worker) => worker
+                                                        .poll_kafka_staged_with_options(
+                                                            id,
+                                                            part,
+                                                            1024 * 1024,
+                                                            max_wait_ms,
+                                                            None,
+                                                            true,
+                                                            Some(self.kafka_session_pool.as_ref()),
+                                                            |spans| self.ingest_stream_batch(spans),
+                                                            |_, staged, ack| {
+                                                                self.commit_stream_checkpoint(
+                                                                    snap_ref, id, staged, ack,
+                                                                )
+                                                            },
+                                                        )
+                                                        .map(|batch| {
+                                                            if let Ok(mut cat) =
+                                                                self.stream_sources.write()
+                                                                && cat.same_registration(snap_ref, id)
+                                                            {
+                                                                cat.set_partition_hwm(
+                                                                    id,
+                                                                    part,
+                                                                    batch.high_watermark,
+                                                                );
+                                                                cat.set_poll_error(id, part, None);
+                                                            }
+                                                            (
+                                                                batch.raw_records_fetched,
+                                                                batch.spans.len(),
+                                                                batch.high_watermark,
+                                                            )
+                                                        }),
+                                                };
+                                                (part, res)
+                                            })
+                                        })
+                                        .collect();
+                                    handles
+                                        .into_iter()
+                                        .map(|h| {
+                                            h.join().unwrap_or_else(|_| {
+                                                (
+                                                    -1,
+                                                    Err(DbError::Http(
+                                                        "Kafka partition poll worker panicked"
+                                                            .into(),
+                                                    )),
+                                                )
+                                            })
+                                        })
+                                        .collect()
+                                });
+                            outcomes.extend(chunk_outcomes);
+                        }
                     }
-                    (Ok(worker), StreamSourceKind::NatsJetStream { .. }) => {
-                        worker.poll_nats_staged(
-                            id, 256, 200_000_000, None,
-                            |spans| self.ingest_stream_batch(spans),
-                            |_, staged, ack| self.commit_stream_checkpoint(&snapshot, id, staged, ack),
-                        ).map(|batch| {
-                            if batch.messages_pulled > 0 {
-                                summary.nats_batches += 1;
-                                summary.spans_ingested += batch.spans.len();
-                            }
-                        })
+
+                    let mut cat = self
+                        .stream_sources
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if !cat.same_registration(&snapshot, id) {
+                        continue;
                     }
-                };
-                let mut cat = self.stream_sources.write()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if !cat.same_registration(&snapshot, id) {
-                    break;
+                    for (part, result) in outcomes {
+                        if part < 0 {
+                            if let Err(e) = result {
+                                summary.errors.push((id.clone(), e.to_string()));
+                            }
+                            continue;
+                        }
+                        match result {
+                            Ok((raw_fetched, spans_len, hwm)) => {
+                                if raw_fetched > 0 {
+                                    summary.kafka_batches += 1;
+                                    summary.spans_ingested += spans_len;
+                                }
+                                cat.set_partition_hwm(id, part, hwm);
+                                cat.set_poll_error(id, part, None);
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                summary.errors.push((format!("{id}[{part}]"), msg.clone()));
+                                cat.set_poll_error(id, part, Some(msg));
+                            }
+                        }
+                    }
                 }
-                let error = result.err().map(|e| e.to_string());
-                if let Some(msg) = &error {
-                    summary.errors.push((format!("{id}[{part}]"), msg.clone()));
+                StreamSourceKind::NatsJetStream { .. } => {
+                    let mut worker_res = snapshot.spawn_poll_worker(id, def);
+                    let result = match &mut worker_res {
+                        Err(e) => Err(DbError::InvalidArgument(e.to_string())),
+                        Ok(worker) => worker
+                            .poll_nats_staged(
+                                id,
+                                256,
+                                200_000_000,
+                                None,
+                                |spans| self.ingest_stream_batch(spans),
+                                |_, staged, ack| {
+                                    self.commit_stream_checkpoint(&snapshot, id, staged, ack)
+                                },
+                            )
+                            .map(|batch| {
+                                if batch.messages_pulled > 0 {
+                                    summary.nats_batches += 1;
+                                    summary.spans_ingested += batch.spans.len();
+                                }
+                            }),
+                    };
+                    let mut cat = self
+                        .stream_sources
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if !cat.same_registration(&snapshot, id) {
+                        continue;
+                    }
+                    let error = result.err().map(|e| e.to_string());
+                    if let Some(msg) = &error {
+                        summary.errors.push((format!("{id}[0]"), msg.clone()));
+                    }
+                    cat.set_poll_error(id, 0, error);
                 }
-                cat.set_poll_error(id, part, error);
             }
         }
         Ok(summary)
