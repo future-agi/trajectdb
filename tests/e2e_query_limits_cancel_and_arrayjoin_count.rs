@@ -2228,3 +2228,82 @@ fn test_custom_table_final_and_groupby_memory_budget_and_cancel() {
         drop(db);
     }
 }
+
+#[test]
+fn multi_seg_unfiltered_int_group_by_polls_query_limits_cooperatively() {
+    let dir = TempDirGuard::new("multi_seg_int_gb_limits");
+
+    // Seed 2 flushed segments x 12,000,000 rows (24,000,000 rows) with 20,000 distinct integer
+    // group keys: `active_segs.len() == 2` caps worker count at 2 (hitting the unfiltered
+    // `seg_workers >= 2` branch in `execute_multi_seg_shape_a_1int`) and exceeds the 16K direct
+    // threshold so Phase 1 unpack+radix scatter dominates total runtime while Phase 2 merge of
+    // 20K keys stays small.
+    const SEGS: usize = 2;
+    const ROWS_PER_SEG: usize = 12_000_000;
+    {
+        let mut cfg = DbConfig::new(dir.path());
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t_uf_int (g Int64) ENGINE = MergeTree ORDER BY g")
+            .unwrap();
+        for s in 0..SEGS {
+            let mut vals = Vec::with_capacity(ROWS_PER_SEG);
+            let mut x: u64 =
+                0x9E37_79B9_7F4A_7C15u64 ^ (s as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            for _ in 0..ROWS_PER_SEG {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                vals.push((x % 20_000) as i64);
+            }
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "t_uf_int",
+                    ROWS_PER_SEG,
+                    vec![(
+                        "g".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                            values: vals,
+                            null_bm: None,
+                        },
+                    )],
+                )
+                .unwrap();
+        }
+        drop(db);
+
+        // Positive control: full unfiltered GROUP BY succeeds and warms OS page cache.
+        let mut ctrl_cfg = DbConfig::new(dir.path());
+        ctrl_cfg.enable_query_cache = false;
+        let db_ctrl = TrajectDb::open(ctrl_cfg).unwrap();
+        let t_full = Instant::now();
+        let res = db_ctrl
+            .query("SELECT g, count() FROM t_uf_int GROUP BY g")
+            .expect("full multi-segment integer GROUP BY control must succeed");
+        let full_elapsed = t_full.elapsed();
+        assert_eq!(res.rows.len(), 20_000);
+        drop(db_ctrl);
+
+        // Tight 1 ms deadline: cooperative polling inside the unfiltered scan loops must abort
+        // far earlier than the full scan duration.
+        let mut tight_cfg = DbConfig::new(dir.path());
+        tight_cfg.enable_query_cache = false;
+        tight_cfg.max_query_ms = Some(1);
+        let db_tight = TrajectDb::open(tight_cfg).unwrap();
+
+        let t_abort = Instant::now();
+        let err = db_tight
+            .query("SELECT g, count() FROM t_uf_int GROUP BY g")
+            .expect_err("1 ms deadline must time out multi-segment integer GROUP BY");
+        let abort_elapsed = t_abort.elapsed();
+        assert!(
+            matches!(err, trajectdb::error::DbError::Timeout(_)),
+            "expected Timeout error, got {err:?}"
+        );
+        assert!(
+            abort_elapsed * 2 < full_elapsed,
+            "unfiltered integer GROUP BY did not abort cooperatively: abort={abort_elapsed:?}, full={full_elapsed:?}"
+        );
+        drop(db_tight);
+    }
+}

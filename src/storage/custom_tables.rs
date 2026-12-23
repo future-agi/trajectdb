@@ -105754,6 +105754,7 @@ fn execute_multi_seg_shape_a_1int(
             if fb_ref.load(AtomicOrdering::Relaxed) {
                 return Ok(None);
             }
+            crate::query::executor::check_active_query_limits()?;
             let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
             if idx >= active_segs.len() {
                 break;
@@ -105811,8 +105812,13 @@ fn execute_multi_seg_shape_a_1int(
                 }
                 let gv_nbm = view.null_bitmap();
                 let mut row = 0usize;
+                let mut batch_i = 0usize;
                 if let Some(bm) = gv_nbm {
                     while row < row_count {
+                        if (batch_i & 1) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
+                        batch_i += 1;
                         let take = (row_count - row).min(128);
                         view.unpack_i64_range(row, take, &mut ibuf[..take]);
                         let mut has_run = false;
@@ -105843,6 +105849,10 @@ fn execute_multi_seg_shape_a_1int(
                     let mut run_v = 0i64;
                     let mut run_len = 0u32;
                     while row < row_count {
+                        if (batch_i & 1) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
+                        batch_i += 1;
                         let take = (row_count - row).min(128);
                         view.unpack_i64_range(row, take, &mut ibuf[..take]);
                         for &v in &ibuf[..take] {
