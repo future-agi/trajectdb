@@ -1740,3 +1740,299 @@ fn vector_search_reports_its_index_and_require_index_refuses_hnsw_answers() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn filtered_and_rls_sql_vector_search_avoids_decoding_filtered_out_rows() {
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_filtered_vec_prefilter_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Put 40 spans for tenant_heavy (each with a 256 KiB output payload) and 6 spans for
+    // tenant_light (tiny outputs) into the SAME flushed segment.
+    let heavy_payload = "H".repeat(256 * 1024);
+    let mut spans = Vec::with_capacity(46);
+    let mut ivf_items = Vec::with_capacity(46);
+    let mut expected_light_top5: Vec<(String, f32)> = Vec::new();
+    for i in 0..40u64 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let angle = (i as f32) * 0.05;
+        let vec = vec![angle.cos(), angle.sin(), 0.0, 0.0];
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("tenant_heavy".into()));
+        spans.push(Span {
+            trace_id: tid,
+            span_id: sid,
+            user_id: "user_heavy".into(),
+            name: format!("heavy_{i}"),
+            output_text: format!("{heavy_payload}_{i}"),
+            embedding: Some(vec.clone()),
+            attributes: attrs,
+            start_ns: 1_700_000_000_000_000_000 + i * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + i * 1_000,
+            ..Span::default()
+        });
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: "tenant_heavy".into(),
+            vector: vec,
+        });
+    }
+    for i in 0..6u64 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let angle = (i as f32) * 0.12 + 0.02;
+        let vec = vec![angle.cos(), angle.sin(), 0.0, 0.0];
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("tenant_light".into()));
+        spans.push(Span {
+            trace_id: tid,
+            span_id: sid,
+            user_id: "user_light".into(),
+            name: format!("light_{i}"),
+            output_text: format!("small_ok_{i}"),
+            embedding: Some(vec.clone()),
+            attributes: attrs,
+            start_ns: 1_700_000_000_000_100_000 + i * 1_000,
+            end_ns: 1_700_000_000_000_100_500 + i * 1_000,
+            ..Span::default()
+        });
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: "tenant_light".into(),
+            vector: vec.clone(),
+        });
+        expected_light_top5.push((sid.to_hex(), 1.0 - vec[0]));
+    }
+    expected_light_top5.sort_by(|a, b| a.1.total_cmp(&b.1));
+    expected_light_top5.truncate(5);
+
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    db.build_ivf_vector_index(
+        &ivf_items,
+        &IvfBuildConfig {
+            dim: 4,
+            nlist: 4,
+            ..IvfBuildConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Create a non-superuser role with RLS restricting visibility to tenant_light.
+    db.query("CREATE ROLE role_light").unwrap();
+    db.query("GRANT SELECT ON spans TO role_light").unwrap();
+    db.query("CREATE POLICY p_light ON spans FOR role_light USING (org_id = 'tenant_light')")
+        .unwrap();
+
+    // 1. Filtered SQL vector query under a 192 KiB budget MUST NOT decode/hydrate tenant_heavy's
+    //    256 KiB rows!
+    let where_sql = "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+                     FROM spans WHERE user_id = 'user_light' ORDER BY d ASC LIMIT 5";
+    let stmt_where = parse_query(where_sql).unwrap();
+    let tight_ctx = QueryExecutionContext::new(None, 192 * 1024, None);
+    let res_where = execute_statement_with_ctx(&db, stmt_where, None, "", &tight_ctx)
+        .expect("filtered vector query must skip non-matching rows instead of hydrating them into OOM");
+    assert_eq!(res_where.rows.len(), 5, "must return full k=5 matching rows");
+    for (row, (exp_sid, _)) in res_where.rows.iter().zip(&expected_light_top5) {
+        assert_eq!(row[0].as_str(), Some(exp_sid.as_str()));
+    }
+
+    // 2. RLS-scoped SQL vector query as role_light under the same 192 KiB budget MUST ALSO skip
+    //    tenant_heavy's 256 KiB rows and return exact top-5 for tenant_light.
+    let rls_sql = "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+                   FROM spans ORDER BY d ASC LIMIT 5";
+    let stmt_rls = parse_query(rls_sql).unwrap();
+    let tight_rls_ctx = QueryExecutionContext::new(None, 192 * 1024, None);
+    let res_rls = execute_statement_with_ctx(&db, stmt_rls, Some("role_light"), "", &tight_rls_ctx)
+        .expect("RLS vector query must prefilter rows before decoding/hydrating other tenants' payloads");
+    assert_eq!(res_rls.rows.len(), 5);
+    for (row, (exp_sid, _)) in res_rls.rows.iter().zip(&expected_light_top5) {
+        assert_eq!(row[0].as_str(), Some(exp_sid.as_str()));
+    }
+
+    // Positive control: querying tenant_heavy (whose rows really have 256 KiB payloads) under the
+    // same 192 KiB budget still hits the memory budget, while a 4 MiB budget succeeds.
+    let heavy_sql = "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+                     FROM spans WHERE user_id = 'user_heavy' ORDER BY d ASC LIMIT 5";
+    let tight_heavy_ctx = QueryExecutionContext::new(None, 192 * 1024, None);
+    assert!(
+        execute_statement_with_ctx(
+            &db,
+            parse_query(heavy_sql).unwrap(),
+            None,
+            "",
+            &tight_heavy_ctx
+        )
+        .is_err(),
+        "positive control: matching 256 KiB rows must still enforce the 192 KiB budget"
+    );
+    let big_heavy_ctx = QueryExecutionContext::new(None, 4 * 1024 * 1024, None);
+    let res_heavy = execute_statement_with_ctx(
+        &db,
+        parse_query(heavy_sql).unwrap(),
+        None,
+        "",
+        &big_heavy_ctx,
+    )
+    .expect("positive control: tenant_heavy succeeds with sufficient memory budget");
+    assert_eq!(res_heavy.rows.len(), 5);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filtered_and_rls_sql_vector_search_uses_ivf_index_on_broad_filters() {
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_filtered_vec_ivf_broad_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.encryption_key = Some([0x42; 32]);
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Seed 700 spans across 2 tenants (350 each -> above exact prefilter cutoff) on an encrypted store.
+    let mut spans = Vec::with_capacity(700);
+    let mut ivf_items = Vec::with_capacity(700);
+    let mut best_a_sid = String::new();
+    let mut best_b_sid = String::new();
+    for i in 0..700u64 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let is_a = i < 350;
+        let tenant = if is_a { "org_alpha" } else { "org_beta" };
+        let v = if i == 0 {
+            best_a_sid = sid.to_hex();
+            vec![1.0, 0.0, 0.0, 0.0]
+        } else if i == 350 {
+            best_b_sid = sid.to_hex();
+            vec![0.9999, 0.01, 0.0, 0.0]
+        } else {
+            let a = ((i % 350) as f32) * 0.004 + 0.05;
+            vec![a.cos(), a.sin(), 0.0, 0.0]
+        };
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String(tenant.into()));
+        spans.push(Span {
+            trace_id: tid,
+            span_id: sid,
+            user_id: if is_a { "ua" } else { "ub" }.into(),
+            name: format!("row_{i}"),
+            embedding: Some(v.clone()),
+            attributes: attrs,
+            start_ns: 1_700_000_000_000_000_000 + i * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + i * 1_000,
+            ..Span::default()
+        });
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: tenant.into(),
+            vector: v,
+        });
+    }
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    db.build_ivf_vector_index(
+        &ivf_items,
+        &IvfBuildConfig {
+            dim: 4,
+            nlist: 8,
+            ..IvfBuildConfig::default()
+        },
+    )
+    .unwrap();
+
+    db.query("CREATE ROLE role_alpha").unwrap();
+    db.query("GRANT SELECT ON spans TO role_alpha").unwrap();
+    db.query("CREATE POLICY p_alpha ON spans FOR role_alpha USING (org_id = 'org_alpha')")
+        .unwrap();
+
+    // 1. Broad WHERE filter MUST use the attached IVF index and return zero rows from org_beta.
+    let where_q = parse_query(
+        "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+         FROM spans WHERE org_id = 'org_alpha' ORDER BY d ASC LIMIT 5",
+    )
+    .unwrap();
+    let ctx_w = QueryExecutionContext::default();
+    let res_w = execute_statement_with_ctx(&db, where_q, None, "", &ctx_w).unwrap();
+    assert_eq!(res_w.rows.len(), 5);
+    assert_eq!(res_w.rows[0][0].as_str(), Some(best_a_sid.as_str()));
+    assert!(!res_w.rows.iter().any(|r| r[0].as_str() == Some(best_b_sid.as_str())));
+    assert!(
+        ctx_w.exec_stats.vector_topk_ivf_uses() >= 1,
+        "filtered SQL vector query must use the attached IVF index"
+    );
+
+    // 2. RLS-scoped query as role_alpha MUST ALSO use the attached IVF index and isolate tenants.
+    let rls_q = parse_query(
+        "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+         FROM spans ORDER BY d ASC LIMIT 5",
+    )
+    .unwrap();
+    let ctx_r = QueryExecutionContext::default();
+    let res_r = execute_statement_with_ctx(&db, rls_q, Some("role_alpha"), "", &ctx_r).unwrap();
+    assert_eq!(res_r.rows.len(), 5);
+    assert_eq!(res_r.rows[0][0].as_str(), Some(best_a_sid.as_str()));
+    assert!(!res_r.rows.iter().any(|r| r[0].as_str() == Some(best_b_sid.as_str())));
+    assert!(
+        ctx_r.exec_stats.vector_topk_ivf_uses() >= 1,
+        "RLS-scoped SQL vector query must use the attached IVF index"
+    );
+
+    // 3. EXPLAIN names the IVF index (`tiv2=true`) for both WHERE and RLS queries.
+    let exp_w = db
+        .query(
+            "EXPLAIN SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+             FROM spans WHERE org_id = 'org_alpha' ORDER BY d ASC LIMIT 5",
+        )
+        .unwrap();
+    let exp_w_txt = exp_w.text_output.unwrap_or_default();
+    assert!(exp_w_txt.contains("tiv2=true"), "EXPLAIN must report tiv2=true: {exp_w_txt}");
+    let exp_r = db
+        .query_as_role(
+            "EXPLAIN SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+             FROM spans ORDER BY d ASC LIMIT 5",
+            Some("role_alpha"),
+        )
+        .unwrap();
+    let exp_r_txt = exp_r.text_output.unwrap_or_default();
+    assert!(exp_r_txt.contains("tiv2=true"), "RLS EXPLAIN must report tiv2=true: {exp_r_txt}");
+
+    // 4. Erase best_a_sid + VACUUM on encrypted store: erased span must disappear from filtered SQL.
+    db.query(&format!("DELETE FROM spans WHERE span_id = '{best_a_sid}'"))
+        .unwrap();
+    db.vacuum().unwrap();
+    let res_after = db
+        .query_as_role(
+            "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+             FROM spans ORDER BY d ASC LIMIT 5",
+            Some("role_alpha"),
+        )
+        .unwrap();
+    assert_eq!(res_after.rows.len(), 5);
+    assert!(
+        !res_after
+            .rows
+            .iter()
+            .any(|r| r[0].as_str() == Some(best_a_sid.as_str())),
+        "erased vector must not appear after DELETE + VACUUM"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

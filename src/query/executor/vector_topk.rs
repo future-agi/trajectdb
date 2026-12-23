@@ -643,6 +643,52 @@ impl RrfWindows {
     }
 }
 
+struct SegPrefilter<'a> {
+    pred: &'a VecPred,
+    attrs: &'a [String],
+    mask: crate::storage::columnar_seg::ColMask,
+}
+
+/// Extract a top-level string equality conjunct on one of the five `.tivf` tenant tag columns
+/// (`project_id`, `org_id`, `workspace_id`, `customer_id`, `tenant_id`) for inline IVF prefiltering.
+fn extract_ivf_tenant_eq(where_clause: Option<&Expr>) -> Option<String> {
+    let w = where_clause?;
+    for c in split_and_conjuncts_vec(w) {
+        let Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } = c
+        else {
+            continue;
+        };
+        let try_pair = |col_e: &Expr, lit_e: &Expr| -> Option<String> {
+            let Expr::Column(col) = col_e else {
+                return None;
+            };
+            let bare = col
+                .strip_prefix("attributes.")
+                .or_else(|| col.strip_prefix("attr."))
+                .unwrap_or_else(|| col.rsplit('.').next().unwrap_or(col))
+                .to_ascii_lowercase();
+            if !matches!(
+                bare.as_str(),
+                "project_id" | "org_id" | "workspace_id" | "customer_id" | "tenant_id"
+            ) {
+                return None;
+            }
+            match unwrap_vec_pred_lit(lit_e)? {
+                Literal::Str(s) if !s.trim().is_empty() => Some(s),
+                _ => None,
+            }
+        };
+        if let Some(t) = try_pair(&left, &right).or_else(|| try_pair(&right, &left)) {
+            return Some(t);
+        }
+    }
+    None
+}
+
 impl Snapshot {
     pub(super) fn capture(
         guard: &crate::engine::DbInner,
@@ -734,6 +780,7 @@ impl Snapshot {
         &self,
         hints: Option<&PushdownHints>,
         candidates: Option<&HashSet<Id>>,
+        prefilter: Option<&SegPrefilter<'_>>,
         qctx: &QueryExecutionContext,
         mut f: impl FnMut(Position, Span) -> Result<()>,
     ) -> Result<usize> {
@@ -746,6 +793,16 @@ impl Snapshot {
                 continue;
             }
             scanned += 1;
+            let prefiltered_rows = if let Some(pf) = prefilter {
+                eval_seg_prefilter_rows(seg, Some(pf.pred), pf.attrs, pf.mask, None)?
+            } else {
+                None
+            };
+            if let Some(ref surv) = prefiltered_rows
+                && surv.is_empty()
+            {
+                continue;
+            }
             if let Some(ids) = candidates
                 && self.ivf_covered_segments.contains(&seg.zonemap.segment_id)
             {
@@ -768,43 +825,70 @@ impl Snapshot {
                     .span_ids
                     .as_deref()
                     .ok_or_else(|| DbError::Corruption("missing span ids".into()))?;
-                let mut matching =
+                let matching_vec: Vec<u32> = if let Some(surv) = prefiltered_rows {
+                    surv.into_iter()
+                        .filter(|&r| {
+                            let i = r as usize;
+                            i < traces.len()
+                                && i < spans.len()
+                                && ids.contains(&(traces[i], spans[i]))
+                                && !seg.is_row_deleted(i)
+                        })
+                        .collect()
+                } else {
                     traces
                         .iter()
                         .zip(spans)
                         .enumerate()
                         .filter_map(|(i, (&t, &s))| {
                             (ids.contains(&(t, s)) && !seg.is_row_deleted(i)).then_some(i as u32)
-                        });
-                loop {
+                        })
+                        .collect()
+                };
+                for positions in matching_vec.chunks(128) {
                     qctx.check()?;
-                    let positions: Vec<_> = matching.by_ref().take(128).collect();
-                    if positions.is_empty() {
-                        break;
-                    }
-                    let rows = seg.read_spans_at_rows(&positions)?;
+                    let rows = seg.read_spans_at_rows(positions)?;
                     if rows.len() != positions.len() {
+                        qctx.release_memory(bytes);
                         return Err(DbError::Corruption("IVF candidate count mismatch".into()));
                     }
-                    for (row, sp) in positions.into_iter().zip(rows) {
+                    for (&row, sp) in positions.iter().zip(rows) {
                         f((seg_num, row as usize), sp)?;
                     }
                 }
                 qctx.release_memory(bytes);
                 continue;
             }
-            let mut row = 0;
-            seg.for_each_row_group(None, None, |batch| {
-                qctx.check()?;
-                for sp in batch {
-                    while seg.is_row_deleted(row) {
+            if let Some(surv) = prefiltered_rows {
+                for positions in surv.chunks(128) {
+                    qctx.check()?;
+                    let rows = seg.read_spans_at_rows(positions)?;
+                    if rows.len() != positions.len() {
+                        return Err(DbError::Corruption(
+                            "prefiltered span row count mismatch".into(),
+                        ));
+                    }
+                    for (&row, sp) in positions.iter().zip(rows) {
+                        f((seg_num, row as usize), sp)?;
+                    }
+                }
+                continue;
+            }
+            seg.for_each_row_group_filtered_with_offsets(
+                |rg| hints.is_none_or(|h| row_group_may_match(rg, h, true)),
+                |start_row, batch| {
+                    qctx.check()?;
+                    let mut row = start_row;
+                    for sp in batch {
+                        while seg.is_row_deleted(row) {
+                            row += 1;
+                        }
+                        f((seg_num, row), sp)?;
                         row += 1;
                     }
-                    f((seg_num, row), sp)?;
-                    row += 1;
-                }
-                Ok(true)
-            })?;
+                    Ok(true)
+                },
+            )?;
         }
         for (i, sp) in self.mem.iter().enumerate() {
             qctx.check()?;
@@ -838,11 +922,16 @@ impl Snapshot {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn indexed_candidates(
         &self,
         metric: VectorDistanceOp,
         qvec: &[f32],
         k: usize,
+        hints: Option<&PushdownHints>,
+        prefilter: Option<&SegPrefilter<'_>>,
+        tenant_eq: Option<&str>,
+        is_filtered: bool,
         qctx: &QueryExecutionContext,
     ) -> Result<Option<HashSet<Id>>> {
         use crate::storage::vector::DistanceMetric;
@@ -861,9 +950,131 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        let count = k.saturating_mul(4).max(64).min(ivf.len() as usize);
+        if !is_filtered {
+            let count = k.saturating_mul(4).max(64).min(ivf.len() as usize);
+            qctx.reserve_memory(count.saturating_mul(128))?;
+            let (hits, _) = ivf.search_with_prefilter_stats(qvec, count, 0, None, None, 4)?;
+            if hits.len() < k && !self.has_uncovered_data() {
+                return Ok(None);
+            }
+            return Ok(Some(
+                hits.into_iter().map(|h| (h.trace_id, h.span_id)).collect(),
+            ));
+        }
+
+        // Filtered or RLS query with an attached `.tivf`:
+        // 1. Evaluate the sound columnar prefilter across covered segments to find surviving rows.
+        //    When few rows survive, skip IVF so the prefiltered scan scores those exact rows
+        //    directly with 1.0 recall and zero IVF overhead.
+        // 2. When many rows survive (or when a tenant equality predicate is present), push the
+        //    allowed IDs and/or inline tenant tag into Stage-1 IVF prefiltering.
+        const SMALL_EXACT_PREFILTER_LIMIT: usize = 256;
+        const MAX_ALLOWED_SET_IDS: usize = 65_536;
+        let exact_threshold = k.saturating_mul(16).max(SMALL_EXACT_PREFILTER_LIMIT);
+
+        let mut allowed_ids: Option<HashSet<Id>> = None;
+        let mut allowed_charged = 0usize;
+        if let Some(pf) = prefilter {
+            let mut per_seg_rows: Vec<(usize, Vec<u32>)> = Vec::new();
+            let mut total_surviving = 0usize;
+            let mut all_covered_prefiltered = true;
+            for (seg_idx, seg) in self.segments.iter().enumerate() {
+                if !self.ivf_covered_segments.contains(&seg.zonemap.segment_id) {
+                    continue;
+                }
+                qctx.check()?;
+                seg.verify_legacy_crc_before_prune()?;
+                if hints.is_some_and(|h| !segment_may_match(&seg.zonemap, h, true)) {
+                    continue;
+                }
+                match eval_seg_prefilter_rows(seg, Some(pf.pred), pf.attrs, pf.mask, None)? {
+                    Some(rows) => {
+                        total_surviving = total_surviving.saturating_add(rows.len());
+                        if !rows.is_empty() {
+                            per_seg_rows.push((seg_idx, rows));
+                        }
+                    }
+                    None => {
+                        all_covered_prefiltered = false;
+                        break;
+                    }
+                }
+            }
+            if all_covered_prefiltered {
+                if total_surviving == 0 {
+                    return Ok(Some(HashSet::new()));
+                }
+                if total_surviving <= exact_threshold {
+                    // Few surviving rows: let `visit` with `seg_prefilter` score them directly
+                    // and exactly (1.0 recall, <= 1x matching rows scored).
+                    return Ok(None);
+                }
+                if total_surviving <= MAX_ALLOWED_SET_IDS {
+                    use crate::storage::columnar_seg::ColMask;
+                    let set_bytes = total_surviving.saturating_mul(40);
+                    qctx.reserve_memory(set_bytes)?;
+                    allowed_charged = set_bytes;
+                    let mut set = HashSet::with_capacity(total_surviving);
+                    for (seg_idx, rows) in per_seg_rows {
+                        let seg = &self.segments[seg_idx];
+                        let proj_bytes = (seg.zonemap.row_count as usize).saturating_mul(24);
+                        qctx.reserve_memory(proj_bytes)?;
+                        let cols = seg.read_projected_columns(ColMask(
+                            ColMask::TRACE_ID | ColMask::SPAN_ID,
+                        ))?;
+                        let traces = cols
+                            .trace_ids
+                            .as_deref()
+                            .ok_or_else(|| DbError::Corruption("missing trace ids".into()))?;
+                        let spans = cols
+                            .span_ids
+                            .as_deref()
+                            .ok_or_else(|| DbError::Corruption("missing span ids".into()))?;
+                        for r in rows {
+                            let i = r as usize;
+                            if i < traces.len() && i < spans.len() {
+                                set.insert((traces[i], spans[i]));
+                            }
+                        }
+                        qctx.release_memory(proj_bytes);
+                    }
+                    allowed_ids = Some(set);
+                }
+            }
+        }
+
+        if allowed_ids.is_none() && tenant_eq.is_none() {
+            return Ok(None);
+        }
+
+        let count = k.saturating_mul(8).max(64).min(ivf.len() as usize);
         qctx.reserve_memory(count.saturating_mul(128))?;
-        let (hits, _) = ivf.search_with_prefilter_stats(qvec, count, 0, None, None, 4)?;
+        let (mut hits, _) = ivf.search_with_prefilter_stats(
+            qvec,
+            count,
+            0,
+            tenant_eq,
+            allowed_ids.as_ref(),
+            4,
+        )?;
+        // If `.tivf` was built with empty or differently-keyed tenant tags while `allowed_ids`
+        // already enforces the predicate/RLS filter, retry without the inline tenant hash.
+        if hits.len() < k && tenant_eq.is_some() && allowed_ids.is_some() {
+            let (retry_hits, _) = ivf.search_with_prefilter_stats(
+                qvec,
+                count,
+                0,
+                None,
+                allowed_ids.as_ref(),
+                4,
+            )?;
+            if retry_hits.len() > hits.len() {
+                hits = retry_hits;
+            }
+        }
+        if allowed_charged > 0 {
+            qctx.release_memory(allowed_charged);
+        }
         if hits.len() < k && !self.has_uncovered_data() {
             return Ok(None);
         }
@@ -886,13 +1097,58 @@ impl Snapshot {
         let k = stmt.offset.saturating_add(stmt.limit.unwrap()).max(1);
         let metric = spec.vector_metric.unwrap();
         let qvec = spec.query_vector.as_deref().unwrap();
+        let safe_rls_policies: Vec<RlsPolicy> = policies
+            .iter()
+            .filter(|p| {
+                let col = p.filter_column.to_ascii_lowercase();
+                !p.filter_value.eq_ignore_ascii_case("NULL")
+                    && !(is_promoted_span_attr(&col)
+                        && parse_comparison_number(&p.filter_value).is_some())
+            })
+            .cloned()
+            .collect();
+        let prefilter_where = if safe_rls_policies.is_empty() {
+            stmt.where_clause.clone()
+        } else {
+            inject_rls_into_where(stmt.where_clause.clone(), &safe_rls_policies)
+        };
+        let effective_where_all = if policies.is_empty() {
+            stmt.where_clause.clone()
+        } else {
+            inject_rls_into_where(stmt.where_clause.clone(), policies)
+        };
         let mut hints = PushdownHints::default();
-        if let Some(w) = &stmt.where_clause {
+        if let Some(w) = &prefilter_where {
             crate::query::planner::extract_pushdown_hints(w, &mut hints);
         }
+        let alias_shadows_attr = stmt.from_alias.as_deref().is_some_and(|a| {
+            a.eq_ignore_ascii_case("attributes") || a.eq_ignore_ascii_case("attr")
+        });
+        let no_prefilter_ext_cols = prefilter_unsafe_span_ext_cols(extensions);
+        let mut pre_filter_attrs: Vec<String> = Vec::new();
+        let pre_vec_pred = if alias_shadows_attr {
+            None
+        } else {
+            extract_pushable_vec_pred_excluding(
+                prefilter_where.as_ref(),
+                &mut pre_filter_attrs,
+                Some(ctx),
+                &no_prefilter_ext_cols,
+            )
+        };
+        let mut pre_filter_mask = crate::storage::columnar_seg::ColMask::default();
+        if let Some(ref vp) = pre_vec_pred {
+            collect_vec_pred_col_mask(vp, &mut pre_filter_mask);
+        }
+        let seg_prefilter = pre_vec_pred.as_ref().map(|pred| SegPrefilter {
+            pred,
+            attrs: &pre_filter_attrs,
+            mask: pre_filter_mask,
+        });
+        let tenant_eq = extract_ivf_tenant_eq(prefilter_where.as_ref());
         let mut winners = HashMap::new();
         if self.lww {
-            self.visit(None, None, qctx, |pos, sp| {
+            self.visit(None, None, None, qctx, |pos, sp| {
                 let key = sp.lww_key();
                 let rank = self.rank(pos, &sp);
                 if let Some(old) = winners.get_mut(&key) {
@@ -984,7 +1240,7 @@ impl Snapshot {
         // Corpus statistics are computed before the WHERE restriction, but
         // only over spans visible under the caller's policies.
         if let (Some(p), Some(acc)) = (&parsed, &mut stats) {
-            self.visit(None, None, qctx, |pos, mut sp| {
+            self.visit(None, None, None, qctx, |pos, mut sp| {
                 if !live(pos, &sp) {
                     return Ok(());
                 }
@@ -1011,20 +1267,26 @@ impl Snapshot {
             })?;
         }
         let need_row = !policies.is_empty() || stmt.where_clause.is_some();
+        let need_hydrate_for_filter = parsed.is_some()
+            || effective_where_all
+                .as_ref()
+                .is_some_and(span_where_needs_payload_hydration);
         // One visited row: `None` when it is not live, fails RLS or WHERE, or is skipped before
         // the filter; otherwise its finite BM25 score (`RRF` only) and its vector distance.
+        // Vector distance is computed strictly AFTER RLS and WHERE so filtered-out rows pay
+        // zero distance work.
         let mut eval_row = |pos: Position, sp: &mut Span| -> Result<RowLegs> {
             if !live(pos, &*sp) {
                 return Ok(None);
             }
-            let dist = sp
+            let has_matching_emb = sp
                 .embedding
                 .as_deref()
-                .and_then(|e| exact_vector_distance(e, qvec, metric));
-            if parsed.is_none() && dist.is_none() && !nulls_first {
+                .is_some_and(|e| !e.is_empty() && e.len() == qvec.len());
+            if parsed.is_none() && !has_matching_emb && !nulls_first {
                 return Ok(None);
             }
-            let bytes = if need_row || parsed.is_some() {
+            let bytes = if need_hydrate_for_filter {
                 crate::engine::hydrate_span_with_handle(sp, &self.merkle)?
             } else {
                 0
@@ -1045,10 +1307,23 @@ impl Snapshot {
                 true
             };
             if let Some(error) = ctx.take_eval_error() {
+                qctx.release_memory(bytes);
                 return Err(error);
             }
+            if !pass {
+                qctx.release_memory(bytes);
+                return Ok(None);
+            }
+            let dist = sp
+                .embedding
+                .as_deref()
+                .and_then(|e| exact_vector_distance(e, qvec, metric));
+            if parsed.is_none() && dist.is_none() && !nulls_first {
+                qctx.release_memory(bytes);
+                return Ok(None);
+            }
             let mut score = None;
-            if pass && let (Some(p), Some(corpus), Some(doc)) = (&parsed, &stats, &mut scratch) {
+            if let (Some(p), Some(corpus), Some(doc)) = (&parsed, &stats, &mut scratch) {
                 accumulate(p, doc, &*sp);
                 if let Some(hit) = doc.matches.pop() {
                     score = Some(p.score_document(corpus, hit)).filter(|s| s.is_finite());
@@ -1056,7 +1331,7 @@ impl Snapshot {
                 doc.prefix_dfs.clear();
             }
             qctx.release_memory(bytes);
-            Ok(pass.then_some((score, dist.map(f64::from))))
+            Ok(Some((score, dist.map(f64::from))))
         };
         let mut windowed = None;
         // `RRF` first keeps only a window of each leg ([`RrfWindows`]) and falls back to fusing
@@ -1076,7 +1351,7 @@ impl Snapshot {
             && let Some(mut fusion) =
                 RrfWindows::new(k, spec.rrf_k, spec.bm25_weight, spec.vec_weight)
         {
-            let first = self.visit(Some(&hints), None, qctx, |pos, mut sp| {
+            let first = self.visit(Some(&hints), None, seg_prefilter.as_ref(), qctx, |pos, mut sp| {
                 let id = (sp.trace_id, sp.span_id);
                 if let Some((score, dist)) = eval_row(pos, &mut sp)? {
                     fusion.observe(id, pos, score, dist, qctx)?;
@@ -1085,7 +1360,7 @@ impl Snapshot {
             })?;
             if fusion.needs_count() {
                 fusion.start_count(qctx)?;
-                self.visit(Some(&hints), None, qctx, |pos, mut sp| {
+                self.visit(Some(&hints), None, seg_prefilter.as_ref(), qctx, |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
                     if let Some((score, dist)) = eval_row(pos, &mut sp)? {
                         fusion.count(id, score, dist, qctx)?;
@@ -1112,12 +1387,17 @@ impl Snapshot {
             let mut lexical = BinaryHeap::new();
             let mut vectors_charged = 0usize;
             let mut lexical_charged = 0usize;
-            let mut restrict = if !nulls_first
-                && stmt.where_clause.is_none()
-                && policies.is_empty()
-                && stmt.order_by.len() == 1
-            {
-                self.indexed_candidates(metric, qvec, k, qctx)?
+            let mut restrict = if !nulls_first && stmt.order_by.len() == 1 {
+                self.indexed_candidates(
+                    metric,
+                    qvec,
+                    k,
+                    Some(&hints),
+                    seg_prefilter.as_ref(),
+                    tenant_eq.as_deref(),
+                    need_row,
+                    qctx,
+                )?
             } else {
                 None
             };
@@ -1125,7 +1405,12 @@ impl Snapshot {
                 qctx.exec_stats.note_vector_topk_ivf_use();
             }
             let scanned = loop {
-                let scanned = self.visit(Some(&hints), restrict.as_ref(), qctx, |pos, mut sp| {
+                let scanned = self.visit(
+                    Some(&hints),
+                    restrict.as_ref(),
+                    seg_prefilter.as_ref(),
+                    qctx,
+                    |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
                     if restrict
                         .as_ref()
