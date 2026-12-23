@@ -7072,8 +7072,54 @@ impl StatelessS3ServerEngine {
             return Ok(0);
         };
         let mut segments = manifest.segments;
-        let losers = self.superseded_rows(&segments)?;
+        let mut losers = self.superseded_rows(&segments)?;
+
+        // Identify winning live spans that carry an incomplete partial-update mask so we can
+        // evaluate predicates against their effective merged fields and avoid dropping the base
+        // revisions that surviving partial winners still depend on.
+        let mut partial_winner_keys: HashSet<SpanLwwKey> = HashSet::new();
+        for (i, seg) in segments.iter().enumerate() {
+            for (row, span) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                if !losers[i].contains(row as u32)
+                    && !span.is_lww_deleted()
+                    && span.has_incomplete_partial_mask()
+                {
+                    partial_winner_keys.insert(span.lww_key());
+                }
+            }
+        }
+        let mut merged_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if !partial_winner_keys.is_empty() {
+            let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                HashMap::with_capacity(partial_winner_keys.len());
+            let mut rank = 0u128;
+            for seg in &segments {
+                for span in self.read_spans(seg, None)? {
+                    let key = span.lww_key();
+                    if partial_winner_keys.contains(&key) {
+                        let ver = span.lww_version();
+                        let del = span.is_lww_deleted();
+                        match mergers.get_mut(&key) {
+                            Some(m) => {
+                                m.push(ver, del, rank, span);
+                            }
+                            None => {
+                                mergers.insert(key, SpanLwwMerger::new(ver, del, rank, span));
+                            }
+                        }
+                    }
+                    rank = rank.saturating_add(1);
+                }
+            }
+            for (k, m) in mergers {
+                let (_, _, _, merged) = m.finalize();
+                merged_partials.insert(k, merged);
+            }
+        }
+
         let mut selected = vec![RoaringBitmap32::new(); segments.len()];
+        let mut selected_keys: HashSet<SpanLwwKey> = HashSet::new();
+        let mut matched_loser_keys: HashSet<SpanLwwKey> = HashSet::new();
         let mut removed = 0;
         let mut matched = false;
         for (i, seg) in segments.iter().enumerate() {
@@ -7083,13 +7129,23 @@ impl StatelessS3ServerEngine {
                 if !include_hidden && (loser || tombstone) {
                     continue;
                 }
-                if matches(&mut span)? {
+                let key = span.lww_key();
+                let hit = if !loser && let Some(merged) = merged_partials.get(&key) {
+                    let mut effective = merged.clone();
+                    matches(&mut effective)?
+                } else {
+                    matches(&mut span)?
+                };
+                if hit {
                     matched = true;
                     // The first rewrite pass drops losers. Only remap actual
                     // winners by key or a matching loser could delete a survivor.
                     if !loser {
                         selected[i].insert(row as u32);
+                        selected_keys.insert(key);
                         removed += usize::from(!tombstone);
+                    } else {
+                        matched_loser_keys.insert(key);
                     }
                 }
             }
@@ -7098,6 +7154,68 @@ impl StatelessS3ServerEngine {
             return Ok(0);
         }
         before_commit()?;
+
+        // Surviving partial winners must keep their base revisions intact unless an
+        // `include_hidden` erasure explicitly matched a base revision of that key; in that case,
+        // materialize the complete merged winner first so retiring the base revision preserves
+        // all non-overridden fields.
+        let mut surviving_partial_keys: HashSet<SpanLwwKey> = partial_winner_keys
+            .difference(&selected_keys)
+            .cloned()
+            .collect();
+        let materialize_keys: HashSet<SpanLwwKey> = surviving_partial_keys
+            .intersection(&matched_loser_keys)
+            .cloned()
+            .collect();
+        if !materialize_keys.is_empty() {
+            let mut any_materialized = false;
+            for i in 0..segments.len() {
+                let mut spans = self.read_spans(&segments[i], None)?;
+                let mut keys_to_remap = HashSet::new();
+                let mut touched = false;
+                for (row, sp) in spans.iter_mut().enumerate() {
+                    if selected[i].contains(row as u32) {
+                        keys_to_remap.insert(sp.lww_key());
+                    }
+                    if !losers[i].contains(row as u32) {
+                        let k = sp.lww_key();
+                        if materialize_keys.contains(&k)
+                            && let Some(merged) = merged_partials.get(&k)
+                        {
+                            *sp = merged.clone();
+                            touched = true;
+                        }
+                    }
+                }
+                if !touched {
+                    continue;
+                }
+                any_materialized = true;
+                let replacement =
+                    self.commit_filtered_segments(std::slice::from_ref(&segments[i]), &spans)?;
+                segments[i] = replacement.ok_or_else(|| {
+                    DbError::Storage("missing stateless materialized partial winners".into())
+                })?;
+                if !keys_to_remap.is_empty() {
+                    selected[i] = RoaringBitmap32::new();
+                    for (row, sp) in self.read_spans(&segments[i], None)?.into_iter().enumerate() {
+                        if keys_to_remap.remove(&sp.lww_key()) {
+                            selected[i].insert(row as u32);
+                        }
+                    }
+                    if !keys_to_remap.is_empty() {
+                        return Err(DbError::Storage("lost stateless delete winners".into()));
+                    }
+                }
+            }
+            if any_materialized {
+                losers = self.superseded_rows(&segments)?;
+                for k in &materialize_keys {
+                    surviving_partial_keys.remove(k);
+                }
+            }
+        }
+
         // Inputs left with no rows are retired together, one commit per pass.
         let mut retired: Vec<StatelessSegmentMeta> = Vec::new();
         // Retire superseded versions before deleting any winners. Even a crash
@@ -7108,15 +7226,23 @@ impl StatelessS3ServerEngine {
             }
             let mut spans = self.read_spans(&segments[i], None)?;
             let mut keys = HashSet::new();
+            let mut dropped_any = false;
             let mut row = 0;
             spans.retain(|sp| {
                 if selected[i].contains(row) {
                     keys.insert(sp.lww_key());
                 }
-                let keep = !skip.contains(row);
+                let drop_row =
+                    skip.contains(row) && !surviving_partial_keys.contains(&sp.lww_key());
                 row += 1;
-                keep
+                if drop_row {
+                    dropped_any = true;
+                }
+                !drop_row
             });
+            if !dropped_any {
+                continue;
+            }
             if spans.is_empty() {
                 // Only superseded rows, so no selected winner needs remapping.
                 retired.push(segments[i].clone());

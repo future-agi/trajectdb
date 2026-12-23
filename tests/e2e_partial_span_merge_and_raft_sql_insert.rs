@@ -928,3 +928,118 @@ fn lww_tombstone_watermark_blocks_pre_delete_field_resurrection_on_partial_updat
     assert_eq!(root_sp.status, SpanStatus::Ok);
     assert_eq!(root_sp.output_text, "post_resurrect");
 }
+
+#[test]
+fn stateless_s3_delete_unrelated_span_preserves_partial_update_base_revision() {
+    let dir = TempDirGuard::new("stateless_delete_preserves_partial_base");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let s3_cfg = |name: &str| {
+        StatelessS3Config::new("delete-partial-base", dir.path().join(name))
+            .with_durability(trajectdb::storage::stateless_ingest::StatelessDurability::Sync)
+            .with_manifest_poll_ttl_ms(0)
+    };
+
+    let tid_keep = "11111111111111111111111111111111";
+    let sid_keep = "2222222222222222";
+    let tid_ctrl = "33333333333333333333333333333333";
+    let sid_ctrl = "4444444444444444";
+    let tid_del = "55555555555555555555555555555555";
+    let sid_del = "6666666666666666";
+
+    let db = TrajectDb::open_stateless_s3(Arc::clone(&store), s3_cfg("writer"), None).unwrap();
+
+    // Positive control: a partial span that is compacted before the DELETE.
+    let ctrl_v1 = parse_span(&format!(
+        r#"{{"trace_id":"{tid_ctrl}","span_id":"{sid_ctrl}","name":"compacted_llm","model":"gpt-5","start_ns":1700000001000000000,"end_ns":1700000002000000000,"_version":1}}"#
+    ));
+    let ctrl_v2 = parse_span(&format!(
+        r#"{{"trace_id":"{tid_ctrl}","span_id":"{sid_ctrl}","status":"OK","output_text":"ctrl_out","_version":2}}"#
+    ));
+    db.ingest_spans_lww(vec![ctrl_v1]).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans_lww(vec![ctrl_v2]).unwrap();
+    db.flush().unwrap();
+    db.stateless_s3().unwrap().compact_and_gc().unwrap();
+
+    // Uncompacted partial span across two separate segments, plus an unrelated span to delete.
+    let v1 = parse_span(&format!(
+        r#"{{"trace_id":"{tid_keep}","span_id":"{sid_keep}","name":"windowed_llm","model":"gpt-5","start_ns":1700000001000000000,"end_ns":1700000002000000000,"_version":1}}"#
+    ));
+    let v2 = parse_span(&format!(
+        r#"{{"trace_id":"{tid_keep}","span_id":"{sid_keep}","status":"OK","output_text":"merged_out","_version":2}}"#
+    ));
+    let unrelated = parse_span(&format!(
+        r#"{{"trace_id":"{tid_del}","span_id":"{sid_del}","name":"delete_me","model":"gpt-4o","start_ns":1700000003000000000,"end_ns":1700000004000000000,"_version":1}}"#
+    ));
+    db.ingest_spans_lww(vec![v1]).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans_lww(vec![v2]).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans_lww(vec![unrelated]).unwrap();
+    db.flush().unwrap();
+
+    // Before DELETE: both the compacted control and the uncompacted partial span read v1 fields.
+    let before = db
+        .query(&format!(
+            "SELECT name, model, start_ns, output_text FROM spans WHERE trace_id = '{tid_keep}'"
+        ))
+        .unwrap();
+    assert_eq!(before.rows.len(), 1);
+    assert_eq!(before.rows[0][0].as_str(), Some("windowed_llm"));
+    assert_eq!(before.rows[0][1].as_str(), Some("gpt-5"));
+    assert_eq!(before.rows[0][2].as_i64(), Some(1_700_000_001_000_000_000));
+    assert_eq!(before.rows[0][3].as_str(), Some("merged_out"));
+
+    // Delete ONLY the unrelated trace.
+    db.query(&format!("DELETE FROM spans WHERE trace_id = '{tid_del}'"))
+        .unwrap();
+
+    // Control trace still holds its fields.
+    let ctrl_after = db
+        .query(&format!(
+            "SELECT name, model, start_ns, output_text FROM spans WHERE trace_id = '{tid_ctrl}'"
+        ))
+        .unwrap();
+    assert_eq!(ctrl_after.rows.len(), 1);
+    assert_eq!(ctrl_after.rows[0][0].as_str(), Some("compacted_llm"));
+    assert_eq!(ctrl_after.rows[0][1].as_str(), Some("gpt-5"));
+    assert_eq!(ctrl_after.rows[0][2].as_i64(), Some(1_700_000_001_000_000_000));
+
+    // Uncompacted partial trace MUST keep its v1 base fields and v2 updates.
+    let after = db
+        .query(&format!(
+            "SELECT name, model, start_ns, output_text FROM spans WHERE trace_id = '{tid_keep}'"
+        ))
+        .unwrap();
+    assert_eq!(after.rows.len(), 1);
+    assert_eq!(
+        after.rows[0][0].as_str(),
+        Some("windowed_llm"),
+        "unrelated DELETE must not drop v1 base revision name"
+    );
+    assert_eq!(
+        after.rows[0][1].as_str(),
+        Some("gpt-5"),
+        "unrelated DELETE must not drop v1 base revision model"
+    );
+    assert_eq!(
+        after.rows[0][2].as_i64(),
+        Some(1_700_000_001_000_000_000),
+        "unrelated DELETE must not lose v1 start_ns"
+    );
+    assert_eq!(after.rows[0][3].as_str(), Some("merged_out"));
+
+    // Deleting by an inherited v1 field removes both v2 and v1 so v1 never reappears.
+    db.query("DELETE FROM spans WHERE name = 'windowed_llm'")
+        .unwrap();
+    let after_self_del = db
+        .query(&format!(
+            "SELECT span_id FROM spans WHERE trace_id = '{tid_keep}'"
+        ))
+        .unwrap();
+    assert_eq!(
+        after_self_del.rows.len(),
+        0,
+        "deleting a partial span by an inherited field must remove both revisions"
+    );
+}
