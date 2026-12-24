@@ -587,10 +587,11 @@ fn e2e_level_2_cluster_upgrades_to_level_3_with_dml_filter_parity_and_rollback_r
         db.flush().expect("flush seeded spans");
     }
 
-    commit_ddl(
+    let ddl_idx = commit_ddl(
         &nodes,
         "CREATE TABLE l3_probe (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id",
     );
+    wait_all_applied(&nodes, ddl_idx, Duration::from_secs(10));
 
     // 2. Rolling upgrade nodes 1 & 2 to APPLY_LEVEL_MAX (3) while node 3 remains on level 2.
     for idx in [0usize, 1usize] {
@@ -608,7 +609,7 @@ fn e2e_level_2_cluster_upgrades_to_level_3_with_dml_filter_parity_and_rollback_r
     let _ = wait_for_leader(&nodes, Duration::from_secs(6));
     let l2_probe_idx = commit_ddl(
         &nodes,
-        r#"INSERT INTO l3_probe SELECT 1, count() FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')"#,
+        r#"INSERT INTO l3_probe VALUES (1, (SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')))"#,
     );
     wait_all_applied(&nodes, l2_probe_idx, Duration::from_secs(10));
     std::thread::sleep(Duration::from_millis(350));
@@ -648,7 +649,7 @@ fn e2e_level_2_cluster_upgrades_to_level_3_with_dml_filter_parity_and_rollback_r
     wait_all_apply_level(&nodes, APPLY_LEVEL_MAX, Duration::from_secs(10));
     let l3_probe_idx = commit_ddl(
         &nodes,
-        r#"INSERT INTO l3_probe SELECT 2, count() FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')"#,
+        r#"INSERT INTO l3_probe VALUES (2, (SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')))"#,
     );
     wait_all_applied(&nodes, l3_probe_idx, Duration::from_secs(10));
 
