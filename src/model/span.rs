@@ -631,19 +631,10 @@ impl SpanLwwMerger {
             if new_needs_backfill {
                 self.older.push(prev);
             } else {
-                let winner = &self.best.4;
-                superseded_refs.extend(
-                    crate::storage::merkle_dag::span_reclaim_owned_refs_with_fallback(
-                        &prev.4,
-                        Some(winner),
-                    ),
-                );
+                superseded_refs.extend(crate::storage::merkle_dag::span_reclaim_owned_refs(&prev.4));
                 for (_, _, _, _, old_sp) in self.older.drain(..) {
                     superseded_refs.extend(
-                        crate::storage::merkle_dag::span_reclaim_owned_refs_with_fallback(
-                            &old_sp,
-                            Some(winner),
-                        ),
+                        crate::storage::merkle_dag::span_reclaim_owned_refs(&old_sp),
                     );
                 }
             }
@@ -652,12 +643,7 @@ impl SpanLwwMerger {
             if !self.best.1 && self.best.4.has_incomplete_partial_mask() {
                 self.older.push((ver, deleted, rank, seq, span));
             } else {
-                superseded_refs.extend(
-                    crate::storage::merkle_dag::span_reclaim_owned_refs_with_fallback(
-                        &span,
-                        Some(&self.best.4),
-                    ),
-                );
+                superseded_refs.extend(crate::storage::merkle_dag::span_reclaim_owned_refs(&span));
             }
             false
         }
@@ -702,16 +688,10 @@ impl SpanLwwMerger {
         let had_older = !self.older.is_empty();
         let res = self.finalize();
         if res.1 {
-            extra_refs.extend(crate::storage::merkle_dag::attribute_ownerless_reclaim_refs(
-                all_input_refs,
-                &res.3,
-            ));
+            extra_refs.extend(all_input_refs);
         } else if had_older && !all_input_refs.is_empty() {
             let kept = crate::storage::merkle_dag::span_merkle_refs(&res.3);
-            for r in crate::storage::merkle_dag::attribute_ownerless_reclaim_refs(
-                all_input_refs,
-                &res.3,
-            ) {
+            for r in all_input_refs {
                 if !kept.contains(&r.hash) {
                     extra_refs.push(r);
                 }

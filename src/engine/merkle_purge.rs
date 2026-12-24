@@ -2,8 +2,7 @@
 //! roots before dropping rows; re-mark from current rows under the vacuum gate.
 use super::*;
 use crate::storage::merkle_dag::{
-    span_reclaim_owned_refs, span_reclaim_owned_refs_with_fallback, MerkleRoots, ReclaimOwnedRef,
-    ReclaimRefKind,
+    span_reclaim_owned_refs, MerkleRoots, ReclaimOwnedRef,
 };
 
 // Reserve one bit of the existing per-batch writer counter for the short
@@ -386,12 +385,6 @@ fn mark_eval_roots_from_snapshot(
 struct WalPurgeFloorState {
     purged_users: HashMap<String, u64>,
     purged_traces: HashMap<TraceId, u64>,
-    userless_spans: HashSet<(TraceId, SpanId)>,
-    userless_span_attrs: HashMap<(TraceId, SpanId), Vec<(String, u64)>>,
-    userless_traces: HashSet<TraceId>,
-    trace_users: HashMap<TraceId, HashMap<String, u64>>,
-    purged_userless_spans: HashMap<(TraceId, SpanId), u64>,
-    purged_userless_traces: HashMap<TraceId, u64>,
 }
 
 impl WalPurgeFloorState {
@@ -417,93 +410,10 @@ impl WalPurgeFloorState {
                         }
                     }
                 }
-                WalRecordType::Span => {
-                    if let Ok(sp) = Span::decode_bin(&entry.payload) {
-                        let mut users: Vec<String> = Vec::new();
-                        if !sp.user_id.is_empty() {
-                            users.push(sp.user_id.clone());
-                        }
-                        if let crate::model::span::SpanIdentity::Integer(id) =
-                            crate::storage::columnar_seg::purge_identity(&sp)
-                        {
-                            let dec = id.to_string();
-                            if !users.contains(&dec) {
-                                users.push(dec);
-                            }
-                        }
-                        if users.is_empty() {
-                            self.userless_spans.insert((sp.trace_id, sp.span_id));
-                            if !sp.trace_id.is_zero() {
-                                self.userless_traces.insert(sp.trace_id);
-                            }
-                        } else {
-                            if self.userless_spans.contains(&(sp.trace_id, sp.span_id)) {
-                                let list = self
-                                    .userless_span_attrs
-                                    .entry((sp.trace_id, sp.span_id))
-                                    .or_default();
-                                for u in &users {
-                                    list.push((u.clone(), entry.lsn));
-                                }
-                            }
-                            if !sp.trace_id.is_zero() {
-                                let by_user = self.trace_users.entry(sp.trace_id).or_default();
-                                for u in users {
-                                    by_user
-                                        .entry(u)
-                                        .and_modify(|v| *v = (*v).max(entry.lsn))
-                                        .or_insert(entry.lsn);
-                                }
-                            }
-                        }
-                    }
-                }
                 _ => {}
             }
         }
         Ok(())
-    }
-
-    fn finalize(&mut self) {
-        if self.purged_users.is_empty() {
-            return;
-        }
-        for (&key, attrs) in &self.userless_span_attrs {
-            let mut max_purge = 0u64;
-            for (u, attr_lsn) in attrs {
-                if let Some(&p_lsn) = self.purged_users.get(u)
-                    && p_lsn > *attr_lsn
-                {
-                    max_purge = max_purge.max(p_lsn);
-                }
-            }
-            if max_purge > 0 {
-                self.purged_userless_spans.insert(key, max_purge);
-            }
-        }
-        for &tid in &self.userless_traces {
-            let Some(users) = self.trace_users.get(&tid) else {
-                continue;
-            };
-            if users.is_empty() {
-                continue;
-            }
-            let mut all_purged = true;
-            let mut min_purge = u64::MAX;
-            for (u, &last_u_lsn) in users {
-                if let Some(&p_lsn) = self.purged_users.get(u)
-                    && p_lsn > last_u_lsn
-                {
-                    min_purge = min_purge.min(p_lsn);
-                } else {
-                    all_purged = false;
-                    break;
-                }
-            }
-            if all_purged && min_purge < u64::MAX {
-                self.purged_userless_traces.insert(tid, min_purge);
-            }
-        }
     }
 
     fn span_covered(&self, sp: &Span, lsn: u64) -> bool {
@@ -517,22 +427,6 @@ impl WalPurgeFloorState {
         {
             let user = id.to_string();
             if self.purged_users.get(&user).is_some_and(|&v| v > lsn) {
-                return true;
-            }
-        }
-        if sp.user_id.is_empty() {
-            if self
-                .purged_userless_spans
-                .get(&(sp.trace_id, sp.span_id))
-                .is_some_and(|&v| v > lsn)
-            {
-                return true;
-            }
-            if self
-                .purged_userless_traces
-                .get(&sp.trace_id)
-                .is_some_and(|&v| v > lsn)
-            {
                 return true;
             }
         }
@@ -550,21 +444,8 @@ fn record_retained_owner_matches(
         return;
     }
     for r in span_reclaim_owned_refs(sp) {
-        if !owner_hashes.contains(&r.hash) {
-            continue;
-        }
-        if r.user_digest != [0u8; 32] {
-            if owner_refs.contains(&r) {
-                matched.insert(r);
-            }
-        } else {
-            // An ownerless historical WAL/backup span can correspond to an owner entry that was
-            // later attributed to a user when overwritten; match by `(trace_id, kind, hash)`.
-            for &cand in owner_refs {
-                if cand.trace_id == r.trace_id && cand.kind == r.kind && cand.hash == r.hash {
-                    matched.insert(cand);
-                }
-            }
+        if r.user_digest != [0u8; 32] && owner_refs.contains(&r) {
+            matched.insert(r);
         }
     }
 }
@@ -869,92 +750,6 @@ impl DbInner {
                 return Ok(Some(user));
             }
         }
-        // Pre-user span (`user_id == ""`) whose payload was erased because a later revision of the
-        // same `(trace_id, span_id)` (or exclusive trace) was attributed to a purged user: resolve
-        // the purged user lazily from the WAL window so replication emits a redacted stub cleanly.
-        if sp.user_id.is_empty() && !p.users.is_empty() {
-            let max_user_purge = p.users.values().copied().max().unwrap_or(0);
-            if max_user_purge > lsn {
-                if !p.userless_indexed {
-                    let mut cursor = p.start;
-                    while cursor < max_user_purge {
-                        let entries = self.wal.read_entries_since(cursor, 5000)?;
-                        let Some(last) = entries.last() else {
-                            break;
-                        };
-                        if last.lsn <= cursor {
-                            break;
-                        }
-                        let next_cursor = last.lsn;
-                        for entry in entries {
-                            if entry.lsn > max_user_purge {
-                                break;
-                            }
-                            if entry.record_type == WalRecordType::Span
-                                && let Ok(later) = Span::decode_bin(&entry.payload)
-                            {
-                                let mut users: Vec<String> = Vec::new();
-                                if !later.user_id.is_empty() {
-                                    users.push(later.user_id.clone());
-                                }
-                                if let crate::model::span::SpanIdentity::Integer(id) =
-                                    crate::storage::columnar_seg::purge_identity(&later)
-                                {
-                                    let dec = id.to_string();
-                                    if !users.contains(&dec) {
-                                        users.push(dec);
-                                    }
-                                }
-                                if !users.is_empty() {
-                                    let span_list = p
-                                        .span_users
-                                        .entry((later.trace_id, later.span_id))
-                                        .or_default();
-                                    let trace_map =
-                                        p.trace_users.entry(later.trace_id).or_default();
-                                    for u in users {
-                                        span_list.push((u.clone(), entry.lsn));
-                                        trace_map
-                                            .entry(u)
-                                            .and_modify(|v| *v = (*v).max(entry.lsn))
-                                            .or_insert(entry.lsn);
-                                    }
-                                }
-                            }
-                        }
-                        cursor = next_cursor;
-                    }
-                    p.userless_indexed = true;
-                }
-                if let Some(attrs) = p.span_users.get(&(sp.trace_id, sp.span_id)) {
-                    for (u, attr_lsn) in attrs {
-                        if *attr_lsn > lsn && p.users.get(u).is_some_and(|&v| v > *attr_lsn) {
-                            return Ok(Some(u.clone()));
-                        }
-                    }
-                }
-                if !sp.trace_id.is_zero()
-                    && let Some(tusers) = p.trace_users.get(&sp.trace_id)
-                    && !tusers.is_empty()
-                {
-                    let mut chosen: Option<String> = None;
-                    let mut all_purged = true;
-                    for (u, &last_u_lsn) in tusers {
-                        if p.users.get(u).is_some_and(|&v| v > last_u_lsn && v > lsn) {
-                            if chosen.is_none() {
-                                chosen = Some(u.clone());
-                            }
-                        } else {
-                            all_purged = false;
-                            break;
-                        }
-                    }
-                    if all_purged && let Some(u) = chosen {
-                        return Ok(Some(u));
-                    }
-                }
-            }
-        }
         Ok(None)
     }
 }
@@ -969,14 +764,12 @@ pub(super) struct WalPurges {
     through: u64,
     users: HashMap<String, u64>,
     traces: HashMap<TraceId, u64>,
-    userless_indexed: bool,
-    span_users: HashMap<(TraceId, SpanId), Vec<(String, u64)>>,
-    trace_users: HashMap<TraceId, HashMap<String, u64>>,
 }
 
 #[derive(Default)]
 struct PayloadPurge {
     roots: MerkleRoots,
+    superseded_roots: MerkleRoots,
     traces: HashSet<TraceId>,
     deleted_heads: HashMap<TraceId, HashSet<Hash256>>,
     shared_heads: HashMap<TraceId, HashSet<Hash256>>,
@@ -1100,86 +893,49 @@ impl MerklePurgeTarget<'_> {
                 None
             }
         };
-        let mut userless_deleted: Vec<Span> = Vec::new();
-        let mut skipped_deleted_segs: Vec<&Arc<ColumnarSegment>> = Vec::new();
-        {
-            let mut visit = |sp: &Span, deleted_only: bool| -> Result<()> {
-                if user.is_some_and(|target| target.matches(sp))
-                    || matches!(self, Self::Trace(tid) if tid == sp.trace_id)
-                {
-                    if !deleted_only {
-                        purge.traces.insert(sp.trace_id);
-                        purge.spans.insert((sp.trace_id, sp.span_id));
-                    }
+        let mut visit = |sp: &Span, deleted_only: bool| -> Result<()> {
+            if user.is_some_and(|target| target.matches(sp))
+                || matches!(self, Self::Trace(tid) if tid == sp.trace_id)
+            {
+                if deleted_only {
+                    mark_span(&mut purge.superseded_roots, sp)?;
+                } else {
+                    purge.traces.insert(sp.trace_id);
+                    purge.spans.insert((sp.trace_id, sp.span_id));
                     mark_span(&mut purge.roots, sp)?;
-                } else if user.is_some()
-                    && sp.user_id.is_empty()
-                    && !matches!(
-                        crate::storage::columnar_seg::purge_identity(sp),
-                        crate::model::span::SpanIdentity::Integer(_)
-                    )
-                {
-                    userless_deleted.push(sp.clone());
                 }
-                Ok(())
-            };
-            for sp in memtable {
-                visit(sp, false)?;
             }
-            for seg in &columnar.segments {
-                let has_deleted = seg.live_row_count() < u64::from(seg.zonemap.row_count);
-                match self {
-                    Self::Trace(id) => {
-                        for sp in seg.read_trace_spans(&id)? {
-                            visit(&sp, false)?;
-                        }
-                        if include_deleted_roots && has_deleted && seg.zonemap.may_match_trace(&id)
-                        {
-                            for (sp, is_deleted) in seg.read_all_spans_with_deleted_status()? {
-                                if is_deleted {
-                                    visit(&sp, true)?;
-                                }
+            Ok(())
+        };
+        for sp in memtable {
+            visit(sp, false)?;
+        }
+        for seg in &columnar.segments {
+            let has_deleted = seg.live_row_count() < u64::from(seg.zonemap.row_count);
+            match self {
+                Self::Trace(id) => {
+                    for sp in seg.read_trace_spans(&id)? {
+                        visit(&sp, false)?;
+                    }
+                    if include_deleted_roots && has_deleted && seg.zonemap.may_match_trace(&id) {
+                        for (sp, is_deleted) in seg.read_all_spans_with_deleted_status()? {
+                            if is_deleted {
+                                visit(&sp, true)?;
                             }
                         }
                     }
-                    Self::User(_) if user.is_some_and(|target| !target.may_match(seg)) => {
-                        if include_deleted_roots && (has_deleted || seg.zonemap.row_count > 0) {
-                            skipped_deleted_segs.push(seg);
-                        }
-                    }
-                    Self::User(_) if include_deleted_roots && has_deleted => {
-                        // Single decompression pass for both live rows and soft-deleted LWW revisions.
-                        for (sp, is_deleted) in seg.read_all_spans_with_deleted_status()? {
-                            visit(&sp, is_deleted)?;
-                        }
-                    }
-                    Self::User(_) => {
-                        for sp in seg.read_all_spans()? {
-                            visit(&sp, false)?;
-                        }
+                }
+                Self::User(_) if user.is_some_and(|target| !target.may_match(seg)) => {}
+                Self::User(_) if include_deleted_roots && has_deleted => {
+                    // Single decompression pass for both live rows and soft-deleted LWW revisions.
+                    for (sp, is_deleted) in seg.read_all_spans_with_deleted_status()? {
+                        visit(&sp, is_deleted)?;
                     }
                 }
-            }
-        }
-        if !purge.spans.is_empty() {
-            for seg in skipped_deleted_segs {
-                if purge.traces.iter().any(|t| seg.zonemap.may_match_trace(t)) {
-                    for (sp, _) in seg.read_all_spans_with_deleted_status()? {
-                        if sp.user_id.is_empty()
-                            && !matches!(
-                                crate::storage::columnar_seg::purge_identity(&sp),
-                                crate::model::span::SpanIdentity::Integer(_)
-                            )
-                            && purge.spans.contains(&(sp.trace_id, sp.span_id))
-                        {
-                            mark_span(&mut purge.roots, &sp)?;
-                        }
+                Self::User(_) => {
+                    for sp in seg.read_all_spans()? {
+                        visit(&sp, false)?;
                     }
-                }
-            }
-            for sp in &userless_deleted {
-                if purge.spans.contains(&(sp.trace_id, sp.span_id)) {
-                    mark_span(&mut purge.roots, sp)?;
                 }
             }
         }
@@ -1254,9 +1010,7 @@ impl MerklePurgeTarget<'_> {
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
-        let include_deleted_roots = merkle.reclaim_pending()
-            || merkle.has_reclaim_owners()
-            || !merkle.reclaim_owners_migrated();
+        let include_deleted_roots = merkle.reclaim_pending() || merkle.has_reclaim_owners();
         let mut purge = match spans {
             Some((columnar, memtable)) => self.capture(columnar, memtable, include_deleted_roots)?,
             None => PayloadPurge::default(),
@@ -1273,38 +1027,21 @@ impl MerklePurgeTarget<'_> {
             spans,
             extra_links.and_then(|e| e.exclusive_traces),
         );
-        let (matched_reclaim_owners, other_reclaim_roots) =
+        let matched_reclaim_owners =
             if matches!(key_filter, PurgeKeyFilter::All) && (recovery.is_none() || spans.is_some())
             {
                 let (ud, tid) = match self {
                     Self::User(uid) => (Some(MerkleDagStore::reclaim_user_digest(uid)), None),
                     Self::Trace(id) => (None, Some(id)),
                 };
-                let ownerless_matched = if let Some(user_digest) = ud
-                    && merkle.has_ownerless_reclaim_for_traces(&purge.traces)
-                {
-                    let mut matched_tids = HashSet::new();
-                    let candidate_traces = purge.traces.clone();
-                    for &cand_tid in &candidate_traces {
-                        if !merkle.reclaim_owners_has_other_user_for_trace(cand_tid, user_digest)
-                            && exclusive_traces.contains(&cand_tid, &candidate_traces)?
-                        {
-                            matched_tids.insert(cand_tid);
-                        }
-                    }
-                    (!matched_tids.is_empty()).then_some(matched_tids)
-                } else {
-                    None
-                };
                 merkle.promote_reclaim_owners_into(
                     ud,
                     tid,
-                    ownerless_matched.as_ref(),
                     recovery.map(|r| r.cursor),
-                    &mut purge.roots,
+                    &mut purge.superseded_roots,
                 )
             } else {
-                (Vec::new(), MerkleRoots::default())
+                Vec::new()
             };
         let assets = lsm.media_assets_for_purge()?;
         let all_tracks = lsm.all_media_tracks()?;
@@ -1486,7 +1223,9 @@ impl MerklePurgeTarget<'_> {
         }
         merkle.queue_purge_with_protected(
             purge.roots,
-            other_reclaim_roots,
+            purge.superseded_roots,
+            &matched_reclaim_owners,
+            MerkleRoots::default(),
             &purge.traces,
             purge.deleted_heads,
             purge.shared_heads,
@@ -1994,424 +1733,6 @@ impl TrajectDb {
         db.merkle.commit_legacy_upload_migration(plan)
     }
 
-    fn legacy_owners_backfill_fingerprint(
-        data_dir: &Path,
-        has_pending_cold: bool,
-        has_pending_remote: bool,
-    ) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut h = DefaultHasher::new();
-        Self::legacy_migration_inputs_fingerprint(data_dir, has_pending_cold, has_pending_remote)
-            .hash(&mut h);
-        for sub in ["wal", "wal_archive", "segments"] {
-            let dir = data_dir.join(sub);
-            let mut entries = Vec::new();
-            if let Ok(rd) = fs::read_dir(&dir) {
-                for entry in rd.flatten() {
-                    let name = entry.file_name();
-                    let meta = entry.metadata().ok();
-                    let len = meta.as_ref().map_or(0, |m| m.len());
-                    let mtime = meta
-                        .as_ref()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    entries.push((name, len, mtime));
-                }
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            entries.hash(&mut h);
-        }
-        let mut root_refs = Vec::new();
-        if let Ok(rd) = fs::read_dir(data_dir) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                let is_tape_meta = path.extension().and_then(|e| e.to_str()) == Some("refs")
-                    || path.file_name().and_then(|n| n.to_str()) == Some("tier_manifest.json");
-                if !is_tape_meta {
-                    continue;
-                }
-                let meta = entry.metadata().ok();
-                let len = meta.as_ref().map_or(0, |m| m.len());
-                let mtime = meta
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos());
-                root_refs.push((entry.file_name(), len, mtime));
-            }
-        }
-        root_refs.sort_by(|a, b| a.0.cmp(&b.0));
-        root_refs.hash(&mut h);
-        let v = h.finish();
-        if v == 0 { 1 } else { v }
-    }
-
-    /// One-time, 100% off-lock, damage-tolerant backfill of `lww_reclaim.owners` for stores
-    /// upgraded from pre-owner-list releases or restored from backups.
-    ///
-    /// - Fast path for new or already-migrated stores: single read-lock boolean check (zero I/O).
-    /// - Skips unreadable archived WAL segments, segments, or backups so one damaged file never
-    ///   blocks `DELETE USER`, `PURGE TRACE`, or `VACUUM`, and backs off until inputs change.
-    pub(super) fn backfill_legacy_reclaim_owners_if_needed(&self) -> Result<()> {
-        if self.read_only {
-            return Ok(());
-        }
-        let (migrated, has_pending_cold, has_pending_remote) = {
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            (
-                db.merkle.reclaim_owners_migrated(),
-                db.columnar.has_pending_cold(),
-                db.eval_lsm.has_pending_remote_ssts(),
-            )
-        };
-        if migrated {
-            self.legacy_owners_backfill_failed_fp
-                .store(0, Ordering::Release);
-            return Ok(());
-        }
-        if has_pending_cold || has_pending_remote {
-            return Ok(());
-        }
-        let fp = Self::legacy_owners_backfill_fingerprint(
-            &self.storage_root,
-            has_pending_cold,
-            has_pending_remote,
-        );
-        if self.legacy_owners_backfill_failed_fp.load(Ordering::Acquire) == fp {
-            return Ok(());
-        }
-        let _guard = self
-            .reclaim_owners_backfill_lock
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let all_clean = self.backfill_legacy_reclaim_owners_offlock()?;
-        if all_clean {
-            self.legacy_owners_backfill_failed_fp
-                .store(0, Ordering::Release);
-        } else {
-            self.legacy_owners_backfill_failed_fp
-                .store(fp, Ordering::Release);
-        }
-        Ok(())
-    }
-
-    fn backfill_legacy_reclaim_owners_offlock(&self) -> Result<bool> {
-        // Phase 1: capture immutable snapshot handles under a brief write lock (zero scans).
-        let snapshot = {
-            let mut db = self
-                .inner
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            #[cfg(test)]
-            let _lock_guard = reclaim_lock_audit::LockHoldGuard::enter();
-            if db.merkle.reclaim_owners_migrated()
-                || db.merkle.record_reclaim_owners_migrated_if_empty()?
-            {
-                return Ok(true);
-            }
-            if db.columnar.has_pending_cold() || db.eval_lsm.has_pending_remote_ssts() {
-                return Ok(false);
-            }
-            let mut tape_roots = MerkleRoots::default();
-            if !db.mark_tapes(&mut tape_roots)? {
-                // An offloaded legacy tape segment without inventory cannot be distinguished
-                // from a superseded span; defer backfill until the tape is restored.
-                return Ok(false);
-            }
-            db.wal.sync()?;
-            let data_dir = db.config.data_dir.clone();
-            let key_ring = db.config.resolved_key_ring();
-            let memtable_spans = db.snapshot_all_memtable();
-            let segments = db.columnar.snapshot_segments();
-            let wal_snapshot = crate::storage::wal::snapshot_wal_segments(&data_dir)?;
-            let acl_hashes = self.media_acl.all_registered_hashes()?;
-            let merkle_handle = db.merkle.read_handle();
-            let wal_last_lsn = db.wal.last_lsn();
-            (
-                data_dir,
-                key_ring,
-                memtable_spans,
-                segments,
-                wal_snapshot,
-                tape_roots,
-                acl_hashes,
-                merkle_handle,
-                wal_last_lsn,
-            )
-        };
-        let (
-            data_dir,
-            key_ring,
-            memtable_spans,
-            segments,
-            wal_snapshot,
-            tape_roots,
-            acl_hashes,
-            merkle_handle,
-            wal_last_lsn,
-        ) = snapshot;
-
-        // Phase 2: 100% off-lock, damage-tolerant owner discovery across soft-deleted segment rows,
-        // retained WAL/wal_archive, pitr_base, and backups.
-        record_reclaim_scan();
-        let mut all_clean = true;
-        let mut live_by_key: HashMap<SpanLwwKey, (u64, HashSet<Hash256>, Span)> = HashMap::new();
-        let tape_live_hashes: HashSet<Hash256> = if tape_roots.is_empty() {
-            HashSet::new()
-        } else {
-            tape_roots.expand_best_effort(&merkle_handle)
-        };
-        let mut all_live_hashes: HashSet<Hash256> = tape_live_hashes.clone();
-        all_live_hashes.extend(acl_hashes);
-        let mut record_live = |sp: &Span| {
-            if span_is_deleted(sp) {
-                return;
-            }
-            let hashes: HashSet<Hash256> = span_references(sp).collect();
-            all_live_hashes.extend(hashes.iter().copied());
-            let ver = span_lww_version(sp);
-            let key = sp.lww_key();
-            match live_by_key.entry(key) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert((ver, hashes, sp.clone()));
-                }
-                std::collections::hash_map::Entry::Occupied(mut occ) => {
-                    if ver >= occ.get().0 {
-                        occ.insert((ver, hashes, sp.clone()));
-                    }
-                }
-            }
-        };
-        for sp in &memtable_spans {
-            record_live(sp);
-        }
-        let mut deleted_seg_spans: Vec<(Span, u64)> = Vec::new();
-        for seg in &segments {
-            let has_deleted = seg.live_row_count() < u64::from(seg.zonemap.row_count);
-            if has_deleted {
-                match seg.read_all_spans_with_deleted_status() {
-                    Ok(rows) => {
-                        let seg_lsn = seg.zonemap.max_lsn.min(wal_last_lsn);
-                        for (sp, is_del) in rows {
-                            if is_del {
-                                deleted_seg_spans.push((sp, seg_lsn));
-                            } else {
-                                record_live(&sp);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[trajectdb] skipping unreadable segment {} during legacy owner backfill: {e}",
-                            seg.zonemap.segment_id
-                        );
-                        all_clean = false;
-                    }
-                }
-            } else {
-                match seg.read_all_spans() {
-                    Ok(rows) => {
-                        for sp in rows {
-                            record_live(&sp);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[trajectdb] skipping unreadable segment {} during legacy owner backfill: {e}",
-                            seg.zonemap.segment_id
-                        );
-                        all_clean = false;
-                    }
-                }
-            }
-        }
-
-        let mut discovered: HashMap<ReclaimOwnedRef, u64> = HashMap::new();
-        let mut hash_exists_cache: HashMap<(ReclaimRefKind, Hash256), bool> = HashMap::new();
-        let mut record_if_superseded = |sp: &Span, lsn: u64| {
-            let key = sp.lww_key();
-            let live_entry = live_by_key.get(&key);
-            let fallback_owner = live_entry.map(|(_, _, live_sp)| live_sp);
-            for r in span_reclaim_owned_refs_with_fallback(sp, fallback_owner) {
-                if r.hash == Hash256::ZERO {
-                    continue;
-                }
-                if live_entry.is_some_and(|(_, live_hashes, _)| live_hashes.contains(&r.hash)) {
-                    continue;
-                }
-                if live_entry.is_none() && tape_live_hashes.contains(&r.hash) {
-                    continue;
-                }
-                let exists = *hash_exists_cache.entry((r.kind, r.hash)).or_insert_with(|| {
-                    match r.kind {
-                        ReclaimRefKind::Head => match merkle_handle.resolve_dag_node(r.hash) {
-                            Ok(opt) => opt.is_some(),
-                            Err(_) => true,
-                        },
-                        ReclaimRefKind::Chunk | ReclaimRefKind::Manifest => {
-                            merkle_handle.contains_chunk_fast(&r.hash).unwrap_or(true)
-                        }
-                    }
-                });
-                if !exists {
-                    continue;
-                }
-                discovered
-                    .entry(r)
-                    .and_modify(|v| *v = (*v).max(lsn))
-                    .or_insert(lsn);
-            }
-        };
-
-        for (sp, seg_lsn) in &deleted_seg_spans {
-            record_if_superseded(sp, *seg_lsn);
-        }
-
-        let mut floors = WalPurgeFloorState::default();
-        let pass1_clean = crate::storage::wal::visit_wal_segment_snapshot_best_effort(
-            &data_dir,
-            &wal_snapshot,
-            key_ring.as_ref(),
-            |entries| floors.observe_entries(&entries),
-        )?;
-        all_clean &= pass1_clean;
-        floors.finalize();
-        let pass2_clean = crate::storage::wal::visit_wal_segment_snapshot_best_effort(
-            &data_dir,
-            &wal_snapshot,
-            key_ring.as_ref(),
-            |entries| {
-                for entry in entries {
-                    if entry.record_type == WalRecordType::Span
-                        && let Ok(sp) = Span::decode_bin(&entry.payload)
-                        && !floors.span_covered(&sp, entry.lsn)
-                    {
-                        record_if_superseded(&sp, entry.lsn);
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        all_clean &= pass2_clean;
-
-        let mut scan_snapshot_dir_best_effort = |dir: &Path| {
-            let seg_dir = dir.join("segments");
-            if seg_dir.is_dir()
-                && let Ok(rd) = fs::read_dir(&seg_dir)
-            {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) != Some("tseg") {
-                        continue;
-                    }
-                    match ColumnarSegment::open_with_keyring(&path, key_ring.clone())
-                        .and_then(|seg| {
-                            let max_lsn = seg.zonemap.max_lsn.min(wal_last_lsn);
-                            seg.read_all_spans().map(|rows| (rows, max_lsn))
-                        }) {
-                        Ok((rows, max_lsn)) => {
-                            for sp in rows {
-                                record_if_superseded(&sp, max_lsn);
-                            }
-                        }
-                        Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            eprintln!(
-                                "[trajectdb] skipping unreadable snapshot segment {:?} during legacy owner backfill: {e}",
-                                path
-                            );
-                            all_clean = false;
-                        }
-                    }
-                }
-            }
-            if dir.join("wal").is_dir() || dir.join("wal_archive").is_dir() {
-                match crate::storage::wal::snapshot_wal_segments(dir) {
-                    Ok(snap) => {
-                        match crate::storage::wal::visit_wal_segment_snapshot_best_effort(
-                            dir,
-                            &snap,
-                            key_ring.as_ref(),
-                            |entries| {
-                                for entry in entries {
-                                    if entry.record_type == WalRecordType::Span
-                                        && let Ok(sp) = Span::decode_bin(&entry.payload)
-                                    {
-                                        record_if_superseded(&sp, entry.lsn.min(wal_last_lsn));
-                                    }
-                                }
-                                Ok(())
-                            },
-                        ) {
-                            Ok(clean) => all_clean &= clean,
-                            Err(e) => {
-                                eprintln!(
-                                    "[trajectdb] skipping unreadable snapshot WAL in {:?} during legacy owner backfill: {e}",
-                                    dir
-                                );
-                                all_clean = false;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[trajectdb] skipping unreadable snapshot WAL directory {:?} during legacy owner backfill: {e}",
-                            dir
-                        );
-                        all_clean = false;
-                    }
-                }
-            }
-        };
-
-        let pitr_base = data_dir.join("pitr_base");
-        if pitr_base.is_dir() {
-            scan_snapshot_dir_best_effort(&pitr_base);
-        }
-        let backups_dir = data_dir.join("backups");
-        if backups_dir.is_dir()
-            && let Ok(entries) = fs::read_dir(&backups_dir)
-        {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() && p.join("BACKUP_MANIFEST.json").is_file() {
-                    scan_snapshot_dir_best_effort(&p);
-                }
-            }
-        }
-
-        let commit_entries: Vec<(ReclaimOwnedRef, u64, bool)> = discovered
-            .into_iter()
-            .map(|(entry, lsn)| {
-                let is_live_globally = all_live_hashes.contains(&entry.hash);
-                (entry, lsn, is_live_globally)
-            })
-            .collect();
-
-        // Phase 3: brief final write lock to persist discovered owners and migration marker.
-        let mut db = self
-            .inner
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        #[cfg(test)]
-        let _lock_guard = reclaim_lock_audit::LockHoldGuard::enter();
-        if db.columnar.has_pending_cold()
-            || db.eval_lsm.has_pending_remote_ssts()
-            || !db.mark_tapes(&mut MerkleRoots::default())?
-        {
-            return Ok(false);
-        }
-        db.merkle
-            .commit_legacy_reclaim_owners_backfill(commit_entries, all_clean)?;
-        Ok(all_clean)
-    }
-
     pub(super) fn reclaim_payloads(&self) -> Result<&'static str> {
         let _repack = self.repack_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         #[cfg(test)]
@@ -2424,9 +1745,6 @@ impl TrajectDb {
             && let Err(e) = self.run_legacy_upload_migration_if_needed()
         {
             eprintln!("[trajectdb] non-fatal legacy upload migration error during VACUUM: {e}");
-        }
-        if let Err(e) = self.backfill_legacy_reclaim_owners_if_needed() {
-            eprintln!("[trajectdb] non-fatal legacy reclaim-owner backfill error during VACUUM: {e}");
         }
         let (
             mut plan,
@@ -2552,7 +1870,6 @@ impl TrajectDb {
                         key_ring.as_ref(),
                         |entries| floors.observe_entries(&entries),
                     )?;
-                    floors.finalize();
                     crate::storage::wal::visit_wal_segment_snapshot(
                         &data_dir,
                         &wal_snapshot,

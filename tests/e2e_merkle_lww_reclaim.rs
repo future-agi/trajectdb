@@ -4605,360 +4605,6 @@ fn gdpr_erasure_damaged_other_user_archive_does_not_halt_delete_user() -> Result
 }
 
 #[test]
-fn gdpr_erasure_legacy_pre_owner_upgrade_and_damaged_wal_archive_backfill() -> Result<()> {
-    let f = Fixture::new("gdpr_legacy_upgrade_backfill");
-    let tid_alice = TraceId::new_random();
-    let sid_alice = SpanId::new_random();
-    let tid_bob = TraceId::new_random();
-    let sid_bob = SpanId::new_random();
-
-    let alice_unique_v1 = format!("legacy-alice-v1-{}", pseudo_payload(0x7001_0001, 24));
-    let shared_v1 = format!("legacy-shared-v1-{}", pseudo_payload(0x7001_0002, 24));
-    let alice_v2_out = format!("legacy-alice-v2-{}", pseudo_payload(0x7001_0003, 24));
-    let bob_v2_out = format!("legacy-bob-v2-{}", pseudo_payload(0x7001_0004, 24));
-
-    let (h_alice_unique, h_shared) = {
-        let db = TrajectDb::open(f.config())?;
-
-        let mut alice_v1 = Span {
-            trace_id: tid_alice,
-            span_id: sid_alice,
-            user_id: "alice".into(),
-            name: "chat".into(),
-            input_messages: vec![ChatMessage::new("user", shared_v1.clone())],
-            output_text: alice_unique_v1.clone(),
-            start_ns: 1_740_000_000_000_000_001,
-            end_ns: 1_740_000_000_000_000_002,
-            ..Span::default()
-        };
-        alice_v1
-            .attributes
-            .insert("_version".into(), JsonValue::Int(1));
-
-        let mut bob_v1 = Span {
-            trace_id: tid_bob,
-            span_id: sid_bob,
-            user_id: "bob".into(),
-            name: "chat".into(),
-            input_messages: vec![ChatMessage::new("user", shared_v1.clone())],
-            output_text: format!("legacy-bob-v1-{}", pseudo_payload(0x7001_0005, 24)),
-            start_ns: 1_740_000_000_000_000_003,
-            end_ns: 1_740_000_000_000_000_004,
-            ..Span::default()
-        };
-        bob_v1
-            .attributes
-            .insert("_version".into(), JsonValue::Int(1));
-
-        db.ingest_spans_lww(vec![alice_v1, bob_v1])?;
-        db.flush()?;
-        let a1 = db.get_trace_spans(&tid_alice)?[0].clone();
-        let h_alice_unique = a1.output_blob_ref.expect("alice unique v1");
-        let h_shared = a1.context_dag_head.expect("shared v1 dag head");
-
-        // Supersede both and compact segments so v1 rows exist ONLY in WAL (not in .tseg!).
-        let mut alice_v2 = Span {
-            trace_id: tid_alice,
-            span_id: sid_alice,
-            user_id: "alice".into(),
-            name: "chat".into(),
-            output_text: alice_v2_out,
-            start_ns: 1_740_000_000_000_000_010,
-            end_ns: 1_740_000_000_000_000_011,
-            ..Span::default()
-        };
-        alice_v2
-            .attributes
-            .insert("_version".into(), JsonValue::Int(2));
-        let mut bob_v2 = Span {
-            trace_id: tid_bob,
-            span_id: sid_bob,
-            user_id: "bob".into(),
-            name: "chat".into(),
-            output_text: bob_v2_out,
-            start_ns: 1_740_000_000_000_000_012,
-            end_ns: 1_740_000_000_000_000_013,
-            ..Span::default()
-        };
-        bob_v2
-            .attributes
-            .insert("_version".into(), JsonValue::Int(2));
-        db.ingest_spans_lww(vec![alice_v2, bob_v2])?;
-        db.flush()?;
-        db.query("OPTIMIZE TABLE spans")?;
-
-        (h_alice_unique, h_shared)
-    };
-
-    // Simulate an upgraded pre-owner-list (`v1.13.2`) store: remove `lww_reclaim.owners` and
-    // `lww_reclaim.owners.migrated`, AND inject one corrupted archived WAL file to verify
-    // damage-tolerant backfill never halts open or erasure.
-    let _ = fs::remove_file(f.0.join("lww_reclaim.owners"));
-    let _ = fs::remove_file(f.0.join("lww_reclaim.owners.migrated"));
-    let wal_archive = f.0.join("wal_archive");
-    fs::create_dir_all(&wal_archive)?;
-    let damaged_archive = wal_archive.join("wal_000000.log");
-    fs::write(&damaged_archive, b"TRJW\x01\x00\x00\x00corrupted-archive-frame-bytes-0123456789")?;
-
-    // Open must succeed, and DELETE USER 'alice' must backfill owners from healthy WAL segments,
-    // erase Alice's unique superseded payload, and keep Bob's shared superseded DAG head intact!
-    let db = TrajectDb::open(f.config())?;
-    db.delete_user_data("alice")
-        .expect("erasure after pre-owner upgrade must succeed even with one damaged archived WAL");
-    assert!(
-        db.read_multimodal_blob(h_alice_unique).is_err(),
-        "alice's legacy superseded v1 payload must be erased immediately"
-    );
-    assert!(
-        db.reconstruct_messages(h_shared).is_ok(),
-        "shared superseded payload owned by bob must stay readable after alice erasure"
-    );
-
-    // Remove the damaged archive file so VACUUM + WAL pull + final Bob erasure can complete cleanly.
-    fs::remove_file(&damaged_archive)?;
-    let vac1 = db.vacuum()?;
-    assert_eq!(
-        vac1.get("merkle_reclaim").and_then(JsonValue::as_str),
-        Some("reclaimed_local")
-    );
-    {
-        let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
-        assert!(merkle.read_blob(h_alice_unique).is_err());
-        assert!(merkle.reconstruct_messages(h_shared).is_ok());
-    }
-    let wal_after_alice = db.wal_entries_since(0, 5000)?;
-    for e in &wal_after_alice {
-        assert!(!String::from_utf8_lossy(&e.payload).contains(&alice_unique_v1));
-    }
-    assert!(
-        wal_after_alice
-            .iter()
-            .any(|e| String::from_utf8_lossy(&e.payload).contains(&shared_v1)),
-        "bob's shared v1 WAL record must remain readable"
-    );
-
-    // Erase Bob + VACUUM -> shared payload is now deleted too.
-    db.delete_user_data("bob")?;
-    let vac2 = db.vacuum()?;
-    assert_eq!(
-        vac2.get("merkle_reclaim").and_then(JsonValue::as_str),
-        Some("reclaimed_local")
-    );
-    {
-        let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
-        assert!(merkle.reconstruct_messages(h_shared).is_err());
-    }
-    Ok(())
-}
-
-#[test]
-fn gdpr_erasure_pre_user_superseded_span_and_pitr_restored_db_erases_cleanly() -> Result<()> {
-    let f = Fixture::new("gdpr_pre_user_and_pitr");
-    let db = TrajectDb::open(f.config())?;
-
-    // Case 1: 1-step pre-user span: v1 (user_id="") -> v2 (user_id="alice")
-    let tid1 = TraceId::new_random();
-    let sid1 = SpanId::new_random();
-    let secret1 = format!("pre-user-1step-secret-{}", pseudo_payload(0x8001_0001, 24));
-    let mut s1_v1 = Span {
-        trace_id: tid1,
-        span_id: sid1,
-        user_id: String::new(),
-        name: "chat".into(),
-        output_text: secret1.clone(),
-        start_ns: 1_741_000_000_000_000_001,
-        end_ns: 1_741_000_000_000_000_002,
-        ..Span::default()
-    };
-    s1_v1.attributes.insert("_version".into(), JsonValue::Int(1));
-    db.ingest_spans_lww(vec![s1_v1])?;
-    db.flush()?;
-    let h_s1_v1 = db.get_trace_spans(&tid1)?[0]
-        .output_blob_ref
-        .expect("s1 v1 output");
-
-    let mut s1_v2 = Span {
-        trace_id: tid1,
-        span_id: sid1,
-        user_id: "alice".into(),
-        name: "chat".into(),
-        output_text: format!("s1-v2-{}", pseudo_payload(0x8001_0002, 24)),
-        start_ns: 1_741_000_000_000_000_003,
-        end_ns: 1_741_000_000_000_000_004,
-        ..Span::default()
-    };
-    s1_v2.attributes.insert("_version".into(), JsonValue::Int(2));
-    db.ingest_spans_lww(vec![s1_v2])?;
-    db.flush()?;
-
-    // Case 2: 2-step pre-user span in exclusive trace: v1 ("") -> v2 ("") -> v3 ("alice")
-    let tid2 = TraceId::new_random();
-    let sid2 = SpanId::new_random();
-    let secret2_v1 = format!("pre-user-2step-v1-{}", pseudo_payload(0x8002_0001, 24));
-    let secret2_v2 = format!("pre-user-2step-v2-{}", pseudo_payload(0x8002_0002, 24));
-    let mut s2_v1 = Span {
-        trace_id: tid2,
-        span_id: sid2,
-        user_id: String::new(),
-        name: "chat".into(),
-        output_text: secret2_v1.clone(),
-        start_ns: 1_741_000_000_000_000_005,
-        end_ns: 1_741_000_000_000_000_006,
-        ..Span::default()
-    };
-    s2_v1.attributes.insert("_version".into(), JsonValue::Int(1));
-    db.ingest_spans_lww(vec![s2_v1])?;
-    db.flush()?;
-    let h_s2_v1 = db.get_trace_spans(&tid2)?[0]
-        .output_blob_ref
-        .expect("s2 v1 output");
-
-    let mut s2_v2 = Span {
-        trace_id: tid2,
-        span_id: sid2,
-        user_id: String::new(),
-        name: "chat".into(),
-        output_text: secret2_v2.clone(),
-        start_ns: 1_741_000_000_000_000_007,
-        end_ns: 1_741_000_000_000_000_008,
-        ..Span::default()
-    };
-    s2_v2.attributes.insert("_version".into(), JsonValue::Int(2));
-    db.ingest_spans_lww(vec![s2_v2])?;
-    db.flush()?;
-    let h_s2_v2 = db.get_trace_spans(&tid2)?[0]
-        .output_blob_ref
-        .expect("s2 v2 output");
-
-    let mut s2_v3 = Span {
-        trace_id: tid2,
-        span_id: sid2,
-        user_id: "alice".into(),
-        name: "chat".into(),
-        output_text: format!("s2-v3-{}", pseudo_payload(0x8002_0003, 24)),
-        start_ns: 1_741_000_000_000_000_009,
-        end_ns: 1_741_000_000_000_000_010,
-        ..Span::default()
-    };
-    s2_v3.attributes.insert("_version".into(), JsonValue::Int(3));
-    db.ingest_spans_lww(vec![s2_v3])?;
-    db.flush()?;
-
-    // Case 3 (negative control): multi-user trace shared with Bob -> ownerless superseded span in
-    // that shared trace must NOT be erased when only Alice is erased!
-    let tid_shared = TraceId::new_random();
-    let sid_anon = SpanId::new_random();
-    let shared_anon_v1 = format!("shared-trace-anon-v1-{}", pseudo_payload(0x8003_0001, 24));
-    let mut anon_v1 = Span {
-        trace_id: tid_shared,
-        span_id: sid_anon,
-        user_id: String::new(),
-        name: "chat".into(),
-        output_text: shared_anon_v1,
-        start_ns: 1_741_000_000_000_000_011,
-        end_ns: 1_741_000_000_000_000_012,
-        ..Span::default()
-    };
-    anon_v1.attributes.insert("_version".into(), JsonValue::Int(1));
-    let bob_in_shared = Span {
-        trace_id: tid_shared,
-        span_id: SpanId::new_random(),
-        user_id: "bob".into(),
-        name: "chat".into(),
-        output_text: format!("bob-shared-trace-{}", pseudo_payload(0x8003_0002, 24)),
-        start_ns: 1_741_000_000_000_000_013,
-        end_ns: 1_741_000_000_000_000_014,
-        ..Span::default()
-    };
-    let alice_in_shared = Span {
-        trace_id: tid_shared,
-        span_id: SpanId::new_random(),
-        user_id: "alice".into(),
-        name: "chat".into(),
-        output_text: format!("alice-shared-trace-{}", pseudo_payload(0x8003_0003, 24)),
-        start_ns: 1_741_000_000_000_000_015,
-        end_ns: 1_741_000_000_000_000_016,
-        ..Span::default()
-    };
-    db.ingest_spans_lww(vec![anon_v1, bob_in_shared, alice_in_shared])?;
-    db.flush()?;
-    let h_anon_v1 = db
-        .get_trace_spans(&tid_shared)?
-        .into_iter()
-        .find(|s| s.span_id == sid_anon)
-        .and_then(|s| s.output_blob_ref)
-        .expect("anon v1 output");
-    let mut anon_v2 = Span {
-        trace_id: tid_shared,
-        span_id: sid_anon,
-        user_id: String::new(),
-        name: "chat".into(),
-        output_text: format!("shared-trace-anon-v2-{}", pseudo_payload(0x8003_0004, 24)),
-        start_ns: 1_741_000_000_000_000_017,
-        end_ns: 1_741_000_000_000_000_018,
-        ..Span::default()
-    };
-    anon_v2.attributes.insert("_version".into(), JsonValue::Int(2));
-    db.ingest_spans_lww(vec![anon_v2])?;
-    db.flush()?;
-
-    // Compact segments so pre-user v1/v2 rows live only in WAL/reclaim_owners, and snapshot LSN
-    // for PITR restore test before deleting Alice.
-    db.query("OPTIMIZE TABLE spans")?;
-    let pitr_lsn = db.wal_last_lsn();
-    let pitr_dir = Fixture::new("gdpr_pitr_restored_erasure");
-    TrajectDb::restore_pitr(&f.0, &pitr_dir.0, pitr_lsn)?;
-
-    // Erase Alice on primary + VACUUM: both 1-step and 2-step pre-user superseded payloads MUST
-    // be erased, redacted from WAL replication without 500, and physically deleted, while the
-    // ownerless span in Bob's shared trace stays intact!
-    db.delete_user_data("alice")?;
-    let wal_entries = db
-        .wal_entries_since(0, 5000)
-        .expect("wal_entries_since must cleanly redact pre-user erased spans without 500");
-    for e in &wal_entries {
-        let s = String::from_utf8_lossy(&e.payload);
-        assert!(!s.contains(&secret1), "1-step pre-user v1 must be redacted in WAL");
-        assert!(!s.contains(&secret2_v1), "2-step pre-user v1 must be redacted in WAL");
-        assert!(!s.contains(&secret2_v2), "2-step pre-user v2 must be redacted in WAL");
-    }
-    let vac = db.vacuum()?;
-    assert_eq!(
-        vac.get("merkle_reclaim").and_then(JsonValue::as_str),
-        Some("reclaimed_local")
-    );
-    {
-        let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
-        assert!(merkle.read_blob(h_s1_v1).is_err(), "1-step pre-user v1 must be deleted");
-        assert!(merkle.read_blob(h_s2_v1).is_err(), "2-step pre-user v1 must be deleted");
-        assert!(merkle.read_blob(h_s2_v2).is_err(), "2-step pre-user v2 must be deleted");
-        assert!(
-            merkle.read_blob(h_anon_v1).is_ok(),
-            "ownerless superseded payload in trace shared with bob must NOT be erased"
-        );
-    }
-
-    // Verify PITR-restored database (which has no pre-copied lww_reclaim.owners.migrated) also
-    // backfills owners and erases Alice's superseded pre-user payloads cleanly!
-    let restored = TrajectDb::open(pitr_dir.config())?;
-    restored.delete_user_data("alice")?;
-    let rvac = restored.vacuum()?;
-    assert_eq!(
-        rvac.get("merkle_reclaim").and_then(JsonValue::as_str),
-        Some("reclaimed_local")
-    );
-    {
-        let merkle = MerkleDagStore::open(pitr_dir.0.join("chunks"))?;
-        assert!(merkle.read_blob(h_s1_v1).is_err());
-        assert!(merkle.read_blob(h_s2_v1).is_err());
-        assert!(merkle.read_blob(h_s2_v2).is_err());
-        assert!(merkle.read_blob(h_anon_v1).is_ok());
-    }
-    Ok(())
-}
-
-
-#[test]
 fn gdpr_erasure_local_backup_retains_owner_after_wal_rollover() -> Result<()> {
     let f = Fixture::new("gdpr_p2_seq_a_backup_retain");
     let db = TrajectDb::open(f.config())?;
@@ -5081,5 +4727,270 @@ fn gdpr_erasure_local_backup_retains_owner_after_wal_rollover() -> Result<()> {
         let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
         assert!(merkle.read_blob(h_shared).is_err());
     }
+    Ok(())
+}
+
+
+#[test]
+fn gdpr_erasure_damaged_own_superseded_payload_does_not_halt_delete_user_or_reopen() -> Result<()> {
+    let f = Fixture::new("gdpr_damaged_own_superseded");
+    let db = TrajectDb::open(f.config())?;
+
+    let tid_bad = TraceId::new_random();
+    let sid_bad = SpanId::new_random();
+    let tid_good = TraceId::new_random();
+    let sid_good = SpanId::new_random();
+
+    // 1. Alice writes a large interned attribute (FastCDC manifest) and a second superseded span,
+    //    then overwrites both so both become superseded entries in `lww_reclaim.owners`.
+    let big_v1 = format!("alice-damaged-manifest-{}", pseudo_payload(0xA11C_E001, 400));
+    let mut bad_v1 = Span {
+        trace_id: tid_bad,
+        span_id: sid_bad,
+        user_id: "alice".into(),
+        output_text: "alice-old-output".into(),
+        start_ns: 1_741_000_000_000_000_001,
+        end_ns: 1_741_000_000_000_000_002,
+        ..Span::default()
+    };
+    bad_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    bad_v1.attributes.insert("big".into(), JsonValue::String(big_v1));
+    db.ingest_spans_lww(vec![bad_v1])?;
+    let manifest_hex = db
+        .get_trace_spans(&tid_bad)?
+        .into_iter()
+        .next()
+        .and_then(|sp| {
+            sp.attributes
+                .get("big")
+                .and_then(JsonValue::as_str)
+                .and_then(|v| v.strip_prefix("__tdb_cdc__:"))
+                .map(str::to_owned)
+        })
+        .expect("large attribute must be FastCDC-interned");
+    let manifest_hash = trajectdb::model::ids::Hash256::from_hex(&manifest_hex)
+        .expect("valid manifest hash");
+
+    let mut bad_v2 = Span {
+        trace_id: tid_bad,
+        span_id: sid_bad,
+        user_id: "alice".into(),
+        output_text: "alice-live-output".into(),
+        start_ns: 1_741_000_000_000_000_001,
+        end_ns: 1_741_000_000_000_000_003,
+        ..Span::default()
+    };
+    bad_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![bad_v2])?;
+
+    let good_secret = format!("alice-good-superseded-{}", pseudo_payload(0xA11C_E002, 24));
+    let mut good_v1 = Span {
+        trace_id: tid_good,
+        span_id: sid_good,
+        user_id: "alice".into(),
+        output_text: good_secret.clone(),
+        start_ns: 1_741_000_000_000_000_004,
+        end_ns: 1_741_000_000_000_000_005,
+        ..Span::default()
+    };
+    good_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_spans_lww(vec![good_v1])?;
+    let good_v1_hash = db.get_trace_spans(&tid_good)?[0]
+        .output_blob_ref
+        .expect("superseded output blob ref");
+
+    let mut good_v2 = Span {
+        trace_id: tid_good,
+        span_id: sid_good,
+        user_id: "alice".into(),
+        output_text: "alice-good-live".into(),
+        start_ns: 1_741_000_000_000_000_004,
+        end_ns: 1_741_000_000_000_000_006,
+        ..Span::default()
+    };
+    good_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![good_v2])?;
+    db.flush()?;
+    drop(db);
+
+    // 2. Corrupt the pack bytes holding Alice's old superseded FastCDC manifest hash on disk.
+    let chunks_dir = f.0.join("chunks");
+    let mut corrupted = false;
+    for entry in fs::read_dir(&chunks_dir)? {
+        let p = entry?.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("pak") {
+            let mut bytes = fs::read(&p)?;
+            if let Some(pos) = bytes.windows(32).position(|w| w == manifest_hash.0) {
+                let target = (pos + 40).min(bytes.len().saturating_sub(1));
+                bytes[target] ^= 0xFF;
+                fs::write(&p, &bytes)?;
+                corrupted = true;
+                break;
+            }
+        }
+    }
+    assert!(corrupted, "must locate and corrupt Alice's old manifest record in packfile");
+
+    // 3. DELETE USER 'alice' must succeed despite the damaged archived manifest, queuing both the
+    //    unreadable manifest hash and Alice's healthy superseded hash for erasure.
+    let db = TrajectDb::open(f.config())?;
+    db.delete_user_data("alice")?;
+    assert!(db.get_trace_spans(&tid_bad)?.is_empty());
+    assert!(db.get_trace_spans(&tid_good)?.is_empty());
+    drop(db);
+
+    // 4. Reopening the database (replaying the GdprPurgeUser WAL record) must also succeed cleanly.
+    let db = TrajectDb::open(f.config())?;
+    assert!(db.get_trace_spans(&tid_bad)?.is_empty());
+    assert!(db.get_trace_spans(&tid_good)?.is_empty());
+    let pending_bytes = fs::read(f.0.join("chunks").join("purge.pending"))?;
+    let pending_hashes: std::collections::HashSet<[u8; 32]> = pending_bytes
+        .as_chunks::<36>().0.iter()
+        .map(|rec| {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&rec[..32]);
+            h
+        })
+        .collect();
+    assert!(
+        pending_hashes.contains(&manifest_hash.0),
+        "unreadable own superseded manifest hash must still be queued in purge.pending"
+    );
+    assert!(
+        pending_hashes.contains(&good_v1_hash.0),
+        "healthy own superseded payload hash must still be queued alongside a damaged old manifest"
+    );
+    Ok(())
+}
+
+#[test]
+fn wal_replay_batches_superseded_owners_and_skips_partial_span_backfill_base() -> Result<()> {
+    let f = Fixture::new("wal_replay_partial_and_batch");
+    let db = TrajectDb::open(f.config())?;
+
+    // 1. Two-part partial span in WAL (unflushed): base v1 holds output_text, partial update v2
+    //    sets an incomplete partial mask touching only end_ns/attributes. Reopen WAL replay must
+    //    NOT queue v1's output_text as superseded because v2 still needs backfill from v1.
+    let tid_partial = TraceId::new_random();
+    let sid_partial = SpanId::new_random();
+    let base_output = format!("partial-base-output-{}", pseudo_payload(0xB001_0001, 24));
+    let mut base_v1 = Span {
+        trace_id: tid_partial,
+        span_id: sid_partial,
+        user_id: "bob".into(),
+        output_text: base_output.clone(),
+        start_ns: 1_741_000_000_000_000_010,
+        end_ns: 1_741_000_000_000_000_020,
+        ..Span::default()
+    };
+    base_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_span(base_v1)?;
+    let base_hash = db.get_trace_spans(&tid_partial)?[0]
+        .output_blob_ref
+        .expect("base partial output blob ref");
+
+    let mut partial_v2 = Span {
+        trace_id: tid_partial,
+        span_id: sid_partial,
+        user_id: "bob".into(),
+        start_ns: 1_741_000_000_000_000_010,
+        end_ns: 1_741_000_000_000_000_030,
+        ..Span::default()
+    };
+    partial_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    let mask = trajectdb::model::span::PartialSpanMask {
+        present: trajectdb::model::span::PartialSpanMask::BIT_USER_ID,
+        clear_all_attrs: false, cleared_attrs: std::collections::BTreeSet::new(),
+    };
+    partial_v2.set_partial_mask(Some(&mask));
+    assert!(partial_v2.has_incomplete_partial_mask());
+    // Write raw unflushed WAL span so both parts exist in WAL at reopen.
+    db.ingest_span(partial_v2)?;
+
+    // 2. Also write multiple full superseded spans for Alice (unflushed) to exercise batched
+    //    replay owner persistence.
+    let tid_alice = TraceId::new_random();
+    let mut alice_old_hashes = Vec::new();
+    for i in 0..5u64 {
+        let sid = SpanId::new_random();
+        let mut a1 = Span {
+            trace_id: tid_alice,
+            span_id: sid,
+            user_id: "alice".into(),
+            output_text: format!("alice-batch-{i}-{}", pseudo_payload(0xB002_0000 + i, 16)),
+            start_ns: 1_741_000_000_000_000_100 + i * 10,
+            end_ns: 1_741_000_000_000_000_105 + i * 10,
+            ..Span::default()
+        };
+        a1.attributes.insert("_version".into(), JsonValue::Int(1));
+        db.ingest_span(a1)?;
+        let h = db
+            .get_trace_spans(&tid_alice)?
+            .into_iter()
+            .find(|sp| sp.span_id == sid)
+            .and_then(|sp| sp.output_blob_ref)
+            .expect("alice old output hash");
+        alice_old_hashes.push(h);
+
+        let mut a2 = Span {
+            trace_id: tid_alice,
+            span_id: sid,
+            user_id: "alice".into(),
+            output_text: format!("alice-batch-v2-{i}"),
+            start_ns: 1_741_000_000_000_000_100 + i * 10,
+            end_ns: 1_741_000_000_000_000_109 + i * 10,
+            ..Span::default()
+        };
+        a2.attributes.insert("_version".into(), JsonValue::Int(2));
+        db.ingest_span(a2)?;
+    }
+
+    // Reopen without flushing so WAL replay processes both the partial span and Alice's batch.
+    drop(db);
+    let db = TrajectDb::open(f.config())?;
+
+    // Bob's partial base hash must NOT be queued in `lww_reclaim.owners` or `lww_reclaim.pending`.
+    let owners_path = f.0.join("lww_reclaim.owners");
+    assert!(owners_path.is_file(), "batched WAL replay must persist Alice's superseded owners");
+    let owner_bytes = fs::read(&owners_path)?;
+    let owner_hashes: std::collections::HashSet<[u8; 32]> = owner_bytes
+        .as_chunks::<96>().0.iter()
+        .map(|rec| {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&rec[52..84]);
+            h
+        })
+        .collect();
+    assert!(
+        !owner_hashes.contains(&base_hash.0),
+        "partial-span base payload still needed for backfill must NOT be queued in lww_reclaim.owners"
+    );
+    for h in &alice_old_hashes {
+        assert!(
+            owner_hashes.contains(&h.0),
+            "every full superseded Alice span must be persisted in lww_reclaim.owners after batched replay"
+        );
+    }
+
+    // Erasing Alice + VACUUM must reclaim all 5 of Alice's replayed old payloads while preserving
+    // Bob's partial base blob intact.
+    db.delete_user_data("alice")?;
+    let vac = db.vacuum()?;
+    assert_eq!(
+        vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+    for h in &alice_old_hashes {
+        assert!(
+            merkle.read_blob(*h).is_err(),
+            "replayed Alice superseded payload must be physically reclaimed after DELETE USER + VACUUM"
+        );
+    }
+    assert_eq!(
+        merkle.read_blob(base_hash)?,
+        base_output.as_bytes(),
+        "Bob's partial base blob must remain intact after replay and VACUUM"
+    );
     Ok(())
 }

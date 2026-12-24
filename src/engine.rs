@@ -4273,11 +4273,6 @@ pub struct TrajectDb {
     /// for the most recent failed legacy-upload migration attempt, avoiding repeated full scans
     /// on every `VACUUM` while a persistently unreadable backup remains unchanged.
     legacy_migration_failed_fp: Arc<AtomicU64>,
-    /// Serializes one-time off-lock legacy reclaim-owner backfill scans.
-    reclaim_owners_backfill_lock: Arc<Mutex<()>>,
-    /// Fingerprint of the most recent incomplete legacy reclaim-owner backfill (when a damaged
-    /// archived WAL or backup file was skipped), avoiding repeated scans until files change.
-    legacy_owners_backfill_failed_fp: Arc<AtomicU64>,
     /// Cached `/readyz` span-chunk integrity status keyed on segment IDs + chunk packfile metadata.
     span_chunk_health_cache: Arc<Mutex<Option<SpanChunkHealthCache>>>,
     /// Single-flight guard so concurrent `/readyz` probes never run duplicate chunk scans.
@@ -6611,6 +6606,10 @@ impl TrajectDb {
         let mut memtable_approx_bytes = 0usize;
         let mut indexes_dirty = need_index_rebuild;
         let mut replay_span_pos: HashMap<SpanLwwKey, usize> = HashMap::new();
+        let mut pending_replay_reclaim_owners: Vec<(
+            crate::storage::merkle_dag::ReclaimOwnedRef,
+            u64,
+        )> = Vec::new();
         let mut replay_span_lsn: HashMap<(TraceId, SpanId), u64> = HashMap::new();
         // On-disk contract: `lww_unreconciled` present means read-time dedup is on, and it always
         // wins. `lww_reconciled` present without it means off. Neither present (a directory
@@ -6973,24 +6972,41 @@ impl TrajectDb {
                                         new_del,
                                         1,
                                     ) {
-                                        if !read_only {
-                                            let loser_refs = crate::storage::merkle_dag::span_reclaim_owned_refs_with_fallback(
+                                        // Do not queue the losing row when the winning live row is
+                                        // a partial update that still needs older backfill.
+                                        if !read_only
+                                            && (new_del || !sp.has_incomplete_partial_mask())
+                                        {
+                                            let kept = if new_del {
+                                                Vec::new()
+                                            } else {
+                                                crate::storage::merkle_dag::span_merkle_refs(&sp)
+                                            };
+                                            for r in crate::storage::merkle_dag::span_reclaim_owned_refs(
                                                 existing,
-                                                Some(&sp),
-                                            );
-                                            if !loser_refs.is_empty() {
-                                                merkle.queue_reclaim_owned(loser_refs, entry.lsn)?;
+                                            ) {
+                                                if !kept.contains(&r.hash) {
+                                                    pending_replay_reclaim_owners
+                                                        .push((r, entry.lsn));
+                                                }
                                             }
                                         }
                                         replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
                                         span_memtable[existing_idx] = Arc::new(sp);
-                                    } else if !read_only {
-                                        let loser_refs = crate::storage::merkle_dag::span_reclaim_owned_refs_with_fallback(
-                                            &sp,
-                                            Some(existing),
-                                        );
-                                        if !loser_refs.is_empty() {
-                                            merkle.queue_reclaim_owned(loser_refs, entry.lsn)?;
+                                    } else if !read_only
+                                        && (old_del || !existing.has_incomplete_partial_mask())
+                                    {
+                                        let kept = if old_del {
+                                            Vec::new()
+                                        } else {
+                                            crate::storage::merkle_dag::span_merkle_refs(existing)
+                                        };
+                                        for r in
+                                            crate::storage::merkle_dag::span_reclaim_owned_refs(&sp)
+                                        {
+                                            if !kept.contains(&r.hash) {
+                                                pending_replay_reclaim_owners.push((r, entry.lsn));
+                                            }
                                         }
                                     }
                                 } else {
@@ -7170,6 +7186,12 @@ impl TrajectDb {
                             planned_media_keys: Some(&planned_media_keys),
                         },
                     );
+                    if !read_only && !pending_replay_reclaim_owners.is_empty() {
+                        let batch = std::mem::take(&mut pending_replay_reclaim_owners);
+                        if let Err(e) = merkle.queue_reclaim_owned_batch(batch) {
+                            eprintln!("[trajectdb] non-fatal replay reclaim-owner flush error: {e}");
+                        }
+                    }
                     MerklePurgeTarget::User(uid).replay(
                         (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                         &mut eval_lsm,
@@ -7320,6 +7342,12 @@ impl TrajectDb {
                             Some(allowed) => PurgeKeyFilter::OnlyKeys(allowed),
                             None => PurgeKeyFilter::All,
                         };
+                        if !read_only && !pending_replay_reclaim_owners.is_empty() {
+                            let batch = std::mem::take(&mut pending_replay_reclaim_owners);
+                            if let Err(e) = merkle.queue_reclaim_owned_batch(batch) {
+                                eprintln!("[trajectdb] non-fatal replay reclaim-owner flush error: {e}");
+                            }
+                        }
                         MerklePurgeTarget::Trace(tid).replay(
                             (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                             &mut eval_lsm,
@@ -7722,6 +7750,12 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::FlushMarker => {}
+            }
+        }
+        if !read_only && !pending_replay_reclaim_owners.is_empty() {
+            let batch = std::mem::take(&mut pending_replay_reclaim_owners);
+            if let Err(e) = merkle.queue_reclaim_owned_batch(batch) {
+                eprintln!("[trajectdb] non-fatal replay reclaim-owner flush error: {e}");
             }
         }
         if tape_purges_dirty {
@@ -9269,8 +9303,6 @@ impl TrajectDb {
             s3_publish_lock,
             repack_lock: Arc::new(Mutex::new(())),
             legacy_migration_failed_fp: Arc::new(AtomicU64::new(0)),
-            reclaim_owners_backfill_lock: Arc::new(Mutex::new(())),
-            legacy_owners_backfill_failed_fp: Arc::new(AtomicU64::new(0)),
             span_chunk_health_cache: Arc::new(Mutex::new(None)),
             span_chunk_health_flight: Arc::new(Mutex::new(())),
             readyz_row_groups_decoded: Arc::new(AtomicU64::new(0)),
@@ -9430,11 +9462,7 @@ impl TrajectDb {
                 .inner
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))
-                .and_then(|mut db| {
-                    db.merkle.sync_lww_epoch_on_open()?;
-                    let _ = db.merkle.record_reclaim_owners_migrated_if_empty()?;
-                    Ok(())
-                });
+                .and_then(|mut db| db.merkle.sync_lww_epoch_on_open());
             if let Err(e) = sync_res {
                 eprintln!("[trajectdb] non-fatal LWW epoch seal sync error: {e}");
             }
@@ -23334,9 +23362,6 @@ impl TrajectDb {
         }
         self.require_audit_intent(None, "gdpr.delete")?;
         self.sync_secondary_indexes();
-        if let Err(e) = self.backfill_legacy_reclaim_owners_if_needed() {
-            eprintln!("[trajectdb] non-fatal legacy reclaim-owner backfill error: {e}");
-        }
         let _s3_pub = self
             .s3_publish_lock
             .lock()
@@ -23457,8 +23482,6 @@ impl TrajectDb {
             let plan = plan_user_segment_deletes(
                 &db.columnar,
                 target,
-                db.lww_read_dedup_needed.load(Ordering::Acquire),
-                &mem_spans,
                 &mut ivf_excluded_ids,
                 wan_feed_on.then_some(&mut wan_targets),
                 wan_oidc_col.as_deref(),
@@ -23480,8 +23503,6 @@ impl TrajectDb {
             let plan = plan_user_segment_deletes(
                 &db.columnar,
                 target,
-                db.lww_read_dedup_needed.load(Ordering::Acquire),
-                &mem_spans,
                 &mut ivf_excluded_ids,
                 wan_feed_on.then_some(&mut wan_targets),
                 wan_oidc_col.as_deref(),
@@ -23689,30 +23710,8 @@ impl TrajectDb {
             } else {
                 (0, 0)
             };
-        let dedup_userless_keys: HashMap<(TraceId, SpanId), u64> =
-            if db.lww_read_dedup_needed.load(Ordering::Acquire) {
-                plan.matched_span_max_ver.clone()
-            } else {
-                HashMap::new()
-            };
-        let mem_removed = db.span_memtable.retain_active(|s| {
-            if target.matches(s) {
-                return false;
-            }
-            if !dedup_userless_keys.is_empty()
-                && s.user_id.is_empty()
-                && !matches!(
-                    crate::storage::columnar_seg::purge_identity(s),
-                    crate::model::span::SpanIdentity::Integer(_)
-                )
-                && dedup_userless_keys
-                    .get(&(s.trace_id, s.span_id))
-                    .is_some_and(|&max_v| span_lww_version(s) <= max_v)
-            {
-                return false;
-            }
-            true
-        }) + branch_spans_removed;
+        let mem_removed =
+            db.span_memtable.retain_active(|s| !target.matches(s)) + branch_spans_removed;
         lsm_deleted += branch_evals_removed;
         let (segs_rewritten, seg_removed) =
             soft_delete_user_segments_inner(&mut db, plan, |sid| {
@@ -24052,8 +24051,6 @@ impl TrajectDb {
             let plan = plan_user_segment_deletes(
                 &db.columnar,
                 SpanUserMatch::column(&simple_uid),
-                false,
-                &[],
                 &mut ivf_excluded_ids,
                 wan_feed_on.then_some(&mut wan_targets),
                 wan_oidc_col.as_deref(),
@@ -24613,11 +24610,6 @@ impl TrajectDb {
             qc.check()?;
         }
         self.sync_secondary_indexes();
-        if snapshot_keys.is_none()
-            && let Err(e) = self.backfill_legacy_reclaim_owners_if_needed()
-        {
-            eprintln!("[trajectdb] non-fatal legacy reclaim-owner backfill error: {e}");
-        }
         let _s3_pub = self
             .s3_publish_lock
             .lock()
@@ -29245,15 +29237,6 @@ impl TrajectDb {
     pub fn apply_replicated_wal_entries(&self, entries: Vec<WalEntry>) -> Result<usize> {
         if self.read_only {
             return Err(DbError::PermissionDenied("read-only replica cannot apply WAL".into()));
-        }
-        if entries.iter().any(|e| {
-            matches!(
-                e.record_type,
-                WalRecordType::GdprPurgeUser | WalRecordType::GdprPurgeTrace
-            )
-        }) && let Err(e) = self.backfill_legacy_reclaim_owners_if_needed()
-        {
-            eprintln!("[trajectdb] non-fatal legacy reclaim-owner backfill error: {e}");
         }
         let _s3_pub = self
             .s3_publish_lock
@@ -40048,7 +40031,6 @@ impl TrajectDb {
         let mut memtable_tombstone_keys: HashMap<SpanLwwKey, u64> = HashMap::new();
         let mut superseded_merkle_refs: Vec<crate::storage::merkle_dag::ReclaimOwnedRef> =
             Vec::new();
-        let mut winner_fallback_spans: HashMap<SpanLwwKey, Span> = HashMap::new();
         let mut applied_tombstone_count = 0usize;
         let allow_equal_ver_replace = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
@@ -40164,22 +40146,9 @@ impl TrajectDb {
                         for &seg_id in &ex.cold_seg_ids {
                             cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
                         }
-                        if !sp.user_id.is_empty()
-                            || matches!(
-                                crate::storage::columnar_seg::purge_identity(&sp),
-                                crate::model::span::SpanIdentity::Integer(_)
-                            )
-                        {
-                            winner_fallback_spans.insert(key.clone(), sp.clone());
-                        }
                         for (old_ver, refs) in &ex.existing_refs {
                             if *old_ver <= in_ver {
-                                superseded_merkle_refs.extend(
-                                    crate::storage::merkle_dag::attribute_ownerless_reclaim_refs(
-                                        refs.iter().copied(),
-                                        &sp,
-                                    ),
-                                );
+                                superseded_merkle_refs.extend_from_slice(refs);
                             }
                         }
                     } else {
@@ -40237,22 +40206,11 @@ impl TrajectDb {
                             sp.replaced_eqver_ambiguous_cost = true;
                         }
                         let kept_refs = crate::storage::merkle_dag::span_merkle_refs(&sp);
-                        let winner_has_user = !sp.user_id.is_empty()
-                            || matches!(
-                                crate::storage::columnar_seg::purge_identity(&sp),
-                                crate::model::span::SpanIdentity::Integer(_)
-                            );
-                        if winner_has_user {
-                            winner_fallback_spans.insert(key.clone(), sp.clone());
-                        }
                         for (old_ver, refs) in &ex.existing_refs {
                             if *old_ver <= in_ver || force_override {
-                                for r in crate::storage::merkle_dag::attribute_ownerless_reclaim_refs(
-                                    refs.iter().copied(),
-                                    &sp,
-                                ) {
+                                for r in refs {
                                     if !kept_refs.contains(&r.hash) {
-                                        superseded_merkle_refs.push(r);
+                                        superseded_merkle_refs.push(*r);
                                     }
                                 }
                             }
@@ -40456,10 +40414,7 @@ impl TrajectDb {
                                             .insert(lww_k);
                                     } else {
                                         superseded_merkle_refs.extend(
-                                            crate::storage::merkle_dag::span_reclaim_owned_refs_with_fallback(
-                                                &sp,
-                                                winner_fallback_spans.get(&lww_k),
-                                            ),
+                                            crate::storage::merkle_dag::span_reclaim_owned_refs(&sp),
                                         );
                                         local_tdv_deletes
                                             .entry(seg_id)
@@ -40494,10 +40449,7 @@ impl TrajectDb {
                                                 .insert(lww_k);
                                         } else {
                                             superseded_merkle_refs.extend(
-                                                crate::storage::merkle_dag::span_reclaim_owned_refs_with_fallback(
-                                                    &sp,
-                                                    winner_fallback_spans.get(&lww_k),
-                                                ),
+                                                crate::storage::merkle_dag::span_reclaim_owned_refs(&sp),
                                             );
                                             local_tdv_deletes
                                                 .entry(seg_id)
@@ -44833,7 +44785,6 @@ struct UserSegmentDeletes<'a> {
     target: SpanUserMatch<'a>,
     local_actions: Vec<(u64, Vec<u32>, bool)>,
     cold_ids: HashSet<u64>,
-    matched_span_max_ver: HashMap<(TraceId, SpanId), u64>,
 }
 
 /// Collect durable IVF exclusions and physical deletion rows in the same pass. In particular,
@@ -44841,8 +44792,6 @@ struct UserSegmentDeletes<'a> {
 fn plan_user_segment_deletes<'a>(
     columnar: &ColumnarStore,
     target: SpanUserMatch<'a>,
-    include_dedup_userless_revisions: bool,
-    mem_spans: &[Arc<Span>],
     out: &mut HashSet<[u8; 24]>,
     mut wan_targets: Option<&mut Vec<WanSpanDeleteTarget>>,
     wan_oidc_col: Option<&str>,
@@ -44852,19 +44801,7 @@ fn plan_user_segment_deletes<'a>(
         target,
         local_actions: Vec::new(),
         cold_ids: HashSet::new(),
-        matched_span_max_ver: HashMap::new(),
     };
-    if include_dedup_userless_revisions {
-        for sp in mem_spans {
-            if target.matches(sp) {
-                let v = span_lww_version(sp);
-                plan.matched_span_max_ver
-                    .entry((sp.trace_id, sp.span_id))
-                    .and_modify(|cur| *cur = (*cur).max(v))
-                    .or_insert(v);
-            }
-        }
-    }
     let mut cm = ColMask::default();
     cm.add(ColMask::USER);
     cm.add(ColMask::TRACE_ID);
@@ -44938,100 +44875,11 @@ fn plan_user_segment_deletes<'a>(
         if matching.is_empty() {
             continue;
         }
-        if include_dedup_userless_revisions && !seg.is_cold_remote() {
-            for sp in seg.read_spans_at_rows(&matching)? {
-                let v = span_lww_version(&sp);
-                plan.matched_span_max_ver
-                    .entry((sp.trace_id, sp.span_id))
-                    .and_modify(|cur| *cur = (*cur).max(v))
-                    .or_insert(v);
-            }
-        }
         if seg.is_cold_remote() {
             plan.cold_ids.insert(seg.zonemap.segment_id);
         } else {
             let drop_all = matching.len() as u64 >= live_before;
             plan.local_actions.push((seg.zonemap.segment_id, matching, drop_all));
-        }
-    }
-    // When un-deduped LWW revisions exist (e.g. PITR restore or WAL follower), also soft-delete
-    // older userless (`user_id == ""`) revisions of the exact `(trace_id, span_id)` rows matched
-    // above so erasing the user never resurrects a pre-user earlier revision.
-    if include_dedup_userless_revisions && !plan.matched_span_max_ver.is_empty() {
-        let matched_traces: HashSet<TraceId> = plan
-            .matched_span_max_ver
-            .keys()
-            .map(|(tid, _)| *tid)
-            .collect();
-        let mut extra_by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
-        for seg in &columnar.segments {
-            if seg.is_cold_remote()
-                || seg.live_row_count() == 0
-                || !matched_traces.iter().any(|t| seg.zonemap.may_match_trace(t))
-            {
-                continue;
-            }
-            let n = seg.zonemap.row_count as usize;
-            let proj = seg.read_projected_columns(cm)?;
-            let (Some(users), Some(tids), Some(sids)) =
-                (proj.user_ids, proj.trace_ids, proj.span_ids)
-            else {
-                continue;
-            };
-            let mut mask = vec![0u64; n.div_ceil(64)];
-            users.eval_eq_mask("", true, &mut mask);
-            let candidates: Vec<usize> = (0..n)
-                .filter(|&i| {
-                    mask[i / 64] & (1 << (i % 64)) != 0
-                        && !seg.is_row_deleted(i)
-                        && plan.matched_span_max_ver.contains_key(&(tids[i], sids[i]))
-                })
-                .collect();
-            if candidates.is_empty() {
-                continue;
-            }
-            seg.visit_live_span_rows(&candidates, |row, sp| {
-                if sp.user_id.is_empty()
-                    && !matches!(
-                        crate::storage::columnar_seg::purge_identity(&sp),
-                        crate::model::span::SpanIdentity::Integer(_)
-                    )
-                    && plan
-                        .matched_span_max_ver
-                        .get(&(sp.trace_id, sp.span_id))
-                        .is_some_and(|&max_v| span_lww_version(&sp) <= max_v)
-                {
-                    extra_by_seg
-                        .entry(seg.zonemap.segment_id)
-                        .or_default()
-                        .push(row as u32);
-                }
-            })?;
-        }
-        for (sid, mut extra_rows) in extra_by_seg {
-            if let Some((_, existing_rows, drop_all)) =
-                plan.local_actions.iter_mut().find(|(id, _, _)| *id == sid)
-            {
-                existing_rows.extend(extra_rows);
-                existing_rows.sort_unstable();
-                existing_rows.dedup();
-                if let Some(seg) = columnar
-                    .segments
-                    .iter()
-                    .find(|s| s.zonemap.segment_id == sid)
-                {
-                    *drop_all = existing_rows.len() as u64 >= seg.live_row_count();
-                }
-            } else {
-                extra_rows.sort_unstable();
-                extra_rows.dedup();
-                let drop_all = columnar
-                    .segments
-                    .iter()
-                    .find(|s| s.zonemap.segment_id == sid)
-                    .is_some_and(|seg| extra_rows.len() as u64 >= seg.live_row_count());
-                plan.local_actions.push((sid, extra_rows, drop_all));
-            }
         }
     }
     Ok(plan)
@@ -64976,7 +64824,7 @@ fn soft_delete_user_segments_inner<F: Fn(u64) -> bool>(
     plan: UserSegmentDeletes<'_>,
     is_pinned: F,
 ) -> Result<(usize, usize)> {
-    let UserSegmentDeletes { target, local_actions, cold_ids, matched_span_max_ver: _ } = plan;
+    let UserSegmentDeletes { target, local_actions, cold_ids } = plan;
     let mut segs_rewritten = 0usize;
     let mut rows_removed = 0usize;
     for (seg_id, rows, drop_all) in local_actions {
