@@ -3290,6 +3290,237 @@ impl StatelessIngestorCore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn commit_manifest_multi_replace_cas(
+        &self,
+        replacements: &[(u64, Option<StatelessManifestSegment>)],
+        cas_started: Option<Instant>,
+    ) -> Result<Option<(u64, u32)>> {
+        if replacements.is_empty() {
+            return Ok(None);
+        }
+        let mut known_min = self.last_manifest_version.load(Ordering::Acquire);
+        let mut retry_base: Option<ResolvedManifestState> = None;
+        let mut confirmed_losses_only = true;
+        let mut conflicts = 0u32;
+        let mut rng = Rng64::from_entropy();
+        let replace_map: HashMap<u64, Option<&StatelessManifestSegment>> = replacements
+            .iter()
+            .map(|(old_id, new_opt)| (*old_id, new_opt.as_ref()))
+            .collect();
+        let uploaded_segs: Vec<&StatelessManifestSegment> = replacements
+            .iter()
+            .filter_map(|(_, new_opt)| new_opt.as_ref())
+            .collect();
+
+        for attempt in 0..self.config.max_cas_retries.max(1) {
+            ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
+            let base_state = if let Some(base) = retry_base.take() {
+                let tail = probe_manifest_tail(
+                    self.store.as_ref(),
+                    &self.config.prefix,
+                    base.manifest.version,
+                )
+                .map_err(|e| self.manifest_load_error(e))?;
+                if tail == base.manifest.version {
+                    base
+                } else {
+                    resolve_manifest_version(
+                        self.store.as_ref(),
+                        &self.config.prefix,
+                        tail,
+                        Some(&base),
+                    )
+                    .map_err(|e| self.manifest_load_error(e))?
+                }
+            } else {
+                let cached = self.cached_manifest.read().ok().and_then(|g| g.clone());
+                load_latest_stateless_manifest_incremental(
+                    self.store.as_ref(),
+                    &self.config.prefix,
+                    cached.as_ref(),
+                    known_min,
+                )
+                .map_err(|e| self.manifest_load_error(e))?
+                .unwrap_or_else(|| ResolvedManifestState {
+                    manifest: StatelessManifest::empty(&self.pod_id),
+                    last_full_version: 0,
+                    retired_queue: None,
+                })
+            };
+            self.clear_manifest_fault();
+
+            // Verify every newly uploaded replacement object is still live within commit deadline.
+            for seg in &uploaded_segs {
+                if let Err(reason) =
+                    self.verify_segment_live_within_deadline(seg, cas_started, None)?
+                {
+                    return Err(DbError::Storage(format!(
+                        "{reason}; aborting atomic rewrite CAS without ACK"
+                    )));
+                }
+            }
+
+            // Abort cleanly if ANY segment in the rewrite plan was already retired/replaced
+            // concurrently so we never partially apply or duplicate rows.
+            let active_ids: HashSet<u64> = base_state
+                .manifest
+                .segments
+                .iter()
+                .map(|s| s.segment_id)
+                .collect();
+            if !replace_map.keys().all(|id| active_ids.contains(id)) {
+                return Ok(None);
+            }
+
+            let next_version = base_state.manifest.version.checked_add(1).ok_or_else(|| {
+                DbError::Storage("stateless manifest version overflow".into())
+            })?;
+            let commit_nonce = SpanId::new_random().to_hex();
+            let created_ns = now_unix_nanos();
+
+            // Replace each target segment IN PLACE at its exact manifest rank (or omit when None),
+            // preserving untouched segments and any concurrently appended tail segments.
+            let mut merged_segments: Vec<StatelessManifestSegment> =
+                Vec::with_capacity(base_state.manifest.segments.len());
+            for seg in &base_state.manifest.segments {
+                match replace_map.get(&seg.segment_id) {
+                    Some(Some(new_seg)) => merged_segments.push((*new_seg).clone()),
+                    Some(None) => {}
+                    None => merged_segments.push(seg.clone()),
+                }
+            }
+
+            let candidate = StatelessManifestEntry {
+                version: next_version,
+                parent_version: base_state.manifest.version,
+                created_ns,
+                writer_pod_id: self.pod_id.clone(),
+                commit_nonce: commit_nonce.clone(),
+                format: ManifestFormat::Full {
+                    segments: merged_segments.clone(),
+                },
+            };
+
+            let commit_queue: Option<Arc<RetiredSegmentQueue>> =
+                base_state.retired_queue.as_ref().map(|base_queue| {
+                    let grace = self.config.effective_gc_grace_secs();
+                    let live: HashSet<u64> = merged_segments.iter().map(|s| s.segment_id).collect();
+                    let entries: Vec<RetiredSegmentEntry> = base_queue
+                        .entries
+                        .iter()
+                        .filter(|e| !live.contains(&e.segment.segment_id))
+                        .cloned()
+                        .collect();
+                    Arc::new(RetiredSegmentQueue {
+                        gc_grace_secs: base_queue.gc_grace_secs.max(grace),
+                        entries,
+                    })
+                });
+
+            let target_key = stateless_manifest_key(&self.config.prefix, next_version);
+            let payload = candidate.to_json_bytes_with_queue(commit_queue.as_deref());
+
+            enum CasOutcome {
+                Committed,
+                Competing(StatelessManifestEntry, Option<RetiredSegmentQueue>),
+                AmbiguousRetry,
+            }
+            let outcome = match self.store.put_if_absent(&target_key, &payload) {
+                Ok(true) => CasOutcome::Committed,
+                Ok(false) => match read_manifest_entry_with_queue(
+                    self.store.as_ref(),
+                    &self.config.prefix,
+                    next_version,
+                ) {
+                    Ok((entry, _)) if entry.commit_nonce == candidate.commit_nonce => {
+                        CasOutcome::Committed
+                    }
+                    Ok((entry, queue)) => CasOutcome::Competing(entry, queue),
+                    Err(_) => {
+                        confirmed_losses_only = false;
+                        CasOutcome::AmbiguousRetry
+                    }
+                },
+                Err(put_err) => match read_manifest_entry_with_queue(
+                    self.store.as_ref(),
+                    &self.config.prefix,
+                    next_version,
+                ) {
+                    Ok((entry, _)) if entry.commit_nonce == candidate.commit_nonce => {
+                        CasOutcome::Committed
+                    }
+                    Ok((entry, queue)) => CasOutcome::Competing(entry, queue),
+                    Err(_) => return Err(put_err),
+                },
+            };
+
+            match outcome {
+                CasOutcome::Committed => {
+                    let committed = ResolvedManifestState {
+                        manifest: StatelessManifest {
+                            version: next_version,
+                            parent_version: base_state.manifest.version,
+                            created_ns,
+                            writer_pod_id: self.pod_id.clone(),
+                            commit_nonce,
+                            segments: merged_segments,
+                        },
+                        last_full_version: next_version,
+                        retired_queue: commit_queue,
+                    };
+                    self.full_snapshot_commits.fetch_add(1, Ordering::Relaxed);
+                    self.last_manifest_version
+                        .fetch_max(next_version, Ordering::AcqRel);
+                    if let Ok(mut w) = self.cached_manifest.write()
+                        && w.as_ref().is_none_or(|c| next_version >= c.manifest.version)
+                    {
+                        *w = Some(committed);
+                    }
+                    let _ = self.store.put(
+                        &stateless_current_key(&self.config.prefix),
+                        next_version.to_string().as_bytes(),
+                    );
+                    return Ok(Some((next_version, conflicts)));
+                }
+                CasOutcome::Competing(competing, competing_queue) => {
+                    conflicts = conflicts.saturating_add(1);
+                    self.cas_conflicts.fetch_add(1, Ordering::Relaxed);
+                    known_min = known_min.max(next_version);
+                    let mut next_base = base_state;
+                    apply_manifest_entry(&mut next_base, competing, competing_queue);
+                    retry_base = Some(next_base);
+                    let exp = (attempt as u32).min(6);
+                    let base_ms = 2u64 << exp;
+                    let jitter = rng.next_u64() % (base_ms + 1);
+                    thread::sleep(Duration::from_millis(base_ms + jitter));
+                }
+                CasOutcome::AmbiguousRetry => {
+                    conflicts = conflicts.saturating_add(1);
+                    self.cas_conflicts.fetch_add(1, Ordering::Relaxed);
+                    known_min = known_min.max(next_version);
+                    let exp = (attempt as u32).min(6);
+                    let base_ms = 2u64 << exp;
+                    let jitter = rng.next_u64() % (base_ms + 1);
+                    thread::sleep(Duration::from_millis(base_ms + jitter));
+                }
+            }
+        }
+
+        if confirmed_losses_only {
+            for seg in &uploaded_segs {
+                let _ = self.store.delete(&seg.object_key);
+                if let Some(key) = &seg.tidx_object_key {
+                    let _ = self.store.delete(key);
+                }
+            }
+        }
+        Err(DbError::Storage(format!(
+            "stateless manifest atomic rewrite CAS exceeded {} retries under pod contention",
+            self.config.max_cas_retries.max(1)
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn commit_manifest_change_cas_inner(
         &self,
         new_seg: Option<&StatelessManifestSegment>,
@@ -3873,9 +4104,9 @@ impl StatelessS3Ingestor {
         }
     }
 
-    fn ensure_bg_flusher_started(&self) {
+    fn ensure_bg_flusher_started(&self, allow_zero_interval: bool) {
         if self.core.config.durability != StatelessDurability::Async
-            || self.core.config.flush_interval_ms == 0
+            || (!allow_zero_interval && self.core.config.flush_interval_ms == 0)
         {
             return;
         }
@@ -4070,7 +4301,7 @@ impl StatelessS3Ingestor {
         if incoming_bytes > self.core.config.max_retry_bytes {
             return self.ingest_oversized_async(spans);
         }
-        let (batch_to_flush, prior_accepted_count) = {
+        let (batch_to_flush, prior_accepted_count, deferred_due) = {
             let mut guard = self
                 .core
                 .buffer
@@ -4088,14 +4319,15 @@ impl StatelessS3Ingestor {
                 return Err(e);
             }
             if guard.should_flush(&self.core.config) && !guard.has_active_drain() {
-                (Some(guard.drain_for_flush()), prior_len)
+                (Some(guard.drain_for_flush()), prior_len, false)
             } else {
                 // Spans are safely retained in the retry buffer (or queued behind an active
                 // in-flight drain to preserve commit ordering); count accepted now.
+                let deferred_due = guard.should_flush(&self.core.config);
                 self.core
                     .spans_ingested_total
                     .fetch_add(accepted as u64, Ordering::Relaxed);
-                (None, prior_len)
+                (None, prior_len, deferred_due)
             }
         };
 
@@ -4113,7 +4345,7 @@ impl StatelessS3Ingestor {
                         false
                     };
                     if needs_followup {
-                        self.ensure_bg_flusher_started();
+                        self.ensure_bg_flusher_started(true);
                     }
                     self.core
                         .spans_ingested_total
@@ -4145,7 +4377,7 @@ impl StatelessS3Ingestor {
                         eprintln!(
                             "[trajectdb] stateless async flush failed (retained in retry buffer, returning 200 to prevent duplicate OTLP retries): {flush_err}"
                         );
-                        self.ensure_bg_flusher_started();
+                        self.ensure_bg_flusher_started(true);
                         Ok(StatelessFlushReceipt {
                             flushed: false,
                             spans_accepted: accepted,
@@ -4185,7 +4417,7 @@ impl StatelessS3Ingestor {
                 }
             }
         } else {
-            self.ensure_bg_flusher_started();
+            self.ensure_bg_flusher_started(deferred_due);
             Ok(StatelessFlushReceipt {
                 flushed: false,
                 spans_accepted: accepted,
@@ -4338,7 +4570,7 @@ impl StatelessS3Ingestor {
             false
         };
         if needs_followup {
-            self.ensure_bg_flusher_started();
+            self.ensure_bg_flusher_started(true);
         }
         match upload_res {
             Ok(mut receipt) => {
@@ -4616,23 +4848,23 @@ impl StatelessS3Ingestor {
             }
         }
 
-        // Drop winning tombstones ONLY when compacting every active segment; retain winning
-        // tombstones during partial compaction so uncompacted segments never resurrect deleted rows!
-        let retain_tombstones = !compacting_all;
+        // Drop winning tombstones ONLY when compacting every active segment; during partial
+        // compaction preserve winning tombstones, clear partial masks on unversioned delete
+        // barriers, and keep distinct older versions separate under versioned partial winners so
+        // uncompacted segments never resurrect deleted fields or supply the wrong older version.
         let mut output_spans = Vec::with_capacity(winners.len());
         let mut tombstones_retained = 0usize;
         let mut tombstones_dropped = 0usize;
         for key in key_order {
             if let Some(merger) = winners.remove(&key) {
-                let (_, del, _, span) = merger.finalize();
-                if del {
-                    if retain_tombstones {
+                let (rows, dropped) = merger.finalize_for_partial_compaction(compacting_all);
+                if dropped {
+                    tombstones_dropped += 1;
+                }
+                for span in rows {
+                    if span.is_lww_deleted() {
                         tombstones_retained += 1;
-                        output_spans.push(span);
-                    } else {
-                        tombstones_dropped += 1;
                     }
-                } else {
                     output_spans.push(span);
                 }
             }
@@ -4720,6 +4952,78 @@ impl StatelessS3Ingestor {
         }
 
         Ok(Some((manifest_version, new_seg_opt)))
+    }
+
+    /// Atomically replace or retire multiple segments in one `ManifestFormat::Full` CAS commit,
+    /// preserving each replaced segment's exact manifest rank. Used by `DELETE` / `DELETE USER`
+    /// so partial-span base losers and winners are never split across crashable manifest commits.
+    fn commit_multi_replacement(
+        &self,
+        plan: &[(u64, Vec<Span>)],
+    ) -> Result<Option<u64>> {
+        let mut uploaded: Vec<(u64, Option<StatelessManifestSegment>)> =
+            Vec::with_capacity(plan.len());
+        let mut total_uploaded_bytes = 0u64;
+        let mut earliest_cas_started: Option<Instant> = None;
+        for (old_id, spans) in plan {
+            if spans.is_empty() {
+                uploaded.push((*old_id, None));
+            } else {
+                match self.core.encode_and_upload_segment(spans) {
+                    Ok((seg_entry, _, up_bytes, started)) => {
+                        total_uploaded_bytes = total_uploaded_bytes.saturating_add(up_bytes);
+                        earliest_cas_started = Some(match earliest_cas_started {
+                            Some(prev) => prev.min(started),
+                            None => started,
+                        });
+                        uploaded.push((*old_id, Some(seg_entry)));
+                    }
+                    Err(e) => {
+                        self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                        for (_, seg_opt) in &uploaded {
+                            if let Some(orphan) = seg_opt {
+                                let _ = self.core.store.delete(&orphan.object_key);
+                                if let Some(ref tk) = orphan.tidx_object_key {
+                                    let _ = self.core.store.delete(tk);
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let cas_res = self
+            .core
+            .commit_manifest_multi_replace_cas(&uploaded, earliest_cas_started);
+        let Some((manifest_version, _)) = cas_res.inspect_err(|_| {
+            self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+        })?
+        else {
+            for (_, seg_opt) in &uploaded {
+                if let Some(orphan) = seg_opt {
+                    let _ = self.core.store.delete(&orphan.object_key);
+                    if let Some(ref tk) = orphan.tidx_object_key {
+                        let _ = self.core.store.delete(tk);
+                    }
+                }
+            }
+            return Ok(None);
+        };
+        let new_count = uploaded.iter().filter(|(_, s)| s.is_some()).count() as u64;
+        self.core
+            .bytes_uploaded
+            .fetch_add(total_uploaded_bytes, Ordering::Relaxed);
+        self.core.cas_commits.fetch_add(1, Ordering::Relaxed);
+        self.core
+            .last_manifest_version
+            .fetch_max(manifest_version, Ordering::AcqRel);
+        if new_count > 0 {
+            self.core
+                .segments_flushed
+                .fetch_add(new_count, Ordering::Relaxed);
+        }
+        Ok(Some(manifest_version))
     }
 
     /// Count the inputs actually committed, including any intermediate
@@ -7338,43 +7642,62 @@ impl StatelessS3ServerEngine {
         mut visit: impl FnMut(&mut [Span]) -> Result<()>,
     ) -> Result<()> {
         let losers = self.superseded_rows(segments)?;
-        let mut partial_winner_keys: HashSet<SpanLwwKey> = HashSet::new();
-        for (seg, skip) in segments.iter().zip(&losers) {
-            for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                if !skip.contains(row as u32)
-                    && !sp.is_lww_deleted()
-                    && sp.has_incomplete_partial_mask()
-                {
-                    partial_winner_keys.insert(sp.lww_key());
-                }
-            }
-        }
         let mut merged_winners: HashMap<SpanLwwKey, Span> = HashMap::new();
-        if !partial_winner_keys.is_empty() {
-            let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
-                HashMap::with_capacity(partial_winner_keys.len());
-            for (seg_idx, seg) in segments.iter().enumerate() {
-                for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                    let key = sp.lww_key();
-                    if !partial_winner_keys.contains(&key) {
-                        continue;
+        // A JSON-ingested single-revision span carries `ATTR_PARTIAL_MASK` without having any
+        // older version. Only keys that actually have at least one superseded row in `losers`
+        // can ever inherit fields from an older revision.
+        if losers.iter().any(|b| !b.is_empty()) {
+            let mut multi_rev_keys: HashSet<SpanLwwKey> = HashSet::new();
+            for (seg, skip) in segments.iter().zip(&losers) {
+                if skip.is_empty() {
+                    continue;
+                }
+                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    if skip.contains(row as u32) {
+                        multi_rev_keys.insert(sp.lww_key());
                     }
-                    let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
-                    let ver = sp.lww_version();
-                    let del = sp.is_lww_deleted();
-                    match mergers.get_mut(&key) {
-                        Some(m) => {
-                            m.push(ver, del, rank, sp);
-                        }
-                        None => {
-                            mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp));
+                }
+            }
+            let mut partial_winner_keys: HashSet<SpanLwwKey> = HashSet::new();
+            for (seg, skip) in segments.iter().zip(&losers) {
+                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    if !skip.contains(row as u32)
+                        && !sp.is_lww_deleted()
+                        && sp.has_incomplete_partial_mask()
+                    {
+                        let key = sp.lww_key();
+                        if multi_rev_keys.contains(&key) {
+                            partial_winner_keys.insert(key);
                         }
                     }
                 }
             }
-            for (key, merger) in mergers {
-                let (_, _, _, merged) = merger.finalize();
-                merged_winners.insert(key, merged);
+            if !partial_winner_keys.is_empty() {
+                let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                    HashMap::with_capacity(partial_winner_keys.len());
+                for (seg_idx, seg) in segments.iter().enumerate() {
+                    for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                        let key = sp.lww_key();
+                        if !partial_winner_keys.contains(&key) {
+                            continue;
+                        }
+                        let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                        let ver = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        match mergers.get_mut(&key) {
+                            Some(m) => {
+                                m.push(ver, del, rank, sp);
+                            }
+                            None => {
+                                mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp));
+                            }
+                        }
+                    }
+                }
+                for (key, merger) in mergers {
+                    let (_, _, _, merged) = merger.finalize();
+                    merged_winners.insert(key, merged);
+                }
             }
         }
         for (seg, skip) in segments.iter().zip(losers) {
@@ -7399,24 +7722,15 @@ impl StatelessS3ServerEngine {
         Ok(())
     }
 
-    // Rewrite one immutable input with surviving rows, or retire a batch of
-    // inputs that keep no rows, in one Full commit. The CAS checks that every
-    // input is still live, but concurrent append-only commits do not invalidate
-    // the plan. A replacement keeps the rank of its input.
-    fn commit_filtered_segments(
-        &self,
-        retired: &[StatelessSegmentMeta],
-        spans: &[Span],
-    ) -> Result<Option<StatelessSegmentMeta>> {
-        // Inputs of a delete or erasure rewrite hold the deleted rows, so they are not queued:
-        // orphan GC reclaims them by object age, as before the queued format.
-        let result = self
-            .ingestor
-            .commit_replacement(retired, spans, None, RetireMode::Drop);
+    // Rewrite or retire every affected segment of a delete or erasure in one
+    // atomic `ManifestFormat::Full` CAS commit, preserving each segment's rank.
+    fn commit_filtered_multi(&self, plan: &[(u64, Vec<Span>)]) -> Result<()> {
+        let result = self.ingestor.commit_multi_replacement(plan);
         self.reader.invalidate_poll_ttl();
-        result?.map(|(_, replacement)| replacement).ok_or_else(|| {
+        result?.ok_or_else(|| {
             DbError::Storage("stateless delete input was concurrently replaced; retry".into())
-        })
+        })?;
+        Ok(())
     }
 
     /// Ordinary deletion predicates run only on live rows. In particular a
@@ -7476,54 +7790,96 @@ impl StatelessS3ServerEngine {
             .map(|m| m.segments)
             .unwrap_or_default();
 
-        // Detect keys with at least one incomplete partial row so each partial revision inherits
-        // omitted fields (such as `user_id`) from its strictly older predecessors.
-        let mut partial_keys: HashSet<SpanLwwKey> = HashSet::new();
+        // Detect keys that ACTUALLY have >= 2 revisions AND at least one incomplete partial row.
+        // Single-revision JSON spans carry `ATTR_PARTIAL_MASK` without any older revision and must
+        // NEVER be collected into RAM.
+        let hash_key = |k: &SpanLwwKey| -> u64 {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            k.hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut seen_hashes: HashSet<u64> = HashSet::new();
+        let mut dup_hashes: HashSet<u64> = HashSet::new();
         for sp in &buffered_spans {
-            if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
-                partial_keys.insert(sp.lww_key());
+            let h = hash_key(&sp.lww_key());
+            if !seen_hashes.insert(h) {
+                dup_hashes.insert(h);
             }
         }
         for seg in &segments {
             for sp in self.read_spans(seg, None)? {
-                if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
-                    partial_keys.insert(sp.lww_key());
+                let h = hash_key(&sp.lww_key());
+                if !seen_hashes.insert(h) {
+                    dup_hashes.insert(h);
                 }
             }
         }
+        drop(seen_hashes);
 
         let mut resolved_by_rank: HashMap<u128, Span> = HashMap::new();
-        if !partial_keys.is_empty() {
-            let mut per_key: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> =
-                HashMap::with_capacity(partial_keys.len());
-            for (seg_idx, seg) in segments.iter().enumerate() {
-                for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+        if !dup_hashes.is_empty() {
+            let mut key_counts: HashMap<SpanLwwKey, (u32, bool)> = HashMap::new();
+            for sp in &buffered_spans {
+                let key = sp.lww_key();
+                if !dup_hashes.contains(&hash_key(&key)) {
+                    continue;
+                }
+                let entry = key_counts.entry(key).or_insert((0, false));
+                entry.0 = entry.0.saturating_add(1);
+                if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
+                    entry.1 = true;
+                }
+            }
+            for seg in &segments {
+                for sp in self.read_spans(seg, None)? {
+                    let key = sp.lww_key();
+                    if !dup_hashes.contains(&hash_key(&key)) {
+                        continue;
+                    }
+                    let entry = key_counts.entry(key).or_insert((0, false));
+                    entry.0 = entry.0.saturating_add(1);
+                    if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
+                        entry.1 = true;
+                    }
+                }
+            }
+            let partial_keys: HashSet<SpanLwwKey> = key_counts
+                .into_iter()
+                .filter_map(|(k, (cnt, has_partial))| (cnt >= 2 && has_partial).then_some(k))
+                .collect();
+            if !partial_keys.is_empty() {
+                let mut per_key: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> =
+                    HashMap::with_capacity(partial_keys.len());
+                for (seg_idx, seg) in segments.iter().enumerate() {
+                    for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                        let key = sp.lww_key();
+                        if !partial_keys.contains(&key) {
+                            continue;
+                        }
+                        let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                        let ver = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        per_key.entry(key).or_default().push((ver, del, rank, sp));
+                    }
+                }
+                let buf_seg_idx = segments.len() as u128;
+                for (row_idx, sp) in buffered_spans.iter().enumerate() {
                     let key = sp.lww_key();
                     if !partial_keys.contains(&key) {
                         continue;
                     }
-                    let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                    let rank = (buf_seg_idx << 64) | (row_idx as u128);
                     let ver = sp.lww_version();
                     let del = sp.is_lww_deleted();
-                    per_key.entry(key).or_default().push((ver, del, rank, sp));
+                    per_key
+                        .entry(key)
+                        .or_default()
+                        .push((ver, del, rank, sp.clone()));
                 }
-            }
-            let buf_seg_idx = segments.len() as u128;
-            for (row_idx, sp) in buffered_spans.iter().enumerate() {
-                let key = sp.lww_key();
-                if !partial_keys.contains(&key) {
-                    continue;
+                for (_, revs) in per_key {
+                    resolved_by_rank.extend(resolve_partial_revisions_by_rank(revs));
                 }
-                let rank = (buf_seg_idx << 64) | (row_idx as u128);
-                let ver = sp.lww_version();
-                let del = sp.is_lww_deleted();
-                per_key
-                    .entry(key)
-                    .or_default()
-                    .push((ver, del, rank, sp.clone()));
-            }
-            for (_, revs) in per_key {
-                resolved_by_rank.extend(resolve_partial_revisions_by_rank(revs));
             }
         }
 
@@ -7559,42 +7915,58 @@ impl StatelessS3ServerEngine {
         let Some(manifest) = self.refresh_manifest()? else {
             return Ok(0);
         };
-        let mut segments = manifest.segments;
+        let segments = manifest.segments;
         let losers = self.superseded_rows(&segments)?;
 
-        // Identify any visited live row (winner, or hidden partial loser when `include_hidden`)
-        // with an incomplete partial presence mask so predicates and erasure callbacks see
-        // inherited identity/ownership fields while preserving each revision's own payloads.
-        let mut partial_keys: HashSet<SpanLwwKey> = HashSet::new();
-        for (i, seg) in segments.iter().enumerate() {
-            for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                let loser = losers[i].contains(row as u32);
-                if (include_hidden || !loser)
-                    && !sp.is_lww_deleted()
-                    && sp.has_incomplete_partial_mask()
-                {
-                    partial_keys.insert(sp.lww_key());
+        // Only keys that actually have at least one superseded row in `losers` can inherit fields
+        // from an older revision; single-revision JSON spans carry `ATTR_PARTIAL_MASK` without
+        // having any older version and must NOT be buffered into RAM.
+        let mut resolved_by_rank: HashMap<u128, Span> = HashMap::new();
+        if losers.iter().any(|b| !b.is_empty()) {
+            let mut multi_rev_keys: HashSet<SpanLwwKey> = HashSet::new();
+            for (i, seg) in segments.iter().enumerate() {
+                if losers[i].is_empty() {
+                    continue;
+                }
+                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    if losers[i].contains(row as u32) {
+                        multi_rev_keys.insert(sp.lww_key());
+                    }
                 }
             }
-        }
-        let mut resolved_by_rank: HashMap<u128, Span> = HashMap::new();
-        if !partial_keys.is_empty() {
-            let mut per_key: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> =
-                HashMap::with_capacity(partial_keys.len());
+            let mut partial_keys: HashSet<SpanLwwKey> = HashSet::new();
             for (i, seg) in segments.iter().enumerate() {
                 for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                    let key = sp.lww_key();
-                    if !partial_keys.contains(&key) {
-                        continue;
+                    let loser = losers[i].contains(row as u32);
+                    if (include_hidden || !loser)
+                        && !sp.is_lww_deleted()
+                        && sp.has_incomplete_partial_mask()
+                    {
+                        let key = sp.lww_key();
+                        if multi_rev_keys.contains(&key) {
+                            partial_keys.insert(key);
+                        }
                     }
-                    let rank = ((i as u128) << 64) | (row as u128);
-                    let ver = sp.lww_version();
-                    let del = sp.is_lww_deleted();
-                    per_key.entry(key).or_default().push((ver, del, rank, sp));
                 }
             }
-            for (_, revs) in per_key {
-                resolved_by_rank.extend(resolve_partial_revisions_by_rank(revs));
+            if !partial_keys.is_empty() {
+                let mut per_key: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> =
+                    HashMap::with_capacity(partial_keys.len());
+                for (i, seg) in segments.iter().enumerate() {
+                    for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                        let key = sp.lww_key();
+                        if !partial_keys.contains(&key) {
+                            continue;
+                        }
+                        let rank = ((i as u128) << 64) | (row as u128);
+                        let ver = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        per_key.entry(key).or_default().push((ver, del, rank, sp));
+                    }
+                }
+                for (_, revs) in per_key {
+                    resolved_by_rank.extend(resolve_partial_revisions_by_rank(revs));
+                }
             }
         }
 
@@ -7619,8 +7991,8 @@ impl StatelessS3ServerEngine {
                 if matches(&mut span)? {
                     matched = true;
                     drop_loser_keys.insert(key);
-                    // The first rewrite pass drops losers of matched keys. Only remap actual
-                    // winners by key or a matching loser of a full rewrite could delete a survivor.
+                    // Only select actual winners for deletion/watermarking so a matching loser of
+                    // a full rewrite never deletes a surviving successor.
                     if !loser {
                         selected[i].insert(row as u32);
                         removed += usize::from(!tombstone);
@@ -7632,87 +8004,44 @@ impl StatelessS3ServerEngine {
             return Ok(0);
         }
         before_commit()?;
-        // Inputs left with no rows are retired together, one commit per pass.
-        let mut retired: Vec<StatelessSegmentMeta> = Vec::new();
-        // Retire superseded versions ONLY for matched keys before deleting any winners.
-        // Leaving losers of unrelated keys intact preserves inherited base fields for
-        // other partially updated spans that have not yet been compacted.
-        for (i, skip) in losers.into_iter().enumerate() {
-            if skip.is_empty() {
-                continue;
-            }
-            let mut spans = self.read_spans(&segments[i], None)?;
-            let mut keys = HashSet::new();
-            let mut dropped_any = false;
-            let mut row = 0;
-            spans.retain(|sp| {
-                if selected[i].contains(row) {
-                    keys.insert(sp.lww_key());
-                }
-                let drop_row = skip.contains(row) && drop_loser_keys.contains(&sp.lww_key());
-                if drop_row {
-                    dropped_any = true;
-                }
-                row += 1;
-                !drop_row
-            });
-            if !dropped_any {
-                continue;
-            }
-            if spans.is_empty() {
-                // Only superseded rows, so no selected winner needs remapping.
-                retired.push(segments[i].clone());
-                continue;
-            }
-            let replacement =
-                self.commit_filtered_segments(std::slice::from_ref(&segments[i]), &spans)?;
-            if !keys.is_empty() {
-                // Segment encoding sorts rows; remap the already evaluated
-                // predicate rather than evaluating it again after a mutation.
-                segments[i] = replacement.ok_or_else(|| {
-                    DbError::Storage("missing stateless delete winners".into())
-                })?;
-                selected[i] = RoaringBitmap32::new();
-                for (row, sp) in self.read_spans(&segments[i], None)?.into_iter().enumerate() {
-                    if keys.remove(&sp.lww_key()) {
-                        selected[i].insert(row as u32);
-                    }
-                }
-                if !keys.is_empty() {
-                    return Err(DbError::Storage("lost stateless delete winners".into()));
-                }
-            }
-        }
-        // Still before deleting any winner.
-        if !retired.is_empty() {
-            let _ = self.commit_filtered_segments(&retired, &[])?;
-            retired.clear();
-        }
-        for (seg, delete) in segments.iter().zip(selected) {
-            if delete.is_empty() {
+        // Build the complete per-segment rewrite/retirement plan (dropping losers of matched keys
+        // and deleting or payload-stripping selected winners) and commit EVERY touched segment
+        // atomically in ONE `ManifestFormat::Full` CAS commit so a crash or S3 error can never
+        // drop a partial span's base row while leaving the partial winner orphaned without user_id.
+        let mut rewrite_plan: Vec<(u64, Vec<Span>)> = Vec::new();
+        for (i, seg) in segments.iter().enumerate() {
+            let skip = &losers[i];
+            let delete = &selected[i];
+            if skip.is_empty() && delete.is_empty() {
                 continue;
             }
             let mut spans = self.read_spans(seg, None)?;
-            let mut row = 0;
+            let mut modified = false;
+            let mut row = 0u32;
             spans.retain_mut(|span| {
-                let erase = delete.contains(row);
+                let r = row;
                 row += 1;
-                if erase && span.is_lww_deleted() {
-                    // Retain the winning watermark until ordinary compaction
-                    // can retire it. Removing it here would allow stale resends.
-                    *span = erased_tombstone(span);
-                    return true;
+                if skip.contains(r) && drop_loser_keys.contains(&span.lww_key()) {
+                    modified = true;
+                    return false;
                 }
-                !erase
+                if delete.contains(r) {
+                    modified = true;
+                    if span.is_lww_deleted() {
+                        // Retain the winning watermark until ordinary compaction can retire it.
+                        *span = erased_tombstone(span);
+                        return true;
+                    }
+                    return false;
+                }
+                true
             });
-            if spans.is_empty() {
-                retired.push(seg.clone());
-            } else {
-                let _ = self.commit_filtered_segments(std::slice::from_ref(seg), &spans)?;
+            if modified {
+                rewrite_plan.push((seg.segment_id, spans));
             }
         }
-        if !retired.is_empty() {
-            let _ = self.commit_filtered_segments(&retired, &[])?;
+        if !rewrite_plan.is_empty() {
+            self.commit_filtered_multi(&rewrite_plan)?;
         }
         // Refresh at once so this writer serves the new manifest and evicts the retired segments
         // from its RAM, disk, NVMe and block caches (`TRA-203`). The delete has already
@@ -7996,8 +8325,27 @@ impl StatelessS3ServerEngine {
         let result = self.ingestor.compact_until_idle();
         // Earlier passes may have committed even if the last one failed.
         self.reader.invalidate_poll_ttl();
-        self.reader.refresh_manifest()?;
+        let manifest = self.reader.refresh_manifest()?;
         let (merged, _) = result?;
+        // Size-tiered compaction intentionally skips sealed segments (`>= COMPACT_TARGET_*`).
+        // Probe every listed sealed segment's footer BEFORE orphan GC can delete retired input
+        // segments so a corrupt or unreadable large segment fails closed instead of letting GC
+        // delete the only readable input files.
+        if let Some(ref m) = manifest {
+            let kr = self.key_ring.as_deref().cloned();
+            for seg in &m.segments {
+                if is_stateless_segment_sealed(seg) {
+                    let placeholder = remote_segment_placeholder(seg.segment_id);
+                    let _ = ColumnarSegment::open_remote_with_keyring(
+                        placeholder,
+                        seg.object_key.clone(),
+                        seg.file_size_bytes,
+                        Arc::clone(&self.uncached_store),
+                        kr.clone(),
+                    )?;
+                }
+            }
+        }
         Ok((merged, self.gc_orphans_configured()?))
     }
 
@@ -10287,5 +10635,154 @@ mod tests {
         );
         // At threshold 2, the 2 unsealed segments ARE selected (and sealed segments are skipped).
         assert_eq!(select_stateless_compaction_run(&segs, 2), Some(512..514));
+    }
+
+    #[test]
+    fn test_async_flush_interval_zero_drains_queued_batch_without_next_request() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: false,
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_flush_interval_zero_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 100,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 4 * 1024 * 1024,
+            flush_interval_ms: 0,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "flush-zero".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+        // Request 1 starts draining immediately (flush_interval_ms == 0) and blocks in PUT.
+        thread::scope(|s| {
+            let ing = &ingestor;
+            let h1 = s.spawn(move || ing.ingest_spans(vec![make_span(1_000, "gpt-5")]).unwrap());
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("request 1 must enter PUT");
+
+            // Request 2 arrives while Request 1 is draining: must queue behind active drain.
+            let r2 = ing.ingest_spans(vec![make_span(2_000, "gpt-5")]).unwrap();
+            assert!(!r2.flushed);
+            assert_eq!(r2.spans_accepted, 1);
+
+            // Unblock Request 1: Request 2's spans must drain automatically WITHOUT a 3rd request!
+            release_guard.0.take().unwrap().send(()).unwrap();
+            let r1 = h1.join().unwrap();
+            assert!(r1.flushed);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ing.stats().spans_buffered > 0 || ing.current_manifest_version().unwrap() < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "with flush_interval_ms == 0, queued spans must flush automatically without waiting for another request"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let reader =
+            StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg).unwrap();
+        assert_eq!(reader.scan_all().unwrap().len(), 2);
+        drop(ingestor);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_compact_and_gc_refuses_gc_when_sealed_segment_is_unreadable() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_sealed_unreadable_gc_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            prefix: "sealed-unreadable".into(),
+            local_cache_dir: cache_dir.clone(),
+            manifest_poll_ttl_ms: 0,
+            ..StatelessS3Config::default()
+        };
+        let engine = StatelessS3ServerEngine::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            cfg.clone(),
+            None,
+        )
+        .unwrap();
+
+        // Seed a manifest listing one unreadable "sealed" segment (`file_size_bytes >= 16 MiB`)
+        // alongside an old orphan `.tseg` object that GC would otherwise delete.
+        let sealed_key = stateless_segment_key_with_ts(&cfg.prefix, 1_700_000_000, 1);
+        store.put(&sealed_key, b"corrupt-not-a-valid-tseg").unwrap();
+        let old_input_key = stateless_segment_key_with_ts(&cfg.prefix, 1_600_000_000, 2);
+        store.put(&old_input_key, b"readable-older-input").unwrap();
+
+        let manifest = StatelessManifestEntry {
+            version: 1,
+            parent_version: 0,
+            created_ns: 1_700_000_000_000_000_000,
+            writer_pod_id: "pod-1".into(),
+            commit_nonce: "nonce-1".into(),
+            format: ManifestFormat::Full {
+                segments: vec![StatelessManifestSegment {
+                    segment_id: 1,
+                    object_key: sealed_key.clone(),
+                    tidx_object_key: None,
+                    file_size_bytes: COMPACT_TARGET_SEGMENT_BYTES,
+                    row_count: 100,
+                    min_ts: 1,
+                    max_ts: 100,
+                    pod_id: "pod-1".into(),
+                    created_ns: 1_700_000_000_000_000_000,
+                    models: vec![],
+                    providers: vec![],
+                    agents: vec![],
+                    tools: vec![],
+                    experiments: vec![],
+                    min_duration_ns: 0,
+                    max_duration_ns: 1,
+                    trace_bloom_b64: None,
+                    has_tombstones: false,
+                    has_lww: false,
+                }],
+            },
+        };
+        store
+            .put(
+                &stateless_manifest_key(&cfg.prefix, 1),
+                &manifest.to_json_bytes(),
+            )
+            .unwrap();
+
+        assert!(
+            engine.compact_and_gc().is_err(),
+            "compact_and_gc must fail closed when a listed sealed segment is unreadable"
+        );
+        assert!(
+            store.exists(&old_input_key).unwrap(),
+            "unreadable sealed segment must prevent orphan GC from deleting older readable input files"
+        );
+        drop(engine);
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

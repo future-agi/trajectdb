@@ -566,3 +566,64 @@ fn stateless_delete_user_and_delete_where_wait_for_in_flight_async_drain() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn stateless_delete_user_partial_span_commits_atomically_in_single_manifest_version() -> Result<()> {
+    let f = Fixture::new();
+    let db = f.open()?;
+    let eng = db.stateless_s3().unwrap();
+
+    let parse_span = |raw: &str| -> Result<Span> {
+        let j = trajectdb::codec::json::parse(raw)?;
+        Span::from_json(&j)
+    };
+
+    let t_alice = TraceId::new_random().to_hex();
+    let s_alice = SpanId::new_random().to_hex();
+    let t_bob = TraceId::new_random().to_hex();
+    let s_bob = SpanId::new_random().to_hex();
+
+    // Segment 1: base rows for alice and bob; Segment 2: partial updates omitting user_id.
+    let alice_base = parse_span(&format!(
+        r#"{{"trace_id":"{t_alice}","span_id":"{s_alice}","user_id":"alice","name":"chat","start_ns":1730000000000000000}}"#
+    ))?;
+    let bob_base = parse_span(&format!(
+        r#"{{"trace_id":"{t_bob}","span_id":"{s_bob}","user_id":"bob","name":"chat","start_ns":1730000000000000000}}"#
+    ))?;
+    db.ingest_spans(vec![alice_base, bob_base])?;
+
+    let alice_partial = parse_span(&format!(
+        r#"{{"trace_id":"{t_alice}","span_id":"{s_alice}","output":"alice-secret-partial"}}"#
+    ))?;
+    let bob_partial = parse_span(&format!(
+        r#"{{"trace_id":"{t_bob}","span_id":"{s_bob}","output":"bob-live-partial"}}"#
+    ))?;
+    db.ingest_spans(vec![alice_partial, bob_partial])?;
+
+    let ver_before = eng.refresh_manifest()?.unwrap().version;
+    db.delete_user_data("alice")?;
+    let ver_after = eng.refresh_manifest()?.unwrap().version;
+
+    // Both Segment 1 (alice_base) and Segment 2 (alice_partial) must be rewritten atomically in
+    // ONE single manifest version (zero intermediate state where base is gone while partial remains).
+    assert_eq!(
+        ver_after,
+        ver_before + 1,
+        "DELETE USER across base loser + partial winner segments must commit atomically in 1 manifest version ({ver_before} -> {ver_after})"
+    );
+    assert_eq!(
+        db.query("SELECT user_id, output_text FROM spans")?.rows,
+        vec![vec![
+            J::String("bob".into()),
+            J::String("bob-live-partial".into()),
+        ]]
+    );
+    for sp in physical(&db)? {
+        assert!(
+            !sp.to_json()
+                .to_canonical_string()
+                .contains("alice-secret-partial")
+        );
+    }
+    Ok(())
+}
