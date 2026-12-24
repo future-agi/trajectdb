@@ -25047,6 +25047,7 @@ fn track_migration_pending_table_ddl_stmt(
         | Statement::RevokeRole { .. }
         | Statement::ShowRoles
         | Statement::SetRole { .. }
+        | Statement::SetRuntimeSetting { .. }
         | Statement::CreatePolicy { .. }
         | Statement::DropPolicy { .. }
         | Statement::ShowPolicies

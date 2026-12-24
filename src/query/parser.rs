@@ -1309,13 +1309,32 @@ impl Parser<'_> {
                     strict_pinned,
                 });
             }
-            self.expect_kw("ROLE")?;
-            let role_name = if self.eat_kw("NONE") {
-                None
-            } else {
-                Some(self.expect_str_or_ident()?)
+            if self.eat_kw("ROLE") {
+                let role_name = if self.eat_kw("NONE") {
+                    None
+                } else {
+                    Some(self.expect_str_or_ident()?)
+                };
+                return Ok(Statement::SetRole { role_name });
+            }
+            let key = self.expect_str_or_ident()?;
+            if !matches!(self.peek(), Token::Eq) {
+                return Err(DbError::QueryParse(
+                    "expected ROLE, GEO RESIDENCY, or '=' in SET statement".into(),
+                ));
+            }
+            self.advance();
+            let value = match self.advance() {
+                Token::StringLit(s) | Token::QuotedIdent(s) | Token::Ident(s) => s,
+                Token::IntLit(i) => i.to_string(),
+                Token::FloatLit(f) => f.to_string(),
+                other => {
+                    return Err(DbError::QueryParse(format!(
+                        "invalid value in SET statement: {other:?}"
+                    )));
+                }
             };
-            return Ok(Statement::SetRole { role_name });
+            return Ok(Statement::SetRuntimeSetting { key, value });
         }
         if self.eat_kw("RESET") {
             self.expect_kw("ROLE")?;

@@ -3736,6 +3736,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--nvme-cache-gb",
             "--max-query-ms",
             "--max-query-memory-mb",
+            "--max-vector-memory-mb",
+            "--ivf-cache-mb",
             "--rate-limit-rps",
             "--cors-allow-origin",
             "--cors-allow-origins",
@@ -4241,6 +4243,15 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     {
         let mb = parse_guardrail_uint::<usize>(&raw, "--max-query-memory-mb", "megabytes")?;
         cfg.max_query_memory_bytes = mb.saturating_mul(1024 * 1024);
+    }
+    if let Some(raw) = parsed.val_or_env("--max-vector-memory-mb", "TRAJECTDB_MAX_VECTOR_MEMORY_MB")
+    {
+        let mb = parse_guardrail_uint::<usize>(&raw, "--max-vector-memory-mb", "megabytes")?;
+        cfg.max_vector_memory_bytes = (mb > 0).then(|| mb.saturating_mul(1024 * 1024));
+    }
+    if let Some(raw) = parsed.val_or_env("--ivf-cache-mb", "TRAJECTDB_IVF_CACHE_MB") {
+        let mb = parse_guardrail_uint::<usize>(&raw, "--ivf-cache-mb", "megabytes")?;
+        cfg.ivf_cache_bytes = Some(mb.saturating_mul(1024 * 1024));
     }
     let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
         Some(raw) => {
@@ -5055,6 +5066,8 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--raft-peer-token",
             "--max-query-ms",
             "--max-query-memory-mb",
+            "--max-vector-memory-mb",
+            "--ivf-cache-mb",
             "--rate-limit-rps",
             "--cors-allow-origin",
             "--cors-allow-origins",
@@ -5255,6 +5268,22 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             }
             None => None,
         };
+    let max_vector_memory_bytes =
+        match parsed.val_or_env("--max-vector-memory-mb", "TRAJECTDB_MAX_VECTOR_MEMORY_MB") {
+            Some(raw) => {
+                let mb =
+                    parse_guardrail_uint::<usize>(&raw, "--max-vector-memory-mb", "megabytes")?;
+                (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
+            }
+            None => None,
+        };
+    let ivf_cache_bytes = match parsed.val_or_env("--ivf-cache-mb", "TRAJECTDB_IVF_CACHE_MB") {
+        Some(raw) => {
+            let mb = parse_guardrail_uint::<usize>(&raw, "--ivf-cache-mb", "megabytes")?;
+            Some(mb.saturating_mul(1024 * 1024))
+        }
+        None => None,
+    };
     let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
         Some(raw) => {
             Some(parse_guardrail_uint::<u64>(&raw, "--rate-limit-rps", "requests per second")?)
@@ -5418,6 +5447,12 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         }
         if let Some(bytes) = max_query_memory_bytes {
             cfg.max_query_memory_bytes = bytes;
+        }
+        if let Some(bytes) = max_vector_memory_bytes {
+            cfg.max_vector_memory_bytes = Some((bytes / shard_count).max(1024 * 1024));
+        }
+        if let Some(bytes) = ivf_cache_bytes {
+            cfg.ivf_cache_bytes = Some((bytes / shard_count).max(1024 * 1024));
         }
         if let Some(ref reg) = region_id {
             cfg = cfg.with_region_id(reg.clone());

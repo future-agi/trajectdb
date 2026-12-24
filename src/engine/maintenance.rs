@@ -490,13 +490,21 @@ impl TrajectDb {
             let _ = collect_multimodal_vector_tenants(&db.eval_lsm, &mut multimodal_vector_tenants);
             let remote_excluded_ids = std::mem::take(&mut indexes.remote_excluded_ids);
             let remote_excluded_traces = std::mem::take(&mut indexes.remote_excluded_traces);
+            let max_vector_memory_bytes = indexes.max_vector_memory_bytes;
+            let ivf_default_rabitq_bits = indexes.ivf_default_rabitq_bits;
+            let mut rebuilt_vector = rebuilt.vector;
+            rebuilt_vector.set_memory_budget_bytes(max_vector_memory_bytes);
+            let mut rebuilt_parts = rebuilt.vector_partitions;
+            for part in rebuilt_parts.values_mut() {
+                part.set_memory_budget_bytes(max_vector_memory_bytes);
+            }
             let old = std::mem::replace(
                 &mut *indexes,
                 SecondaryIndexes {
                     fulltext: rebuilt.fulltext,
                     fulltext_complete: rebuilt.complete,
-                    vector: rebuilt.vector,
-                    vector_partitions: rebuilt.vector_partitions,
+                    vector: rebuilt_vector,
+                    vector_partitions: rebuilt_parts,
                     vector_partition_dims: rebuilt.vector_partition_dims,
                     multimodal_vector_tenants,
                     skipped_explicit_dims: rebuilt.skipped_explicit_dims,
@@ -515,6 +523,8 @@ impl TrajectDb {
                     ivf_delta_dirty: false,
                     dirty: true,
                     has_unpersisted_erasure: false,
+                    max_vector_memory_bytes,
+                    ivf_default_rabitq_bits,
                 },
             );
             db.data_generation.fetch_add(1, Ordering::Release);

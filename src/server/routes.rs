@@ -16028,25 +16028,63 @@ fn handle_vectors_build(
         .get("store_exact_f32")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let rabitq_bits = match val.get("rabitq_bits") {
+        None | Some(JsonValue::Null) => db.ivf_default_rabitq_bits(),
+        Some(JsonValue::Int(b)) if (1..=4).contains(b) => {
+            match crate::storage::ivf_vector::IvfQuantBits::from_u8(*b as u8) {
+                Ok(q) => q,
+                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+            }
+        }
+        Some(_) => {
+            return HttpResponse::error_json(
+                400,
+                "'rabitq_bits' must be 1, 2, or 4",
+            );
+        }
+    };
+    let cache_bytes = match (val.get("cache_mb"), val.get("cache_bytes")) {
+        (Some(JsonValue::Int(mb)), _) if *mb >= 0 => {
+            Some((*mb as usize).saturating_mul(1024 * 1024))
+        }
+        (Some(JsonValue::Null), Some(JsonValue::Int(b))) | (None, Some(JsonValue::Int(b)))
+            if *b >= 0 =>
+        {
+            Some(*b as usize)
+        }
+        (Some(JsonValue::Null), None) | (None, None) | (None, Some(JsonValue::Null)) => None,
+        _ => {
+            return HttpResponse::error_json(
+                400,
+                "'cache_mb' / 'cache_bytes' must be a non-negative integer",
+            );
+        }
+    };
+    let rerank = match val.get("rerank") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Bool(b)) => Some(*b),
+        Some(_) => return HttpResponse::error_json(400, "'rerank' must be a boolean"),
+    };
     let cfg = crate::storage::ivf_vector::IvfBuildConfig {
         dim,
         metric,
         nlist,
         store_exact_f32,
+        rabitq_bits,
         ..crate::storage::ivf_vector::IvfBuildConfig::default()
     };
     let raw_slice = (allow_raw_ids && has_any_raw_id).then_some(raw_ids.as_slice());
-    let build_res = if let Some(slice) = raw_slice {
-        db.build_ivf_vector_index_with_raw_ids(&items, Some(slice), &cfg)
-    } else {
-        db.build_ivf_vector_index(&items, &cfg)
-    };
+    let build_res =
+        db.build_ivf_vector_index_with_options(&items, raw_slice, &cfg, cache_bytes, rerank);
     match build_res {
         Ok(sum) => {
             let mut m = BTreeMap::new();
             m.insert("dim".into(), JsonValue::Int(sum.dim as i64));
             m.insert("total_vectors".into(), JsonValue::Int(sum.total_vectors as i64));
             m.insert("nlist".into(), JsonValue::Int(sum.nlist as i64));
+            m.insert("rabitq_bits".into(), JsonValue::Int(sum.rabitq_bits.bits() as i64));
+            m.insert("cache_bytes".into(), JsonValue::Int(sum.cache_bytes as i64));
+            m.insert("rerank_enabled".into(), JsonValue::Bool(sum.rerank_enabled));
             m.insert("ram_bytes".into(), JsonValue::Int(sum.ram_bytes as i64));
             m.insert("raw_f32_bytes".into(), JsonValue::Int(sum.raw_f32_bytes as i64));
             m.insert(
@@ -16105,6 +16143,11 @@ fn handle_vectors_search(
     let require_ivf = match parse_vector_require_index(val.get("require_index")) {
         Ok(v) => v,
         Err(msg) => return HttpResponse::error_json(400, msg),
+    };
+    let rerank_override = match val.get("rerank") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Bool(b)) => Some(*b),
+        Some(_) => return HttpResponse::error_json(400, "'rerank' must be a boolean"),
     };
 
     // Fail-closed RBAC + RLS tenant enforcement (`TRA-149` / `TRA-46`).
@@ -16202,7 +16245,14 @@ fn handle_vectors_search(
     };
     // `search_vector_index` answers as `search_vector_ivf_reporting_index` does (delta-merged IVF
     // hits, counted HNSW fallbacks) and also refuses the HNSW fallback under `require_index`.
-    match db.search_vector_index(&query_vec, fetch_k, nprobe, eff_tenant.as_deref(), require_ivf) {
+    match db.search_vector_index_with_rerank(
+        &query_vec,
+        fetch_k,
+        nprobe,
+        eff_tenant.as_deref(),
+        require_ivf,
+        rerank_override,
+    ) {
         Ok(None) => {
             let reason = db
                 .ivf_unavailable_reason()

@@ -278,6 +278,13 @@ pub struct DbConfig {
     pub max_query_ms: Option<u64>,
     /// Per-query memory budget in bytes (default 256 MiB); queries exceeding this cap abort cleanly!
     pub max_query_memory_bytes: usize,
+    /// Optional resident RAM budget in bytes for in-memory HNSW vector indexes (`None` = unlimited).
+    /// When exceeded, full-precision `exact_vectors` are evicted first (~75–80% RAM reduction while
+    /// keeping SQ8+RaBitQ search intact), and further growth is capped to prevent OOM.
+    pub max_vector_memory_bytes: Option<usize>,
+    /// Optional bounded in-RAM block cache budget in bytes for attached `.tivf` IVF vector indexes
+    /// (`None` = default 64 MiB).
+    pub ivf_cache_bytes: Option<usize>,
     /// Optional spill-to-disk threshold in bytes for external `GROUP BY` / `ORDER BY` under `<data_dir>/.spill/`.
     /// When `Some(bytes)`, large sorts and aggregations spill compressed runs to NVMe instead of failing OOM!
     pub query_spill_threshold_bytes: Option<usize>,
@@ -430,6 +437,8 @@ impl DbConfig {
             cli_bare_admin_keys: Vec::new(),
             max_query_ms: Some(30_000),
             max_query_memory_bytes: 256 * 1024 * 1024,
+            max_vector_memory_bytes: None,
+            ivf_cache_bytes: None,
             query_spill_threshold_bytes: None,
             encryption_key: None,
             key_ring: None,
@@ -941,6 +950,10 @@ pub(crate) struct SecondaryIndexes {
     /// `true` after an in-memory O(k) erasure (`PURGE TRACE`, `DELETE USER`, `DELETE FROM spans`)
     /// until secondary indexes are persisted or stale on-disk index files are invalidated.
     pub has_unpersisted_erasure: bool,
+    /// Optional resident RAM budget in bytes propagated to `vector` and all `vector_partitions`.
+    pub max_vector_memory_bytes: Option<usize>,
+    /// Default RaBitQ quantization bit-width used by REST/SQL IVF builds when not overridden.
+    pub ivf_default_rabitq_bits: crate::storage::ivf_vector::IvfQuantBits,
 }
 
 /// Cap on distinct explicit non-primary embedding dimensions kept in per-dimension HNSW partitions.
@@ -1050,12 +1063,14 @@ impl SecondaryIndexes {
             || self.vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
         {
             let profile = self.compression_profile;
+            let mem_budget = self.max_vector_memory_bytes;
             let part = self
                 .vector_partitions
                 .entry(emb.len())
                 .or_insert_with(|| {
                     let mut h = HnswIndex::new(emb.len(), DistanceMetric::Cosine);
                     h.set_compression_profile(profile);
+                    h.set_memory_budget_bytes(mem_budget);
                     h
                 });
             part.insert(trace_id, span_id, emb);
@@ -2388,8 +2403,10 @@ fn apply_index_work_chunk_parallel(
                 {
                     if !idx.vector_partitions.contains_key(&dim) {
                         let profile = idx.compression_profile;
+                        let mem_budget = idx.max_vector_memory_bytes;
                         let mut h = HnswIndex::new(dim, DistanceMetric::Cosine);
                         h.set_compression_profile(profile);
+                        h.set_memory_budget_bytes(mem_budget);
                         idx.vector_partitions.insert(dim, h);
                     }
                     if let Some(node) = pre {
@@ -6761,19 +6778,29 @@ impl TrajectDb {
 
         let thnsw_path = idx_dir.join("vectors.thnsw");
         let mut vector = if thnsw_path.exists() {
-            match load_secondary_vector_index(&thnsw_path, active_master_kr) {
+            match load_secondary_vector_index_classified(&thnsw_path, active_master_kr) {
                 Ok(v) if v.dim() != config.vector_dim && !read_only && !config.object_store_primary => {
                     need_full_rebuild = true;
                     HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
                 }
                 Ok(v) => v,
-                Err(err) => {
+                Err(SecondaryVectorLoadError::AuthOrTamper(err)) => {
                     let is_env = fs::read(&thnsw_path)
                         .ok()
                         .is_some_and(|b| crate::crypto::aead::is_aead_envelope(&b));
                     if active_master_kr.is_some() || is_env {
                         return Err(err);
                     }
+                    need_full_rebuild = true;
+                    HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                }
+                Err(SecondaryVectorLoadError::RecoverableCodecOrFormat(err)) => {
+                    if read_only || config.object_store_primary {
+                        return Err(err);
+                    }
+                    eprintln!(
+                        "[trajectdb] warning: rebuilding secondary vector index after codec/format load error: {err}"
+                    );
                     need_full_rebuild = true;
                     HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
                 }
@@ -6787,19 +6814,22 @@ impl TrajectDb {
             HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
         };
         vector.set_compression_profile(config.compression_profile);
+        vector.set_memory_budget_bytes(config.max_vector_memory_bytes);
         if vector.dim() != config.vector_dim {
             need_full_rebuild = true;
             vector = HnswIndex::new(config.vector_dim, DistanceMetric::Cosine);
             vector.set_compression_profile(config.compression_profile);
+            vector.set_memory_budget_bytes(config.max_vector_memory_bytes);
         }
         let mut vector_partitions: BTreeMap<usize, HnswIndex> = BTreeMap::new();
         let mut vector_partition_dims: HashMap<(TraceId, SpanId), usize> = HashMap::new();
         let mut skipped_explicit_dims: HashSet<usize> = HashSet::new();
         if !need_full_rebuild && !config.disable_inmem_secondary_indexes && idx_dir.exists() {
-            match load_secondary_vector_partitions(
+            match load_secondary_vector_partitions_classified(
                 &idx_dir,
                 config.vector_dim,
                 config.compression_profile,
+                config.max_vector_memory_bytes,
                 active_master_kr,
             ) {
                 Ok((parts, dims)) => {
@@ -6808,10 +6838,19 @@ impl TrajectDb {
                     skipped_explicit_dims =
                         load_skipped_explicit_dims(&idx_dir, active_master_kr);
                 }
-                Err(err) => {
+                Err(SecondaryVectorLoadError::AuthOrTamper(err)) => {
                     if active_master_kr.is_some() {
                         return Err(err);
                     }
+                    need_full_rebuild = true;
+                }
+                Err(SecondaryVectorLoadError::RecoverableCodecOrFormat(err)) => {
+                    if read_only || config.object_store_primary {
+                        return Err(err);
+                    }
+                    eprintln!(
+                        "[trajectdb] warning: rebuilding secondary vector partitions after codec/format load error: {err}"
+                    );
                     need_full_rebuild = true;
                 }
             }
@@ -6884,6 +6923,7 @@ impl TrajectDb {
                     !config.disable_inmem_secondary_indexes && !config.object_store_primary;
                 vector = HnswIndex::new(config.vector_dim, DistanceMetric::Cosine);
                 vector.set_compression_profile(config.compression_profile);
+                vector.set_memory_budget_bytes(config.max_vector_memory_bytes);
                 vector_partitions.clear();
                 vector_partition_dims.clear();
                 skipped_explicit_dims.clear();
@@ -6899,13 +6939,18 @@ impl TrajectDb {
                     if idx_watermark_lsn > 0 && seg.zonemap.max_lsn <= idx_watermark_lsn {
                         continue;
                     }
+                    let text_and_sketch_full = fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS
+                        && vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES;
                     if fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS {
                         fulltext_complete = false;
-                        if vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
-                            break;
-                        }
+                    }
+                    if text_and_sketch_full && vector.is_memory_budget_saturated() {
+                        break;
                     }
                     for sp in seg.read_all_spans()?.into_iter().rev() {
+                        if text_and_sketch_full && sp.embedding.is_none() {
+                            continue;
+                        }
                         if !sp.span_id.is_zero()
                             && !seen_catchup_ids.insert((sp.trace_id, sp.span_id))
                         {
@@ -9004,6 +9049,9 @@ impl TrajectDb {
         let ivf_vector = if tivf_path.exists() {
             // Fail loudly on any `.tivf` open/decrypt/corruption error (no silent unlink!).
             let idx = IvfVectorIndex::open_with_keyring(&tivf_path, active_kr.cloned())?;
+            if let Some(cache_bytes) = config.ivf_cache_bytes {
+                idx.set_cache_capacity_bytes(cache_bytes);
+            }
             let cur_fp = IvfVectorIndex::file_fingerprint(&tivf_path)?;
             if load_ivf_centroids_stale(&storage_root, cur_fp) {
                 idx.set_centroids_stale(true);
@@ -9358,6 +9406,8 @@ impl TrajectDb {
             ivf_delta_dirty,
             dirty: indexes_dirty,
             has_unpersisted_erasure: false,
+            max_vector_memory_bytes: config.max_vector_memory_bytes,
+            ivf_default_rabitq_bits: crate::storage::ivf_vector::IvfQuantBits::Bits1,
         }));
         if !read_only
             && ivf_delta_dirty
@@ -32314,6 +32364,18 @@ impl TrajectDb {
         raw_ids: Option<&[(Option<String>, Option<String>)]>,
         cfg: &IvfBuildConfig,
     ) -> Result<IvfIndexSummary> {
+        self.build_ivf_vector_index_with_options(items, raw_ids, cfg, None, None)
+    }
+
+    /// Build and attach `indexes/vectors.tivf` with optional runtime cache budget and rerank toggle.
+    pub fn build_ivf_vector_index_with_options(
+        &self,
+        items: &[IvfVectorItem],
+        raw_ids: Option<&[(Option<String>, Option<String>)]>,
+        cfg: &IvfBuildConfig,
+        cache_bytes_override: Option<usize>,
+        rerank_override: Option<bool>,
+    ) -> Result<IvfIndexSummary> {
         self.ensure_writable()?;
         let (idx_dir, data_dir, db_key_ring, seg_snapshot, capture) = {
             let db = self
@@ -32406,6 +32468,12 @@ impl TrajectDb {
                 &tivf_path,
                 eff_cfg.key_ring.clone(),
             )?);
+            if let Some(cache_bytes) = cache_bytes_override.or(db.config.ivf_cache_bytes) {
+                built.set_cache_capacity_bytes(cache_bytes);
+            }
+            if let Some(rerank) = rerank_override {
+                built.set_rerank_enabled(rerank);
+            }
             if !raced.is_empty() {
                 built.mark_deleted_packed(&raced.ids);
                 built.mark_deleted_traces(&raced.traces);
@@ -33125,6 +33193,18 @@ impl TrajectDb {
         nprobe: usize,
         tenant_id: Option<&str>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+        self.search_attached_ivf_with_rerank(index, query_vec, k, nprobe, tenant_id, None)
+    }
+
+    fn search_attached_ivf_with_rerank(
+        &self,
+        index: &IvfVectorIndex,
+        query_vec: &[f32],
+        k: usize,
+        nprobe: usize,
+        tenant_id: Option<&str>,
+        rerank_override: Option<bool>,
+    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         let k = k.min(10_000);
         let qctx = self.inner.read().ok().map(|db| {
             crate::query::executor::QueryExecutionContext::new(
@@ -33140,8 +33220,14 @@ impl TrajectDb {
             .as_ref()
             .map(|t| k.saturating_add(t.excluded.len().min(512)).min(10_000))
             .unwrap_or(k);
-        let (hits, stats) =
-            index.search_with_stats_budgeted(query_vec, fetch_k, nprobe, tenant_id, qctx.as_ref())?;
+        let (hits, stats) = index.search_with_stats_budgeted_rerank(
+            query_vec,
+            fetch_k,
+            nprobe,
+            tenant_id,
+            rerank_override,
+            qctx.as_ref(),
+        )?;
         let mut delta_hits = self.ivf_delta_hits(index, query_vec, fetch_k, tenant_id)?;
         self.attach_span_raw_ids_to_vector_hits(&mut delta_hits);
         let merged = ivf_delta::merge(hits, delta_hits, fetch_k);
@@ -33156,17 +33242,104 @@ impl TrajectDb {
         Ok((merged, stats))
     }
 
-    /// Vector search that reports which index answered. With `require_ivf`, it returns
-    /// `Ok(None)` instead of answering from HNSW when no IVF index is attached;
-    /// [`Self::ivf_unavailable_reason`] then says why. Without `require_ivf` it never returns
-    /// `Ok(None)` and answers as [`Self::search_vector_ivf`] does.
-    pub fn search_vector_index(
+    /// Estimated total resident heap bytes retained by all in-memory HNSW vector graphs.
+    pub fn vector_memory_bytes(&self) -> usize {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| {
+                db.indexes.read().ok().map(|idx| {
+                    idx.vector.estimated_memory_bytes().saturating_add(
+                        idx.vector_partitions
+                            .values()
+                            .map(|p| p.estimated_memory_bytes())
+                            .sum::<usize>(),
+                    )
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    /// Update the runtime resident RAM budget for in-memory HNSW vector indexes (`None` = unlimited).
+    pub fn set_max_vector_memory_bytes(&self, budget: Option<usize>) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.config.max_vector_memory_bytes = budget.filter(|&b| b > 0);
+        if let Ok(mut idx) = db.indexes.write() {
+            idx.max_vector_memory_bytes = db.config.max_vector_memory_bytes;
+            idx.vector
+                .set_memory_budget_bytes(db.config.max_vector_memory_bytes);
+            for part in idx.vector_partitions.values_mut() {
+                part.set_memory_budget_bytes(db.config.max_vector_memory_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tune the bounded in-RAM block cache capacity for the attached IVF index (and future builds).
+    pub fn set_ivf_cache_bytes(&self, bytes: usize) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.config.ivf_cache_bytes = Some(bytes);
+        if let Ok(idx) = db.indexes.read()
+            && let Some(ref ivf) = idx.ivf_vector
+        {
+            ivf.set_cache_capacity_bytes(bytes);
+        }
+        Ok(())
+    }
+
+    /// Enable or disable Stage-2 exact `TV01` reranking on the attached IVF index.
+    pub fn set_ivf_rerank_enabled(&self, enabled: bool) -> Result<()> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Ok(idx) = db.indexes.read()
+            && let Some(ref ivf) = idx.ivf_vector
+        {
+            ivf.set_rerank_enabled(enabled);
+        }
+        Ok(())
+    }
+
+    /// Set the default RaBitQ quantization bit-width (`1`, `2`, or `4`) for subsequent IVF builds.
+    pub fn set_ivf_default_rabitq_bits(
+        &self,
+        bits: crate::storage::ivf_vector::IvfQuantBits,
+    ) -> Result<()> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Ok(mut idx) = db.indexes.write() {
+            idx.ivf_default_rabitq_bits = bits;
+        }
+        Ok(())
+    }
+
+    /// Read the configured default RaBitQ quantization bit-width for IVF builds.
+    pub fn ivf_default_rabitq_bits(&self) -> crate::storage::ivf_vector::IvfQuantBits {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| db.indexes.read().ok().map(|idx| idx.ivf_default_rabitq_bits))
+            .unwrap_or(crate::storage::ivf_vector::IvfQuantBits::Bits1)
+    }
+
+    /// Vector search with optional per-request Stage-2 exact `TV01` rerank override.
+    pub fn search_vector_index_with_rerank(
         &self,
         query_vec: &[f32],
         k: usize,
         nprobe: usize,
         tenant_id: Option<&str>,
         require_ivf: bool,
+        rerank_override: Option<bool>,
     ) -> Result<Option<VectorSearchOutcome>> {
         self.sync_for_vector_search(query_vec.len());
         let (ivf, unavailable_reason) = self.attached_ivf()?;
@@ -33216,8 +33389,14 @@ impl TrajectDb {
                     }));
                 }
                 let degraded_reason = index.needs_rebuild().then_some(IVF_REASON_NEEDS_REBUILD);
-                let (hits, stats) =
-                    self.search_attached_ivf(&index, query_vec, k, nprobe, tenant_id)?;
+                let (hits, stats) = self.search_attached_ivf_with_rerank(
+                    &index,
+                    query_vec,
+                    k,
+                    nprobe,
+                    tenant_id,
+                    rerank_override,
+                )?;
                 Ok(Some(VectorSearchOutcome {
                     hits,
                     stats,
@@ -33236,6 +33415,21 @@ impl TrajectDb {
                 }))
             }
         }
+    }
+
+    /// Vector search that reports which index answered. With `require_ivf`, it returns
+    /// `Ok(None)` instead of answering from HNSW when no IVF index is attached;
+    /// [`Self::ivf_unavailable_reason`] then says why. Without `require_ivf` it never returns
+    /// `Ok(None)` and answers as [`Self::search_vector_ivf`] does.
+    pub fn search_vector_index(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        nprobe: usize,
+        tenant_id: Option<&str>,
+        require_ivf: bool,
+    ) -> Result<Option<VectorSearchOutcome>> {
+        self.search_vector_index_with_rerank(query_vec, k, nprobe, tenant_id, require_ivf, None)
     }
 
     /// `None` while an IVF index is attached. Otherwise why vector search answers from HNSW:
@@ -43366,28 +43560,49 @@ fn save_secondary_vector_index(
     Ok(())
 }
 
-fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
-    let raw = fs::read(path)?;
+enum SecondaryVectorLoadError {
+    AuthOrTamper(DbError),
+    RecoverableCodecOrFormat(DbError),
+}
+
+fn load_secondary_vector_index_classified(
+    path: &Path,
+    key_ring: Option<&KeyRing>,
+) -> std::result::Result<HnswIndex, SecondaryVectorLoadError> {
+    let raw = fs::read(path).map_err(|e| SecondaryVectorLoadError::AuthOrTamper(e.into()))?;
     let is_env = crate::crypto::aead::is_aead_envelope(&raw);
     let active_kr = key_ring.filter(|kr| kr.has_master_key());
     if is_env {
         let kr = active_kr.ok_or_else(|| {
-            DbError::Corruption(
+            SecondaryVectorLoadError::AuthOrTamper(DbError::Corruption(
                 "indexes/vectors.thnsw is AEAD-encrypted but no KMS KeyRing is configured".into(),
-            )
+            ))
         })?;
-        let mut plain = kr.decrypt(SECONDARY_HNSW_AAD, &raw)?;
-        let res = HnswIndex::from_bytes(&plain);
+        // AEAD decryption / authentication failure MUST fail closed as AuthOrTamper.
+        let mut plain = kr
+            .decrypt(SECONDARY_HNSW_AAD, &raw)
+            .map_err(SecondaryVectorLoadError::AuthOrTamper)?;
+        // Once AEAD authentication succeeds, any inner THNSW codec/format/size-cap error is
+        // cleanly recoverable via secondary index rebuild from intact encrypted segments.
+        let res = HnswIndex::from_bytes(&plain)
+            .map_err(SecondaryVectorLoadError::RecoverableCodecOrFormat);
         crate::crypto::aead::zeroize_bytes(&mut plain);
         res
     } else if active_kr.is_some() {
-        Err(DbError::Corruption(
+        Err(SecondaryVectorLoadError::AuthOrTamper(DbError::Corruption(
             "plaintext or tampered indexes/vectors.thnsw rejected while KMS KeyRing is configured"
                 .into(),
-        ))
+        )))
     } else {
-        HnswIndex::from_bytes(&raw)
+        HnswIndex::from_bytes(&raw).map_err(SecondaryVectorLoadError::RecoverableCodecOrFormat)
     }
+}
+
+fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
+    load_secondary_vector_index_classified(path, key_ring).map_err(|e| match e {
+        SecondaryVectorLoadError::AuthOrTamper(err)
+        | SecondaryVectorLoadError::RecoverableCodecOrFormat(err) => err,
+    })
 }
 
 fn vector_partition_filename(dim: usize) -> String {
@@ -43503,12 +43718,13 @@ fn prune_stale_vector_partition_files(
 
 type LoadedVectorPartitions = (BTreeMap<usize, HnswIndex>, HashMap<(TraceId, SpanId), usize>);
 
-fn load_secondary_vector_partitions(
+fn load_secondary_vector_partitions_classified(
     idx_dir: &Path,
     primary_dim: usize,
     compression_profile: crate::codec::compress::CompressionProfile,
+    max_vector_memory_bytes: Option<usize>,
     key_ring: Option<&KeyRing>,
-) -> Result<LoadedVectorPartitions> {
+) -> std::result::Result<LoadedVectorPartitions, SecondaryVectorLoadError> {
     let mut parts = BTreeMap::new();
     let mut dims = HashMap::new();
     let Ok(entries) = fs::read_dir(idx_dir) else {
@@ -43522,8 +43738,9 @@ fn load_secondary_vector_partitions(
         if dim == primary_dim {
             continue;
         }
-        let mut hnsw = load_secondary_vector_index(&entry.path(), key_ring)?;
+        let mut hnsw = load_secondary_vector_index_classified(&entry.path(), key_ring)?;
         hnsw.set_compression_profile(compression_profile);
+        hnsw.set_memory_budget_bytes(max_vector_memory_bytes);
         if hnsw.dim() != dim || hnsw.is_empty() {
             continue;
         }

@@ -364,6 +364,10 @@ pub enum Statement {
     SetRole {
         role_name: Option<String>,
     },
+    SetRuntimeSetting {
+        key: String,
+        value: String,
+    },
     CreatePolicy {
         policy_name: String,
         table_name: String,

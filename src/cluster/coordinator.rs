@@ -7321,6 +7321,7 @@ fn is_sql_readonly_statement(stmt: &crate::query::ast::Statement) -> bool {
             | Statement::ReleaseSavepoint { .. }
             | Statement::RollbackToSavepoint { .. }
             | Statement::SetRole { .. }
+            | Statement::SetRuntimeSetting { .. }
             | Statement::UseDatabase { .. }
     ) && crate::query::executor::is_read_only_sql_stmt(stmt)
 }
@@ -24989,6 +24990,7 @@ fn record_migration_schema_change(
         | Statement::OptimizeTable { .. }
         | Statement::UseDatabase { .. }
         | Statement::SetRole { .. }
+        | Statement::SetRuntimeSetting { .. }
         | Statement::BeginTx { .. }
         | Statement::CommitTx { .. }
         | Statement::RollbackTx { .. }

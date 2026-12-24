@@ -4876,6 +4876,7 @@ fn enforce_statement_privileges(
             | Statement::GrantRole { .. }
             | Statement::RevokeRole { .. }
             | Statement::SetRole { .. }
+            | Statement::SetRuntimeSetting { .. }
             | Statement::CreateEncryptionKey { .. }
             | Statement::RotateEncryptionKey { .. }
             | Statement::ShredEncryptionKey { .. }
@@ -5622,6 +5623,7 @@ impl VectorColumnOverlay {
             | Statement::TruncateTable { .. }
             | Statement::OptimizeTable { .. }
             | Statement::SetRole { .. }
+            | Statement::SetRuntimeSetting { .. }
             | Statement::BeginTx { .. }
             | Statement::CommitTx { .. }
             | Statement::RollbackTx { .. }
@@ -11921,6 +11923,65 @@ fn execute_statement_inner_body(
             let label = role_name.clone().unwrap_or_else(|| "NONE".into());
             db.set_role(role_name)?;
             Ok(ok_status_res(&format!("SET ROLE {label}"), 0, start))
+        }
+        Statement::SetRuntimeSetting { key, value } => {
+            let norm_key = key.trim().to_ascii_lowercase();
+            let norm_val = value.trim();
+            match norm_key.as_str() {
+                "max_vector_memory_mb" => {
+                    let mb: usize = norm_val.parse().map_err(|_| {
+                        DbError::InvalidArgument(format!(
+                            "max_vector_memory_mb must be a non-negative integer, got '{norm_val}'"
+                        ))
+                    })?;
+                    let bytes = (mb > 0).then(|| mb.saturating_mul(1024 * 1024));
+                    db.set_max_vector_memory_bytes(bytes)?;
+                    Ok(ok_status_res(
+                        &format!("SET max_vector_memory_mb = {mb}"),
+                        0,
+                        start,
+                    ))
+                }
+                "ivf_cache_mb" => {
+                    let mb: usize = norm_val.parse().map_err(|_| {
+                        DbError::InvalidArgument(format!(
+                            "ivf_cache_mb must be a non-negative integer, got '{norm_val}'"
+                        ))
+                    })?;
+                    db.set_ivf_cache_bytes(mb.saturating_mul(1024 * 1024))?;
+                    Ok(ok_status_res(&format!("SET ivf_cache_mb = {mb}"), 0, start))
+                }
+                "ivf_rabitq_bits" => {
+                    let b: u8 = norm_val.parse().map_err(|_| {
+                        DbError::InvalidArgument(format!(
+                            "ivf_rabitq_bits must be 1, 2, or 4, got '{norm_val}'"
+                        ))
+                    })?;
+                    let q = crate::storage::ivf_vector::IvfQuantBits::from_u8(b)?;
+                    db.set_ivf_default_rabitq_bits(q)?;
+                    Ok(ok_status_res(&format!("SET ivf_rabitq_bits = {b}"), 0, start))
+                }
+                "ivf_rerank" => {
+                    let enabled = match norm_val.to_ascii_lowercase().as_str() {
+                        "true" | "1" | "on" | "yes" => true,
+                        "false" | "0" | "off" | "no" => false,
+                        _ => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "ivf_rerank must be boolean (true/false), got '{norm_val}'"
+                            )));
+                        }
+                    };
+                    db.set_ivf_rerank_enabled(enabled)?;
+                    Ok(ok_status_res(
+                        &format!("SET ivf_rerank = {enabled}"),
+                        0,
+                        start,
+                    ))
+                }
+                _ => Err(DbError::InvalidArgument(format!(
+                    "unknown runtime setting '{key}' (supported: max_vector_memory_mb, ivf_cache_mb, ivf_rabitq_bits, ivf_rerank)"
+                ))),
+            }
         }
         Statement::CreatePolicy {
             policy_name,
@@ -61887,6 +61948,7 @@ fn validate_statement_functions(stmt: &Statement) -> Result<()> {
         | Statement::RevokeRole { .. }
         | Statement::ShowRoles
         | Statement::SetRole { .. }
+        | Statement::SetRuntimeSetting { .. }
         | Statement::CreatePolicy { .. }
         | Statement::DropPolicy { .. }
         | Statement::ShowPolicies
@@ -127783,6 +127845,7 @@ fn is_read_only_stmt(s: &Statement) -> bool {
         | Statement::ShowIndexes
         | Statement::ShowRoles
         | Statement::SetRole { .. }
+        | Statement::SetRuntimeSetting { .. }
         | Statement::ShowPolicies
         | Statement::ShowEncryptionKeys
         | Statement::ShowEncryptionStatus

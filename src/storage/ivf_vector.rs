@@ -198,7 +198,7 @@ pub struct IvfVectorItem {
 ///
 /// - `Bits1`: Legacy `TIV1` 1-bit RaBitQ + SQ8 + optional `TV01` (32× code compression).
 /// - `Bits2`: `TIV2` SIGMOD 2025 2-bit Extended RaBitQ++ with `PSHUFB`/`vqtbl1q_u8` 16-vector FastScan.
-/// - `Bits4`: `TIV2` SIGMOD 2025 4-bit Extended RaBitQ++ with `VPMADDUBSW`/`vdotq_s32` SIMD (`0.985–0.996` Recall@10 with ZERO Stage-2 rerank!).
+/// - `Bits4`: `TIV2` SIGMOD 2025 4-bit Extended RaBitQ++ with `VPMADDUBSW`/`vdotq_s32` SIMD (~0.94–0.96 Recall@10 without Stage-2 rerank; >= 0.98 with optional Stage-2 `TV01` exact rerank).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum IvfQuantBits {
@@ -457,6 +457,8 @@ pub struct IvfIndexSummary {
     pub has_exact_tv01: bool,
     pub is_remote: bool,
     pub ram_bytes: usize,
+    pub cache_bytes: usize,
+    pub rerank_enabled: bool,
     pub file_bytes: u64,
     pub raw_f32_bytes: u64,
     pub rabitq_bytes_on_disk: u64,
@@ -774,6 +776,7 @@ struct ShardedBlockCache {
     exact_raw_bytes: usize,
     has_exact_tv01: bool,
     is_remote: bool,
+    total_capacity: AtomicUsize,
     exact_budget: AtomicUsize,
     rabitq_shards: Vec<RwLock<BlockLruCache>>,
     sq8_shards: Vec<RwLock<BlockLruCache>>,
@@ -806,6 +809,7 @@ impl ShardedBlockCache {
             exact_raw_bytes,
             has_exact_tv01,
             is_remote,
+            total_capacity: AtomicUsize::new(total_max_bytes),
             exact_budget: AtomicUsize::new(exact_total),
             rabitq_shards: (0..RABITQ_CACHE_SHARDS)
                 .map(|_| RwLock::new(BlockLruCache::new(rq_per)))
@@ -817,6 +821,11 @@ impl ShardedBlockCache {
                 .map(|_| RwLock::new(BlockLruCache::new(exact_per)))
                 .collect(),
         }
+    }
+
+    #[inline]
+    fn capacity_bytes(&self) -> usize {
+        self.total_capacity.load(AtomicOrdering::Relaxed)
     }
 
     #[inline]
@@ -851,6 +860,8 @@ impl ShardedBlockCache {
     }
 
     fn set_capacity(&self, total_max_bytes: usize) {
+        self.total_capacity
+            .store(total_max_bytes, AtomicOrdering::Relaxed);
         let (rq_total, sq8_total, exact_total) = compute_tier_budgets(
             total_max_bytes,
             self.rabitq_raw_bytes,
@@ -1155,6 +1166,8 @@ pub struct IvfVectorIndex {
     /// `true` when in-place compaction without exact `TV01`/`SQ8` blocks shrank at least one
     /// cluster, leaving its stored centroid derived from pre-erasure vectors until rebuilt.
     centroids_stale: AtomicBool,
+    /// Runtime toggle controlling Stage-2 exact `TV01` reranking (defaults to `true`).
+    rerank_enabled: AtomicBool,
 }
 
 impl IvfVectorIndex {
@@ -2009,6 +2022,7 @@ impl IvfVectorIndex {
             deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
+            rerank_enabled: AtomicBool::new(true),
         })
     }
 
@@ -2999,6 +3013,7 @@ impl IvfVectorIndex {
             deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
+            rerank_enabled: AtomicBool::new(true),
         })
     }
 
@@ -3114,6 +3129,7 @@ impl IvfVectorIndex {
             deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
+            rerank_enabled: AtomicBool::new(true),
         })
     }
 
@@ -3147,6 +3163,21 @@ impl IvfVectorIndex {
         self.cache.set_capacity(max_bytes);
     }
 
+    /// Configured bounded in-RAM block cache capacity in bytes.
+    pub fn cache_capacity_bytes(&self) -> usize {
+        self.cache.capacity_bytes()
+    }
+
+    /// Enable or disable Stage-2 exact `TV01` reranking on searches against this IVF index.
+    pub fn set_rerank_enabled(&self, enabled: bool) {
+        self.rerank_enabled.store(enabled, AtomicOrdering::Relaxed);
+    }
+
+    /// Returns `true` when Stage-2 exact `TV01` reranking is enabled for this IVF index.
+    pub fn rerank_enabled(&self) -> bool {
+        self.rerank_enabled.load(AtomicOrdering::Relaxed)
+    }
+
     /// Current bytes held inside the bounded in-RAM block cache.
     pub fn cache_bytes_used(&self) -> usize {
         self.cache.bytes_used()
@@ -3172,6 +3203,9 @@ impl IvfVectorIndex {
             has_exact_tv01: self.has_exact_tv01,
             is_remote: matches!(self.backing, IvfBacking::Remote { .. }),
             ram_bytes,
+            cache_bytes: self.cache.capacity_bytes(),
+            rerank_enabled: self.rerank_enabled.load(AtomicOrdering::Relaxed)
+                && self.has_exact_tv01,
             file_bytes: self.file_bytes,
             raw_f32_bytes,
             rabitq_bytes_on_disk,
@@ -3534,21 +3568,28 @@ impl IvfVectorIndex {
         self.search_with_stats_rerank(query_vec, k, nprobe, 0, tenant_id)
     }
 
-    /// Top-K search with query memory budget and deadline enforcement.
-    pub(crate) fn search_with_stats_budgeted(
+    /// Top-K search with query memory budget, deadline enforcement, and optional per-request
+    /// Stage-2 exact `TV01` rerank override (`Some(false)` skips Stage-2 exact rerank).
+    pub(crate) fn search_with_stats_budgeted_rerank(
         &self,
         query_vec: &[f32],
         k: usize,
         nprobe: usize,
         tenant_id: Option<&str>,
+        rerank_override: Option<bool>,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+        let rerank_k_arg = if rerank_override == Some(false) {
+            usize::MAX
+        } else {
+            0
+        };
         let mut scratch = SearchScratch::default();
         self.search_with_scratch_filtered_budgeted(
             query_vec,
             k,
             nprobe,
-            0,
+            rerank_k_arg,
             tenant_id,
             &EvalPrefilter::None,
             &mut scratch,
@@ -4323,7 +4364,9 @@ impl IvfVectorIndex {
             .checked_mul(8)
             .and_then(|b| b.checked_add(40))
             .ok_or_else(|| DbError::Corruption("TIV1 RaBitQ record length overflow".into()))?;
-        let rerank_k = if rerank_k_arg == 0 {
+        let rerank_disabled = rerank_k_arg == usize::MAX
+            || !self.rerank_enabled.load(AtomicOrdering::Relaxed);
+        let rerank_k = if rerank_k_arg == 0 || rerank_k_arg == usize::MAX {
             (k.saturating_mul(24)).max(192)
         } else {
             rerank_k_arg.max(k)
@@ -4638,7 +4681,7 @@ impl IvfVectorIndex {
             .ok_or_else(|| DbError::Corruption("TIV1 SQ8 record length overflow".into()))?;
         stats.sq8_clusters_fetched = scratch.needed_cids.len();
 
-        if !self.has_exact_tv01 {
+        if !self.has_exact_tv01 || rerank_disabled {
             scratch.scored.clear();
             if scratch.scored.capacity() < scratch.stage1.len() {
                 scratch
@@ -5484,7 +5527,9 @@ impl IvfVectorIndex {
         if k == 0 {
             return Ok((Vec::new(), stats));
         }
-        let target_keep = if !self.has_exact_tv01 {
+        let rerank_disabled = rerank_k_arg == usize::MAX
+            || !self.rerank_enabled.load(AtomicOrdering::Relaxed);
+        let target_keep = if !self.has_exact_tv01 || rerank_disabled {
             k
         } else if rerank_k_arg == 0 {
             if id_filter.is_active() {
@@ -6020,9 +6065,9 @@ impl IvfVectorIndex {
         }
         stats.stage1_us = t1.elapsed().as_secs_f64() * 1e6;
 
-        // Pure single-stage Multi-Bit RaBitQ++ mode (`has_exact_tv01 == false`):
+        // Pure single-stage Multi-Bit RaBitQ++ mode (`has_exact_tv01 == false` or rerank disabled):
         // ZERO SQ8 blocks, ZERO TV01 blocks, direct Top-K return from Stage 1!
-        if !self.has_exact_tv01 {
+        if !self.has_exact_tv01 || rerank_disabled {
             scratch.stage1.sort_unstable_by(cmp_stage1_cand);
             scratch.stage1.truncate(k);
             scratch.scored.clear();
