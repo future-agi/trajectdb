@@ -118,7 +118,7 @@ use crate::storage::iceberg::{
     IcebergRefreshSchedule, IcebergRefreshScheduler, IcebergSnapshotReport,
 };
 use crate::storage::compactor::{
-    build_tenant_repack_offlock_with_profile,
+    build_tenant_repack_offlock_with_order,
     compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers,
     select_mixed_segments_for_cycle_with_pin_check_and_barriers, AutoCompactionPassResult,
     AutoTenantCompactorConfig, AutoTenantCompactorHandle, AutoTenantCompactorStatsSnapshot,
@@ -5752,6 +5752,12 @@ impl TrajectDb {
             read_only,
         )?;
         columnar.set_compression_profile(config.compression_profile);
+        let raft_apply_level_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
+        let replay_apply_level = load_replay_apply_level(&storage_root);
+        let raft_apply_level = Arc::new(std::sync::atomic::AtomicU32::new(
+            replay_apply_level.unwrap_or(u32::MAX),
+        ));
+        columnar.set_raft_apply_level(Arc::clone(&raft_apply_level));
         let mut initial_stateless_eval_dir: Option<PathBuf> = None;
         let eval_open_dir = if read_only && stateless_s3.is_some() {
             if let Ok(entries) = fs::read_dir(&storage_root) {
@@ -6292,11 +6298,8 @@ impl TrajectDb {
             {
                 need_index_rebuild = true;
                 let mut seen_catchup_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-                let mut catchup_segs: Vec<&Arc<ColumnarSegment>> =
-                    columnar.segments.iter().collect();
-                catchup_segs
-                    .sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
-                for seg in catchup_segs.into_iter().rev() {
+                let catchup_segs = columnar.in_write_order();
+                for seg in catchup_segs.iter().rev() {
                     if idx_watermark_lsn > 0 && seg.zonemap.max_lsn <= idx_watermark_lsn {
                         continue;
                     }
@@ -6745,8 +6748,6 @@ impl TrajectDb {
         let rollup_replay_floor = rollup_watermark_lsn.max(rebuilt_through);
         let has_mvs_at_open = mv_catalog.has_mvs();
         let has_rollups_at_open = has_rollup_views.load(Ordering::Acquire);
-        let raft_apply_level_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
-        let replay_apply_level = load_replay_apply_level(&storage_root);
         let allow_replay_eqver = replay_apply_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
         let mut mv_replay_spans: Vec<Span> = Vec::new();
@@ -8695,9 +8696,10 @@ impl TrajectDb {
                 } else {
                     LwwTombstoneSnapshot::from_legacy_map(&legacy_lww_tombstones)
                 };
+                let ivf_restore_segs = columnar.in_write_order_or_id();
                 let restored = restore_ivf_delta_from_storage(
                     &restore_delta_candidates,
-                    &columnar.segments,
+                    &ivf_restore_segs,
                     &span_memtable,
                     &tomb_snap,
                     active_kr,
@@ -9035,6 +9037,7 @@ impl TrajectDb {
                         kr,
                         merkle_handle,
                         compression_profile,
+                        write_order,
                     ) = {
                         let guard = inner_strong
                             .read()
@@ -9046,6 +9049,7 @@ impl TrajectDb {
                             guard.columnar.key_ring_clone(),
                             guard.merkle.read_handle(),
                             guard.columnar.compression_profile(),
+                            guard.columnar.write_order(),
                         )
                     };
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
@@ -9061,6 +9065,7 @@ impl TrajectDb {
                         &pass_cfg,
                         |sid| branches_strong.is_segment_pinned(sid),
                         &barriers,
+                        write_order,
                     );
                     let mixed_detected = selected.len();
                     let mut segments_repacked = 0usize;
@@ -9069,7 +9074,7 @@ impl TrajectDb {
                     let mut rows_repacked = 0usize;
 
                     if !selected.is_empty()
-                        && let Some(mut plan) = build_tenant_repack_offlock_with_profile(
+                        && let Some(mut plan) = build_tenant_repack_offlock_with_order(
                             &selected,
                             total_segs,
                             &seg_dir,
@@ -9077,6 +9082,7 @@ impl TrajectDb {
                             kr,
                             Some(&merkle_handle),
                             compression_profile,
+                            write_order,
                             || {
                                 let mut guard = inner_strong
                                     .write()
@@ -9336,9 +9342,7 @@ impl TrajectDb {
             has_global_rollup_views,
             rollup_watermark_path,
             raft_apply_level_path,
-            raft_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(
-                replay_apply_level.unwrap_or(u32::MAX),
-            )),
+            raft_apply_level,
             raft_apply_level_shards: Arc::new(Mutex::new(BTreeMap::new())),
             rollup_batches_since_checkpoint: Arc::new(AtomicUsize::new(usize::from(
                 rollup_replay_unsaved,
@@ -23104,7 +23108,8 @@ impl TrajectDb {
         visit: impl FnMut(&mut [Span]) -> Result<()>,
     ) -> Result<()> {
         let mem = db.snapshot_all_memtable();
-        self.visit_pinned_span_winners(&db.columnar.segments, &mem, kr, visit)
+        let segs = db.columnar.in_write_order_or_id();
+        self.visit_pinned_span_winners(&segs, &mem, kr, visit)
     }
 
     /// [`Self::visit_local_span_winners`] over segments and memtable rows the caller pinned,
@@ -32213,9 +32218,10 @@ impl TrajectDb {
                 ref mut vector_partition_dims,
                 ..
             } = *idx;
+            let ivf_restore_segs = db.columnar.in_write_order_or_id();
             let restored = restore_ivf_delta_from_storage(
                 &masked_ids,
-                &db.columnar.segments,
+                &ivf_restore_segs,
                 &mem_spans,
                 &tomb_snap,
                 db_key_ring.as_ref(),
@@ -37766,7 +37772,7 @@ impl TrajectDb {
                     .inner
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                let segs = db.columnar.segments.clone();
+                let segs = db.columnar.in_write_order();
                 let mem = db.snapshot_all_memtable();
                 let mut snaps = self
                     .rebalance_export_snaps
@@ -38724,8 +38730,8 @@ impl TrajectDb {
             }
             let matching_segs: Vec<Arc<ColumnarSegment>> = db
                 .columnar
-                .segments
-                .iter()
+                .in_write_order()
+                .into_iter()
                 .filter(|seg| {
                     seg.zonemap.row_count > 0
                         && seg.live_row_count() > 0
@@ -38733,7 +38739,6 @@ impl TrajectDb {
                             seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
                         })
                 })
-                .cloned()
                 .collect();
             (matching_segs, db.merkle.read_handle())
         };
@@ -39886,8 +39891,7 @@ impl TrajectDb {
                     }
                 }
             }
-            let mut segs = db.columnar.segments.clone();
-            segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+            let segs = db.columnar.in_write_order_or_id();
             let ids: HashSet<u64> = segs.iter().map(|s| s.zonemap.segment_id).collect();
             let has_pending = db.columnar.has_pending_cold();
             break (segs, ids, has_pending, merkle);
@@ -45209,9 +45213,7 @@ fn load_trace_spans_from_stores(
             }
         }
     };
-    let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = columnar.segments.iter().collect();
-    ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
-    for seg in ordered_segs {
+    for seg in columnar.in_write_order() {
         for sp in seg.read_trace_spans(trace_id)? {
             consider(sp);
         }
@@ -45759,11 +45761,10 @@ fn restore_ivf_delta_from_storage(
         }
     };
 
-    let mut local_segs: Vec<&Arc<crate::storage::columnar_seg::ColumnarSegment>> = segments
+    let local_segs: Vec<&Arc<crate::storage::columnar_seg::ColumnarSegment>> = segments
         .iter()
         .filter(|s| !s.is_cold_remote() && s.live_row_count() > 0)
         .collect();
-    local_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
 
     let mut id_mask = crate::storage::columnar_seg::ColMask::default();
     id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
@@ -49742,9 +49743,7 @@ pub(crate) fn load_trace_spans_inner_with_ctx(
         }
         Ok(())
     };
-    let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = db.columnar.segments.iter().collect();
-    ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
-    for seg in ordered_segs {
+    for seg in db.columnar.in_write_order() {
         qctx.check()?;
         for sp in seg.read_trace_spans_with_ctx(trace_id, qctx)? {
             consider(sp)?;
@@ -49796,9 +49795,7 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
             }
         }
     };
-    let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = db.columnar.segments.iter().collect();
-    ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
-    for seg in ordered_segs {
+    for seg in db.columnar.in_write_order() {
         for sp in seg.read_trace_spans(trace_id)? {
             consider(sp);
         }
@@ -50183,7 +50180,7 @@ impl TrajectDb {
             return Ok(out);
         }
 
-        let (has_lww_local, local_tombstones, local_tomb_kr) = self
+        let (has_lww_local, local_tombstones, local_tomb_kr, use_write_order) = self
             .inner
             .read()
             .map(|db| {
@@ -50194,12 +50191,16 @@ impl TrajectDb {
                         || has_tombs,
                     has_tombs.then(|| db.active_lww_tombstone_snapshot()),
                     db.columnar.key_ring_clone(),
+                    db.columnar.write_order(),
                 )
             })
-            .unwrap_or_else(|_| (false, None, None));
+            .unwrap_or_else(|_| (false, None, None, false));
         let early_limit = if has_lww_local { None } else { filter.limit };
         let mut ordered_segments: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
-        ordered_segments.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        if use_write_order {
+            ordered_segments
+                .sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        }
 
         'segs: for seg in ordered_segments {
             qctx.check()?;
@@ -53713,7 +53714,7 @@ impl TrajectDb {
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 (
-                    db.columnar.snapshot_segments(),
+                    db.columnar.in_write_order(),
                     db.snapshot_all_memtable(),
                     db.active_lww_tombstone_snapshot(),
                     db.config.resolved_key_ring(),
@@ -53726,9 +53727,7 @@ impl TrajectDb {
                 }
             }
             map.reserve(est_rows.min(1_048_576));
-            let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
-            ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
-            for seg in ordered_segs {
+            for seg in &segments {
                 if let Some(ctx) = caller_qctx {
                     ctx.check()?;
                 }
@@ -53805,9 +53804,7 @@ impl TrajectDb {
             }
         };
 
-        let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
-        ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
-        for seg in ordered_segs {
+        for seg in segments {
             if let Some(ctx) = caller_qctx {
                 ctx.check()?;
             }
@@ -54065,7 +54062,7 @@ impl TrajectDb {
                 let q = self.span_memtable.in_flight_inserts() == 0;
                 let sig: Vec<SegmentProofSig> = db
                     .columnar
-                    .snapshot_segments()
+                    .in_write_order()
                     .iter()
                     .map(|s| segment_proof_sig(s))
                     .collect();
@@ -54108,7 +54105,7 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let g = db.data_generation.load(Ordering::SeqCst);
             let q = self.span_memtable.in_flight_inserts() == 0;
-            let segs = db.columnar.snapshot_segments();
+            let segs = db.columnar.in_write_order();
             let sig: Vec<SegmentProofSig> = segs.iter().map(|s| segment_proof_sig(s)).collect();
             let mem = db.snapshot_all_memtable();
             let has_tombs = db.has_active_lww_tombstones();
@@ -54295,7 +54292,7 @@ impl TrajectDb {
                 .has_active_lww_tombstones()
                 .then(|| db.active_lww_tombstone_snapshot());
             (
-                db.columnar.snapshot_segments(),
+                db.columnar.in_write_order(),
                 db.span_memtable.spans_for_trace(trace_id),
                 tomb_snap,
                 db.columnar.key_ring_clone(),
@@ -54328,9 +54325,7 @@ impl TrajectDb {
                 }
             }
         }
-        let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
-        ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
-        for seg in ordered_segs {
+        for seg in &segments {
             if let Some(ctx) = caller_qctx {
                 ctx.check()?;
             }
@@ -59939,8 +59934,7 @@ fn visit_pinned_span_winners_in(
     stop: Option<&dyn Fn() -> bool>,
     mut visit: impl FnMut(&mut [Span]) -> Result<()>,
 ) -> Result<()> {
-    let mut segments: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
-    segments.sort_by_key(|seg| crate::storage::columnar_seg::segment_write_order_key(seg));
+
     let rows = segments.iter().fold(mem.len() as u64, |n, seg| {
         n.saturating_add(u64::from(seg.zonemap.row_count))
     });
@@ -61295,7 +61289,7 @@ impl TrajectDb {
             self.rollup_engine.mark_fill_needing_rebuild(fill)?;
         }
         Ok(RollupFillSource::Local {
-            segments: db.columnar.segments.clone(),
+            segments: db.columnar.in_write_order_or_id(),
             mem: db.snapshot_all_memtable(),
             merkle: db.merkle.read_handle(),
             misses_cold,

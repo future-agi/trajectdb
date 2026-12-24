@@ -45,9 +45,16 @@ fn decoded(_rows: usize) {
 
 impl Sources {
     pub fn capture(db: &DbInner) -> Self {
-        let mut segments = db.columnar.snapshot_segments();
         let lww = db.lww_read_dedup_needed.load(Ordering::Acquire) || db.has_active_lww_tombstones();
-        segments.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        let segments = if db.columnar.write_order() {
+            db.columnar.in_write_order()
+        } else {
+            let mut segs = db.columnar.snapshot_segments();
+            if lww {
+                segs.sort_by_key(|s| s.zonemap.segment_id);
+            }
+            segs
+        };
         Self {
             segments,
             mem: db.span_memtable.snapshot_all(),

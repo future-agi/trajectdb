@@ -28,7 +28,7 @@ pub(super) fn backfill(
         return Ok(count);
     }
     let mut snapshot = QueryScratch::new(ctx);
-    let (segments, memory, merkle) = {
+    let (segments, memory, merkle, write_order) = {
         let db = db
             .inner
             .read()
@@ -41,12 +41,17 @@ pub(super) fn backfill(
             db.columnar.segments.clone(),
             db.snapshot_all_memtable(),
             db.merkle.read_handle(),
+            db.columnar.write_order(),
         )
     };
     drop(cut);
     type SourceOrder = (u8, u64, u64);
     let seg_source_order = |seg: &ColumnarSegment| -> SourceOrder {
-        (0, seg.zonemap.max_lsn, seg.zonemap.segment_id)
+        if write_order {
+            (0, seg.zonemap.max_lsn, seg.zonemap.segment_id)
+        } else {
+            (0, 0, seg.zonemap.segment_id)
+        }
     };
     const MEM_SOURCE_ORDER: SourceOrder = (1, 0, 0);
     let mut ranks = HashMap::new();

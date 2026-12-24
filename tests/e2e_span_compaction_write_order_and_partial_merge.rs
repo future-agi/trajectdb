@@ -1272,3 +1272,368 @@ fn s3_compactor_merges_unversioned_partial_span_updates_in_all_layouts() {
         assert_merged_partial_fields(&db, tid, sid, start_ns, "overflowed-attr partial merge reopen");
     }
 }
+
+#[test]
+fn local_vacuum_reclaims_deletes_in_equal_max_lsn_group_preserving_order() {
+    let tmp = DirGuard::new("equal_max_lsn_reclaim");
+
+    // Part 1: Two output segments from a single VACUUM (> 131,072 merged rows), DELETE a row from
+    // the first output segment, then VACUUM again: zero deleted rows may remain on disk.
+    {
+        let db_dir = tmp.0.join("part1_db");
+        let base_ns = 1_750_500_000_000_000_000u64;
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open part1 db");
+
+        let victim_tid = TraceId([0x01; 16]);
+        let victim_sid = SpanId([0x01; 8]);
+        let survivor_tid = TraceId([0x02; 16]);
+        let survivor_sid = SpanId([0x02; 8]);
+
+        let make_light_span = |tid: TraceId, sid: SpanId, ts: u64, name: &str| Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            start_ns: ts,
+            end_ns: ts + 10,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+
+        let mut seg1_rows = Vec::with_capacity(65_540);
+        seg1_rows.push(make_light_span(victim_tid, victim_sid, base_ns, "victim_row"));
+        seg1_rows.push(make_light_span(
+            survivor_tid,
+            survivor_sid,
+            base_ns + 1,
+            "survivor_row",
+        ));
+        for i in 0..65_536u64 {
+            let mut tb = [0u8; 16];
+            tb[0] = 0x10;
+            tb[8..16].copy_from_slice(&i.to_be_bytes());
+            let mut sb = [0u8; 8];
+            sb.copy_from_slice(&(i + 1).to_be_bytes());
+            seg1_rows.push(make_light_span(
+                TraceId(tb),
+                SpanId(sb),
+                base_ns + 100 + i,
+                "filler",
+            ));
+        }
+        db.ingest_spans(seg1_rows).unwrap();
+        db.flush().unwrap();
+
+        let mut seg2_rows = Vec::with_capacity(65_540);
+        for i in 0..65_540u64 {
+            let mut tb = [0u8; 16];
+            tb[0] = 0x20;
+            tb[8..16].copy_from_slice(&i.to_be_bytes());
+            let mut sb = [0u8; 8];
+            sb.copy_from_slice(&(i + 1).to_be_bytes());
+            seg2_rows.push(make_light_span(
+                TraceId(tb),
+                SpanId(sb),
+                base_ns + 100_000 + i,
+                "filler",
+            ));
+        }
+        db.ingest_spans(seg2_rows).unwrap();
+        db.flush().unwrap();
+
+        db.query("VACUUM").expect("first VACUUM producing two equal-max_lsn outputs");
+        drop(db);
+
+        let store_after_v1 =
+            trajectdb::storage::columnar_seg::ColumnarStore::open(db_dir.join("segments")).unwrap();
+        assert_eq!(
+            store_after_v1.segments.len(),
+            2,
+            "first VACUUM must split >131,072 rows into 2 equal-max_lsn output segments"
+        );
+        assert_eq!(
+            store_after_v1.segments[0].zonemap.max_lsn,
+            store_after_v1.segments[1].zonemap.max_lsn,
+            "both outputs from one VACUUM must share the same max_lsn"
+        );
+        drop(store_after_v1);
+
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("reopen part1 db");
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            victim_tid.to_hex()
+        ))
+        .expect("DELETE from first output segment");
+        db.query("VACUUM").expect("second VACUUM reclaiming deleted rows");
+        assert_eq!(
+            single_i64_cell(
+                &db,
+                &format!(
+                    "SELECT count() FROM spans WHERE trace_id = '{}'",
+                    victim_tid.to_hex()
+                )
+            ),
+            0,
+            "erased victim trace must stay deleted"
+        );
+        assert_eq!(
+            single_i64_cell(
+                &db,
+                &format!(
+                    "SELECT count() FROM spans WHERE trace_id = '{}'",
+                    survivor_tid.to_hex()
+                )
+            ),
+            1,
+            "survivor trace must remain readable"
+        );
+        drop(db);
+
+        let store_after_v2 =
+            trajectdb::storage::columnar_seg::ColumnarStore::open(db_dir.join("segments")).unwrap();
+        let remaining_deleted: u64 = store_after_v2
+            .segments
+            .iter()
+            .map(|s| s.deleted_row_count())
+            .sum();
+        assert_eq!(
+            remaining_deleted, 0,
+            "VACUUM must reclaim deleted rows from non-tail segments in an equal-max_lsn group"
+        );
+    }
+
+    // Part 2: Two segments in an equal-max_lsn group where the first holds an older copy of span S
+    // plus a deleted row and the second holds a newer copy of span S. After VACUUM reclaims the
+    // deleted row, zero deleted rows remain AND span S still resolves to the newer copy!
+    {
+        let db_dir = tmp.0.join("part2_db");
+        let segs_dir = db_dir.join("segments");
+        fs::create_dir_all(&segs_dir).unwrap();
+        let base_ns = 1_750_510_000_000_000_000u64;
+
+        let shared_tid = TraceId::new_random();
+        let shared_sid = SpanId::new_random();
+        let victim_tid = TraceId::new_random();
+        let victim_sid = SpanId::new_random();
+
+        let mut seg1_spans = vec![
+            plain_span(
+                shared_tid,
+                shared_sid,
+                base_ns,
+                "equal_grp_old",
+                SpanStatus::Unset,
+                "old_in_first_seg",
+            ),
+            plain_span(
+                victim_tid,
+                victim_sid,
+                base_ns + 100,
+                "victim_to_erase",
+                SpanStatus::Ok,
+                "erase_me_payload",
+            ),
+        ];
+        for i in 0..120u64 {
+            seg1_spans.push(plain_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 1_000 + i,
+                &format!("pad_{i}"),
+                SpanStatus::Ok,
+                &format!("unique_reclaim_tok_{i:04}_omega_{}", i * 29),
+            ));
+        }
+        let seg2_spans = vec![plain_span(
+            shared_tid,
+            shared_sid,
+            base_ns + 500,
+            "equal_grp_new",
+            SpanStatus::Ok,
+            "new_in_second_seg",
+        )];
+
+        let mut store = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        let s1_id = store.flush_spans(&seg1_spans, 10, 50).unwrap().zonemap.segment_id;
+        let s2_id = store.flush_spans(&seg2_spans, 10, 50).unwrap().zonemap.segment_id;
+        assert!(s1_id < s2_id);
+        let sz1 = fs::metadata(tidx_path_for_segment(&store.segments[0].path))
+            .unwrap()
+            .len();
+        let sz2 = fs::metadata(tidx_path_for_segment(&store.segments[1].path))
+            .unwrap()
+            .len();
+        assert!(sz1 > sz2 * 2);
+        drop(store);
+
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open part2 db");
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            victim_tid.to_hex()
+        ))
+        .expect("DELETE victim from first segment");
+
+        // Cap `.tidx` budget between sz2 and sz1 so seg1 skips batch merging and uses delete reclaim.
+        let target_budget = sz2 + (sz1 - sz2) / 2;
+        let cap = (target_budget.saturating_mul(4) / 3).saturating_add(4);
+        {
+            let _guard = override_max_tidx_file_bytes_for_test(cap);
+            db.query("VACUUM").expect("VACUUM reclaim equal-max_lsn group");
+        }
+
+        // Part 2 writes segments directly through ColumnarStore (without Merkle payload blobs),
+        // so verify inline span fields (`name` and `status`) across SQL SELECT and trace reads!
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    shared_tid.to_hex(),
+                    shared_sid.to_hex()
+                )
+            ),
+            "equal_grp_new",
+            "after equal-max_lsn delete reclaim: SQL SELECT must still pick the newer copy"
+        );
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT status FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    shared_tid.to_hex(),
+                    shared_sid.to_hex()
+                )
+            ),
+            "OK",
+            "after equal-max_lsn delete reclaim: SQL SELECT status must still pick the newer copy"
+        );
+        let trace_spans = db.get_trace_spans_hydrated(&shared_tid).unwrap();
+        let target = trace_spans
+            .iter()
+            .find(|sp| sp.span_id == shared_sid)
+            .expect("shared span in trace read");
+        assert_eq!(target.name, "equal_grp_new");
+        assert_eq!(target.status, SpanStatus::Ok);
+        assert_eq!(
+            single_i64_cell(
+                &db,
+                &format!(
+                    "SELECT count() FROM spans WHERE trace_id = '{}'",
+                    victim_tid.to_hex()
+                )
+            ),
+            0,
+            "erased victim must be absent after reclaim"
+        );
+        drop(db);
+
+        let store_after = trajectdb::storage::columnar_seg::ColumnarStore::open(&segs_dir).unwrap();
+        let remaining_deleted: u64 = store_after
+            .segments
+            .iter()
+            .map(|s| s.deleted_row_count())
+            .sum();
+        assert_eq!(remaining_deleted, 0, "zero deleted rows may remain after reclaim");
+    }
+}
+
+#[test]
+fn shard_export_orders_renumbered_segments_by_write_order() {
+    let tmp = DirGuard::new("shard_export_write_order");
+    let db_dir = tmp.0.join("db");
+    let base_ns = 1_750_600_000_000_000_000u64;
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+
+    let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open db");
+
+    // Seg 1 (old copy) + Seg 2 (filler) + Seg 3 (large barrier with newer copy).
+    db.ingest_spans(vec![plain_span(
+        tid,
+        sid,
+        base_ns,
+        "export_old",
+        SpanStatus::Unset,
+        "old_exported_copy",
+    )])
+    .unwrap();
+    db.flush().unwrap();
+
+    db.ingest_spans(vec![plain_span(
+        TraceId::new_random(),
+        SpanId::new_random(),
+        base_ns + 1_000,
+        "export_filler",
+        SpanStatus::Ok,
+        "filler_copy",
+    )])
+    .unwrap();
+    db.flush().unwrap();
+
+    let mut newer_seg = vec![plain_span(
+        tid,
+        sid,
+        base_ns + 2_000,
+        "export_new",
+        SpanStatus::Ok,
+        "new_exported_copy",
+    )];
+    for i in 0..120u64 {
+        newer_seg.push(plain_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 3_000 + i,
+            &format!("exp_pad_{i}"),
+            SpanStatus::Ok,
+            &format!("unique_export_lexeme_{i:04}_sigma_{}", i * 23),
+        ));
+    }
+    db.ingest_spans(newer_seg).unwrap();
+    db.flush().unwrap();
+
+    let segs_dir = db_dir.join("segments");
+    let mut tidx_sizes: Vec<(u64, u64)> = Vec::new();
+    for entry in fs::read_dir(&segs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("tseg") {
+            let id: u64 = p
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim_start_matches("seg_")
+                .trim_end_matches(".tseg")
+                .parse()
+                .unwrap();
+            let sz = fs::metadata(tidx_path_for_segment(&p))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            tidx_sizes.push((id, sz));
+        }
+    }
+    tidx_sizes.sort_by_key(|&(id, _)| id);
+    let (sz1, sz2, sz3) = (tidx_sizes[0].1, tidx_sizes[1].1, tidx_sizes[2].1);
+    let target_budget = sz1 + sz2 + ((sz3 - (sz1 + sz2)) / 2).max(1);
+    let cap = (target_budget.saturating_mul(4) / 3).saturating_add(4);
+    {
+        let _guard = override_max_tidx_file_bytes_for_test(cap);
+        // Merges Seg 1 + Seg 2 into Seg 4 (higher segment_id than Seg 3, lower max_lsn than Seg 3).
+        db.query("VACUUM").expect("VACUUM partial merge");
+    }
+
+    let exported = db
+        .export_hydrated_spans_page_for("write-order-check", 0, 500)
+        .expect("export spans");
+    let copies: Vec<String> = exported
+        .into_iter()
+        .filter(|sp| sp.trace_id == tid && sp.span_id == sid)
+        .map(|sp| sp.output_text)
+        .collect();
+    assert_eq!(
+        copies,
+        vec![
+            "old_exported_copy".to_string(),
+            "new_exported_copy".to_string()
+        ],
+        "shard export must emit older write-order copy before newer copy even after segment renumbering"
+    );
+}

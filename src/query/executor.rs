@@ -41212,6 +41212,7 @@ fn execute_select_leaf_inner(
             }
             // Only a scan over every segment can tell that linked text names no stored span.
             let scans_every_segment = exact_segs.len() == guard.columnar.segments.len();
+            let exact_write_order = guard.columnar.write_order();
             let exact_memtable = guard.snapshot_all_memtable();
             let exact_merkle = guard.merkle.read_handle();
             // Budgeted linked-text snapshot: only the linked namespaces are cloned under the
@@ -41239,6 +41240,7 @@ fn execute_select_leaf_inner(
                 linked_map,
                 orphans,
                 match_unlinked: scans_every_segment,
+                write_order: exact_write_order,
             };
             for q in exact_ft_queries {
                 let hits = exact_fulltext_matching_ids_from_snapshot(
@@ -41272,6 +41274,7 @@ fn execute_select_leaf_inner(
             .segments
             .iter()
             .any(|seg| seg_may_have_raw_id_attrs_fast(seg));
+    let columnar_write_order = guard.columnar.write_order();
     let mut guard_opt = Some(guard);
     struct LwwSpanSnapshot {
         segs: Vec<Arc<ColumnarSegment>>,
@@ -41691,6 +41694,7 @@ fn execute_select_leaf_inner(
                 &no_prefilter_ext_cols,
                 raw_id_bloom_hit,
                 fast_lww_tombs.as_ref(),
+                columnar_write_order,
                 &ctx,
                 &plan,
                 start,
@@ -44144,8 +44148,12 @@ fn execute_select_leaf_inner(
             let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
             let mut filtered_dedup: HashMap<SpanLwwKey, LwwFilteredWinner> = HashMap::new();
             let mut ordered_matching_segs: Vec<&Arc<ColumnarSegment>> = matching_segs.iter().collect();
-            ordered_matching_segs
-                .sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+            if columnar_write_order {
+                ordered_matching_segs
+                    .sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+            } else {
+                ordered_matching_segs.sort_by_key(|s| s.zonemap.segment_id);
+            }
             for (seg_idx, &seg) in ordered_matching_segs.iter().enumerate() {
                 qctx.check()?;
                 let seg_order = seg_idx as u64;
@@ -129584,6 +129592,7 @@ struct ExactFulltextScanSnapshot {
     /// stored span. Such text, and `orphans`, then match as documents of their own under their
     /// own IDs, as they do in the complete in-memory index.
     match_unlinked: bool,
+    write_order: bool,
 }
 
 static EXACT_MATCHES_SPANS_DECODED: std::sync::atomic::AtomicU64 =
@@ -129698,7 +129707,11 @@ fn exact_fulltext_matching_ids_from_snapshot(
 
     if lww_dedup {
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> = snap.segs.iter().collect();
-        sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        if snap.write_order {
+            sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        } else {
+            sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
+        }
         let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
         for (seg_idx, seg) in sorted_segs.into_iter().enumerate() {
             qctx.check()?;
@@ -130087,6 +130100,7 @@ fn exact_bm25_full_corpus_topk_offlock(
     top_k: usize,
     descending: bool,
     lww_dedup: bool,
+    write_order: bool,
     include_orphan_multimodal: bool,
     qctx: &QueryExecutionContext,
 ) -> Result<Vec<(TraceId, SpanId, f64)>> {
@@ -130111,7 +130125,11 @@ fn exact_bm25_full_corpus_topk_offlock(
 
     if lww_dedup {
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> = segs.iter().collect();
-        sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        if write_order {
+            sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        } else {
+            sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
+        }
         let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
         for (seg_idx, seg) in sorted_segs.into_iter().enumerate() {
             qctx.check()?;
@@ -130640,6 +130658,7 @@ pub(crate) struct ExactBm25EngineSnapshot {
     memtable: Vec<Arc<Span>>,
     merkle: crate::storage::merkle_dag::MerkleReadHandle,
     eval_lsm: crate::storage::eval_lsm::EvalLsmLinkedSnapshot,
+    write_order: bool,
     /// Budget and deadline of the exact scan: the store's configured `max_query_ms` and
     /// `max_query_memory_bytes`, started when the snapshot is taken (`TRA-337`).
     qctx: QueryExecutionContext,
@@ -130658,6 +130677,7 @@ pub(crate) fn snapshot_for_engine_exact_bm25(
         memtable: guard.snapshot_all_memtable(),
         merkle: guard.merkle.read_handle(),
         eval_lsm: guard.eval_lsm.linked_search_text_snapshot(&qctx)?,
+        write_order: guard.columnar.write_order(),
         qctx,
     })
 }
@@ -130686,6 +130706,7 @@ pub(crate) fn exact_bm25_full_corpus_topk_from_snapshot(
             top_k,
             true,
             lww_dedup,
+            snap.write_order,
             true,
             qctx,
         )
@@ -130860,6 +130881,7 @@ fn try_execute_cbo_hybrid_search(
         has_ft,
         ft_is_complete,
         plan,
+        write_order,
     ) = {
         let guard = db
             .inner
@@ -130922,6 +130944,7 @@ fn try_execute_cbo_hybrid_search(
             has_ft,
             ft_is_complete,
             plan,
+            guard.columnar.write_order(),
         )
     };
     let (Some(spec), Some(hp)) = (plan.hints.hybrid_order.clone(), plan.hints.hybrid_plan.clone())
@@ -131045,7 +131068,11 @@ fn try_execute_cbo_hybrid_search(
      -> Result<(PrefilterAllowedMap, HashSet<(TraceId, SpanId)>)> {
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> =
             segments_snap.iter().collect();
-        sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        if write_order {
+            sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        } else {
+            sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
+        }
         let track_uncovered = spec.query_vector.is_some();
         let mut uncovered_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
         let mut scan_charged = 0usize;
@@ -131158,7 +131185,11 @@ fn try_execute_cbo_hybrid_search(
         let cand_traces: HashSet<TraceId> = cand_ids.iter().map(|&(t, _)| t).collect();
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> =
             segments_snap.iter().collect();
-        sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        if write_order {
+            sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        } else {
+            sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
+        }
 
         // O(log R) candidate hydration: binary-search cached `trace_index` for matching trace IDs
         // and read ONLY those exact physical rows via `read_spans_at_rows` instead of decoding
@@ -131382,6 +131413,7 @@ fn try_execute_cbo_hybrid_search(
                         leg_k,
                         spec.descending,
                         lww_dedup,
+                        write_order,
                         false,
                         qctx,
                     )
@@ -131694,7 +131726,12 @@ fn try_execute_cbo_hybrid_search(
                 .iter()
                 .filter(|s| !ivf_covered_segs.contains(&s.zonemap.segment_id))
                 .collect();
-            uncovered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+            if write_order {
+                uncovered_segs
+                    .sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+            } else {
+                uncovered_segs.sort_by_key(|s| s.zonemap.segment_id);
+            }
             let asc_dist = match spec.kind {
                 HybridQueryKind::HybridRrf => true,
                 _ => match metric {
@@ -132035,6 +132072,7 @@ fn try_execute_cbo_hybrid_search(
                     needed_k,
                     spec.descending,
                     lww_dedup,
+                    write_order,
                     false,
                     qctx,
                 )

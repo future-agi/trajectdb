@@ -220,7 +220,7 @@ impl<'a> Snapshot<'a> {
             });
         }
         let legacy_attr_cat = crate::cluster::apply_level::legacy_attribute_catalog_active();
-        let (mut local, mem, mut lww, tombstones, tomb_kr) = {
+        let (mut local, mem, mut lww, tombstones, tomb_kr, write_order) = {
             let g = db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mem = match scope {
                 Scope::Traces(ids) => g.span_memtable.spans_for_traces(ids),
@@ -235,7 +235,14 @@ impl<'a> Snapshot<'a> {
             let lww = (!legacy_attr_cat && tombstones.is_some())
                 || g.memtable_has_lww_attrs()
                 || g.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
-            (g.columnar.segments.clone(), mem, lww, tombstones, tomb_kr)
+            (
+                g.columnar.segments.clone(),
+                mem,
+                lww,
+                tombstones,
+                tomb_kr,
+                g.columnar.write_order(),
+            )
         };
         let total = local.len();
         if !lww {
@@ -250,7 +257,11 @@ impl<'a> Snapshot<'a> {
             }
             lww = confirm_lww_active(&local, &mem);
         }
-        local.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        if write_order {
+            local.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        } else {
+            local.sort_by_key(|s| s.zonemap.segment_id);
+        }
         Ok(Self {
             db,
             policies,
