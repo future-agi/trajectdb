@@ -14056,6 +14056,9 @@ fn execute_statement_inner_body(
                     if_not_exists,
                     qctx,
                     mv_raft_step,
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
                 )?
             {
                 let row_matches_rls_ci = |row: &RowMap, pols: &[RlsPolicy]| -> bool {
@@ -23825,9 +23828,29 @@ fn mv_expr_lit_f64(expr: &Expr) -> Option<f64> {
 }
 
 fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilter> {
-    let check_operand = |operand: &Expr| -> Result<()> {
-        if eval_check && let Some(part) = mv_operand_unsupported(operand) {
-            return Err(mv_eval_error(&part, ctx));
+    expr_to_mv_filter_inner(expr, eval_check, false, ctx)
+}
+
+fn expr_to_mv_filter_inner(
+    expr: &Expr,
+    eval_check: bool,
+    under_not: bool,
+    ctx: &str,
+) -> Result<MvFilter> {
+    let check_operand = |operand: &Expr, disallow_nested_map: bool| -> Result<()> {
+        if eval_check {
+            if let Some(part) = mv_operand_unsupported(operand) {
+                return Err(mv_eval_error(&part, ctx));
+            }
+            if disallow_nested_map && expr_has_nested_json_extract(operand) {
+                return Err(mv_eval_error(
+                    &format!(
+                        "map lookup inside '{}' under '!=' or NOT",
+                        expr_to_sql(operand)
+                    ),
+                    ctx,
+                ));
+            }
         }
         Ok(())
     };
@@ -23837,22 +23860,22 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
             op: BinOp::And,
             right,
         } => Ok(MvFilter::And(vec![
-            expr_to_mv_filter(left, eval_check, ctx)?,
-            expr_to_mv_filter(right, eval_check, ctx)?,
+            expr_to_mv_filter_inner(left, eval_check, under_not, ctx)?,
+            expr_to_mv_filter_inner(right, eval_check, under_not, ctx)?,
         ])),
         Expr::Binary {
             left,
             op: BinOp::Or,
             right,
         } => Ok(MvFilter::Or(vec![
-            expr_to_mv_filter(left, eval_check, ctx)?,
-            expr_to_mv_filter(right, eval_check, ctx)?,
+            expr_to_mv_filter_inner(left, eval_check, under_not, ctx)?,
+            expr_to_mv_filter_inner(right, eval_check, under_not, ctx)?,
         ])),
-        Expr::Not(inner) => Ok(MvFilter::Not(Box::new(expr_to_mv_filter(
-            inner, eval_check, ctx,
+        Expr::Not(inner) => Ok(MvFilter::Not(Box::new(expr_to_mv_filter_inner(
+            inner, eval_check, true, ctx,
         )?))),
         Expr::IsNull { expr: inner, negated } => {
-            check_operand(inner)?;
+            check_operand(inner, under_not)?;
             let field = mv_expr_col_name(inner);
             if *negated {
                 Ok(MvFilter::IsNotNull(field))
@@ -23862,21 +23885,21 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
         }
         Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
             "NOTEMPTY" | "ISNOTEMPTY" if args.len() == 1 => {
-                check_operand(&args[0])?;
+                check_operand(&args[0], under_not)?;
                 Ok(MvFilter::IsNotEmpty(mv_expr_col_name(&args[0])))
             }
             "EMPTY" | "ISEMPTY" if args.len() == 1 => {
-                check_operand(&args[0])?;
+                check_operand(&args[0], under_not)?;
                 Ok(MvFilter::Not(Box::new(MvFilter::IsNotEmpty(
                     mv_expr_col_name(&args[0]),
                 ))))
             }
             "ISNOTNULL" if args.len() == 1 => {
-                check_operand(&args[0])?;
+                check_operand(&args[0], under_not)?;
                 Ok(MvFilter::IsNotNull(mv_expr_col_name(&args[0])))
             }
             "ISNULL" if args.len() == 1 => {
-                check_operand(&args[0])?;
+                check_operand(&args[0], under_not)?;
                 Ok(MvFilter::Not(Box::new(MvFilter::IsNotNull(
                     mv_expr_col_name(&args[0]),
                 ))))
@@ -23906,7 +23929,7 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
                     "Materialized View filter requires expression-to-literal comparison".into(),
                 ));
             };
-            check_operand(col_expr)?;
+            check_operand(col_expr, under_not || eff_op == BinOp::Neq)?;
             let field = mv_expr_col_name(col_expr);
             match eff_op {
                 BinOp::Eq => {
@@ -24605,6 +24628,12 @@ fn mv_value_unsupported(expr: &Expr, depth: usize) -> Option<String> {
         }
         other => Some(format!("expression '{}'", expr_to_sql(other))),
     }
+}
+
+/// Returns `true` when `expr` is NOT a bare map/attribute lookup (`Expr::JsonExtract`),
+/// yet contains a map/attribute lookup nested inside a function or compound expression.
+fn expr_has_nested_json_extract(expr: &Expr) -> bool {
+    !matches!(expr, Expr::JsonExtract { .. }) && expr_contains_json_extract(expr)
 }
 
 /// Returns `true` when `expr` contains any map/attribute lookup (`Expr::JsonExtract`).
