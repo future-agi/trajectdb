@@ -68,6 +68,7 @@ See [Collector recipes](guides/otel-recipes.md) to configure a local traces pipe
 | **Traceloop** | `traceloop.entity.name`, `traceloop.entity.input`, `traceloop.entity.output` | Fallback `tool_name`, `tool_args`, `tool_result` on tool spans |
 | **Traceloop** | `traceloop.association.properties.user_id`, `traceloop.association.properties.session_id` | Fallback `user_id` and `session_id` after standard aliases, including integer aliases |
 | **OpenLLMetry** | `llm.request.type` | `chat` and `completion` → `LLM`, `embedding` and `embeddings` → `EMBEDDING`, `rerank` → `RETRIEVER` |
+| **OpenLLMetry** | `gen_ai.usage.cache_read_input_tokens`, `gen_ai.usage.cache_creation_input_tokens` | Fallback `cache_read_tokens` and `cache_write_tokens` after dotted OTel GenAI / OpenInference aliases (fed into automatic cost estimation) |
 | **OpenLLMetry** | `gen_ai.prompt.{i}.role`, `gen_ai.prompt.{i}.content`, `gen_ai.completion.{i}.content` | Fallback `input_messages` and `output_text` |
 | **TrajectDB Eval** | `trajectdb.experiment_id`, `trajectdb.dataset_item_id` | `experiment_id`, `dataset_item_id` |
 
