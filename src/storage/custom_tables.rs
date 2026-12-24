@@ -5369,10 +5369,35 @@ type CtBuildHasher = std::hash::BuildHasherDefault<CtFastHasher>;
 type CtFastHashMap<K, V> = HashMap<K, V, CtBuildHasher>;
 type CtFastHashSet<K> = HashSet<K, CtBuildHasher>;
 
+#[cold]
+fn ct_hash_seed_init(slot: &AtomicU64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(0x243F_6A88_85A3_08D3);
+    let cand = h.finish() | 1;
+    match slot.compare_exchange(0, cand, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed) {
+        Ok(_) => cand,
+        Err(existing) => existing,
+    }
+}
+
+#[inline(always)]
+fn ct_hash_seed() -> u64 {
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    let s = SEED.load(AtomicOrdering::Relaxed);
+    if s != 0 {
+        return s;
+    }
+    ct_hash_seed_init(&SEED)
+}
+
 #[inline(always)]
 pub(crate) fn ct_mul_hash_u64(x: u64) -> u64 {
-    let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^ (h >> 32)
+    let mut h = x.wrapping_add(ct_hash_seed());
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
 }
 
 #[inline(always)]
@@ -97793,6 +97818,41 @@ fn try_multi_seg_q17_early_probe(
     Ok(Some((rows, pgm_skipped_atomic.load(AtomicOrdering::Relaxed))))
 }
 
+fn run_q04_pass2_dedup(parts_ref: &RadixPartChunks<i64>, num_parts: usize) -> Result<u64> {
+    let p2_workers = ct_worker_count().min(num_parts).max(1);
+    let next_p = AtomicUsize::new(0);
+    let next_p_ref = &next_p;
+    let worker_totals: Vec<u64> = run_ct_workers(p2_workers, |_| {
+        let mut set = FlatI64Set::with_capacity(4096);
+        let mut local_total = 0u64;
+        loop {
+            let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
+            if p >= num_parts {
+                break;
+            }
+            ct_query_check()?;
+            let chunks = parts_ref.take_part(p);
+            if chunks.is_empty() {
+                continue;
+            }
+            let part_items: usize = chunks.iter().map(Vec::len).sum();
+            set.ensure_capacity_empty(part_items);
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                if (ci & 7) == 7 {
+                    ct_query_check()?;
+                }
+                for v in chunk {
+                    set.insert(v);
+                }
+            }
+            local_total += set.len() as u64;
+            set.clear();
+        }
+        Ok(local_total)
+    })?;
+    Ok(worker_totals.into_iter().sum())
+}
+
 /// Radix Engine 4.1 — Multi-Segment Ungrouped `COUNT(DISTINCT Int64)` (`Q04`) via 64/256-way
 /// lock-free two-pass radix (`RadixPartChunks<i64>` -> worker-reused L2-resident `FlatI64Set`)!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -97977,35 +98037,7 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
     }
 
     // Pass 2 (100% LOCK-FREE!): steal `0..num_parts`, reuse ONE L2-resident `FlatI64Set` per worker!
-    let p2_workers = ct_worker_count().min(num_parts).max(1);
-    let next_p = AtomicUsize::new(0);
-    let next_p_ref = &next_p;
-    let worker_totals: Vec<u64> = run_ct_workers(p2_workers, |_| {
-        let mut set = FlatI64Set::with_capacity(4096);
-        let mut local_total = 0u64;
-        loop {
-            let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
-            if p >= num_parts {
-                break;
-            }
-            let chunks = parts_ref.take_part(p);
-            if chunks.is_empty() {
-                continue;
-            }
-            let part_items: usize = chunks.iter().map(Vec::len).sum();
-            set.ensure_capacity_empty(part_items);
-            for chunk in chunks {
-                for v in chunk {
-                    set.insert(v);
-                }
-            }
-            local_total += set.len() as u64;
-            set.clear();
-        }
-        Ok(local_total)
-    })?;
-
-    let total: u64 = worker_totals.into_iter().sum();
+    let total = run_q04_pass2_dedup(parts_ref, num_parts)?;
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
     if !ct_int_expr_legacy() {
         note_ct_sota_fast_path_hit();
@@ -100147,6 +100179,7 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -101482,6 +101515,7 @@ fn try_execute_multi_seg_1int_count_distinct_int_non_dist_topk(
             if p >= P2_PARTS {
                 break;
             }
+            ct_query_check()?;
             let chunks = parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -102123,6 +102157,7 @@ fn execute_multi_seg_1int_count_distinct_int(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -103206,6 +103241,7 @@ fn execute_multi_seg_1str_count_distinct_int(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = pair_parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -103283,6 +103319,7 @@ fn execute_multi_seg_1str_count_distinct_int(
                 if kp >= MERGE_PARTS {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = merge_parts_ref.take_part(kp);
                 if chunks.is_empty() {
                     continue;
@@ -103396,6 +103433,7 @@ fn execute_multi_seg_1str_count_distinct_int(
                 if kp >= MERGE_PARTS {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = merge_parts_ref.take_part(kp);
                 if chunks.is_empty() {
                     continue;
@@ -104876,6 +104914,7 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = pair_parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -104980,6 +105019,7 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
                 if kp >= MERGE_PARTS {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = merge_parts_ref.take_part(kp);
                 if chunks.is_empty() {
                     continue;
@@ -105121,6 +105161,7 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
                 if kp >= MERGE_PARTS {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = merge_parts_ref.take_part(kp);
                 if chunks.is_empty() {
                     continue;
@@ -105744,6 +105785,7 @@ fn execute_multi_seg_shape_a_1int(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -105824,6 +105866,7 @@ fn execute_multi_seg_shape_a_1int(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -107684,6 +107727,7 @@ fn execute_multi_seg_shape_b_1str(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let p_wts = weighted_parts_ref.take_part(p);
                 if p_wts.is_empty() {
                     continue;
@@ -107825,6 +107869,7 @@ fn execute_multi_seg_shape_b_1str(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let p_wts = weighted_parts_ref.take_part(p);
                 if p_wts.is_empty() {
                     continue;
@@ -108841,6 +108886,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                     if b >= n_buckets {
                                         break;
                                     }
+                                    ct_query_check()?;
                                     let chunks = parts_u32_ref.take_part(b);
                                     if chunks.is_empty() {
                                         continue;
@@ -109546,6 +109592,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                     if p >= num_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = parts_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -109970,6 +110017,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -112533,6 +112581,7 @@ fn try_execute_multi_seg_q28_radix(
             if p >= Q28_RADIX_PARTS {
                 break;
             }
+            ct_query_check()?;
             let chunks = owned_parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -116044,6 +116093,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                     if p >= num_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = parts_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -116151,6 +116201,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -117003,6 +117054,7 @@ fn execute_multi_seg_shape_c_2int_inline(
                         if p >= num_parts {
                             break;
                         }
+                        ct_query_check()?;
                         let chunks = parts_ref.take_part(p);
                         if chunks.is_empty() {
                             continue;
@@ -117154,6 +117206,7 @@ fn execute_multi_seg_shape_c_2int_inline(
                     if p >= num_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = parts_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -120799,6 +120852,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_1int_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -120840,6 +120894,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_2c_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -120887,6 +120942,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_2w_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -120944,6 +121000,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                 if p >= lane1_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = l1_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -121117,6 +121174,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_1int_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -121154,6 +121212,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_2c_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -121197,6 +121256,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_2w_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -121256,6 +121316,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                 if p >= lane1_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = l1_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -147834,6 +147895,92 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_q04_pass2_observes_cancel_deadline_and_keyed_hash_spread() {
+        // 1. Keyed per-process `ct_mul_hash_u64` spreads the unkeyed Fibonacci collision family
+        //    across top-byte radix partitions rather than collapsing every key into partition 0.
+        const INV_FIB: u64 = 0xF1DE_83E1_9937_733D;
+        let mut seen_parts = [false; 256];
+        for k in 1..=2_048u64 {
+            let h = k << 19;
+            let y = h ^ (h >> 32);
+            let x = y.wrapping_mul(INV_FIB);
+            let p = (ct_mul_hash_u64(x) >> 56) as usize;
+            seen_parts[p] = true;
+        }
+        let distinct_parts = seen_parts.iter().filter(|&&b| b).count();
+        assert!(
+            distinct_parts >= 128,
+            "keyed ct_mul_hash_u64 must spread keys across radix partitions, got {distinct_parts}/256"
+        );
+
+        let build_parts = || {
+            let parts = RadixPartChunks::<i64>::new(64);
+            for p in 0..64usize {
+                let chunk: Vec<i64> = (0..64i64).map(|i| (p as i64) * 1_000 + i).collect();
+                parts.push_chunk(p, chunk);
+            }
+            parts
+        };
+
+        // 2. Positive control: active uncancelled budget returns exact distinct total 64 * 64 = 4096.
+        {
+            let parts = build_parts();
+            let budget = CtQueryBudget::new(
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let _scope = enter_ct_query_budget(Some(budget));
+            let total = run_q04_pass2_dedup(&parts, 64).expect("uncancelled pass 2 must succeed");
+            assert_eq!(total, 4_096);
+        }
+
+        // 3. Cancelled flag aborts pass 2 immediately with QueryCancelled without draining partitions.
+        {
+            let parts = build_parts();
+            let cancel = Arc::new(AtomicBool::new(true));
+            let budget = CtQueryBudget::new(None, cancel, 0, Arc::new(AtomicUsize::new(0)));
+            let _scope = enter_ct_query_budget(Some(budget));
+            let err = run_q04_pass2_dedup(&parts, 64).expect_err("cancelled pass 2 must abort");
+            assert!(
+                matches!(err, DbError::QueryCancelled(_)),
+                "expected QueryCancelled, got {err:?}"
+            );
+            let remaining: usize = (0..64).map(|p| parts.take_part(p).len()).sum();
+            assert_eq!(
+                remaining, 64,
+                "cancelled pass 2 must stop before taking partitions (remaining={remaining})"
+            );
+        }
+
+        // 4. Expired deadline aborts pass 2 immediately with Timeout without draining partitions.
+        {
+            let parts = build_parts();
+            let expired = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(5))
+                .unwrap_or_else(std::time::Instant::now);
+            let budget = CtQueryBudget::new(
+                Some(expired),
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let _scope = enter_ct_query_budget(Some(budget));
+            let err = run_q04_pass2_dedup(&parts, 64).expect_err("expired pass 2 must time out");
+            assert!(
+                matches!(err, DbError::Timeout(_)),
+                "expected Timeout, got {err:?}"
+            );
+            let remaining: usize = (0..64).map(|p| parts.take_part(p).len()).sum();
+            assert_eq!(
+                remaining, 64,
+                "expired pass 2 must stop before taking partitions (remaining={remaining})"
+            );
+        }
     }
 
     #[test]
