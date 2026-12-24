@@ -59101,7 +59101,7 @@ mod tests {
     fn multiraft_level2_without_non_finite_feature_preserves_floats_in_stream_and_single_snapshots()
     {
         use crate::cluster::apply_level::{
-            APPLY_LEVEL_LOG_KEY, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            APPLY_LEVEL_LOG_KEY, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
         };
 
         let dir = temp_dir("mr_lvl2_no_feat_snap_nf");
@@ -59121,7 +59121,6 @@ mod tests {
                 leader_db.clone(),
             );
             cfg.preserve_downgrade = false;
-            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
             ShardRaftGroup::open(cfg).unwrap()
         };
         let rv = leader_init.trigger_election().unwrap().unwrap();
@@ -59137,7 +59136,7 @@ mod tests {
         let full_caps = PeerCaps {
             ops: Some(advertised_capabilities()),
             apply_level_min: APPLY_LEVEL_MIN,
-            apply_level_max: LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
         };
         leader_init.record_peer_supported_ops(2, full_caps.clone());
@@ -59145,7 +59144,7 @@ mod tests {
         assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader_init, adopt_idx);
-        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader_init.status().unwrap().active_features.is_empty());
         drop(leader_init);
 
@@ -59161,7 +59160,6 @@ mod tests {
                 leader_db.clone(),
             );
             cfg.preserve_downgrade = true;
-            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
             ShardRaftGroup::open(cfg).unwrap()
         };
         let rv2 = leader.trigger_election().unwrap().unwrap();
@@ -59176,7 +59174,7 @@ mod tests {
         commit_through(&leader, noop_idx2);
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader.status().unwrap().active_features.is_empty());
 
         // 3. Write +inf, -inf, and NaN via both level-2 `ExecuteDdl` and level-2 SQL
@@ -59219,7 +59217,7 @@ mod tests {
         assert!(ins_http_idx > ins_ddl_idx && ins_ddl_idx > ddl_idx);
         commit_through(&leader, ins_http_idx);
 
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(
             leader.status().unwrap().active_features.is_empty(),
             "non_finite_float_v1 must remain inactive under preserve_downgrade"
@@ -59290,8 +59288,8 @@ mod tests {
             let chunk_json = stream_chunk_json(&bytes);
             assert_eq!(
                 chunk_json.get(APPLY_LEVEL_LOG_KEY).and_then(JsonValue::as_u64),
-                Some(u64::from(LEVEL_NON_NULLABLE_FLOAT_CHECKS)),
-                "stream chunk {seq} must carry apply_level=2"
+                Some(u64::from(APPLY_LEVEL_MAX)),
+                "stream chunk {seq} must carry apply_level={APPLY_LEVEL_MAX}"
             );
             assert!(
                 chunk_json
@@ -59316,7 +59314,7 @@ mod tests {
                 "stream chunk {seq} install must succeed"
             );
         }
-        assert_eq!(follower_stream.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(follower_stream.apply_level(), APPLY_LEVEL_MAX);
         assert!(follower_stream.status().unwrap().active_features.is_empty());
         assert_custom_rows("follower_stream", &follower_stream_db);
 
@@ -59902,7 +59900,9 @@ mod tests {
 
     #[test]
     fn multiraft_level2_mv_snapshot_preserves_non_finite_while_level1_stays_canonical() {
-        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS};
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+        };
         use crate::storage::materialized_views::{MvFilter, MvStateExportPart, MvStateImport};
 
         let dir = temp_dir("mr_lvl2_mv_nf_snap");
@@ -59922,7 +59922,6 @@ mod tests {
                 leader_db.clone(),
             );
             cfg.preserve_downgrade = false;
-            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
             ShardRaftGroup::open(cfg).unwrap()
         };
         let rv = leader_init.trigger_election().unwrap().unwrap();
@@ -59938,7 +59937,7 @@ mod tests {
         let full_caps = PeerCaps {
             ops: Some(advertised_capabilities()),
             apply_level_min: APPLY_LEVEL_MIN,
-            apply_level_max: LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
         };
         leader_init.record_peer_supported_ops(2, full_caps.clone());
@@ -59946,7 +59945,7 @@ mod tests {
         assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader_init, adopt_idx);
-        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         drop(leader_init);
 
         // 2. Reopen leader at level 2 with preserve_downgrade=true so `non_finite_float_v1`
@@ -59961,7 +59960,6 @@ mod tests {
                 leader_db.clone(),
             );
             cfg.preserve_downgrade = true;
-            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
             ShardRaftGroup::open(cfg).unwrap()
         };
         let rv2 = leader.trigger_election().unwrap().unwrap();
@@ -59976,7 +59974,7 @@ mod tests {
         commit_through(&leader, noop_idx2);
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader.status().unwrap().active_features.is_empty());
 
         // 3. Create a span MV with `WHERE latency_ms > 1e400` (+inf) and a custom-table MV with
@@ -60560,7 +60558,7 @@ mod tests {
     #[test]
     fn multiraft_level1_to_level2_non_finite_mv_upgrade_without_restart_matches_restarted_replica()
     {
-        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS};
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
         use crate::storage::materialized_views::MvFilter;
 
         let dir = temp_dir("mr_lvl1_to_lvl2_mv_snap_parity");
@@ -60576,18 +60574,15 @@ mod tests {
         fa_peers.insert(1u64, "127.0.0.1:19991".to_string());
         fa_peers.insert(3u64, "127.0.0.1:19993".to_string());
 
-        let leader = {
-            let mut cfg = ShardRaftConfig::new(
-                0,
-                1,
-                "127.0.0.1:0",
-                leader_peers,
-                leader_dir.join("raft"),
-                leader_db.clone(),
-            );
-            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
-            ShardRaftGroup::open(cfg).unwrap()
-        };
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            leader_peers,
+            leader_dir.join("raft"),
+            leader_db.clone(),
+        ))
+        .unwrap();
         let follower_a = ShardRaftGroup::open(ShardRaftConfig::new(
             0,
             2,
@@ -60672,7 +60667,7 @@ mod tests {
         let full_caps = PeerCaps {
             ops: Some(advertised_capabilities()),
             apply_level_min: APPLY_LEVEL_MIN,
-            apply_level_max: LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
         };
         leader.record_peer_supported_ops(2, full_caps.clone());
@@ -60680,7 +60675,7 @@ mod tests {
         assert!(leader.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader, adopt_idx);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
 
         // Also create a brand-new level-2 MV (`mv_l2_def`, including a `*If` condition) and a
         // brand-new level-2 overflow group (`'h'`) to prove post-adoption level-2 non-finite
@@ -60868,7 +60863,7 @@ mod tests {
             .unwrap();
         assert!(ae_l2.success);
         follower_a_reopened.apply_committed().unwrap();
-        assert_eq!(follower_a_reopened.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(follower_a_reopened.apply_level(), APPLY_LEVEL_MAX);
 
         // 4a. Finite level-2 write into level-1-overflowed group `'g'`: 0.0 + 42.5 = 42.5 on ALL 3!
         let (g_fin_idx, _, _) = leader
@@ -62124,7 +62119,7 @@ mod tests {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
         };
-        const { assert!(APPLY_LEVEL_MAX >= 2); }
+        assert_eq!(APPLY_LEVEL_MAX, 3);
         let dir = temp_dir("apply_level_2_voter_gated");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         let mut peers = HashMap::new();
