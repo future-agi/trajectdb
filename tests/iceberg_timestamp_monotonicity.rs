@@ -55,29 +55,53 @@ fn assert_iceberg_metadata_timestamps_valid(meta: &JsonValue, label: &str) {
         .and_then(|v| v.as_i64())
         .unwrap_or_else(|| panic!("{label}: missing integer last-updated-ms in {meta:?}"));
     if let Some(snap_log) = meta.get("snapshot-log").and_then(|v| v.as_array()) {
+        let mut prev_ts = i64::MIN;
         for (i, entry) in snap_log.iter().enumerate() {
             let ts = entry
                 .get("timestamp-ms")
                 .and_then(|v| v.as_i64())
                 .unwrap_or_else(|| panic!("{label}: snapshot-log[{i}] missing timestamp-ms"));
             assert!(
+                ts >= prev_ts,
+                "{label}: snapshot-log[{i}] ({ts}) regressed below snapshot-log[{}] ({prev_ts})",
+                i.saturating_sub(1)
+            );
+            assert!(
                 last_updated >= ts,
                 "{label}: invalid update timestamp {last_updated} before snapshot-log[{i}] at {ts} (skew={}ms)",
                 last_updated - ts
             );
+            prev_ts = ts;
         }
     }
     if let Some(meta_log) = meta.get("metadata-log").and_then(|v| v.as_array()) {
+        let mut prev_ts = i64::MIN;
         for (i, entry) in meta_log.iter().enumerate() {
             let ts = entry
                 .get("timestamp-ms")
                 .and_then(|v| v.as_i64())
                 .unwrap_or_else(|| panic!("{label}: metadata-log[{i}] missing timestamp-ms"));
             assert!(
+                ts >= prev_ts,
+                "{label}: metadata-log[{i}] ({ts}) regressed below metadata-log[{}] ({prev_ts})",
+                i.saturating_sub(1)
+            );
+            assert!(
                 last_updated >= ts,
                 "{label}: invalid update timestamp {last_updated} before metadata-log[{i}] at {ts} (skew={}ms)",
                 last_updated - ts
             );
+            prev_ts = ts;
+        }
+    }
+    if let Some(snaps) = meta.get("snapshots").and_then(|v| v.as_array()) {
+        for (i, snap) in snaps.iter().enumerate() {
+            if let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64()) {
+                assert!(
+                    last_updated >= ts,
+                    "{label}: invalid update timestamp {last_updated} before snapshots[{i}] at {ts}"
+                );
+            }
         }
     }
 }
@@ -535,4 +559,279 @@ fn iceberg_apply_level_2_preserves_legacy_timestamp_behavior() {
             meta.get("last-updated-ms").and_then(|v| v.as_i64()).unwrap() >= client_future_ms
         );
     }
+}
+
+/// Client-supplied `timestamp-ms` must be stored unchanged in `snapshots[]`, a fast clock on a
+/// side branch must never shift `main`'s `snapshot-log` into the future, and lagging commits on
+/// `main` raise ONLY the newly appended `main` `snapshot-log` entry strictly against `main`'s own
+/// `snapshot-log`.
+#[test]
+fn iceberg_side_branch_fast_clock_preserves_main_and_client_snapshot_timestamps() {
+    use trajectdb::storage::iceberg_catalog::{resolve_snapshot_from_metadata, IcebergReadTarget};
+
+    let g = DirGuard(temp_dir("side_branch_clock"));
+    let cat = IcebergRestCatalog::open(&g.0, local_file_uri(&g.0)).unwrap();
+    assert_eq!(cat.create_namespace("ns", BTreeMap::new()).0, 200);
+    let schema = json::parse(
+        r#"{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cat.create_table_from_spec("ns", "t", Some(&schema), None, None, BTreeMap::new(), None)
+            .0,
+        200
+    );
+
+    let now_ms = (now_unix_nanos() / 1_000_000) as i64;
+    let t_main_1 = now_ms;
+    let t_side_fast = now_ms + 3_600_000; // +1 hour fast clock on side branch
+    let t_main_2 = now_ms + 1_000;
+    let t_main_lag_rest = now_ms - 50_000;
+    let t_main_lag_legacy = now_ms - 40_000;
+
+    // 1. Initial commit S1 on `main`.
+    let u1 = vec![
+        json::parse(&format!(
+            r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":101,"timestamp-ms":{t_main_1},"manifest-list":"file:///tmp/s101.avro","summary":{{"operation":"append"}}}}}}"#
+        ))
+        .unwrap(),
+        json::parse(
+            r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":101}"#,
+        )
+        .unwrap(),
+    ];
+    let (st1, r1) = cat.commit_table_updates("ns", "t", &[], &u1);
+    assert_eq!(st1, 200, "{r1:?}");
+    assert_iceberg_metadata_timestamps_valid(r1.get("metadata").unwrap(), "main_s1");
+
+    // 2. Fast-clock writer commits S200 on side branch `staging`.
+    let u_side = vec![
+        json::parse(&format!(
+            r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":200,"timestamp-ms":{t_side_fast},"manifest-list":"file:///tmp/s200.avro","summary":{{"operation":"append"}}}}}}"#
+        ))
+        .unwrap(),
+        json::parse(
+            r#"{"action":"set-snapshot-ref","ref-name":"staging","type":"branch","snapshot-id":200}"#,
+        )
+        .unwrap(),
+    ];
+    let (st_s, r_s) = cat.commit_table_updates("ns", "t", &[], &u_side);
+    assert_eq!(st_s, 200, "{r_s:?}");
+    let meta_s = r_s.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(meta_s, "side_branch_s200");
+    assert_eq!(
+        meta_s.get("snapshot-log").unwrap().as_array().unwrap().len(),
+        1,
+        "side-branch commit must not append to main snapshot-log"
+    );
+
+    // 3. Subsequent commit S102 on `main` at `t_main_2` (< `t_side_fast`):
+    //    both S102's snapshot timestamp AND `main`'s snapshot-log entry must stay `t_main_2`
+    //    (never shifted into the future by side branch `staging`).
+    let u2 = vec![
+        json::parse(&format!(
+            r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":102,"parent-snapshot-id":101,"timestamp-ms":{t_main_2},"manifest-list":"file:///tmp/s102.avro","summary":{{"operation":"append"}}}}}}"#
+        ))
+        .unwrap(),
+        json::parse(
+            r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":102}"#,
+        )
+        .unwrap(),
+    ];
+    let (st2, r2) = cat.commit_table_updates("ns", "t", &[], &u2);
+    assert_eq!(st2, 200, "{r2:?}");
+    let meta2 = r2.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(meta2, "main_s102");
+    let snap102_ts = meta2
+        .get("snapshots")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(102))
+        .and_then(|s| s.get("timestamp-ms"))
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert_eq!(snap102_ts, t_main_2, "snapshot timestamp must stay unchanged");
+    let log102_ts = meta2
+        .get("snapshot-log")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .last()
+        .and_then(|e| e.get("timestamp-ms"))
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert_eq!(
+        log102_ts, t_main_2,
+        "side-branch fast clock must not shift main snapshot-log into the future"
+    );
+    // `AS OF TIMESTAMP` on `main` right after `t_main_2` resolves S102 (not old S101).
+    let resolved = resolve_snapshot_from_metadata(
+        meta2,
+        &IcebergReadTarget::TimestampMs(t_main_2 + 500),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(resolved.snapshot_id, 102);
+
+    // 4. Lagging REST writer commits S103 on `main`: snapshot keeps `t_main_lag_rest` unchanged,
+    //    while ONLY `main`'s new `snapshot-log` entry rises to `t_main_2 + 1`.
+    let u3 = vec![
+        json::parse(&format!(
+            r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":103,"parent-snapshot-id":102,"timestamp-ms":{t_main_lag_rest},"manifest-list":"file:///tmp/s103.avro","summary":{{"operation":"append"}}}}}}"#
+        ))
+        .unwrap(),
+        json::parse(
+            r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":103}"#,
+        )
+        .unwrap(),
+    ];
+    let (st3, r3) = cat.commit_table_updates("ns", "t", &[], &u3);
+    assert_eq!(st3, 200, "{r3:?}");
+    let meta3 = r3.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(meta3, "main_s103_lag");
+    let snap103_ts = meta3
+        .get("snapshots")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(103))
+        .and_then(|s| s.get("timestamp-ms"))
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert_eq!(
+        snap103_ts, t_main_lag_rest,
+        "client snapshot timestamp-ms must be stored unchanged in snapshots[]"
+    );
+    let log103_ts = meta3
+        .get("snapshot-log")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .last()
+        .and_then(|e| e.get("timestamp-ms"))
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert_eq!(log103_ts, t_main_2 + 1);
+
+    // 5. Lagging `commit_table_snapshot` commit S104 on `main`: snapshot keeps `t_main_lag_legacy`
+    //    unchanged, while ONLY `main`'s new `snapshot-log` entry rises to `t_main_2 + 2`.
+    let mut c4 = IcebergSnapshotCommit::append(104, "file:///tmp/s104.avro");
+    c4.timestamp_ms = Some(t_main_lag_legacy);
+    let (st4, r4) = cat.commit_table_snapshot("ns", "t", Some(103), c4);
+    assert_eq!(st4, 200, "{r4:?}");
+    let meta4 = r4.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(meta4, "main_s104_lag_snapshot_api");
+    let snap104_ts = meta4
+        .get("snapshots")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(104))
+        .and_then(|s| s.get("timestamp-ms"))
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert_eq!(
+        snap104_ts, t_main_lag_legacy,
+        "commit_table_snapshot must keep client snapshot timestamp-ms unchanged in snapshots[]"
+    );
+    let log104_ts = meta4
+        .get("snapshot-log")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .last()
+        .and_then(|e| e.get("timestamp-ms"))
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert_eq!(log104_ts, t_main_2 + 2);
+}
+
+/// Tables that `v1.13.2` (apply level 2) left on disk with an unsorted `snapshot-log` and
+/// under-dated `last-updated-ms` must load cleanly via `load_table` with monotonic logs under
+/// apply level 3, and repair durably on the next commit while leaving snapshot timestamps intact.
+#[test]
+fn iceberg_v1132_unsorted_snapshot_log_loads_and_repairs_cleanly() {
+    let g = DirGuard(temp_dir("v1132_unsorted_log"));
+    let now_ms = (now_unix_nanos() / 1_000_000) as i64;
+    let t_fast = now_ms + 120_000;
+    let t_slow = now_ms + 60_000;
+
+    {
+        let cat = IcebergRestCatalog::open(&g.0, local_file_uri(&g.0)).unwrap();
+        assert_eq!(cat.create_namespace("ns", BTreeMap::new()).0, 200);
+        let schema = json::parse(
+            r#"{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cat.create_table_from_spec(
+                "ns",
+                "legacy_unsorted",
+                Some(&schema),
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+            )
+            .0,
+            200
+        );
+
+        // Simulate `v1.13.2` (apply level 2) writing an unsorted snapshot-log (`t_fast`, then `t_slow`).
+        let _lvl = ApplyLevelScope::enter(2);
+        let u1 = vec![
+            json::parse(&format!(
+                r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":401,"timestamp-ms":{t_fast},"manifest-list":"file:///tmp/s401.avro","summary":{{"operation":"append"}}}}}}"#
+            ))
+            .unwrap(),
+            json::parse(
+                r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":401}"#,
+            )
+            .unwrap(),
+        ];
+        assert_eq!(cat.commit_table_updates("ns", "legacy_unsorted", &[], &u1).0, 200);
+
+        let u2 = vec![
+            json::parse(&format!(
+                r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":402,"parent-snapshot-id":401,"timestamp-ms":{t_slow},"manifest-list":"file:///tmp/s402.avro","summary":{{"operation":"append"}}}}}}"#
+            ))
+            .unwrap(),
+            json::parse(
+                r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":402}"#,
+            )
+            .unwrap(),
+        ];
+        let (st2, r2) = cat.commit_table_updates("ns", "legacy_unsorted", &[], &u2);
+        assert_eq!(st2, 200, "{r2:?}");
+        // Confirm level 2 actually persisted the unsorted log `[t_fast, t_slow]`.
+        let raw_log = r2.get("metadata").unwrap().get("snapshot-log").unwrap().as_array().unwrap();
+        assert_eq!(raw_log[0].get("timestamp-ms").and_then(|v| v.as_i64()), Some(t_fast));
+        assert_eq!(raw_log[1].get("timestamp-ms").and_then(|v| v.as_i64()), Some(t_slow));
+    }
+
+    // Reopen under apply level 3: `load_table` must immediately return a valid monotonic log
+    // while keeping each snapshot's original `timestamp-ms` untouched.
+    let cat2 = IcebergRestCatalog::open(&g.0, local_file_uri(&g.0)).unwrap();
+    let (st_load, loaded) = cat2.load_table("ns", "legacy_unsorted");
+    assert_eq!(st_load, 200, "{loaded:?}");
+    let loaded_meta = loaded.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(loaded_meta, "v1132_repaired_on_load");
+    let loaded_snaps = loaded_meta.get("snapshots").unwrap().as_array().unwrap();
+    assert_eq!(loaded_snaps[0].get("timestamp-ms").and_then(|v| v.as_i64()), Some(t_fast));
+    assert_eq!(loaded_snaps[1].get("timestamp-ms").and_then(|v| v.as_i64()), Some(t_slow));
+
+    // A follow-up commit durably persists the repaired monotonic logs.
+    let prop_u = vec![
+        json::parse(r#"{"action":"set-properties","updates":{"checked":"true"}}"#).unwrap(),
+    ];
+    let (st_c, committed) = cat2.commit_table_updates("ns", "legacy_unsorted", &[], &prop_u);
+    assert_eq!(st_c, 200, "{committed:?}");
+    assert_iceberg_metadata_timestamps_valid(
+        committed.get("metadata").unwrap(),
+        "v1132_repaired_on_commit",
+    );
 }

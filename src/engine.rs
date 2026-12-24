@@ -1963,6 +1963,10 @@ pub(crate) struct DbInner {
     pub query_cache: Mutex<HashMap<String, (u64, QueryResult, bool)>>,
     pub query_log: Mutex<VecDeque<QueryLogEntry>>,
     pub active_txs: HashMap<String, TransactionState>,
+    /// Sessions whose transaction expired after TTL and was rolled back; every subsequent
+    /// statement and `COMMIT` fails until an explicit `ROLLBACK` clears the marker.
+    pub expired_tx_sessions: HashSet<String>,
+    pub expired_tx_order: VecDeque<String>,
     pub next_tx_id: u64,
     /// Buffered replicated transactional `UserTableDelta` operations keyed by `tx_id`
     /// until their matching `CommitTx` (or `RollbackTx`) arrives.
@@ -4259,6 +4263,7 @@ pub struct TrajectDb {
     data_generation: Arc<AtomicU64>,
     queries_total: Arc<AtomicU64>,
     active_tx_count: Arc<AtomicUsize>,
+    expired_tx_count: Arc<AtomicUsize>,
     query_config: QueryConfigDefaults,
     flush_rows_threshold: usize,
     flush_bytes_threshold: usize,
@@ -8956,6 +8961,8 @@ impl TrajectDb {
                 query_cache: Mutex::new(HashMap::new()),
                 query_log: Mutex::new(VecDeque::with_capacity(256)),
                 active_txs: HashMap::new(),
+                expired_tx_sessions: HashSet::new(),
+                expired_tx_order: VecDeque::new(),
                 next_tx_id: initial_next_tx_id,
                 pending_replicated_user_txs: HashMap::new(),
                 prepared_stmts: HashMap::new(),
@@ -9238,6 +9245,7 @@ impl TrajectDb {
             data_generation,
             queries_total,
             active_tx_count: Arc::new(AtomicUsize::new(0)),
+            expired_tx_count: Arc::new(AtomicUsize::new(0)),
             query_config,
             flush_rows_threshold,
             flush_bytes_threshold,
@@ -26098,9 +26106,14 @@ impl TrajectDb {
     }
 
     pub fn in_transaction_in(&self, session_id: &str) -> bool {
+        let now = std::time::Instant::now();
         self.inner
             .read()
-            .map(|db| db.active_txs.contains_key(session_id))
+            .map(|db| {
+                db.active_txs
+                    .get(session_id)
+                    .is_some_and(|tx| tx.expires_at.is_none_or(|d| now < d))
+            })
             .unwrap_or(false)
     }
 
@@ -26112,9 +26125,147 @@ impl TrajectDb {
             .unwrap_or(false)
     }
 
+    fn mark_tx_session_expired_locked(&self, db: &mut DbInner, session_id: String) {
+        const MAX_EXPIRED_TX_TOMBSTONES: usize = 16_384;
+        if db.expired_tx_sessions.insert(session_id.clone()) {
+            db.expired_tx_order.push_back(session_id);
+            while db.expired_tx_sessions.len() > MAX_EXPIRED_TX_TOMBSTONES {
+                let Some(oldest) = db.expired_tx_order.pop_front() else {
+                    break;
+                };
+                db.expired_tx_sessions.remove(&oldest);
+            }
+            self.expired_tx_count
+                .store(db.expired_tx_sessions.len(), Ordering::Release);
+        }
+    }
+
+    fn clear_tx_session_expired_locked(&self, db: &mut DbInner, session_id: &str) {
+        if db.expired_tx_sessions.remove(session_id) {
+            self.expired_tx_count
+                .store(db.expired_tx_sessions.len(), Ordering::Release);
+        }
+    }
+
+    fn check_tx_session_usable_locked(
+        db: &DbInner,
+        session_id: &str,
+        is_write: bool,
+    ) -> Result<()> {
+        if db.expired_tx_sessions.contains(session_id) {
+            return Err(DbError::InvalidArgument(
+                "SQLSTATE 25P02: transaction expired and was rolled back; execute ROLLBACK to reset session".into(),
+            ));
+        }
+        if is_write
+            && session_id.starts_with("flight-tx-")
+            && !db.active_txs.contains_key(session_id)
+        {
+            return Err(DbError::InvalidArgument(
+                "SQLSTATE 25P01: Arrow Flight SQL transaction is no longer active; write refused"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reap any expired session transactions so their `Drop` impl immediately releases their share
+    /// of the process-wide staged byte limit, while recording a lightweight tombstone for each
+    /// expired session so subsequent statements and `COMMIT` fail explicitly until `ROLLBACK`.
+    fn reap_expired_txs_locked(&self, db: &mut DbInner) {
+        if db.active_txs.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut expired_keys = Vec::new();
+        for (sid, tx) in &db.active_txs {
+            if tx.expires_at.is_some_and(|deadline| now >= deadline) {
+                expired_keys.push(sid.clone());
+            }
+        }
+        if !expired_keys.is_empty() {
+            for sid in expired_keys {
+                db.active_txs.remove(&sid);
+                self.mark_tx_session_expired_locked(db, sid);
+            }
+            self.active_tx_count
+                .store(db.active_txs.len(), Ordering::Release);
+        }
+    }
+
+    /// Expire a session transaction on behalf of a transport-level timeout (e.g. Arrow Flight SQL),
+    /// releasing its staged bytes while keeping an expired-session marker until explicit `ROLLBACK`.
+    pub(crate) fn expire_tx_in(&self, session_id: &str) {
+        if let Ok(mut db) = self.inner.write() {
+            if db.active_txs.remove(session_id).is_some() {
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                self.active_tx_count
+                    .store(db.active_txs.len(), Ordering::Release);
+            }
+            self.mark_tx_session_expired_locked(&mut db, session_id.to_string());
+        }
+    }
+
+    /// Verify that `session_id` has not expired and, for `flight-tx-*` write sessions, still holds
+    /// an active transaction. Fast-paths with zero lock acquisition when no tx or tombstone exists.
+    pub(crate) fn ensure_tx_session_usable(&self, session_id: &str, is_write: bool) -> Result<()> {
+        if !session_id.starts_with("flight-tx-")
+            && self.active_tx_count.load(Ordering::Acquire) == 0
+            && self.expired_tx_count.load(Ordering::Acquire) == 0
+        {
+            return Ok(());
+        }
+        let needs_reap = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let now = std::time::Instant::now();
+            if db
+                .active_txs
+                .get(session_id)
+                .is_some_and(|tx| tx.expires_at.is_some_and(|d| now >= d))
+            {
+                true
+            } else {
+                Self::check_tx_session_usable_locked(&db, session_id, is_write)?;
+                false
+            }
+        };
+        if needs_reap {
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            self.reap_expired_txs_locked(&mut db);
+            Self::check_tx_session_usable_locked(&db, session_id, is_write)?;
+        }
+        Ok(())
+    }
+
+    /// Attach a TTL deadline to an active session transaction (used for remote Arrow Flight SQL
+    /// transactions so abandoned sessions release process-wide staged bytes while preserving an
+    /// expired-session marker until `ROLLBACK`).
+    pub fn set_tx_ttl_in(&self, session_id: &str, ttl: std::time::Duration) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, false)?;
+        let tx = db
+            .active_txs
+            .get_mut(session_id)
+            .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+        tx.expires_at = std::time::Instant::now().checked_add(ttl);
+        Ok(())
+    }
+
     /// Promote a live transaction to read-only without discarding its savepoints.
     pub(crate) fn make_tx_read_only_in(&self, session_id: &str) -> Result<()> {
         let mut db = self.inner.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, false)?;
         let tx = db.active_txs.get_mut(session_id)
             .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
         if tx.has_writes() {
@@ -26138,6 +26289,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let Some(tx) = db.active_txs.get_mut(session_id) else {
             return Ok(false);
         };
@@ -26172,6 +26325,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, false)?;
         if db.active_txs.contains_key(session_id) {
             return Err(DbError::InvalidArgument(format!(
                 "transaction already active in session '{session_id}'; commit or rollback before starting a new transaction"
@@ -26197,6 +26352,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, false)?;
         let tx = db
             .active_txs
             .get_mut(session_id)
@@ -26213,6 +26370,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, false)?;
         let tx = db
             .active_txs
             .get_mut(session_id)
@@ -26229,6 +26388,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, false)?;
         let tx = db
             .active_txs
             .get_mut(session_id)
@@ -26249,6 +26410,9 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        let was_expired = db.expired_tx_sessions.contains(session_id);
+        self.clear_tx_session_expired_locked(&mut db, session_id);
         if let Some(prev) = db.active_txs.remove(session_id) {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
             if and_chain {
@@ -26259,6 +26423,15 @@ impl TrajectDb {
                     TransactionState::new_with_mode(tx_id, prev.read_only),
                 );
             }
+            self.active_tx_count
+                .store(db.active_txs.len(), Ordering::Release);
+        } else if was_expired && and_chain {
+            let tx_id = db.next_tx_id;
+            db.next_tx_id += 1;
+            db.active_txs.insert(
+                session_id.to_string(),
+                TransactionState::new_with_mode(tx_id, self.read_only),
+            );
             self.active_tx_count
                 .store(db.active_txs.len(), Ordering::Release);
         }
@@ -26278,6 +26451,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let Some(mut tx) = db.active_txs.remove(session_id) else {
             // PostgreSQL-compatible autocommit cleanup tolerance (`psycopg3` / `SQLAlchemy`):
             // `COMMIT` with no active transaction succeeds cleanly with 0 committed objects.
@@ -27093,6 +27268,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let key = name.to_ascii_lowercase();
         if is_builtin_table_name(&key) {
             return Err(DbError::InvalidArgument(format!(
@@ -27153,6 +27330,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let key = name.to_ascii_lowercase();
         if db.active_txs.contains_key(session_id) {
             if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
@@ -27227,6 +27406,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let key = name.to_ascii_lowercase();
         if let Some(tx) = db.active_txs.get_mut(session_id) {
             if tx.read_only {
@@ -27234,6 +27415,7 @@ impl TrajectDb {
                     "cannot execute write statement in a read-only transaction".into(),
                 ));
             }
+            tx.reserve_staged_bytes(64)?;
             tx.insert_overlay(key.clone(), StagedTableOverlay::new_dropped());
             tx.deltas.push(TxDelta::DropTable { table: key });
         } else {
@@ -27319,6 +27501,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let key = name.to_ascii_lowercase();
         let count = rows.len();
         if db.active_txs.contains_key(session_id) {
@@ -27356,11 +27540,21 @@ impl TrajectDb {
                 return Err(DbError::NotFound(format!("table '{name}' not found")));
             }
             if !rows.is_empty() {
-                let added_bytes: usize = rows
+                let eff_cols = tx
+                    .overlays
+                    .get(&key)
+                    .and_then(|ov| ov.effective_columns(committed.map(|c| c.table.columns.as_slice())))
+                    .or_else(|| committed.map(|c| c.table.columns.clone()))
+                    .unwrap_or_default();
+                let pre_bytes: usize = rows
                     .iter()
-                    .map(crate::storage::relations::estimate_row_bytes)
+                    .map(|r| crate::storage::relations::estimate_row_bytes_with_schema(r, &eff_cols))
                     .fold(0usize, usize::saturating_add);
-                tx.reserve_staged_bytes(added_bytes)?;
+                let stmt_ckpt = tx.begin_internal_checkpoint();
+                if let Err(e) = tx.reserve_staged_bytes(pre_bytes) {
+                    tx.rollback_internal_checkpoint(stmt_ckpt);
+                    return Err(e);
+                }
                 let prepared = match tx.stage_insert_cancellable(
                     &key,
                     committed,
@@ -27370,14 +27564,25 @@ impl TrajectDb {
                 ) {
                     Ok(p) => p,
                     Err(e) => {
-                        tx.release_staged_bytes(added_bytes);
+                        tx.rollback_internal_checkpoint(stmt_ckpt);
                         return Err(e);
                     }
                 };
+                let actual_bytes: usize = prepared
+                    .iter()
+                    .map(|e| crate::storage::relations::estimate_row_bytes(&e.row))
+                    .fold(0usize, usize::saturating_add);
+                if actual_bytes > pre_bytes
+                    && let Err(e) = tx.reserve_staged_bytes(actual_bytes - pre_bytes)
+                {
+                    tx.rollback_internal_checkpoint(stmt_ckpt);
+                    return Err(e);
+                }
                 tx.deltas.push(TxDelta::InsertRows {
                     table: key,
                     rows: prepared,
                 });
+                tx.commit_internal_checkpoint();
             }
         } else {
             let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
@@ -27421,6 +27626,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let key = name.to_ascii_lowercase();
         let count = if db.active_txs.contains_key(session_id) {
             if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
@@ -27435,6 +27642,7 @@ impl TrajectDb {
                 .active_txs
                 .get_mut(session_id)
                 .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+            tx.reserve_staged_bytes(64)?;
             tx.stage_truncate(&key);
             tx.deltas.push(TxDelta::TruncateTable { table: key });
             n
@@ -27482,6 +27690,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let key = name.to_ascii_lowercase();
         let coerce_enabled = crate::storage::relations::relational_type_coercion_enabled();
         let affected = if db.active_txs.contains_key(session_id) {
@@ -27663,6 +27873,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let key = name.to_ascii_lowercase();
         let affected = if db.active_txs.contains_key(session_id) {
             if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
@@ -27781,6 +27993,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, true)?;
         let key = name.to_ascii_lowercase();
         let (before, before_keys) =
             load_effective_table_with_keys_in(&mut db, session_id, &key)?
@@ -27900,12 +28114,16 @@ impl TrajectDb {
                 let tx = active_txs
                     .get_mut(session_id)
                     .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+                let eff_cols = &after.columns;
                 let mut added_bytes: usize = 0;
                 for op in &ops {
                     if let UserTableDeltaOp::InsertRows { rows, .. } = op {
                         for r in rows {
-                            added_bytes = added_bytes
-                                .saturating_add(crate::storage::relations::estimate_row_bytes(r));
+                            added_bytes = added_bytes.saturating_add(
+                                crate::storage::relations::estimate_row_bytes_with_schema(
+                                    r, eff_cols,
+                                ),
+                            );
                         }
                     }
                 }
@@ -27913,22 +28131,38 @@ impl TrajectDb {
                     added_bytes = added_bytes
                         .saturating_add(crate::storage::relations::estimate_row_bytes(&u.row));
                 }
-                if added_bytes > 0 {
-                    tx.reserve_staged_bytes(added_bytes)?;
+                added_bytes = added_bytes.saturating_add(
+                    tx_deletes
+                        .len()
+                        .saturating_mul(std::mem::size_of::<TxDeleteEntry>() + 32),
+                );
+                let batch_ckpt = tx.begin_internal_checkpoint();
+                if added_bytes > 0
+                    && let Err(e) = tx.reserve_staged_bytes(added_bytes)
+                {
+                    tx.rollback_internal_checkpoint(batch_ckpt);
+                    return Err(e);
                 }
                 let mut tx_deletes_opt = Some(tx_deletes);
                 let mut tx_updates_opt = Some(tx_updates);
                 for op in ops {
                     match op {
                         UserTableDeltaOp::AlterAddColumn { table, column } => {
-                            let _ = tx.stage_alter_add_column(
+                            if let Err(e) = tx.stage_alter_add_column(
                                 &key,
                                 committed.map(|c| c.table.columns.as_slice()),
                                 column.clone(),
-                            )?;
+                            ) {
+                                tx.rollback_internal_checkpoint(batch_ckpt);
+                                return Err(e);
+                            }
                             tx.deltas.push(TxDelta::AlterAddColumn { table, column });
                         }
                         UserTableDeltaOp::TruncateTable { table } => {
+                            if let Err(e) = tx.reserve_staged_bytes(64) {
+                                tx.rollback_internal_checkpoint(batch_ckpt);
+                                return Err(e);
+                            }
                             tx.stage_truncate(&key);
                             tx.deltas.push(TxDelta::TruncateTable { table });
                         }
@@ -27958,7 +28192,7 @@ impl TrajectDb {
                             let staged = match tx.stage_insert(&key, committed, name, rows) {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    tx.release_staged_bytes(added_bytes);
+                                    tx.rollback_internal_checkpoint(batch_ckpt);
                                     return Err(e);
                                 }
                             };
@@ -27970,6 +28204,7 @@ impl TrajectDb {
                         _ => {}
                     }
                 }
+                tx.commit_internal_checkpoint();
             } else {
                 let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
                 if let Some(step) = raft_step
@@ -34924,6 +35159,11 @@ impl TrajectDb {
             is_pure_select_stmt(&stmt),
             mutating,
             || {
+                if !matches!(stmt, crate::query::ast::Statement::RollbackTx { .. }) {
+                    let is_write_stmt = !crate::query::executor::is_read_only_sql_stmt(&stmt)
+                        || matches!(stmt, crate::query::ast::Statement::CommitTx { .. });
+                    self.ensure_tx_session_usable(session_id, is_write_stmt)?;
+                }
                 if read_only_request && !crate::query::executor::is_read_only_sql_stmt(&stmt) {
                     return Err(DbError::PermissionDenied(
                         "read-only request: write and DDL statements are not permitted".into(),

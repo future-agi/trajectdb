@@ -2150,6 +2150,9 @@ fn build_incremental_metadata(
         .get("current-snapshot-id")
         .and_then(|v| v.as_i64())
         .filter(|&id| id > 0);
+    if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+        crate::storage::iceberg_catalog::repair_unsorted_iceberg_logs(&mut meta);
+    }
     let prev_updated_ms = meta
         .get("last-updated-ms")
         .and_then(|v| v.as_i64())
