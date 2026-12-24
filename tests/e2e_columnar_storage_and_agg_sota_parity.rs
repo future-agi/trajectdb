@@ -15,7 +15,7 @@ use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::storage::custom_tables::{
-    CustomTableStore, ct_sota_fast_path_hits, with_ct_2pass_dup_min_rows_for_test,
+    CustomTableStore, columnar_accel_hits, with_ct_2pass_dup_min_rows_for_test,
     with_ct_int_expr_legacy_for_test,
 };
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
@@ -318,9 +318,9 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
         // Clear block cache before each case so cold V2 partial-pread paths (`V2_CHAR_LENS`,
         // `V2_SUPERBLOCKS`, etc.) are not shadowed by the prior iteration's `SELECT *` CTE scan!
         db.custom_tables().clear_block_cache();
-        let hits_before = ct_sota_fast_path_hits();
+        let hits_before = columnar_accel_hits();
         let fast_res = with_ct_2pass_dup_min_rows_for_test(1000, || db.query(fast_sql).unwrap());
-        let hits_after = ct_sota_fast_path_hits();
+        let hits_after = columnar_accel_hits();
         if expect_engaged {
             assert!(
                 hits_after > hits_before,
@@ -334,14 +334,14 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
 
         // Replicated-apply stand-down check: under ApplyLevelScope(1) + legacy replicated apply,
         // ZERO SOTA fast paths may engage and output MUST match bit-for-bit!
-        let repl_before = ct_sota_fast_path_hits();
+        let repl_before = columnar_accel_hits();
         let repl_res = with_ct_2pass_dup_min_rows_for_test(1000, || {
             with_ct_int_expr_legacy_for_test(true, || {
                 let _lvl = ApplyLevelScope::enter(1);
                 db.query(fast_sql).unwrap()
             })
         });
-        let repl_after = ct_sota_fast_path_hits();
+        let repl_after = columnar_accel_hits();
         assert_eq!(
             repl_after, repl_before,
             "[{label}] SOTA fast path must stand down during replicated apply"
@@ -721,7 +721,7 @@ fn tight_memory_budget_and_ctb_layout_independence() {
     }
     {
         let ok_db = TrajectDb::open(make_cfg(64 * 1024 * 1024)).unwrap();
-        let hits_before = ct_sota_fast_path_hits();
+        let hits_before = columnar_accel_hits();
         let r_shaped = ok_db
             .query(
                 "SELECT uid, phrase, grp_i, COUNT(*) AS c \
@@ -729,7 +729,7 @@ fn tight_memory_budget_and_ctb_layout_independence() {
             )
             .unwrap();
         assert!(
-            ct_sota_fast_path_hits() > hits_before,
+            columnar_accel_hits() > hits_before,
             "Shape-D CMS/radix fast path must engage on 24,000-row table"
         );
         let r_cte = ok_db

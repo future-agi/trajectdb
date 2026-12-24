@@ -1254,8 +1254,8 @@ thread_local! {
 }
 
 #[cfg(test)]
-#[path = "backup_tra242_tests.rs"]
-mod tra242_tests;
+#[path = "backup_online_copy_tests.rs"]
+mod online_copy_tests;
 
 impl BackupSnapshot {
     /// Stream and sync independent copies before publishing the manifest.

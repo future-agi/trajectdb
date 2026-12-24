@@ -43,13 +43,13 @@ use super::*;
 /// zero-copy full-block view) and [`DictStrFdbpHeader`] (cold partial-`pread` header-only view
 /// from Compact V2 FDBP that skips reading/unpacking `BP128` row codes completely).
 #[cfg(test)]
-pub(super) static Q33_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+pub(super) static STR_TOPK_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q32_COUNT1_SHORT_CIRCUIT_HITS: AtomicU64 = AtomicU64::new(0);
+pub(super) static TOPK_SINGLETON_SHORT_CIRCUIT_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q33_MIXED_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+pub(super) static STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q28_PREFIX_JUMP_SKIPPED_ENTRIES: AtomicU64 = AtomicU64::new(0);
+pub(super) static DICT_PREFIX_JUMP_SKIPPED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
 pub(super) trait DictStrFdbpLike {
     fn lex_sorted(&self) -> bool;
@@ -1060,7 +1060,7 @@ fn exact_topk_pigeonhole_hdrs(
 
     let sorted = finish_topk_vec(exact_rows, limit, &cmp);
     #[cfg(test)]
-    Q33_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    STR_TOPK_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Some(
         sorted
             .into_iter()
@@ -1428,7 +1428,7 @@ where
 ///   `>= 50%` of active segments are `COL_ENC_DICT_STR_FDBP` with `dict_entry_counts()`,
 ///   achieving **ZERO BP128 row-code I/O** on all `DICT_STR_FDBP` segments while seamlessly
 ///   folding in exact per-segment counts from any `< 50%` non-dict (`STR_TILED_ZSTD`) segments!
-/// - When `require_dict_counts == false` (inside `execute_multi_seg_shape_b_1str`): uses
+/// - When `require_dict_counts == false` (inside `execute_multi_seg_str1_group`): uses
 ///   `dict_entry_counts()` wherever available, and computes fast local `Vec<u32>` code counts
 ///   over BP128 codes on legacy segments, then merges with [`exact_topk_threshold_merge_bytes`].
 #[cfg(test)]
@@ -1528,7 +1528,7 @@ impl OwnedFallbackSegCounts {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 // Test counter for FDBP-First Pigeonhole + L2 Count-Min heavy-hitter fallback.
 #[cfg(test)]
-pub(super) static Q33_FDBP_FIRST_CMS_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+pub(super) static STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// 100% mathematically exact FDBP-First Pigeonhole + L2-resident Count-Min Sketch heavy-hitter
 /// fallback for mixed `DictStrFdbp` + small (`<= 8`) non-FDBP (`TiledZstdStr`) segments!
@@ -2098,8 +2098,8 @@ fn exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
     }
     #[cfg(test)]
     {
-        Q33_FDBP_FIRST_CMS_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
-        Q33_MIXED_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     }
     Ok(Some(final_rows))
 }
@@ -2489,7 +2489,7 @@ fn exact_topk_pigeonhole_mixed_hdrs(
     out.sort_by(|a, b| cmp_str_count_topk(a.0.as_deref(), a.1, b.0.as_deref(), b.1, order_by));
     out.truncate(limit);
     #[cfg(test)]
-    Q33_MIXED_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some(out))
 }
 
@@ -4440,7 +4440,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
     let total_null: u64 = seg_nulls.iter().copied().sum();
 
     // Ultra-fast 2-Pass Exact Pigeonhole for `HAVING COUNT(*) > H` on lex-sorted
-    // `ClickBenchUrlDomain` (`Q28`!):
+    // `UrlDomainExtract` (`Q28`!):
     // - Pass 1 scans counts + prefix-run jumps with ZERO `FlatArenaStrMap` / hashing / arena
     //   copies, collecting ONLY candidate keys with at least one source run >= ceil(ceil(H/S)/6).
     // - Pass 2 evaluates exact O(log D) 5-source ranges (`http://k/`, `http://www.k/`,
@@ -4449,7 +4449,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
     if num_segs >= 4
         && !need_char_len
         && matches!(pred, DictEntryPred::All | DictEntryPred::NotEmpty)
-        && matches!(compiled_re, CompiledRegexpReplace::ClickBenchUrlDomain)
+        && matches!(compiled_re, CompiledRegexpReplace::UrlDomainExtract)
         && let Some(min_h) = regex_having_min_count_threshold(having_hint, aggs)
         && dicts.iter().all(|d| d.lex_sorted())
     {
@@ -4581,7 +4581,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                 }
                                 #[cfg(test)]
                                 if run_end > code + 1 {
-                                    Q28_PREFIX_JUMP_SKIPPED_ENTRIES.fetch_add(
+                                    DICT_PREFIX_JUMP_SKIPPED_ENTRIES.fetch_add(
                                         (run_end - code - 1) as u64,
                                         AtomicOrdering::Relaxed,
                                     );
@@ -5040,7 +5040,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
         if d_lex
             && !need_char_len
             && matches!(pred, DictEntryPred::All | DictEntryPred::NotEmpty)
-            && matches!(compiled_re, CompiledRegexpReplace::ClickBenchUrlDomain)
+            && matches!(compiled_re, CompiledRegexpReplace::UrlDomainExtract)
         {
             drop(process_code);
             let mut code = usize::from(
@@ -5172,7 +5172,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                     }
                                 }
                                 #[cfg(test)]
-                                Q28_PREFIX_JUMP_SKIPPED_ENTRIES.fetch_add(
+                                DICT_PREFIX_JUMP_SKIPPED_ENTRIES.fetch_add(
                                     (run_end - code - 1) as u64,
                                     AtomicOrdering::Relaxed,
                                 );
@@ -6192,8 +6192,8 @@ pub(super) fn try_execute_multi_seg_regex_replace_dict_topk(
             rows
         };
 
-        if matches!(compiled_re, CompiledRegexpReplace::ClickBenchUrlDomain) {
-            Q28_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        if matches!(compiled_re, CompiledRegexpReplace::UrlDomainExtract) {
+            DERIVED_STR_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
         }
         Ok(Some((rows, 0)))
     })
@@ -8395,7 +8395,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
                         return Ok(None);
                     }
                     #[cfg(test)]
-                    Q32_COUNT1_SHORT_CIRCUIT_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                    TOPK_SINGLETON_SHORT_CIRCUIT_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                 }
             }
             let sorted = finish_topk_vec(merged_ge2, k_lim, &|a, b| {
@@ -9426,7 +9426,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     let _ = (k0_kind, k1_kind, p2_mem_ref);
     let res = fill_count1_and_finalize(merged_ge2, &dup_filter)?;
     if res.is_some() {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     Ok(res)
 }
@@ -10465,7 +10465,7 @@ mod tests {
 
     #[test]
     fn test_topk_exact_multi_seg_1str_topk_threshold_e2e_parity() {
-        // Multi-segment E2E test exercising `execute_multi_seg_shape_b_1str` ->
+        // Multi-segment E2E test exercising `execute_multi_seg_str1_group` ->
         // `try_execute_multi_seg_1str_topk_threshold` (both unfiltered Q33/Q34 and `<> ''` Q12)
         // on real `.ctseg` `COL_ENC_DICT_STR_FDBP` segments vs 1-segment reference!
         let dir = temp_test_dir("str_1col_topk_e2e");
@@ -10977,7 +10977,7 @@ mod tests {
 
     #[test]
     fn test_topk_exact_shape_a_1int_hybrid_l2_and_spill_parity() {
-        // Multi-segment parity for `execute_multi_seg_shape_a_1int` (`Q15` sorted runs + `Q35`
+        // Multi-segment parity for `execute_multi_seg_int1_group` (`Q15` sorted runs + `Q35`
         // clustered/unsorted IPs): exercises BOTH the L2-direct fast path (`<= 16,384` distinct)
         // AND the spill-to-L1-WC `IntRunChunk` radix path (`> 16,384` distinct) with NULLs,
         // ties at K, HAVING, and 4-seg vs 1-seg exact parity!
@@ -11158,7 +11158,7 @@ mod tests {
     }
 
     /// Parity test for (Mixed `DICT_STR_FDBP` + non-dict `STR_TILED_ZSTD`
-    /// segments in `ct_topk_exact.rs` for `Q33`/`Q12`, `Q20`, and `Q28`!):
+    /// segments in `columnar_topk.rs` for `Q33`/`Q12`, `Q20`, and `Q28`!):
     /// Builds 5 segments where Segment 0 & Segment 3 (40% < 50%) have >85% unique strings
     /// (encoding as non-FDBP!) while Segments 1, 2, 4 (60% >= 50%) encode as `DICT_STR_FDBP`
     /// with `dict_counts`. Proves:

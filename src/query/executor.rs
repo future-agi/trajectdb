@@ -62758,7 +62758,7 @@ fn clickhouse_int_type_name(i: i64) -> &'static str {
 /// Fast domain extractor matching URL-domain extraction regexes equivalent to
 /// `^https?://(?:www\.)?([^/]+)/.*$` with `\1`, `$1`, or `${1}` (`TRA-98`).
 #[inline]
-fn extract_clickbench_url_domain(s: &str) -> Option<&str> {
+fn extract_url_domain_str(s: &str) -> Option<&str> {
     let dom = crate::query::regex::extract_url_domain_bytes(s.as_bytes())?;
     std::str::from_utf8(dom).ok()
 }
@@ -62934,7 +62934,7 @@ fn eval_regexp_replace_checked(
         return None;
     }
     if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, ci) {
-        let dom = extract_clickbench_url_domain(text).unwrap_or(text);
+        let dom = extract_url_domain_str(text).unwrap_or(text);
         if !dom.is_empty() && !ctx.reserve_eval_memory(dom.len()) {
             return None;
         }
@@ -76163,7 +76163,7 @@ fn try_custom_table_fast_agg(
     }
 
     if ordered_and_sliced_early || !fd_eliminated.is_empty() {
-        crate::storage::custom_tables::note_ct_sota_fast_path_hit();
+        crate::storage::custom_tables::note_columnar_accel_hit();
     }
 
     let mut rows: Vec<Vec<JsonValue>> = Vec::with_capacity(groups.len());

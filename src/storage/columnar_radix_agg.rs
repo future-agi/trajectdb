@@ -11,7 +11,7 @@ use super::*;
 use crate::codec::bp128::Bp128BlockMeta;
 
 #[cfg(test)]
-pub(super) static Q16_Q18_LANE0_PIGEONHOLE_HITS: AtomicU64 = AtomicU64::new(0);
+pub(super) static EMPTY_STR_LANE0_PIGEONHOLE_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(super) fn total_active_rows(active_segs: &[&CtsegMeta]) -> u64 {
@@ -1884,7 +1884,7 @@ impl HotStrSlot {
     };
 }
 
-/// Per-worker L2-resident 8K-slot Zipfian hot-string counter for `execute_multi_seg_shape_b_1str`.
+/// Per-worker L2-resident 8K-slot Zipfian hot-string counter for `execute_multi_seg_str1_group`.
 /// Absorbs the hottest ~4K strings directly in L2 cache so tail radix scatter & Pass 2 touch only
 /// low-frequency strings while decoded column tiles are dropped immediately!
 pub(super) struct HotStrCountMap {
@@ -2309,20 +2309,20 @@ pub(super) fn first_8_bytes_be_u64(b: &[u8]) -> u64 {
     }
 }
 
-pub(super) const Q28_HOT_CAP: usize = 16_384;
-pub(super) const Q28_HOT_MAX_OCCUPIED: usize = 8_192;
-const Q28_HOT_MAX_ARENA_BYTES: usize = 64 * 1024 * 1024;
-const Q28_TAIL_CAP: usize = 4_096;
-const Q28_TAIL_MAX_OCCUPIED: usize = 2_048;
-const Q28_TAIL_MAX_ARENA_BYTES: usize = 1024 * 1024;
+pub(super) const HOT_STR_MAP_CAP: usize = 16_384;
+pub(super) const HOT_STR_MAP_MAX_OCCUPIED: usize = 8_192;
+const HOT_STR_MAP_MAX_ARENA_BYTES: usize = 64 * 1024 * 1024;
+const TAIL_STR_MAP_CAP: usize = 4_096;
+const TAIL_STR_MAP_MAX_OCCUPIED: usize = 2_048;
+const TAIL_STR_MAP_MAX_ARENA_BYTES: usize = 1024 * 1024;
 
-/// Exact 48-byte owned item stored in `RadixStrChunks<Q28OwnedItem>` for 256-way lock-free
+/// Exact 48-byte owned item stored in `RadixStrChunks<OwnedStrAggItem>` for 256-way lock-free
 /// Pass-2 merging with ZERO tile pinning across segments!
-/// Because `extract_clickbench_url_domain_bytes(ref)` ALWAYS returns a sub-slice starting at
+/// Because `extract_url_domain_or_orig(ref)` ALWAYS returns a sub-slice starting at
 /// `dom_delta` inside `ref`, storing ONLY `ref_bytes` once in the chunk's byte arena addresses
 /// BOTH `dom` (`ref_off + dom_delta .. + dom_len`) and `MIN(Referer)` (`ref_off .. + ref_len`).
 #[derive(Clone, Copy)]
-pub(super) struct Q28OwnedItem {
+pub(super) struct OwnedStrAggItem {
     pub(super) hash: u64,
     pub(super) len_sum: u64,
     pub(super) count: u64,
@@ -2332,12 +2332,12 @@ pub(super) struct Q28OwnedItem {
     pub(super) dom_delta: u32,
     pub(super) dom_len: u32,
 }
-const _: () = assert!(std::mem::size_of::<Q28OwnedItem>() == 48);
+const _: () = assert!(std::mem::size_of::<OwnedStrAggItem>() == 48);
 
 /// Exact 48-byte open-addressed slot with full `u64` count used by BOTH Pass-1 owned
-/// `Q28HotMap` (`16_384 * 48B = 768 KiB`, strictly inside L2!) and Pass-2 owned `Q28PartMap`.
+/// `HotStrAggMap` (`16_384 * 48B = 768 KiB`, strictly inside L2!) and Pass-2 owned `PartStrAggMap`.
 #[derive(Clone, Copy)]
-pub(super) struct Q28HotSlot {
+pub(super) struct DerivedHotStrSlot {
     pub(super) hash: u64, // 0 == empty; occupied stores (h | 1)
     pub(super) len_sum: u64,
     pub(super) count: u64,
@@ -2347,9 +2347,9 @@ pub(super) struct Q28HotSlot {
     pub(super) dom_delta: u32,
     pub(super) dom_len: u32,
 }
-const _: () = assert!(std::mem::size_of::<Q28HotSlot>() == 48);
+const _: () = assert!(std::mem::size_of::<DerivedHotStrSlot>() == 48);
 
-impl Q28HotSlot {
+impl DerivedHotStrSlot {
     const EMPTY: Self = Self {
         hash: 0,
         len_sum: 0,
@@ -2364,11 +2364,11 @@ impl Q28HotSlot {
 
 /// Fixed-size L2-resident Pass-1 owned domain pre-aggregator (ZERO external tile pinning!).
 /// Used in two tiers:
-/// - `Q28HotMap::new()`: permanent `16_384`-slot (`8_192`-occupied) Zipfian hot-domain map.
-/// - `Q28HotMap::new_tail_pre_reducer()`: rolling `4_096`-slot (`2_048`-occupied / 1 MiB arena)
+/// - `HotStrAggMap::new()`: permanent `16_384`-slot (`8_192`-occupied) Zipfian hot-domain map.
+/// - `HotStrAggMap::new_tail_pre_reducer()`: rolling `4_096`-slot (`2_048`-occupied / 1 MiB arena)
 ///   local tail pre-reducer that collapses clustered tail domains before copying into radix!
-pub(super) struct Q28HotMap {
-    slots: Vec<Q28HotSlot>,
+pub(super) struct HotStrAggMap {
+    slots: Vec<DerivedHotStrSlot>,
     mask: usize,
     max_occupied: usize,
     max_arena_bytes: usize,
@@ -2376,14 +2376,14 @@ pub(super) struct Q28HotMap {
     pub(super) len: usize,
 }
 
-impl Q28HotMap {
+impl HotStrAggMap {
     #[inline]
     pub(super) fn new() -> Self {
         Self {
-            slots: vec![Q28HotSlot::EMPTY; Q28_HOT_CAP],
-            mask: Q28_HOT_CAP - 1,
-            max_occupied: Q28_HOT_MAX_OCCUPIED,
-            max_arena_bytes: Q28_HOT_MAX_ARENA_BYTES,
+            slots: vec![DerivedHotStrSlot::EMPTY; HOT_STR_MAP_CAP],
+            mask: HOT_STR_MAP_CAP - 1,
+            max_occupied: HOT_STR_MAP_MAX_OCCUPIED,
+            max_arena_bytes: HOT_STR_MAP_MAX_ARENA_BYTES,
             arena: Vec::with_capacity(64 * 1024),
             len: 0,
         }
@@ -2392,10 +2392,10 @@ impl Q28HotMap {
     #[inline]
     pub(super) fn new_tail_pre_reducer() -> Self {
         Self {
-            slots: vec![Q28HotSlot::EMPTY; Q28_TAIL_CAP],
-            mask: Q28_TAIL_CAP - 1,
-            max_occupied: Q28_TAIL_MAX_OCCUPIED,
-            max_arena_bytes: Q28_TAIL_MAX_ARENA_BYTES,
+            slots: vec![DerivedHotStrSlot::EMPTY; TAIL_STR_MAP_CAP],
+            mask: TAIL_STR_MAP_CAP - 1,
+            max_occupied: TAIL_STR_MAP_MAX_OCCUPIED,
+            max_arena_bytes: TAIL_STR_MAP_MAX_ARENA_BYTES,
             arena: Vec::with_capacity(64 * 1024),
             len: 0,
         }
@@ -2404,7 +2404,7 @@ impl Q28HotMap {
     #[inline]
     pub(super) fn clear(&mut self) {
         if self.len > 0 {
-            self.slots.fill(Q28HotSlot::EMPTY);
+            self.slots.fill(DerivedHotStrSlot::EMPTY);
             self.arena.clear();
             self.len = 0;
         }
@@ -2499,8 +2499,8 @@ impl Q28HotMap {
     /// Returns `false` only if a single string exceeds `u32::MAX` bytes.
     pub(super) fn flush_into_scatter(
         &mut self,
-        sc: &mut RadixStrScatterBufs<Q28OwnedItem>,
-        dst: &RadixStrChunks<Q28OwnedItem>,
+        sc: &mut RadixStrScatterBufs<OwnedStrAggItem>,
+        dst: &RadixStrChunks<OwnedStrAggItem>,
     ) -> bool {
         if self.len == 0 {
             return true;
@@ -2514,7 +2514,7 @@ impl Q28HotMap {
             if !sc.push(
                 s.hash,
                 ref_bytes,
-                |off, len| Q28OwnedItem {
+                |off, len| OwnedStrAggItem {
                     hash: s.hash,
                     len_sum: s.len_sum,
                     count: s.count,
@@ -2534,21 +2534,21 @@ impl Q28HotMap {
     }
 }
 
-/// Worker-reusable owned L2/L3-resident Pass-2 partition map merging `Q28OwnedItem`s from
-/// `RadixStrChunks<Q28OwnedItem>` with ZERO pinned tiles!
-pub(super) struct Q28PartMap {
-    slots: Vec<Q28HotSlot>,
+/// Worker-reusable owned L2/L3-resident Pass-2 partition map merging `OwnedStrAggItem`s from
+/// `RadixStrChunks<OwnedStrAggItem>` with ZERO pinned tiles!
+pub(super) struct PartStrAggMap {
+    slots: Vec<DerivedHotStrSlot>,
     mask: usize,
     arena: Vec<u8>,
     pub(super) len: usize,
 }
 
-impl Q28PartMap {
+impl PartStrAggMap {
     #[inline]
     pub(super) fn with_capacity(est: usize) -> Self {
         let cap = est.saturating_mul(2).max(16).next_power_of_two();
         Self {
-            slots: vec![Q28HotSlot::EMPTY; cap],
+            slots: vec![DerivedHotStrSlot::EMPTY; cap],
             mask: cap - 1,
             arena: Vec::with_capacity(est.saturating_mul(64).min(256 * 1024)),
             len: 0,
@@ -2558,20 +2558,20 @@ impl Q28PartMap {
     #[inline]
     pub(super) fn clear(&mut self) {
         if self.len > 0 {
-            self.slots.fill(Q28HotSlot::EMPTY);
+            self.slots.fill(DerivedHotStrSlot::EMPTY);
             self.arena.clear();
             self.len = 0;
         }
     }
 
     #[inline(always)]
-    pub(super) fn dom_slice(&self, s: &Q28HotSlot) -> &[u8] {
+    pub(super) fn dom_slice(&self, s: &DerivedHotStrSlot) -> &[u8] {
         let st = s.min_off as usize + s.dom_delta as usize;
         &self.arena[st..st + s.dom_len as usize]
     }
 
     #[inline(always)]
-    pub(super) fn min_ref_slice(&self, s: &Q28HotSlot) -> &[u8] {
+    pub(super) fn min_ref_slice(&self, s: &DerivedHotStrSlot) -> &[u8] {
         let st = s.min_off as usize;
         &self.arena[st..st + s.min_len as usize]
     }
@@ -2579,7 +2579,7 @@ impl Q28PartMap {
     /// Merge an owned radix item + its `ref_bytes` slice. Returns `false` only if the per-partition
     /// arena exceeds 4 GiB.
     #[inline(always)]
-    pub(super) fn merge_owned(&mut self, item: Q28OwnedItem, ref_bytes: &[u8]) -> bool {
+    pub(super) fn merge_owned(&mut self, item: OwnedStrAggItem, ref_bytes: &[u8]) -> bool {
         if (self.len + 1) * 3 >= self.slots.len() * 2 {
             self.grow();
         }
@@ -2658,7 +2658,7 @@ impl Q28PartMap {
     fn grow(&mut self) {
         let new_cap = (self.slots.len() * 2).max(16);
         let new_mask = new_cap - 1;
-        let mut new_slots = vec![Q28HotSlot::EMPTY; new_cap];
+        let mut new_slots = vec![DerivedHotStrSlot::EMPTY; new_cap];
         for &s in &self.slots {
             if s.hash != 0 {
                 let mut idx = (s.hash as usize) & new_mask;
@@ -2673,7 +2673,7 @@ impl Q28PartMap {
     }
 
     #[inline]
-    pub(super) fn iter_occupied(&self) -> impl Iterator<Item = &Q28HotSlot> {
+    pub(super) fn iter_occupied(&self) -> impl Iterator<Item = &DerivedHotStrSlot> {
         self.slots.iter().filter(|s| s.hash != 0)
     }
 }
@@ -5488,14 +5488,14 @@ pub(super) struct OwnedTailStrRow {
 }
 const _: () = assert!(std::mem::size_of::<OwnedTailStrRow>() == 16);
 
-/// Compact 32-byte owned chunk header for `Q28` tail spills in `RadixStrChunks<OwnedQ28TailRow>`.
+/// Compact 32-byte owned chunk header for `Q28` tail spills in `RadixStrChunks<OwnedTailStrAggRow>`.
 ///
 /// Stores `ref_bytes` once in `StrPayloadChunk.bytes[ref_off..ref_off + ref_len]` with the extracted
 /// domain slice at `ref_off + dom_delta .. ref_off + dom_delta + dom_len`, so decoded segment tiles
 /// can be dropped immediately after Pass-1 scan.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
-pub(super) struct OwnedQ28TailRow {
+pub(super) struct OwnedTailStrAggRow {
     pub(super) hash: u64,
     pub(super) min_pfx: u64,
     pub(super) ref_off: u32,
@@ -5503,10 +5503,10 @@ pub(super) struct OwnedQ28TailRow {
     pub(super) dom_len: u32,
     pub(super) dom_delta: u32,
 }
-const _: () = assert!(std::mem::size_of::<OwnedQ28TailRow>() == 32);
+const _: () = assert!(std::mem::size_of::<OwnedTailStrAggRow>() == 32);
 
 #[allow(dead_code)]
-impl OwnedQ28TailRow {
+impl OwnedTailStrAggRow {
     #[inline(always)]
     pub(super) fn ref_slice(self, chunk_bytes: &[u8]) -> &[u8] {
         let st = self.ref_off as usize;
@@ -5944,7 +5944,7 @@ impl L1DedupU32I64Filter {
 // 2. 3-tier Lane-0 coalescing: register 1-slot RLE -> 16 KiB L1D direct-mapped write-back cache
 //    (`L1SingleWriteBackCache` / `L1PairWriteBackCache`, absorbing interleaved heavy hitters) ->
 //    contiguous `FlatSlabScatterBufs`.
-// 3. Direct fused 128-row BP128 + `DictStrFdbp` block scanner (`scan_shape_d_bp128_fdbp_nullfree_tile`):
+// 3. Direct fused 128-row BP128 + `DictStrFdbp` block scanner (`scan_multi_int_str_bp128_fdbp_nullfree_tile`):
 //    - O(1) tile & 128-row block skip on all-empty `DictStrFdbp` blocks (`min_val == max_val == ec`).
 //    - O(1) constant-minute `EventTime` BP128 block skip (`min_val / step == max_val / step`).
 //    - Scale-aware zero-division `RawMinuteMode` + `FastMinuteWindow` (eliminates `scale * 1e9`
@@ -6664,7 +6664,7 @@ impl Lane0PartStore {
 }
 
 #[allow(dead_code)]
-struct ShapeDV2Radix {
+struct MultiIntStrV2Radix {
     l0: Lane0PartStore,
     l1_chunks: RadixStrChunks<Lane1StrItem>,
 }
@@ -6679,7 +6679,7 @@ enum Lane0WorkerScatter {
 /// Per-worker 3-tier Lane-0 coalescer (register 1-slot RLE -> 16 KiB L1D write-back cache ->
 /// 256 KiB contiguous L2 `FlatSlabScatterBufs`) + Lane-1 string scatter buffers.
 #[allow(dead_code)]
-struct ShapeDV2Scatter {
+struct MultiIntStrV2Scatter {
     l0: Lane0WorkerScatter,
     l0_null_k0: u64,
     l1: RadixStrScatterBufs<Lane1StrItem>,
@@ -6691,7 +6691,7 @@ struct ShapeDV2Scatter {
 }
 
 #[allow(dead_code)]
-impl ShapeDV2Scatter {
+impl MultiIntStrV2Scatter {
     fn new(n_ints: u8, k1_fits_i32: bool, lane0_parts: usize, lane1_parts: usize) -> Self {
         let l0 = if n_ints == 1 {
             Lane0WorkerScatter::Single(
@@ -6979,7 +6979,7 @@ fn detect_dict_empty_info(view: &CtBlockView<'_>) -> (bool, Option<u32>) {
 /// computes exact global `B_K_exact` in Pass 2A. Phase 2 then computes `tau_str = ceil(B_K_exact / S)`
 /// across all `S` cached `DictStrFdbpHeader`s (~1.5 ms) and either skips Lane 1 completely (0 heavy
 /// non-empty strings) or runs a targeted Lane-1-ONLY scan over ONLY surviving heavy dict codes!
-struct ShapeDTwoPhaseCtx {
+struct MultiIntStrTwoPhaseCtx {
     hdrs: Vec<Arc<DictStrFdbpHeader>>,
     empty_counts: Vec<u64>,
     total_null_str: u64,
@@ -6997,7 +6997,7 @@ enum Phase2Lane1Plan {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_prepare_shape_d_two_phase_ctx(
+fn try_prepare_multi_int_str_two_phase_ctx(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -7008,7 +7008,7 @@ fn try_prepare_shape_d_two_phase_ctx(
     total_rows: u64,
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
-) -> Result<Option<ShapeDTwoPhaseCtx>> {
+) -> Result<Option<MultiIntStrTwoPhaseCtx>> {
     if !pred_plan.is_empty() || active_segs.len() < 4 || total_rows == 0 {
         return Ok(None);
     }
@@ -7145,7 +7145,7 @@ fn try_prepare_shape_d_two_phase_ctx(
     if total_empty_rows.saturating_mul(2) < total_rows {
         return Ok(None);
     }
-    Ok(Some(ShapeDTwoPhaseCtx {
+    Ok(Some(MultiIntStrTwoPhaseCtx {
         hdrs,
         empty_counts,
         total_null_str,
@@ -7155,7 +7155,7 @@ fn try_prepare_shape_d_two_phase_ctx(
 }
 
 fn build_phase2_lane1_plan_from_exact_bk(
-    ctx: &ShapeDTwoPhaseCtx,
+    ctx: &MultiIntStrTwoPhaseCtx,
     b_k_exact: u64,
     have_k_groups: bool,
 ) -> Result<Phase2Lane1Plan> {
@@ -7286,7 +7286,7 @@ fn build_phase2_lane1_plan_from_exact_bk(
     }
     let skip_null_str = ctx.total_null_str < b_k_exact;
     #[cfg(test)]
-    Q16_Q18_LANE0_PIGEONHOLE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    EMPTY_STR_LANE0_PIGEONHOLE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
 
     if heavy_strs.is_empty() && skip_null_str {
         return Ok(Phase2Lane1Plan::SkipCompletely);
@@ -7328,10 +7328,10 @@ fn build_phase2_lane1_plan_from_exact_bk(
 /// `SkipAll { skip_null_str: true }`, skips all empty strings, and skips 128-row blocks outside
 /// `[min_code..=max_code]` in O(1)!
 #[allow(clippy::too_many_arguments)]
-fn scan_shape_d_lane1_only_for_phase2(
+fn scan_multi_int_str_lane1_phase2(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
-    ctx: &ShapeDTwoPhaseCtx,
+    ctx: &MultiIntStrTwoPhaseCtx,
     filters_opt: Option<&[SegLane1Filter]>,
     n_ints: u8,
     lane1_parts: usize,
@@ -7608,7 +7608,7 @@ fn scan_shape_d_lane1_only_for_phase2(
 ///   minute (`RawMinuteMode::const_block_minute`), and uses 1-cycle window tracking otherwise.
 /// - Emits constant-key 128-row blocks in O(1) via `push_empty_str_weighted(count_in_blk)`.
 #[allow(clippy::too_many_arguments, dead_code)]
-fn scan_shape_d_bp128_fdbp_nullfree_tile(
+fn scan_multi_int_str_bp128_fdbp_nullfree_tile(
     k0_bp: &ParsedInt64Bp128<'_>,
     k1_spec: Option<(&ParsedInt64Bp128<'_>, Option<RawMinuteMode>)>,
     d: &ParsedDictStrFdbp<'_>,
@@ -7619,7 +7619,7 @@ fn scan_shape_d_bp128_fdbp_nullfree_tile(
     r_lo: usize,
     r_hi: usize,
     l1_filter: Option<&SegLane1Filter>,
-    sc: &mut ShapeDV2Scatter,
+    sc: &mut MultiIntStrV2Scatter,
     l1_preagg: &mut Lane1DictPreAggMap,
     l0_dst: &Lane0PartStore,
     l1_dst: &RadixStrChunks<Lane1StrItem>,
@@ -7949,7 +7949,7 @@ fn scan_shape_d_bp128_fdbp_nullfree_tile(
 
 /// Disjoint-Lane Radix Engine for `(1..=2 Ints, 1 Column Str) + COUNT(*)` (`Q16`, `Q18`, `Q14`).
 ///
-/// Exact drop-in replacement for `execute_multi_seg_shape_d_empty_str_radix` combining:
+/// Exact drop-in replacement for `execute_multi_seg_multi_int_empty_str_radix` combining:
 /// - Direct fused BP128 + `DictStrFdbp` null-free block scanner with O(1) all-empty & same-minute skips
 /// - Zero-division GCD-scale-aware `FastMinuteWindow`
 /// - 3-tier Lane-0 coalescing (register RLE -> 16 KiB L1D write-back cache -> 256 KiB L2 contiguous
@@ -7958,7 +7958,7 @@ fn scan_shape_d_bp128_fdbp_nullfree_tile(
 ///   for `ORDER BY COUNT(*) DESC LIMIT K` (zero false negatives, 100% exact tie-breakers & `OFFSET`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[cfg(test)]
-pub(super) static Q18_K0_CMS_PREFILTER_HITS: AtomicU64 = AtomicU64::new(0);
+pub(super) static MULTI_KEY_CMS_PREFILTER_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
 fn k0_cms_h0(v: i64) -> usize {
@@ -8630,10 +8630,10 @@ where
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn try_execute_shape_d_k0_cms_prefilter(
+fn try_execute_multi_int_str_cms_prefilter(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
-    ctx: &ShapeDTwoPhaseCtx,
+    ctx: &MultiIntStrTwoPhaseCtx,
     n_ints: u8,
     key_order: &[(bool, u8)],
     top_k: Option<&CtAggTopK>,
@@ -9189,13 +9189,13 @@ fn try_execute_shape_d_k0_cms_prefilter(
         rows.push((ks, vec![JsonValue::Int(cnt as i64)]));
     }
     #[cfg(test)]
-    Q18_K0_CMS_PREFILTER_HITS.fetch_add(1, AtomicOrdering::Relaxed);
-    note_ct_sota_fast_path_hit();
+    MULTI_KEY_CMS_PREFILTER_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    note_columnar_accel_hit();
     Ok(Some((rows, 0)))
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
+pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -9226,9 +9226,9 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
     };
     let l0_slab_cap = if total_rows >= 2_000_000 { 4_096 } else { 512 };
 
-    let radix_cell: std::sync::OnceLock<ShapeDV2Radix> = std::sync::OnceLock::new();
-    let get_radix = || -> &ShapeDV2Radix {
-        radix_cell.get_or_init(|| ShapeDV2Radix {
+    let radix_cell: std::sync::OnceLock<MultiIntStrV2Radix> = std::sync::OnceLock::new();
+    let get_radix = || -> &MultiIntStrV2Radix {
+        radix_cell.get_or_init(|| MultiIntStrV2Radix {
             l0: if n_ints == 1 {
                 Lane0PartStore::Single(FlatSlabPartChunks::new(lane0_parts, l0_slab_cap))
             } else if k1_fits_i32 {
@@ -9269,7 +9269,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
     // Two-Phase Lane-0-Exact-First pre-check (`Q16`/`Q18`!): ~3 us on cached headers!
     // When eligible, Pass 1 skips ALL Lane-1 rows (`SkipAll { skip_null_str: true }`), Pass 2A
     // computes exact global `B_K_exact`, and Phase 2 checks `dict_counts >= ceil(B_K_exact / S)`!
-    let two_phase_ctx: Option<ShapeDTwoPhaseCtx> = try_prepare_shape_d_two_phase_ctx(
+    let two_phase_ctx: Option<MultiIntStrTwoPhaseCtx> = try_prepare_multi_int_str_two_phase_ctx(
         active_segs,
         schema,
         pred_plan,
@@ -9282,7 +9282,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
         block_cache,
     )?;
     if let Some(ref ctx) = two_phase_ctx
-        && let Some(res) = try_execute_shape_d_k0_cms_prefilter(
+        && let Some(res) = try_execute_multi_int_str_cms_prefilter(
             active_segs,
             schema,
             ctx,
@@ -9320,7 +9320,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
         };
         pgm_skipped.fetch_add(sk, AtomicOrdering::Relaxed);
 
-        struct ParsedShapeDV2Seg<'a> {
+        struct ParsedMultiIntStrV2Seg<'a> {
             seg_idx: usize,
             row_count: usize,
             views: Vec<CtBlockView<'a>>,
@@ -9340,7 +9340,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
             not_empty_dict_only: bool,
         }
 
-        let mut parsed: Vec<ParsedShapeDV2Seg<'_>> = Vec::with_capacity(ready_segs.len());
+        let mut parsed: Vec<ParsedMultiIntStrV2Seg<'_>> = Vec::with_capacity(ready_segs.len());
         let mut flat_tiles: Vec<(usize, usize)> = Vec::new();
         let mut flat_work_rows = 0usize;
         for rseg in &ready_segs {
@@ -9469,7 +9469,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                 && fast_int_dict_spec.is_some_and(|(_, _, sv)| {
                     bound_plan_is_single_not_empty_str_on_view(&bound_pred, sv)
                 });
-            parsed.push(ParsedShapeDV2Seg {
+            parsed.push(ParsedMultiIntStrV2Seg {
                 seg_idx: rseg.seg_idx,
                 row_count,
                 views,
@@ -9779,7 +9779,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                         )
                     })
                     .collect();
-                note_ct_sota_fast_path_hit();
+                note_columnar_accel_hit();
                 return Ok(Some((rows, total_sk)));
             }
             let unordered_lim =
@@ -9806,7 +9806,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                     break;
                 }
             }
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some((rows, total_sk)));
         }
 
@@ -9825,7 +9825,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
             let ft_ref = flat_tiles.as_slice();
             let next_ft_ref = &next_ft;
             let _ = run_ct_workers(workers, |wid| {
-                let mut sc = ShapeDV2Scatter::new(n_ints, k1_fits_i32, lane0_parts, lane1_parts);
+                let mut sc = MultiIntStrV2Scatter::new(n_ints, k1_fits_i32, lane0_parts, lane1_parts);
                 let mut l1_preagg = Lane1DictPreAggMap::new();
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
@@ -10191,7 +10191,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                                     },
                                 };
                                 if let Some(k1_direct) = k1_bp_opt {
-                                    if !scan_shape_d_bp128_fdbp_nullfree_tile(
+                                    if !scan_multi_int_str_bp128_fdbp_nullfree_tile(
                                         k0_bp,
                                         k1_direct,
                                         d,
@@ -10762,7 +10762,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
         let l0_ref = &radix.l0;
         let l1_ref = &radix.l1_chunks;
         let _ = run_ct_workers(seg_workers, |wid| {
-            let mut w_scatter = ShapeDV2Scatter::new(n_ints, k1_fits_i32, lane0_parts, lane1_parts);
+            let mut w_scatter = MultiIntStrV2Scatter::new(n_ints, k1_fits_i32, lane0_parts, lane1_parts);
             let mut local_sk = 0u64;
             loop {
                 if fb_ref.load(AtomicOrdering::Relaxed) {
@@ -10933,7 +10933,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                         bound_plan_is_single_not_empty_str_on_view(pred_ref, sv)
                     });
 
-                let scan_tiles = |sc: &mut ShapeDV2Scatter| -> Result<()> {
+                let scan_tiles = |sc: &mut MultiIntStrV2Scatter| -> Result<()> {
                     let mut l1_preagg = Lane1DictPreAggMap::new();
                     let mut mask_buf = Vec::new();
                     let mut sel_buf = Vec::new();
@@ -11251,7 +11251,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                                         },
                                     };
                                     if let Some(k1_direct) = k1_bp_opt {
-                                        if !scan_shape_d_bp128_fdbp_nullfree_tile(
+                                        if !scan_multi_int_str_bp128_fdbp_nullfree_tile(
                                             k0_bp,
                                             k1_direct,
                                             d,
@@ -11827,7 +11827,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                 if tile_workers >= 2 {
                     let _ = run_ct_workers(tile_workers, |tw_id| {
                         let mut t_sc =
-                            ShapeDV2Scatter::new(n_ints, k1_fits_i32, lane0_parts, lane1_parts);
+                            MultiIntStrV2Scatter::new(n_ints, k1_fits_i32, lane0_parts, lane1_parts);
                         scan_tiles(&mut t_sc)?;
                         t_sc.flush_all(
                             wid.wrapping_mul(13).wrapping_add(tw_id),
@@ -12282,7 +12282,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                     skip_pass2b = true;
                 }
                 Phase2Lane1Plan::Filtered(filters) => {
-                    if !scan_shape_d_lane1_only_for_phase2(
+                    if !scan_multi_int_str_lane1_phase2(
                         active_segs,
                         schema,
                         ctx,
@@ -12297,7 +12297,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                     }
                 }
                 Phase2Lane1Plan::Unfiltered => {
-                    if !scan_shape_d_lane1_only_for_phase2(
+                    if !scan_multi_int_str_lane1_phase2(
                         active_segs,
                         schema,
                         ctx,
@@ -12534,7 +12534,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                 )
             })
             .collect();
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
         return Ok(Some((rows, total_sk)));
     }
 
@@ -12797,11 +12797,11 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
     }
     if let Some(lim) = unordered_lim {
         rows.truncate(lim);
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
         return Ok(Some((rows, total_sk)));
     }
     apply_final_rows_topk(&mut rows, top_k);
-    note_ct_sota_fast_path_hit();
+    note_columnar_accel_hit();
     Ok(Some((rows, total_sk)))
 }
 
@@ -13264,8 +13264,8 @@ mod tests {
 
     #[test]
     fn test_owned_q28_tail_row_slices() {
-        let chunks: RadixStrChunks<OwnedQ28TailRow> = RadixStrChunks::new(4);
-        let mut sc = RadixStrScatterBufs::<OwnedQ28TailRow>::new(4, 4096, 64);
+        let chunks: RadixStrChunks<OwnedTailStrAggRow> = RadixStrChunks::new(4);
+        let mut sc = RadixStrScatterBufs::<OwnedTailStrAggRow>::new(4, 4096, 64);
         let url = b"https://www.google.com/search?q=trajectdb";
         let dom_delta = 12u32; // "google.com"
         let dom_len = 10u32;
@@ -13275,7 +13275,7 @@ mod tests {
         assert!(sc.push(
             h,
             url,
-            |ref_off, ref_len| OwnedQ28TailRow {
+            |ref_off, ref_len| OwnedTailStrAggRow {
                 hash: h,
                 min_pfx: pfx,
                 ref_off,
@@ -13355,7 +13355,7 @@ mod tests {
         } else {
             false
         };
-        let (rows, _) = execute_multi_seg_shape_d_empty_str_radix_v2(
+        let (rows, _) = execute_multi_seg_multi_int_empty_str_radix_v2(
             &active_segs,
             schema,
             &pred_plan,

@@ -24,7 +24,7 @@ fn parse(body: &str) -> JsonValue {
 }
 
 #[test]
-fn tra120_recheck_media_track_before_committing_metadata() {
+fn recheck_media_track_before_committing_metadata() {
     let dir = Directory::new();
     let db = dir.open();
     let fields = parse(r#"{"track_id":"talk","track_name":"edited"}"#);
@@ -55,7 +55,7 @@ fn tra120_recheck_media_track_before_committing_metadata() {
 }
 
 #[test]
-fn tra120_metadata_update_keeps_appended_chunks_counters_and_keyframe() {
+fn metadata_update_keeps_appended_chunks_counters_and_keyframe() {
     let dir = Directory::new();
     let db = dir.open();
     let create =

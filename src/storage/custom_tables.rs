@@ -49,20 +49,20 @@ use crate::storage::object_store::{ByteRange, ObjectStore};
 #[path = "ct_registry.rs"]
 mod ct_registry;
 
-#[path = "ct_radix_agg.rs"]
-mod ct_radix_agg;
-use self::ct_radix_agg::*;
+#[path = "columnar_radix_agg.rs"]
+mod columnar_radix_agg;
+use self::columnar_radix_agg::*;
 
-#[path = "ct_topk_exact.rs"]
-mod ct_topk_exact;
+#[path = "columnar_topk.rs"]
+mod columnar_topk;
 
-#[path = "ct_sota_accel.rs"]
-mod ct_sota_accel;
-use self::ct_sota_accel::*;
+#[path = "columnar_accel/mod.rs"]
+mod columnar_accel;
+use self::columnar_accel::*;
 
-#[path = "ct_micro_sota.rs"]
-mod ct_micro_sota;
-use self::ct_micro_sota::*;
+#[path = "columnar_fast_scan.rs"]
+mod columnar_fast_scan;
+use self::columnar_fast_scan::*;
 
 #[path = "ct_json_shred.rs"]
 mod ct_json_shred;
@@ -432,7 +432,7 @@ static V2_SUPERBLOCK_LIKE_COUNT_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static V2_SUPERBLOCK_LIKE_ROWS_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-static V2_CHAR_LENS_Q27_COLD_HITS: AtomicU64 = AtomicU64::new(0);
+static V2_CHAR_LENS_COLD_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static DICT_SIMD_CONTAINS_CS_HITS: AtomicU64 = AtomicU64::new(0);
 
@@ -5221,7 +5221,7 @@ fn global_ct_heavy_scan_gate() -> &'static CtHeavyScanGate {
     GATE.get_or_init(CtHeavyScanGate::from_env)
 }
 
-/// Gate multi-segment analytical helpers (e.g. `ct_topk_exact` engines) through
+/// Gate multi-segment analytical helpers (e.g. `columnar_topk` engines) through
 /// [`CtHeavyScanGate`] with an accurate `est_mem_bytes` reservation (`64 MiB` for zero-row-scan
 /// dict-counts, `256 MiB` for 2-pass `PartitionedDupFilter`). Re-entrant (`in_heavy_scan_gate()`) and
 /// bypasses `< 8`-segment / below-threshold scans cleanly without deadlock or double-counting.
@@ -7250,7 +7250,7 @@ impl PackedTripleKey {
 }
 
 #[inline]
-fn extract_clickbench_url_domain_bytes(b: &[u8]) -> &[u8] {
+fn extract_url_domain_or_orig(b: &[u8]) -> &[u8] {
     crate::query::regex::extract_url_domain_bytes(b).unwrap_or(b)
 }
 
@@ -7258,7 +7258,7 @@ fn extract_clickbench_url_domain_bytes(b: &[u8]) -> &[u8] {
 /// using either the O(N) zero-alloc URL-domain fast path or TrajectDB's `LinearRegex` PikeVM
 /// engine (no backtracking, 0 extra crates).
 enum CompiledRegexpReplace {
-    ClickBenchUrlDomain,
+    UrlDomainExtract,
     Linear {
         full_re: crate::query::regex::LinearRegex,
         replacement: String,
@@ -7273,7 +7273,7 @@ impl CompiledRegexpReplace {
     /// `None` only for patterns the row evaluator must handle: empty or not compilable.
     fn compile(pattern: &str, replacement: &str) -> Option<Self> {
         if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, false) {
-            return Some(Self::ClickBenchUrlDomain);
+            return Some(Self::UrlDomainExtract);
         }
         if pattern.is_empty() {
             return None;
@@ -7314,7 +7314,7 @@ impl CompiledRegexpReplace {
     #[inline]
     fn apply_bytes<'a>(&self, b: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
-            Self::ClickBenchUrlDomain => extract_clickbench_url_domain_bytes(b),
+            Self::UrlDomainExtract => extract_url_domain_or_orig(b),
             Self::Linear {
                 full_re,
                 replacement,
@@ -22803,7 +22803,7 @@ impl CustomTableStore {
                             if heap.len() >= limit
                                 && let TopKKey::Str(ref wk) = heap.peek().unwrap().key
                             {
-                                Some(ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes()))
+                                Some(columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes()))
                             } else {
                                 None
                             }
@@ -22851,7 +22851,7 @@ impl CustomTableStore {
                             }
                             let b = &data[str_start..str_end];
                             if let Some(wpfx) = worst_pfx {
-                                let pfx = ct_radix_agg::first_8_bytes_be_u64(b);
+                                let pfx = columnar_radix_agg::first_8_bytes_be_u64(b);
                                 if (!desc && pfx > wpfx) || (desc && pfx < wpfx) {
                                     continue;
                                 }
@@ -23547,8 +23547,8 @@ impl CustomTableStore {
                                                                     && let TopKKey::Str(ref wk) =
                                                                         local_heap.peek().unwrap().key
                                                                 {
-                                                                    let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                                    let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                                    let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                                    let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                                     let reject = if desc {
                                                                         bp < wp || (bp == wp && b < wk.as_bytes())
                                                                     } else {
@@ -23785,8 +23785,8 @@ impl CustomTableStore {
                                                             && let TopKKey::Str(ref wk) =
                                                                 target_heap.peek().unwrap().key
                                                         {
-                                                            let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                            let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                            let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                            let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                             let reject = if desc {
                                                                 bp < wp || (bp == wp && b < wk.as_bytes())
                                                             } else {
@@ -23966,8 +23966,8 @@ impl CustomTableStore {
                                                     && let TopKKey::Str(ref wk) =
                                                         target_heap.peek().unwrap().key
                                                 {
-                                                    let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                    let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                    let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                    let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                     let reject = if desc {
                                                         bp < wp || (bp == wp && b < wk.as_bytes())
                                                     } else {
@@ -24176,20 +24176,22 @@ impl CustomTableStore {
             && (1..=1024).contains(&limit)
             && is_declared_int_or_datetime(&ord_def.col_type)
             && try_zone_map_wave_topk(
-                segs_slice,
-                &candidate_segs,
-                schema_ref,
-                ord_def,
-                order_is_temporal,
-                desc,
-                limit,
-                preds,
-                plan_ref,
+                &ZoneMapWaveTopKPlan {
+                    segs_slice,
+                    candidate_segs: &candidate_segs,
+                    schema: schema_ref,
+                    ord_def,
+                    order_is_temporal,
+                    desc,
+                    limit,
+                    preds,
+                    plan: plan_ref,
+                    key_ring: kr_ref,
+                    block_cache: bc_ref,
+                },
                 &mut heap,
                 &mut saved_ord_blocks,
                 &mut pruned_segs,
-                kr_ref,
-                bc_ref,
             )?;
 
         // Parallel multi-segment scan when `order_col` is unsorted across segments (`Q23`, `Q24`, `Q25`):
@@ -25389,8 +25391,8 @@ impl CustomTableStore {
                                             if !is_temp0
                                                 && let Some(TopKKey::Str(ref wk)) = p0_thresh
                                             {
-                                                let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                 let reject = if desc0 {
                                                     bp < wp || (bp == wp && b < wk.as_bytes())
                                                 } else {
@@ -25470,8 +25472,8 @@ impl CustomTableStore {
                                             if !is_temp0
                                                 && let Some(TopKKey::Str(ref wk)) = p0_thresh
                                             {
-                                                let bp = ct_radix_agg::first_8_bytes_be_u64(b);
-                                                let wp = ct_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
+                                                let bp = columnar_radix_agg::first_8_bytes_be_u64(b);
+                                                let wp = columnar_radix_agg::first_8_bytes_be_u64(wk.as_bytes());
                                                 let reject = if desc0 {
                                                     bp < wp || (bp == wp && b < wk.as_bytes())
                                                 } else {
@@ -26654,7 +26656,7 @@ impl CustomTableStore {
                 || (group_cols.len() == 1
                     && aggs.len() == 1
                     && matches!(aggs[0], CustomFastAgg::CountStar)
-                    && ct_topk_exact::is_count_star_desc_topk(top_k)))
+                    && columnar_topk::is_count_star_desc_topk(top_k)))
         {
             Some(64 * 1024 * 1024)
         } else if group_cols.len() == 2
@@ -27347,7 +27349,7 @@ impl CustomTableStore {
                 }
                 if meta_ok {
                     if needs_cts1 {
-                        note_ct_sota_fast_path_hit();
+                        note_columnar_accel_hit();
                         state
                             .last_scan_cts1_meta_hits
                             .store(1, AtomicOrdering::Relaxed);
@@ -27634,7 +27636,7 @@ impl CustomTableStore {
             && count_star_only
             && !active_segs.is_empty()
             && !has_ctidx_pred
-            && let Some(total_count) = ct_topk_exact::try_execute_multi_seg_dict_counts_count_star(
+            && let Some(total_count) = columnar_topk::try_execute_multi_seg_dict_counts_count_star(
                 &active_segs,
                 eff_schema,
                 &pred_plan,
@@ -27657,7 +27659,7 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(0, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
                 return Ok(Some(vec![(
                 Vec::new(),
                 vec![JsonValue::Int(total_count as i64); aggs.len()],
@@ -27672,8 +27674,8 @@ impl CustomTableStore {
             && aggs.len() == 1
             && matches!(aggs[0], CustomFastAgg::CountStar)
             && is_declared_str_like(&eff_schema.columns[group_col_indices[0]].col_type)
-            && ct_topk_exact::is_count_star_desc_topk(top_k)
-            && let Some((rows, pgm_sk)) = ct_topk_exact::try_execute_multi_seg_1str_topk_threshold(
+            && columnar_topk::is_count_star_desc_topk(top_k)
+            && let Some((rows, pgm_sk)) = columnar_topk::try_execute_multi_seg_1str_topk_threshold(
                 &active_segs,
                 eff_schema,
                 &pred_plan,
@@ -27698,7 +27700,7 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(pgm_sk, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(rows));
         }
         // 3. Pre-Prefetch Zero-Row-Scan `Q05`: Unfiltered `COUNT(DISTINCT str_col)` via
@@ -27736,7 +27738,7 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(pgm_sk, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(rows));
         }
         // 4. Pre-Prefetch Zero-BP128 Step-1 `Q13`: `1-Str GROUP BY + COUNT(DISTINCT int)
@@ -27753,15 +27755,17 @@ impl CustomTableStore {
             && let Some(&dist_ci) = col_idx_by_low.get(&dist_name.to_ascii_lowercase())
             && is_declared_int_non_temporal(&eff_schema.columns[dist_ci].col_type)
             && let Some((rows, pgm_sk)) = try_execute_multi_seg_1str_count_distinct_int_upper_bound(
-                &active_segs,
-                eff_schema,
-                &pred_plan,
-                &load_col_indices,
-                group_col_indices[0],
-                dist_ci,
-                top_k,
-                kr.as_ref(),
-                Some(self.block_cache.as_ref()),
+                &MultiSegDistinctTopKPlan {
+                    active_segs: &active_segs,
+                    schema: eff_schema,
+                    pred_plan: &pred_plan,
+                    load_col_indices: &load_col_indices,
+                    group_col_idx: group_col_indices[0],
+                    dist_col_idx: dist_ci,
+                    top_k,
+                    key_ring: kr.as_ref(),
+                    block_cache: Some(self.block_cache.as_ref()),
+                },
             )?
         {
             state
@@ -27778,7 +27782,7 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(pgm_sk, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(rows));
         }
 
@@ -27935,7 +27939,7 @@ impl CustomTableStore {
                 )?
             {
                 record_stats(pgm_sk);
-                note_ct_sota_fast_path_hit();
+                note_columnar_accel_hit();
             return Ok(Some(rows));
             }
         }
@@ -28034,7 +28038,7 @@ impl CustomTableStore {
             {
                 let count_star_1 = aggs.len() == 1 && matches!(aggs[0], CustomFastAgg::CountStar);
                 if count_star_1
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_a_1int(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_int1_group(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -28052,7 +28056,7 @@ impl CustomTableStore {
                 if !aggs.is_empty()
                     && let Some(final_inline_kinds) =
                         classify_multi_seg_inline_aggs(aggs, eff_schema, &col_idx_by_low)
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_a2_1int_inline(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_int1_inline(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -28313,7 +28317,7 @@ impl CustomTableStore {
                     Some(self.block_cache.as_ref()),
                 )?
             {
-                note_ct_sota_fast_path_hit();
+                note_columnar_accel_hit();
                 record_stats(pgm_sk);
                 return Ok(Some(rows));
             }
@@ -28325,7 +28329,7 @@ impl CustomTableStore {
                 && matches!(aggs[0], CustomFastAgg::CountStar)
                 && group_col_indices.len() == 2
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[0]].col_type)
-                && let Some((rows, pgm_sk)) = try_multi_seg_q17_early_probe(
+                && let Some((rows, pgm_sk)) = try_multi_seg_unordered_limit_early_probe(
                     &active_segs,
                     eff_schema,
                     preds,
@@ -28348,7 +28352,7 @@ impl CustomTableStore {
             if count_star_1
                 && group_col_indices.len() == 1
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[0]].col_type)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_a_1int(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_int1_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28416,7 +28420,7 @@ impl CustomTableStore {
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[0]].col_type)
                 && let Some(final_inline_kinds) =
                     classify_multi_seg_inline_aggs(aggs, eff_schema, &col_idx_by_low)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_a2_1int_inline(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_int1_inline(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28438,7 +28442,7 @@ impl CustomTableStore {
             if count_star_1
                 && group_col_indices.len() == 1
                 && is_declared_str_like(&eff_schema.columns[group_col_indices[0]].col_type)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_b_1str(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_str1_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28462,7 +28466,7 @@ impl CustomTableStore {
                 && is_declared_str_like(&eff_schema.columns[group_col_indices[0]].col_type)
                 && let Some(final_mixed_kinds) =
                     classify_multi_seg_mixed_aggs(aggs, eff_schema, &col_idx_by_low)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_e_1str_mixed(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_str1_mixed_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28488,7 +28492,7 @@ impl CustomTableStore {
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[1]].col_type)
                 && let Some(final_inline_kinds) =
                     classify_multi_seg_inline_aggs(aggs, eff_schema, &col_idx_by_low)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_c_2int_inline(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_int2_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -28514,7 +28518,7 @@ impl CustomTableStore {
                     .collect();
                 if let Some((n_ints, n_strs, key_order)) =
                     classify_multi_seg_int_str_keys(&col_gkeys, eff_schema, &col_idx_by_low)
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_d_multi_int_str(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_multi_int_str(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -29653,7 +29657,7 @@ impl CustomTableStore {
             && matches!(group_keys[0], CustomGroupKey::RegexpReplace { .. })
             && !aggs.is_empty()
             && let Some((rows, pgm_sk)) =
-                ct_topk_exact::try_execute_multi_seg_regex_replace_dict_topk(
+                columnar_topk::try_execute_multi_seg_regex_replace_dict_topk(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -29680,7 +29684,7 @@ impl CustomTableStore {
             state
                 .last_scan_pgm_tiles_skipped
                 .store(pgm_sk, AtomicOrdering::Relaxed);
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(rows));
         }
 
@@ -29855,7 +29859,7 @@ impl CustomTableStore {
 
             if aggs.len() == 1 && matches!(aggs[0], CustomFastAgg::CountStar) {
                 if single_str_expr_key
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_b_1str(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_str1_group(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -29874,7 +29878,7 @@ impl CustomTableStore {
 
                 if let Some((n_ints, n_strs, key_order)) =
                     classify_multi_seg_int_str_keys(group_keys, eff_schema, &col_idx_by_low)
-                    && let Some((rows, pgm_sk)) = execute_multi_seg_shape_d_multi_int_str(
+                    && let Some((rows, pgm_sk)) = execute_multi_seg_multi_int_str(
                         &active_segs,
                         eff_schema,
                         &pred_plan,
@@ -29900,7 +29904,7 @@ impl CustomTableStore {
                 && !aggs.is_empty()
                 && let Some(final_mixed_kinds) =
                     classify_multi_seg_mixed_aggs(aggs, eff_schema, &col_idx_by_low)
-                && let Some((rows, pgm_sk)) = execute_multi_seg_shape_e_1str_mixed(
+                && let Some((rows, pgm_sk)) = execute_multi_seg_str1_mixed_group(
                     &active_segs,
                     eff_schema,
                     &pred_plan,
@@ -76108,20 +76112,20 @@ thread_local! {
 }
 
 thread_local! {
-    static CT_SOTA_FAST_PATH_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static COLUMNAR_ACCEL_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Record that a columnar SOTA fast path engaged on the current thread (used by parity tests to
 /// verify non-vacuous fast-path execution and replicated-apply stand-down).
 #[inline]
-pub(crate) fn note_ct_sota_fast_path_hit() {
-    CT_SOTA_FAST_PATH_HITS.with(|c| c.set(c.get().saturating_add(1)));
+pub(crate) fn note_columnar_accel_hit() {
+    COLUMNAR_ACCEL_HITS.with(|c| c.set(c.get().saturating_add(1)));
 }
 
 /// Return the cumulative count of columnar SOTA fast-path engagements on the current thread.
 #[inline]
-pub fn ct_sota_fast_path_hits() -> u64 {
-    CT_SOTA_FAST_PATH_HITS.with(|c| c.get())
+pub fn columnar_accel_hits() -> u64 {
+    COLUMNAR_ACCEL_HITS.with(|c| c.get())
 }
 
 thread_local! {
@@ -79930,7 +79934,7 @@ fn alp_mul_int_params(pa: &ParsedFloat64Alp<'_>, pb: &ParsedFloat64Alp<'_>) -> O
 }
 
 #[derive(Clone, Copy)]
-struct Q01FusedSpec {
+struct FlatArithFusedSpec {
     c_qty: usize,
     c_ep: usize,
     c_disc: usize,
@@ -79946,7 +79950,7 @@ struct Q01FusedSpec {
 /// `tax`): executes all 5 Q01 sums (`qty`, `ep`, `disc`, `ep*(1-disc)`, `ep*(1-disc)*(1+tax)`) in
 /// pure `i64`/`i128` integer arithmetic inside 128-row blocks and scales ONCE per tile!
 #[derive(Clone, Copy)]
-struct Q01AlpIntSpec {
+struct FlatArithAlpIntSpec {
     v_qty: usize,
     v_ep: usize,
     v_disc: usize,
@@ -79961,11 +79965,11 @@ struct Q01AlpIntSpec {
     all_exception_free: bool,
 }
 
-impl Q01AlpIntSpec {
+impl FlatArithAlpIntSpec {
     fn try_compile(
         views: &[CtBlockView<'_>],
         f64_col_views: &[usize],
-        q01: Q01FusedSpec,
+        q01: FlatArithFusedSpec,
     ) -> Option<Self> {
         let v_qty = *f64_col_views.get(q01.c_qty)?;
         let v_ep = *f64_col_views.get(q01.c_ep)?;
@@ -80090,7 +80094,7 @@ struct FlatGroupedArithKernel {
     f64_steps: Vec<FlatF64Step>,
     i128_acc_cols: Vec<usize>,
     bindings: Vec<FlatAggBinding>,
-    q01_fast: Option<Q01FusedSpec>,
+    q01_fast: Option<FlatArithFusedSpec>,
 }
 
 impl FlatGroupedArithKernel {
@@ -80393,7 +80397,7 @@ impl FlatGroupedArithKernel {
                     .copied();
                 if let (Some(a_ep), Some(a_disc), Some((c_qty, a_qty))) = (a_ep, a_disc, qty_pair)
                 {
-                    Some(Q01FusedSpec {
+                    Some(FlatArithFusedSpec {
                         c_qty,
                         c_ep,
                         c_disc,
@@ -80454,7 +80458,7 @@ impl FlatGroupedArithKernel {
         let i128_len = n_i128_accs * nslots;
         let q01_alp_spec = self
             .q01_fast
-            .and_then(|q01| Q01AlpIntSpec::try_compile(views, &self.f64_col_views, q01));
+            .and_then(|q01| FlatArithAlpIntSpec::try_compile(views, &self.f64_col_views, q01));
         let next_tile = AtomicUsize::new(0);
         let next_ref = &next_tile;
 
@@ -84174,9 +84178,9 @@ fn execute_segment_vectorized_agg(
             && let Some(&vidx) = col_idx_to_view.get(&pred_ci)
             && let CtBlockView::DictStrFdbp(ref d) = views[vidx]
             && let Some(dict_pred) =
-                ct_topk_exact::classify_single_col_dict_pred(pred_plan, pred_ci)
+                columnar_topk::classify_single_col_dict_pred(pred_plan, pred_ci)
             && let Some(cnt) =
-                ct_topk_exact::count_star_dict_fdbp_single_col(d, row_count, &dict_pred)
+                columnar_topk::count_star_dict_fdbp_single_col(d, row_count, &dict_pred)
         {
             if finalize_direct {
                 return Ok(Some(SegmentAggOut::FinalRows(vec![(
@@ -95334,12 +95338,14 @@ fn eval_staged_phase1_sels(
     if refine_stage_order_with_dict_counts(
         &mut ordered_cols,
         pred_plan,
-        seg,
-        schema,
-        row_count,
-        raw_blocks,
-        key_ring,
-        block_cache,
+        &DictStageOrderCtx {
+            seg,
+            schema,
+            row_count,
+            raw_blocks,
+            key_ring,
+            block_cache,
+        },
     )? {
         return Ok(StagedPhase1Outcome::Empty);
     }
@@ -97291,7 +97297,7 @@ fn try_multi_seg_unordered_limit_2phase_probe(
 /// Phase 2 injects `InIntSet(col0, probed_k0s)` so zone maps + SIMD prune 99.99% of rows
 /// across all segments and retains ONLY the exact `limit` probed pairs with 100% exact totals!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn try_multi_seg_q17_early_probe(
+fn try_multi_seg_unordered_limit_early_probe(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     preds: &[CtColPred],
@@ -97716,7 +97722,7 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
                             (start, start + len)
                         };
                         parts_ref.check()?;
-                        scan_q04_dense_unfiltered_tile(
+                        scan_dense_int_distinct_unfiltered_tile(
                             &views_ref[dv],
                             dv_nbm,
                             r_lo,
@@ -97806,7 +97812,7 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
     let total: u64 = worker_totals.into_iter().sum();
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
     if !ct_int_expr_legacy() {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     Ok(Some((
         vec![(Vec::new(), vec![JsonValue::Int(total as i64)])],
@@ -98881,7 +98887,7 @@ where
     let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
     let tri_raw = decompress_fdbp_section(tri_slice, max_tri)?;
     let (tri_idx, _) = FdbpTrigramIndex::parse_raw(&tri_raw)?;
-    let chunk_mask = ct_topk_exact::dict_like_positive_chunk_mask_from_tri(&tri_idx, cl);
+    let chunk_mask = columnar_topk::dict_like_positive_chunk_mask_from_tri(&tri_idx, cl);
 
     let mut sb_mask: u16 = 0;
     for sb in 0..DICT_FDBP_V2_NUM_SUPERBLOCKS {
@@ -99099,7 +99105,7 @@ fn try_check_fdbp_v2_like_trigram_empty(
     let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
     let tri_raw = decompress_fdbp_section(&tri_slice, max_tri)?;
     let (tri_idx, _) = FdbpTrigramIndex::parse_raw(&tri_raw)?;
-    Ok(ct_topk_exact::dict_like_positive_chunk_mask_from_tri(&tri_idx, cl) == 0)
+    Ok(columnar_topk::dict_like_positive_chunk_mask_from_tri(&tri_idx, cl) == 0)
 }
 
 /// Owned tail (`tile_minmax` + optional `null_bm` + `BP128` stream) of a `COMPACT_V2` FDBP block,
@@ -99470,7 +99476,7 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
             block_cache,
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     let total_rows = total_active_rows(active_segs);
@@ -99984,7 +99990,7 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
 /// `FlatIntCountMap` + lock-free per-worker `FlatIntInlineMap`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[cfg(test)]
-static Q09_NON_DIST_TOPK_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+static INT_NON_DIST_TOPK_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// 100% mathematically exact Two-Phase Non-Distinct-Order-Key Top-K for
 /// `GROUP BY 1int, <non-distinct inline aggs>, COUNT(DISTINCT int) ORDER BY <non-distinct> LIMIT K`
@@ -101318,7 +101324,7 @@ fn try_execute_multi_seg_1int_count_distinct_int_non_dist_topk(
     }
     apply_final_rows_topk(&mut rows, top_k);
     #[cfg(test)]
-    Q09_NON_DIST_TOPK_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    INT_NON_DIST_TOPK_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some((rows, total_sk)))
 }
 
@@ -101399,7 +101405,7 @@ fn execute_multi_seg_1int_count_distinct_int(
             block_cache,
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     let dense_inline_domain: Option<(i64, usize)> = if other_n > 0 { dense_domain } else { None };
@@ -102082,7 +102088,7 @@ fn execute_multi_seg_1int_count_distinct_int(
                 })
                 .collect();
             if !ct_int_expr_legacy() {
-                note_ct_sota_fast_path_hit();
+                note_columnar_accel_hit();
             }
             return Ok(Some((rows, total_sk)));
         }
@@ -102101,7 +102107,7 @@ fn execute_multi_seg_1int_count_distinct_int(
         }
         apply_final_rows_topk(&mut rows, top_k);
         if !ct_int_expr_legacy() {
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
         }
         return Ok(Some((rows, total_sk)));
     }
@@ -102137,7 +102143,7 @@ fn execute_multi_seg_1int_count_distinct_int(
     }
     apply_final_rows_topk(&mut rows, top_k);
     if !ct_int_expr_legacy() {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     Ok(Some((rows, total_sk)))
 }
@@ -102366,17 +102372,19 @@ fn execute_multi_seg_1str_count_distinct_int(
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     if let Some(res) = try_execute_multi_seg_1str_count_distinct_int_upper_bound(
-        active_segs,
-        schema,
-        pred_plan,
-        load_col_indices,
-        group_col_idx,
-        dist_col_idx,
-        top_k,
-        key_ring,
-        block_cache,
+        &MultiSegDistinctTopKPlan {
+            active_segs,
+            schema,
+            pred_plan,
+            load_col_indices,
+            group_col_idx,
+            dist_col_idx,
+            top_k,
+            key_ring,
+            block_cache,
+        },
     )? {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     const MERGE_PARTS: usize = 64;
@@ -104114,7 +104122,7 @@ fn execute_multi_seg_1str_mixed_with_distinct(
         out.push((vec![JsonValue::Null], finalize_vals(grp)));
     }
     apply_final_rows_topk(&mut out, top_k);
-    note_ct_sota_fast_path_hit();
+    note_columnar_accel_hit();
     Ok(Some((out, total_sk)))
 }
 
@@ -104977,7 +104985,7 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
 /// Single-Pass Hybrid L2-Direct (`<= 16K` distinct keys -> ZERO radix!) + Register-Run-Collapsed
 /// + 6 KiB L1 Pre-Agg + 24 KiB L1 Write-Combining `IntRunChunk` (`12B/run`) Radix (`P = 512`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_a_1int(
+fn execute_multi_seg_int1_group(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -106283,7 +106291,7 @@ fn execute_multi_seg_time_bucket_minute_count(
 /// - **DictStr Fast Path (`Q12` `SearchPhrase`)**: zero-hash per-segment flat `Vec<u64>` code
 ///   counting -> lock-free radix scatter -> worker-reused L2-resident `FlatArenaStrMap<u64>`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_b_1str(
+fn execute_multi_seg_str1_group(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -106305,8 +106313,8 @@ fn execute_multi_seg_shape_b_1str(
     if expr_key.is_none()
         && let Some(g_ci) = bare_col_idx
         && let Some(tk) = top_k
-        && ct_topk_exact::is_count_star_desc_topk(Some(tk))
-        && let Some(res) = ct_topk_exact::try_execute_multi_seg_1str_topk_threshold(
+        && columnar_topk::is_count_star_desc_topk(Some(tk))
+        && let Some(res) = columnar_topk::try_execute_multi_seg_1str_topk_threshold(
             active_segs,
             schema,
             pred_plan,
@@ -106317,7 +106325,7 @@ fn execute_multi_seg_shape_b_1str(
             block_cache,
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     let can_use_raw_str_tile = bare_col_idx.is_some() && expr_key.is_none();
@@ -106359,7 +106367,7 @@ fn execute_multi_seg_shape_b_1str(
         };
         pgm_skipped.fetch_add(sk, AtomicOrdering::Relaxed);
 
-        enum ShapeBFlatKind<'a> {
+        enum Str1FlatKind<'a> {
             Dict {
                 gv: usize,
                 dict_len: usize,
@@ -106374,7 +106382,7 @@ fn execute_multi_seg_shape_b_1str(
             Expr,
         }
 
-        struct ParsedShapeBSeg<'a> {
+        struct ParsedStr1Seg<'a> {
             row_count: usize,
             views: Vec<CtBlockView<'a>>,
             bound_key: BoundGroupKey<'a>,
@@ -106382,10 +106390,10 @@ fn execute_multi_seg_shape_b_1str(
             pgm_row_window: Option<(usize, usize)>,
             phase1_sels: Option<&'a [Vec<u16>]>,
             dense_unfiltered: bool,
-            kind: ShapeBFlatKind<'a>,
+            kind: Str1FlatKind<'a>,
         }
 
-        let mut parsed: Vec<ParsedShapeBSeg<'_>> = Vec::with_capacity(ready_segs.len());
+        let mut parsed: Vec<ParsedStr1Seg<'_>> = Vec::with_capacity(ready_segs.len());
         let mut flat_tiles: Vec<(usize, usize)> = Vec::new();
         let mut flat_work_rows = 0usize;
         for rseg in &ready_segs {
@@ -106435,7 +106443,7 @@ fn execute_multi_seg_shape_b_1str(
                 let (has_any_empty, unique_empty_code) = classify_dict_empty_codes(dict);
                 let not_empty_only = sels_ref.is_none()
                     && bound_plan_is_single_not_empty_str_on_view(&bound_pred, gv);
-                ShapeBFlatKind::Dict {
+                Str1FlatKind::Dict {
                     gv,
                     dict_len: dict.len(),
                     has_any_empty,
@@ -106452,12 +106460,12 @@ fn execute_multi_seg_shape_b_1str(
                 )
             {
                 let gv = *gv;
-                ShapeBFlatKind::RawStr {
+                Str1FlatKind::RawStr {
                     gv,
                     gv_nbm: views[gv].null_bitmap(),
                 }
             } else {
-                ShapeBFlatKind::Expr
+                Str1FlatKind::Expr
             };
             let seg_pos = parsed.len();
             let (ts, te) = rseg.tile_range;
@@ -106472,7 +106480,7 @@ fn execute_multi_seg_shape_b_1str(
                     flat_work_rows = flat_work_rows.saturating_add(rows_in_t);
                 }
             }
-            parsed.push(ParsedShapeBSeg {
+            parsed.push(ParsedStr1Seg {
                 row_count,
                 views,
                 bound_key,
@@ -106534,7 +106542,7 @@ fn execute_multi_seg_shape_b_1str(
                     let dense_unfiltered = ps.dense_unfiltered;
 
                     match &ps.kind {
-                        ShapeBFlatKind::Dict {
+                        Str1FlatKind::Dict {
                             gv,
                             dict_len,
                             has_any_empty,
@@ -106630,7 +106638,7 @@ fn execute_multi_seg_shape_b_1str(
                                 )?;
                             }
                         }
-                        ShapeBFlatKind::RawStr { gv, gv_nbm } => {
+                        Str1FlatKind::RawStr { gv, gv_nbm } => {
                             let gv = *gv;
                             let gv_nbm = *gv_nbm;
                             let start = t * CT_TILE_ROWS;
@@ -106785,7 +106793,7 @@ fn execute_multi_seg_shape_b_1str(
                                 return Ok(());
                             }
                         }
-                        ShapeBFlatKind::Expr => {
+                        Str1FlatKind::Expr => {
                             let bk_ref = &ps.bound_key;
                             run_tile_rows_sels_or_window(
                                 t,
@@ -106837,7 +106845,7 @@ fn execute_multi_seg_shape_b_1str(
                 }
 
                 for (seg_pos, counts_opt) in dict_counts.into_iter().enumerate() {
-                    if let (Some(counts), ShapeBFlatKind::Dict { gv, .. }) =
+                    if let (Some(counts), Str1FlatKind::Dict { gv, .. }) =
                         (counts_opt, &parsed_ref[seg_pos].kind)
                     {
                         let dict = parsed_ref[seg_pos].views[*gv].dict_entries().unwrap();
@@ -107764,7 +107772,7 @@ fn classify_multi_seg_mixed_aggs(
 /// - Pass 2: 100% lock-free per-partition L2/L3-resident `FlatIntF64Map` / `FlatIntI128Map` probing
 ///   with `HAVING` filtering BEFORE `JsonValue` materialization or Top-K selection!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_a2_1int_radix_single(
+fn execute_multi_seg_int1_radix_single(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -109858,7 +109866,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
 /// on sorted `ORDER BY[0]` keys like `CounterID`!) + automatic 32-shard overflow spill for
 /// high-cardinality keys!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_a2_1int_inline(
+fn execute_multi_seg_int1_inline(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -109892,7 +109900,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
         && let Some(val_col_name) = aggs[0].column_name()
         && let Some(&val_col_idx) = col_idx_by_low.get(&val_col_name.to_ascii_lowercase())
     {
-        return execute_multi_seg_shape_a2_1int_radix_single(
+        return execute_multi_seg_int1_radix_single(
             active_segs,
             schema,
             pred_plan,
@@ -109987,7 +109995,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
         skip_empty: bool,
         has_byte_len: bool,
         has_char_len: bool,
-        shape: Q27DictLenShape,
+        shape: DictLenAggShape,
     }
     let cold_v2_len_cfg: Option<ColdV2LenCfg> = if !pred_plan.has_extra()
         && pred_plan.col_cmps.is_empty()
@@ -110069,12 +110077,12 @@ fn execute_multi_seg_shape_a2_1int_inline(
             }
             if all_ok && !(has_byte_len && has_char_len) {
                 let shape_opt = if aggs.len() == 2 && len_cnt == 1 && cnt_cnt == 1 {
-                    Some(Q27DictLenShape::LenAndCount {
+                    Some(DictLenAggShape::LenAndCount {
                         len_idx: len_idx_opt.unwrap(),
                         cnt_idx: cnt_idx_opt.unwrap(),
                     })
                 } else if aggs.len() == 1 && len_cnt == 1 {
-                    Some(Q27DictLenShape::SingleLen)
+                    Some(DictLenAggShape::SingleLen)
                 } else {
                     None
                 };
@@ -110199,13 +110207,13 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                 1
                             };
                             #[cfg(test)]
-                            V2_CHAR_LENS_Q27_COLD_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                            V2_CHAR_LENS_COLD_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                             if tile_workers <= 1 {
                                 let mut last_key: Option<(i64, usize)> = None;
                                 for t in 0..num_tiles {
                                     let start = t * CT_TILE_ROWS;
                                     let len = (row_count - start).min(CT_TILE_ROWS);
-                                    scan_q27_fdbp_bp128_nullfree_tile(
+                                    scan_dict_len_fdbp_bp128_nullfree_tile(
                                         &g_bp,
                                         &d_view,
                                         &lens_tail.meta,
@@ -110239,7 +110247,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                             }
                                             let start = t * CT_TILE_ROWS;
                                             let len = (row_count - start).min(CT_TILE_ROWS);
-                                            scan_q27_fdbp_bp128_nullfree_tile(
+                                            scan_dict_len_fdbp_bp128_nullfree_tile(
                                                 g_bp_ref,
                                                 d_view_ref,
                                                 meta_ref,
@@ -110281,7 +110289,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                 let mut c_buf = [0u64; 128];
                                 let mut last_key: Option<(i64, usize)> = None;
                                 #[cfg(test)]
-                                V2_CHAR_LENS_Q27_COLD_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                                V2_CHAR_LENS_COLD_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                                 let mut row = 0usize;
                                 let mut b = 0usize;
                                 while row < row_count {
@@ -110321,11 +110329,11 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                         };
                                         let accs = w_map.accs_slice_mut(off);
                                         match cfg.shape {
-                                            Q27DictLenShape::SingleLen => {
+                                            DictLenAggShape::SingleLen => {
                                                 accs[0].int_sum += lval as i128;
                                                 accs[0].add_count(1);
                                             }
-                                            Q27DictLenShape::LenAndCount { len_idx, cnt_idx } => {
+                                            DictLenAggShape::LenAndCount { len_idx, cnt_idx } => {
                                                 accs[len_idx].int_sum += lval as i128;
                                                 accs[len_idx].add_count(1);
                                                 accs[cnt_idx].add_count(1);
@@ -111342,13 +111350,13 @@ fn execute_multi_seg_shape_a2_1int_inline(
                                 && let CtBlockView::Int64Bp128(g_bp) = &views_ref[gv]
                                 && let Some(q27_shape) = match shape {
                                     FusedLenShape::LenAndCount { len_idx, cnt_idx } => {
-                                        Some(Q27DictLenShape::LenAndCount { len_idx, cnt_idx })
+                                        Some(DictLenAggShape::LenAndCount { len_idx, cnt_idx })
                                     }
-                                    FusedLenShape::SingleLen => Some(Q27DictLenShape::SingleLen),
+                                    FusedLenShape::SingleLen => Some(DictLenAggShape::SingleLen),
                                     FusedLenShape::General => None,
                                 }
                             {
-                                scan_q27_fdbp_bp128_nullfree_tile(
+                                scan_dict_len_fdbp_bp128_nullfree_tile(
                                     g_bp,
                                     &d.as_ids_view(),
                                     meta,
@@ -111750,7 +111758,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
         return Ok(None);
     }
     if cold_v2_len_used.load(AtomicOrdering::Relaxed) {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
 
@@ -111872,14 +111880,14 @@ fn execute_multi_seg_shape_a2_1int_inline(
     Ok(Some((rows, total_sk)))
 }
 
-static Q28_RADIX_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+static DERIVED_STR_RADIX_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// Number of times `try_execute_multi_seg_q28_radix` ran to completion and returned its own
+/// Number of times `try_execute_multi_seg_derived_str_radix` ran to completion and returned its own
 /// result (`Ok(Some(..))`) (diagnostic/test counter). Calls that entered the engine and then fell
 /// back to the generic path (`Ok(None)`) or returned an error are NOT counted, so a test that
 /// sees this counter advance knows the radix engine actually produced the rows.
-pub fn q28_radix_execution_count() -> u64 {
-    Q28_RADIX_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed)
+pub fn derived_str_radix_execution_count() -> u64 {
+    DERIVED_STR_RADIX_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// V4 Dedicated Zero-Copy `Q28` Engine (`REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`
@@ -111890,12 +111898,12 @@ pub fn q28_radix_execution_count() -> u64 {
 /// - Zero-copy `MinStr`: tracks `(min_pfx: u64, tile_meta, ref_off, ref_len)` directly into
 ///   decoded `Arc<Vec<u8>>` tiles (ZERO `Box<[u8]>` heap allocs, 1-cycle prefix rejection!).
 /// - Pass 2 (16 cores, 100% lock-free): steals partitions `0..256`, merges both pre-aggregated
-///   hot slots and tail rows into ONE worker-reused L2 `Q28PartMap`, and applies `having_hint`
+///   hot slots and tail rows into ONE worker-reused L2 `PartStrAggMap`, and applies `having_hint`
 ///   (`HAVING COUNT(*) > 100000`) BEFORE allocating any `String` or `JsonValue`!
 ///
-/// Increments `Q28_RADIX_EXECUTIONS` only on the final `Ok(Some(..))` return (TRA-98).
+/// Increments `DERIVED_STR_RADIX_EXECUTIONS` only on the final `Ok(Some(..))` return (TRA-98).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn try_execute_multi_seg_q28_radix(
+fn try_execute_multi_seg_derived_str_radix(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -111908,8 +111916,8 @@ fn try_execute_multi_seg_q28_radix(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    const Q28_RADIX_PARTS: usize = 256;
-    let owned_parts: RadixStrChunks<Q28OwnedItem> = RadixStrChunks::new(Q28_RADIX_PARTS);
+    const DERIVED_STR_RADIX_PARTS: usize = 256;
+    let owned_parts: RadixStrChunks<OwnedStrAggItem> = RadixStrChunks::new(DERIVED_STR_RADIX_PARTS);
     let null_count = AtomicU64::new(0);
     let pgm_skipped = AtomicU64::new(0);
     let fallback = AtomicBool::new(false);
@@ -111925,21 +111933,21 @@ fn try_execute_multi_seg_q28_radix(
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn q28_feed_weighted(
+    fn derived_str_radix_feed_weighted(
         ref_bytes: &[u8],
         dot_nl: bool,
         add_count: u64,
         add_len_sum: u64,
-        hot_map: &mut Q28HotMap,
-        tail_pre: &mut Q28HotMap,
-        owned_scatter: &mut RadixStrScatterBufs<Q28OwnedItem>,
-        owned_parts_ref: &RadixStrChunks<Q28OwnedItem>,
+        hot_map: &mut HotStrAggMap,
+        tail_pre: &mut HotStrAggMap,
+        owned_scatter: &mut RadixStrScatterBufs<OwnedStrAggItem>,
+        owned_parts_ref: &RadixStrChunks<OwnedStrAggItem>,
     ) -> bool {
         let (dom, dom_delta) = if ref_bytes.is_empty() {
             (&[][..], 0u32)
         } else {
             let _ = dot_nl;
-        let d = extract_clickbench_url_domain_bytes(ref_bytes);
+        let d = extract_url_domain_or_orig(ref_bytes);
             let delta = ((d.as_ptr() as usize) - (ref_bytes.as_ptr() as usize)) as u32;
             (d, delta)
         };
@@ -111972,7 +111980,7 @@ fn try_execute_multi_seg_q28_radix(
         owned_scatter.push(
             h,
             ref_bytes,
-            |off, len| Q28OwnedItem {
+            |off, len| OwnedStrAggItem {
                 hash: h,
                 len_sum: add_len_sum,
                 count: add_count,
@@ -111992,10 +112000,10 @@ fn try_execute_multi_seg_q28_radix(
     //   `ref_bytes` into `owned_parts`.
     // - Every decoded `Referer` tile and raw segment block is DROPPED immediately after scan!
     let _ = run_ct_workers(workers, |wid| {
-        let mut hot_map = Q28HotMap::new();
-        let mut tail_pre = Q28HotMap::new_tail_pre_reducer();
+        let mut hot_map = HotStrAggMap::new();
+        let mut tail_pre = HotStrAggMap::new_tail_pre_reducer();
         let mut owned_scatter =
-            RadixStrScatterBufs::<Q28OwnedItem>::new(Q28_RADIX_PARTS, 32_768, 512);
+            RadixStrScatterBufs::<OwnedStrAggItem>::new(DERIVED_STR_RADIX_PARTS, 32_768, 512);
         let mut local_null = 0u64;
         let mut local_sk = 0u64;
         let mut c_buf = [u32::MAX; 128];
@@ -112065,9 +112073,9 @@ fn try_execute_multi_seg_q28_radix(
                  eff_start: usize,
                  eff_end: usize,
                  local_null: &mut u64,
-                 hot_map: &mut Q28HotMap,
-                 tail_pre: &mut Q28HotMap,
-                 owned_scatter: &mut RadixStrScatterBufs<Q28OwnedItem>|
+                 hot_map: &mut HotStrAggMap,
+                 tail_pre: &mut HotStrAggMap,
+                 owned_scatter: &mut RadixStrScatterBufs<OwnedStrAggItem>|
                  -> Result<bool> {
                     let mut pos = 0usize;
                     if let Some(bm) = nbm {
@@ -112098,7 +112106,7 @@ fn try_execute_multi_seg_q28_radix(
                             if r < eff_start || (filter_non_empty && slen == 0) {
                                 continue;
                             }
-                            if !q28_feed_weighted(
+                            if !derived_str_radix_feed_weighted(
                                 &data[str_start..str_end],
                                 dot_nl,
                                 1,
@@ -112133,7 +112141,7 @@ fn try_execute_multi_seg_q28_radix(
                             if r < eff_start || (filter_non_empty && slen == 0) {
                                 continue;
                             }
-                            if !q28_feed_weighted(
+                            if !derived_str_radix_feed_weighted(
                                 &data[str_start..str_end],
                                 dot_nl,
                                 1,
@@ -112211,7 +112219,7 @@ fn try_execute_multi_seg_q28_radix(
                     }
                 }
                 CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
-                    // Per-dictionary memoization for `ClickBenchUrlDomain`: use precomputed
+                    // Per-dictionary memoization for `UrlDomainExtract`: use precomputed
                     // `dict_entry_counts()` with ZERO BP128 row scan when available on a full
                     // segment, otherwise count dictionary code frequencies in a tight array loop!
                     let dict = views[sv].dict_entries().unwrap();
@@ -112269,7 +112277,7 @@ fn try_execute_multi_seg_q28_radix(
                         }
                         let cnt_u64 = cnt as u64;
                         let len_sum = (b.len() as u64).saturating_mul(cnt_u64);
-                        if !q28_feed_weighted(
+                        if !derived_str_radix_feed_weighted(
                             b,
                             dot_nl,
                             cnt_u64,
@@ -112312,23 +112320,23 @@ fn try_execute_multi_seg_q28_radix(
     }
 
     // Pass 2 (16 cores, 100% lock-free): steal partitions `0..256`, merge owned items in ONE
-    // worker-reused L2 `Q28PartMap`, drop each chunk immediately, and prune via `having_hint`
+    // worker-reused L2 `PartStrAggMap`, drop each chunk immediately, and prune via `having_hint`
     // BEFORE `String`/`JsonValue` alloc!
-    let p2_workers = ct_worker_count().clamp(1, Q28_RADIX_PARTS);
+    let p2_workers = ct_worker_count().clamp(1, DERIVED_STR_RADIX_PARTS);
     let next_p = AtomicUsize::new(0);
     let next_p_ref = &next_p;
     let p2_ov = AtomicBool::new(false);
     let p2_ov_ref = &p2_ov;
 
     let per_worker: Vec<Vec<(Vec<JsonValue>, Vec<JsonValue>)>> = run_ct_workers(p2_workers, |_| {
-        let mut part_map = Q28PartMap::with_capacity(1024);
+        let mut part_map = PartStrAggMap::with_capacity(1024);
         let mut w_rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)> = Vec::new();
         loop {
             if p2_ov_ref.load(AtomicOrdering::Relaxed) {
                 return Ok(Vec::new());
             }
             let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
-            if p >= Q28_RADIX_PARTS {
+            if p >= DERIVED_STR_RADIX_PARTS {
                 break;
             }
             let chunks = owned_parts_ref.take_part(p);
@@ -112441,7 +112449,7 @@ fn try_execute_multi_seg_q28_radix(
     apply_final_rows_topk(&mut out, top_k);
     // TRA-98: count only completed radix runs; every `Ok(None)` fallback and `Err` above returns
     // before this point, so the counter proves the radix engine produced these rows.
-    Q28_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    DERIVED_STR_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some((out, pgm_skipped.load(AtomicOrdering::Relaxed))))
 }
 
@@ -112450,7 +112458,7 @@ fn try_execute_multi_seg_q28_radix(
 /// `MinStr`, `MaxStr` — covering ClickBench `Q28` & `Q21`!) across 32 `FlatArenaStrMap<usize>`
 /// shards with ZERO per-segment `CtCanonicalKey`/`CtGlobalAcc` boxing!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_e_1str_mixed(
+fn execute_multi_seg_str1_mixed_group(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -112487,12 +112495,12 @@ fn execute_multi_seg_shape_e_1str_mixed(
             block_cache,
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
 
     // V4 Dedicated Zero-Copy `Q28` Engine dispatch:
-    // Triggers for `ClickBenchUrlDomain` on a single string column with `{CountStar, CountCol,
+    // Triggers for `UrlDomainExtract` on a single string column with `{CountStar, CountCol,
     // SumByteLen, AvgByteLen, MinCol}` on that same column, and either no predicates or `col <> ''`.
     if bare_col_idx.is_none()
         && let Some(CustomGroupKey::RegexpReplace {
@@ -112502,7 +112510,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
         }) = expr_key
         && matches!(
             CompiledRegexpReplace::compile(pattern, replacement),
-            Some(CompiledRegexpReplace::ClickBenchUrlDomain)
+            Some(CompiledRegexpReplace::UrlDomainExtract)
         )
         && let Some(&src_col_idx) = col_idx_by_low.get(&col.to_ascii_lowercase())
         && !pred_plan.has_extra()
@@ -112540,7 +112548,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
         };
         if !ct_int_expr_legacy()
             && let Some(filter_non_empty) = q28_filter_opt
-            && let Some(res) = try_execute_multi_seg_q28_radix(
+            && let Some(res) = try_execute_multi_seg_derived_str_radix(
                 active_segs,
                 schema,
                 pred_plan,
@@ -112554,12 +112562,12 @@ fn execute_multi_seg_shape_e_1str_mixed(
                 block_cache,
             )?
         {
-            note_ct_sota_fast_path_hit();
+            note_columnar_accel_hit();
             return Ok(Some(res));
         }
     }
-    type ShapeEShard = (FlatArenaStrMap<usize>, Vec<InlineMixedAcc>);
-    let shards: Vec<Mutex<ShapeEShard>> = (0..MULTI_SEG_SHARDS)
+    type Str1MixedShard = (FlatArenaStrMap<usize>, Vec<InlineMixedAcc>);
+    let shards: Vec<Mutex<Str1MixedShard>> = (0..MULTI_SEG_SHARDS)
         .map(|_| Mutex::new((FlatArenaStrMap::with_capacity(256, 8192), Vec::new())))
         .collect();
     let pgm_skipped = AtomicU64::new(0);
@@ -112572,7 +112580,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
     let fb_ref = &fallback;
     let next_ref = &next_seg;
 
-    let drain_single_shard = |local: &mut ShapeEShard, off: usize| -> bool {
+    let drain_single_shard = |local: &mut Str1MixedShard, off: usize| -> bool {
         let (ref mut lmap, ref mut laccs) = *local;
         if lmap.is_empty() {
             return true;
@@ -112643,7 +112651,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
         // Lock-free single per-worker `(FlatArenaStrMap<usize>, Vec<InlineMixedAcc>)`: avoids
         // 32-way L2/L3 cache thrashing and repeated mutex drains on `Q28` (~100k–200k domains),
         // spilling only if a worker exceeds 262,144 distinct groups or once at worker exit!
-        let mut local_shard: ShapeEShard = (FlatArenaStrMap::with_capacity(1024, 32768), Vec::new());
+        let mut local_shard: Str1MixedShard = (FlatArenaStrMap::with_capacity(1024, 32768), Vec::new());
         let mut w_null: Option<Vec<InlineMixedAcc>> = None;
         let mut local_sk = 0u64;
         const SHAPE_E_LOCAL_FLUSH_GROUPS: usize = 262_144;
@@ -112909,7 +112917,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
                 None
             };
 
-            let scan_tiles = |lshard: &mut ShapeEShard,
+            let scan_tiles = |lshard: &mut Str1MixedShard,
                               lnull: &mut Option<Vec<InlineMixedAcc>>,
                               drain_off: usize|
              -> Result<()> {
@@ -113146,7 +113154,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
 
             if tile_workers >= 2 {
                 let t_nulls = run_ct_workers(tile_workers, |tw_id| {
-                    let mut tshard: ShapeEShard =
+                    let mut tshard: Str1MixedShard =
                         (FlatArenaStrMap::with_capacity(512, 16384), Vec::new());
                     let mut tnull: Option<Vec<InlineMixedAcc>> = None;
                     let off = ((wid * 7).wrapping_add(tw_id * 5)) & MULTI_SEG_SHARD_MASK;
@@ -113200,7 +113208,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
         }
     }
 
-    let owned_shards: Vec<ShapeEShard> = shards
+    let owned_shards: Vec<Str1MixedShard> = shards
         .into_iter()
         .map(|m| m.into_inner().unwrap())
         .collect();
@@ -113258,7 +113266,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
     }
     apply_final_rows_topk(&mut out, top_k);
     if !ct_int_expr_legacy() {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     Ok(Some((out, total_sk)))
 }
@@ -113323,7 +113331,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    // Quick pre-check: Q01FusedSpec only fires for `>= 5` pure numeric/count aggregates
+    // Quick pre-check: FlatArithFusedSpec only fires for `>= 5` pure numeric/count aggregates
     // (`CountStar | CountCol | SumCol | AvgCol | SumExpr`), skipping expensive string aggs up front!
     if aggs.len() < 5
         || !aggs.iter().all(|a| {
@@ -113379,22 +113387,22 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         },
     )?;
 
-    struct Q01FlatSeg<'a> {
+    struct FlatArithSeg<'a> {
         row_count: usize,
         views: Vec<CtBlockView<'a>>,
         d0: FlatDomain,
         d1: FlatDomain,
         nslots: usize,
         s1_cnt: usize,
-        q01: Q01FusedSpec,
-        q01_alp: Option<Q01AlpIntSpec>,
+        q01: FlatArithFusedSpec,
+        q01_alp: Option<FlatArithAlpIntSpec>,
         f64_col_views: Vec<usize>,
         bindings: Vec<FlatAggBinding>,
         bound_pred: BoundTilePlan<'a>,
         bound_aggs: Vec<BoundAggOp>,
     }
 
-    let mut segs: Vec<Q01FlatSeg<'_>> = Vec::with_capacity(active_segs.len());
+    let mut segs: Vec<FlatArithSeg<'_>> = Vec::with_capacity(active_segs.len());
     for (si, raw_blocks) in io_blocks.iter().enumerate() {
         let seg = active_segs[si];
         let row_count = seg.row_count as usize;
@@ -113463,12 +113471,12 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         let Some(q01) = kernel.q01_fast else {
             return Ok(None);
         };
-        let q01_alp = Q01AlpIntSpec::try_compile(&views, &kernel.f64_col_views, q01);
+        let q01_alp = FlatArithAlpIntSpec::try_compile(&views, &kernel.f64_col_views, q01);
         let bound_pred = BoundTilePlan::bind_for_seg(pred_plan, &col_idx_to_view, &views, seg, schema);
         if bound_pred.always_false {
             continue;
         }
-        segs.push(Q01FlatSeg {
+        segs.push(FlatArithSeg {
             row_count,
             views,
             d0,
@@ -113501,12 +113509,12 @@ fn execute_multi_seg_flat_2col_low_card_arith(
     let next_task = AtomicUsize::new(0);
     let next_task_ref = &next_task;
 
-    struct Q01SegAcc {
+    struct FlatArithSegAcc {
         cnt: [u64; 64],
         sums: [[f64; 64]; 5],
         valid_cnts: [[u64; 64]; 5],
     }
-    impl Q01SegAcc {
+    impl FlatArithSegAcc {
         fn new() -> Self {
             Self {
                 cnt: [0u64; 64],
@@ -113516,8 +113524,8 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         }
     }
 
-    let partials: Vec<Vec<Q01SegAcc>> = run_ct_workers(workers, |_| {
-        let mut st: Vec<Q01SegAcc> = (0..n_segs).map(|_| Q01SegAcc::new()).collect();
+    let partials: Vec<Vec<FlatArithSegAcc>> = run_ct_workers(workers, |_| {
+        let mut st: Vec<FlatArithSegAcc> = (0..n_segs).map(|_| FlatArithSegAcc::new()).collect();
         let mut mask_buf = Vec::new();
         let mut str_cursors: Vec<CtTileStrCursor<'_>> = Vec::new();
         let mut slot_buf = [0usize; 128];
@@ -113866,7 +113874,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
     let mut global_groups: CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>> =
         HashMap::with_hasher(CtBuildHasher::default());
     for (pi, sg) in segs.iter().enumerate() {
-        let mut merged = Q01SegAcc::new();
+        let mut merged = FlatArithSegAcc::new();
         for p in &partials {
             let src = &p[pi];
             for s in 0..sg.nslots {
@@ -114422,7 +114430,7 @@ fn execute_multi_seg_1int_dense_sum_expr(
 /// - Pass 2: 16 workers steal partitions `0..P`, probe ONE reused L2/L3-resident 40-byte-slot
 ///   `CompactPairMap`, drop each chunk immediately after probing, and emit local Top-K or rows!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_c_2int_compact_radix(
+fn execute_multi_seg_int2_compact_radix(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -114450,7 +114458,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
     } else {
         512
     };
-    let not_empty_pred_ci = ct_topk_exact::detect_single_not_empty_str_pred(pred_plan, schema);
+    let not_empty_pred_ci = columnar_topk::detect_single_not_empty_str_pred(pred_plan, schema);
     let s0_col_idx: Option<usize> = plan
         .s0_agg_idx
         .and_then(|ai| aggs[ai].column_name())
@@ -115349,7 +115357,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                                 while row < t_end {
                                     let take = (t_end - row).min(128);
                                     let b = row >> 7;
-                                    let (m0, m1) = ct_topk_exact::eval_fdbp_block_not_empty_mask(
+                                    let (m0, m1) = columnar_topk::eval_fdbp_block_not_empty_mask(
                                         &ids,
                                         bp_blocks,
                                         b,
@@ -116022,7 +116030,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
 /// - Tier 2: 64/256/512-way Lock-Free Wide `(i64, i64)` Radix when all aggs are int-only (`n <= 4`).
 /// - Tier 3: General `FlatPairArenaMap` fallback for Float64 / ByteLen / `n > 4` aggs.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_c_2int_inline(
+fn execute_multi_seg_int2_group(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -116038,7 +116046,7 @@ fn execute_multi_seg_shape_c_2int_inline(
     let total_rows = total_active_rows(active_segs);
     // Duplicate-filter engine: General-purpose 2-Pass Exact Duplicate-Bloom Filter for ultra-high-card
     // 2-int `GROUP BY (k1, k2) [COUNT(*), SUM, AVG] ORDER BY COUNT(*) DESC LIMIT K` (`Q32`/`Q31`).
-    if let Some(res) = ct_topk_exact::execute_high_card_u128_topk_2pass_bloom(
+    if let Some(res) = columnar_topk::execute_high_card_u128_topk_2pass_bloom(
         active_segs,
         schema,
         pred_plan,
@@ -116053,7 +116061,7 @@ fn execute_multi_seg_shape_c_2int_inline(
         key_ring,
         block_cache,
     )? {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     if col_guaranteed_fits_i32(active_segs, schema, group_col_pair.1)
@@ -116066,7 +116074,7 @@ fn execute_multi_seg_shape_c_2int_inline(
             total_rows,
         )
     {
-        return execute_multi_seg_shape_c_2int_compact_radix(
+        return execute_multi_seg_int2_compact_radix(
             active_segs,
             schema,
             pred_plan,
@@ -117677,7 +117685,7 @@ fn classify_multi_seg_int_str_keys(
 /// - **Disjoint Lane 1 (`s != Some(b"")`, i.e., non-empty or NULL string)**: scatters into
 ///   `P = 64/256` lock-free radix partitions and counts in ONE worker-reused `FlatMultiIntStrCountMap`!
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_d_empty_str_radix(
+fn execute_multi_seg_multi_int_empty_str_radix(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -117715,15 +117723,15 @@ fn execute_multi_seg_shape_d_empty_str_radix(
         512
     };
 
-    struct ShapeDRadix {
+    struct MultiIntStrRadix {
         l0_1int: RadixPartChunks<EmptyStrSingleRow>,
         l0_2int_c: RadixPartChunks<EmptyStrPairRow>,
         l0_2int_w: RadixPartChunks<EmptyStrWidePairRow>,
         l1_chunks: RadixStrChunks<Lane1StrItem>,
     }
-    let radix_cell: std::sync::OnceLock<ShapeDRadix> = std::sync::OnceLock::new();
-    let get_radix = || -> &ShapeDRadix {
-        radix_cell.get_or_init(|| ShapeDRadix {
+    let radix_cell: std::sync::OnceLock<MultiIntStrRadix> = std::sync::OnceLock::new();
+    let get_radix = || -> &MultiIntStrRadix {
+        radix_cell.get_or_init(|| MultiIntStrRadix {
             l0_1int: RadixPartChunks::new(if n_ints == 1 { lane0_parts } else { 2 }),
             l0_2int_c: RadixPartChunks::new(if n_ints == 2 && k1_fits_i32 {
                 lane0_parts
@@ -117814,7 +117822,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
 
     /// Per-worker scatter buffers with a 1-slot Run-Length Coalescer on Lane 0 (`s == ""`),
     /// collapsing sorted consecutive `(UserID[, minute], "")` runs 3–4× before scatter & Pass 2!
-    struct ShapeDScatter {
+    struct MultiIntStrScatter {
         l0_1int: RadixScatterBufs<EmptyStrSingleRow>,
         l0_null_k0: u64,
         l0_2c: RadixScatterBufs<EmptyStrPairRow>,
@@ -117827,7 +117835,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
         run_cnt: u32,
     }
 
-    impl ShapeDScatter {
+    impl MultiIntStrScatter {
         fn new(
             n_ints: u8,
             k1_fits_i32: bool,
@@ -117989,7 +117997,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
         };
         pgm_skipped.fetch_add(sk, AtomicOrdering::Relaxed);
 
-        struct ParsedShapeDEmptySeg<'a> {
+        struct ParsedMultiIntEmptyStrSeg<'a> {
             row_count: usize,
             views: Vec<CtBlockView<'a>>,
             bound_keys: Vec<BoundGroupKey<'a>>,
@@ -118008,7 +118016,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
             not_empty_dict_only: bool,
         }
 
-        let mut parsed: Vec<ParsedShapeDEmptySeg<'_>> = Vec::with_capacity(ready_segs.len());
+        let mut parsed: Vec<ParsedMultiIntEmptyStrSeg<'_>> = Vec::with_capacity(ready_segs.len());
         let mut flat_tiles: Vec<(usize, usize)> = Vec::new();
         let mut flat_work_rows = 0usize;
         for rseg in &ready_segs {
@@ -118135,7 +118143,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
             let not_empty_dict_only = sels_ref.is_none()
                 && fast_int_dict_spec
                     .is_some_and(|(_, _, sv)| bound_plan_is_single_not_empty_str_on_view(&bound_pred, sv));
-            parsed.push(ParsedShapeDEmptySeg {
+            parsed.push(ParsedMultiIntEmptyStrSeg {
                 row_count,
                 views,
                 bound_keys,
@@ -118484,7 +118492,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
             let ft_ref = flat_tiles.as_slice();
             let next_ft_ref = &next_ft;
             let _ = run_ct_workers(workers, |wid| {
-                let mut sc = ShapeDScatter::new(
+                let mut sc = MultiIntStrScatter::new(
                     n_ints,
                     k1_fits_i32,
                     lane0_parts,
@@ -119437,7 +119445,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
     let l0_2w_ref = &radix.l0_2int_w;
     let l1_ref = &radix.l1_chunks;
     let _ = run_ct_workers(seg_workers, |wid| {
-        let mut w_scatter = ShapeDScatter::new(
+        let mut w_scatter = MultiIntStrScatter::new(
             n_ints,
             k1_fits_i32,
             lane0_parts,
@@ -119611,7 +119619,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                 && fast_int_dict_spec
                     .is_some_and(|(_, _, sv)| bound_plan_is_single_not_empty_str_on_view(pred_ref, sv));
 
-            let scan_tiles = |sc: &mut ShapeDScatter| -> Result<()> {
+            let scan_tiles = |sc: &mut MultiIntStrScatter| -> Result<()> {
                 let mut l1_preagg = Lane1DictPreAggMap::new();
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
@@ -120490,7 +120498,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
 
             if tile_workers >= 2 {
                 let _ = run_ct_workers(tile_workers, |tw_id| {
-                    let mut t_sc = ShapeDScatter::new(
+                    let mut t_sc = MultiIntStrScatter::new(
                         n_ints,
                         k1_fits_i32,
                         lane0_parts,
@@ -121143,7 +121151,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
 /// Empty-String Fast Lane + 256/512/1024-Way Lock-Free Radix), keeping `Q39` (`3 Ints + 2 Strs`)
 /// cleanly on `FlatMultiIntStrCountMap`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn execute_multi_seg_shape_d_multi_int_str(
+fn execute_multi_seg_multi_int_str(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
@@ -121160,18 +121168,20 @@ fn execute_multi_seg_shape_d_multi_int_str(
     if n_strs == 1
         && n_ints == 1
         && let Some(res) = try_execute_multi_seg_1int_1str_not_empty_topk(
-            active_segs,
-            schema,
-            pred_plan,
-            group_keys,
-            col_idx_by_low,
-            key_order,
-            top_k,
-            key_ring,
-            block_cache,
+            &FilteredIntStrTopKPlan {
+                active_segs,
+                schema,
+                pred_plan,
+                group_keys,
+                col_idx_by_low,
+                key_order,
+                top_k,
+                key_ring,
+                block_cache,
+            },
         )?
     {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     if n_strs == 1
@@ -121196,7 +121206,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
         } else {
             false
         };
-        return execute_multi_seg_shape_d_empty_str_radix_v2(
+        return execute_multi_seg_multi_int_empty_str_radix_v2(
             active_segs,
             schema,
             pred_plan,
@@ -121242,7 +121252,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
         };
         pgm_skipped.fetch_add(sk, AtomicOrdering::Relaxed);
 
-        struct ParsedShapeDGeneralSeg<'a> {
+        struct ParsedMultiIntStrSeg<'a> {
             row_count: usize,
             views: Vec<CtBlockView<'a>>,
             bound_keys: Vec<BoundGroupKey<'a>>,
@@ -121261,7 +121271,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
             dict_hashes: Vec<u64>,
         }
 
-        let mut parsed: Vec<ParsedShapeDGeneralSeg<'_>> = Vec::with_capacity(ready_segs.len());
+        let mut parsed: Vec<ParsedMultiIntStrSeg<'_>> = Vec::with_capacity(ready_segs.len());
         let mut flat_tiles: Vec<(usize, usize)> = Vec::new();
         let mut flat_work_rows = 0usize;
         for rseg in &ready_segs {
@@ -121355,7 +121365,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                     flat_work_rows = flat_work_rows.saturating_add(rows_in_t);
                 }
             }
-            parsed.push(ParsedShapeDGeneralSeg {
+            parsed.push(ParsedMultiIntStrSeg {
                 row_count,
                 views,
                 bound_keys,
@@ -121375,9 +121385,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
         // ALREADY-prepared & parsed segments (`Q39`!) — ZERO duplicate I/O, ZERO duplicate
         // Phase-1 predicate evaluation, ZERO duplicate dict decompression if any segment is
         // `STR_TILED_ZSTD`!
-        let seg_refs: Vec<ShapeDParsedSegRef<'_, '_>> = parsed
+        let seg_refs: Vec<DictCodeGroupSegRef<'_, '_>> = parsed
             .iter()
-            .map(|ps| ShapeDParsedSegRef {
+            .map(|ps| DictCodeGroupSegRef {
                 row_count: ps.row_count,
                 views: ps.views.as_slice(),
                 bound_keys: ps.bound_keys.as_slice(),
@@ -121389,12 +121399,14 @@ fn execute_multi_seg_shape_d_multi_int_str(
                 phase1_sels: ps.phase1_sels,
             })
             .collect();
-        if let Some(rows) = try_execute_shape_d_dict_codes_on_parsed_segs(
+        if let Some(rows) = try_execute_dict_code_group_by_on_parsed_segs(
             &seg_refs,
-            n_ints,
-            n_strs,
-            key_order,
-            top_k,
+            &DictCodeGroupPlan {
+                n_ints,
+                n_strs,
+                key_order,
+                top_k,
+            },
         )? {
             return Ok(Some((rows, pgm_skipped.load(AtomicOrdering::Relaxed))));
         }
@@ -121685,21 +121697,25 @@ fn execute_multi_seg_shape_d_multi_int_str(
             })?;
         }
     } else {
-    if let Some(res) = try_execute_multi_seg_shape_d_dict_codes(
-        active_segs,
-        schema,
-        pred_plan,
-        load_col_indices,
-        group_keys,
-        col_idx_by_low,
-        n_ints,
-        n_strs,
-        key_order,
-        top_k,
-        key_ring,
-        block_cache,
+    if let Some(res) = try_execute_multi_seg_dict_code_group_by(
+        &MultiSegDictCodeGroupPlan {
+            active_segs,
+            schema,
+            pred_plan,
+            load_col_indices,
+            group_keys,
+            col_idx_by_low,
+            group: DictCodeGroupPlan {
+                n_ints,
+                n_strs,
+                key_order,
+                top_k,
+            },
+            key_ring,
+            block_cache,
+        },
     )? {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
             return Ok(Some(res));
     }
     let _ = run_ct_workers(seg_workers, |wid| {
@@ -127580,7 +127596,7 @@ fn try_multi_seg_lex_dict_topk(
                 };
                 let sync_worst = |heap: &BinaryHeap<MixedStrHeapItem>| -> Option<u64> {
                     if heap.len() >= rem_limit {
-                        Some(ct_radix_agg::first_8_bytes_be_u64(
+                        Some(columnar_radix_agg::first_8_bytes_be_u64(
                             heap.peek().unwrap().s.as_bytes(),
                         ))
                     } else {
@@ -127622,7 +127638,7 @@ fn try_multi_seg_lex_dict_topk(
                     }
                     let b = &data[str_start..str_end];
                     if let Some(wpfx) = worst_pfx {
-                        let pfx = ct_radix_agg::first_8_bytes_be_u64(b);
+                        let pfx = columnar_radix_agg::first_8_bytes_be_u64(b);
                         if (!desc && pfx > wpfx) || (desc && pfx < wpfx) {
                             continue;
                         }
@@ -142523,14 +142539,14 @@ mod tests {
             }
         }
         assert_eq!(
-            extract_clickbench_url_domain_bytes(b"https://www.example.com/a/b/c"),
+            extract_url_domain_or_orig(b"https://www.example.com/a/b/c"),
             b"example.com"
         );
         let with_nl = b"https://www.example.com/path_long_enough_for_neon_vector_lane_check\nmore";
-        assert_eq!(extract_clickbench_url_domain_bytes(with_nl), with_nl);
+        assert_eq!(extract_url_domain_or_orig(with_nl), with_nl);
 
         // 2. End-to-end 4-seg vs 1-seg Q28 test with > 8,192 distinct domains (exercising BOTH
-        //    L2 `Q28HotMap` AND 256-way tail `Q28RadixRow` spill + Pass-2 merge + zero-copy MinStr
+        //    L2 `HotStrAggMap` AND 256-way tail `Q28RadixRow` spill + Pass-2 merge + zero-copy MinStr
         //    with identical 8-byte prefixes + `HAVING COUNT(*) > 50` pushdown!).
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_v4_fix3_q28_{}_{}",
@@ -142582,7 +142598,7 @@ mod tests {
                     };
                     format!("https://www.hotdom{d:02}.example.org/{path_tag}")
                 } else {
-                    // 10,000+ distinct tail domains across 4 segs (> Q28_HOT_MAX_OCCUPIED = 8,192!)
+                    // 10,000+ distinct tail domains across 4 segs (> HOT_STR_MAP_MAX_OCCUPIED = 8,192!)
                     // with some repeating across segments AND some containing `\n` / non-URL!
                     let tail_id = (seg_idx * 2_500 + (i - 2_000)) % 11_000;
                     if i % 97 == 0 {
@@ -148033,12 +148049,12 @@ mod tests {
                 CustomFastAgg::CountStar,
                 CustomFastAgg::MinCol(col.into()),
             ];
-            let before = q28_radix_execution_count();
+            let before = derived_str_radix_execution_count();
             let r4 = store
                 .aggregate_columnar_fast_keys_topk("t4", false, &preds, &gkeys, &aggs, None)
                 .unwrap()
                 .expect("Q28 owned radix must run on t4");
-            let after = q28_radix_execution_count();
+            let after = derived_str_radix_execution_count();
             assert!(after > before, "Q28 radix counter must advance for col={col}");
             let r1 = store
                 .aggregate_columnar_fast_keys_topk("t1", false, &preds, &gkeys, &aggs, None)
@@ -158051,7 +158067,7 @@ mod fdbp_storage_compact_tests {
 
             // 1. Cold `AVG(length(url))` (`AvgByteLen`) + `COUNT(*)`
             store.clear_block_cache();
-            let before_hits = V2_CHAR_LENS_Q27_COLD_HITS.load(AtomicOrdering::Relaxed);
+            let before_hits = V2_CHAR_LENS_COLD_HITS.load(AtomicOrdering::Relaxed);
             let got_byte = store
                 .aggregate_columnar_fast_multi_topk_with_having(
                     "q27_lens",
@@ -158068,7 +158084,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .expect("Q27 cold byte-len fast path must execute");
             assert!(
-                V2_CHAR_LENS_Q27_COLD_HITS.load(AtomicOrdering::Relaxed) > before_hits,
+                V2_CHAR_LENS_COLD_HITS.load(AtomicOrdering::Relaxed) > before_hits,
                 "cold V2_CHAR_LENS Q27 fast path must fire for AvgByteLen (with_utf8={with_utf8})"
             );
 
@@ -158098,7 +158114,7 @@ mod fdbp_storage_compact_tests {
 
             // 2. Cold `AVG(char_length(url))` (`AvgCharLen`) + `COUNT(*)`
             store.clear_block_cache();
-            let before_char_hits = V2_CHAR_LENS_Q27_COLD_HITS.load(AtomicOrdering::Relaxed);
+            let before_char_hits = V2_CHAR_LENS_COLD_HITS.load(AtomicOrdering::Relaxed);
             let got_char = store
                 .aggregate_columnar_fast_multi_topk_with_having(
                     "q27_lens",
@@ -158115,7 +158131,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .expect("Q27 cold char-len fast path must execute");
             assert!(
-                V2_CHAR_LENS_Q27_COLD_HITS.load(AtomicOrdering::Relaxed) > before_char_hits,
+                V2_CHAR_LENS_COLD_HITS.load(AtomicOrdering::Relaxed) > before_char_hits,
                 "cold V2_CHAR_LENS Q27 fast path must fire for AvgCharLen (with_utf8={with_utf8})"
             );
             for (ks, vs) in got_char {
@@ -158239,7 +158255,7 @@ mod fdbp_storage_compact_tests {
                 },
             ],
         };
-        let before = ct_topk_exact::Q33_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got_q33 = store
             .aggregate_columnar_fast_multi_topk(
                 "q33_urls",
@@ -158252,7 +158268,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q33 fast path must run");
         assert!(
-            ct_topk_exact::Q33_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+            columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
             "Q33 Pigeonhole fast path must fire"
         );
         let mut exp_q33: Vec<(String, i64)> = oracle_all.into_iter().collect();
@@ -158267,7 +158283,7 @@ mod fdbp_storage_compact_tests {
         assert_eq!(got_q33_pairs[0].1, 907);
 
         // Q12: WHERE url <> '' GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
-        let before_q12 = ct_topk_exact::Q33_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before_q12 = columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got_q12 = store
             .aggregate_columnar_fast_multi_topk(
                 "q33_urls",
@@ -158280,7 +158296,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q12 fast path must run");
         assert!(
-            ct_topk_exact::Q33_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before_q12,
+            columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before_q12,
             "Q12 Pigeonhole fast path must fire"
         );
         let mut exp_q12: Vec<(String, i64)> = oracle_ne.iter().map(|(k, &v)| (k.clone(), v)).collect();
@@ -158424,7 +158440,7 @@ mod fdbp_storage_compact_tests {
                 InlineAggKind::AvgInt(1),
             ];
             let total_rows: u64 = active_segs.iter().map(|s| s.row_count).sum();
-            ct_topk_exact::execute_high_card_u128_topk_2pass_bloom_with_config(
+            columnar_topk::execute_high_card_u128_topk_2pass_bloom_with_config(
                 &active_segs,
                 &guard.schema,
                 &pred_plan,
@@ -158446,11 +158462,11 @@ mod fdbp_storage_compact_tests {
         };
 
         // Case A (Q32 unfiltered, 100% unique): short-circuit MUST fire!
-        let before = ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
         let got_a = run_bloom("q32_hits", &[], &tk_count_only)
             .expect("Q32 2-pass bloom short-circuit must succeed");
         assert!(
-            ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed) > before,
+            columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed) > before,
             "Q32 count==1 short-circuit must fire on 100% unique keys"
         );
         assert_eq!(got_a.len(), 10);
@@ -158480,7 +158496,7 @@ mod fdbp_storage_compact_tests {
                 },
             ],
         };
-        let before_tie = ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
+        let before_tie = columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
         assert!(
             run_bloom("q32_hits", &[], &tk_tie).is_none(),
             "2-pass bloom must decline short-circuit and defer when secondary tie-breaker is present on 100% unique keys"
@@ -158497,7 +158513,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("tie-breaker query must succeed");
         assert_eq!(
-            ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed),
+            columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed),
             before_tie,
             "short-circuit must NOT fire when secondary tie-breaker is present"
         );
@@ -158567,7 +158583,7 @@ mod fdbp_storage_compact_tests {
                 )
                 .unwrap();
         }
-        let before_b = ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
+        let before_b = columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
         let got_b = run_bloom(
             "q31_mixed",
             &[CtColPred::NotEqStr("phrase".into(), String::new())],
@@ -158575,7 +158591,7 @@ mod fdbp_storage_compact_tests {
         )
         .expect("Q31 mixed 2-pass bloom short-circuit must succeed");
         assert!(
-            ct_topk_exact::Q32_COUNT1_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed) > before_b,
+            columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed) > before_b,
             "Q31 mixed (<K dups) count==1 tail-fill short-circuit must fire"
         );
         assert_eq!(got_b.len(), 10);
@@ -158809,7 +158825,7 @@ mod fdbp_storage_compact_tests {
                     CtAggOrderKey { is_group_key: true, index: 0, desc: false },
                 ],
             };
-            let before_16 = ct_radix_agg::Q16_Q18_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
+            let before_16 = columnar_radix_agg::EMPTY_STR_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
             let got_16 = store
                 .aggregate_columnar_fast_multi_topk(
                     "q16_q18_hits",
@@ -158822,7 +158838,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .expect("Q16 fast path must execute");
             assert!(
-                ct_radix_agg::Q16_Q18_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before_16,
+                columnar_radix_agg::EMPTY_STR_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before_16,
                 "Q16 Lane-0 Pigeonhole filter must fire (heavy={include_heavy_non_empty})"
             );
             let mut exp_16: Vec<((i64, Option<String>), i64)> = oracle_q16.into_iter().collect();
@@ -158845,7 +158861,7 @@ mod fdbp_storage_compact_tests {
                     CtAggOrderKey { is_group_key: true, index: 1, desc: false },
                 ],
             };
-            let before_18 = ct_radix_agg::Q16_Q18_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
+            let before_18 = columnar_radix_agg::EMPTY_STR_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
             let got_18 = store
                 .aggregate_columnar_fast_keys_topk(
                     "q16_q18_hits",
@@ -158862,7 +158878,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .expect("Q18 fast path must execute");
             assert!(
-                ct_radix_agg::Q16_Q18_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before_18,
+                columnar_radix_agg::EMPTY_STR_LANE0_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before_18,
                 "Q18 Lane-0 Pigeonhole filter must fire (heavy={include_heavy_non_empty})"
             );
             type Q18NormRow = ((i64, i64, Option<String>), i64);
@@ -158976,7 +158992,7 @@ mod fdbp_storage_compact_tests {
                 CtAggOrderKey { is_group_key: true, index: 0, desc: false },
             ],
         };
-        let before = ct_topk_exact::Q33_MIXED_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_multi_topk(
                 "q33_mixed",
@@ -158989,7 +159005,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("mixed Q33 fast path must run");
         assert!(
-            ct_topk_exact::Q33_MIXED_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+            columnar_topk::STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
             "mixed FDBP+TiledZstdStr Pigeonhole fast path must fire"
         );
         let mut exp: Vec<(String, i64)> = oracle.into_iter().collect();
@@ -159121,7 +159137,7 @@ mod fdbp_storage_compact_tests {
                 CtAggOrderKey { is_group_key: true, index: 2, desc: false },
             ],
         };
-        let before = ct_radix_agg::Q18_K0_CMS_PREFILTER_HITS.load(AtomicOrdering::Relaxed);
+        let before = columnar_radix_agg::MULTI_KEY_CMS_PREFILTER_HITS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_keys_topk(
                 "q18_cms",
@@ -159134,7 +159150,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q18 k0 CMS pre-filter must run");
         assert!(
-            ct_radix_agg::Q18_K0_CMS_PREFILTER_HITS.load(AtomicOrdering::Relaxed) > before,
+            columnar_radix_agg::MULTI_KEY_CMS_PREFILTER_HITS.load(AtomicOrdering::Relaxed) > before,
             "Q18 k0 CMS pre-filter must fire!"
         );
 
@@ -159397,7 +159413,7 @@ mod fdbp_storage_compact_tests {
             }],
         };
 
-        let before = ct_topk_exact::Q28_PREFIX_JUMP_SKIPPED_ENTRIES.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::DICT_PREFIX_JUMP_SKIPPED_ENTRIES.load(AtomicOrdering::Relaxed);
         let mut got = store
             .aggregate_columnar_fast_keys_topk_with_having(
                 "q28_nl",
@@ -159411,7 +159427,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q28 fast path must run");
         let skipped =
-            ct_topk_exact::Q28_PREFIX_JUMP_SKIPPED_ENTRIES.load(AtomicOrdering::Relaxed) - before;
+            columnar_topk::DICT_PREFIX_JUMP_SKIPPED_ENTRIES.load(AtomicOrdering::Relaxed) - before;
         // Must jump cleanly around the 2 embedded newline entries (skipping > 4,500 entries total)!
         assert!(
             skipped >= 4_500,
@@ -159535,7 +159551,7 @@ mod fdbp_storage_compact_tests {
                 },
             ],
         };
-        let before = ct_topk_exact::Q33_FDBP_FIRST_CMS_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = columnar_topk::STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_multi_topk(
                 "q33_cms",
@@ -159548,8 +159564,8 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q33 FDBP-First CMS must execute");
         assert!(
-            ct_topk_exact::Q33_FDBP_FIRST_CMS_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
-            "Q33_FDBP_FIRST_CMS_EXECUTIONS must increment on mixed FDBP + TiledZstdStr!"
+            columnar_topk::STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+            "STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS must increment on mixed FDBP + TiledZstdStr!"
         );
 
         let mut exp: Vec<(String, u64)> = oracle.into_iter().collect();
@@ -159698,13 +159714,13 @@ mod fdbp_storage_compact_tests {
             ],
         };
 
-        let before = Q09_NON_DIST_TOPK_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = INT_NON_DIST_TOPK_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_multi_topk("q09_t", false, &[], &["region_id".into()], &aggs, Some(&tk))
             .unwrap()
             .expect("Q09 fast path must run");
         assert!(
-            Q09_NON_DIST_TOPK_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+            INT_NON_DIST_TOPK_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
             "Q09 two-phase non-distinct-order-key path must fire!"
         );
 
@@ -159829,7 +159845,7 @@ mod fdbp_storage_compact_tests {
                 CtAggOrderKey { is_group_key: true, index: 1, desc: false },
             ],
         };
-        let before = ct_sota_accel::Q14_HEADER_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
+        let before = columnar_accel::INT_STR_HEADER_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed);
         let got = store
             .aggregate_columnar_fast_multi_topk(
                 "q14_t",
@@ -159842,7 +159858,7 @@ mod fdbp_storage_compact_tests {
             .unwrap()
             .expect("Q14 fast path must run");
         assert!(
-            ct_sota_accel::Q14_HEADER_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before,
+            columnar_accel::INT_STR_HEADER_PIGEONHOLE_HITS.load(AtomicOrdering::Relaxed) > before,
             "Q14 header pigeonhole must fire!"
         );
 
@@ -159908,12 +159924,12 @@ mod fdbp_storage_compact_tests {
             store.flush_table("t_repl_guard").unwrap();
         }
         let aggs = vec![CustomFastAgg::CountStar, CustomFastAgg::SumCol("k".into())];
-        let hits0 = ct_sota_fast_path_hits();
+        let hits0 = columnar_accel_hits();
         let direct = store
             .aggregate_columnar_fast_multi("t_repl_guard", false, &[], &[], &aggs)
             .unwrap()
             .unwrap();
-        let hits1 = ct_sota_fast_path_hits();
+        let hits1 = columnar_accel_hits();
         assert!(
             hits1 > hits0,
             "CTS1 fast path must engage outside replicated apply"
@@ -159927,7 +159943,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                ct_sota_fast_path_hits(),
+                columnar_accel_hits(),
                 hits1,
                 "SOTA fast paths must stand down under ReplicatedApplyGuard + ApplyLevelScope(1)"
             );
