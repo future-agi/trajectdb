@@ -120573,30 +120573,104 @@ fn execute_join(
                     other => other,
                 }
             };
+            fn expr_has_asof_offset(e: &Expr) -> bool {
+                match e {
+                    Expr::Binary { op, left, right } => {
+                        matches!(op, BinOp::Add | BinOp::Sub)
+                            || expr_has_asof_offset(left)
+                            || expr_has_asof_offset(right)
+                    }
+                    Expr::Function { name, args } => {
+                        let up = name.to_ascii_uppercase();
+                        matches!(
+                            up.as_str(),
+                            "DATE_ADD"
+                                | "DATEADD"
+                                | "DATE_SUB"
+                                | "DATESUB"
+                                | "ADDSECONDS"
+                                | "ADDMILLISECONDS"
+                                | "ADDMICROSECONDS"
+                                | "ADDNANOSECONDS"
+                                | "ADDMINUTES"
+                                | "ADDHOURS"
+                                | "ADDDAYS"
+                                | "ADDWEEKS"
+                                | "ADDMONTHS"
+                                | "ADDYEARS"
+                                | "SUBTRACTSECONDS"
+                                | "SUBTRACTMILLISECONDS"
+                                | "SUBTRACTMICROSECONDS"
+                                | "SUBTRACTNANOSECONDS"
+                                | "SUBTRACTMINUTES"
+                                | "SUBTRACTHOURS"
+                                | "SUBTRACTDAYS"
+                                | "SUBTRACTWEEKS"
+                                | "SUBTRACTMONTHS"
+                                | "SUBTRACTYEARS"
+                                | "TIMESTAMPADD"
+                                | "PLUS"
+                                | "MINUS"
+                        ) || args.iter().any(expr_has_asof_offset)
+                    }
+                    Expr::Cast { expr, .. } | Expr::Not(expr) => expr_has_asof_offset(expr),
+                    _ => false,
+                }
+            }
+            let semantic_asof = !crate::cluster::apply_level::legacy_asof_semantic_key_selection_active();
+            let mut candidates: Vec<(Expr, BinOp, Expr, Expr)> = Vec::new();
             for conj in residuals {
-                if asof_pred.is_none()
-                    && let Expr::Binary {
-                        left: ref l_expr,
-                        op,
-                        right: ref r_expr,
-                    } = conj
+                if let Expr::Binary {
+                    left: ref l_expr,
+                    op,
+                    right: ref r_expr,
+                } = conj
                     && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
                 {
                     let (ll, lr) = expr_side(l_expr);
                     let (rl, rr) = expr_side(r_expr);
                     if ll && !lr && rr && !rl {
-                        asof_pred = Some((l_expr.as_ref().clone(), op, r_expr.as_ref().clone()));
+                        candidates.push((l_expr.as_ref().clone(), op, r_expr.as_ref().clone(), conj));
                         continue;
                     } else if lr && !ll && rl && !rr {
-                        asof_pred = Some((
+                        candidates.push((
                             r_expr.as_ref().clone(),
                             flip_ineq(op),
                             l_expr.as_ref().clone(),
+                            conj,
                         ));
                         continue;
                     }
                 }
                 other_residuals.push(conj);
+            }
+            if !candidates.is_empty() {
+                let chosen_idx = if !semantic_asof || candidates.len() == 1 {
+                    0
+                } else {
+                    let offset_free: Vec<usize> = candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (l, _, r, _))| {
+                            !expr_has_asof_offset(l) && !expr_has_asof_offset(r)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if offset_free.len() == 1 {
+                        offset_free[0]
+                    } else {
+                        return Err(DbError::InvalidArgument(
+                            "ambiguous ASOF JOIN ON clause: multiple cross-table inequalities must contain exactly one offset-free anchor inequality (such as `r.ts <= l.ts`) with any remaining inequalities expressing offset bounds".into(),
+                        ));
+                    }
+                };
+                for (i, (l, op, r, orig)) in candidates.into_iter().enumerate() {
+                    if i == chosen_idx {
+                        asof_pred = Some((l, op, r));
+                    } else {
+                        other_residuals.push(orig);
+                    }
+                }
             }
             let Some((l_asof_expr, asof_op, r_asof_expr)) = asof_pred else {
                 return Err(DbError::QueryParse(

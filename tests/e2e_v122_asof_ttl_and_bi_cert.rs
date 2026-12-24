@@ -487,3 +487,96 @@ fn eval_lsm_cold_trace_and_top_created_respect_query_deadline() {
         );
     }
 }
+
+#[test]
+fn asof_join_window_condition_order_invariant_and_ambiguous_rejected() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let dir = TempDir::new("asof_order_invariance");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    db.query("CREATE TABLE cam (ep String, ts Int64) ENGINE = MergeTree ORDER BY (ep, ts)")
+        .unwrap();
+    db.query(
+        "CREATE TABLE joints (ep String, ts Int64, v Float64) ENGINE = MergeTree ORDER BY (ep, ts)",
+    )
+    .unwrap();
+    db.query("INSERT INTO cam (ep, ts) VALUES ('e1', 1000)")
+        .unwrap();
+    db.query(
+        "INSERT INTO joints (ep, ts, v) VALUES \
+         ('e1', 975, 1.0), ('e1', 990, 2.0), ('e1', 998, 3.0), ('e1', 1012, 4.0), ('e1', 1025, 5.0)",
+    )
+    .unwrap();
+
+    // Backward window: newest sample <= c.ts within 30 units -> must return j.ts=998 (v=3.0)
+    // regardless of whether the tolerance bound or the anchor inequality is written first.
+    let q_limit_first = "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+        ON c.ep = j.ep AND j.ts >= c.ts - 30 AND j.ts <= c.ts";
+    let q_anchor_first = "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+        ON c.ep = j.ep AND j.ts <= c.ts AND j.ts >= c.ts - 30";
+    let r_anchor = db.query(q_anchor_first).unwrap().rows;
+    let r_limit = db.query(q_limit_first).unwrap().rows;
+    let expected_back = vec![vec![
+        JsonValue::Int(1000),
+        JsonValue::Int(998),
+        JsonValue::Float(3.0),
+    ]];
+    assert_eq!(r_anchor, expected_back, "anchor-first backward ASOF control");
+    assert_eq!(
+        r_limit, expected_back,
+        "limit-first backward ASOF must match anchor-first (998, not oldest 975)"
+    );
+
+    // Forward window: earliest sample >= c.ts within +30 units -> must return j.ts=1012 (v=4.0)
+    // regardless of condition order.
+    let q_fwd_anchor = "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+        ON c.ep = j.ep AND j.ts >= c.ts AND j.ts <= c.ts + 30";
+    let q_fwd_limit = "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+        ON c.ep = j.ep AND j.ts <= c.ts + 30 AND j.ts >= c.ts";
+    let expected_fwd = vec![vec![
+        JsonValue::Int(1000),
+        JsonValue::Int(1012),
+        JsonValue::Float(4.0),
+    ]];
+    assert_eq!(db.query(q_fwd_anchor).unwrap().rows, expected_fwd);
+    assert_eq!(
+        db.query(q_fwd_limit).unwrap().rows,
+        expected_fwd,
+        "limit-first forward ASOF must match anchor-first (1012, not 1025)"
+    );
+
+    // Ambiguous double-offset window with no unshifted anchor must be rejected cleanly with InvalidArgument.
+    let amb = db.query(
+        "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+         ON c.ep = j.ep AND j.ts >= c.ts - 30 AND j.ts <= c.ts + 30",
+    );
+    assert!(
+        matches!(amb, Err(trajectdb::error::DbError::InvalidArgument(_))),
+        "ambiguous two-offset ASOF ON clause must return InvalidArgument, got {amb:?}"
+    );
+
+    // Two unshifted inequalities are also ambiguous and must be rejected.
+    let amb2 = db.query(
+        "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+         ON c.ep = j.ep AND j.ts >= c.ts AND j.ts <= c.ts",
+    );
+    assert!(
+        matches!(amb2, Err(trajectdb::error::DbError::InvalidArgument(_))),
+        "two unshifted ASOF inequalities must return InvalidArgument, got {amb2:?}"
+    );
+
+    // Rolling-upgrade parity: apply level 2 preserves legacy first-inequality order (975).
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let l2 = db.query(q_limit_first).unwrap().rows;
+        assert_eq!(
+            l2,
+            vec![vec![
+                JsonValue::Int(1000),
+                JsonValue::Int(975),
+                JsonValue::Float(1.0),
+            ]]
+        );
+    }
+}

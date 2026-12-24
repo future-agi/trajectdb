@@ -232,7 +232,7 @@ TrajectDB executes `JOIN`s using an $O(N + M)$ hash join on equality predicates 
 | **Right Outer Join** | `RIGHT [OUTER] JOIN t ON cond` | Dropped | Preserved (`NULL` left cols) |
 | **Full Outer Join** | `FULL [OUTER] JOIN t ON cond` | Preserved (`NULL` right cols) | Preserved (`NULL` left cols) |
 | **Cross Join** | `CROSS JOIN t` | Cartesian product | Cartesian product |
-| **ClickHouse Join Modifiers** | `[GLOBAL] [ANY \| ALL \| SEMI \| ANTI \| ASOF] [LEFT \| INNER \| ...] JOIN t ON cond` | `SEMI` keeps matched left rows; `ANTI` keeps unmatched left rows; `ANY` matches at most one right row per left row; `ASOF` matches nearest inequality key; `GLOBAL` / `ALL` accepted for ClickHouse dialect parity. | — |
+| **ClickHouse Join Modifiers** | `[GLOBAL] [ANY \| ALL \| SEMI \| ANTI \| ASOF] [LEFT \| INNER \| ...] JOIN t ON cond` | `SEMI` keeps matched left rows; `ANTI` keeps unmatched left rows; `ANY` matches at most one right row per left row; `ASOF` matches nearest inequality key (when `ON` contains multiple cross-table inequalities, the unique offset-free anchor inequality defines the match direction regardless of written order and the remaining offset bounds act as window filters; ambiguous multi-inequality `ON` clauses return an error); `GLOBAL` / `ALL` accepted for ClickHouse dialect parity. | — |
 
 For equal column names use `JOIN ... USING (name)`. Use `NULLS FIRST` or `NULLS LAST` after an ordering term to place missing values explicitly.
 
