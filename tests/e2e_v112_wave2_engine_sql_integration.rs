@@ -2005,3 +2005,363 @@ fn repro_spans_fulltext_index_survives_large_span_reopen_and_prunes_segments() {
         "clean reopen MATCHES must prune unrelated segments"
     );
 }
+
+#[test]
+fn repro_sql_hybrid_and_filtered_vector_uses_index_and_matches_explain() {
+    use trajectdb::query::executor::{
+        execute_statement_with_ctx, QueryExecutionContext, QueryResult,
+    };
+    use trajectdb::query::parser::parse_query;
+
+    let dir = TempDir::new("hybrid_index_explain_route");
+    let mut cfg = DbConfig::new(dir.path());
+    cfg.vector_dim = 16;
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    let make_vec = |hot_w: f32, slot: usize| -> Vec<f32> {
+        let mut v = vec![0.0f32; 16];
+        v[0] = hot_w;
+        v[1 + (slot % 15)] = 1.0 - hot_w.abs().min(0.9);
+        l2_normalize(&mut v);
+        v
+    };
+    let qvec = make_vec(1.0, 0);
+    let qvec_sql = format!(
+        "[{}]",
+        qvec.iter()
+            .map(|x| format!("{x:.6}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    // Random 16-byte trace IDs + two distinct spans sharing ONE trace ID (proving full 24-byte
+    // `(TraceId, SpanId)` filtering works instead of sequential-u64 bitmaps).
+    let shared_tid = TraceId::new_random();
+    let shared_sid_best = SpanId::new_random();
+    let shared_sid_other = SpanId::new_random();
+    let mut spans = Vec::new();
+    let mut ivf_items = Vec::new();
+
+    spans.push(make_span(
+        shared_tid,
+        shared_sid_best,
+        "acme",
+        "gpt-4o",
+        "acme_shared_best",
+        "gateway retry timeout",
+        "timeout retry timeout gateway error",
+        0.04,
+        2_000_000,
+        60,
+        Some(make_vec(0.99, 1)),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: shared_tid,
+        span_id: shared_sid_best,
+        tenant_id: "acme".into(),
+        vector: make_vec(0.99, 1),
+    });
+
+    spans.push(make_span(
+        shared_tid,
+        shared_sid_other,
+        "acme",
+        "claude-3.7",
+        "acme_shared_other",
+        "routine check",
+        "unrelated heartbeat ok",
+        0.01,
+        1_000_000,
+        20,
+        Some(make_vec(-0.5, 2)),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: shared_tid,
+        span_id: shared_sid_other,
+        tenant_id: "acme".into(),
+        vector: make_vec(-0.5, 2),
+    });
+
+    // Additional acme + beta spans (random 16-byte trace IDs)
+    for i in 0..40 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let emb = make_vec(0.4 + (i as f32) * 0.01, 2 + (i % 12));
+        let model = if i % 2 == 0 { "gpt-4o" } else { "claude-3.7" };
+        let out = if i % 5 == 0 {
+            format!("gateway timeout retry acme sample {i}")
+        } else {
+            format!("normal acme traffic {i}")
+        };
+        spans.push(make_span(
+            tid,
+            sid,
+            "acme",
+            model,
+            &format!("acme_s_{i}"),
+            "prompt",
+            &out,
+            0.01,
+            1_000_000,
+            20,
+            Some(emb.clone()),
+        ));
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: "acme".into(),
+            vector: emb,
+        });
+    }
+    let beta_top_tid = TraceId::new_random();
+    let beta_top_sid = SpanId::new_random();
+    spans.push(make_span(
+        beta_top_tid,
+        beta_top_sid,
+        "beta",
+        "gpt-4o",
+        "beta_top",
+        "timeout retry timeout retry",
+        "gateway timeout retry timeout retry",
+        0.09,
+        5_000_000,
+        90,
+        Some(qvec.clone()),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: beta_top_tid,
+        span_id: beta_top_sid,
+        tenant_id: "beta".into(),
+        vector: qvec.clone(),
+    });
+    for i in 0..300 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let emb = make_vec(-0.3 + ((i % 7) as f32) * 0.05, 3 + (i % 12));
+        spans.push(make_span(
+            tid,
+            sid,
+            "beta",
+            if i % 3 == 0 { "gpt-4o" } else { "claude-3.7" },
+            "beta_bg",
+            "prompt",
+            "background beta telemetry",
+            0.01,
+            1_000_000,
+            15,
+            Some(emb.clone()),
+        ));
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: "beta".into(),
+            vector: emb,
+        });
+    }
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+
+    let run_checked = |sql: &str, role: Option<&str>| -> (String, QueryResult, u64, u64, u64) {
+        let explain = db
+            .query_as_role(&format!("EXPLAIN {sql}"), role)
+            .expect("explain query")
+            .text_output
+            .unwrap_or_default();
+        let qctx = QueryExecutionContext::default();
+        let res = execute_statement_with_ctx(
+            &db,
+            parse_query(sql).expect("parse sql"),
+            role,
+            "__default__",
+            &qctx,
+        )
+        .expect("exec sql");
+        let vtk = qctx.exec_stats.vector_topk_routes();
+        let cbo = qctx.exec_stats.cbo_hybrid_routes();
+        let ivf_probes = qctx.exec_stats.ivf_index_probes();
+        // Assert strict EXPLAIN <-> runtime route counter agreement!
+        if explain.contains("ExecutionRoute: CboHybrid(") {
+            assert_eq!(
+                (vtk, cbo),
+                (0, 1),
+                "EXPLAIN named CboHybrid but runtime counters were (vtk={vtk}, cbo={cbo}) for:\n{sql}\nEXPLAIN:\n{explain}"
+            );
+        } else if explain.contains("ExecutionRoute: VectorTopKSnapshot(") {
+            assert_eq!(
+                (vtk, cbo),
+                (1, 0),
+                "EXPLAIN named VectorTopKSnapshot but runtime counters were (vtk={vtk}, cbo={cbo}) for:\n{sql}\nEXPLAIN:\n{explain}"
+            );
+        } else if explain.contains("ExecutionRoute: GenericScan") {
+            assert_eq!(
+                (vtk, cbo),
+                (0, 0),
+                "EXPLAIN named GenericScan but runtime counters were (vtk={vtk}, cbo={cbo}) for:\n{sql}\nEXPLAIN:\n{explain}"
+            );
+        } else {
+            panic!("EXPLAIN missing ExecutionRoute line for:\n{sql}\nEXPLAIN:\n{explain}");
+        }
+        (explain, res, vtk, cbo, ivf_probes)
+    };
+
+    let sql_rrf_unfiltered = format!(
+        "SELECT span_id, project_id, RRF(BM25_SCORE('timeout retry'), COSINE_DISTANCE(embedding, {qvec_sql})) AS score \
+         FROM spans ORDER BY score DESC LIMIT 5"
+    );
+    let sql_rrf_filtered = format!(
+        "SELECT span_id, project_id, RRF(BM25_SCORE('timeout retry'), COSINE_DISTANCE(embedding, {qvec_sql})) AS score \
+         FROM spans WHERE project_id = 'acme' AND model = 'gpt-4o' ORDER BY score DESC LIMIT 5"
+    );
+    let sql_vec_filtered = format!(
+        "SELECT span_id, project_id, COSINE_DISTANCE(embedding, {qvec_sql}) AS dist \
+         FROM spans WHERE project_id = 'acme' AND model = 'gpt-4o' ORDER BY dist ASC LIMIT 5"
+    );
+    let sql_generic = format!(
+        "SELECT span_id, RRF(BM25_SCORE('timeout retry'), COSINE_DISTANCE(embedding, {qvec_sql})) AS score \
+         FROM spans ORDER BY score DESC NULLS FIRST LIMIT 5"
+    );
+
+    // Phase 1: BEFORE building `.tivf` -> EXPLAIN must honestly report VectorTopKSnapshot(tiv2=false)
+    // and NEVER claim IndexFirstFusedRrf / tiv2=true!
+    let (exp_no_ivf, brute_unfiltered, vtk0, cbo0, ivf0) = run_checked(&sql_rrf_unfiltered, None);
+    assert!(
+        exp_no_ivf.contains("ExecutionRoute: VectorTopKSnapshot(tiv2=false"),
+        "without .tivf, EXPLAIN must report VectorTopKSnapshot(tiv2=false), got:\n{exp_no_ivf}"
+    );
+    assert!(
+        !exp_no_ivf.contains("IndexFirstFusedRrf"),
+        "without .tivf, EXPLAIN must never claim IndexFirstFusedRrf, got:\n{exp_no_ivf}"
+    );
+    assert_eq!((vtk0, cbo0, ivf0), (1, 0, 0));
+
+    let (_exp_no_ivf_f, brute_filtered, _, _, _) = run_checked(&sql_rrf_filtered, None);
+
+    // Generic route check (`NULLS FIRST` on RRF declined by both routes)
+    let (exp_gen, _, vtk_g, cbo_g, _) = run_checked(&sql_generic, None);
+    assert!(exp_gen.contains("ExecutionRoute: GenericScan"));
+    assert_eq!((vtk_g, cbo_g), (0, 0));
+
+    // Phase 2: Build `.tivf` index AND ingest a live unflushed memtable span!
+    let ivf_cfg = IvfBuildConfig {
+        dim: 16,
+        nlist: 4,
+        rabitq_bits: IvfQuantBits::Bits4,
+        ..IvfBuildConfig::default()
+    };
+    db.build_ivf_vector_index(&ivf_items, &ivf_cfg)
+        .expect("build TIV2 index");
+
+    // 2a. Unfiltered RRF now runs on CboHybrid with `.tivf` index probes AND matches brute-force!
+    let (exp_ivf_u, res_ivf_u, vtk_u, cbo_u, probes_u) = run_checked(&sql_rrf_unfiltered, None);
+    assert!(
+        exp_ivf_u.contains("ExecutionRoute: CboHybrid(") && exp_ivf_u.contains("tiv2=true"),
+        "with .tivf, EXPLAIN must report CboHybrid with tiv2=true, got:\n{exp_ivf_u}"
+    );
+    assert_eq!((vtk_u, cbo_u), (0, 1));
+    assert!(probes_u >= 1, "expected .tivf probe on unfiltered RRF");
+    let got_u: Vec<&str> = res_ivf_u.rows.iter().map(|r| json_str(&r[0])).collect();
+    let want_u: Vec<&str> = brute_unfiltered
+        .rows
+        .iter()
+        .map(|r| json_str(&r[0]))
+        .collect();
+    assert_eq!(got_u[0], want_u[0], "top-1 RRF winner must match brute-force");
+    let overlap_u = got_u.iter().filter(|id| want_u.contains(id)).count();
+    assert!(
+        overlap_u >= 4,
+        "expected high RRF overlap vs brute-force: got={got_u:?}, want={want_u:?}"
+    );
+
+    // 2b. Filtered RRF AND filtered vector-only MUST both run on CboHybrid using `.tivf`!
+    let (exp_ivf_f, res_ivf_f, vtk_f, cbo_f, probes_f) = run_checked(&sql_rrf_filtered, None);
+    assert!(exp_ivf_f.contains("ExecutionRoute: CboHybrid(") && exp_ivf_f.contains("tiv2=true"));
+    assert_eq!((vtk_f, cbo_f), (0, 1));
+    assert!(probes_f >= 1, "filtered RRF must probe .tivf");
+    assert_eq!(
+        json_str(&res_ivf_f.rows[0][0]),
+        shared_sid_best.to_hex(),
+        "filtered RRF must pick exact span within multi-span trace"
+    );
+    let got_f: Vec<&str> = res_ivf_f.rows.iter().map(|r| json_str(&r[0])).collect();
+    let want_f: Vec<&str> = brute_filtered
+        .rows
+        .iter()
+        .map(|r| json_str(&r[0]))
+        .collect();
+    assert_eq!(got_f[0], want_f[0]);
+
+    let (exp_vec_f, res_vec_f, vtk_vf, cbo_vf, probes_vf) = run_checked(&sql_vec_filtered, None);
+    assert!(exp_vec_f.contains("ExecutionRoute: CboHybrid(") && exp_vec_f.contains("tiv2=true"));
+    assert_eq!((vtk_vf, cbo_vf), (0, 1));
+    assert!(probes_vf >= 1, "filtered COSINE_DISTANCE must probe .tivf");
+    assert_eq!(json_str(&res_vec_f.rows[0][0]), shared_sid_best.to_hex());
+
+    // 2c. RLS tenant role (both without WHERE and WITH WHERE!) runs on CboHybrid using `.tivf`
+    //     with ZERO cross-tenant rows!
+    db.create_role(RoleDef {
+        role_name: "acme_hybrid_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["spans".to_string()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "acme_hybrid_only".into(),
+        table_name: "spans".into(),
+        role_name: "acme_hybrid_reader".into(),
+        filter_column: "project_id".into(),
+        filter_value: "acme".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let sql_rls_where = format!(
+        "SELECT span_id, project_id, RRF(BM25_SCORE('timeout retry'), COSINE_DISTANCE(embedding, {qvec_sql})) AS score \
+         FROM spans WHERE model = 'gpt-4o' ORDER BY score DESC LIMIT 5"
+    );
+    for sql in [&sql_rrf_unfiltered, &sql_rls_where] {
+        let (exp_r, res_r, vtk_r, cbo_r, probes_r) =
+            run_checked(sql, Some("acme_hybrid_reader"));
+        assert!(exp_r.contains("ExecutionRoute: CboHybrid(") && exp_r.contains("tiv2=true"));
+        assert_eq!((vtk_r, cbo_r), (0, 1));
+        assert!(probes_r >= 1, "RLS hybrid query must probe .tivf");
+        assert!(!res_r.rows.is_empty());
+        assert_eq!(json_str(&res_r.rows[0][0]), shared_sid_best.to_hex());
+        for row in &res_r.rows {
+            assert_eq!(json_str(&row[1]), "acme", "RLS cross-tenant row leaked!");
+        }
+    }
+
+    // 2d. Live ingest during `.tivf` index routing: unflushed memtable span with exact match is
+    //     immediately visible while `.tivf` STILL serves covered segments!
+    let live_tid = TraceId::new_random();
+    let live_sid = SpanId::new_random();
+    db.ingest_spans(vec![make_span(
+        live_tid,
+        live_sid,
+        "acme",
+        "gpt-4o",
+        "live_memtable_winner",
+        "timeout retry timeout retry timeout retry",
+        "timeout retry timeout retry live memtable winner",
+        0.02,
+        9_000_000,
+        40,
+        Some(qvec.clone()),
+    )])
+    .unwrap();
+    // Note: intentionally NOT flushed!
+    let (_exp_live, res_live, vtk_l, cbo_l, probes_l) =
+        run_checked(&sql_rls_where, Some("acme_hybrid_reader"));
+    assert_eq!((vtk_l, cbo_l), (0, 1));
+    assert!(probes_l >= 1, "live-ingest hybrid query must still probe .tivf");
+    assert_eq!(
+        json_str(&res_live.rows[0][0]),
+        live_sid.to_hex(),
+        "live unflushed memtable span must rank #1 during active .tivf routing"
+    );
+}

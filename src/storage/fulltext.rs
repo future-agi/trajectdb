@@ -1380,12 +1380,29 @@ impl FullTextIndex {
         top_k: usize,
         allowed_scoped_ids: &HashSet<(String, TraceId, SpanId)>,
     ) -> Vec<(TraceId, SpanId, f64)> {
-        if top_k == 0 || allowed_scoped_ids.is_empty() || query.trim().is_empty() {
+        self.search_with_scoped_corpus_filtered(query, top_k, allowed_scoped_ids, None)
+    }
+
+    /// Execute Okapi BM25 with corpus statistics (`N`, `avgdl`, `df`) computed strictly over
+    /// `corpus_scoped_ids` (for example, all RLS-visible documents of a tenant before `WHERE`),
+    /// while optionally filtering the returned ranked documents to `filter_ids` (RLS ∩ WHERE).
+    pub fn search_with_scoped_corpus_filtered(
+        &self,
+        query: &str,
+        top_k: usize,
+        corpus_scoped_ids: &HashSet<(String, TraceId, SpanId)>,
+        filter_ids: Option<&HashSet<(TraceId, SpanId)>>,
+    ) -> Vec<(TraceId, SpanId, f64)> {
+        if top_k == 0
+            || corpus_scoped_ids.is_empty()
+            || filter_ids.is_some_and(HashSet::is_empty)
+            || query.trim().is_empty()
+        {
             return Vec::new();
         }
-        let mut scoped_doc_ids: HashSet<u32> = HashSet::with_capacity(allowed_scoped_ids.len());
+        let mut scoped_doc_ids: HashSet<u32> = HashSet::with_capacity(corpus_scoped_ids.len());
         let mut scoped_total_tokens: u64 = 0;
-        for key in allowed_scoped_ids {
+        for key in corpus_scoped_ids {
             if let Some(&doc_id) = self.doc_lookup.get(key)
                 && !self.deleted_docs.contains(&doc_id)
                 && scoped_doc_ids.insert(doc_id)
@@ -1540,9 +1557,18 @@ impl FullTextIndex {
         let mut ranked: Vec<(u32, f64)> = scores
             .into_iter()
             .filter(|(doc_id, score)| {
-                score.is_finite()
-                    && !excluded.contains(doc_id)
-                    && required.as_ref().is_none_or(|req| req.contains(doc_id))
+                if !score.is_finite()
+                    || excluded.contains(doc_id)
+                    || !required.as_ref().is_none_or(|req| req.contains(doc_id))
+                {
+                    return false;
+                }
+                if let Some(allowed) = filter_ids {
+                    let d = &self.docs[*doc_id as usize];
+                    allowed.contains(&(d.trace_id, d.span_id))
+                } else {
+                    true
+                }
             })
             .collect();
 

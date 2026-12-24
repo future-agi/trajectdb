@@ -1,17 +1,16 @@
 //! TRA-8 route proof for `spans` hybrid search with correlated subqueries and runtime errors.
 //!
-//! `execute_select_leaf_inner` tries the SQL vector top-k snapshot route (`vector_topk::plan`)
-//! before the cost-based hybrid route (`try_execute_cbo_hybrid_search`). The snapshot route takes
-//! `COSINE_DISTANCE(embedding, ..)` and `RRF(BM25_SCORE(..), COSINE_DISTANCE(embedding, ..)) DESC`
-//! orders. A `BM25_SCORE(..) DESC`-only order has no vector column, so the snapshot route declines
-//! it. The cost-based route declines a BM25-only or RRF order when RLS is active (a non-superuser
-//! role, or any RLS policy) and the query has a WHERE clause, because its BM25 statistics must
-//! come from the whole RLS-visible corpus; the generic path then answers. For an admin caller with
-//! no RLS policy, the cost-based route answers the BM25-only query with a WHERE clause used below.
-//! `QueryExecutionContext::exec_stats` counts, per query, which route answered. The role-side
-//! tests below cover the vector top-k route and the generic path; the admin test covers the
-//! cost-based route. Each assertion names the route that ran and shows that the path fails closed
-//! (no rows, an error) instead of swallowing the error.
+//! `execute_select_leaf_inner` routes SQL vector and `RRF` top-k queries with a matching `.tivf`
+//! index through the cost-based hybrid route (`try_execute_cbo_hybrid_search`), and routes
+//! unindexed vector/`RRF` queries through the SQL vector top-k snapshot route
+//! (`vector_topk::plan`). A `BM25_SCORE(..) DESC`-only order has no vector column, so the
+//! snapshot route declines it and the cost-based route answers (including for non-admin roles
+//! without row-level security policies). An expression such as `BM25_SCORE(..) + 0` is declined
+//! by both hybrid routes so the generic executor answers. `QueryExecutionContext::exec_stats`
+//! counts, per query, which route answered. The role-side tests below cover all three routes
+//! (`VECTOR_TOPK`, `CBO_HYBRID`, and `GENERIC`); the admin test covers `CBO_HYBRID`. Each
+//! assertion names the route that ran and shows that the path fails closed (no rows, an error)
+//! instead of swallowing the error.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,6 +130,13 @@ fn tra08_route_proof_correlated_subquery_denial_fails_closed_on_vector_topk_and_
             format!(
                 "SELECT span_id FROM spans WHERE {not_exists} ORDER BY BM25_SCORE('alpha') DESC LIMIT 10"
             ),
+            CBO_HYBRID,
+        ),
+        (
+            "BM25_SCORE_GENERIC",
+            format!(
+                "SELECT span_id FROM spans WHERE {not_exists} ORDER BY BM25_SCORE('alpha') + 0 DESC LIMIT 10"
+            ),
             GENERIC,
         ),
     ];
@@ -202,6 +208,11 @@ fn tra08_route_proof_runtime_regex_error_fails_closed_on_vector_topk_and_generic
         (
             "BM25_SCORE",
             "ORDER BY BM25_SCORE('alpha') DESC LIMIT 10".to_string(),
+            CBO_HYBRID,
+        ),
+        (
+            "BM25_SCORE_GENERIC",
+            "ORDER BY BM25_SCORE('alpha') + 0 DESC LIMIT 10".to_string(),
             GENERIC,
         ),
     ];

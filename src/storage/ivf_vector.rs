@@ -305,8 +305,10 @@ const SMALL_PREFILTER_FULL_PROBE_LIMIT: usize = 2_048;
 pub enum IdPrefilter<'a> {
     None,
     AllowedSet(&'a HashSet<(TraceId, SpanId)>),
-    /// Compact 1-cycle bitset keyed by `doc_id = u64::from_le_bytes(trace_id.0[0..8]) as usize`.
-    /// A vector matches iff `(doc_id >> 6) < bits.len()` and `(bits[doc_id >> 6] >> (doc_id & 63)) & 1 != 0`.
+    /// Compact 1-cycle bitset for benchmark/library callers with sequential 64-bit integer IDs
+    /// encoded in `trace_id.0[0..8]`. SQL filtered/hybrid vector search always uses
+    /// [`Self::AllowedSet`] keyed by full 24-byte `(TraceId, SpanId)` so arbitrary random 16-byte
+    /// trace IDs and multiple spans sharing one trace ID are distinguished accurately.
     DenseBitmap(&'a [u64]),
     Fn(&'a (dyn Fn(TraceId, SpanId) -> bool + Sync)),
 }
