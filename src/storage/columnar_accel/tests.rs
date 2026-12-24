@@ -135,8 +135,8 @@ fn test_dict_fdbp_trigram_bitset_and_cost_counts() {
     assert_eq!(dict_fdbp_exact_matched_rows(&accel_parsed, &miss), Some(0));
 }
 
-/// Multi-segment exactness test for Upper-Bound `COUNT(DISTINCT)` Top-K pruning (
-/// ), explicitly exercising:
+/// Multi-segment exactness test for upper-bound `COUNT(DISTINCT)` Top-K pruning,
+/// explicitly exercising:
 /// - High-frequency key with LOW distinct count (1 unique account_id repeated 100 times)
 /// - Lower-frequency key with HIGH distinct count (must trigger multi-round expansion!)
 /// - Exact ties at rank `K` with deterministic tie-breaker!
@@ -147,14 +147,14 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
     store.create_table(make_events_schema("events_cd"), false).unwrap();
 
     // Build 4 segments (~1000 rows):
-    // - Region 1 / "spam": 200 rows, ONLY 1 distinct UserID (high freq, tiny distinct!)
-    // - Region 2 / "bot": 150 rows, ONLY 2 distinct UserIDs
-    // - Regions 10..=59 / "k10".."k59": 50 groups with varying counts & distincts:
-    //   - Region 55 / "k55": 14 rows, 14 distinct UserIDs (lower freq than 10..54, highest distinct!)
-    //   - Region 56 / "k56": 12 rows, 12 distinct UserIDs (tie at K=3!)
-    //   - Region 57 / "k57": 12 rows, 12 distinct UserIDs (tie at K=3!)
-    //   - Region 58 / "k58": 13 rows, 13 distinct UserIDs
-    //   - Regions 10..=54: 20 rows each, only 3 distinct UserIDs each!
+    // - Zone 1 / "spam": 200 rows, ONLY 1 distinct account_id (high freq, tiny distinct!)
+    // - Zone 2 / "bot": 150 rows, ONLY 2 distinct account_ids
+    // - Zones 10..=59 / "k10".."k59": 50 groups with varying counts & distincts:
+    //   - Zone 55 / "k55": 14 rows, 14 distinct account_ids (lower freq than 10..54, highest distinct!)
+    //   - Zone 56 / "k56": 12 rows, 12 distinct account_ids (tie at K=3!)
+    //   - Zone 57 / "k57": 12 rows, 12 distinct account_ids (tie at K=3!)
+    //   - Zone 58 / "k58": 13 rows, 13 distinct account_ids
+    //   - Zones 10..=54: 20 rows each, only 3 distinct account_ids each!
     let mut all_rows: Vec<CustomRow> = Vec::new();
     for i in 0..200 {
         all_rows.push(row_map(&[
@@ -258,8 +258,8 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
         store.flush_table("events_cd").unwrap();
     }
 
-    // shape: RegionID, COUNT(DISTINCT UserID) ORDER BY u DESC, RegionID ASC LIMIT 4
-    let tk_q08 = CtAggTopK {
+    // shape: zone_id, COUNT(DISTINCT account_id) ORDER BY u DESC, zone_id ASC LIMIT 4
+    let tk_int_dist = CtAggTopK {
         limit: 4,
         order_by: vec![
             CtAggOrderKey {
@@ -274,20 +274,20 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
             },
         ],
     };
-    let q08 = store
+    let int_dist_res = store
         .aggregate_columnar_fast_multi_topk(
             "events_cd",
             false,
             &[],
             &["zone_id".to_string()],
             &[CustomFastAgg::CountDistinctCol("account_id".into())],
-            Some(&tk_q08),
+            Some(&tk_int_dist),
         )
         .unwrap()
         .unwrap();
-    // Region 99 has 30 distinct, 55 has 14, 58 has 13, 56 & 57 tie at 12 (56 wins tie-break!).
+    // Zone 99 has 30 distinct, 55 has 14, 58 has 13, 56 & 57 tie at 12 (56 wins tie-break!).
     assert_eq!(
-        q08,
+        int_dist_res,
         vec![
             (vec![JsonValue::Int(99)], vec![JsonValue::Int(30)]),
             (vec![JsonValue::Int(55)], vec![JsonValue::Int(14)]),
@@ -296,8 +296,8 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
         ]
     );
 
-    // shape: RegionID, SUM, COUNT(*), AVG, COUNT(DISTINCT UserID)
-    let tk_q09 = CtAggTopK {
+    // shape: zone_id, SUM, COUNT(*), AVG, COUNT(DISTINCT account_id)
+    let tk_int_multi = CtAggTopK {
         limit: 3,
         order_by: vec![
             CtAggOrderKey {
@@ -312,7 +312,7 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
             },
         ],
     };
-    let q09 = store
+    let int_multi_res = store
         .aggregate_columnar_fast_multi_topk(
             "events_cd",
             false,
@@ -324,21 +324,21 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
                 CustomFastAgg::AvgCol("width".into()),
                 CustomFastAgg::CountDistinctCol("account_id".into()),
             ],
-            Some(&tk_q09),
+            Some(&tk_int_multi),
         )
         .unwrap()
         .unwrap();
-    assert_eq!(q09.len(), 3);
-    assert_eq!(q09[0].0, vec![JsonValue::Int(99)]);
-    assert_eq!(q09[0].1[1], JsonValue::Int(30));
-    assert_eq!(q09[0].1[3], JsonValue::Int(30));
-    assert_eq!(q09[1].0, vec![JsonValue::Int(55)]);
-    assert_eq!(q09[1].1[0], JsonValue::Int(42));
-    assert_eq!(q09[1].1[1], JsonValue::Int(14));
-    assert_eq!(q09[1].1[3], JsonValue::Int(14));
+    assert_eq!(int_multi_res.len(), 3);
+    assert_eq!(int_multi_res[0].0, vec![JsonValue::Int(99)]);
+    assert_eq!(int_multi_res[0].1[1], JsonValue::Int(30));
+    assert_eq!(int_multi_res[0].1[3], JsonValue::Int(30));
+    assert_eq!(int_multi_res[1].0, vec![JsonValue::Int(55)]);
+    assert_eq!(int_multi_res[1].1[0], JsonValue::Int(42));
+    assert_eq!(int_multi_res[1].1[1], JsonValue::Int(14));
+    assert_eq!(int_multi_res[1].1[3], JsonValue::Int(14));
 
-    // shape: query_text, COUNT(DISTINCT UserID) WHERE query_text <> '' ORDER BY u DESC, query_text ASC LIMIT 4
-    let tk_q13 = CtAggTopK {
+    // shape: query_text, COUNT(DISTINCT account_id) WHERE query_text <> '' ORDER BY u DESC, query_text ASC LIMIT 4
+    let tk_str_dist = CtAggTopK {
         limit: 4,
         order_by: vec![
             CtAggOrderKey {
@@ -353,19 +353,19 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
             },
         ],
     };
-    let q13 = store
+    let str_dist_res = store
         .aggregate_columnar_fast_multi_topk(
             "events_cd",
             false,
             &[CtColPred::NotEqStr("query_text".into(), String::new())],
             &["query_text".to_string()],
             &[CustomFastAgg::CountDistinctCol("account_id".into())],
-            Some(&tk_q13),
+            Some(&tk_str_dist),
         )
         .unwrap()
         .unwrap();
     assert_eq!(
-        q13,
+        str_dist_res,
         vec![
             (vec![JsonValue::String("k55".into())], vec![JsonValue::Int(14)]),
             (vec![JsonValue::String("k58".into())], vec![JsonValue::Int(13)]),
@@ -384,7 +384,7 @@ fn test_zone_map_wave_topk_exact_asc_desc_and_pruning() {
     let store = CustomTableStore::open(&dir).unwrap();
     store.create_table(make_events_schema("events_wave"), false).unwrap();
 
-    // Create 10 segments with disjoint EventTime ranges [seg*1000 .. seg*1000 + 255]
+    // Create 10 segments with disjoint event_ts ranges [seg*1000 .. seg*1000 + 255]
     // so wave 0 establishes a tight cutoff and prunes later segments with 0 I/O!
     let mut expected_like: Vec<(i64, String)> = Vec::new();
     for seg_i in 0..10i64 {
@@ -474,8 +474,8 @@ fn test_zone_map_wave_topk_exact_asc_desc_and_pruning() {
         assert_eq!(r["url"], JsonValue::String(expected_like[i].1.clone()));
     }
 
-    // shape: query_text WHERE query_text <> '' ORDER BY EventTime ASC LIMIT 5
-    let q24 = store
+    // shape: query_text WHERE query_text <> '' ORDER BY event_ts ASC LIMIT 5
+    let wave_not_empty_res = store
         .read_rows_filtered_topk(
             "events_wave",
             false,
@@ -486,11 +486,11 @@ fn test_zone_map_wave_topk_exact_asc_desc_and_pruning() {
             5,
         )
         .unwrap();
-    assert_eq!(q24.len(), 5);
-    for r in &q24 {
+    assert_eq!(wave_not_empty_res.len(), 5);
+    for r in &wave_not_empty_res {
         assert_ne!(r["query_text"], JsonValue::String(String::new()));
     }
-    assert!(q24[0]["event_ts"].as_i64().unwrap() <= q24[4]["event_ts"].as_i64().unwrap());
+    assert!(wave_not_empty_res[0]["event_ts"].as_i64().unwrap() <= wave_not_empty_res[4]["event_ts"].as_i64().unwrap());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -505,7 +505,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
 
     let mut rows = Vec::new();
     for seg_i in 0..4i64 {
-        // Heavy UserIDs with long sorted runs + many singletons!
+        // Heavy account_ids with long sorted runs + many singletons!
         for _ in 0..40 {
             rows.push(row_map(&[
                 ("zone_id", JsonValue::Int(1)),
@@ -542,7 +542,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
                 ("is_refresh", JsonValue::Int(0)),
             ]));
         }
-        // Many singleton UserIDs + empty query_texts
+        // Many singleton account_ids + empty query_texts
         for j in 0..180i64 {
             rows.push(row_map(&[
                 ("zone_id", JsonValue::Int(2)),
@@ -567,7 +567,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
         store.flush_table("events_sr").unwrap();
     }
 
-    // shape: UserID, COUNT(*) ORDER BY c DESC, UserID ASC LIMIT 3
+    // shape: account_id, COUNT(*) ORDER BY c DESC, account_id ASC LIMIT 3
     let tk_desc = CtAggTopK {
         limit: 3,
         order_by: vec![
@@ -583,7 +583,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
             },
         ],
     };
-    let q15 = store
+    let int_cnt_res = store
         .aggregate_columnar_fast_multi_topk(
             "events_sr",
             false,
@@ -594,11 +594,11 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(q15[0], (vec![JsonValue::Int(777)], vec![JsonValue::Int(160)]));
-    assert_eq!(q15[1], (vec![JsonValue::Int(888)], vec![JsonValue::Int(100)]));
+    assert_eq!(int_cnt_res[0], (vec![JsonValue::Int(777)], vec![JsonValue::Int(160)]));
+    assert_eq!(int_cnt_res[1], (vec![JsonValue::Int(888)], vec![JsonValue::Int(100)]));
 
-    // shape: UserID, query_text, COUNT(*) WHERE query_text <> '' ORDER BY c DESC LIMIT 3
-    let q16 = store
+    // shape: account_id, query_text, COUNT(*) WHERE query_text <> '' ORDER BY c DESC LIMIT 3
+    let int_str_cnt_res = store
         .aggregate_columnar_fast_multi_topk(
             "events_sr",
             false,
@@ -610,7 +610,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        q16,
+        int_str_cnt_res,
         vec![
             (
                 vec![JsonValue::Int(777), JsonValue::String("rust db".into())],
@@ -624,7 +624,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
     );
 
     // shape: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND query_text <> ''
-    let q22 = store
+    let like_agg_res = store
         .aggregate_columnar_fast_multi_topk(
             "events_sr",
             false,
@@ -654,13 +654,13 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(q22.len(), 1);
-    assert_eq!(q22[0].0, vec![JsonValue::String("rust db".into())]);
-    assert_eq!(q22[0].1[2], JsonValue::Int(160));
-    assert_eq!(q22[0].1[3], JsonValue::Int(1));
+    assert_eq!(like_agg_res.len(), 1);
+    assert_eq!(like_agg_res[0].0, vec![JsonValue::String("rust db".into())]);
+    assert_eq!(like_agg_res[0].1[2], JsonValue::Int(160));
+    assert_eq!(like_agg_res[0].1[3], JsonValue::Int(1));
 
     // shape: 3 ints + CaseWhenIntEqAnd + URL + COUNT(*) WHERE tenant_id = 62
-    let q39 = store
+    let dict_gb_res = store
         .aggregate_columnar_fast_keys_topk(
             "events_sr",
             false,
@@ -687,9 +687,9 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(q39.len(), 2);
+    assert_eq!(dict_gb_res.len(), 2);
     assert_eq!(
-        q39[0],
+        dict_gb_res[0],
         (
             vec![
                 JsonValue::Int(-1),
@@ -702,7 +702,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
         )
     );
     assert_eq!(
-        q39[1],
+        dict_gb_res[1],
         (
             vec![
                 JsonValue::Int(6),
@@ -745,7 +745,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         "",
         "",
         "rust",
-        "clickbench",
+        "analytics",
         "google",
         "analytics",
         "trajectdb",
@@ -791,7 +791,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         let mut seg_rows = Vec::with_capacity(320);
         for j in 0..320i64 {
             let r = next_u64();
-            // Skewed RegionID & UserID with sorted runs + occasional rare-in-seg heavy key
+            // Skewed zone_id & account_id with sorted runs + occasional rare-in-seg heavy key
             let region = if (r & 7) == 0 {
                 (r % 5) as i64
             } else {
@@ -813,7 +813,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             } else {
                 (r % 150) as i64
             };
-            let etime = (seg_i * 500) + ((r % 1200) as i64); // overlapping EventTime!
+            let etime = (seg_i * 500) + ((r % 1200) as i64); // overlapping event_ts!
             let phrase = phrases[(r as usize) % phrases.len()].to_string();
             let title = titles[((r >> 8) as usize) % titles.len()].to_string();
             let url = urls[((r >> 16) as usize) % urls.len()].to_string();
@@ -863,17 +863,17 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         store.flush_table("events_rand").unwrap();
     }
 
-    // 1. brute-force parity: RegionID, COUNT(DISTINCT UserID) ORDER BY u DESC, RegionID ASC LIMIT 7
-    let mut bf_q08: HashMap<i64, HashSet<i64>> = HashMap::new();
+    // 1. brute-force parity: zone_id, COUNT(DISTINCT account_id) ORDER BY u DESC, zone_id ASC LIMIT 7
+    let mut bf_int_dist: HashMap<i64, HashSet<i64>> = HashMap::new();
     for rec in &all_recs {
-        bf_q08.entry(rec.region).or_default().insert(rec.uid);
+        bf_int_dist.entry(rec.region).or_default().insert(rec.uid);
     }
-    let mut exp_q08: Vec<(i64, i64)> = bf_q08
+    let mut exp_int_dist: Vec<(i64, i64)> = bf_int_dist
         .into_iter()
         .map(|(k, s)| (k, s.len() as i64))
         .collect();
-    exp_q08.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    exp_q08.truncate(7);
+    exp_int_dist.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    exp_int_dist.truncate(7);
     let tk7_desc_asc = CtAggTopK {
         limit: 7,
         order_by: vec![
@@ -889,7 +889,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             },
         ],
     };
-    let got_q08 = store
+    let got_int_dist = store
         .aggregate_columnar_fast_multi_topk(
             "events_rand",
             false,
@@ -901,29 +901,29 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        got_q08,
-        exp_q08
+        got_int_dist,
+        exp_int_dist
             .into_iter()
             .map(|(k, c)| (vec![JsonValue::Int(k)], vec![JsonValue::Int(c)]))
             .collect::<Vec<_>>()
     );
 
-    // 2. brute-force parity: query_text, COUNT(DISTINCT UserID) WHERE query_text <> ''
-    let mut bf_q13: HashMap<String, HashSet<i64>> = HashMap::new();
+    // 2. brute-force parity: query_text, COUNT(DISTINCT account_id) WHERE query_text <> ''
+    let mut bf_str_dist: HashMap<String, HashSet<i64>> = HashMap::new();
     for rec in &all_recs {
         if !rec.phrase.is_empty() {
-            bf_q13
+            bf_str_dist
                 .entry(rec.phrase.clone())
                 .or_default()
                 .insert(rec.uid);
         }
     }
-    let mut exp_q13: Vec<(String, i64)> = bf_q13
+    let mut exp_str_dist: Vec<(String, i64)> = bf_str_dist
         .into_iter()
         .map(|(k, s)| (k, s.len() as i64))
         .collect();
-    exp_q13.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    exp_q13.truncate(5);
+    exp_str_dist.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    exp_str_dist.truncate(5);
     let tk5_desc_asc = CtAggTopK {
         limit: 5,
         order_by: vec![
@@ -939,7 +939,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             },
         ],
     };
-    let got_q13 = store
+    let got_str_dist = store
         .aggregate_columnar_fast_multi_topk(
             "events_rand",
             false,
@@ -951,22 +951,22 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        got_q13,
-        exp_q13
+        got_str_dist,
+        exp_str_dist
             .into_iter()
             .map(|(k, c)| (vec![JsonValue::String(k)], vec![JsonValue::Int(c)]))
             .collect::<Vec<_>>()
     );
 
-    // 3. brute-force parity: UserID, COUNT(*) ORDER BY c DESC, UserID ASC LIMIT 7
-    let mut bf_q15: HashMap<i64, i64> = HashMap::new();
+    // 3. brute-force parity: account_id, COUNT(*) ORDER BY c DESC, account_id ASC LIMIT 7
+    let mut bf_int_cnt: HashMap<i64, i64> = HashMap::new();
     for rec in &all_recs {
-        *bf_q15.entry(rec.uid).or_insert(0) += 1;
+        *bf_int_cnt.entry(rec.uid).or_insert(0) += 1;
     }
-    let mut exp_q15: Vec<(i64, i64)> = bf_q15.into_iter().collect();
-    exp_q15.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    exp_q15.truncate(7);
-    let got_q15 = store
+    let mut exp_int_cnt: Vec<(i64, i64)> = bf_int_cnt.into_iter().collect();
+    exp_int_cnt.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    exp_int_cnt.truncate(7);
+    let got_int_cnt = store
         .aggregate_columnar_fast_multi_topk(
             "events_rand",
             false,
@@ -978,22 +978,22 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        got_q15,
-        exp_q15
+        got_int_cnt,
+        exp_int_cnt
             .into_iter()
             .map(|(k, c)| (vec![JsonValue::Int(k)], vec![JsonValue::Int(c)]))
             .collect::<Vec<_>>()
     );
 
-    // 4. brute-force parity: SELECT * WHERE URL LIKE '%google%' ORDER BY EventTime ASC LIMIT 8
-    let mut exp_q23: Vec<i64> = all_recs
+    // 4. brute-force parity: SELECT * WHERE URL LIKE '%google%' ORDER BY event_ts ASC LIMIT 8
+    let mut exp_wave_like: Vec<i64> = all_recs
         .iter()
         .filter(|r| r.url.contains("google"))
         .map(|r| r.etime)
         .collect();
-    exp_q23.sort_unstable();
-    exp_q23.truncate(8);
-    let got_q23 = store
+    exp_wave_like.sort_unstable();
+    exp_wave_like.truncate(8);
+    let got_wave_like = store
         .read_rows_filtered_topk(
             "events_rand",
             false,
@@ -1010,33 +1010,33 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         )
         .unwrap();
     assert_eq!(
-        got_q23
+        got_wave_like
             .iter()
             .map(|r| r["event_ts"].as_i64().unwrap())
             .collect::<Vec<_>>(),
-        exp_q23
+        exp_wave_like
     );
 
-    // 5. brute-force parity: engine_id, ClientIP, COUNT(*), SUM(IsRefresh), AVG
-    //    WHERE query_text <> '' ORDER BY c DESC, engine_id ASC, ClientIP ASC LIMIT 6
-    let mut bf_q30: HashMap<(i64, i64), (i64, i64, i64)> = HashMap::new();
+    // 5. brute-force parity: engine_id, client_ip, COUNT(*), SUM(IsRefresh), AVG
+    //    WHERE query_text <> '' ORDER BY c DESC, engine_id ASC, client_ip ASC LIMIT 6
+    let mut bf_two_int: HashMap<(i64, i64), (i64, i64, i64)> = HashMap::new();
     for rec in &all_recs {
         if !rec.phrase.is_empty() {
-            let e = bf_q30.entry((rec.se_id, rec.cip)).or_insert((0, 0, 0));
+            let e = bf_two_int.entry((rec.se_id, rec.cip)).or_insert((0, 0, 0));
             e.0 += 1;
             e.1 += rec.is_ref;
             e.2 += rec.res_w;
         }
     }
-    let mut exp_q30: Vec<_> = bf_q30.into_iter().collect();
-    exp_q30.sort_by(|a, b| {
+    let mut exp_two_int: Vec<_> = bf_two_int.into_iter().collect();
+    exp_two_int.sort_by(|a, b| {
         b.1.0
             .cmp(&a.1.0)
             .then_with(|| a.0.0.cmp(&b.0.0))
             .then_with(|| a.0.1.cmp(&b.0.1))
     });
-    exp_q30.truncate(6);
-    let tk6_q30 = CtAggTopK {
+    exp_two_int.truncate(6);
+    let tk6_two_int = CtAggTopK {
         limit: 6,
         order_by: vec![
             CtAggOrderKey {
@@ -1056,7 +1056,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             },
         ],
     };
-    let got_q30 = store
+    let got_two_int = store
         .aggregate_columnar_fast_multi_topk(
             "events_rand",
             false,
@@ -1067,12 +1067,12 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
                 CustomFastAgg::SumCol("is_refresh".into()),
                 CustomFastAgg::AvgCol("width".into()),
             ],
-            Some(&tk6_q30),
+            Some(&tk6_two_int),
         )
         .unwrap()
         .unwrap();
-    assert_eq!(got_q30.len(), exp_q30.len());
-    for (got, ((se, cip), (cnt, sref, sw))) in got_q30.iter().zip(exp_q30) {
+    assert_eq!(got_two_int.len(), exp_two_int.len());
+    for (got, ((se, cip), (cnt, sref, sw))) in got_two_int.iter().zip(exp_two_int) {
         assert_eq!(got.0, vec![JsonValue::Int(se), JsonValue::Int(cip)]);
         assert_eq!(got.1[0], JsonValue::Int(cnt));
         assert_eq!(got.1[1], JsonValue::Int(sref));
@@ -1082,13 +1082,13 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
     }
 
     // 6. brute-force parity: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND query_text <> ''
-    let mut bf_q22: HashMap<String, (String, String, i64, HashSet<i64>)> = HashMap::new();
+    let mut bf_like_agg: HashMap<String, (String, String, i64, HashSet<i64>)> = HashMap::new();
     for rec in &all_recs {
         if rec.title.contains("Google")
             && !rec.url.contains(".google.")
             && !rec.phrase.is_empty()
         {
-            let e = bf_q22
+            let e = bf_like_agg
                 .entry(rec.phrase.clone())
                 .or_insert_with(|| (rec.url.clone(), rec.title.clone(), 0, HashSet::new()));
             if rec.url < e.0 {
@@ -1101,7 +1101,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             e.3.insert(rec.uid);
         }
     }
-    let mut got_q22 = store
+    let mut got_like_agg = store
         .aggregate_columnar_fast_multi_topk(
             "events_rand",
             false,
@@ -1131,11 +1131,11 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         )
         .unwrap()
         .unwrap();
-    got_q22.sort_by(|a, b| a.0[0].as_str().cmp(&b.0[0].as_str()));
-    let mut exp_q22: Vec<_> = bf_q22.into_iter().collect();
-    exp_q22.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(got_q22.len(), exp_q22.len());
-    for (g, (sp, (mu, mt, c, u))) in got_q22.iter().zip(exp_q22) {
+    got_like_agg.sort_by(|a, b| a.0[0].as_str().cmp(&b.0[0].as_str()));
+    let mut exp_like_agg: Vec<_> = bf_like_agg.into_iter().collect();
+    exp_like_agg.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(got_like_agg.len(), exp_like_agg.len());
+    for (g, (sp, (mu, mt, c, u))) in got_like_agg.iter().zip(exp_like_agg) {
         assert_eq!(g.0, vec![JsonValue::String(sp)]);
         assert_eq!(
             g.1,
@@ -1149,7 +1149,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
     }
 
     // 7. brute-force parity: 3 ints + CaseWhenIntEqAnd + URL WHERE tenant_id = 62 AND IsRefresh = 0
-    let mut bf_q39: HashMap<(i64, i64, i64, String, String), i64> = HashMap::new();
+    let mut bf_dict_gb: HashMap<(i64, i64, i64, String, String), i64> = HashMap::new();
     for rec in &all_recs {
         if rec.counter == 62 && rec.is_ref == 0 {
             let src = if rec.se_id == 0 && rec.adv == 0 {
@@ -1157,12 +1157,12 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             } else {
                 String::new()
             };
-            *bf_q39
+            *bf_dict_gb
                 .entry((rec.tsrc, rec.se_id, rec.adv, src, rec.url.clone()))
                 .or_insert(0) += 1;
         }
     }
-    let got_q39 = store
+    let got_dict_gb = store
         .aggregate_columnar_fast_keys_topk(
             "events_rand",
             false,
@@ -1189,8 +1189,8 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(got_q39.len(), bf_q39.len());
-    for (gk, av) in got_q39 {
+    assert_eq!(got_dict_gb.len(), bf_dict_gb.len());
+    for (gk, av) in got_dict_gb {
         let key = (
             gk[0].as_i64().unwrap(),
             gk[1].as_i64().unwrap(),
@@ -1198,7 +1198,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             gk[3].as_str().unwrap().to_string(),
             gk[4].as_str().unwrap().to_string(),
         );
-        assert_eq!(av[0], JsonValue::Int(bf_q39[&key]));
+        assert_eq!(av[0], JsonValue::Int(bf_dict_gb[&key]));
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -1345,20 +1345,20 @@ fn test_scaled_bp128_event_time_zone_map_wave_topk_and_cold_header_only() {
 
     // 2. Test (`GROUP BY phrase COUNT(DISTINCT uid) ORDER BY COUNT(DISTINCT uid) DESC LIMIT 5`)
     //    with BOTH scaled `uid` (`1e9`) and Compact V2 `phrase` header-only Step 1!
-    let mut bf_q13: HashMap<String, HashSet<i64>> = HashMap::new();
+    let mut bf_str_dist: HashMap<String, HashSet<i64>> = HashMap::new();
     for (_, _, p, u) in &expected_all {
         if !p.is_empty() {
-            bf_q13.entry(p.clone()).or_default().insert(*u);
+            bf_str_dist.entry(p.clone()).or_default().insert(*u);
         }
     }
-    let mut exp_q13: Vec<(String, i64)> = bf_q13
+    let mut exp_str_dist: Vec<(String, i64)> = bf_str_dist
         .into_iter()
         .map(|(k, s)| (k, s.len() as i64))
         .collect();
-    exp_q13.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    exp_q13.truncate(5);
+    exp_str_dist.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    exp_str_dist.truncate(5);
 
-    let tk_q13 = CtAggTopK {
+    let tk_str_dist = CtAggTopK {
         limit: 5,
         order_by: vec![
             CtAggOrderKey {
@@ -1373,18 +1373,18 @@ fn test_scaled_bp128_event_time_zone_map_wave_topk_and_cold_header_only() {
             },
         ],
     };
-    let got_q13 = store
+    let got_str_dist = store
         .aggregate_columnar_fast_multi_topk(
             "scaled_events",
             false,
             &[CtColPred::NotEqStr("phrase".into(), String::new())],
             &["phrase".into()],
             &[CustomFastAgg::CountDistinctCol("uid".into())],
-            Some(&tk_q13),
+            Some(&tk_str_dist),
         )
         .unwrap()
         .unwrap();
-    let got_q13_pairs: Vec<(String, i64)> = got_q13
+    let got_str_dist_pairs: Vec<(String, i64)> = got_str_dist
         .into_iter()
         .map(|(gk, av)| {
             (
@@ -1393,22 +1393,22 @@ fn test_scaled_bp128_event_time_zone_map_wave_topk_and_cold_header_only() {
             )
         })
         .collect();
-    assert_eq!(got_q13_pairs, exp_q13, "Q13 scaled uid + V2 header mismatch");
+    assert_eq!(got_str_dist_pairs, exp_str_dist, "scaled uid + V2 header distinct mismatch");
 
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Parity test for ( parallel tiled zero-alloc dict-code `GROUP BY`):
+/// Parity test for parallel tiled zero-alloc dict-code `GROUP BY`.
 /// Exercises:
 /// 1. Single matching segment (`tenant_id = 62`) -> Fast Path A zero-string-hashing Top-K over
 ///    `u32` dict codes, including `CaseWhenIntEqAnd` `else_bytes == ""` colliding with `dict[0] == ""`.
-/// 2. Two matching segments (`tenant_id = 63`) -> Fast Path B zero-`Box<[u8]>` borrowed `&[u8]`
+/// 2. Two matching segments (`tenant_id = 63`) -> Fast Path B borrowed `&[u8]`
 ///    32-shard parallel merge + pre-`JsonValue` Top-K.
 /// 3. Mixed encoding (`tenant_id = 64`: 1 `DICT_STR_FDBP` + 1 non-dict `STR_TILED_ZSTD`) ->
-///    zero-duplicate-I/O fallback to `FlatMultiIntStrCountMap` with exact parity!
+///    fallback to `FlatMultiIntStrCountMap` with exact parity.
 #[test]
 fn test_parallel_tiled_dict_codes_single_multi_and_mixed_parity() {
-    let dir = accel_temp_dir("shape_d_dict_codes_parity");
+    let dir = accel_temp_dir("dict_codes_group_by_parity");
     let store = CustomTableStore::open(&dir).unwrap();
     store
         .create_table(make_events_schema("events_dict_gb"), false)
@@ -1637,7 +1637,7 @@ fn test_1str_count_distinct_pigeonhole_step1_exact_skewed_spiky_and_flat() {
     let dir = accel_temp_dir("str_cd_ph");
     let store = CustomTableStore::open(&dir).unwrap();
     let schema = CustomTableSchema::new(
-        "q13_ph",
+        "str_dist_ph",
         vec![
             CustomColDef::new("phrase", CustomColType::String),
             CustomColDef::new(
@@ -1729,7 +1729,7 @@ fn test_1str_count_distinct_pigeonhole_step1_exact_skewed_spiky_and_flat() {
         }
         store
             .ingest_columnar_segment_no_wal(
-                "q13_ph",
+                "str_dist_ph",
                 n,
                 vec![
                     (
@@ -1779,7 +1779,7 @@ fn test_1str_count_distinct_pigeonhole_step1_exact_skewed_spiky_and_flat() {
     let before = STR_DISTINCT_PIGEONHOLE_STEP1_EXECUTIONS.load(AtomicOrdering::Relaxed);
     let got = store
         .aggregate_columnar_fast_multi_topk(
-            "q13_ph",
+            "str_dist_ph",
             false,
             &preds,
             &["phrase".to_string()],
@@ -1787,20 +1787,20 @@ fn test_1str_count_distinct_pigeonhole_step1_exact_skewed_spiky_and_flat() {
             Some(&tk),
         )
         .unwrap()
-        .expect("Q13 pigeonhole fast path must succeed");
+        .expect("str-distinct pigeonhole fast path must succeed");
     assert!(
         STR_DISTINCT_PIGEONHOLE_STEP1_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
-        "Q13 Pigeonhole Step-1 pruning must fire on skewed 10-segment table"
+        "str-distinct pigeonhole Step-1 pruning must fire on skewed 10-segment table"
     );
     let exp_rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)> = exp
         .into_iter()
         .map(|(k, u)| (vec![JsonValue::String(k)], vec![JsonValue::Int(u)]))
         .collect();
-    assert_eq!(got, exp_rows, "Q13 Pigeonhole Top-10 exact parity mismatch");
+    assert_eq!(got, exp_rows, "str-distinct pigeonhole Top-10 exact parity mismatch");
 
     // Also test a flat low-frequency distribution (`L_k < S` -> falls back cleanly to full Step 1)
     let schema_flat = CustomTableSchema::new(
-        "q13_flat",
+        "str_dist_flat",
         vec![
             CustomColDef::new("phrase", CustomColType::String),
             CustomColDef::new("uid", CustomColType::Int64),
@@ -1823,7 +1823,7 @@ fn test_1str_count_distinct_pigeonhole_step1_exact_skewed_spiky_and_flat() {
         }
         store
             .ingest_columnar_segment_no_wal(
-                "q13_flat",
+                "str_dist_flat",
                 n,
                 vec![
                     (
@@ -1852,7 +1852,7 @@ fn test_1str_count_distinct_pigeonhole_step1_exact_skewed_spiky_and_flat() {
     exp_flat.truncate(10);
     let got_flat = store
         .aggregate_columnar_fast_multi_topk(
-            "q13_flat",
+            "str_dist_flat",
             false,
             &preds,
             &["phrase".to_string()],
@@ -1860,12 +1860,12 @@ fn test_1str_count_distinct_pigeonhole_step1_exact_skewed_spiky_and_flat() {
             Some(&tk),
         )
         .unwrap()
-        .expect("Q13 flat fallback must succeed");
+        .expect("str-distinct flat fallback must succeed");
     let exp_flat_rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)> = exp_flat
         .into_iter()
         .map(|(k, u)| (vec![JsonValue::String(k)], vec![JsonValue::Int(u)]))
         .collect();
-    assert_eq!(got_flat, exp_flat_rows, "Q13 flat distribution parity mismatch");
+    assert_eq!(got_flat, exp_flat_rows, "str-distinct flat distribution parity mismatch");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1930,7 +1930,7 @@ pub(in crate::storage::custom_tables) fn try_execute_dict_code_group_by_on_parse
 }
 
 /// Multi-segment dict-code pre-aggregation for wide `active_segs.len() >= ct_worker_count()`
-/// Shape D queries (`1..=3 Ints + 1..=2 DictStr/DictStrFdbp + COUNT(*)`).
+/// multi-key queries (`1..=3 Ints + 1..=2 DictStr/DictStrFdbp + COUNT(*)`).
 /// Probes segment 0 first so mixed/non-dict tables bail in `< 1 ms` without scanning all segments!
 pub(in crate::storage::custom_tables) fn try_execute_multi_seg_dict_code_group_by(
     plan: &super::MultiSegDictCodeGroupPlan<'_>,

@@ -112,18 +112,14 @@ pub(in crate::storage::custom_tables) fn try_execute_multi_seg_1int_count_distin
     if ct_int_expr_legacy() {
         return Ok(None);
     }
-    let res = run_with_heavy_scan_gate_for_active_segs(plan.active_segs, 128 * 1024 * 1024, || {
+    run_with_heavy_scan_gate_for_active_segs(plan.active_segs, 128 * 1024 * 1024, || {
         if let Some(res) = try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(plan)? {
             note_columnar_accel_hit();
             Ok(Some(res))
         } else {
             Ok(None)
         }
-    })?;
-    if res.is_some() {
-        note_columnar_accel_hit();
-    }
-    Ok(res)
+    })
 }
 
 #[cfg(test)]

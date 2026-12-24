@@ -18,7 +18,7 @@
 //!   without decompressing them.
 //! - **Coalesced Range Reads (`coalesce_byte_ranges`)**: merges scattered dictionary/posting byte
 //!   ranges within `max_gap_bytes` (default `64 KiB`) into minimal contiguous HTTP Range GETs.
-//! - **soundlyematical Soundness**: spans exceeding per-span text/trigram budgets (or with
+//! - **Mathematical Soundness**: spans exceeding per-span text/trigram budgets (or with
 //!   unresolved Merkle-DAG blob refs during compaction) are recorded in `RoaringBitmap32` overflow
 //!   sets and ALWAYS unioned into candidate results (zero false negatives!).
 
@@ -116,7 +116,7 @@ pub const DEFAULT_COALESCE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Default per-span unique trigram cap per namespace before recording row in `overflow_rows`.
 /// Sized at `8,192` so real `174–207 KiB` multi-turn LLM spans stay completely indexed in `.tidx`
-/// (`~0%` overflow!) while preserving soundlyematical soundness via `overflow_rows` bitmaps for
+/// (`~0%` overflow!) while preserving mathematical soundness via `overflow_rows` bitmaps for
 /// ultra-high-entropy payloads!
 pub const DEFAULT_MAX_TRIGRAMS_PER_SPAN: usize = 8_192;
 /// Default per-span unique word token cap per namespace before recording row in `overflow_rows`.
@@ -4584,7 +4584,7 @@ fn feed_text_into_maps(
         }
         // Index the leading UTF-8-aligned, word-boundary-trimmed prefix so Pass-0 exact word
         // lookups still hit early tokens in oversized fields while `overflowed = true` guarantees
-        // soundlyematical soundness (0 false negatives for tail tokens!).
+        // mathematical soundness (0 false negatives for tail tokens!).
         let mut end = rem.min(text.len());
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;

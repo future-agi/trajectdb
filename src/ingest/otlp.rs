@@ -714,7 +714,7 @@ pub fn parse_otlp_protobuf(data: &[u8]) -> Result<Vec<Span>> {
 }
 
 /// Parse binary Protobuf OTLP `ExportTraceServiceRequest`, returning `(span, had_explicit_trace_id,
-/// had_explicit_span_id)` per span so stream consumers never overwrite wire protobuf IDs (`).
+/// had_explicit_span_id)` per span so stream consumers never overwrite wire protobuf IDs.
 pub fn parse_otlp_protobuf_with_id_flags(data: &[u8]) -> Result<Vec<(Span, bool, bool)>> {
     let mut r = ProtoReader::new(data);
     let mut out = Vec::new();

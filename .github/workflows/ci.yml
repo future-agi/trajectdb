@@ -254,7 +254,9 @@ jobs:
       - name: Verify GitHub repo owner URLs & installer shell usage
         run: python3 scripts/check_docs_github_urls.py
       - name: Enforce public codebase hygiene gate
-        run: python3 scripts/check_code_hygiene.py
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_check_code_hygiene.py' -v
+          python3 scripts/check_code_hygiene.py
       - name: Validate Kubernetes YAML syntax
         run: |
           python3 -c "

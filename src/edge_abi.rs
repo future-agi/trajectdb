@@ -2622,7 +2622,7 @@ pub mod jni {
     }
 
     /// Construct a JNI `jstring` safely via UTF-16 (`NewString`), handling ALL valid Unicode
-    /// including 4-byte UTF-8 4-byte UTF-8 symbols and CJK without MUTF-8 `SIGABRT` on Android ART!
+    /// including 4-byte UTF-8 symbols and CJK without MUTF-8 `SIGABRT` on Android ART!
     unsafe fn new_jstring(env: JNIEnv, s: &str) -> Result<JString> {
         let vt = unsafe { jni_vtable(env)? };
         let new_fn = vt

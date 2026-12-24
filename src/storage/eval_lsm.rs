@@ -300,7 +300,7 @@ impl SstScoreZoneMap {
         }
     }
 
-    /// Returns `false` if this SST can be skipped with soundlyematical certainty.
+    /// Returns `false` if this SST can be skipped with mathematical certainty.
     /// When `allow_secondary_prune` is `false` (uncompacted overlapping SSTs with LWW),
     /// only skips empty-score SSTs (no live scores and no tombstones) or `trace_id` mismatches
     /// (since tombstone keys also populate `trace_id_bloom`).

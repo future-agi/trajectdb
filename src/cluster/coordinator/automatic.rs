@@ -1,5 +1,4 @@
-//! Opt-in span redistribution onto one operator-provisioned spare shard (`--auto-split-target`,
-//! ).
+//! Opt-in span redistribution onto one operator-provisioned spare shard (`--auto-split-target`).
 //!
 //! Only a standalone coordinator with one writer per shard and no reader routing may enable it.
 //! The [`ShardSplitController`] keeps its own routing epoch, but coordinator traffic reaches the

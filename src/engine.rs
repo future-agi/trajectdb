@@ -5842,7 +5842,7 @@ impl TrajectDb {
             custom_tables.record_unrecorded_flushes();
         }
         // Enforce master-key sealing for `ENCRYPTED WITH KEY` columns on both SQL DDL and the
-        // Rust `db.custom_tables.create_table/add_column` API.
+        // Rust `db.custom_tables().create_table/add_column` API.
         custom_tables.set_require_master_for_named_keys(true);
         let mut tier_manager = TierManager::open(&storage_root)?;
         let mut repaired_tiers = false;
@@ -34029,7 +34029,7 @@ impl TrajectDb {
         };
         // Parse AST BEFORE query-cache lookup so whitespace/comment `AS\nOF` time-travel
         // syntax and plain `SELECT * FROM <external_iceberg_table>` (including CTEs, subqueries,
-        // JOINs, and SetOps) are ALWAYS excluded from BOTH lookup AND insertion (`[T2I-4]`).
+        // JOINs, and SetOps) are ALWAYS excluded from BOTH lookup AND insertion.
         let parsed = crate::query::parser::parse_query_in_database(trimmed, sql_dialect, active_database);
         let stmt = match parsed {
             Ok(stmt) => stmt,
@@ -55134,7 +55134,7 @@ impl TrajectDb {
         // Fail-closed cross-region geo-residency enforcement BEFORE MCAP sensor/span persistence!
         self.enforce_geo_residency_for_tenants(&[tenant.to_string()])?;
         let episode = crate::ingest::mcap::read_mcap(mcap_bytes)?;
-        // O(M) single pass to collect active channel IDs and per-channel frame counts (RT3-12).
+        // O(M) single pass to collect active channel IDs and per-channel frame counts.
         let mut active_channels: HashSet<u16> = HashSet::with_capacity(episode.channels.len());
         let mut channel_msg_counts: HashMap<u16, usize> =
             HashMap::with_capacity(episode.channels.len());
@@ -55192,7 +55192,7 @@ impl TrajectDb {
             for sample in synced_frame.sensors.values() {
                 extract_mcap_json_metrics(&sample.payload, &mut sf.attributes);
             }
-            // Stamp authoritative tenant_id / project_id strictly AFTER extracting untrusted MCAP JSON (RT3-01)!
+            // Stamp authoritative tenant_id / project_id strictly AFTER extracting untrusted MCAP JSON.
             sf.attributes
                 .insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
             sf.attributes
@@ -63086,7 +63086,7 @@ fn stmt_uses_branch(stmt: &crate::query::ast::Statement) -> bool {
 
 /// AST-based check returning `true` whenever `stmt` (recursively across `Select`, CTEs,
 /// subqueries, JOINs, `SetOp`s, and expression subqueries) uses `AS OF` time-travel OR references
-/// any registered external Parquet/Iceberg table (`[T2I-4]` /).
+/// any registered external Parquet/Iceberg table.
 pub(crate) fn stmt_uses_time_travel_or_external_table(
     stmt: &crate::query::ast::Statement,
     external_tables: &ExternalTableRegistry,

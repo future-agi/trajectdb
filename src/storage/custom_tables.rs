@@ -48824,7 +48824,7 @@ impl<'a> ParsedDictStrFdbp<'a> {
 
     /// Flat contiguous SIMD substring scan over `raw_body` for `ContainsCs { needle, r1, r2 }`
     /// across coalesced candidate trigram chunks.
-    /// Rejects cross-entry & 4-byte length-prefix matches with soundlyematical exactness and
+    /// Rejects cross-entry & 4-byte length-prefix matches with mathematical exactness and
     /// deduplicates multiple hits within the same dictionary entry.
     pub(super) fn for_each_contains_cs_in_chunk_mask<F>(
         &self,
@@ -79969,12 +79969,12 @@ impl FlatArithAlpIntSpec {
     fn try_compile(
         views: &[CtBlockView<'_>],
         f64_col_views: &[usize],
-        q01: FlatArithFusedSpec,
+        full_scan_agg: FlatArithFusedSpec,
     ) -> Option<Self> {
-        let v_qty = *f64_col_views.get(q01.c_qty)?;
-        let v_ep = *f64_col_views.get(q01.c_ep)?;
-        let v_disc = *f64_col_views.get(q01.c_disc)?;
-        let v_tax = *f64_col_views.get(q01.c_tax)?;
+        let v_qty = *f64_col_views.get(full_scan_agg.c_qty)?;
+        let v_ep = *f64_col_views.get(full_scan_agg.c_ep)?;
+        let v_disc = *f64_col_views.get(full_scan_agg.c_disc)?;
+        let v_tax = *f64_col_views.get(full_scan_agg.c_tax)?;
         let (
             CtBlockView::Float64Alp(pq),
             CtBlockView::Float64Alp(pe),
@@ -80094,7 +80094,7 @@ struct FlatGroupedArithKernel {
     f64_steps: Vec<FlatF64Step>,
     i128_acc_cols: Vec<usize>,
     bindings: Vec<FlatAggBinding>,
-    q01_fast: Option<FlatArithFusedSpec>,
+    full_scan_agg_fast: Option<FlatArithFusedSpec>,
 }
 
 impl FlatGroupedArithKernel {
@@ -80363,7 +80363,7 @@ impl FlatGroupedArithKernel {
         }
 
         // Detect exact relational 4-column, 5-sum fused shape for the single-pass branchless loop!
-        let q01_fast = if i128_acc_cols.is_empty()
+        let full_scan_agg_fast = if i128_acc_cols.is_empty()
             && f64_col_views.len() == 4
             && f64_accs.len() == 5
             && f64_steps.len() == 4
@@ -80426,7 +80426,7 @@ impl FlatGroupedArithKernel {
             f64_steps,
             i128_acc_cols,
             bindings,
-            q01_fast,
+            full_scan_agg_fast,
         })
     }
 
@@ -80456,9 +80456,9 @@ impl FlatGroupedArithKernel {
         let n_i128_accs = self.n_i128_accs;
         let f64_len = n_f64_accs * nslots;
         let i128_len = n_i128_accs * nslots;
-        let q01_alp_spec = self
-            .q01_fast
-            .and_then(|q01| FlatArithAlpIntSpec::try_compile(views, &self.f64_col_views, q01));
+        let full_scan_agg_alp_spec = self
+            .full_scan_agg_fast
+            .and_then(|full_scan_agg| FlatArithAlpIntSpec::try_compile(views, &self.f64_col_views, full_scan_agg));
         let next_tile = AtomicUsize::new(0);
         let next_ref = &next_tile;
 
@@ -80482,10 +80482,10 @@ impl FlatGroupedArithKernel {
             let mut f64_valid: Vec<u128> = vec![0u128; n_f64_cols];
             let mut i64_vals: Vec<[i64; 128]> = vec![[0i64; 128]; n_i64_cols];
             let mut i64_valid: Vec<u128> = vec![0u128; n_i64_cols];
-            let mut q01_iq = [0i64; 128];
-            let mut q01_ie = [0i64; 128];
-            let mut q01_id = [0i64; 128];
-            let mut q01_it = [0i64; 128];
+            let mut full_scan_agg_iq = [0i64; 128];
+            let mut full_scan_agg_ie = [0i64; 128];
+            let mut full_scan_agg_id = [0i64; 128];
+            let mut full_scan_agg_it = [0i64; 128];
             let mut tile_q01_i128 = [[0i128; 64]; 5];
 
             loop {
@@ -80561,7 +80561,7 @@ impl FlatGroupedArithKernel {
 
                     let is_dense_128 = m0 == u64::MAX && m1 == u64::MAX && chunk_len == 128;
                     // Breakthrough 4: ALP Integerized kernel (ZERO scvtf, ZERO per-row fdiv!).
-                    if let (Some(q01), Some(aspec)) = (self.q01_fast, q01_alp_spec)
+                    if let (Some(full_scan_agg), Some(aspec)) = (self.full_scan_agg_fast, full_scan_agg_alp_spec)
                         && chunk_start.is_multiple_of(128)
                         && aspec.block_exception_free(views, chunk_start >> 7)
                     {
@@ -80577,10 +80577,10 @@ impl FlatGroupedArithKernel {
                             &views[aspec.v_disc],
                             &views[aspec.v_tax],
                         ) {
-                            let _ = pq.alp.unpack_block_ints(blk, &mut q01_iq);
-                            let _ = pe.alp.unpack_block_ints(blk, &mut q01_ie);
-                            let _ = pd.alp.unpack_block_ints(blk, &mut q01_id);
-                            let _ = pt.alp.unpack_block_ints(blk, &mut q01_it);
+                            let _ = pq.alp.unpack_block_ints(blk, &mut full_scan_agg_iq);
+                            let _ = pe.alp.unpack_block_ints(blk, &mut full_scan_agg_ie);
+                            let _ = pd.alp.unpack_block_ints(blk, &mut full_scan_agg_id);
+                            let _ = pt.alp.unpack_block_ints(blk, &mut full_scan_agg_it);
                             let unit_disc = aspec.unit_disc;
                             let unit_tax = aspec.unit_tax;
                             let mut c_qty = [0i64; 64];
@@ -80592,15 +80592,15 @@ impl FlatGroupedArithKernel {
                             if is_dense_128 {
                                 for li in 0..128 {
                                     let s = slot_buf[li];
-                                    let ep = q01_ie[li];
-                                    let dc = q01_id[li];
+                                    let ep = full_scan_agg_ie[li];
+                                    let dc = full_scan_agg_id[li];
                                     let dp = ep * (unit_disc - dc);
                                     c_cnt[s] += 1;
-                                    c_qty[s] += q01_iq[li];
+                                    c_qty[s] += full_scan_agg_iq[li];
                                     c_ep[s] += ep;
                                     c_disc[s] += dc;
                                     c_dp[s] += dp;
-                                    c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                    c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                                 }
                             } else {
                                 let mut b0 = m0;
@@ -80608,37 +80608,37 @@ impl FlatGroupedArithKernel {
                                     let li = b0.trailing_zeros() as usize;
                                     b0 &= b0 - 1;
                                     let s = slot_buf[li];
-                                    let ep = q01_ie[li];
-                                    let dc = q01_id[li];
+                                    let ep = full_scan_agg_ie[li];
+                                    let dc = full_scan_agg_id[li];
                                     let dp = ep * (unit_disc - dc);
                                     c_cnt[s] += 1;
-                                    c_qty[s] += q01_iq[li];
+                                    c_qty[s] += full_scan_agg_iq[li];
                                     c_ep[s] += ep;
                                     c_disc[s] += dc;
                                     c_dp[s] += dp;
-                                    c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                    c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                                 }
                                 let mut b1 = m1;
                                 while b1 != 0 {
                                     let li = 64 + b1.trailing_zeros() as usize;
                                     b1 &= b1 - 1;
                                     let s = slot_buf[li];
-                                    let ep = q01_ie[li];
-                                    let dc = q01_id[li];
+                                    let ep = full_scan_agg_ie[li];
+                                    let dc = full_scan_agg_id[li];
                                     let dp = ep * (unit_disc - dc);
                                     c_cnt[s] += 1;
-                                    c_qty[s] += q01_iq[li];
+                                    c_qty[s] += full_scan_agg_iq[li];
                                     c_ep[s] += ep;
                                     c_disc[s] += dc;
                                     c_dp[s] += dp;
-                                    c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                    c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                                 }
                             }
-                            let b_qty = q01.a_qty * nslots;
-                            let b_ep = q01.a_ep * nslots;
-                            let b_disc = q01.a_disc * nslots;
-                            let b_dp = q01.a_dp * nslots;
-                            let b_chg = q01.a_chg * nslots;
+                            let b_qty = full_scan_agg.a_qty * nslots;
+                            let b_ep = full_scan_agg.a_ep * nslots;
+                            let b_disc = full_scan_agg.a_disc * nslots;
+                            let b_dp = full_scan_agg.a_dp * nslots;
+                            let b_chg = full_scan_agg.a_chg * nslots;
                             for s in 0..nslots {
                                 let n = c_cnt[s];
                                 if n != 0 {
@@ -80688,12 +80688,12 @@ impl FlatGroupedArithKernel {
                         all_non_null &= vm == full_valid;
                     }
 
-                    if all_non_null && let Some(q01) = self.q01_fast {
+                    if all_non_null && let Some(full_scan_agg) = self.full_scan_agg_fast {
                         // Ultra-tight single-pass branchless kernel!
-                        let v_qty = &f64_vals[q01.c_qty];
-                        let v_ep = &f64_vals[q01.c_ep];
-                        let v_disc = &f64_vals[q01.c_disc];
-                        let v_tax = &f64_vals[q01.c_tax];
+                        let v_qty = &f64_vals[full_scan_agg.c_qty];
+                        let v_ep = &f64_vals[full_scan_agg.c_ep];
+                        let v_disc = &f64_vals[full_scan_agg.c_disc];
+                        let v_tax = &f64_vals[full_scan_agg.c_tax];
                         let mut c_qty = [0.0f64; 64];
                         let mut c_ep = [0.0f64; 64];
                         let mut c_disc = [0.0f64; 64];
@@ -80745,11 +80745,11 @@ impl FlatGroupedArithKernel {
                                 c_chg[s] += dp * (1.0 + v_tax[li]);
                             }
                         }
-                        let b_qty = q01.a_qty * nslots;
-                        let b_ep = q01.a_ep * nslots;
-                        let b_disc = q01.a_disc * nslots;
-                        let b_dp = q01.a_dp * nslots;
-                        let b_chg = q01.a_chg * nslots;
+                        let b_qty = full_scan_agg.a_qty * nslots;
+                        let b_ep = full_scan_agg.a_ep * nslots;
+                        let b_disc = full_scan_agg.a_disc * nslots;
+                        let b_dp = full_scan_agg.a_dp * nslots;
+                        let b_chg = full_scan_agg.a_chg * nslots;
                         for s in 0..nslots {
                             let n = c_cnt[s];
                             if n != 0 {
@@ -81065,13 +81065,13 @@ impl FlatGroupedArithKernel {
 
                 // Scale any ALP-integerized tile totals ONCE per tile into `tile_f64_sums`.
                 if tile_used_q01_i128
-                    && let (Some(q01), Some(aspec)) = (self.q01_fast, q01_alp_spec)
+                    && let (Some(full_scan_agg), Some(aspec)) = (self.full_scan_agg_fast, full_scan_agg_alp_spec)
                 {
-                    let b_qty = q01.a_qty * nslots;
-                    let b_ep = q01.a_ep * nslots;
-                    let b_disc = q01.a_disc * nslots;
-                    let b_dp = q01.a_dp * nslots;
-                    let b_chg = q01.a_chg * nslots;
+                    let b_qty = full_scan_agg.a_qty * nslots;
+                    let b_ep = full_scan_agg.a_ep * nslots;
+                    let b_disc = full_scan_agg.a_disc * nslots;
+                    let b_dp = full_scan_agg.a_dp * nslots;
+                    let b_chg = full_scan_agg.a_chg * nslots;
                     for s in 0..nslots {
                         if tile_q01_i128[0][s] != 0
                             || tile_q01_i128[1][s] != 0
@@ -88761,7 +88761,7 @@ fn execute_segment_vectorized_agg(
                     let mut str_cursors: Vec<CtTileStrCursor<'_>> = (0..views.len())
                         .map(|_| CtTileStrCursor::new_empty())
                         .collect();
-                    'q17_p1: for t in tile_start..tile_end {
+                    'phase1_tiles: for t in tile_start..tile_end {
                         let start = t * tile_rows;
                         let len = (row_count - start).min(tile_rows);
                         let active_slice: &[u16] = if let Some(sels) = phase1_sels_ref {
@@ -88824,7 +88824,7 @@ fn execute_segment_vectorized_agg(
                                 p1_counts.push(1);
                                 if targets.len() == k_lim {
                                     stopped_early = true;
-                                    break 'q17_p1;
+                                    break 'phase1_tiles;
                                 }
                             }
                         }
@@ -111348,7 +111348,7 @@ fn execute_multi_seg_int1_inline(
                             if str_nbm.is_none()
                                 && gv_nbm.is_none()
                                 && let CtBlockView::Int64Bp128(g_bp) = &views_ref[gv]
-                                && let Some(q27_shape) = match shape {
+                                && let Some(dict_len_shape) = match shape {
                                     FusedLenShape::LenAndCount { len_idx, cnt_idx } => {
                                         Some(DictLenAggShape::LenAndCount { len_idx, cnt_idx })
                                     }
@@ -111361,7 +111361,7 @@ fn execute_multi_seg_int1_inline(
                                     &d.as_ids_view(),
                                     meta,
                                     skip_empty,
-                                    q27_shape,
+                                    dict_len_shape,
                                     heavy_keys_ref,
                                     t,
                                     start,
@@ -111890,16 +111890,15 @@ pub fn derived_str_radix_execution_count() -> u64 {
     DERIVED_STR_RADIX_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// V4 Dedicated Zero-Copy Engine (`REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`
-/// + `{CountStar, CountCol, SumByteLen, AvgByteLen, MinCol}` on the SAME string column):
-/// - Pass 1 (16 cores, 100% lock-free): L2-resident `16_384`-slot (`768 KiB`) Zipfian hot-domain
-///   pre-aggregator absorbs ~85–90% of rows in L2; once frozen at `8_192` occupied domains, tail
-///   rows scatter compact 32-byte zero-copy `Q28RadixRow`s into 256-way lock-free radix!
-/// - Zero-copy `MinStr`: tracks `(min_pfx: u64, tile_meta, ref_off, ref_len)` directly into
-///   decoded `Arc<Vec<u8>>` tiles (ZERO `Box<[u8]>` heap allocs, 1-cycle prefix rejection!).
-/// - Pass 2 (16 cores, 100% lock-free): steals partitions `0..256`, merges both pre-aggregated
-///   hot slots and tail rows into ONE worker-reused L2 `PartStrAggMap`, and applies `having_hint`
-///   (`HAVING COUNT(*) > 100000`) BEFORE allocating any `String` or `JsonValue`!
+/// Dedicated zero-copy derived-string radix aggregation engine (`REGEXP_REPLACE` domain
+/// extraction + `{CountStar, CountCol, SumByteLen, AvgByteLen, MinCol}` on the same string column):
+/// - Pass 1 (lock-free): L2-resident `16_384`-slot (`768 KiB`) hot-key pre-aggregator absorbs
+///   frequent domains in L2; once frozen at `8_192` occupied domains, tail rows scatter compact
+///   zero-copy `OwnedStrAggItem` entries into 256-way lock-free radix partitions.
+/// - Zero-copy `MinStr`: tracks `(min_pfx: u64, ref_off, ref_len)` without per-row heap copies.
+/// - Pass 2 (lock-free): steals partitions `0..256`, merges pre-aggregated hot slots and tail
+///   rows into a worker-reused L2 `PartStrAggMap`, and applies `having_hint` before allocating
+///   output `String` or `JsonValue` values.
 ///
 /// Increments `DERIVED_STR_RADIX_EXECUTIONS` only on the final `Ok(Some(..))` return.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -111998,7 +111997,7 @@ fn try_execute_multi_seg_derived_str_radix(
     // - Permanent 8K L2 `hot_map` absorbs ~85-90% Zipfian hot domains across all segments.
     // - Rolling 2K / 1 MiB `tail_pre` collapses clustered tail domains before copying owned
     //   `ref_bytes` into `owned_parts`.
-    // - Every decoded `Referer` tile and raw segment block is DROPPED immediately after scan!
+    // - Every decoded source tile and raw segment block is dropped immediately after scan.
     let _ = run_ct_workers(workers, |wid| {
         let mut hot_map = HotStrAggMap::new();
         let mut tail_pre = HotStrAggMap::new_tail_pre_reducer();
@@ -112528,7 +112527,7 @@ fn execute_multi_seg_str1_mixed_group(
             _ => false,
         })
     {
-        let q28_filter_opt: Option<bool> = if pred_plan.groups.is_empty() {
+        let str_filter_opt: Option<bool> = if pred_plan.groups.is_empty() {
             Some(false)
         } else if pred_plan.groups.len() == 1
             && pred_plan.groups[0].target == PredColTarget::Declared(src_col_idx)
@@ -112547,7 +112546,7 @@ fn execute_multi_seg_str1_mixed_group(
             None
         };
         if !ct_int_expr_legacy()
-            && let Some(filter_non_empty) = q28_filter_opt
+            && let Some(filter_non_empty) = str_filter_opt
             && let Some(res) = try_execute_multi_seg_derived_str_radix(
                 active_segs,
                 schema,
@@ -112862,9 +112861,8 @@ fn execute_multi_seg_str1_mixed_group(
             let mk_ref = seg_mixed_kinds.as_slice();
 
             // Direct single-pass contiguous tile-buffer fast path for single-string-column
-            // queries ( `REGEXP_REPLACE(Referer,...)` + `AVG(length(Referer))`, `COUNT(*)`,
-            // `MIN(Referer)` `WHERE Referer <> ''`): avoids 2x cursor scan + mask/sel compaction
-            // AND reuses the exact `&[u8]` slice directly for key extraction AND all aggregates!
+            // queries (`REGEXP_REPLACE(col, ...)` + `AVG(length(col))`, `COUNT(*)`, `MIN(col)`
+            // with `WHERE col <> ''`): avoids duplicate cursor scans and mask compaction.
             let direct_single_str_opt: Option<(usize, bool)> = if sels_ref.is_none()
                 && pgm_row_window.is_none()
                 && pred_ref.col_cmps.is_empty()
@@ -113394,8 +113392,8 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         d1: FlatDomain,
         nslots: usize,
         s1_cnt: usize,
-        q01: FlatArithFusedSpec,
-        q01_alp: Option<FlatArithAlpIntSpec>,
+        full_scan_agg: FlatArithFusedSpec,
+        full_scan_agg_alp: Option<FlatArithAlpIntSpec>,
         f64_col_views: Vec<usize>,
         bindings: Vec<FlatAggBinding>,
         bound_pred: BoundTilePlan<'a>,
@@ -113468,10 +113466,10 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         else {
             return Ok(None);
         };
-        let Some(q01) = kernel.q01_fast else {
+        let Some(full_scan_agg) = kernel.full_scan_agg_fast else {
             return Ok(None);
         };
-        let q01_alp = FlatArithAlpIntSpec::try_compile(&views, &kernel.f64_col_views, q01);
+        let full_scan_agg_alp = FlatArithAlpIntSpec::try_compile(&views, &kernel.f64_col_views, full_scan_agg);
         let bound_pred = BoundTilePlan::bind_for_seg(pred_plan, &col_idx_to_view, &views, seg, schema);
         if bound_pred.always_false {
             continue;
@@ -113483,8 +113481,8 @@ fn execute_multi_seg_flat_2col_low_card_arith(
             d1,
             nslots,
             s1_cnt,
-            q01,
-            q01_alp,
+            full_scan_agg,
+            full_scan_agg_alp,
             f64_col_views: kernel.f64_col_views,
             bindings: kernel.bindings,
             bound_pred,
@@ -113532,10 +113530,10 @@ fn execute_multi_seg_flat_2col_low_card_arith(
         let mut slot_buf1 = [0usize; 128];
         let mut f64_vals = [[0.0f64; 128]; 4];
         let mut f64_valid = [0u128; 4];
-        let mut q01_iq = [0i64; 128];
-        let mut q01_ie = [0i64; 128];
-        let mut q01_id = [0i64; 128];
-        let mut q01_it = [0i64; 128];
+        let mut full_scan_agg_iq = [0i64; 128];
+        let mut full_scan_agg_ie = [0i64; 128];
+        let mut full_scan_agg_id = [0i64; 128];
+        let mut full_scan_agg_it = [0i64; 128];
         let mut tile_i128 = [[0i128; 64]; 5];
         loop {
             let tidx = next_task_ref.fetch_add(1, AtomicOrdering::Relaxed);
@@ -113572,7 +113570,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                 false
             };
 
-            let q01 = sg.q01;
+            let full_scan_agg = sg.full_scan_agg;
             let nslots = sg.nslots;
             let s1_cnt = sg.s1_cnt;
             let mut tile_sums = [[0.0f64; 64]; 5];
@@ -113612,7 +113610,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                     slot_buf[li] = slot_buf[li] * s1_cnt + slot_buf1[li];
                 }
                 // Breakthrough 4: ALP Integerized Multi-Seg kernel (ZERO scvtf, ZERO fdiv!).
-                if let Some(aspec) = sg.q01_alp
+                if let Some(aspec) = sg.full_scan_agg_alp
                     && chunk_start.is_multiple_of(128)
                     && aspec.block_exception_free(views, chunk_start >> 7)
                 {
@@ -113628,10 +113626,10 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                         &views[aspec.v_disc],
                         &views[aspec.v_tax],
                     ) {
-                        let _ = pq.alp.unpack_block_ints(blk, &mut q01_iq);
-                        let _ = pe.alp.unpack_block_ints(blk, &mut q01_ie);
-                        let _ = pd.alp.unpack_block_ints(blk, &mut q01_id);
-                        let _ = pt.alp.unpack_block_ints(blk, &mut q01_it);
+                        let _ = pq.alp.unpack_block_ints(blk, &mut full_scan_agg_iq);
+                        let _ = pe.alp.unpack_block_ints(blk, &mut full_scan_agg_ie);
+                        let _ = pd.alp.unpack_block_ints(blk, &mut full_scan_agg_id);
+                        let _ = pt.alp.unpack_block_ints(blk, &mut full_scan_agg_it);
                         let unit_disc = aspec.unit_disc;
                         let unit_tax = aspec.unit_tax;
                         let mut c_qty = [0i64; 64];
@@ -113643,15 +113641,15 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                         if m0 == u64::MAX && m1 == u64::MAX && chunk_len == 128 {
                             for li in 0..128 {
                                 let s = slot_buf[li];
-                                let ep = q01_ie[li];
-                                let dc = q01_id[li];
+                                let ep = full_scan_agg_ie[li];
+                                let dc = full_scan_agg_id[li];
                                 let dp = ep * (unit_disc - dc);
                                 c_cnt[s] += 1;
-                                c_qty[s] += q01_iq[li];
+                                c_qty[s] += full_scan_agg_iq[li];
                                 c_ep[s] += ep;
                                 c_disc[s] += dc;
                                 c_dp[s] += dp;
-                                c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                             }
                         } else {
                             let mut b0 = m0;
@@ -113659,30 +113657,30 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                                 let li = b0.trailing_zeros() as usize;
                                 b0 &= b0 - 1;
                                 let s = slot_buf[li];
-                                let ep = q01_ie[li];
-                                let dc = q01_id[li];
+                                let ep = full_scan_agg_ie[li];
+                                let dc = full_scan_agg_id[li];
                                 let dp = ep * (unit_disc - dc);
                                 c_cnt[s] += 1;
-                                c_qty[s] += q01_iq[li];
+                                c_qty[s] += full_scan_agg_iq[li];
                                 c_ep[s] += ep;
                                 c_disc[s] += dc;
                                 c_dp[s] += dp;
-                                c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                             }
                             let mut b1 = m1;
                             while b1 != 0 {
                                 let li = 64 + b1.trailing_zeros() as usize;
                                 b1 &= b1 - 1;
                                 let s = slot_buf[li];
-                                let ep = q01_ie[li];
-                                let dc = q01_id[li];
+                                let ep = full_scan_agg_ie[li];
+                                let dc = full_scan_agg_id[li];
                                 let dp = ep * (unit_disc - dc);
                                 c_cnt[s] += 1;
-                                c_qty[s] += q01_iq[li];
+                                c_qty[s] += full_scan_agg_iq[li];
                                 c_ep[s] += ep;
                                 c_disc[s] += dc;
                                 c_dp[s] += dp;
-                                c_chg[s] += dp * (unit_tax + q01_it[li]);
+                                c_chg[s] += dp * (unit_tax + full_scan_agg_it[li]);
                             }
                         }
                         for s in 0..nslots {
@@ -113694,11 +113692,11 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                                 tile_i128[2][s] += c_disc[s] as i128;
                                 tile_i128[3][s] += c_dp[s] as i128;
                                 tile_i128[4][s] += c_chg[s] as i128;
-                                dst.valid_cnts[q01.a_qty][s] += n;
-                                dst.valid_cnts[q01.a_ep][s] += n;
-                                dst.valid_cnts[q01.a_disc][s] += n;
-                                dst.valid_cnts[q01.a_dp][s] += n;
-                                dst.valid_cnts[q01.a_chg][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_qty][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_ep][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_disc][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_dp][s] += n;
+                                dst.valid_cnts[full_scan_agg.a_chg][s] += n;
                             }
                         }
                         tile_used_i128 = true;
@@ -113722,10 +113720,10 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                     f64_valid[ci] = vm;
                     all_non_null &= vm == full_valid;
                 }
-                let v_qty = &f64_vals[q01.c_qty];
-                let v_ep = &f64_vals[q01.c_ep];
-                let v_disc = &f64_vals[q01.c_disc];
-                let v_tax = &f64_vals[q01.c_tax];
+                let v_qty = &f64_vals[full_scan_agg.c_qty];
+                let v_ep = &f64_vals[full_scan_agg.c_ep];
+                let v_disc = &f64_vals[full_scan_agg.c_disc];
+                let v_tax = &f64_vals[full_scan_agg.c_tax];
                 let mut c_qty = [0.0f64; 64];
                 let mut c_ep = [0.0f64; 64];
                 let mut c_disc = [0.0f64; 64];
@@ -113782,23 +113780,23 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                         let n = c_cnt[s];
                         if n != 0 {
                             dst.cnt[s] += n;
-                            tile_sums[q01.a_qty][s] += c_qty[s];
-                            tile_sums[q01.a_ep][s] += c_ep[s];
-                            tile_sums[q01.a_disc][s] += c_disc[s];
-                            tile_sums[q01.a_dp][s] += c_dp[s];
-                            tile_sums[q01.a_chg][s] += c_chg[s];
-                            dst.valid_cnts[q01.a_qty][s] += n;
-                            dst.valid_cnts[q01.a_ep][s] += n;
-                            dst.valid_cnts[q01.a_disc][s] += n;
-                            dst.valid_cnts[q01.a_dp][s] += n;
-                            dst.valid_cnts[q01.a_chg][s] += n;
+                            tile_sums[full_scan_agg.a_qty][s] += c_qty[s];
+                            tile_sums[full_scan_agg.a_ep][s] += c_ep[s];
+                            tile_sums[full_scan_agg.a_disc][s] += c_disc[s];
+                            tile_sums[full_scan_agg.a_dp][s] += c_dp[s];
+                            tile_sums[full_scan_agg.a_chg][s] += c_chg[s];
+                            dst.valid_cnts[full_scan_agg.a_qty][s] += n;
+                            dst.valid_cnts[full_scan_agg.a_ep][s] += n;
+                            dst.valid_cnts[full_scan_agg.a_disc][s] += n;
+                            dst.valid_cnts[full_scan_agg.a_dp][s] += n;
+                            dst.valid_cnts[full_scan_agg.a_chg][s] += n;
                         }
                     }
                 } else {
-                    let vm_qty = f64_valid[q01.c_qty];
-                    let vm_ep = f64_valid[q01.c_ep];
-                    let vm_disc = f64_valid[q01.c_disc];
-                    let vm_tax = f64_valid[q01.c_tax];
+                    let vm_qty = f64_valid[full_scan_agg.c_qty];
+                    let vm_ep = f64_valid[full_scan_agg.c_ep];
+                    let vm_disc = f64_valid[full_scan_agg.c_disc];
+                    let vm_tax = f64_valid[full_scan_agg.c_tax];
                     for half in 0..2 {
                         let mut bm = if half == 0 { m0 } else { m1 };
                         let base_li = half * 64;
@@ -113809,24 +113807,24 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                             let s = slot_buf[li];
                             dst.cnt[s] += 1;
                             if (vm_qty & bit) != 0 {
-                                tile_sums[q01.a_qty][s] += v_qty[li];
-                                dst.valid_cnts[q01.a_qty][s] += 1;
+                                tile_sums[full_scan_agg.a_qty][s] += v_qty[li];
+                                dst.valid_cnts[full_scan_agg.a_qty][s] += 1;
                             }
                             if (vm_ep & bit) != 0 {
-                                tile_sums[q01.a_ep][s] += v_ep[li];
-                                dst.valid_cnts[q01.a_ep][s] += 1;
+                                tile_sums[full_scan_agg.a_ep][s] += v_ep[li];
+                                dst.valid_cnts[full_scan_agg.a_ep][s] += 1;
                             }
                             if (vm_disc & bit) != 0 {
-                                tile_sums[q01.a_disc][s] += v_disc[li];
-                                dst.valid_cnts[q01.a_disc][s] += 1;
+                                tile_sums[full_scan_agg.a_disc][s] += v_disc[li];
+                                dst.valid_cnts[full_scan_agg.a_disc][s] += 1;
                             }
                             if ((vm_ep & vm_disc) & bit) != 0 {
                                 let dp = v_ep[li] * (1.0 - v_disc[li]);
-                                tile_sums[q01.a_dp][s] += dp;
-                                dst.valid_cnts[q01.a_dp][s] += 1;
+                                tile_sums[full_scan_agg.a_dp][s] += dp;
+                                dst.valid_cnts[full_scan_agg.a_dp][s] += 1;
                                 if (vm_tax & bit) != 0 {
-                                    tile_sums[q01.a_chg][s] += dp * (1.0 + v_tax[li]);
-                                    dst.valid_cnts[q01.a_chg][s] += 1;
+                                    tile_sums[full_scan_agg.a_chg][s] += dp * (1.0 + v_tax[li]);
+                                    dst.valid_cnts[full_scan_agg.a_chg][s] += 1;
                                 }
                             }
                         }
@@ -113835,7 +113833,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                 w = w_end;
             }
             if tile_used_i128
-                && let Some(aspec) = sg.q01_alp
+                && let Some(aspec) = sg.full_scan_agg_alp
             {
                 for s in 0..nslots {
                     if tile_i128[0][s] != 0
@@ -113844,15 +113842,15 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                         || tile_i128[3][s] != 0
                         || tile_i128[4][s] != 0
                     {
-                        tile_sums[q01.a_qty][s] +=
+                        tile_sums[full_scan_agg.a_qty][s] +=
                             scale_alp_net_exp(tile_i128[0][s], aspec.net_exp_qty);
-                        tile_sums[q01.a_ep][s] +=
+                        tile_sums[full_scan_agg.a_ep][s] +=
                             scale_alp_net_exp(tile_i128[1][s], aspec.net_exp_ep);
-                        tile_sums[q01.a_disc][s] +=
+                        tile_sums[full_scan_agg.a_disc][s] +=
                             scale_alp_net_exp(tile_i128[2][s], aspec.net_exp_disc);
-                        tile_sums[q01.a_dp][s] +=
+                        tile_sums[full_scan_agg.a_dp][s] +=
                             scale_alp_net_exp(tile_i128[3][s], aspec.net_exp_dp);
-                        tile_sums[q01.a_chg][s] +=
+                        tile_sums[full_scan_agg.a_chg][s] +=
                             scale_alp_net_exp(tile_i128[4][s], aspec.net_exp_chg);
                         tile_i128[0][s] = 0;
                         tile_i128[1][s] = 0;
@@ -113988,7 +113986,7 @@ fn dense_sum_run_path_enabled() -> bool {
     }
 }
 
-/// Flat 18-core dense-slot 1-Int `SUM(expr)` multi-segment fast path (`relational `supplier_revenue`
+/// Parallel dense-slot 1-Int `SUM(expr)` multi-segment fast path (`supplier_revenue`
 /// and any bounded-domain integer `GROUP BY` with `SUM(arithmetic_expr)`!).
 /// Eliminates all per-group `HashMap` / `Vec<CtCanonicalKey>` allocations & 32-shard merges!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -114423,8 +114421,7 @@ fn execute_multi_seg_1int_dense_sum_expr(
     Ok(Some((out, total_sk)))
 }
 
-/// Radix Engine 1 (Tier 1): 64/256/1024-Way Lock-Free Two-Pass Compact Inline-Slot Pair Radix
-/// .
+/// Radix Engine 1 (Tier 1): 64/256/1024-Way Lock-Free Two-Pass Compact Inline-Slot Pair Radix.
 /// - Pass 1: 16 workers unpack 128-row BP128 chunks and scatter 24-byte `CompactPairRow`s into
 ///   per-partition chunk lists (ZERO hash-table locking!).
 /// - Pass 2: 16 workers steal partitions `0..P`, probe ONE reused L2/L3-resident 40-byte-slot
@@ -121813,8 +121810,7 @@ fn execute_multi_seg_multi_int_str(
             let sidxs_ref = str_idxs.as_slice();
             let sels_ref = phase1_sels.as_deref();
 
-            // Check 128-row bulk unpack eligibility for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr)`
-            // covering columnar, and
+            // Check 128-row bulk unpack eligibility for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr)`.
             let fast_int_dict_spec: Option<(
                 (usize, Option<FastTsScale>),
                 Option<(usize, Option<FastTsScale>)>,

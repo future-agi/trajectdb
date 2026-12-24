@@ -6704,7 +6704,7 @@ impl TrajectEdgeDb {
 
     /// Append a CRC32C-framed micro-WAL record `[TDWF][seq:u64][op_tag:u8][len:u32][crc32c:u32][payload]`.
     /// Once the frame is written it belongs to recovery, so a failed automatic checkpoint
-    /// afterwards is reported through `wal_stats.last_error` and never returns Err.
+    /// afterwards is reported through `wal_stats().last_error` and never returns Err.
     pub fn append_wal_frame(&mut self, op_tag: u8, payload: &[u8]) -> Result<u64> {
         let seq = self.append_wal_frame_no_checkpoint(op_tag, payload)?;
         self.maybe_auto_checkpoint();

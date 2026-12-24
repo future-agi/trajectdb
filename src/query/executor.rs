@@ -72071,7 +72071,7 @@ fn eval_fst_plan_on_segment_partitioned_with_verified(
     }
     // Single-needle fast path: coalesce trigram dictionary + postings with exact-word dictionary +
     // postings into ONE `.tidx` pass (eliminates the second `.tidx` lookup on `SEARCH_TEXT` &
-    // `ANY_ATTR_CONTAINS` while keeping soundlyematical substring soundness!).
+    // `ANY_ATTR_CONTAINS` while keeping exact substring soundness).
     if fst_plan.clauses.len() == 1
         && fst_plan.clauses[0].len() == 1
         && fst_plan.clauses[0][0].len() == 1
@@ -85416,8 +85416,8 @@ fn try_stream_probe_ctseg_join_rows(
                         cursor[su] += 1;
                     }
                 }
-                // Parallel Parallel CSR distinct-count reduction with L1 stack fast-path (`len <= 8`
-                // covers relational 's ~6.5 suppliers/group with zero heap sort overhead!).
+                // Parallel CSR distinct-count reduction with L1 stack fast-path (`len <= 8`
+                // covers small-fanout groups with zero heap sort overhead).
                 let dedup_workers = crate::storage::custom_tables::ct_worker_count()
                     .min(seen_words.div_ceil(16))
                     .max(1);
@@ -104594,7 +104594,7 @@ fn try_vectorized_span_aggregation(
                 verified_owned = seg_pass0_verified_rows_for_streaming_pred(seg, st_p)?;
                 verified_owned.as_deref()
             };
-            // Fast zero-bitmask `SELECT count FROM spans WHERE SEARCH_TEXT/ANY_ATTR_CONTAINS`
+            // Fast zero-bitmask `SELECT count() FROM spans WHERE SEARCH_TEXT/ANY_ATTR_CONTAINS`
             // when every candidate row is already 100% Pass-0 verified!
             if mask_opt.is_none()
                 && group_specs.is_empty()
@@ -128455,8 +128455,7 @@ static EXACT_LINKED_TEXT_TEST_PAUSE_MS: std::sync::atomic::AtomicU64 =
 /// Optional pause (ms) injected at the start of the off-lock linked media / computer-action /
 /// voice text read used by exact `WHERE MATCHES`, the exact `ORDER BY BM25_SCORE` fallback,
 /// `search_fulltext` / `search_hybrid` and the column-less `BM25_SCORE` leg of the SQL vector
-/// top-k (`vector_topk::Snapshot::query`) (`0` in production; concurrency tests only,,
-/// ).
+/// top-k (`vector_topk::Snapshot::query`) (`0` in production; concurrency tests only).
 pub fn set_exact_linked_text_test_pause_ms(ms: u64) {
     EXACT_LINKED_TEXT_TEST_PAUSE_MS.store(ms, AtomicOrdering::Relaxed);
 }
