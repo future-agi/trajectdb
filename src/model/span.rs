@@ -1060,6 +1060,10 @@ const INLINE_MESSAGES: &[u8; 4] = b"MSG1";
 // Older readers ignore suffixes after the last MSG1 message. Append a sparse
 // parts table only when necessary, leaving every flat row byte-identical.
 const INLINE_PARTS: &[u8; 4] = b"PRT1";
+// Optional suffix storing short inline text payloads (`output_text`, `tool_args`, `tool_result`)
+// when kept inline instead of offloaded to Merkle-DAG packfiles. Omitted (0 bytes) whenever all
+// three fields are empty, preserving byte-for-byte identity for Merkle-offloaded rows.
+const INLINE_TEXT_FIELDS: &[u8; 4] = b"ITXT";
 // Optional trailing 4-byte provenance markers appended after `embedding` (and any `MSG1`/`PRT1`
 // suffix) for every live span written at apply level >= 2 (or standalone):
 // - `CAE1`: auto-priceable span with omitted incoming `0.0` filled by `auto_cost_estimation`
@@ -1269,7 +1273,54 @@ pub fn view_cost_provenance_needs_independence_check(
     }
 }
 
-fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
+impl CostProvenance {
+    #[inline]
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            CostProvenance::Legacy => 0,
+            CostProvenance::AutoEstimated => 1,
+            CostProvenance::ExplicitLevel2 => 2,
+            CostProvenance::OmittedLevel2 => 3,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => CostProvenance::AutoEstimated,
+            2 => CostProvenance::ExplicitLevel2,
+            3 => CostProvenance::OmittedLevel2,
+            _ => CostProvenance::Legacy,
+        }
+    }
+}
+
+/// Decide whether `input_messages` should be interned into Merkle-DAG (`true`) or kept inline
+/// on `Span` (`false`) under `inline_threshold_bytes` (`0` = always intern non-empty messages).
+/// Multi-turn histories (`len > 1`) and multimodal messages (`parts.is_some()`) always use Merkle-DAG.
+#[inline]
+pub(crate) fn should_intern_messages_to_merkle(
+    messages: &[ChatMessage],
+    inline_threshold_bytes: usize,
+) -> bool {
+    if messages.is_empty() {
+        return false;
+    }
+    if inline_threshold_bytes == 0 || messages.len() > 1 {
+        return true;
+    }
+    let m = &messages[0];
+    m.parts.is_some() || !m.tool_calls.is_empty() || m.content.len() >= inline_threshold_bytes
+}
+
+/// Decide whether a text payload field (`output_text`, `tool_args`, `tool_result`) should be
+/// interned into Merkle-DAG (`true`) or kept inline (`false`) under `inline_threshold_bytes`.
+#[inline]
+pub(crate) fn should_intern_text_to_merkle(text: &str, inline_threshold_bytes: usize) -> bool {
+    !text.is_empty() && (inline_threshold_bytes == 0 || text.len() >= inline_threshold_bytes)
+}
+
+pub(crate) fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
     out.extend_from_slice(INLINE_MESSAGES);
     varint::encode_u64(messages.len() as u64, out);
     for msg in messages {
@@ -1302,7 +1353,7 @@ fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
     }
 }
 
-fn read_inline_messages(data: &[u8], out_pos: &mut usize) -> Result<Vec<ChatMessage>> {
+pub(crate) fn read_inline_messages(data: &[u8], out_pos: &mut usize) -> Result<Vec<ChatMessage>> {
     let mut pos = *out_pos + INLINE_MESSAGES.len();
     let count = varint::decode_u64(data, &mut pos)?;
     // At least two string lengths, a flags byte and a tool count per message.
@@ -1999,10 +2050,15 @@ impl Span {
     /// Encode compact binary representation for WAL & segment payloads (excludes raw interned bodies
     /// when already stored in Merkle-DAG / ChunkStore, keeping WAL & segments compact).
     pub fn encode_bin(&self) -> Vec<u8> {
+        let extra_text = self
+            .output_text
+            .len()
+            .saturating_add(self.tool_args.len())
+            .saturating_add(self.tool_result.len());
         let capacity = if self.input_messages.is_empty() {
-            256
+            256 + extra_text
         } else {
-            256 + self.input_messages_bytes()
+            256 + self.input_messages_bytes() + extra_text
         };
         let mut out = Vec::with_capacity(capacity);
         out.extend_from_slice(&self.trace_id.0);
@@ -2076,10 +2132,26 @@ impl Span {
             }
             None => varint::encode_u64(0, &mut out),
         }
-        // Local writers clear interned messages before encoding. Stateless ingest and
-        // compaction both carry the actual (already redacted) messages to this point.
+        // Local writers clear interned messages before encoding. Stateless ingest, compact
+        // inline short-span mode, and compaction carry inline payloads to this point.
         if !self.input_messages.is_empty() {
             write_inline_messages(&self.input_messages, &mut out);
+        }
+        let text_flags = u8::from(!self.output_text.is_empty())
+            | (u8::from(!self.tool_args.is_empty()) << 1)
+            | (u8::from(!self.tool_result.is_empty()) << 2);
+        if text_flags != 0 {
+            out.extend_from_slice(INLINE_TEXT_FIELDS);
+            out.push(text_flags);
+            if (text_flags & 1) != 0 {
+                write_str(&self.output_text, &mut out);
+            }
+            if (text_flags & 2) != 0 {
+                write_str(&self.tool_args, &mut out);
+            }
+            if (text_flags & 4) != 0 {
+                write_str(&self.tool_result, &mut out);
+            }
         }
         match self.cost_provenance {
             CostProvenance::Legacy => {}
@@ -2238,6 +2310,31 @@ impl Span {
         } else {
             Vec::new()
         };
+        let (output_text, tool_args, tool_result) = if data[pos..].starts_with(INLINE_TEXT_FIELDS) {
+            pos += INLINE_TEXT_FIELDS.len();
+            let flags = read_u8(data, &mut pos)?;
+            if flags > 7 {
+                return Err(DbError::Codec("invalid inline text flags".into()));
+            }
+            let out_t = if (flags & 1) != 0 {
+                read_str(data, &mut pos)?
+            } else {
+                String::new()
+            };
+            let args_t = if (flags & 2) != 0 {
+                read_str(data, &mut pos)?
+            } else {
+                String::new()
+            };
+            let res_t = if (flags & 4) != 0 {
+                read_str(data, &mut pos)?
+            } else {
+                String::new()
+            };
+            (out_t, args_t, res_t)
+        } else {
+            (String::new(), String::new(), String::new())
+        };
         let cost_provenance = if data[pos..].starts_with(COST_AUTO_MARKER) {
             CostProvenance::AutoEstimated
         } else if data[pos..].starts_with(COST_EXPLICIT_L2_MARKER) {
@@ -2288,9 +2385,9 @@ impl Span {
             tool_args_ref,
             tool_result_ref,
             input_messages,
-            output_text: String::new(),
-            tool_args: String::new(),
-            tool_result: String::new(),
+            output_text,
+            tool_args,
+            tool_result,
             experiment_id,
             dataset_item_id,
             forked_from_trace,

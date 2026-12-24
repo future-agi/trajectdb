@@ -923,6 +923,29 @@ pub fn prepare_spans_merkle_parallel(
     attr_cdc_str_prefix: &str,
     attr_cdc_json_prefix: &str,
 ) -> Result<PreparedMerkleBatch> {
+    prepare_spans_merkle_parallel_with_threshold(
+        spans,
+        read_handle,
+        zstd_level,
+        key_ring,
+        attr_intern_min_bytes,
+        attr_cdc_str_prefix,
+        attr_cdc_json_prefix,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_spans_merkle_parallel_with_threshold(
+    spans: &mut [crate::model::span::Span],
+    read_handle: &MerkleReadHandle,
+    zstd_level: i32,
+    key_ring: Option<&KeyRing>,
+    attr_intern_min_bytes: usize,
+    attr_cdc_str_prefix: &str,
+    attr_cdc_json_prefix: &str,
+    inline_payload_threshold_bytes: usize,
+) -> Result<PreparedMerkleBatch> {
     use crate::codec::json::JsonValue;
 
     struct WorkerOut {
@@ -955,7 +978,10 @@ pub fn prepare_spans_merkle_parallel(
         let mut local_seen_nodes: HashSet<Hash256> = HashSet::new();
 
         for sp in slice.iter_mut() {
-            if !sp.input_messages.is_empty() {
+            if crate::model::span::should_intern_messages_to_merkle(
+                &sp.input_messages,
+                inline_payload_threshold_bytes,
+            ) {
                 let mut parent: Option<Hash256> = None;
                 for (idx, msg) in sp.input_messages.iter().enumerate() {
                     let (node, bytes) = DagNode::for_message(msg, parent, (idx + 1) as u32);
@@ -986,6 +1012,8 @@ pub fn prepare_spans_merkle_parallel(
                 }
                 sp.context_dag_head = parent;
                 sp.context_depth = sp.input_messages.len() as u32;
+            } else if !sp.input_messages.is_empty() {
+                sp.context_depth = sp.input_messages.len() as u32;
             }
 
             let mut intern_field = |text: &mut String| -> Result<Option<Hash256>> {
@@ -1011,13 +1039,22 @@ pub fn prepare_spans_merkle_parallel(
                 Ok(Some(hash))
             };
 
-            if !sp.output_text.is_empty() {
+            if crate::model::span::should_intern_text_to_merkle(
+                &sp.output_text,
+                inline_payload_threshold_bytes,
+            ) {
                 sp.output_blob_ref = intern_field(&mut sp.output_text)?;
             }
-            if !sp.tool_args.is_empty() {
+            if crate::model::span::should_intern_text_to_merkle(
+                &sp.tool_args,
+                inline_payload_threshold_bytes,
+            ) {
                 sp.tool_args_ref = intern_field(&mut sp.tool_args)?;
             }
-            if !sp.tool_result.is_empty() {
+            if crate::model::span::should_intern_text_to_merkle(
+                &sp.tool_result,
+                inline_payload_threshold_bytes,
+            ) {
                 sp.tool_result_ref = intern_field(&mut sp.tool_result)?;
             }
 
@@ -1107,10 +1144,18 @@ pub fn prepare_spans_merkle_parallel(
                 *av = JsonValue::String(format!("{prefix}{}", blob_hash.to_hex()));
             }
 
-            sp.input_messages.clear();
-            sp.output_text.clear();
-            sp.tool_args.clear();
-            sp.tool_result.clear();
+            if sp.context_dag_head.is_some() {
+                sp.input_messages.clear();
+            }
+            if sp.output_blob_ref.is_some() {
+                sp.output_text.clear();
+            }
+            if sp.tool_args_ref.is_some() {
+                sp.tool_args.clear();
+            }
+            if sp.tool_result_ref.is_some() {
+                sp.tool_result.clear();
+            }
             out.encoded_bins.push(sp.encode_bin());
         }
         Ok(out)

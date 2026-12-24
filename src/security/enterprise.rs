@@ -11053,6 +11053,52 @@ impl AuditLogger {
         Ok(report.valid && found)
     }
 
+    /// Stream all committed audit events in ascending sequence order up to the current
+    /// committed offset, optionally filtered by an action prefix (case-insensitive).
+    pub fn read_all_events(&self, action_filter: Option<&str>) -> Result<Vec<AuditEvent>> {
+        let (path, end, next_seq) = {
+            let g = self
+                .shared
+                .inner
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let next_seq = g.checkpoint_problem.is_none().then_some(g.next_seq);
+            (g.path.clone(), g.committed_bytes, next_seq)
+        };
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        let ledger = File::open(path)?;
+        let filter = action_filter.map(str::trim).filter(|s| !s.is_empty());
+        let mut reader = std::io::BufReader::new(ledger.take(end));
+        let mut line = String::new();
+        let mut events = Vec::new();
+        loop {
+            line.clear();
+            let n = std::io::BufRead::read_line(&mut reader, &mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(value) = json::parse(trimmed)
+                && let Ok(event) = AuditEvent::from_json(&value)
+                && next_seq.is_none_or(|seq| event.seq < seq)
+                && filter.is_none_or(|prefix| {
+                    event
+                        .action
+                        .get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                })
+            {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
     /// Return the last matching events in ascending sequence order. Only
     /// the snapshot is taken under the append lock. A sparse action filter
     /// can scan the entire ledger, retaining one block, a line and the page.

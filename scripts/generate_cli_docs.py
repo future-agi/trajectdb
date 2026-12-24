@@ -63,6 +63,8 @@ DEFAULTS = {
     "clickhouse-tcp-port": "0 (off)", "kms-cache-ttl-secs": "300 s",
     "block-cache-mb": "64 MiB", "block-cache-bytes": "67,108,864 bytes",
     "max-query-ms": "30,000 ms", "max-query-memory-mb": "256 MiB",
+    "max-vector-memory-mb": "Unset (unbounded)", "ivf-cache-mb": "64 MiB",
+    "merkle-inline-threshold-bytes": "0 bytes (always offload non-empty payloads to Merkle-DAG; 512 bytes in bulk-convert)",
     "wal-fsync-every": "1 (sync each append or group)", "scrub-interval-secs": "3,600 s",
     "manifest-poll-ms": "500 ms", "nvme-cache-mb": "4,096 MiB if enabled",
     "nvme-cache-max-mb": "Alias of --nvme-cache-mb", "object-store-prefix": "trajectdb",

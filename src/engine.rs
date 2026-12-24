@@ -278,6 +278,18 @@ pub struct DbConfig {
     pub max_query_ms: Option<u64>,
     /// Per-query memory budget in bytes (default 256 MiB); queries exceeding this cap abort cleanly!
     pub max_query_memory_bytes: usize,
+    /// Optional resident RAM budget in bytes for in-memory HNSW vector indexes (`None` = unlimited).
+    /// When exceeded, full-precision `exact_vectors` are evicted first (~75–80% RAM reduction while
+    /// keeping SQ8+RaBitQ search intact), and further growth is capped to prevent OOM.
+    pub max_vector_memory_bytes: Option<usize>,
+    /// Optional bounded in-RAM block cache budget in bytes for attached `.tivf` IVF vector indexes
+    /// (`None` = default 64 MiB).
+    pub ivf_cache_bytes: Option<usize>,
+    /// Minimum payload length in bytes before offloading single-message `input_messages` (without
+    /// multimodal parts/tool_calls) and text payloads (`output_text`, `tool_args`, `tool_result`)
+    /// into Merkle-DAG packfiles (`0` = always offload non-empty payloads; e.g. `512` keeps short
+    /// single-turn agent spans inline inside columnar `.tseg` row groups with zero DAG/pack overhead).
+    pub merkle_inline_payload_threshold_bytes: usize,
     /// Optional spill-to-disk threshold in bytes for external `GROUP BY` / `ORDER BY` under `<data_dir>/.spill/`.
     /// When `Some(bytes)`, large sorts and aggregations spill compressed runs to NVMe instead of failing OOM!
     pub query_spill_threshold_bytes: Option<usize>,
@@ -430,6 +442,9 @@ impl DbConfig {
             cli_bare_admin_keys: Vec::new(),
             max_query_ms: Some(30_000),
             max_query_memory_bytes: 256 * 1024 * 1024,
+            max_vector_memory_bytes: None,
+            ivf_cache_bytes: None,
+            merkle_inline_payload_threshold_bytes: 0,
             query_spill_threshold_bytes: None,
             encryption_key: None,
             key_ring: None,
@@ -489,6 +504,13 @@ impl DbConfig {
         self.iceberg_refresh_table = table_name.into();
         self.iceberg_refresh_query = query.into();
         self.iceberg_refresh_object_store = use_object_store;
+        self
+    }
+
+    /// Configure the minimum byte threshold before short payloads are offloaded into Merkle-DAG
+    /// packfiles (`0` = always offload; e.g. `512` keeps short payloads inline inside `.tseg`).
+    pub fn with_merkle_inline_payload_threshold(mut self, bytes: usize) -> Self {
+        self.merkle_inline_payload_threshold_bytes = bytes;
         self
     }
 
@@ -941,6 +963,10 @@ pub(crate) struct SecondaryIndexes {
     /// `true` after an in-memory O(k) erasure (`PURGE TRACE`, `DELETE USER`, `DELETE FROM spans`)
     /// until secondary indexes are persisted or stale on-disk index files are invalidated.
     pub has_unpersisted_erasure: bool,
+    /// Optional resident RAM budget in bytes propagated to `vector` and all `vector_partitions`.
+    pub max_vector_memory_bytes: Option<usize>,
+    /// Default RaBitQ quantization bit-width used by REST/SQL IVF builds when not overridden.
+    pub ivf_default_rabitq_bits: crate::storage::ivf_vector::IvfQuantBits,
 }
 
 /// Cap on distinct explicit non-primary embedding dimensions kept in per-dimension HNSW partitions.
@@ -1050,12 +1076,14 @@ impl SecondaryIndexes {
             || self.vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
         {
             let profile = self.compression_profile;
+            let mem_budget = self.max_vector_memory_bytes;
             let part = self
                 .vector_partitions
                 .entry(emb.len())
                 .or_insert_with(|| {
                     let mut h = HnswIndex::new(emb.len(), DistanceMetric::Cosine);
                     h.set_compression_profile(profile);
+                    h.set_memory_budget_bytes(mem_budget);
                     h
                 });
             part.insert(trace_id, span_id, emb);
@@ -1142,24 +1170,84 @@ struct IndexWorkItem {
     ft_truncated: bool,
 }
 
-enum IndexMsg {
-    Batch(Vec<IndexWorkItem>),
-    Remove(Vec<(TraceId, SpanId)>),
+enum QueuedIndexMsg {
+    Batch {
+        seq: u64,
+        vec_bytes: usize,
+        has_non_explicit: bool,
+        items: Vec<IndexWorkItem>,
+    },
+    Remove {
+        seq: u64,
+        ids: Vec<(TraceId, SpanId)>,
+    },
     Sync(std::sync::mpsc::SyncSender<()>),
     Shutdown,
 }
 
+/// Soft high-water mark (128 MiB) on queued explicit embeddings before ONLY embedding-writing
+/// callers apply off-lock pacing (never blocking while holding `DbInner::write()`, and never
+/// stalling non-vector writers or readers).
+const SOFT_VECTOR_BACKPRESSURE_BYTES: usize = 128 * 1024 * 1024;
+const SOFT_VECTOR_BACKPRESSURE_LOW_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum items applied per brief `indexes.write()` slice in the background indexer so
+/// concurrent readers and vector queries never observe multi-batch write-lock stalls.
+const INDEXER_WRITE_LOCK_CHUNK: usize = 64;
+
+#[derive(Clone)]
+struct PendingTailEntry {
+    seq: u64,
+    vector: Option<Vec<f32>>,
+    tenant_tags: ivf_delta::DeltaTenantHashes,
+}
+
+#[derive(Default)]
+struct PendingVectorTail {
+    next_seq: u64,
+    entries: HashMap<(TraceId, SpanId), PendingTailEntry>,
+}
+
+struct PendingTailSnapshot {
+    excluded: HashSet<(TraceId, SpanId)>,
+    live: Vec<(TraceId, SpanId, Vec<f32>)>,
+}
+
+struct IndexQueueState {
+    queue: std::collections::VecDeque<QueuedIndexMsg>,
+    pending_vector_bytes: usize,
+    pending_batches: usize,
+    pending_non_explicit_batches: usize,
+    closed: bool,
+    #[cfg(test)]
+    hold_until_sync: bool,
+    #[cfg(test)]
+    discard_batches: bool,
+}
+
 pub(crate) struct AsyncIndexer {
-    tx: Mutex<Option<std::sync::mpsc::SyncSender<IndexMsg>>>,
+    queue_state: Arc<(Mutex<IndexQueueState>, std::sync::Condvar)>,
+    backpressure_cv: Arc<std::sync::Condvar>,
+    pending_tail: Arc<RwLock<PendingVectorTail>>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     fulltext_full: Arc<AtomicBool>,
     vector_full: Arc<AtomicBool>,
+    pending_tail_scans_total: Arc<AtomicU64>,
+}
+
+struct PreparedChunkItem {
+    item: IndexWorkItem,
+    prepared_explicit: Option<crate::storage::vector::PreparedHnswNode>,
+    prepared_sketch: Option<crate::storage::vector::PreparedHnswNode>,
 }
 
 impl AsyncIndexer {
     fn spawn(indexes: Arc<RwLock<SecondaryIndexes>>, disable_inmem: bool) -> Self {
-        let (init_ft_full, init_vec_full) = if disable_inmem {
-            (true, true)
+        let (init_ft_full, init_vec_full, primary_dim, primary_metric) = if disable_inmem {
+            let (dim, metric) = indexes
+                .read()
+                .map(|g| (g.vector.dim(), g.vector.metric()))
+                .unwrap_or((crate::storage::vector::DEFAULT_SKETCH_DIM, DistanceMetric::Cosine));
+            (true, true, dim, metric)
         } else {
             indexes
                 .read()
@@ -1167,53 +1255,160 @@ impl AsyncIndexer {
                     (
                         g.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
                         g.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                        g.vector.dim(),
+                        g.vector.metric(),
                     )
                 })
-                .unwrap_or((false, false))
+                .unwrap_or((
+                    false,
+                    false,
+                    crate::storage::vector::DEFAULT_SKETCH_DIM,
+                    DistanceMetric::Cosine,
+                ))
         };
         let fulltext_full = Arc::new(AtomicBool::new(init_ft_full));
         let vector_full = Arc::new(AtomicBool::new(init_vec_full));
         let ft_flag = fulltext_full.clone();
         let vec_flag = vector_full.clone();
-        // Bounded backpressure channel (16 batches) prevents unbounded RAM buildup if writers
-        // outrun the background indexer before `MAX_INMEM_FULLTEXT_DOCS` is reached!
-        let (tx, rx) = std::sync::mpsc::sync_channel::<IndexMsg>(16);
+        let queue_state = Arc::new((
+            Mutex::new(IndexQueueState {
+                queue: std::collections::VecDeque::new(),
+                pending_vector_bytes: 0,
+                pending_batches: 0,
+                pending_non_explicit_batches: 0,
+                closed: false,
+                #[cfg(test)]
+                hold_until_sync: false,
+                #[cfg(test)]
+                discard_batches: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let backpressure_cv = Arc::new(std::sync::Condvar::new());
+        let pending_tail = Arc::new(RwLock::new(PendingVectorTail::default()));
+        let pending_tail_scans_total = Arc::new(AtomicU64::new(0));
+
+        let qs_worker = queue_state.clone();
+        let bp_worker = backpressure_cv.clone();
+        let tail_worker = pending_tail.clone();
+
         let handle = std::thread::Builder::new()
             .name("trajectdb-indexer".into())
             .spawn(move || {
-                while let Ok(msg) = rx.recv() {
+                let mut cur_primary_dim = primary_dim;
+                let mut cur_primary_metric = primary_metric;
+                loop {
+                    let msg = {
+                        let (lock, cv) = &*qs_worker;
+                        let mut st = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        loop {
+                            #[cfg(test)]
+                            if st.hold_until_sync {
+                                let has_barrier = st.queue.iter().any(|m| {
+                                    matches!(
+                                        m,
+                                        QueuedIndexMsg::Sync(_) | QueuedIndexMsg::Shutdown
+                                    )
+                                });
+                                if !has_barrier {
+                                    st = match cv.wait(st) {
+                                        Ok(g) => g,
+                                        Err(_) => return,
+                                    };
+                                    continue;
+                                }
+                                st.hold_until_sync = false;
+                            }
+                            if let Some(m) = st.queue.pop_front() {
+                                break m;
+                            }
+                            if st.closed {
+                                return;
+                            }
+                            st = match cv.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+
                     match msg {
-                        IndexMsg::Batch(mut items) => {
-                            // Drain up to 3 additional contiguous queued batches to amortize lock
-                            // acquisition while still updating `ft_flag`/`vec_flag` promptly!
-                            let mut sync_waiters = Vec::new();
-                            let mut deferred_remove: Option<Vec<(TraceId, SpanId)>> = None;
-                            let mut should_stop = false;
-                            let mut drained = 0usize;
-                            while drained < 3
-                                && let Ok(next) = rx.try_recv()
+                        QueuedIndexMsg::Batch {
+                            seq,
+                            vec_bytes,
+                            has_non_explicit,
+                            items,
+                        } => {
+                            #[cfg(test)]
                             {
-                                match next {
-                                    IndexMsg::Batch(more) => {
-                                        items.extend(more);
-                                        drained += 1;
+                                let discard = qs_worker
+                                    .0
+                                    .lock()
+                                    .map(|st| st.discard_batches)
+                                    .unwrap_or(false);
+                                if discard {
+                                    if let Ok(mut st) = qs_worker.0.lock() {
+                                        st.pending_vector_bytes =
+                                            st.pending_vector_bytes.saturating_sub(vec_bytes);
+                                        st.pending_batches = st.pending_batches.saturating_sub(1);
+                                        if has_non_explicit {
+                                            st.pending_non_explicit_batches =
+                                                st.pending_non_explicit_batches.saturating_sub(1);
+                                        }
+                                        bp_worker.notify_all();
                                     }
-                                    IndexMsg::Remove(ids) => {
-                                        deferred_remove = Some(ids);
-                                        break;
-                                    }
-                                    IndexMsg::Sync(w) => sync_waiters.push(w),
-                                    IndexMsg::Shutdown => {
-                                        should_stop = true;
-                                        break;
-                                    }
+                                    continue;
                                 }
                             }
-                            if let Ok(mut idx) = indexes.write() {
-                                apply_index_work_items(&mut idx, items);
-                                if let Some(ids) = deferred_remove {
-                                    apply_remove_index_ids(&mut idx, &ids);
+
+                            if let Ok(idx_r) = indexes.read() {
+                                cur_primary_dim = idx_r.vector.dim();
+                                cur_primary_metric = idx_r.vector.metric();
+                            }
+
+                            // Process in bounded slices so `indexes.write()` is held for only
+                            // microseconds per slice while parallel encoding & read-lock neighbor
+                            // discovery utilize all available CPU cores without stalling readers!
+                            let mut iter = items.into_iter();
+                            loop {
+                                let chunk: Vec<IndexWorkItem> =
+                                    iter.by_ref().take(INDEXER_WRITE_LOCK_CHUNK).collect();
+                                if chunk.is_empty() {
+                                    break;
                                 }
+                                apply_index_work_chunk_parallel(
+                                    &indexes,
+                                    chunk,
+                                    cur_primary_dim,
+                                    cur_primary_metric,
+                                    disable_inmem,
+                                    &ft_flag,
+                                    &vec_flag,
+                                );
+                            }
+
+                            if let Ok(mut t) = tail_worker.write() {
+                                t.entries.retain(|_, e| e.seq > seq);
+                            }
+                            if let Ok(mut st) = qs_worker.0.lock() {
+                                st.pending_vector_bytes =
+                                    st.pending_vector_bytes.saturating_sub(vec_bytes);
+                                st.pending_batches = st.pending_batches.saturating_sub(1);
+                                if has_non_explicit {
+                                    st.pending_non_explicit_batches =
+                                        st.pending_non_explicit_batches.saturating_sub(1);
+                                }
+                                if st.pending_vector_bytes <= SOFT_VECTOR_BACKPRESSURE_LOW_BYTES {
+                                    bp_worker.notify_all();
+                                }
+                            }
+                        }
+                        QueuedIndexMsg::Remove { seq, ids } => {
+                            if let Ok(mut idx) = indexes.write() {
+                                apply_remove_index_ids(&mut idx, &ids);
                                 if !disable_inmem {
                                     ft_flag.store(
                                         idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
@@ -1225,72 +1420,230 @@ impl AsyncIndexer {
                                     );
                                 }
                             }
-                            for w in sync_waiters {
-                                let _ = w.send(());
+                            if let Ok(mut t) = tail_worker.write() {
+                                t.entries.retain(|_, e| e.seq > seq);
                             }
-                            if should_stop {
-                                break;
-                            }
-                        }
-                        IndexMsg::Remove(ids) => {
-                            if let Ok(mut idx) = indexes.write() {
-                                apply_remove_index_ids(&mut idx, &ids);
-                                ft_flag.store(
-                                    idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
-                                    Ordering::Relaxed,
-                                );
-                                vec_flag.store(
-                                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-                                    Ordering::Relaxed,
-                                );
+                            if let Ok(mut st) = qs_worker.0.lock() {
+                                st.pending_batches = st.pending_batches.saturating_sub(1);
                             }
                         }
-                        IndexMsg::Sync(w) => {
+                        QueuedIndexMsg::Sync(w) => {
                             let _ = w.send(());
                         }
-                        IndexMsg::Shutdown => break,
+                        QueuedIndexMsg::Shutdown => break,
                     }
                 }
             })
             .expect("spawn trajectdb background indexer thread");
         Self {
-            tx: Mutex::new(Some(tx)),
+            queue_state,
+            backpressure_cv,
+            pending_tail,
             handle: Mutex::new(Some(handle)),
             fulltext_full,
             vector_full,
+            pending_tail_scans_total,
         }
     }
 
-    fn enqueue(&self, items: Vec<IndexWorkItem>) {
+    /// Non-blocking hand-off of secondary index work items. NEVER blocks the caller or stalls
+    /// `DbInner::write()`. Returns `true` if the batch contained explicit embeddings.
+    fn enqueue(&self, items: Vec<IndexWorkItem>) -> bool {
         if items.is_empty() {
-            return;
+            return false;
         }
-        if let Ok(g) = self.tx.lock()
-            && let Some(ref tx) = *g
+        let mut vec_bytes = 0usize;
+        let mut has_non_explicit = false;
+        for item in &items {
+            if let Some(ref emb) = item.embedding {
+                vec_bytes = vec_bytes.saturating_add(emb.len().saturating_mul(4));
+            } else {
+                has_non_explicit = true;
+            }
+        }
+        let seq = if let Ok(mut tail) = self.pending_tail.write() {
+            tail.next_seq = tail.next_seq.saturating_add(1);
+            let s = tail.next_seq;
+            for item in &items {
+                if let Some(ref emb) = item.embedding {
+                    tail.entries.insert(
+                        (item.trace_id, item.span_id),
+                        PendingTailEntry {
+                            seq: s,
+                            vector: Some(emb.clone()),
+                            tenant_tags: item.ivf_tenant_tags,
+                        },
+                    );
+                } else if !item.append_mode {
+                    tail.entries.insert(
+                        (item.trace_id, item.span_id),
+                        PendingTailEntry {
+                            seq: s,
+                            vector: None,
+                            tenant_tags: item.ivf_tenant_tags,
+                        },
+                    );
+                }
+            }
+            s
+        } else {
+            0
+        };
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock()
+            && !st.closed
         {
-            let _ = tx.send(IndexMsg::Batch(items));
+            st.pending_vector_bytes = st.pending_vector_bytes.saturating_add(vec_bytes);
+            st.pending_batches = st.pending_batches.saturating_add(1);
+            if has_non_explicit {
+                st.pending_non_explicit_batches = st.pending_non_explicit_batches.saturating_add(1);
+            }
+            st.queue.push_back(QueuedIndexMsg::Batch {
+                seq,
+                vec_bytes,
+                has_non_explicit,
+                items,
+            });
+            cv.notify_one();
         }
+        vec_bytes > 0
     }
 
+    /// Non-blocking enqueue of index removals, immediately recording tombstones in the pending
+    /// tail so non-stalling vector searches never return freshly deleted spans.
     fn enqueue_remove(&self, ids: Vec<(TraceId, SpanId)>) {
         if ids.is_empty() {
             return;
         }
-        if let Ok(g) = self.tx.lock()
-            && let Some(ref tx) = *g
+        let seq = if let Ok(mut tail) = self.pending_tail.write() {
+            tail.next_seq = tail.next_seq.saturating_add(1);
+            let s = tail.next_seq;
+            for &(tid, sid) in &ids {
+                tail.entries.insert(
+                    (tid, sid),
+                    PendingTailEntry {
+                        seq: s,
+                        vector: None,
+                        tenant_tags: ivf_delta::DeltaTenantHashes::default(),
+                    },
+                );
+            }
+            s
+        } else {
+            0
+        };
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock()
+            && !st.closed
         {
-            let _ = tx.send(IndexMsg::Remove(ids));
+            st.pending_batches = st.pending_batches.saturating_add(1);
+            st.queue.push_back(QueuedIndexMsg::Remove { seq, ids });
+            cv.notify_one();
+        }
+    }
+
+    /// Off-lock soft pacing called ONLY by embedding-writing threads AFTER releasing every DB lock
+    /// when queued explicit embeddings exceed `SOFT_VECTOR_BACKPRESSURE_BYTES`.
+    fn pace_embedding_writer_if_needed(&self) {
+        let (lock, _) = &*self.queue_state;
+        let Ok(mut st) = lock.lock() else {
+            return;
+        };
+        if st.pending_vector_bytes <= SOFT_VECTOR_BACKPRESSURE_BYTES {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while !st.closed && st.pending_vector_bytes > SOFT_VECTOR_BACKPRESSURE_LOW_BYTES {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match self
+                .backpressure_cv
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+            {
+                Ok((g, _)) => st = g,
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Snapshot pending explicit vectors and tombstones for non-stalling vector search.
+    fn snapshot_pending_tail(
+        &self,
+        query_dim: usize,
+        tenant_id: Option<&str>,
+    ) -> Option<PendingTailSnapshot> {
+        let tail = self.pending_tail.read().ok()?;
+        if tail.entries.is_empty() {
+            return None;
+        }
+        let want_hash = tenant_id.and_then(|t| {
+            let trimmed = t.trim();
+            (!trimmed.is_empty()).then(|| crate::storage::ivf_vector::tenant_hash_u64(trimmed))
+        });
+        let mut excluded = HashSet::with_capacity(tail.entries.len());
+        let mut live = Vec::new();
+        for (&id, entry) in &tail.entries {
+            excluded.insert(id);
+            if let Some(ref vec) = entry.vector
+                && vec.len() == query_dim
+            {
+                if let Some(h) = want_hash
+                    && !entry.tenant_tags.contains_hash(h)
+                {
+                    continue;
+                }
+                live.push((id.0, id.1, vec.clone()));
+            }
+        }
+        self.pending_tail_scans_total
+            .fetch_add(1, Ordering::Relaxed);
+        Some(PendingTailSnapshot { excluded, live })
+    }
+
+    /// Wait for pending sketch-only items ONLY when no large explicit-embedding backlog is active.
+    fn should_sync_before_vector_search(&self, query_dim: usize, primary_dim: usize) -> bool {
+        if query_dim != primary_dim {
+            return false;
+        }
+        let (lock, _) = &*self.queue_state;
+        lock.lock()
+            .map(|st| st.pending_non_explicit_batches > 0 && st.pending_vector_bytes == 0)
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn set_hold_until_sync_for_test(&self, hold: bool) {
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            st.hold_until_sync = hold;
+            cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_discard_batches_for_test(&self, discard: bool) {
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            st.discard_batches = discard;
+            cv.notify_all();
         }
     }
 
     pub(crate) fn sync_barrier(&self) {
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let sent = if let Ok(g) = self.tx.lock()
-            && let Some(ref tx) = *g
-        {
-            tx.send(IndexMsg::Sync(done_tx)).is_ok()
-        } else {
-            false
+        let sent = {
+            let (lock, cv) = &*self.queue_state;
+            if let Ok(mut st) = lock.lock()
+                && !st.closed
+            {
+                st.queue.push_back(QueuedIndexMsg::Sync(done_tx));
+                cv.notify_one();
+                true
+            } else {
+                false
+            }
         };
         if sent {
             let _ = done_rx.recv();
@@ -1300,10 +1653,15 @@ impl AsyncIndexer {
 
 impl Drop for AsyncIndexer {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.tx.lock()
-            && let Some(tx) = g.take() {
-                let _ = tx.send(IndexMsg::Shutdown);
+        {
+            let (lock, cv) = &*self.queue_state;
+            if let Ok(mut st) = lock.lock() {
+                st.closed = true;
+                st.queue.push_back(QueuedIndexMsg::Shutdown);
+                cv.notify_all();
             }
+            self.backpressure_cv.notify_all();
+        }
         if let Ok(mut h) = self.handle.lock()
             && let Some(jh) = h.take()
         {
@@ -1846,6 +2204,307 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
         idx.dirty = true;
     }
     removed
+}
+
+fn prepare_chunk_items_offlock(
+    items: Vec<IndexWorkItem>,
+    primary_dim: usize,
+    primary_metric: DistanceMetric,
+) -> Vec<PreparedChunkItem> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8)
+        .min(items.len());
+    let prep_one = |item: IndexWorkItem| -> PreparedChunkItem {
+        let prepared_explicit = item.embedding.as_ref().and_then(|emb| {
+            if emb.is_empty() || emb.len() > MAX_EXPLICIT_VECTOR_DIM {
+                None
+            } else {
+                let metric = if emb.len() == primary_dim {
+                    primary_metric
+                } else {
+                    DistanceMetric::Cosine
+                };
+                Some(HnswIndex::prepare_node_offlock(
+                    emb.len(),
+                    metric,
+                    item.trace_id,
+                    item.span_id,
+                    emb,
+                ))
+            }
+        });
+        let prepared_sketch = if item.embedding.is_none() {
+            item.sketch_input.as_ref().map(|text| {
+                let sketch = embed_text_sketch(text, primary_dim);
+                HnswIndex::prepare_node_offlock(
+                    primary_dim,
+                    primary_metric,
+                    item.trace_id,
+                    item.span_id,
+                    &sketch,
+                )
+            })
+        } else {
+            None
+        };
+        PreparedChunkItem {
+            item,
+            prepared_explicit,
+            prepared_sketch,
+        }
+    };
+    if workers <= 1 || items.len() < 4 {
+        return items.into_iter().map(prep_one).collect();
+    }
+    let chunk_size = items.len().div_ceil(workers);
+    let mut slices: Vec<Vec<IndexWorkItem>> = Vec::with_capacity(workers);
+    let mut it = items.into_iter();
+    loop {
+        let part: Vec<IndexWorkItem> = it.by_ref().take(chunk_size).collect();
+        if part.is_empty() {
+            break;
+        }
+        slices.push(part);
+    }
+    let mut out = Vec::new();
+    let per_worker: Vec<Vec<PreparedChunkItem>> = std::thread::scope(|s| {
+        let handles: Vec<_> = slices
+            .into_iter()
+            .map(|slice| s.spawn(move || slice.into_iter().map(prep_one).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("index prep worker panicked"))
+            .collect()
+    });
+    for mut v in per_worker {
+        out.append(&mut v);
+    }
+    out
+}
+
+fn apply_index_work_chunk_parallel(
+    indexes: &Arc<RwLock<SecondaryIndexes>>,
+    items: Vec<IndexWorkItem>,
+    primary_dim: usize,
+    primary_metric: DistanceMetric,
+    disable_inmem: bool,
+    ft_flag: &AtomicBool,
+    vec_flag: &AtomicBool,
+) {
+    // Phase 1 (zero locks held): parallel SQ8 + RaBitQ encoding and text-sketch generation.
+    let mut prepared = prepare_chunk_items_offlock(items, primary_dim, primary_metric);
+
+    // Phase 2 (`indexes.read()` ONLY — never blocks concurrent readers or searches!):
+    // parallel read-only HNSW neighbor discovery per target dimension.
+    let mut prelinked_by_dim: BTreeMap<usize, Vec<crate::storage::vector::PrelinkedHnswNode>> =
+        BTreeMap::new();
+    let mut explicit_by_dim: BTreeMap<usize, Vec<crate::storage::vector::PreparedHnswNode>> =
+        BTreeMap::new();
+    let mut sketch_prepared: Vec<crate::storage::vector::PreparedHnswNode> = Vec::new();
+    for p in &mut prepared {
+        if let Some(node) = p.prepared_explicit.take() {
+            explicit_by_dim.entry(node.dim).or_default().push(node);
+        } else if let Some(node) = p.prepared_sketch.take() {
+            sketch_prepared.push(node);
+        }
+    }
+    let mut prelinked_sketches: Vec<crate::storage::vector::PrelinkedHnswNode> = Vec::new();
+    if (!explicit_by_dim.is_empty() || !sketch_prepared.is_empty())
+        && let Ok(idx_r) = indexes.read()
+    {
+        let p_dim = idx_r.vector.dim();
+        for (dim, nodes) in explicit_by_dim {
+            if dim == p_dim {
+                prelinked_by_dim.insert(dim, idx_r.vector.prelink_prepared_parallel(nodes));
+            } else if let Some(part) = idx_r.vector_partitions.get(&dim) {
+                prelinked_by_dim.insert(dim, part.prelink_prepared_parallel(nodes));
+            } else {
+                // New partition does not exist yet; create empty neighbor lists so Phase 3
+                // inserts cleanly using the already-computed SQ8/RaBitQ codes.
+                let fallback = HnswIndex::new(dim, DistanceMetric::Cosine);
+                prelinked_by_dim.insert(dim, fallback.prelink_prepared_parallel(nodes));
+            }
+        }
+        if !sketch_prepared.is_empty() && idx_r.vector.len() < MAX_AUTO_SKETCH_HNSW_NODES {
+            prelinked_sketches = idx_r.vector.prelink_prepared_parallel(sketch_prepared);
+        }
+    }
+
+    // Index prelinked nodes by `(trace_id, span_id)` in FIFO order per dim so Phase 3 preserves
+    // exact LWW / eviction / IVF-delta semantics under a tiny write lock.
+    let mut prelinked_explicit_queues: BTreeMap<
+        usize,
+        std::collections::VecDeque<crate::storage::vector::PrelinkedHnswNode>,
+    > = prelinked_by_dim
+        .into_iter()
+        .map(|(d, v)| (d, v.into()))
+        .collect();
+    let mut prelinked_sketch_queue: std::collections::VecDeque<
+        crate::storage::vector::PrelinkedHnswNode,
+    > = prelinked_sketches.into();
+
+    // Phase 3 (brief `indexes.write()` for at most `INDEXER_WRITE_LOCK_CHUNK` items):
+    if let Ok(mut idx_guard) = indexes.write() {
+        let idx = &mut *idx_guard;
+        let mut primary_batch: Vec<crate::storage::vector::PrelinkedHnswNode> = Vec::new();
+        let mut part_batches: BTreeMap<usize, Vec<crate::storage::vector::PrelinkedHnswNode>> =
+            BTreeMap::new();
+        let p_dim = idx.vector.dim();
+        for p in prepared {
+            let item = p.item;
+            if item.ft_truncated {
+                idx.fulltext_complete = false;
+            }
+            if !item.chunks.is_empty() || !item.json_paths.is_empty() {
+                if item.append_mode || idx.fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS {
+                    let refs: Vec<&str> = item.chunks.iter().map(|s| s.as_str()).collect();
+                    if item.append_mode {
+                        idx.fulltext.append_to_document_scoped(
+                            &item.tenant_scope,
+                            item.trace_id,
+                            item.span_id,
+                            &refs,
+                            &item.json_paths,
+                        );
+                    } else {
+                        idx.fulltext.index_document_scoped(
+                            &item.tenant_scope,
+                            item.trace_id,
+                            item.span_id,
+                            &refs,
+                            &item.json_paths,
+                        );
+                    }
+                    idx.dirty = true;
+                } else {
+                    idx.fulltext_complete = false;
+                }
+            } else if !item.append_mode {
+                idx.fulltext_complete = false;
+            }
+            if let Some(emb) = item.embedding {
+                if emb.is_empty() {
+                    continue;
+                }
+                if emb.len() > MAX_EXPLICIT_VECTOR_DIM {
+                    idx.skipped_explicit_dims.insert(emb.len());
+                    continue;
+                }
+                let dim = emb.len();
+                let pre = prelinked_explicit_queues
+                    .get_mut(&dim)
+                    .and_then(|q| q.pop_front());
+                let packed = pack_ivf_id(item.trace_id, item.span_id);
+                let was_in_delta = idx.ivf_delta.contains(&packed);
+                let had_prev_vector = if !item.append_mode {
+                    idx.remove_span_vector_identity(item.trace_id, item.span_id)
+                } else {
+                    false
+                };
+                if dim == p_dim {
+                    if let Some(node) = pre {
+                        primary_batch.push(node);
+                    } else {
+                        idx.vector.insert(item.trace_id, item.span_id, &emb);
+                    }
+                    idx.dirty = true;
+                } else if idx.vector_partitions.contains_key(&dim)
+                    || idx.vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
+                {
+                    if !idx.vector_partitions.contains_key(&dim) {
+                        let profile = idx.compression_profile;
+                        let mem_budget = idx.max_vector_memory_bytes;
+                        let mut h = HnswIndex::new(dim, DistanceMetric::Cosine);
+                        h.set_compression_profile(profile);
+                        h.set_memory_budget_bytes(mem_budget);
+                        idx.vector_partitions.insert(dim, h);
+                    }
+                    if let Some(node) = pre {
+                        part_batches.entry(dim).or_default().push(node);
+                    } else if let Some(part) = idx.vector_partitions.get_mut(&dim) {
+                        part.insert(item.trace_id, item.span_id, &emb);
+                    }
+                    idx.vector_partition_dims
+                        .insert((item.trace_id, item.span_id), dim);
+                    idx.dirty = true;
+                } else {
+                    idx.skipped_explicit_dims.insert(dim);
+                }
+                if !item.append_mode
+                    && let Some(target_dim) = idx.target_ivf_dim()
+                    && target_dim == dim
+                {
+                    let should_note = match &idx.ivf_vector {
+                        Some(ivf) => ivf.is_deleted(item.trace_id, item.span_id) || was_in_delta,
+                        None => {
+                            had_prev_vector
+                                || was_in_delta
+                                || idx.remote_excluded_ids.contains(&packed)
+                                || idx.remote_excluded_traces.contains(&item.trace_id)
+                        }
+                    };
+                    if should_note {
+                        let overflowed = ivf_delta::note_indexed_for_dim(
+                            &mut idx.ivf_delta,
+                            &mut idx.ivf_delta_tenants,
+                            target_dim,
+                            item.trace_id,
+                            item.span_id,
+                            dim,
+                            item.ivf_tenant_tags,
+                        );
+                        if overflowed {
+                            if !idx.ivf_delta_overflowed {
+                                eprintln!(
+                                    "[trajectdb] warning: IVF delta exceeded {} live updates; falling back to HNSW until the IVF index is rebuilt",
+                                    ivf_delta::MAX_IVF_DELTA_IDS
+                                );
+                            }
+                            idx.ivf_delta_overflowed = true;
+                        }
+                        idx.ivf_delta_dirty = true;
+                    }
+                }
+            } else if let Some(text) = &item.sketch_input {
+                let pre = prelinked_sketch_queue.pop_front();
+                if !item.append_mode {
+                    idx.remove_span_vector_identity_preserving_linked(item.trace_id, item.span_id);
+                }
+                if idx.vector.len() + primary_batch.len() < MAX_AUTO_SKETCH_HNSW_NODES {
+                    if let Some(node) = pre {
+                        primary_batch.push(node);
+                    } else {
+                        let sketch = embed_text_sketch(text, p_dim);
+                        idx.vector.insert(item.trace_id, item.span_id, &sketch);
+                    }
+                    idx.dirty = true;
+                }
+            } else if !item.append_mode {
+                idx.remove_span_vector_identity_preserving_linked(item.trace_id, item.span_id);
+            }
+        }
+        if !primary_batch.is_empty() {
+            idx.vector.insert_prelinked_chunk(primary_batch);
+        }
+        for (dim, batch) in part_batches {
+            if let Some(part) = idx.vector_partitions.get_mut(&dim) {
+                part.insert_prelinked_chunk(batch);
+            }
+        }
+        if !disable_inmem {
+            ft_flag.store(
+                idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                Ordering::Relaxed,
+            );
+            vec_flag.store(
+                idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                Ordering::Relaxed,
+            );
+        }
+    }
 }
 
 fn apply_index_work_items(idx: &mut SecondaryIndexes, items: Vec<IndexWorkItem>) {
@@ -2432,6 +3091,7 @@ struct IngestPrepFlags {
     auto_cost_estimation: bool,
     auto_sketch_embeddings: bool,
     async_secondary_indexing: bool,
+    merkle_inline_payload_threshold_bytes: usize,
 }
 
 /// Restoring a materialized row is distinct from accepting a new span.
@@ -6132,19 +6792,29 @@ impl TrajectDb {
 
         let thnsw_path = idx_dir.join("vectors.thnsw");
         let mut vector = if thnsw_path.exists() {
-            match load_secondary_vector_index(&thnsw_path, active_master_kr) {
+            match load_secondary_vector_index_classified(&thnsw_path, active_master_kr) {
                 Ok(v) if v.dim() != config.vector_dim && !read_only && !config.object_store_primary => {
                     need_full_rebuild = true;
                     HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
                 }
                 Ok(v) => v,
-                Err(err) => {
+                Err(SecondaryVectorLoadError::AuthOrTamper(err)) => {
                     let is_env = fs::read(&thnsw_path)
                         .ok()
                         .is_some_and(|b| crate::crypto::aead::is_aead_envelope(&b));
                     if active_master_kr.is_some() || is_env {
                         return Err(err);
                     }
+                    need_full_rebuild = true;
+                    HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                }
+                Err(SecondaryVectorLoadError::RecoverableCodecOrFormat(err)) => {
+                    if read_only || config.object_store_primary {
+                        return Err(err);
+                    }
+                    eprintln!(
+                        "[trajectdb] warning: rebuilding secondary vector index after codec/format load error: {err}"
+                    );
                     need_full_rebuild = true;
                     HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
                 }
@@ -6158,19 +6828,22 @@ impl TrajectDb {
             HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
         };
         vector.set_compression_profile(config.compression_profile);
+        vector.set_memory_budget_bytes(config.max_vector_memory_bytes);
         if vector.dim() != config.vector_dim {
             need_full_rebuild = true;
             vector = HnswIndex::new(config.vector_dim, DistanceMetric::Cosine);
             vector.set_compression_profile(config.compression_profile);
+            vector.set_memory_budget_bytes(config.max_vector_memory_bytes);
         }
         let mut vector_partitions: BTreeMap<usize, HnswIndex> = BTreeMap::new();
         let mut vector_partition_dims: HashMap<(TraceId, SpanId), usize> = HashMap::new();
         let mut skipped_explicit_dims: HashSet<usize> = HashSet::new();
         if !need_full_rebuild && !config.disable_inmem_secondary_indexes && idx_dir.exists() {
-            match load_secondary_vector_partitions(
+            match load_secondary_vector_partitions_classified(
                 &idx_dir,
                 config.vector_dim,
                 config.compression_profile,
+                config.max_vector_memory_bytes,
                 active_master_kr,
             ) {
                 Ok((parts, dims)) => {
@@ -6179,10 +6852,19 @@ impl TrajectDb {
                     skipped_explicit_dims =
                         load_skipped_explicit_dims(&idx_dir, active_master_kr);
                 }
-                Err(err) => {
+                Err(SecondaryVectorLoadError::AuthOrTamper(err)) => {
                     if active_master_kr.is_some() {
                         return Err(err);
                     }
+                    need_full_rebuild = true;
+                }
+                Err(SecondaryVectorLoadError::RecoverableCodecOrFormat(err)) => {
+                    if read_only || config.object_store_primary {
+                        return Err(err);
+                    }
+                    eprintln!(
+                        "[trajectdb] warning: rebuilding secondary vector partitions after codec/format load error: {err}"
+                    );
                     need_full_rebuild = true;
                 }
             }
@@ -6255,6 +6937,7 @@ impl TrajectDb {
                     !config.disable_inmem_secondary_indexes && !config.object_store_primary;
                 vector = HnswIndex::new(config.vector_dim, DistanceMetric::Cosine);
                 vector.set_compression_profile(config.compression_profile);
+                vector.set_memory_budget_bytes(config.max_vector_memory_bytes);
                 vector_partitions.clear();
                 vector_partition_dims.clear();
                 skipped_explicit_dims.clear();
@@ -6270,13 +6953,18 @@ impl TrajectDb {
                     if idx_watermark_lsn > 0 && seg.zonemap.max_lsn <= idx_watermark_lsn {
                         continue;
                     }
+                    let text_and_sketch_full = fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS
+                        && vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES;
                     if fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS {
                         fulltext_complete = false;
-                        if vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
-                            break;
-                        }
+                    }
+                    if text_and_sketch_full && vector.is_memory_budget_saturated() {
+                        break;
                     }
                     for sp in seg.read_all_spans()?.into_iter().rev() {
+                        if text_and_sketch_full && sp.embedding.is_none() {
+                            continue;
+                        }
                         if !sp.span_id.is_zero()
                             && !seen_catchup_ids.insert((sp.trace_id, sp.span_id))
                         {
@@ -8251,6 +8939,7 @@ impl TrajectDb {
             auto_cost_estimation: config.auto_cost_estimation,
             auto_sketch_embeddings: config.auto_sketch_embeddings,
             async_secondary_indexing: config.async_secondary_indexing,
+            merkle_inline_payload_threshold_bytes: config.merkle_inline_payload_threshold_bytes,
         };
         if has_mvs_at_open && !read_only {
             let wal_had_mv_replay_spans = !mv_replay_spans.is_empty();
@@ -8375,6 +9064,9 @@ impl TrajectDb {
         let ivf_vector = if tivf_path.exists() {
             // Fail loudly on any `.tivf` open/decrypt/corruption error (no silent unlink!).
             let idx = IvfVectorIndex::open_with_keyring(&tivf_path, active_kr.cloned())?;
+            if let Some(cache_bytes) = config.ivf_cache_bytes {
+                idx.set_cache_capacity_bytes(cache_bytes);
+            }
             let cur_fp = IvfVectorIndex::file_fingerprint(&tivf_path)?;
             if load_ivf_centroids_stale(&storage_root, cur_fp) {
                 idx.set_centroids_stale(true);
@@ -8729,6 +9421,8 @@ impl TrajectDb {
             ivf_delta_dirty,
             dirty: indexes_dirty,
             has_unpersisted_erasure: false,
+            max_vector_memory_bytes: config.max_vector_memory_bytes,
+            ivf_default_rabitq_bits: crate::storage::ivf_vector::IvfQuantBits::Bits1,
         }));
         if !read_only
             && ivf_delta_dirty
@@ -8752,6 +9446,7 @@ impl TrajectDb {
             auto_cost_estimation: config.auto_cost_estimation,
             auto_sketch_embeddings: config.auto_sketch_embeddings,
             async_secondary_indexing: config.async_secondary_indexing,
+            merkle_inline_payload_threshold_bytes: config.merkle_inline_payload_threshold_bytes,
         };
         if storage_root.join("cli_auth_latched").exists() {
             config.auth_required = true;
@@ -15528,19 +16223,24 @@ impl TrajectDb {
                                     .to_string(),
                             );
                         }
-                        if sp.input_messages.len() > 1 {
-                            ft_truncated = true;
-                        }
-                        if let Some(last_msg) = sp.input_messages.last()
-                            && !last_msg.content.is_empty()
-                        {
-                            if last_msg.content.len() > MAX_SECONDARY_FIELD_BYTES {
+                        let mut msg_budget = MAX_SECONDARY_TEXT_BYTES_PER_SPAN;
+                        for msg in &sp.input_messages {
+                            if msg.content.is_empty() {
+                                continue;
+                            }
+                            if msg_budget == 0 {
+                                ft_truncated = true;
+                                break;
+                            }
+                            let cap = MAX_SECONDARY_FIELD_BYTES.min(msg_budget);
+                            if msg.content.len() > cap {
                                 ft_truncated = true;
                             }
-                            chunks.push(
-                                truncate_utf8_prefix(&last_msg.content, MAX_SECONDARY_FIELD_BYTES)
-                                    .to_string(),
-                            );
+                            let piece = truncate_utf8_prefix(&msg.content, cap);
+                            msg_budget = msg_budget.saturating_sub(piece.len());
+                            if !piece.is_empty() {
+                                chunks.push(piece.to_string());
+                            }
                         }
                     }
                     let mut json_paths = Vec::new();
@@ -16037,25 +16737,39 @@ impl TrajectDb {
         // 100% lock-free parallel Merkle FastCDC + BLAKE3 + 4 MiB Solid-Block Zstd(3) + `encode_bin()`!
         // Zero-lock fast path: when no span carries Merkle payloads/large attributes, encode WAL
         // frames directly on this writer's core without acquiring `self.inner.read()` or spawning threads!
+        let inline_payload_threshold = self.ingest_flags.merkle_inline_payload_threshold_bytes;
         let any_merkle_work = prepared_spans.iter().any(|sp| {
-            !sp.input_messages.is_empty()
-                || !sp.output_text.is_empty()
-                || !sp.tool_args.is_empty()
-                || !sp.tool_result.is_empty()
-                || sp.attributes.iter().any(|(ak, av)| {
-                    !inline_identity_attr(ak)
-                        && match av {
-                            JsonValue::String(s) => {
-                                s.len() >= ATTR_INTERN_MIN_BYTES
-                                    && !s.starts_with(ATTR_CDC_STR_PREFIX)
-                                    && !s.starts_with(ATTR_CDC_JSON_PREFIX)
-                            }
-                            JsonValue::Object(_) | JsonValue::Array(_) => true,
-                            _ => false,
+            crate::model::span::should_intern_messages_to_merkle(
+                &sp.input_messages,
+                inline_payload_threshold,
+            ) || crate::model::span::should_intern_text_to_merkle(
+                &sp.output_text,
+                inline_payload_threshold,
+            ) || crate::model::span::should_intern_text_to_merkle(
+                &sp.tool_args,
+                inline_payload_threshold,
+            ) || crate::model::span::should_intern_text_to_merkle(
+                &sp.tool_result,
+                inline_payload_threshold,
+            ) || sp.attributes.iter().any(|(ak, av)| {
+                !inline_identity_attr(ak)
+                    && match av {
+                        JsonValue::String(s) => {
+                            s.len() >= ATTR_INTERN_MIN_BYTES
+                                && !s.starts_with(ATTR_CDC_STR_PREFIX)
+                                && !s.starts_with(ATTR_CDC_JSON_PREFIX)
                         }
-                })
+                        JsonValue::Object(_) | JsonValue::Array(_) => true,
+                        _ => false,
+                    }
+            })
         });
         let pre_merkle = if !any_merkle_work {
+            for sp in &mut prepared_spans {
+                if !sp.input_messages.is_empty() && sp.context_depth == 0 {
+                    sp.context_depth = sp.input_messages.len() as u32;
+                }
+            }
             let encoded_bins: Vec<Vec<u8>> = prepared_spans.iter().map(|s| s.encode_bin()).collect();
             if has_spans_mvs && mv_spans.is_none() {
                 mv_spans = Some(prepared_spans.clone());
@@ -16092,9 +16806,10 @@ impl TrajectDb {
                         ATTR_INTERN_MIN_BYTES,
                         ATTR_CDC_STR_PREFIX,
                         ATTR_CDC_JSON_PREFIX,
+                        inline_payload_threshold,
                     )?
                 } else {
-                    crate::storage::merkle_dag::prepare_spans_merkle_parallel(
+                    crate::storage::merkle_dag::prepare_spans_merkle_parallel_with_threshold(
                         &mut prepared_spans,
                         &read_handle,
                         zstd_level,
@@ -16102,6 +16817,7 @@ impl TrajectDb {
                         ATTR_INTERN_MIN_BYTES,
                         ATTR_CDC_STR_PREFIX,
                         ATTR_CDC_JSON_PREFIX,
+                        inline_payload_threshold,
                     )?
                 };
                 if has_spans_mvs && mv_spans.is_none() {
@@ -16174,6 +16890,7 @@ impl TrajectDb {
             };
 
         // Keep both snapshot guards through group commit and the view feed.
+        let req_has_embeddings = work_items.iter().any(|w| w.embedding.is_some());
         let done: GroupCommitDone = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
         let req = GroupCommitReq {
             fallback_spans,
@@ -16485,6 +17202,13 @@ impl TrajectDb {
         // Release shared flush barrier BEFORE checking flush thresholds!
         drop(flush_read_guard);
 
+        // Apply optional off-lock pacing ONLY for embedding-writing callers when queued
+        // embeddings exceed the soft memory high-water mark (never stalls non-vector writers
+        // or readers, and holds zero DB locks).
+        if req_has_embeddings {
+            self.indexer.pace_embedding_writer_if_needed();
+        }
+
         // Feed trace->tenant lookup & live bounded GRPO rollout sampler (zero DB locks held!).
         self.apply_span_training_hints(training_span_hints);
 
@@ -16644,24 +17368,39 @@ impl TrajectDb {
                             {
                                 mark_lww_unreconciled = true;
                             }
+                            let inline_thresh = db.config.merkle_inline_payload_threshold_bytes;
                             // Merkle-DAG Prefix Deduplication & Content-Addressed Blob Interning (zero per-message fsync!)
-                            if !sp.input_messages.is_empty() {
+                            if crate::model::span::should_intern_messages_to_merkle(
+                                &sp.input_messages,
+                                inline_thresh,
+                            ) {
                                 let (head, depth) = db.merkle.intern_messages(&sp.input_messages)?;
                                 sp.context_dag_head = head;
                                 sp.context_depth = depth;
                                 merkle_touched = true;
+                            } else if !sp.input_messages.is_empty() {
+                                sp.context_depth = sp.input_messages.len() as u32;
                             }
-                            if !sp.output_text.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.output_text,
+                                inline_thresh,
+                            ) {
                                 sp.output_blob_ref =
                                     Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
                                 merkle_touched = true;
                             }
-                            if !sp.tool_args.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.tool_args,
+                                inline_thresh,
+                            ) {
                                 sp.tool_args_ref =
                                     Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
                                 merkle_touched = true;
                             }
-                            if !sp.tool_result.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.tool_result,
+                                inline_thresh,
+                            ) {
                                 sp.tool_result_ref =
                                     Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
                                 merkle_touched = true;
@@ -16701,10 +17440,18 @@ impl TrajectDb {
                                 }
                             }
 
-                            sp.input_messages.clear();
-                            sp.output_text.clear();
-                            sp.tool_args.clear();
-                            sp.tool_result.clear();
+                            if sp.context_dag_head.is_some() {
+                                sp.input_messages.clear();
+                            }
+                            if sp.output_blob_ref.is_some() {
+                                sp.output_text.clear();
+                            }
+                            if sp.tool_args_ref.is_some() {
+                                sp.tool_args.clear();
+                            }
+                            if sp.tool_result_ref.is_some() {
+                                sp.tool_result.clear();
+                            }
 
                             // Stage cached in-memory CDC triggers (published ONLY AFTER Merkle + WAL commit!)
                             if !db.cached_triggers.is_empty() {
@@ -17073,7 +17820,7 @@ impl TrajectDb {
         }
 
         if async_idx {
-            db.indexer.enqueue(all_work_items);
+            let _ = db.indexer.enqueue(all_work_items);
         } else if let Ok(mut idx) = db.indexes.write() {
             apply_index_work_items(&mut idx, all_work_items);
         }
@@ -25174,6 +25921,19 @@ impl TrajectDb {
             .is_some()
     }
 
+    /// Canonical tenant label for an RBAC role (matching `AuthenticatedPrincipal::tenant_label`).
+    pub(crate) fn role_tenant_label(&self, role_name: &str) -> String {
+        if let Ok(Some(role)) = self.lookup_cached_role_by_name(role_name) {
+            if role.is_superuser || role.can_admin {
+                return "*".into();
+            }
+            if let Some(first) = role.tenant_scopes.first() {
+                return first.clone();
+            }
+        }
+        role_name.to_string()
+    }
+
     /// Resolve persisted SCRAM-SHA-256 verifier for a named RBAC role plus in-memory admin API keys
     /// (enables RFC 7677 SCRAM-SHA-256 authentication on PGwire without storing role passwords in plaintext!).
     /// Only keys that resolve to an admin/superuser identity (never non-admin roles such as
@@ -25948,14 +26708,24 @@ impl TrajectDb {
         .unwrap_or(false)
     }
 
-    /// Resolve the stable rate-limiter bucket key for a supplied credential without emitting
-    /// audit events. Returns `None` for missing, unverified, or anonymous credentials so callers
-    /// fall back to `ip:<peer_ip>`.
+    /// Resolve the stable per-tenant rate-limiter bucket key for a supplied credential without
+    /// emitting audit events. Tenant-scoped principals (RLS roles or tenant-scoped OIDC JWTs) share
+    /// a single `tenant:<scope>` bucket across all credentials belonging to that tenant so rotating
+    /// API keys or subjects cannot multiply a tenant's rate quota; unscoped/admin keys stay per
+    /// credential, and missing/unverified credentials return `None` (`ip:<peer_ip>`).
     pub fn rate_limit_principal_key(&self, supplied: Option<&str>) -> Option<String> {
         let tok = supplied?;
         if self.oidc.is_configured() && OidcVerifier::looks_like_jwt(tok) {
             let claims = self.oidc.verify_jwt(tok).ok()?;
-            self.resolve_oidc_principal(&claims).ok()?;
+            let principal = self.resolve_oidc_principal(&claims).ok()?;
+            if !principal.is_admin && !principal.tenant_scopes.is_empty() {
+                let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
+                hasher.update(claims.iss.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(principal.tenant_label().as_bytes());
+                let h = hasher.finalize();
+                return Some(format!("tenant:{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]));
+            }
             let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
             hasher.update(claims.iss.as_bytes());
             hasher.update(b"\0");
@@ -25965,31 +26735,43 @@ impl TrajectDb {
         }
         let oidc_on = self.oidc.is_configured();
         let supplied_hash = hash_api_key_bytes(tok);
-        let matched = self
+        let resolved: Option<Option<String>> = self
             .with_auth_cache(|cache| {
                 let auth_required = cache.requires_auth || cache.has_key_auth || oidc_on;
                 if !auth_required {
-                    return false;
+                    return None;
                 }
                 if let Some(expected) = cache.static_admin_keys.get(&supplied_hash)
                     && ct_bytes_eq(expected, &supplied_hash)
                 {
-                    return true;
+                    return Some(None);
                 }
                 if let Some(role) = cache.key_to_role.get(&supplied_hash)
                     && let Some(expected) = role.api_key_hash
                     && ct_bytes_eq(&expected, &supplied_hash)
                 {
-                    return true;
+                    if !role.is_superuser
+                        && !role.can_admin
+                        && !role.rls_policies.is_empty()
+                        && let Some(scope) = role.tenant_scopes.first()
+                    {
+                        return Some(Some(scope.clone()));
+                    }
+                    return Some(None);
                 }
-                false
+                None
             })
-            .unwrap_or(false);
-        if matched {
-            let h = crate::crypto::blake3::hash(tok.as_bytes());
-            Some(format!("key:{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]))
-        } else {
-            None
+            .unwrap_or(None);
+        match resolved {
+            Some(Some(scope)) => {
+                let h = crate::crypto::blake3::hash(scope.as_bytes());
+                Some(format!("tenant:{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]))
+            }
+            Some(None) => {
+                let h = crate::crypto::blake3::hash(tok.as_bytes());
+                Some(format!("key:{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]))
+            }
+            None => None,
         }
     }
 
@@ -29288,25 +30070,40 @@ impl TrajectDb {
                             sp.output_blob_ref = None;
                             sp.tool_args_ref = None;
                             sp.tool_result_ref = None;
+                            let inline_thresh = db.config.merkle_inline_payload_threshold_bytes;
                             let mut merkle_touched = false;
-                            if !sp.input_messages.is_empty() {
+                            if crate::model::span::should_intern_messages_to_merkle(
+                                &sp.input_messages,
+                                inline_thresh,
+                            ) {
                                 let (head, depth) =
                                     db.merkle.intern_messages(&sp.input_messages)?;
                                 sp.context_dag_head = head;
                                 sp.context_depth = depth;
                                 merkle_touched = true;
+                            } else if !sp.input_messages.is_empty() {
+                                sp.context_depth = sp.input_messages.len() as u32;
                             }
-                            if !sp.output_text.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.output_text,
+                                inline_thresh,
+                            ) {
                                 sp.output_blob_ref =
                                     Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
                                 merkle_touched = true;
                             }
-                            if !sp.tool_args.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.tool_args,
+                                inline_thresh,
+                            ) {
                                 sp.tool_args_ref =
                                     Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
                                 merkle_touched = true;
                             }
-                            if !sp.tool_result.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.tool_result,
+                                inline_thresh,
+                            ) {
                                 sp.tool_result_ref =
                                     Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
                                 merkle_touched = true;
@@ -31522,25 +32319,100 @@ impl TrajectDb {
         Ok(idx.vector.search(&emb, k.min(10_000)))
     }
 
-    pub fn search_vector_raw(&self, query_vec: &[f32], k: usize) -> Result<Vec<VectorHit>> {
-        self.sync_secondary_indexes();
-        let db = self
+    fn sync_for_vector_search(&self, query_dim: usize) {
+        let primary_dim = self
             .inner
             .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let idx = db
-            .indexes
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(ref ivf) = idx.ivf_vector
-            && ivf.dim() == query_vec.len()
-            && !idx.ivf_delta_overflowed
-            && (!idx.has_nonempty_hnsw_for_dim(query_vec.len())
-                || ivf.len() as usize > idx.vector.len())
+            .ok()
+            .map(|db| db.config.vector_dim)
+            .unwrap_or(crate::storage::vector::DEFAULT_SKETCH_DIM);
+        if self
+            .indexer
+            .should_sync_before_vector_search(query_dim, primary_dim)
         {
-            return ivf.search(query_vec, k.min(10_000), 0, None);
+            self.sync_secondary_indexes();
         }
-        Ok(idx.search_hnsw_for_dim(query_vec, k.min(10_000)))
+    }
+
+    fn merge_pending_vector_tail(
+        &self,
+        mut committed: Vec<VectorHit>,
+        tail: Option<PendingTailSnapshot>,
+        query_vec: &[f32],
+        metric: DistanceMetric,
+        k: usize,
+    ) -> Vec<VectorHit> {
+        let Some(tail) = tail else {
+            return committed;
+        };
+        if !tail.excluded.is_empty() {
+            committed.retain(|h| !tail.excluded.contains(&(h.trace_id, h.span_id)));
+        }
+        for (trace_id, span_id, vec) in tail.live {
+            if let Some((distance, similarity)) =
+                crate::storage::vector::exact_distance_and_similarity(query_vec, &vec, metric)
+            {
+                committed.push(VectorHit {
+                    node_id: u32::MAX,
+                    trace_id,
+                    span_id,
+                    raw_trace_id: None,
+                    raw_span_id: None,
+                    distance,
+                    similarity,
+                });
+            }
+        }
+        committed.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        committed.truncate(k);
+        committed
+    }
+
+    /// Returns `true` when the in-memory fulltext index covers every live span without truncation
+    /// or cap overflow (so BM25 / `MATCHES` stays on the fast index without full corpus scans).
+    pub fn is_fulltext_complete(&self) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| db.indexes.read().ok().map(|idx| idx.fulltext_complete))
+            .unwrap_or(false)
+    }
+
+    pub fn search_vector_raw(&self, query_vec: &[f32], k: usize) -> Result<Vec<VectorHit>> {
+        self.sync_for_vector_search(query_vec.len());
+        let k = k.min(10_000);
+        let tail = self.indexer.snapshot_pending_tail(query_vec.len(), None);
+        let fetch_k = tail
+            .as_ref()
+            .map(|t| k.saturating_add(t.excluded.len().min(512)).min(10_000))
+            .unwrap_or(k);
+        let (committed, metric) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let idx = db
+                .indexes
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(ref ivf) = idx.ivf_vector
+                && ivf.dim() == query_vec.len()
+                && !idx.ivf_delta_overflowed
+                && (!idx.has_nonempty_hnsw_for_dim(query_vec.len())
+                    || ivf.len() as usize > idx.vector.len())
+            {
+                let hits = ivf.search(query_vec, fetch_k, 0, None)?;
+                (hits, ivf.summary().metric)
+            } else {
+                let metric = if query_vec.len() == idx.vector.dim() {
+                    idx.vector.metric()
+                } else {
+                    DistanceMetric::Cosine
+                };
+                (idx.search_hnsw_for_dim(query_vec, fetch_k), metric)
+            }
+        };
+        Ok(self.merge_pending_vector_tail(committed, tail, query_vec, metric, k))
     }
 
     /// Build and attach `indexes/vectors.tivf` from a complete in-memory vector corpus.
@@ -31561,6 +32433,18 @@ impl TrajectDb {
         items: &[IvfVectorItem],
         raw_ids: Option<&[(Option<String>, Option<String>)]>,
         cfg: &IvfBuildConfig,
+    ) -> Result<IvfIndexSummary> {
+        self.build_ivf_vector_index_with_options(items, raw_ids, cfg, None, None)
+    }
+
+    /// Build and attach `indexes/vectors.tivf` with optional runtime cache budget and rerank toggle.
+    pub fn build_ivf_vector_index_with_options(
+        &self,
+        items: &[IvfVectorItem],
+        raw_ids: Option<&[(Option<String>, Option<String>)]>,
+        cfg: &IvfBuildConfig,
+        cache_bytes_override: Option<usize>,
+        rerank_override: Option<bool>,
     ) -> Result<IvfIndexSummary> {
         self.ensure_writable()?;
         let (idx_dir, data_dir, db_key_ring, seg_snapshot, capture) = {
@@ -31654,6 +32538,12 @@ impl TrajectDb {
                 &tivf_path,
                 eff_cfg.key_ring.clone(),
             )?);
+            if let Some(cache_bytes) = cache_bytes_override.or(db.config.ivf_cache_bytes) {
+                built.set_cache_capacity_bytes(cache_bytes);
+            }
+            if let Some(rerank) = rerank_override {
+                built.set_rerank_enabled(rerank);
+            }
             if !raced.is_empty() {
                 built.mark_deleted_packed(&raced.ids);
                 built.mark_deleted_traces(&raced.traces);
@@ -32295,7 +33185,7 @@ impl TrajectDb {
         nprobe: usize,
         tenant_id: Option<&str>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats, &'static str)> {
-        self.sync_secondary_indexes();
+        self.sync_for_vector_search(query_vec.len());
         match self.attached_ivf()?.0 {
             Some(index) => {
                 if index.dim() != query_vec.len() {
@@ -32373,6 +33263,18 @@ impl TrajectDb {
         nprobe: usize,
         tenant_id: Option<&str>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+        self.search_attached_ivf_with_rerank(index, query_vec, k, nprobe, tenant_id, None)
+    }
+
+    fn search_attached_ivf_with_rerank(
+        &self,
+        index: &IvfVectorIndex,
+        query_vec: &[f32],
+        k: usize,
+        nprobe: usize,
+        tenant_id: Option<&str>,
+        rerank_override: Option<bool>,
+    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         let k = k.min(10_000);
         let qctx = self.inner.read().ok().map(|db| {
             crate::query::executor::QueryExecutionContext::new(
@@ -32381,28 +33283,135 @@ impl TrajectDb {
                 None,
             )
         });
-        let (hits, stats) =
-            index.search_with_stats_budgeted(query_vec, k, nprobe, tenant_id, qctx.as_ref())?;
-        let mut delta_hits = self.ivf_delta_hits(index, query_vec, k, tenant_id)?;
+        let tail = self
+            .indexer
+            .snapshot_pending_tail(query_vec.len(), tenant_id);
+        let fetch_k = tail
+            .as_ref()
+            .map(|t| k.saturating_add(t.excluded.len().min(512)).min(10_000))
+            .unwrap_or(k);
+        let (hits, stats) = index.search_with_stats_budgeted_rerank(
+            query_vec,
+            fetch_k,
+            nprobe,
+            tenant_id,
+            rerank_override,
+            qctx.as_ref(),
+        )?;
+        let mut delta_hits = self.ivf_delta_hits(index, query_vec, fetch_k, tenant_id)?;
         self.attach_span_raw_ids_to_vector_hits(&mut delta_hits);
-        let mut merged = ivf_delta::merge(hits, delta_hits, k);
+        let merged = ivf_delta::merge(hits, delta_hits, fetch_k);
+        let mut merged = self.merge_pending_vector_tail(
+            merged,
+            tail,
+            query_vec,
+            index.summary().metric,
+            k,
+        );
         self.attach_span_raw_ids_to_vector_hits(&mut merged);
         Ok((merged, stats))
     }
 
-    /// Vector search that reports which index answered. With `require_ivf`, it returns
-    /// `Ok(None)` instead of answering from HNSW when no IVF index is attached;
-    /// [`Self::ivf_unavailable_reason`] then says why. Without `require_ivf` it never returns
-    /// `Ok(None)` and answers as [`Self::search_vector_ivf`] does.
-    pub fn search_vector_index(
+    /// Estimated total resident heap bytes retained by all in-memory HNSW vector graphs.
+    pub fn vector_memory_bytes(&self) -> usize {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| {
+                db.indexes.read().ok().map(|idx| {
+                    idx.vector.estimated_memory_bytes().saturating_add(
+                        idx.vector_partitions
+                            .values()
+                            .map(|p| p.estimated_memory_bytes())
+                            .sum::<usize>(),
+                    )
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    /// Update the runtime resident RAM budget for in-memory HNSW vector indexes (`None` = unlimited).
+    pub fn set_max_vector_memory_bytes(&self, budget: Option<usize>) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.config.max_vector_memory_bytes = budget.filter(|&b| b > 0);
+        if let Ok(mut idx) = db.indexes.write() {
+            idx.max_vector_memory_bytes = db.config.max_vector_memory_bytes;
+            idx.vector
+                .set_memory_budget_bytes(db.config.max_vector_memory_bytes);
+            for part in idx.vector_partitions.values_mut() {
+                part.set_memory_budget_bytes(db.config.max_vector_memory_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tune the bounded in-RAM block cache capacity for the attached IVF index (and future builds).
+    pub fn set_ivf_cache_bytes(&self, bytes: usize) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.config.ivf_cache_bytes = Some(bytes);
+        if let Ok(idx) = db.indexes.read()
+            && let Some(ref ivf) = idx.ivf_vector
+        {
+            ivf.set_cache_capacity_bytes(bytes);
+        }
+        Ok(())
+    }
+
+    /// Enable or disable Stage-2 exact `TV01` reranking on the attached IVF index.
+    pub fn set_ivf_rerank_enabled(&self, enabled: bool) -> Result<()> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Ok(idx) = db.indexes.read()
+            && let Some(ref ivf) = idx.ivf_vector
+        {
+            ivf.set_rerank_enabled(enabled);
+        }
+        Ok(())
+    }
+
+    /// Set the default RaBitQ quantization bit-width (`1`, `2`, or `4`) for subsequent IVF builds.
+    pub fn set_ivf_default_rabitq_bits(
+        &self,
+        bits: crate::storage::ivf_vector::IvfQuantBits,
+    ) -> Result<()> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Ok(mut idx) = db.indexes.write() {
+            idx.ivf_default_rabitq_bits = bits;
+        }
+        Ok(())
+    }
+
+    /// Read the configured default RaBitQ quantization bit-width for IVF builds.
+    pub fn ivf_default_rabitq_bits(&self) -> crate::storage::ivf_vector::IvfQuantBits {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| db.indexes.read().ok().map(|idx| idx.ivf_default_rabitq_bits))
+            .unwrap_or(crate::storage::ivf_vector::IvfQuantBits::Bits1)
+    }
+
+    /// Vector search with optional per-request Stage-2 exact `TV01` rerank override.
+    pub fn search_vector_index_with_rerank(
         &self,
         query_vec: &[f32],
         k: usize,
         nprobe: usize,
         tenant_id: Option<&str>,
         require_ivf: bool,
+        rerank_override: Option<bool>,
     ) -> Result<Option<VectorSearchOutcome>> {
-        self.sync_secondary_indexes();
+        self.sync_for_vector_search(query_vec.len());
         let (ivf, unavailable_reason) = self.attached_ivf()?;
         match ivf {
             Some(index) => {
@@ -32450,8 +33459,14 @@ impl TrajectDb {
                     }));
                 }
                 let degraded_reason = index.needs_rebuild().then_some(IVF_REASON_NEEDS_REBUILD);
-                let (hits, stats) =
-                    self.search_attached_ivf(&index, query_vec, k, nprobe, tenant_id)?;
+                let (hits, stats) = self.search_attached_ivf_with_rerank(
+                    &index,
+                    query_vec,
+                    k,
+                    nprobe,
+                    tenant_id,
+                    rerank_override,
+                )?;
                 Ok(Some(VectorSearchOutcome {
                     hits,
                     stats,
@@ -32470,6 +33485,21 @@ impl TrajectDb {
                 }))
             }
         }
+    }
+
+    /// Vector search that reports which index answered. With `require_ivf`, it returns
+    /// `Ok(None)` instead of answering from HNSW when no IVF index is attached;
+    /// [`Self::ivf_unavailable_reason`] then says why. Without `require_ivf` it never returns
+    /// `Ok(None)` and answers as [`Self::search_vector_ivf`] does.
+    pub fn search_vector_index(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        nprobe: usize,
+        tenant_id: Option<&str>,
+        require_ivf: bool,
+    ) -> Result<Option<VectorSearchOutcome>> {
+        self.search_vector_index_with_rerank(query_vec, k, nprobe, tenant_id, require_ivf, None)
     }
 
     /// `None` while an IVF index is attached. Otherwise why vector search answers from HNSW:
@@ -41736,6 +42766,7 @@ fn upload_eval_ssts_offlock(
 /// Single-thread zero-spawn Merkle FastCDC + BLAKE3 + Solid-Block Zstd + `encode_bin()` prep
 /// used when multiple concurrent streaming writers are already saturating CPU cores (eliminating
 /// nested OS thread-spawn oversubscription while producing byte-for-byte identical Merkle blocks).
+#[allow(clippy::too_many_arguments)]
 fn prepare_spans_merkle_inline(
     spans: &mut [Span],
     read_handle: &crate::storage::merkle_dag::MerkleReadHandle,
@@ -41744,6 +42775,7 @@ fn prepare_spans_merkle_inline(
     attr_intern_min_bytes: usize,
     attr_cdc_str_prefix: &str,
     attr_cdc_json_prefix: &str,
+    inline_payload_threshold_bytes: usize,
 ) -> Result<crate::storage::merkle_dag::PreparedMerkleBatch> {
     use crate::codec::compress::detect_media_format;
     use crate::codec::media::fastcdc_split;
@@ -41774,7 +42806,10 @@ fn prepare_spans_merkle_inline(
     let mut deduped_msg_refs_delta = 0u64;
 
     for sp in spans.iter_mut() {
-        if !sp.input_messages.is_empty() {
+        if crate::model::span::should_intern_messages_to_merkle(
+            &sp.input_messages,
+            inline_payload_threshold_bytes,
+        ) {
             let mut parent: Option<Hash256> = None;
             for (idx, msg) in sp.input_messages.iter().enumerate() {
                 let (node, bytes) = DagNode::for_message(msg, parent, (idx + 1) as u32);
@@ -41805,6 +42840,8 @@ fn prepare_spans_merkle_inline(
             }
             sp.context_dag_head = parent;
             sp.context_depth = sp.input_messages.len() as u32;
+        } else if !sp.input_messages.is_empty() {
+            sp.context_depth = sp.input_messages.len() as u32;
         }
 
         let mut intern_field = |text: &mut String| -> Result<Option<Hash256>> {
@@ -41830,13 +42867,22 @@ fn prepare_spans_merkle_inline(
             Ok(Some(hash))
         };
 
-        if !sp.output_text.is_empty() {
+        if crate::model::span::should_intern_text_to_merkle(
+            &sp.output_text,
+            inline_payload_threshold_bytes,
+        ) {
             sp.output_blob_ref = intern_field(&mut sp.output_text)?;
         }
-        if !sp.tool_args.is_empty() {
+        if crate::model::span::should_intern_text_to_merkle(
+            &sp.tool_args,
+            inline_payload_threshold_bytes,
+        ) {
             sp.tool_args_ref = intern_field(&mut sp.tool_args)?;
         }
-        if !sp.tool_result.is_empty() {
+        if crate::model::span::should_intern_text_to_merkle(
+            &sp.tool_result,
+            inline_payload_threshold_bytes,
+        ) {
             sp.tool_result_ref = intern_field(&mut sp.tool_result)?;
         }
 
@@ -41922,10 +42968,18 @@ fn prepare_spans_merkle_inline(
             *av = JsonValue::String(format!("{prefix}{}", blob_hash.to_hex()));
         }
 
-        sp.input_messages.clear();
-        sp.output_text.clear();
-        sp.tool_args.clear();
-        sp.tool_result.clear();
+        if sp.context_dag_head.is_some() {
+            sp.input_messages.clear();
+        }
+        if sp.output_blob_ref.is_some() {
+            sp.output_text.clear();
+        }
+        if sp.tool_args_ref.is_some() {
+            sp.tool_args.clear();
+        }
+        if sp.tool_result_ref.is_some() {
+            sp.tool_result.clear();
+        }
         encoded_bins.push(sp.encode_bin());
     }
 
@@ -42600,28 +43654,49 @@ fn save_secondary_vector_index(
     Ok(())
 }
 
-fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
-    let raw = fs::read(path)?;
+enum SecondaryVectorLoadError {
+    AuthOrTamper(DbError),
+    RecoverableCodecOrFormat(DbError),
+}
+
+fn load_secondary_vector_index_classified(
+    path: &Path,
+    key_ring: Option<&KeyRing>,
+) -> std::result::Result<HnswIndex, SecondaryVectorLoadError> {
+    let raw = fs::read(path).map_err(|e| SecondaryVectorLoadError::AuthOrTamper(e.into()))?;
     let is_env = crate::crypto::aead::is_aead_envelope(&raw);
     let active_kr = key_ring.filter(|kr| kr.has_master_key());
     if is_env {
         let kr = active_kr.ok_or_else(|| {
-            DbError::Corruption(
+            SecondaryVectorLoadError::AuthOrTamper(DbError::Corruption(
                 "indexes/vectors.thnsw is AEAD-encrypted but no KMS KeyRing is configured".into(),
-            )
+            ))
         })?;
-        let mut plain = kr.decrypt(SECONDARY_HNSW_AAD, &raw)?;
-        let res = HnswIndex::from_bytes(&plain);
+        // AEAD decryption / authentication failure MUST fail closed as AuthOrTamper.
+        let mut plain = kr
+            .decrypt(SECONDARY_HNSW_AAD, &raw)
+            .map_err(SecondaryVectorLoadError::AuthOrTamper)?;
+        // Once AEAD authentication succeeds, any inner THNSW codec/format/size-cap error is
+        // cleanly recoverable via secondary index rebuild from intact encrypted segments.
+        let res = HnswIndex::from_bytes(&plain)
+            .map_err(SecondaryVectorLoadError::RecoverableCodecOrFormat);
         crate::crypto::aead::zeroize_bytes(&mut plain);
         res
     } else if active_kr.is_some() {
-        Err(DbError::Corruption(
+        Err(SecondaryVectorLoadError::AuthOrTamper(DbError::Corruption(
             "plaintext or tampered indexes/vectors.thnsw rejected while KMS KeyRing is configured"
                 .into(),
-        ))
+        )))
     } else {
-        HnswIndex::from_bytes(&raw)
+        HnswIndex::from_bytes(&raw).map_err(SecondaryVectorLoadError::RecoverableCodecOrFormat)
     }
+}
+
+fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
+    load_secondary_vector_index_classified(path, key_ring).map_err(|e| match e {
+        SecondaryVectorLoadError::AuthOrTamper(err)
+        | SecondaryVectorLoadError::RecoverableCodecOrFormat(err) => err,
+    })
 }
 
 fn vector_partition_filename(dim: usize) -> String {
@@ -42737,12 +43812,13 @@ fn prune_stale_vector_partition_files(
 
 type LoadedVectorPartitions = (BTreeMap<usize, HnswIndex>, HashMap<(TraceId, SpanId), usize>);
 
-fn load_secondary_vector_partitions(
+fn load_secondary_vector_partitions_classified(
     idx_dir: &Path,
     primary_dim: usize,
     compression_profile: crate::codec::compress::CompressionProfile,
+    max_vector_memory_bytes: Option<usize>,
     key_ring: Option<&KeyRing>,
-) -> Result<LoadedVectorPartitions> {
+) -> std::result::Result<LoadedVectorPartitions, SecondaryVectorLoadError> {
     let mut parts = BTreeMap::new();
     let mut dims = HashMap::new();
     let Ok(entries) = fs::read_dir(idx_dir) else {
@@ -42756,8 +43832,9 @@ fn load_secondary_vector_partitions(
         if dim == primary_dim {
             continue;
         }
-        let mut hnsw = load_secondary_vector_index(&entry.path(), key_ring)?;
+        let mut hnsw = load_secondary_vector_index_classified(&entry.path(), key_ring)?;
         hnsw.set_compression_profile(compression_profile);
+        hnsw.set_memory_budget_bytes(max_vector_memory_bytes);
         if hnsw.dim() != dim || hnsw.is_empty() {
             continue;
         }
@@ -59100,33 +60177,32 @@ fn index_span_text_and_sketch_with_handle(
             ft_complete = false;
         }
     }
-    // Index latest message (or reconstruct bounded from Merkle-DAG on WAL crash recovery!)
+    // Index all input messages within the per-span text budget (or reconstruct bounded from
+    // Merkle-DAG on WAL crash recovery / rebuild).
     if !sp.input_messages.is_empty() {
-        if sp.input_messages.len() > 1 {
-            ft_complete = false;
-        }
-        if let Some(last_msg) = sp.input_messages.last() {
-            push_capped(
-                &mut chunks,
-                &mut text_budget,
-                &last_msg.content,
-                &mut ft_complete,
-            );
-        }
-    } else if let Some(head) = sp.context_dag_head {
-        if text_budget > 0
-            && let Ok(Some(msgs)) = merkle.reconstruct_messages_bounded(head, MAX_SECONDARY_FIELD_BYTES)
-        {
-            if msgs.len() > 1 {
-                ft_complete = false;
-            }
-            if let Some(last_msg) = msgs.last() {
+        for msg in &sp.input_messages {
+            if !msg.content.is_empty() {
                 push_capped(
                     &mut chunks,
                     &mut text_budget,
-                    &last_msg.content,
+                    &msg.content,
                     &mut ft_complete,
                 );
+            }
+        }
+    } else if let Some(head) = sp.context_dag_head {
+        if text_budget > 0
+            && let Ok(Some(msgs)) = merkle.reconstruct_messages_bounded(head, text_budget)
+        {
+            for msg in &msgs {
+                if !msg.content.is_empty() {
+                    push_capped(
+                        &mut chunks,
+                        &mut text_budget,
+                        &msg.content,
+                        &mut ft_complete,
+                    );
+                }
             }
         } else {
             ft_complete = false;
@@ -68047,21 +69123,7 @@ mod tests {
         ));
         let db = TrajectDb::open_path(&dir).unwrap();
         // Hold the real ingest batch until the next barrier, independent of worker speed.
-        let (tx, rx) = std::sync::mpsc::sync_channel(16);
-        let original = db.indexer.tx.lock().unwrap().replace(tx).unwrap();
-        let worker = original.clone();
-        let relay = std::thread::spawn(move || {
-            let mut pending = Vec::new();
-            for msg in rx {
-                let drain = matches!(msg, IndexMsg::Sync(_) | IndexMsg::Shutdown);
-                pending.push(msg);
-                if drain {
-                    for item in pending.drain(..) {
-                        worker.send(item).unwrap();
-                    }
-                }
-            }
-        });
+        db.indexer.set_hold_until_sync_for_test(true);
         let mut sp = make_test_span(TraceId::new_random(), "a", 1);
         sp.kind = SpanKind::Retriever;
         sp.embedding = Some(embed_text_sketch("alpha", DEFAULT_SKETCH_DIM));
@@ -68074,8 +69136,7 @@ mod tests {
             assert_eq!(inner.indexes.read().unwrap().vector.len(), 0);
         }
         let result = db.query("SELECT span_id FROM spans WHERE SIMILAR_TO 'alpha' TOP 1");
-        *db.indexer.tx.lock().unwrap() = Some(original);
-        relay.join().unwrap();
+        db.indexer.set_hold_until_sync_for_test(false);
         let result = result.unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0][0].as_str(), Some(expected.as_str()));
@@ -68108,20 +69169,9 @@ mod tests {
             db.ingest_span(seed).unwrap();
             db.flush().unwrap();
 
-            // Hold all subsequent async indexer work so `flush_with_mode(false)` flushes to
-            // columnar storage and prunes WAL while secondary-index items are still queued.
-            let (tx, rx) = std::sync::mpsc::sync_channel(16);
-            let original = db.indexer.tx.lock().unwrap().replace(tx).unwrap();
-            let discard = std::thread::spawn(move || {
-                // Drain and discard queued batches on drop (simulating process crash before the
-                // background indexer applied them); still unblock Shutdown cleanly.
-                for msg in rx {
-                    if matches!(msg, IndexMsg::Shutdown) {
-                        let _ = original.send(IndexMsg::Shutdown);
-                        break;
-                    }
-                }
-            });
+            // Discard subsequent async indexer work so `flush_with_mode(false)` flushes to
+            // columnar storage and prunes WAL while secondary-index items remain unapplied.
+            db.indexer.set_discard_batches_for_test(true);
 
             let mut sp128 = make_test_span(t_128, "queued_vec_128", 2);
             sp128.output_text = "uniquexyzqueuedft".into();
@@ -68148,7 +69198,6 @@ mod tests {
                 assert!(!idx.contains_span_vector(t_3, s_3));
             }
             drop(db);
-            discard.join().unwrap();
         }
 
         // Reopen: WAL was already pruned by `flush_with_mode(false)`, yet post-watermark catch-up

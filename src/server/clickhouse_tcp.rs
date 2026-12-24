@@ -443,6 +443,10 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
         session_id: &str,
         database: &str,
     ) -> crate::error::Result<QueryResult> {
+        let _tenant_guard = crate::server::QueryTenantGuard::enter(
+            principal.tenant_label(),
+            (!session_id.is_empty()).then(|| session_id.to_string()),
+        );
         let gov: &crate::server::QueryConcurrencyGovernor = match self.governor.as_deref() {
             Some(g) => g,
             None => crate::server::global_query_governor(),
@@ -476,6 +480,10 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
         database: &str,
         cancel: Arc<AtomicBool>,
     ) -> crate::error::Result<QueryResult> {
+        let _tenant_guard = crate::server::QueryTenantGuard::enter(
+            principal.tenant_label(),
+            (!session_id.is_empty()).then(|| session_id.to_string()),
+        );
         let gov: &crate::server::QueryConcurrencyGovernor = match self.governor.as_deref() {
             Some(g) => g,
             None => crate::server::global_query_governor(),

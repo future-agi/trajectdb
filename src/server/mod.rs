@@ -6,6 +6,7 @@ pub mod pgwire;
 pub mod route_fence;
 pub mod routes;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -83,6 +84,34 @@ pub enum WaitClass {
     PerConnection,
 }
 
+/// Thread-local caller tenant and optional agent-run identifier propagated into
+/// [`QueryConcurrencyGovernor`] and `CtHeavyScanGate` for two-level fair scheduling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryTenantContext {
+    pub tenant: String,
+    pub run_id: Option<String>,
+}
+
+/// Evidence-based scan cost estimate derived from segment/table metadata for lane promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryCostHint {
+    pub estimated_rows: u64,
+    pub estimated_bytes: u64,
+}
+
+/// Default evidence thresholds promoting a query to [`QueryLane::Heavy`] even without scan keywords.
+pub const DEFAULT_HEAVY_COST_ROWS_THRESHOLD: u64 = 100_000;
+pub const DEFAULT_HEAVY_COST_BYTES_THRESHOLD: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct WaiterEntry {
+    id: u64,
+    tenant: Option<String>,
+    run_id: Option<String>,
+    class: WaitClass,
+    reserve_pool_headroom: bool,
+}
+
 #[derive(Debug, Default)]
 struct GovernorState {
     fast_active: usize,
@@ -91,11 +120,60 @@ struct GovernorState {
     heavy_waiting: usize,
     pool_active: [usize; WorkerPool::COUNT],
     pool_waiting: [usize; WorkerPool::COUNT],
+    tenant_active: HashMap<String, usize>,
+    tenant_heavy_active: HashMap<String, usize>,
+    tenant_run_active: HashMap<(String, String), usize>,
+    tenant_waiting: HashMap<String, usize>,
+    tenant_service_us: HashMap<String, u64>,
+    tenant_run_service_us: HashMap<(String, String), u64>,
+    next_waiter_id: u64,
+    fast_waiters: Vec<WaiterEntry>,
+    heavy_waiters: Vec<WaiterEntry>,
 }
 
 thread_local! {
     static WAIT_CLASS: std::cell::Cell<WaitClass> =
         const { std::cell::Cell::new(WaitClass::Unclassified) };
+    static CURRENT_QUERY_TENANT: std::cell::RefCell<Option<QueryTenantContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII scope binding the current thread's tenant and optional agent-run ID for fair scheduling.
+pub struct QueryTenantGuard {
+    prev: Option<QueryTenantContext>,
+}
+
+impl QueryTenantGuard {
+    /// Enter a tenant (and optional agent-run) scheduling scope on the current thread.
+    pub fn enter(tenant: impl Into<String>, run_id: Option<String>) -> Self {
+        let t = tenant.into();
+        let norm_t = t.trim().to_string();
+        let norm_r = run_id
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        let next = (!norm_t.is_empty()).then_some(QueryTenantContext {
+            tenant: norm_t,
+            run_id: norm_r,
+        });
+        let prev = CURRENT_QUERY_TENANT.with(|c| c.replace(next));
+        Self { prev }
+    }
+}
+
+impl Drop for QueryTenantGuard {
+    fn drop(&mut self) {
+        CURRENT_QUERY_TENANT.with(|c| c.replace(self.prev.take()));
+    }
+}
+
+/// Current thread's bound tenant label, if any.
+pub fn current_query_tenant() -> Option<String> {
+    CURRENT_QUERY_TENANT.with(|c| c.borrow().as_ref().map(|ctx| ctx.tenant.clone()))
+}
+
+/// Current thread's bound `(tenant, run_id)` context, if any.
+pub fn current_query_tenant_context() -> Option<QueryTenantContext> {
+    CURRENT_QUERY_TENANT.with(|c| c.borrow().clone())
 }
 
 /// Set how the current thread is accounted while it waits for a query permit. Server threads
@@ -144,12 +222,14 @@ pub struct QueryGovernorSnapshot {
     pub waiting: usize,
     pub fast_waiting: usize,
     pub heavy_waiting: usize,
+    pub active_tenants: usize,
     pub acquired_total: u64,
     pub fast_acquired_total: u64,
     pub heavy_acquired_total: u64,
     pub rejected_total: u64,
     pub fast_rejected_total: u64,
     pub heavy_rejected_total: u64,
+    pub tenant_fairness_rejected_total: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,11 +254,21 @@ fn classify_query_admission(sql: &str) -> QueryAdmissionClass {
     let mut i = 0usize;
     let mut paren_depth = 0usize;
     let mut is_heavy = false;
+    let mut has_where = false;
+    let mut has_group_by = false;
+    let mut has_having = false;
+    let mut prev_was_group = false;
+    let mut in_group_by_clause = false;
+    let mut group_by_commas = 0usize;
+    let mut expect_limit_num = false;
+    let mut limit_val: Option<u64> = None;
 
     while i < len {
         let b = bytes[i];
         // Skip single-quoted SQL string literals (handling `''` and `\'` escapes)
         if b == b'\'' {
+            prev_was_group = false;
+            expect_limit_num = false;
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
@@ -215,6 +305,18 @@ fn classify_query_admission(sql: &str) -> QueryAdmissionClass {
             i += 1;
             continue;
         }
+        if b == b',' && in_group_by_clause && paren_depth == 0 {
+            group_by_commas = group_by_commas.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            in_group_by_clause = false;
+            prev_was_group = false;
+            expect_limit_num = false;
+            i += 1;
+            continue;
+        }
         // Classify ClickHouse lambda arrows (`x -> expr` / `(x, y) -> expr`, always inside a
         // function call's parentheses) as heavy, WITHOUT misclassifying JSON field extraction
         // (`attributes->'key'`, `attributes->>'key'`, `doc -> 'a' -> 'b'`, or top-level `col->k`).
@@ -242,6 +344,19 @@ fn classify_query_admission(sql: &str) -> QueryAdmissionClass {
             i += 1;
             continue;
         }
+        if expect_limit_num && b.is_ascii_digit() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if let Ok(s) = std::str::from_utf8(&bytes[start..i])
+                && let Ok(n) = s.parse::<u64>()
+            {
+                limit_val = Some(limit_val.map_or(n, |cur| cur.min(n)));
+            }
+            expect_limit_num = false;
+            continue;
+        }
         // Scan ASCII identifier token `[A-Za-z_][A-Za-z0-9_]*`
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
@@ -250,6 +365,31 @@ fn classify_query_admission(sql: &str) -> QueryAdmissionClass {
                 i += 1;
             }
             let tok = &bytes[start..i];
+            let was_group = prev_was_group;
+            prev_was_group = false;
+            expect_limit_num = false;
+            if tok.eq_ignore_ascii_case(b"WHERE") && paren_depth == 0 {
+                has_where = true;
+            } else if tok.eq_ignore_ascii_case(b"GROUP") && paren_depth == 0 {
+                prev_was_group = true;
+            } else if was_group && tok.eq_ignore_ascii_case(b"BY") && paren_depth == 0 {
+                has_group_by = true;
+                in_group_by_clause = true;
+            } else if tok.eq_ignore_ascii_case(b"HAVING") && paren_depth == 0 {
+                has_having = true;
+                in_group_by_clause = false;
+            } else if (tok.eq_ignore_ascii_case(b"ORDER")
+                || tok.eq_ignore_ascii_case(b"LIMIT")
+                || tok.eq_ignore_ascii_case(b"UNION")
+                || tok.eq_ignore_ascii_case(b"SETTINGS")
+                || tok.eq_ignore_ascii_case(b"FORMAT"))
+                && paren_depth == 0
+            {
+                in_group_by_clause = false;
+                if tok.eq_ignore_ascii_case(b"LIMIT") {
+                    expect_limit_num = true;
+                }
+            }
             let mut k = i;
             while k < len && bytes[k].is_ascii_whitespace() {
                 k += 1;
@@ -300,6 +440,7 @@ fn classify_query_admission(sql: &str) -> QueryAdmissionClass {
                 || tok.eq_ignore_ascii_case(b"SIMILAR_TO")
                 || tok.eq_ignore_ascii_case(b"ANY_ATTR_CONTAINS")
                 || tok.eq_ignore_ascii_case(b"ILIKE")
+                || tok.eq_ignore_ascii_case(b"LIKE")
                 || (tok.len() >= b"POSITIONCASEINSENSITIVE".len()
                     && tok[..b"POSITIONCASEINSENSITIVE".len()]
                         .eq_ignore_ascii_case(b"POSITIONCASEINSENSITIVE"))
@@ -312,6 +453,9 @@ fn classify_query_admission(sql: &str) -> QueryAdmissionClass {
         }
         i += 1;
     }
+    if has_group_by && (!has_where || has_having || group_by_commas >= 1 || limit_val.is_none_or(|n| n > 100)) {
+        is_heavy = true;
+    }
     QueryAdmissionClass {
         lane: if is_heavy {
             QueryLane::Heavy
@@ -320,6 +464,23 @@ fn classify_query_admission(sql: &str) -> QueryAdmissionClass {
         },
         reserve_pool_headroom: false,
     }
+}
+
+/// Classify a SQL statement using both lexical heuristics and optional segment/table scan cost
+/// evidence (`estimated_rows` / `estimated_bytes`).
+#[inline]
+pub fn classify_query_lane_with_cost(sql: &str, cost: Option<QueryCostHint>) -> QueryLane {
+    let base = classify_query_admission(sql).lane;
+    if base == QueryLane::Heavy {
+        return QueryLane::Heavy;
+    }
+    if let Some(c) = cost
+        && (c.estimated_rows >= DEFAULT_HEAVY_COST_ROWS_THRESHOLD
+            || c.estimated_bytes >= DEFAULT_HEAVY_COST_BYTES_THRESHOLD)
+    {
+        return QueryLane::Heavy;
+    }
+    QueryLane::Fast
 }
 
 /// Zero-allocation SQL classifier identifying heavy fulltext/payload scan queries that should
@@ -356,6 +517,7 @@ pub struct QueryConcurrencyGovernor {
     heavy_acquired_total: AtomicU64,
     fast_rejected_total: AtomicU64,
     heavy_rejected_total: AtomicU64,
+    tenant_fairness_rejected_total: AtomicU64,
 }
 
 /// RAII permit acquired from a [`QueryConcurrencyGovernor`]. Automatically releases its lane
@@ -365,6 +527,9 @@ pub struct QueryPermit<'a> {
     gov: &'a QueryConcurrencyGovernor,
     lane: QueryLane,
     pool: Option<WorkerPool>,
+    tenant: Option<String>,
+    run_id: Option<String>,
+    started_at: Instant,
 }
 
 impl QueryPermit<'_> {
@@ -376,6 +541,7 @@ impl QueryPermit<'_> {
 
 impl Drop for QueryPermit<'_> {
     fn drop(&mut self) {
+        let elapsed_us = u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
         let mut guard = self
             .gov
             .state
@@ -393,8 +559,50 @@ impl Drop for QueryPermit<'_> {
             let i = pool.index();
             guard.pool_active[i] = guard.pool_active[i].saturating_sub(1);
         }
+        if let Some(ref tenant) = self.tenant {
+            if let Some(cnt) = guard.tenant_active.get_mut(tenant) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    guard.tenant_active.remove(tenant);
+                }
+            }
+            if self.lane == QueryLane::Heavy
+                && let Some(cnt) = guard.tenant_heavy_active.get_mut(tenant)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    guard.tenant_heavy_active.remove(tenant);
+                }
+            }
+            if let Some(ref run) = self.run_id {
+                let key = (tenant.clone(), run.clone());
+                if let Some(cnt) = guard.tenant_run_active.get_mut(&key) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        guard.tenant_run_active.remove(&key);
+                    }
+                }
+                let rsvc = guard.tenant_run_service_us.entry(key).or_insert(0);
+                *rsvc = rsvc.saturating_add(elapsed_us.max(1));
+                if *rsvc > 1_000_000_000 {
+                    for v in guard.tenant_run_service_us.values_mut() {
+                        *v >>= 1;
+                    }
+                    guard.tenant_run_service_us.retain(|_, v| *v > 0);
+                }
+            }
+            let svc = guard.tenant_service_us.entry(tenant.clone()).or_insert(0);
+            *svc = svc.saturating_add(elapsed_us.max(1));
+            if *svc > 1_000_000_000 {
+                // Exponential decay so historical bursts do not starve a tenant indefinitely.
+                for v in guard.tenant_service_us.values_mut() {
+                    *v >>= 1;
+                }
+                guard.tenant_service_us.retain(|_, v| *v > 0);
+            }
+        }
         if guard.fast_waiting > 0 {
-            self.gov.fast_cvar.notify_one();
+            self.gov.fast_cvar.notify_all();
         }
         if guard.heavy_waiting > 0 && guard.heavy_active < self.gov.max_heavy {
             self.gov.heavy_cvar.notify_all();
@@ -433,6 +641,7 @@ impl QueryConcurrencyGovernor {
             heavy_acquired_total: AtomicU64::new(0),
             fast_rejected_total: AtomicU64::new(0),
             heavy_rejected_total: AtomicU64::new(0),
+            tenant_fairness_rejected_total: AtomicU64::new(0),
         }
     }
 
@@ -535,6 +744,9 @@ impl QueryConcurrencyGovernor {
         let heavy_acq = self.heavy_acquired_total.load(AtomicOrdering::Relaxed);
         let fast_rej = self.fast_rejected_total.load(AtomicOrdering::Relaxed);
         let heavy_rej = self.heavy_rejected_total.load(AtomicOrdering::Relaxed);
+        let tenant_rej = self
+            .tenant_fairness_rejected_total
+            .load(AtomicOrdering::Relaxed);
         QueryGovernorSnapshot {
             max_concurrent: self.max_concurrent,
             max_heavy_concurrent: self.max_heavy,
@@ -544,12 +756,14 @@ impl QueryConcurrencyGovernor {
             waiting: guard.fast_waiting + guard.heavy_waiting,
             fast_waiting: guard.fast_waiting,
             heavy_waiting: guard.heavy_waiting,
+            active_tenants: guard.tenant_active.len(),
             acquired_total: fast_acq.saturating_add(heavy_acq),
             fast_acquired_total: fast_acq,
             heavy_acquired_total: heavy_acq,
             rejected_total: fast_rej.saturating_add(heavy_rej),
             fast_rejected_total: fast_rej,
             heavy_rejected_total: heavy_rej,
+            tenant_fairness_rejected_total: tenant_rej,
         }
     }
 
@@ -609,12 +823,141 @@ impl QueryConcurrencyGovernor {
         }
     }
 
+    /// Compute the two-level fairness priority tuple
+    /// `(tenant_active, tenant_service_us, run_active, run_service_us)` for `(tenant, run_id)`.
+    /// Smaller tuples are admitted first: first balancing across tenants, then across agent runs
+    /// within the same tenant even when only a single lane slot exists (`max_heavy == 1`).
+    #[inline]
+    fn fairness_rank(
+        state: &GovernorState,
+        tenant: Option<&str>,
+        run_id: Option<&str>,
+    ) -> (usize, u64, usize, u64) {
+        let Some(t) = tenant else {
+            return (0, 0, 0, 0);
+        };
+        let t_active = state.tenant_active.get(t).copied().unwrap_or(0);
+        let t_svc = state.tenant_service_us.get(t).copied().unwrap_or(0);
+        let (r_active, r_svc) = match run_id {
+            Some(r) => {
+                let key = (t.to_string(), r.to_string());
+                (
+                    state.tenant_run_active.get(&key).copied().unwrap_or(0),
+                    state.tenant_run_service_us.get(&key).copied().unwrap_or(0),
+                )
+            }
+            None => (0, 0),
+        };
+        (t_active, t_svc, r_active, r_svc)
+    }
+
+    #[inline]
+    fn lane_waiters(state: &GovernorState, lane: QueryLane) -> &[WaiterEntry] {
+        match lane {
+            QueryLane::Fast => &state.fast_waiters,
+            QueryLane::Heavy => &state.heavy_waiters,
+        }
+    }
+
+    #[inline]
+    fn lane_waiters_mut(state: &mut GovernorState, lane: QueryLane) -> &mut Vec<WaiterEntry> {
+        match lane {
+            QueryLane::Fast => &mut state.fast_waiters,
+            QueryLane::Heavy => &mut state.heavy_waiters,
+        }
+    }
+
+    /// Returns `true` when `my_id` (or an arriving caller if `None`) is allowed to take an open
+    /// slot on `lane` under two-level `(tenant, run_id)` fair scheduling.
+    ///
+    /// Work-conserving: a single tenant alone on the node uses 100% of available slots; when
+    /// multiple tenants (or multiple runs of one tenant) contend, waiting tenants with fewer
+    /// active slots / less accumulated service time are strictly prioritized ahead of heavier users.
+    #[allow(clippy::too_many_arguments)]
+    fn can_acquire_fair(
+        &self,
+        state: &GovernorState,
+        lane: QueryLane,
+        class: WaitClass,
+        reserve_pool_headroom: bool,
+        tenant: Option<&str>,
+        run_id: Option<&str>,
+        my_waiter_id: Option<u64>,
+    ) -> bool {
+        if !self.can_acquire(state, lane, class, reserve_pool_headroom) {
+            return false;
+        }
+        let waiters = Self::lane_waiters(state, lane);
+        if waiters.is_empty() {
+            return true;
+        }
+        let my_rank = Self::fairness_rank(state, tenant, run_id);
+        match my_waiter_id {
+            None => {
+                // Arriving caller: yield if any eligible queued waiter has a strictly fairer rank
+                // (or has a tenant while we already hold slots).
+                !waiters.iter().any(|w| {
+                    self.can_acquire(state, lane, w.class, w.reserve_pool_headroom)
+                        && Self::fairness_rank(state, w.tenant.as_deref(), w.run_id.as_deref())
+                            < my_rank
+                })
+            }
+            Some(my_id) => {
+                // Queued waiter: acquire iff no other eligible queued waiter has a strictly better
+                // `(tenant_active, tenant_service_us, run_active, arrival_id)` tuple.
+                !waiters.iter().any(|w| {
+                    w.id != my_id
+                        && self.can_acquire(state, lane, w.class, w.reserve_pool_headroom)
+                        && (
+                            Self::fairness_rank(state, w.tenant.as_deref(), w.run_id.as_deref()),
+                            w.id,
+                        ) < (my_rank, my_id)
+                })
+            }
+        }
+    }
+
+    /// Check if `tenant` already saturates its fair waiter share while other tenants are active
+    /// or a bounded worker pool needs headroom for other tenants and ingest.
+    fn tenant_waiter_cap_reached(
+        &self,
+        state: &GovernorState,
+        lane: QueryLane,
+        class: WaitClass,
+        tenant: Option<&str>,
+    ) -> bool {
+        let Some(t) = tenant else {
+            return false;
+        };
+        let t_waiting = state.tenant_waiting.get(t).copied().unwrap_or(0);
+        let t_active = state.tenant_active.get(t).copied().unwrap_or(0);
+        let other_tenants_present = state.tenant_active.keys().any(|k| k != t)
+            || state.tenant_waiting.keys().any(|k| k != t);
+        let fair_wait_cap = match lane {
+            QueryLane::Heavy => self.max_heavy,
+            QueryLane::Fast => (self.max_concurrent / 2).max(1),
+        };
+        if other_tenants_present && t_waiting >= fair_wait_cap {
+            return true;
+        }
+        if let WaitClass::BoundedPool { size, .. } = class
+            && size >= 2
+            && (t_active + t_waiting) >= (size / 2).max(1)
+            && other_tenants_present
+        {
+            return true;
+        }
+        false
+    }
+
     #[inline]
     fn record_acquired(
         &self,
         state: &mut GovernorState,
         lane: QueryLane,
         pool: Option<WorkerPool>,
+        tenant: Option<String>,
+        run_id: Option<String>,
     ) -> QueryPermit<'_> {
         match lane {
             QueryLane::Fast => {
@@ -631,10 +974,25 @@ impl QueryConcurrencyGovernor {
         if let Some(pool) = pool {
             state.pool_active[pool.index()] += 1;
         }
+        if let Some(ref t) = tenant {
+            *state.tenant_active.entry(t.clone()).or_insert(0) += 1;
+            if lane == QueryLane::Heavy {
+                *state.tenant_heavy_active.entry(t.clone()).or_insert(0) += 1;
+            }
+            if let Some(ref r) = run_id {
+                *state
+                    .tenant_run_active
+                    .entry((t.clone(), r.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
         QueryPermit {
             gov: self,
             lane,
             pool,
+            tenant,
+            run_id,
+            started_at: Instant::now(),
         }
     }
 
@@ -669,12 +1027,40 @@ impl QueryConcurrencyGovernor {
     ) -> Option<QueryPermit<'_>> {
         let class = WAIT_CLASS.get();
         let pool = wait_class_pool(class);
+        let ctx = current_query_tenant_context();
+        let tenant = ctx.as_ref().map(|c| c.tenant.clone());
+        let run_id = ctx.and_then(|c| c.run_id);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if self.can_acquire(&guard, lane, class, reserve_pool_headroom) {
-            Some(self.record_acquired(&mut guard, lane, pool))
+        if self.can_acquire_fair(
+            &guard,
+            lane,
+            class,
+            reserve_pool_headroom,
+            tenant.as_deref(),
+            run_id.as_deref(),
+            None,
+        ) {
+            Some(self.record_acquired(&mut guard, lane, pool, tenant, run_id))
         } else {
             None
         }
+    }
+
+    /// Acquire an RAII permit classified from `sql` plus optional metadata scan cost evidence.
+    pub fn acquire_for_sql_with_cost_timeout(
+        &self,
+        sql: &str,
+        cost: Option<QueryCostHint>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<QueryPermit<'_>> {
+        let adm = classify_query_admission(sql);
+        let lane = if adm.lane == QueryLane::Heavy {
+            QueryLane::Heavy
+        } else {
+            classify_query_lane_with_cost(sql, cost)
+        };
+        self.acquire_lane_timeout_with_cancel_inner(lane, adm.reserve_pool_headroom, timeout, cancel)
     }
 
     /// Non-blocking permit acquisition automatically classified from `sql`.
@@ -741,15 +1127,32 @@ impl QueryConcurrencyGovernor {
     ) -> Option<QueryPermit<'_>> {
         let class = WAIT_CLASS.get();
         let pool = wait_class_pool(class);
+        let ctx = current_query_tenant_context();
+        let tenant = ctx.as_ref().map(|c| c.tenant.clone());
+        let run_id = ctx.and_then(|c| c.run_id);
         let cancelled = || cancel.is_some_and(|flag| flag.load(AtomicOrdering::Acquire));
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if cancelled() {
             return None;
         }
-        if self.can_acquire(&guard, lane, class, reserve_pool_headroom) {
-            return Some(self.record_acquired(&mut guard, lane, pool));
+        if self.can_acquire_fair(
+            &guard,
+            lane,
+            class,
+            reserve_pool_headroom,
+            tenant.as_deref(),
+            run_id.as_deref(),
+            None,
+        ) {
+            return Some(self.record_acquired(&mut guard, lane, pool, tenant, run_id));
         }
         if timeout.is_zero() {
+            self.record_rejected(lane);
+            return None;
+        }
+        if self.tenant_waiter_cap_reached(&guard, lane, class, tenant.as_deref()) {
+            self.tenant_fairness_rejected_total
+                .fetch_add(1, AtomicOrdering::Relaxed);
             self.record_rejected(lane);
             return None;
         }
@@ -761,9 +1164,21 @@ impl QueryConcurrencyGovernor {
             return None;
         }
         let deadline = Instant::now() + timeout;
+        let waiter_id = guard.next_waiter_id;
+        guard.next_waiter_id = guard.next_waiter_id.wrapping_add(1);
         if let Some(pool) = pool {
             guard.pool_waiting[pool.index()] += 1;
         }
+        if let Some(ref t) = tenant {
+            *guard.tenant_waiting.entry(t.clone()).or_insert(0) += 1;
+        }
+        Self::lane_waiters_mut(&mut guard, lane).push(WaiterEntry {
+            id: waiter_id,
+            tenant: tenant.clone(),
+            run_id: run_id.clone(),
+            class,
+            reserve_pool_headroom,
+        });
         let cvar = match lane {
             QueryLane::Fast => {
                 guard.fast_waiting += 1;
@@ -774,15 +1189,21 @@ impl QueryConcurrencyGovernor {
                 &self.heavy_cvar
             }
         };
-        while !self.can_acquire(&guard, lane, class, reserve_pool_headroom) && !cancelled() {
+        while !self.can_acquire_fair(
+            &guard,
+            lane,
+            class,
+            reserve_pool_headroom,
+            tenant.as_deref(),
+            run_id.as_deref(),
+            Some(waiter_id),
+        ) && !cancelled()
+        {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            // PG CancelRequest / ClickHouse Client::Cancel changes an atomic flag, not the condvar.
-            // Only interruptible waiters need periodic wakeups. Keep one deadline
-            // and a single waiting/rejected counter transition per request.
             let wait = if cancel.is_some() {
                 remaining.min(Duration::from_millis(25))
             } else {
@@ -792,11 +1213,28 @@ impl QueryConcurrencyGovernor {
                 .wait_timeout(guard, wait)
                 .unwrap_or_else(|p| p.into_inner());
             guard = next_guard;
-            if self.can_acquire(&guard, lane, class, reserve_pool_headroom) {
+            if self.can_acquire_fair(
+                &guard,
+                lane,
+                class,
+                reserve_pool_headroom,
+                tenant.as_deref(),
+                run_id.as_deref(),
+                Some(waiter_id),
+            ) {
                 break;
             }
             if wait_res.timed_out() && Instant::now() >= deadline {
                 break;
+            }
+        }
+        Self::lane_waiters_mut(&mut guard, lane).retain(|w| w.id != waiter_id);
+        if let Some(ref t) = tenant
+            && let Some(cnt) = guard.tenant_waiting.get_mut(t)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                guard.tenant_waiting.remove(t);
             }
         }
         if let Some(pool) = pool {
@@ -812,14 +1250,24 @@ impl QueryConcurrencyGovernor {
             }
         }
         if cancelled() {
-            // Pass on a wakeup if a permit was released concurrently.
             if guard.fast_active + guard.heavy_active < self.max_concurrent {
                 cvar.notify_all();
             }
             None
-        } else if self.can_acquire(&guard, lane, class, reserve_pool_headroom) {
-            Some(self.record_acquired(&mut guard, lane, pool))
+        } else if self.can_acquire_fair(
+            &guard,
+            lane,
+            class,
+            reserve_pool_headroom,
+            tenant.as_deref(),
+            run_id.as_deref(),
+            None,
+        ) {
+            Some(self.record_acquired(&mut guard, lane, pool, tenant, run_id))
         } else {
+            if guard.fast_active + guard.heavy_active < self.max_concurrent {
+                cvar.notify_all();
+            }
             self.record_rejected(lane);
             None
         }
@@ -870,7 +1318,13 @@ impl QueryConcurrencyGovernor {
              trajectdb_query_governor_fast_rejected_total {}\n\
              # HELP trajectdb_query_governor_heavy_rejected_total Total heavy-lane queries rejected due to concurrency timeout\n\
              # TYPE trajectdb_query_governor_heavy_rejected_total counter\n\
-             trajectdb_query_governor_heavy_rejected_total {}\n",
+             trajectdb_query_governor_heavy_rejected_total {}\n\
+             # HELP trajectdb_query_governor_active_tenants Distinct tenants currently holding active query permits\n\
+             # TYPE trajectdb_query_governor_active_tenants gauge\n\
+             trajectdb_query_governor_active_tenants {}\n\
+             # HELP trajectdb_query_governor_tenant_fairness_rejected_total Queries rejected by per-tenant fair-queue burst protection\n\
+             # TYPE trajectdb_query_governor_tenant_fairness_rejected_total counter\n\
+             trajectdb_query_governor_tenant_fairness_rejected_total {}\n",
             s.max_concurrent,
             s.max_heavy_concurrent,
             s.active,
@@ -885,6 +1339,8 @@ impl QueryConcurrencyGovernor {
             s.rejected_total,
             s.fast_rejected_total,
             s.heavy_rejected_total,
+            s.active_tenants,
+            s.tenant_fairness_rejected_total,
         )
     }
 }

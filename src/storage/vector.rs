@@ -20,7 +20,18 @@ use crate::storage::fulltext::for_each_token;
 
 const THNSW_MAGIC: &[u8; 4] = b"THNS";
 const THNSW_V3_MAGIC: &[u8; 4] = b"THN3";
+const THNSW_V4_MAGIC: &[u8; 4] = b"THN4";
 const THNSW_V3_FLAG_EXACT_VECTORS: u8 = 0x01;
+const THNSW_V4_FLAG_EXACT_CHUNKS: u8 = 0x01;
+const THNSW_V4_FLAG_TOMBSTONES: u8 = 0x02;
+/// Maximum uncompressed bytes per `THN4` graph LZ4 chunk (32 MiB — well below 256 MiB LZ4 cap).
+const THN4_GRAPH_CHUNK_MAX_RAW_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum `f32` elements per `THN4` `TV01` exact-vector chunk (16M floats = 64 MiB raw,
+/// well below `MAX_TENSOR_ELEMS` = 64M floats so exact vectors never silently drop at scale).
+const THN4_EXACT_CHUNK_MAX_ELEMS: usize = 16_777_216;
+/// Safe upper bound on estimated raw node bytes before switching from single-block `THN3` to
+/// chunked `THN4` (leaves ample headroom below the 256 MiB LZ4 output limit).
+const THN3_SAFE_RAW_BYTES_LIMIT: usize = 200 * 1024 * 1024;
 pub const DEFAULT_SKETCH_DIM: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +284,45 @@ impl Clone for ExactStatsCache {
     }
 }
 
+/// Off-lock pre-encoded HNSW node payload (`Sq8Vec` + `RaBitQCode` + adapted/exact vectors).
+#[derive(Debug, Clone)]
+pub struct PreparedHnswNode {
+    pub trace_id: TraceId,
+    pub span_id: SpanId,
+    pub dim: usize,
+    pub metric: DistanceMetric,
+    adapted_vec: Vec<f32>,
+    exact_vec: Vec<f32>,
+    vector: Sq8Vec,
+    rabitq: RaBitQCode,
+    is_zero_norm: bool,
+    level: usize,
+}
+
+/// Read-lock pre-linked HNSW node ready for fast short-write-lock insertion.
+#[derive(Debug, Clone)]
+pub struct PrelinkedHnswNode {
+    prepared: PreparedHnswNode,
+    neighbors: Vec<Vec<u32>>,
+    graph_generation: u64,
+}
+
+/// Deterministic exponential HNSW layer draw derived from `(trace_id, span_id)` so off-lock
+/// parallel node preparation needs no shared mutable RNG state.
+#[inline]
+fn deterministic_hnsw_level(trace_id: TraceId, span_id: SpanId, level_mult: f64) -> usize {
+    let mut z = u64::from_le_bytes(trace_id.0[0..8].try_into().unwrap())
+        ^ u64::from_le_bytes(trace_id.0[8..16].try_into().unwrap()).rotate_left(17)
+        ^ u64::from_le_bytes(span_id.0).rotate_left(31)
+        ^ 0x9e37_79b9_7f4a_7c15u64;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let u = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let u = u.clamp(1e-9, 1.0 - 1e-9);
+    ((-u.ln()) * level_mult).floor().clamp(0.0, 12.0) as usize
+}
+
 /// Arena-allocated HNSW vector index with SQ8 + 1-bit RaBitQ search codes and
 /// bit-exact lossless full-precision `f32` vector storage (`TV01` persistence).
 #[derive(Debug, Clone)]
@@ -297,6 +347,16 @@ pub struct HnswIndex {
     exact_vectors: Vec<f32>,
     /// Cached compressed byte count for `exact_vectors` (`TV01` frame length).
     exact_stats_cache: ExactStatsCache,
+    /// Monotonic structural generation incremented whenever existing node IDs are compacted/reset.
+    generation: u64,
+    /// Optional in-RAM byte cap for this HNSW graph (`None` = unlimited). When exceeded, resident
+    /// `exact_vectors` are evicted first (~75–80% RAM reduction while preserving SQ8+RaBitQ search)
+    /// and further growth is bounded so the process cannot OOM.
+    memory_budget_bytes: Option<usize>,
+    /// True once `exact_vectors` have been evicted to honor `memory_budget_bytes`.
+    exact_vectors_dropped_for_budget: bool,
+    /// True when even quantized SQ8+RaBitQ nodes have reached `memory_budget_bytes`.
+    memory_budget_saturated: bool,
 }
 
 impl HnswIndex {
@@ -320,7 +380,127 @@ impl HnswIndex {
             exact_start_node: 0,
             exact_vectors: Vec::new(),
             exact_stats_cache: ExactStatsCache::new(0, 0),
+            generation: 0,
+            memory_budget_bytes: None,
+            exact_vectors_dropped_for_budget: false,
+            memory_budget_saturated: false,
         }
+    }
+
+    pub fn metric(&self) -> DistanceMetric {
+        self.metric
+    }
+
+    /// Estimate resident heap bytes retained by this HNSW index (SQ8 codes, RaBitQ bit vectors,
+    /// neighbor lists, exact `f32` vectors, and lookup tables).
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let node_struct = self.nodes.len().saturating_mul(std::mem::size_of::<HnswNode>());
+        let sq8_bytes = self.nodes.len().saturating_mul(self.dim);
+        let rabitq_words = self.dim.next_power_of_two().max(1).div_ceil(64).max(1);
+        let rabitq_bytes = self.nodes.len().saturating_mul(rabitq_words.saturating_mul(8));
+        // Conservative average ~24 neighbor u32 edges per node (96 B) + Vec header overhead.
+        let edge_bytes = self.nodes.len().saturating_mul(128);
+        let exact_bytes = self.exact_vectors.len().saturating_mul(4);
+        let lookup_bytes = self.lookup.len().saturating_mul(48);
+        let deleted_bytes = self.deleted_nodes.len().saturating_mul(8);
+        node_struct
+            .saturating_add(sq8_bytes)
+            .saturating_add(rabitq_bytes)
+            .saturating_add(edge_bytes)
+            .saturating_add(exact_bytes)
+            .saturating_add(lookup_bytes)
+            .saturating_add(deleted_bytes)
+    }
+
+    /// Configure an optional resident RAM budget in bytes for this HNSW index.
+    /// Immediately drops resident `exact_vectors` if the current footprint exceeds the budget.
+    pub fn set_memory_budget_bytes(&mut self, budget: Option<usize>) {
+        self.memory_budget_bytes = budget.filter(|&b| b > 0);
+        if self.memory_budget_bytes.is_none() {
+            self.memory_budget_saturated = false;
+        } else {
+            let _ = self.enforce_memory_budget();
+        }
+    }
+
+    pub fn memory_budget_bytes(&self) -> Option<usize> {
+        self.memory_budget_bytes
+    }
+
+    pub fn is_memory_budget_saturated(&self) -> bool {
+        self.memory_budget_saturated
+    }
+
+    /// Drop resident full-precision `f32` exact vectors while retaining SQ8 + RaBitQ HNSW search,
+    /// freeing ~75–80% of resident vector RAM. Returns freed bytes.
+    pub fn drop_exact_vectors(&mut self) -> usize {
+        let freed = self.exact_vectors.len().saturating_mul(4);
+        if !self.exact_vectors.is_empty() {
+            self.exact_vectors.clear();
+            self.exact_vectors.shrink_to_fit();
+            self.exact_stats_cache.set(0, 0);
+        }
+        self.exact_start_node = self.nodes.len();
+        self.exact_vectors_dropped_for_budget = true;
+        freed
+    }
+
+    /// Enforce `memory_budget_bytes`, first evicting resident `exact_vectors` and then reporting
+    /// `true` if quantized SQ8+RaBitQ storage has also reached the configured budget ceiling.
+    pub fn enforce_memory_budget(&mut self) -> bool {
+        let Some(cap) = self.memory_budget_bytes else {
+            self.memory_budget_saturated = false;
+            return false;
+        };
+        if self.estimated_memory_bytes() > cap && !self.exact_vectors.is_empty() {
+            self.drop_exact_vectors();
+        }
+        let saturated = self.estimated_memory_bytes() >= cap && !self.nodes.is_empty();
+        self.memory_budget_saturated = saturated;
+        saturated
+    }
+
+    #[inline]
+    fn push_exact_if_budget_allows(&mut self, exact_slice: &[f32]) {
+        if self.exact_vectors_dropped_for_budget {
+            self.exact_start_node = self.nodes.len();
+            return;
+        }
+        if let Some(cap) = self.memory_budget_bytes {
+            let projected = self
+                .estimated_memory_bytes()
+                .saturating_add(exact_slice.len().saturating_mul(4));
+            if projected > cap {
+                self.drop_exact_vectors();
+                return;
+            }
+        }
+        self.exact_vectors.extend_from_slice(exact_slice);
+        self.exact_stats_cache.set(0, 0);
+    }
+
+    /// Rebuild a compacted HNSW graph with all tombstoned nodes removed.
+    pub fn compact(&mut self) {
+        if self.deleted_nodes.is_empty() {
+            return;
+        }
+        let mut compacted = HnswIndex::new(self.dim, self.metric);
+        compacted.set_compression_profile(self.compression_profile);
+        compacted.memory_budget_bytes = self.memory_budget_bytes;
+        compacted.exact_vectors_dropped_for_budget = self.exact_vectors_dropped_for_budget;
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if self.deleted_nodes.contains(&(idx as u32)) {
+                continue;
+            }
+            if let Some(exact) = self.get_exact_vector(idx as u32) {
+                compacted.insert(node.trace_id, node.span_id, exact);
+            } else {
+                let approx = node.vector.decode();
+                compacted.insert(node.trace_id, node.span_id, &approx);
+            }
+        }
+        compacted.generation = self.generation.wrapping_add(1);
+        *self = compacted;
     }
 
     pub fn set_compression_profile(&mut self, profile: CompressionProfile) {
@@ -444,11 +624,326 @@ impl HnswIndex {
         (raw_bytes, comp_bytes)
     }
 
+    /// Pre-encode a single vector off-lock (`adapt_to_dim`, `Sq8Vec`, `RaBitQCode`, exact copy,
+    /// and deterministic HNSW layer) without touching any index lock.
+    pub fn prepare_node_offlock(
+        dim: usize,
+        metric: DistanceMetric,
+        trace_id: TraceId,
+        span_id: SpanId,
+        raw_vec: &[f32],
+    ) -> PreparedHnswNode {
+        let dim = dim.max(1);
+        let adapted_vec = adapt_to_dim(raw_vec, dim, metric == DistanceMetric::Cosine);
+        let exact_vec = if raw_vec.len() == dim {
+            raw_vec.to_vec()
+        } else {
+            let mut adapted = vec![0.0f32; dim];
+            for (i, &val) in raw_vec.iter().enumerate() {
+                if val.is_finite() {
+                    adapted[i % dim] += val;
+                }
+            }
+            adapted
+        };
+        let is_zero_norm = vec_is_zero_norm(&adapted_vec);
+        let vector = Sq8Vec::encode(&adapted_vec);
+        let rabitq = RaBitQCode::encode(&adapted_vec);
+        let level_mult = 1.0 / 16.0_f64.ln();
+        let level = deterministic_hnsw_level(trace_id, span_id, level_mult);
+        PreparedHnswNode {
+            trace_id,
+            span_id,
+            dim,
+            metric,
+            adapted_vec,
+            exact_vec,
+            vector,
+            rabitq,
+            is_zero_norm,
+            level,
+        }
+    }
+
+    /// Read-only parallel neighbor discovery across up to 8 worker threads under `indexes.read()`,
+    /// so concurrent vector searches and SQL reads are never blocked during heavy HNSW indexing.
+    pub fn prelink_prepared_parallel(
+        &self,
+        prepared: Vec<PreparedHnswNode>,
+    ) -> Vec<PrelinkedHnswNode> {
+        if prepared.is_empty() {
+            return Vec::new();
+        }
+        let graph_gen = self.generation;
+        if self.nodes.len() < 32 || self.entry_point.is_none() {
+            return prepared
+                .into_iter()
+                .map(|p| PrelinkedHnswNode {
+                    prepared: p,
+                    neighbors: Vec::new(),
+                    graph_generation: graph_gen,
+                })
+                .collect();
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 8)
+            .min(prepared.len());
+        if workers <= 1 || prepared.len() < 4 {
+            return prepared
+                .into_iter()
+                .map(|p| {
+                    let neighbors = self.find_insert_neighbors_readonly(&p.adapted_vec, p.level);
+                    PrelinkedHnswNode {
+                        prepared: p,
+                        neighbors,
+                        graph_generation: graph_gen,
+                    }
+                })
+                .collect();
+        }
+
+        let chunk_size = prepared.len().div_ceil(workers);
+        let mut results: Vec<Vec<Vec<u32>>> = vec![Vec::new(); prepared.len()];
+        std::thread::scope(|s| {
+            let mut rest = results.as_mut_slice();
+            let mut offset = 0usize;
+            while offset < prepared.len() {
+                let take = chunk_size.min(prepared.len() - offset);
+                let in_slice = &prepared[offset..offset + take];
+                let (out_slice, tail) = rest.split_at_mut(take);
+                rest = tail;
+                offset += take;
+                s.spawn(move || {
+                    for (p, dst) in in_slice.iter().zip(out_slice.iter_mut()) {
+                        *dst = self.find_insert_neighbors_readonly(&p.adapted_vec, p.level);
+                    }
+                });
+            }
+        });
+        prepared
+            .into_iter()
+            .zip(results)
+            .map(|(p, neighbors)| PrelinkedHnswNode {
+                prepared: p,
+                neighbors,
+                graph_generation: graph_gen,
+            })
+            .collect()
+    }
+
+    fn find_insert_neighbors_readonly(&self, vec: &[f32], level: usize) -> Vec<Vec<u32>> {
+        let Some(mut curr_ep) = self.entry_point else {
+            return Vec::new();
+        };
+        let mut curr_dist = self.dist_to_node(vec, curr_ep);
+        for lc in (level + 1..=self.max_level).rev() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                if let Some(nbrs) = self.nodes[curr_ep as usize].neighbors.get(lc) {
+                    for &nbr in nbrs {
+                        let d = self.dist_to_node(vec, nbr);
+                        if d < curr_dist {
+                            curr_dist = d;
+                            curr_ep = nbr;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let top_connect = level.min(self.max_level);
+        let mut out = vec![Vec::new(); top_connect + 1];
+        for lc in (0..=top_connect).rev() {
+            let candidates = self.search_layer(vec, curr_ep, self.ef_construction, lc, false);
+            let m_limit = if lc == 0 { self.m_max0 } else { self.m };
+            let mut selected: Vec<u32> = candidates
+                .iter()
+                .filter(|c| !self.deleted_nodes.contains(&c.id))
+                .take(m_limit)
+                .map(|c| c.id)
+                .collect();
+            if selected.is_empty() {
+                selected = candidates.iter().take(m_limit).map(|c| c.id).collect();
+            }
+            if let Some(first) = candidates.first() {
+                curr_ep = first.id;
+            }
+            out[lc] = selected;
+        }
+        out
+    }
+
+    /// Insert a single off-lock pre-encoded node (skips redundant SQ8/RaBitQ encoding).
+    pub fn insert_prepared(&mut self, prepared: PreparedHnswNode) -> u32 {
+        if prepared.dim != self.dim || prepared.metric != self.metric {
+            return self.insert(prepared.trace_id, prepared.span_id, &prepared.exact_vec);
+        }
+        if let Some(&existing) = self.lookup.get(&(prepared.trace_id, prepared.span_id)) {
+            return existing;
+        }
+        if self.enforce_memory_budget() {
+            return u32::MAX;
+        }
+        let id = self.nodes.len() as u32;
+        let level = prepared.level.min(12);
+        let vec = prepared.adapted_vec;
+        self.nodes.push(HnswNode {
+            trace_id: prepared.trace_id,
+            span_id: prepared.span_id,
+            vector: prepared.vector,
+            rabitq: prepared.rabitq,
+            is_zero_norm: prepared.is_zero_norm,
+            neighbors: vec![Vec::new(); level + 1],
+        });
+        self.push_exact_if_budget_allows(&prepared.exact_vec);
+        self.lookup.insert((prepared.trace_id, prepared.span_id), id);
+
+        let Some(mut curr_ep) = self.entry_point else {
+            self.entry_point = Some(id);
+            self.max_level = level;
+            return id;
+        };
+
+        let mut curr_dist = self.dist_to_node(&vec, curr_ep);
+        for lc in (level + 1..=self.max_level).rev() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &nbr in &self.nodes[curr_ep as usize].neighbors[lc] {
+                    let d = self.dist_to_node(&vec, nbr);
+                    if d < curr_dist {
+                        curr_dist = d;
+                        curr_ep = nbr;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let top_connect = level.min(self.max_level);
+        for lc in (0..=top_connect).rev() {
+            let candidates = self.search_layer(&vec, curr_ep, self.ef_construction, lc, false);
+            let m_limit = if lc == 0 { self.m_max0 } else { self.m };
+            let mut selected: Vec<u32> = candidates
+                .iter()
+                .filter(|c| c.id != id && !self.deleted_nodes.contains(&c.id))
+                .take(m_limit)
+                .map(|c| c.id)
+                .collect();
+            if selected.is_empty() {
+                selected = candidates
+                    .iter()
+                    .filter(|c| c.id != id)
+                    .take(m_limit)
+                    .map(|c| c.id)
+                    .collect();
+            }
+            if let Some(first) = candidates.first() {
+                curr_ep = first.id;
+            }
+            self.nodes[id as usize].neighbors[lc] = selected.clone();
+            for &nbr in &selected {
+                if !self.nodes[nbr as usize].neighbors[lc].contains(&id) {
+                    self.nodes[nbr as usize].neighbors[lc].push(id);
+                }
+                if self.nodes[nbr as usize].neighbors[lc].len() > m_limit {
+                    self.prune_neighbors(nbr, lc, m_limit);
+                }
+            }
+        }
+
+        if level > self.max_level {
+            self.max_level = level;
+            self.entry_point = Some(id);
+        }
+        id
+    }
+
+    /// Apply a chunk of read-lock pre-linked nodes under a brief write lock.
+    pub fn insert_prelinked_chunk(&mut self, chunk: Vec<PrelinkedHnswNode>) {
+        for item in chunk {
+            let p = item.prepared;
+            if p.dim != self.dim || p.metric != self.metric {
+                self.insert(p.trace_id, p.span_id, &p.exact_vec);
+                continue;
+            }
+            if self.lookup.contains_key(&(p.trace_id, p.span_id)) {
+                continue;
+            }
+            if self.enforce_memory_budget() {
+                break;
+            }
+            if item.neighbors.is_empty()
+                || item.graph_generation != self.generation
+                || self.entry_point.is_none()
+            {
+                self.insert_prepared(p);
+                continue;
+            }
+            let id = self.nodes.len() as u32;
+            let level = p.level.min(12);
+            self.nodes.push(HnswNode {
+                trace_id: p.trace_id,
+                span_id: p.span_id,
+                vector: p.vector,
+                rabitq: p.rabitq,
+                is_zero_norm: p.is_zero_norm,
+                neighbors: vec![Vec::new(); level + 1],
+            });
+            self.push_exact_if_budget_allows(&p.exact_vec);
+            self.lookup.insert((p.trace_id, p.span_id), id);
+
+            let top_connect = level.min(self.max_level).min(item.neighbors.len().saturating_sub(1));
+            for lc in 0..=top_connect {
+                let m_limit = if lc == 0 { self.m_max0 } else { self.m };
+                let mut selected: Vec<u32> = Vec::with_capacity(item.neighbors[lc].len());
+                for &nbr in &item.neighbors[lc] {
+                    if nbr < id
+                        && !self.deleted_nodes.contains(&nbr)
+                        && lc < self.nodes[nbr as usize].neighbors.len()
+                        && !selected.contains(&nbr)
+                    {
+                        selected.push(nbr);
+                        if selected.len() >= m_limit {
+                            break;
+                        }
+                    }
+                }
+                if selected.is_empty()
+                    && let Some(ep) = self.entry_point
+                    && ep < id
+                    && lc < self.nodes[ep as usize].neighbors.len()
+                {
+                    selected.push(ep);
+                }
+                self.nodes[id as usize].neighbors[lc] = selected.clone();
+                for &nbr in &selected {
+                    if !self.nodes[nbr as usize].neighbors[lc].contains(&id) {
+                        self.nodes[nbr as usize].neighbors[lc].push(id);
+                    }
+                    if self.nodes[nbr as usize].neighbors[lc].len() > m_limit {
+                        self.prune_neighbors(nbr, lc, m_limit);
+                    }
+                }
+            }
+            if level > self.max_level {
+                self.max_level = level;
+                self.entry_point = Some(id);
+            }
+        }
+    }
+
     /// Insert a vector for `(trace_id, span_id)`. Preserves exact `f32` bits when `raw_vec.len() == dim`
     /// while building fast SQ8 + RaBitQ search codes.
     pub fn insert(&mut self, trace_id: TraceId, span_id: SpanId, raw_vec: &[f32]) -> u32 {
         if let Some(&existing) = self.lookup.get(&(trace_id, span_id)) {
             return existing;
+        }
+        if self.enforce_memory_budget() {
+            return u32::MAX;
         }
         let vec = adapt_to_dim(raw_vec, self.dim, self.metric == DistanceMetric::Cosine);
         let id = self.nodes.len() as u32;
@@ -468,7 +963,7 @@ impl HnswIndex {
             neighbors: vec![Vec::new(); level + 1],
         });
         if raw_vec.len() == self.dim {
-            self.exact_vectors.extend_from_slice(raw_vec);
+            self.push_exact_if_budget_allows(raw_vec);
         } else {
             let mut adapted = vec![0.0f32; self.dim];
             for (i, &val) in raw_vec.iter().enumerate() {
@@ -476,9 +971,8 @@ impl HnswIndex {
                     adapted[i % self.dim] += val;
                 }
             }
-            self.exact_vectors.extend_from_slice(&adapted);
+            self.push_exact_if_budget_allows(&adapted);
         }
-        self.exact_stats_cache.set(0, 0);
         self.lookup.insert((trace_id, span_id), id);
 
         let Some(mut curr_ep) = self.entry_point else {
@@ -883,12 +1377,479 @@ impl HnswIndex {
         }
     }
 
-    /// Serialize HNSW graph to `.thnsw` (v3 `THN3`) bytes in RAM with LZ4 graph + optional
-    /// bit-exact `TV01` lossless vector block & CRC32C.
+    fn encode_node_into(node: &HnswNode, raw: &mut Vec<u8>) {
+        raw.extend_from_slice(&node.trace_id.0);
+        raw.extend_from_slice(&node.span_id.0);
+        raw.extend_from_slice(&node.vector.min.to_le_bytes());
+        raw.extend_from_slice(&node.vector.scale.to_le_bytes());
+        raw.extend_from_slice(&node.vector.codes);
+        varint::encode_u64(node.neighbors.len() as u64, raw);
+        for layer in &node.neighbors {
+            varint::encode_u64(layer.len() as u64, raw);
+            for &nbr in layer {
+                varint::encode_u64(nbr as u64, raw);
+            }
+        }
+    }
+
+    fn decode_node_from(raw: &[u8], pos: &mut usize, dim: usize, total_nodes: usize) -> Result<HnswNode> {
+        let need = pos
+            .checked_add(32)
+            .and_then(|v| v.checked_add(dim))
+            .ok_or_else(|| DbError::Corruption("HNSW node offset overflow".into()))?;
+        if need > raw.len() {
+            return Err(DbError::Corruption("truncated HNSW node".into()));
+        }
+        let mut tid = [0u8; 16];
+        tid.copy_from_slice(&raw[*pos..*pos + 16]);
+        *pos += 16;
+        let mut sid = [0u8; 8];
+        sid.copy_from_slice(&raw[*pos..*pos + 8]);
+        *pos += 8;
+        let min = f32::from_le_bytes(raw[*pos..*pos + 4].try_into().unwrap());
+        *pos += 4;
+        let scale = f32::from_le_bytes(raw[*pos..*pos + 4].try_into().unwrap());
+        *pos += 4;
+        let codes = raw[*pos..*pos + dim].to_vec();
+        *pos += dim;
+        let layers_len = varint::decode_u64(raw, pos)? as usize;
+        if layers_len == 0 || layers_len > 65 {
+            return Err(DbError::Corruption(format!(
+                "invalid HNSW layers_len {layers_len}"
+            )));
+        }
+        let mut neighbors = Vec::with_capacity(layers_len);
+        for _ in 0..layers_len {
+            let llen = varint::decode_u64(raw, pos)? as usize;
+            if llen > 4096 {
+                return Err(DbError::Corruption(format!(
+                    "excessive HNSW neighbor list {llen}"
+                )));
+            }
+            let mut layer = Vec::with_capacity(llen);
+            for _ in 0..llen {
+                let nbr = varint::decode_u64(raw, pos)? as u32;
+                if (nbr as usize) >= total_nodes {
+                    return Err(DbError::Corruption(format!(
+                        "HNSW neighbor {nbr} out of bounds for {total_nodes} nodes"
+                    )));
+                }
+                layer.push(nbr);
+            }
+            neighbors.push(layer);
+        }
+        let sq8 = Sq8Vec { min, scale, codes };
+        let decoded_for_flags = sq8.decode();
+        let is_zero_norm = vec_is_zero_norm(&decoded_for_flags);
+        let rabitq = RaBitQCode::encode(&decoded_for_flags);
+        Ok(HnswNode {
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            vector: sq8,
+            rabitq,
+            is_zero_norm,
+            neighbors,
+        })
+    }
+
+    fn estimate_raw_graph_bytes(&self) -> usize {
+        // 32B header + dim codes + ~128B varint neighbor lists per node.
+        self.nodes
+            .len()
+            .saturating_mul(self.dim.saturating_add(160))
+            .saturating_add(64)
+    }
+
+    fn to_bytes_v4_chunked(&self) -> Result<Vec<u8>> {
+        let has_exact =
+            !self.exact_vectors.is_empty() && self.exact_start_node <= self.nodes.len();
+        let has_tombstones = !self.deleted_nodes.is_empty();
+        let mut flags = 0u8;
+        if has_exact {
+            flags |= THNSW_V4_FLAG_EXACT_CHUNKS;
+        }
+        if has_tombstones {
+            flags |= THNSW_V4_FLAG_TOMBSTONES;
+        }
+
+        // Partition graph nodes into LZ4 chunks each <= 32 MiB raw (eliminating both the
+        // 256 MiB LZ4 output limit and the 4 GiB u32 compressed payload limit).
+        let mut graph_chunks: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut chunk_raw = Vec::new();
+        let mut chunk_nodes = 0u32;
+        for node in &self.nodes {
+            let est_node = 32usize
+                .saturating_add(self.dim)
+                .saturating_add(node.neighbors.iter().map(|l| l.len() * 5 + 4).sum::<usize>());
+            if chunk_nodes > 0
+                && chunk_raw.len().saturating_add(est_node) > THN4_GRAPH_CHUNK_MAX_RAW_BYTES
+            {
+                let comp = lz4::compress(&chunk_raw);
+                crate::crypto::aead::zeroize_bytes(&mut chunk_raw);
+                graph_chunks.push((chunk_nodes, comp));
+                chunk_raw.clear();
+                chunk_nodes = 0;
+            }
+            Self::encode_node_into(node, &mut chunk_raw);
+            chunk_nodes += 1;
+        }
+        if chunk_nodes > 0 {
+            let comp = lz4::compress(&chunk_raw);
+            crate::crypto::aead::zeroize_bytes(&mut chunk_raw);
+            graph_chunks.push((chunk_nodes, comp));
+        }
+
+        // Encode tombstones incrementally in sorted delta-varint LZ4 chunks (zero graph rebuild!).
+        let mut tomb_chunks: Vec<(u32, Vec<u8>)> = Vec::new();
+        if has_tombstones {
+            let mut sorted_del: Vec<u32> = self.deleted_nodes.iter().copied().collect();
+            sorted_del.sort_unstable();
+            let mut t_raw = Vec::new();
+            let mut t_count = 0u32;
+            let mut prev = 0u32;
+            for id in sorted_del {
+                if t_count > 0 && t_raw.len() >= 16 * 1024 * 1024 {
+                    tomb_chunks.push((t_count, lz4::compress(&t_raw)));
+                    t_raw.clear();
+                    t_count = 0;
+                    prev = 0;
+                }
+                let delta = if t_count == 0 { id } else { id - prev };
+                varint::encode_u64(delta as u64, &mut t_raw);
+                prev = id;
+                t_count += 1;
+            }
+            if t_count > 0 {
+                tomb_chunks.push((t_count, lz4::compress(&t_raw)));
+            }
+        }
+
+        // Encode full-precision `f32` exact vectors in <= 16M-float `TV01` chunks (no 64M cap!).
+        let mut exact_chunks: Vec<(u32, Vec<u8>)> = Vec::new();
+        if has_exact {
+            let mut total_tv01_bytes = 0u64;
+            let exact_profile = if self.exact_vectors.len() > 4_000_000 {
+                CompressionProfile::Fast
+            } else {
+                self.compression_profile
+            };
+            for slice in self.exact_vectors.chunks(THN4_EXACT_CHUNK_MAX_ELEMS) {
+                let encoded = encode_f32_tensor_lossless(slice, exact_profile);
+                total_tv01_bytes = total_tv01_bytes.saturating_add(encoded.len() as u64);
+                exact_chunks.push((slice.len() as u32, encoded));
+            }
+            self.exact_stats_cache
+                .set(self.exact_vectors.len(), total_tv01_bytes);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(THNSW_V4_MAGIC);
+        out.push(flags);
+        out.extend_from_slice(&(self.dim as u32).to_le_bytes());
+        out.push(self.metric as u8);
+        out.extend_from_slice(&(self.max_level as u32).to_le_bytes());
+        match self.entry_point {
+            Some(ep) => {
+                out.push(1);
+                out.extend_from_slice(&ep.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&(self.nodes.len() as u64).to_le_bytes());
+        let g_count = u32::try_from(graph_chunks.len())
+            .map_err(|_| DbError::Codec("THN4 graph chunk count exceeds u32::MAX".into()))?;
+        out.extend_from_slice(&g_count.to_le_bytes());
+        for (c_nodes, comp) in &graph_chunks {
+            let clen = u32::try_from(comp.len())
+                .map_err(|_| DbError::Codec("THN4 graph chunk exceeds u32::MAX".into()))?;
+            out.extend_from_slice(&c_nodes.to_le_bytes());
+            out.extend_from_slice(&clen.to_le_bytes());
+            out.extend_from_slice(comp);
+            out.extend_from_slice(&crc32c(comp).to_le_bytes());
+        }
+        if has_tombstones {
+            out.extend_from_slice(&(self.deleted_nodes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(tomb_chunks.len() as u32).to_le_bytes());
+            for (c_cnt, comp) in &tomb_chunks {
+                let clen = u32::try_from(comp.len())
+                    .map_err(|_| DbError::Codec("THN4 tombstone chunk exceeds u32::MAX".into()))?;
+                out.extend_from_slice(&c_cnt.to_le_bytes());
+                out.extend_from_slice(&clen.to_le_bytes());
+                out.extend_from_slice(comp);
+                out.extend_from_slice(&crc32c(comp).to_le_bytes());
+            }
+        }
+        if has_exact {
+            out.extend_from_slice(&(self.exact_start_node as u64).to_le_bytes());
+            out.extend_from_slice(&(exact_chunks.len() as u32).to_le_bytes());
+            for (c_elems, tv01) in &exact_chunks {
+                let tlen = u32::try_from(tv01.len())
+                    .map_err(|_| DbError::Codec("THN4 TV01 chunk exceeds u32::MAX".into()))?;
+                out.extend_from_slice(&c_elems.to_le_bytes());
+                out.extend_from_slice(&tlen.to_le_bytes());
+                out.extend_from_slice(tv01);
+                out.extend_from_slice(&crc32c(tv01).to_le_bytes());
+            }
+        }
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    fn from_bytes_v4(bytes: &[u8]) -> Result<Self> {
+        let body = &bytes[4..bytes.len() - 4];
+        let mut pos = 0usize;
+        let read_u8 = |p: &mut usize| -> Result<u8> {
+            let v = *body
+                .get(*p)
+                .ok_or_else(|| DbError::Corruption("truncated THN4 header".into()))?;
+            *p += 1;
+            Ok(v)
+        };
+        let read_u32 = |p: &mut usize| -> Result<u32> {
+            if p.saturating_add(4) > body.len() {
+                return Err(DbError::Corruption("truncated THN4 u32".into()));
+            }
+            let v = u32::from_le_bytes(body[*p..*p + 4].try_into().unwrap());
+            *p += 4;
+            Ok(v)
+        };
+        let read_u64 = |p: &mut usize| -> Result<u64> {
+            if p.saturating_add(8) > body.len() {
+                return Err(DbError::Corruption("truncated THN4 u64".into()));
+            }
+            let v = u64::from_le_bytes(body[*p..*p + 8].try_into().unwrap());
+            *p += 8;
+            Ok(v)
+        };
+
+        let flags = read_u8(&mut pos)?;
+        if (flags & !(THNSW_V4_FLAG_EXACT_CHUNKS | THNSW_V4_FLAG_TOMBSTONES)) != 0 {
+            return Err(DbError::Corruption(format!(
+                "unknown THN4 header flags {flags:#04x}"
+            )));
+        }
+        let dim = read_u32(&mut pos)? as usize;
+        if dim == 0 || dim > 65_536 {
+            return Err(DbError::Corruption(format!("invalid HNSW dim {dim}")));
+        }
+        let metric = match read_u8(&mut pos)? {
+            1 => DistanceMetric::L2,
+            2 => DistanceMetric::Dot,
+            _ => DistanceMetric::Cosine,
+        };
+        let max_level = read_u32(&mut pos)? as usize;
+        if max_level > 64 {
+            return Err(DbError::Corruption(format!(
+                "invalid HNSW max_level {max_level}"
+            )));
+        }
+        let has_ep = read_u8(&mut pos)?;
+        let entry_point = if has_ep != 0 {
+            Some(read_u32(&mut pos)?)
+        } else {
+            None
+        };
+        let n_u64 = read_u64(&mut pos)?;
+        if n_u64 > u32::MAX as u64 {
+            return Err(DbError::Corruption(format!(
+                "THN4 node count {n_u64} exceeds u32 node ID space"
+            )));
+        }
+        let n = n_u64 as usize;
+        if let Some(ep) = entry_point {
+            if (ep as usize) >= n {
+                return Err(DbError::Corruption(format!(
+                    "HNSW entry_point {ep} out of bounds for {n} nodes"
+                )));
+            }
+        } else if n > 0 {
+            return Err(DbError::Corruption(
+                "HNSW has nodes but missing entry_point".into(),
+            ));
+        }
+
+        let graph_chunk_count = read_u32(&mut pos)? as usize;
+        let mut nodes = Vec::with_capacity(n.min(4096));
+        let mut decoded_nodes = 0usize;
+        for _ in 0..graph_chunk_count {
+            let chunk_nodes = read_u32(&mut pos)? as usize;
+            let comp_len = read_u32(&mut pos)? as usize;
+            let comp_end = pos
+                .checked_add(comp_len)
+                .ok_or_else(|| DbError::Corruption("THN4 graph chunk length overflow".into()))?;
+            if comp_end.saturating_add(4) > body.len() {
+                return Err(DbError::Corruption("truncated THN4 graph chunk".into()));
+            }
+            let comp = &body[pos..comp_end];
+            pos = comp_end;
+            let chunk_crc = read_u32(&mut pos)?;
+            if crc32c(comp) != chunk_crc {
+                return Err(DbError::Corruption("THN4 graph chunk CRC32C mismatch".into()));
+            }
+            let mut raw = lz4::decompress(comp)?;
+            let mut rpos = 0usize;
+            let chunk_res: Result<()> = (|| {
+                for _ in 0..chunk_nodes {
+                    if decoded_nodes >= n {
+                        return Err(DbError::Corruption(
+                            "THN4 graph chunk exceeds declared node_count".into(),
+                        ));
+                    }
+                    let node = Self::decode_node_from(&raw, &mut rpos, dim, n)?;
+                    nodes.push(node);
+                    decoded_nodes += 1;
+                }
+                Ok(())
+            })();
+            crate::crypto::aead::zeroize_bytes(&mut raw);
+            chunk_res?;
+        }
+        if decoded_nodes != n {
+            return Err(DbError::Corruption(format!(
+                "THN4 decoded {decoded_nodes} nodes != declared {n}"
+            )));
+        }
+
+        let mut deleted_nodes: HashSet<u32> = HashSet::new();
+        if (flags & THNSW_V4_FLAG_TOMBSTONES) != 0 {
+            let declared_del = read_u64(&mut pos)? as usize;
+            let tomb_chunk_count = read_u32(&mut pos)? as usize;
+            for _ in 0..tomb_chunk_count {
+                let c_cnt = read_u32(&mut pos)? as usize;
+                let comp_len = read_u32(&mut pos)? as usize;
+                let comp_end = pos
+                    .checked_add(comp_len)
+                    .ok_or_else(|| DbError::Corruption("THN4 tombstone length overflow".into()))?;
+                if comp_end.saturating_add(4) > body.len() {
+                    return Err(DbError::Corruption("truncated THN4 tombstone chunk".into()));
+                }
+                let comp = &body[pos..comp_end];
+                pos = comp_end;
+                let chunk_crc = read_u32(&mut pos)?;
+                if crc32c(comp) != chunk_crc {
+                    return Err(DbError::Corruption(
+                        "THN4 tombstone chunk CRC32C mismatch".into(),
+                    ));
+                }
+                let raw = lz4::decompress(comp)?;
+                let mut rpos = 0usize;
+                let mut prev = 0u32;
+                for i in 0..c_cnt {
+                    let delta = varint::decode_u64(&raw, &mut rpos)? as u32;
+                    let id = if i == 0 {
+                        delta
+                    } else {
+                        prev.checked_add(delta).ok_or_else(|| {
+                            DbError::Corruption("THN4 tombstone id overflow".into())
+                        })?
+                    };
+                    if (id as usize) >= n {
+                        return Err(DbError::Corruption(format!(
+                            "THN4 tombstone id {id} out of bounds for {n} nodes"
+                        )));
+                    }
+                    deleted_nodes.insert(id);
+                    prev = id;
+                }
+            }
+            if deleted_nodes.len() != declared_del {
+                return Err(DbError::Corruption(format!(
+                    "THN4 tombstone count {} != declared {declared_del}",
+                    deleted_nodes.len()
+                )));
+            }
+        }
+
+        let mut lookup = HashMap::with_capacity(n.saturating_sub(deleted_nodes.len()).min(4096));
+        for (id, node) in nodes.iter().enumerate() {
+            let id_u32 = id as u32;
+            if !deleted_nodes.contains(&id_u32) {
+                lookup.insert((node.trace_id, node.span_id), id_u32);
+            }
+        }
+
+        let (exact_start_node, exact_vectors, exact_comp_bytes) =
+            if (flags & THNSW_V4_FLAG_EXACT_CHUNKS) != 0 {
+                let start_node = read_u64(&mut pos)? as usize;
+                if start_node > n {
+                    return Err(DbError::Corruption(format!(
+                        "THN4 exact_start_node {start_node} exceeds node count {n}"
+                    )));
+                }
+                let expected_elems = (n - start_node)
+                    .checked_mul(dim)
+                    .ok_or_else(|| DbError::Corruption("THN4 exact vector element overflow".into()))?;
+                let exact_chunk_count = read_u32(&mut pos)? as usize;
+                let mut exact = Vec::with_capacity(expected_elems);
+                let mut total_tv01 = 0u64;
+                for _ in 0..exact_chunk_count {
+                    let c_elems = read_u32(&mut pos)? as usize;
+                    let tlen = read_u32(&mut pos)? as usize;
+                    let tend = pos
+                        .checked_add(tlen)
+                        .ok_or_else(|| DbError::Corruption("THN4 TV01 length overflow".into()))?;
+                    if tend.saturating_add(4) > body.len() {
+                        return Err(DbError::Corruption("truncated THN4 TV01 chunk".into()));
+                    }
+                    let tv01 = &body[pos..tend];
+                    pos = tend;
+                    let chunk_crc = read_u32(&mut pos)?;
+                    if crc32c(tv01) != chunk_crc {
+                        return Err(DbError::Corruption(
+                            "THN4 TV01 chunk CRC32C mismatch".into(),
+                        ));
+                    }
+                    let decoded = decode_f32_tensor_lossless(tv01, c_elems)?;
+                    if decoded.len() != c_elems {
+                        return Err(DbError::Corruption(format!(
+                            "THN4 TV01 decoded {} elements != declared {c_elems}",
+                            decoded.len()
+                        )));
+                    }
+                    exact.extend_from_slice(&decoded);
+                    total_tv01 = total_tv01.saturating_add(tv01.len() as u64);
+                }
+                if exact.len() != expected_elems {
+                    return Err(DbError::Corruption(format!(
+                        "THN4 total exact elements {} != expected {expected_elems}",
+                        exact.len()
+                    )));
+                }
+                (start_node, exact, total_tv01)
+            } else {
+                (n, Vec::new(), 0u64)
+            };
+
+        if pos != body.len() {
+            return Err(DbError::Corruption("trailing bytes in THN4 file".into()));
+        }
+        let mut idx = HnswIndex::new(dim, metric);
+        idx.max_level = max_level;
+        idx.entry_point = entry_point;
+        idx.nodes = nodes;
+        idx.lookup = lookup;
+        idx.deleted_nodes = deleted_nodes;
+        idx.exact_start_node = exact_start_node;
+        idx.exact_vectors = exact_vectors;
+        idx.exact_stats_cache = ExactStatsCache::new(idx.exact_vectors.len(), exact_comp_bytes);
+        Ok(idx)
+    }
+
+    /// Serialize HNSW graph to `.thnsw` bytes in RAM (`THN3` for small clean graphs for seamless
+    /// backward compatibility; chunked `THN4` automatically for large graphs >200 MiB raw,
+    /// >64M exact `f32` elements, >10M nodes, or incremental tombstone persistence without rebuild).
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        if !self.deleted_nodes.is_empty() {
+        // Compact only when tombstones exceed half of a sizable graph; otherwise persist
+        // tombstones incrementally in `THN4` without triggering an O(N log N) rebuild on save!
+        if !self.deleted_nodes.is_empty()
+            && self.nodes.len() >= 1024
+            && self.deleted_nodes.len().saturating_mul(2) > self.nodes.len()
+        {
             let mut compacted = HnswIndex::new(self.dim, self.metric);
             compacted.set_compression_profile(self.compression_profile);
+            compacted.memory_budget_bytes = self.memory_budget_bytes;
+            compacted.exact_vectors_dropped_for_budget = self.exact_vectors_dropped_for_budget;
             for (idx, node) in self.nodes.iter().enumerate() {
                 if self.deleted_nodes.contains(&(idx as u32)) {
                     continue;
@@ -901,6 +1862,13 @@ impl HnswIndex {
                 }
             }
             return compacted.to_bytes();
+        }
+        let need_v4 = !self.deleted_nodes.is_empty()
+            || self.nodes.len() > 10_000_000
+            || self.exact_vectors.len() > MAX_TENSOR_ELEMS
+            || self.estimate_raw_graph_bytes() > THN3_SAFE_RAW_BYTES_LIMIT;
+        if need_v4 {
+            return self.to_bytes_v4_chunked();
         }
         let mut raw = Vec::new();
         varint::encode_u64(self.dim as u64, &mut raw);
@@ -915,23 +1883,17 @@ impl HnswIndex {
         }
         varint::encode_u64(self.nodes.len() as u64, &mut raw);
         for node in &self.nodes {
-            raw.extend_from_slice(&node.trace_id.0);
-            raw.extend_from_slice(&node.span_id.0);
-            raw.extend_from_slice(&node.vector.min.to_le_bytes());
-            raw.extend_from_slice(&node.vector.scale.to_le_bytes());
-            raw.extend_from_slice(&node.vector.codes);
-            varint::encode_u64(node.neighbors.len() as u64, &mut raw);
-            for layer in &node.neighbors {
-                varint::encode_u64(layer.len() as u64, &mut raw);
-                for &nbr in layer {
-                    varint::encode_u64(nbr as u64, &mut raw);
-                }
-            }
+            Self::encode_node_into(node, &mut raw);
+        }
+        if raw.len() > THN3_SAFE_RAW_BYTES_LIMIT {
+            crate::crypto::aead::zeroize_bytes(&mut raw);
+            return self.to_bytes_v4_chunked();
         }
         let comp = lz4::compress(&raw);
         crate::crypto::aead::zeroize_bytes(&mut raw);
-        let comp_len = u32::try_from(comp.len())
-            .map_err(|_| DbError::Codec("HNSW graph payload exceeds u32::MAX".into()))?;
+        let Ok(comp_len) = u32::try_from(comp.len()) else {
+            return self.to_bytes_v4_chunked();
+        };
 
         let has_exact = !self.exact_vectors.is_empty()
             && self.exact_vectors.len() <= MAX_TENSOR_ELEMS
@@ -951,8 +1913,9 @@ impl HnswIndex {
         out.extend_from_slice(&comp_len.to_le_bytes());
         out.extend_from_slice(&comp);
         if let Some(ref tv01) = tv01_block {
-            let tv01_len = u32::try_from(tv01.len())
-                .map_err(|_| DbError::Codec("TV01 exact-vector block exceeds u32::MAX".into()))?;
+            let Ok(tv01_len) = u32::try_from(tv01.len()) else {
+                return self.to_bytes_v4_chunked();
+            };
             out.push(THNSW_V3_FLAG_EXACT_VECTORS);
             out.extend_from_slice(&(self.exact_start_node as u64).to_le_bytes());
             out.extend_from_slice(&tv01_len.to_le_bytes());
@@ -966,12 +1929,19 @@ impl HnswIndex {
         Ok(out)
     }
 
-    /// Deserialize HNSW graph from `.thnsw` bytes in RAM (supports v3 `THN3` and legacy `THNS`).
+    /// Deserialize HNSW graph from `.thnsw` bytes in RAM (supports v4 `THN4`, v3 `THN3`, and legacy `THNS`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 8 {
             return Err(DbError::Corruption("truncated .thnsw file".into()));
         }
         let magic = &bytes[0..4];
+        let stored_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        if crc32c(&bytes[..bytes.len() - 4]) != stored_crc {
+            return Err(DbError::Corruption("CRC32C mismatch in .thnsw".into()));
+        }
+        if magic == THNSW_V4_MAGIC {
+            return Self::from_bytes_v4(bytes);
+        }
         let is_v3 = if magic == THNSW_V3_MAGIC {
             true
         } else if magic == THNSW_MAGIC {
@@ -979,10 +1949,6 @@ impl HnswIndex {
         } else {
             return Err(DbError::Corruption("invalid .thnsw magic".into()));
         };
-        let stored_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
-        if crc32c(&bytes[..bytes.len() - 4]) != stored_crc {
-            return Err(DbError::Corruption("CRC32C mismatch in .thnsw".into()));
-        }
 
         let body = &bytes[4..bytes.len() - 4];
         let (mut raw, trailer) = if is_v3 {
@@ -1301,6 +2267,44 @@ fn adapt_to_dim(raw: &[f32], dim: usize, normalize: bool) -> Vec<f32> {
 
 fn distance_sq8(a: &[f32], b: &Sq8Vec, metric: DistanceMetric) -> f32 {
     crate::query::simd::simd_sq8_distance(a, &b.codes, b.min, b.scale, metric as u8)
+}
+
+/// Compute `(distance, similarity)` between two equal-dimension vectors under `metric`.
+/// Returns `None` for cosine metric when either vector has zero or non-finite L2 norm.
+pub fn exact_distance_and_similarity(
+    query: &[f32],
+    target: &[f32],
+    metric: DistanceMetric,
+) -> Option<(f32, f32)> {
+    if query.len() != target.len() || query.is_empty() {
+        return None;
+    }
+    match metric {
+        DistanceMetric::Cosine => {
+            if vec_is_zero_norm(query) || vec_is_zero_norm(target) {
+                return None;
+            }
+            let sim = cosine_similarity(query, target).clamp(-1.0, 1.0);
+            let dist = (1.0 - sim).max(0.0);
+            Some((dist, sim))
+        }
+        DistanceMetric::L2 => {
+            let mut sum = 0.0f32;
+            for (&a, &b) in query.iter().zip(target.iter()) {
+                let d = a - b;
+                sum += d * d;
+            }
+            let dist = sum.sqrt();
+            Some((dist, 1.0 / (1.0 + dist)))
+        }
+        DistanceMetric::Dot => {
+            let mut dot = 0.0f32;
+            for (&a, &b) in query.iter().zip(target.iter()) {
+                dot += a * b;
+            }
+            Some((-dot, dot))
+        }
+    }
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {

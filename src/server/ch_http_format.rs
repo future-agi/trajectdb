@@ -1698,6 +1698,7 @@ pub(crate) fn is_clickhouse_readonly_allowed_stmt(stmt: &crate::query::ast::Stat
         | Statement::ReleaseSavepoint { .. }
         | Statement::RollbackToSavepoint { .. }
         | Statement::SetRole { .. }
+        | Statement::SetRuntimeSetting { .. }
         | Statement::UseDatabase { .. }
         | Statement::Listen { .. } => false,
         Statement::SetOp { left, right, .. } => {

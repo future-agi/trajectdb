@@ -94,8 +94,13 @@ pub struct BulkConvertConfig {
     pub compression_profile: CompressionProfile,
     /// Optional AEAD encryption `KeyRing` for at-rest encryption across shards & object store.
     pub key_ring: Option<KeyRing>,
-    /// Whether to generate semantic sketch embeddings during bulk ingest (default `true`).
+    /// Whether to generate semantic sketch embeddings during bulk ingest (default `false` —
+    /// avoids multi-hundred-MiB `.thnsw` bloat on offline analytical shards unless opted in).
     pub auto_sketch_embeddings: bool,
+    /// Payloads below this byte threshold (single-message `input_messages` without parts/tool_calls,
+    /// `output_text`, `tool_args`, `tool_result`) stay inline in columnar `.tseg` row groups instead
+    /// of creating Merkle-DAG node & pack index records (default `512` bytes; `0` = always offload).
+    pub merkle_inline_payload_threshold_bytes: usize,
     /// Whether to run `verify_integrity()` on every converted shard before completion (default `true`).
     pub verify_integrity: bool,
 }
@@ -121,7 +126,8 @@ impl Default for BulkConvertConfig {
             segment_bytes: 128 * 1024 * 1024,
             compression_profile: CompressionProfile::Balanced,
             key_ring: None,
-            auto_sketch_embeddings: true,
+            auto_sketch_embeddings: false,
+            merkle_inline_payload_threshold_bytes: 512,
             verify_integrity: true,
         }
     }
@@ -273,7 +279,7 @@ impl StorageBreakdown {
         match (is_nested, top, ext) {
             (_, _, "didx") => (&mut self.disk_index, false),
             (true, "chunks" | "merkle_idx", _) => (&mut self.merkle_dag, false),
-            (true, "wal", _) => (&mut self.wal, false),
+            (true, "wal" | "wal_archive", _) => (&mut self.wal, false),
             (true, "eval_lsm", _) => (&mut self.eval_lsm, false),
             (_, _, "tidx") if is_pack_index => (&mut self.merkle_dag, false),
             (_, _, "tseg") => (&mut self.column_segments, true),
@@ -1175,6 +1181,7 @@ fn run_bulk_convert_inner(
         db_cfg.compression_profile = cfg.compression_profile;
         db_cfg.key_ring = cfg.key_ring.clone();
         db_cfg.auto_sketch_embeddings = cfg.auto_sketch_embeddings;
+        db_cfg.merkle_inline_payload_threshold_bytes = cfg.merkle_inline_payload_threshold_bytes;
         db_cfg.async_secondary_indexing = true;
         // Disk-paged `.tidx` FST already indexes every flushed `.tseg`; skipping the 250k-doc
         // per-shard in-RAM `FullTextIndex` saves ~60-80 GiB RAM on 8-shard bulk conversions!
@@ -1402,6 +1409,13 @@ fn run_bulk_convert_inner(
                 let stats = db.stats()?;
                 // Release the TrajectDb handle (caches + indexes) BEFORE acquiring `verify_gate`!
                 drop(db);
+                // Offline bulk-converted shards start fresh from flushed, compacted segments; drop
+                // build-time `wal_archive/` history so offline shards do not carry uncompressed
+                // conversion-time WAL logs alongside sealed `.tseg`/`.ctseg` files.
+                let wal_archive_dir = shard_dir.join("wal_archive");
+                if wal_archive_dir.exists() {
+                    let _ = fs::remove_dir_all(&wal_archive_dir);
+                }
                 let integrity_ok = if do_verify {
                     let _verify_guard = verify_gate.lock().unwrap_or_else(|e| e.into_inner());
                     let scrub = crate::storage::scrubber::scrub_directory_with_keyring(

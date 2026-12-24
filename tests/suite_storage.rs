@@ -232,5 +232,11 @@ mod tra53_replay;
 mod e2e_object_store_primary_manifest_refresh;
 #[path = "e2e_vector_hnsw_ivf_lww_erasure.rs"]
 mod e2e_vector_hnsw_ivf_lww_erasure;
+#[path = "e2e_parallel_vector_indexing_no_stall.rs"]
+mod e2e_parallel_vector_indexing_no_stall;
+#[path = "e2e_vector_scale_reopen_and_ram_cap.rs"]
+mod e2e_vector_scale_reopen_and_ram_cap;
+#[path = "e2e_short_span_storage_efficiency.rs"]
+mod e2e_short_span_storage_efficiency;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;

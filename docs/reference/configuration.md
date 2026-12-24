@@ -70,6 +70,9 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `cli_bare_admin_keys` | `Vec::new()` |
 | `max_query_ms` | `Some(30_000)` |
 | `max_query_memory_bytes` | `256 * 1024 * 1024` |
+| `max_vector_memory_bytes` | `None` |
+| `ivf_cache_bytes` | `None` |
+| `merkle_inline_payload_threshold_bytes` | `0` |
 | `query_spill_threshold_bytes` | `None` |
 | `encryption_key` | `None` |
 | `key_ring` | `None` |
@@ -152,6 +155,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--iceberg-refresh-query` | value | `TRAJECTDB_ICEBERG_REFRESH_QUERY` | SELECT * FROM spans |
 | `--iceberg-refresh-table` | value | `TRAJECTDB_ICEBERG_REFRESH_TABLE` | spans |
 | `--iceberg-refresh-target` | value | `TRAJECTDB_ICEBERG_REFRESH_TARGET` | Unset |
+| `--ivf-cache-mb` | value | `TRAJECTDB_IVF_CACHE_MB` | 64 MiB |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
 | `--kms-cache-ttl-secs` | value | `TRAJECTDB_KMS_CACHE_TTL_SECS` | 300 s |
 | `--kms-client-cert` | value | `TRAJECTDB_KMS_CLIENT_CERT` | Unset |
@@ -166,6 +170,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
 | `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
+| `--max-vector-memory-mb` | value | `TRAJECTDB_MAX_VECTOR_MEMORY_MB` | Unset (unbounded) |
+| `--merkle-inline-threshold-bytes` | value | `TRAJECTDB_MERKLE_INLINE_THRESHOLD_BYTES` | 0 bytes (always offload non-empty payloads to Merkle-DAG; 512 bytes in bulk-convert) |
 | `--multi-raft-allowed-peers` | value | `TRAJECTDB_RAFT_ALLOWED_PEERS` | Unset |
 | `--multi-raft-bind` | value | `TRAJECTDB_MULTI_RAFT_BIND` | Unset |
 | `--multi-raft-ca` | value | `TRAJECTDB_MULTI_RAFT_CA` | Unset |
@@ -271,6 +277,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 64–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--http-max-pending-per-ip` | value | `TRAJECTDB_HTTP_MAX_PENDING_PER_IP` | 0 (no cap). Applies on Unix only; other targets accept it and apply no cap |
 | `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768, at most 3/4 of the open-file limit, the serving share of the connection descriptor budget and RAM / 16 KiB (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--ivf-cache-mb` | value | `TRAJECTDB_IVF_CACHE_MB` | 64 MiB |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
 | `--kms-cache-ttl-secs` | value | `TRAJECTDB_KMS_CACHE_TTL_SECS` | 300 s |
 | `--kms-client-cert` | value | `TRAJECTDB_KMS_CLIENT_CERT` | Unset |
@@ -286,6 +293,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--manifest-poll-ms` | value | `TRAJECTDB_MANIFEST_POLL_MS` | 500 ms |
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
 | `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
+| `--max-vector-memory-mb` | value | `TRAJECTDB_MAX_VECTOR_MEMORY_MB` | Unset (unbounded) |
 | `--node-id` | value | `TRAJECTDB_NODE_ID` | POD_NAME, HOSTNAME, then reader-0 |
 | `--nvme-cache-dir` | value | `TRAJECTDB_NVME_CACHE_DIR` | Unset |
 | `--nvme-cache-gb` | value | `TRAJECTDB_NVME_CACHE_GB` | Unset (MiB options apply) |

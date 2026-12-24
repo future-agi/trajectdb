@@ -7888,6 +7888,11 @@ fn exec_pg_sql(
     }
 
     // Simple and extended queries meet here after parameter substitution.
+    let pg_tenant = ctx
+        .role
+        .map(|r| db.role_tenant_label(r))
+        .unwrap_or_else(|| "*".into());
+    let _tenant_guard = super::QueryTenantGuard::enter(pg_tenant, Some(ctx.session_id.to_string()));
     let (governor, wait_timeout) = SESSION_GOVERNOR.get().unwrap_or_else(|| {
         (
             super::global_query_governor(),
