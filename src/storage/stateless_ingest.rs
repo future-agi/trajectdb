@@ -7431,6 +7431,7 @@ impl StatelessS3ServerEngine {
             let mut any_materialized = false;
             let mut next_segments: Vec<StatelessSegmentMeta> = Vec::with_capacity(segments.len());
             let mut next_selected: Vec<RoaringBitmap32> = Vec::with_capacity(selected.len());
+            let mut deferred_remaps: Vec<(Range<usize>, HashSet<SpanLwwKey>)> = Vec::new();
             for ((seg, sel), seg_losers) in segments.into_iter().zip(selected).zip(losers.iter()) {
                 let mut spans = self.read_spans(&seg, None)?;
                 let mut keys_to_remap = HashSet::new();
@@ -7462,26 +7463,41 @@ impl StatelessS3ServerEngine {
                         "missing stateless materialized partial winners".into(),
                     ));
                 }
+                let rep_start = next_segments.len();
                 for rep in replacements {
-                    let mut rep_sel = RoaringBitmap32::new();
-                    if !keys_to_remap.is_empty() {
-                        for (row, sp) in self.read_spans(&rep, None)?.into_iter().enumerate() {
-                            if keys_to_remap.remove(&sp.lww_key()) {
-                                rep_sel.insert(row as u32);
-                            }
-                        }
-                    }
                     next_segments.push(rep);
-                    next_selected.push(rep_sel);
+                    next_selected.push(RoaringBitmap32::new());
                 }
+                let rep_end = next_segments.len();
                 if !keys_to_remap.is_empty() {
-                    return Err(DbError::Storage("lost stateless delete winners".into()));
+                    deferred_remaps.push((rep_start..rep_end, keys_to_remap));
                 }
             }
             segments = next_segments;
             selected = next_selected;
             if any_materialized {
                 losers = self.superseded_rows(&segments)?;
+                // Defer Pass-1 winner remapping until `losers` is recomputed across the split
+                // replacements so an earlier superseded copy in `rep0` never steals selection from
+                // the actual winning row in `rep1`.
+                for (rep_range, mut keys_to_remap) in deferred_remaps {
+                    for seg_idx in rep_range {
+                        if keys_to_remap.is_empty() {
+                            break;
+                        }
+                        for (row, sp) in self.read_spans(&segments[seg_idx], None)?.into_iter().enumerate() {
+                            if losers[seg_idx].contains(row as u32) {
+                                continue;
+                            }
+                            if keys_to_remap.remove(&sp.lww_key()) {
+                                selected[seg_idx].insert(row as u32);
+                            }
+                        }
+                    }
+                    if !keys_to_remap.is_empty() {
+                        return Err(DbError::Storage("lost stateless delete winners".into()));
+                    }
+                }
                 for k in &materialize_keys {
                     surviving_partial_keys.remove(k);
                 }
@@ -9937,6 +9953,157 @@ mod tests {
         assert_eq!(materialized.status_message, "updated_status");
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_stateless_pass1_materialization_split_never_maps_loser_as_winner() {
+        use crate::model::span::PartialSpanMask;
+        use std::collections::BTreeSet;
+
+        // Reusable 2 MiB compressible status payload so ~66 spans cross the 128 MiB
+        // `STATELESS_COMPACT_TARGET_BYTES` split boundary quickly without JSON overhead.
+        let big_msg = "a".repeat(2 * 1024 * 1024);
+
+        // Run both Subcase A (rep0 has loser K_v1 plus surviving spans) and Subcase B
+        // (rep0 has ONLY losers including K_v1, so Pass 2 retires rep0 while K_v2 is in rep1).
+        for (subcase, rep0_has_survivors) in [("subcase_a_mixed_rep0", true), ("subcase_b_loser_only_rep0", false)] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let cache_dir = std::env::temp_dir().join(format!(
+                "tdb_stateless_pass1_split_{subcase}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let cfg = StatelessS3Config {
+                max_batch_spans: 10_000,
+                max_batch_bytes: 512 * 1024 * 1024,
+                max_retry_bytes: 512 * 1024 * 1024,
+                flush_interval_ms: 60_000,
+                local_cache_dir: cache_dir.clone(),
+                max_cache_bytes: 64 * 1024 * 1024,
+                prefix: format!("pass1-split-{subcase}"),
+                durability: StatelessDurability::Async,
+                ..StatelessS3Config::default()
+            };
+            let engine = StatelessS3ServerEngine::new(Arc::clone(&store), cfg, None).unwrap();
+
+            // Base revision of partial winner P in seg 0, matching erasure predicate.
+            let partial_tid = TraceId::new_random();
+            let partial_sid = SpanId::new_random();
+            let mut p_v1 = make_span(1_700_000_000_000_000_000, "gpt-4o");
+            p_v1.trace_id = partial_tid;
+            p_v1.span_id = partial_sid;
+            p_v1.user_id = "erase_target".into();
+            p_v1.name = format!("base_name_{subcase}");
+            p_v1.status_message = "old_status".into();
+            p_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+            engine.ingest(vec![p_v1]).unwrap();
+            engine.flush().unwrap();
+
+            // Key K has BOTH its superseded loser K_v1 (at earliest ts, landing in rep0)
+            // AND its selected winner K_v2 (at latest ts, landing in rep1) inside seg 1
+            // alongside partial winner P_v2 (forcing Pass-1 materialization split on seg 1).
+            let k_tid = TraceId::new_random();
+            let k_sid = SpanId::new_random();
+            let mut k_v1 = make_span(1_700_000_000_000_000_001, "gpt-4o");
+            k_v1.trace_id = k_tid;
+            k_v1.span_id = k_sid;
+            k_v1.user_id = "keep_user".into();
+            k_v1.status_message = big_msg.clone();
+            k_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+
+            let mut seg1_spans: Vec<Span> = Vec::with_capacity(68);
+            seg1_spans.push(k_v1);
+
+            let mut filler_winners: Vec<Span> = Vec::new();
+            for i in 0..65u64 {
+                let mut sp = make_span(1_700_000_000_000_000_002 + i, "gpt-4o");
+                sp.user_id = "keep_user".into();
+                sp.status_message = big_msg.clone();
+                if !rep0_has_survivors {
+                    // Supersede every filler span in seg 2 so rep0 holds 100% losers.
+                    sp.attributes.insert("_version".into(), JsonValue::Int(1));
+                    let mut win = make_span(1_700_000_000_000_001_000 + i, "gpt-4o");
+                    win.trace_id = sp.trace_id;
+                    win.span_id = sp.span_id;
+                    win.user_id = "keep_user".into();
+                    win.status_message = format!("filler_winner_{i}");
+                    win.attributes.insert("_version".into(), JsonValue::Int(2));
+                    filler_winners.push(win);
+                }
+                seg1_spans.push(sp);
+            }
+
+            let mut k_v2 = make_span(1_700_000_000_000_000_500, "gpt-4o");
+            k_v2.trace_id = k_tid;
+            k_v2.span_id = k_sid;
+            k_v2.user_id = "erase_target".into();
+            k_v2.status_message = "k_winner_to_erase".into();
+            k_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+            seg1_spans.push(k_v2);
+
+            let mut p_v2 = make_span(1_700_000_000_000_000_501, "gpt-4o");
+            p_v2.trace_id = partial_tid;
+            p_v2.span_id = partial_sid;
+            p_v2.user_id = "keep_user".into();
+            p_v2.name = String::new();
+            p_v2.status_message = format!("updated_partial_{subcase}");
+            p_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+            p_v2.set_partial_mask(Some(&PartialSpanMask {
+                present: PartialSpanMask::BIT_USER_ID | PartialSpanMask::BIT_STATUS_MESSAGE,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            }));
+            seg1_spans.push(p_v2);
+
+            // Prove deterministically that Pass-1 split places K_v1 in chunks[0] and K_v2 in chunks[1].
+            let chunks = split_spans_into_bounded_chunks(&seg1_spans);
+            assert!(chunks.len() >= 2, "{subcase}: expected >= 2 bounded chunks");
+            assert!(
+                chunks[0]
+                    .iter()
+                    .any(|s| s.trace_id == k_tid && s.span_id == k_sid && s.user_id == "keep_user"),
+                "{subcase}: chunks[0] must contain loser K_v1"
+            );
+            assert!(
+                chunks[1..]
+                    .iter()
+                    .flat_map(|c| c.iter())
+                    .any(|s| s.trace_id == k_tid && s.span_id == k_sid && s.user_id == "erase_target"),
+                "{subcase}: later replacement chunk must contain selected winner K_v2"
+            );
+
+            engine.ingest(seg1_spans).unwrap();
+            engine.flush().unwrap();
+            if !filler_winners.is_empty() {
+                engine.ingest(filler_winners).unwrap();
+                engine.flush().unwrap();
+            }
+
+            let removed = engine
+                .delete_spans_matching(|sp| Ok(sp.user_id == "erase_target"), || Ok(()))
+                .unwrap_or_else(|e| panic!("{subcase}: delete_spans_matching failed: {e}"));
+            assert_eq!(removed, 1, "{subcase}: winner K_v2 must be counted as removed");
+
+            let live = engine.reader.scan_all().unwrap();
+            assert!(
+                live.iter().all(|sp| sp.user_id != "erase_target"),
+                "{subcase}: K_v2 must not survive erasure"
+            );
+            assert!(
+                live.iter()
+                    .all(|sp| !(sp.trace_id == k_tid && sp.span_id == k_sid)),
+                "{subcase}: neither K_v1 nor K_v2 may remain live"
+            );
+            // 65 surviving filler spans + 1 materialized partial winner P_v2 = 66 live spans.
+            assert_eq!(live.len(), 66, "{subcase}: unexpected live span count");
+            let mat = live
+                .iter()
+                .find(|sp| sp.trace_id == partial_tid && sp.span_id == partial_sid)
+                .expect("materialized partial winner P_v2 must survive");
+            assert_eq!(mat.name, format!("base_name_{subcase}"));
+            assert_eq!(mat.status_message, format!("updated_partial_{subcase}"));
+
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
     }
 
     #[test]

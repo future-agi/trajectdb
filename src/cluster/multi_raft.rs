@@ -59101,7 +59101,7 @@ mod tests {
     fn multiraft_level2_without_non_finite_feature_preserves_floats_in_stream_and_single_snapshots()
     {
         use crate::cluster::apply_level::{
-            APPLY_LEVEL_LOG_KEY, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            APPLY_LEVEL_LOG_KEY, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
         };
 
         let dir = temp_dir("mr_lvl2_no_feat_snap_nf");
@@ -59121,6 +59121,7 @@ mod tests {
                 leader_db.clone(),
             );
             cfg.preserve_downgrade = false;
+            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
             ShardRaftGroup::open(cfg).unwrap()
         };
         let rv = leader_init.trigger_election().unwrap().unwrap();
@@ -59136,7 +59137,7 @@ mod tests {
         let full_caps = PeerCaps {
             ops: Some(advertised_capabilities()),
             apply_level_min: APPLY_LEVEL_MIN,
-            apply_level_max: APPLY_LEVEL_MAX,
+            apply_level_max: LEVEL_NON_NULLABLE_FLOAT_CHECKS,
             apply_halted_index: None,
         };
         leader_init.record_peer_supported_ops(2, full_caps.clone());
@@ -59160,6 +59161,7 @@ mod tests {
                 leader_db.clone(),
             );
             cfg.preserve_downgrade = true;
+            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
             ShardRaftGroup::open(cfg).unwrap()
         };
         let rv2 = leader.trigger_election().unwrap().unwrap();
@@ -59900,9 +59902,7 @@ mod tests {
 
     #[test]
     fn multiraft_level2_mv_snapshot_preserves_non_finite_while_level1_stays_canonical() {
-        use crate::cluster::apply_level::{
-            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-        };
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS};
         use crate::storage::materialized_views::{MvFilter, MvStateExportPart, MvStateImport};
 
         let dir = temp_dir("mr_lvl2_mv_nf_snap");
@@ -59922,6 +59922,7 @@ mod tests {
                 leader_db.clone(),
             );
             cfg.preserve_downgrade = false;
+            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
             ShardRaftGroup::open(cfg).unwrap()
         };
         let rv = leader_init.trigger_election().unwrap().unwrap();
@@ -59937,7 +59938,7 @@ mod tests {
         let full_caps = PeerCaps {
             ops: Some(advertised_capabilities()),
             apply_level_min: APPLY_LEVEL_MIN,
-            apply_level_max: APPLY_LEVEL_MAX,
+            apply_level_max: LEVEL_NON_NULLABLE_FLOAT_CHECKS,
             apply_halted_index: None,
         };
         leader_init.record_peer_supported_ops(2, full_caps.clone());
@@ -59960,6 +59961,7 @@ mod tests {
                 leader_db.clone(),
             );
             cfg.preserve_downgrade = true;
+            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
             ShardRaftGroup::open(cfg).unwrap()
         };
         let rv2 = leader.trigger_election().unwrap().unwrap();
@@ -60558,9 +60560,7 @@ mod tests {
     #[test]
     fn multiraft_level1_to_level2_non_finite_mv_upgrade_without_restart_matches_restarted_replica()
     {
-        use crate::cluster::apply_level::{
-            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-        };
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS};
         use crate::storage::materialized_views::MvFilter;
 
         let dir = temp_dir("mr_lvl1_to_lvl2_mv_snap_parity");
@@ -60576,15 +60576,18 @@ mod tests {
         fa_peers.insert(1u64, "127.0.0.1:19991".to_string());
         fa_peers.insert(3u64, "127.0.0.1:19993".to_string());
 
-        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
-            0,
-            1,
-            "127.0.0.1:0",
-            leader_peers,
-            leader_dir.join("raft"),
-            leader_db.clone(),
-        ))
-        .unwrap();
+        let leader = {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                leader_peers,
+                leader_dir.join("raft"),
+                leader_db.clone(),
+            );
+            cfg.apply_level_max_override = Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+            ShardRaftGroup::open(cfg).unwrap()
+        };
         let follower_a = ShardRaftGroup::open(ShardRaftConfig::new(
             0,
             2,
@@ -60669,7 +60672,7 @@ mod tests {
         let full_caps = PeerCaps {
             ops: Some(advertised_capabilities()),
             apply_level_min: APPLY_LEVEL_MIN,
-            apply_level_max: APPLY_LEVEL_MAX,
+            apply_level_max: LEVEL_NON_NULLABLE_FLOAT_CHECKS,
             apply_halted_index: None,
         };
         leader.record_peer_supported_ops(2, full_caps.clone());
@@ -63360,11 +63363,14 @@ mod tests {
             .unwrap();
         group.apply_committed().unwrap();
 
-        // 3. At apply level 2, RELOAD DICTIONARY on another tenant's table-backed dictionary whose
+        // 3. At apply level >= 2, RELOAD DICTIONARY on another tenant's table-backed dictionary whose
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
-        assert_eq!(group.apply_level(), 2);
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::APPLY_LEVEL_MAX
+        );
 
         group.db.query("CREATE ROLE owner_role").unwrap();
         group.db.query("GRANT ALL ON * TO owner_role").unwrap();

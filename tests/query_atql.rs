@@ -491,3 +491,86 @@ fn large_json_object_attribute_escaped_chars_survive_flush_filters() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn large_json_object_attribute_escape_filter_level2_parallel_workers() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_large_json_attr_escape_par_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Seed 72 offloaded >= 2 KiB JSON object spans (exceeding the >= 64 parallel Merkle worker
+    // threshold in `filter_spans_streaming_pred`) plus 8 small < 2 KiB inline control spans.
+    let mut batch = Vec::with_capacity(80);
+    for i in 0..80u64 {
+        let pad_len = if i < 72 { 2100 } else { 100 };
+        let mut inner = BTreeMap::new();
+        inner.insert("code".into(), JsonValue::String(r#"print("done")"#.into()));
+        inner.insert(
+            "pad".into(),
+            JsonValue::String(format!("p{i:03}_") + &"x".repeat(pad_len)),
+        );
+        let mut attrs = BTreeMap::new();
+        attrs.insert("request".into(), JsonValue::Object(inner));
+        batch.push(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("par_obj_{i}"),
+            kind: SpanKind::Llm,
+            start_ns: 1_700_000_000_000_000_000 + i,
+            end_ns: 1_700_000_000_000_001_000 + i,
+            status: SpanStatus::Ok,
+            model: "gpt-4o".into(),
+            attributes: attrs,
+            ..Default::default()
+        });
+    }
+    db.ingest_spans(batch).unwrap();
+    db.query("SYSTEM FLUSH").unwrap();
+
+    // Direct SQL (no apply scope): all 80 spans match across parallel workers.
+    let direct = db
+        .query(r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 200"#)
+        .unwrap();
+    assert_eq!(direct.rows.len(), 80);
+
+    // Level-2 replicated apply: EVERY ScopedWorkerPool worker thread must inherit
+    // `legacy_offloaded_json_escape_filter_active = true` and return only the 8 inline spans.
+    {
+        let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2 = db
+            .query(
+                r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 201"#,
+            )
+            .unwrap();
+        assert_eq!(
+            l2.rows.len(),
+            8,
+            "parallel worker threads under level-2 apply must preserve legacy offloaded filter semantics"
+        );
+    }
+
+    // Level-3 replicated apply: parallel worker threads decode offloaded JSON and match all 80.
+    {
+        let _lvl3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+            trajectdb::cluster::apply_level::LEVEL_OFFLOADED_JSON_ESCAPE_FILTER,
+        );
+        let l3 = db
+            .query(
+                r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 202"#,
+            )
+            .unwrap();
+        assert_eq!(
+            l3.rows.len(),
+            80,
+            "parallel worker threads under level-3 apply must match all 72 offloaded + 8 inline spans"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

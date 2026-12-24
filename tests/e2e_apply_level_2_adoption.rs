@@ -510,3 +510,190 @@ fn e2e_level_1_replica_halts_cleanly_on_level_2_entries_and_recovers_on_upgrade(
     dbs.clear();
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A 3-node cluster running at apply level 2 (simulating shipped v1.13.2) stays at level 2 while
+/// upgrading voters one by one, preserves level-2 replicated DML filter semantics across mixed
+/// level-2/level-3 voters, automatically adopts apply level 3 once every voter supports level 3,
+/// switches to level-3 DML filter semantics across all replicas, persists `active_level=3`, and
+/// refuses an in-place downgrade back to a level-2 build.
+#[test]
+fn e2e_level_2_cluster_upgrades_to_level_3_with_dml_filter_parity_and_rollback_refusal() {
+    use std::collections::BTreeMap;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+
+    const { assert!(APPLY_LEVEL_MAX >= 3); }
+    let dir = make_temp_dir("l2_to_l3_rolling_upgrade");
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+
+    // 1. Boot a 3-node level-2 cluster (`apply_level_max_override = Some(2)`, matching v1.13.2).
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs {
+        let (node, db) = spawn_replica(&dir, id, addr, &addrs, Some(2), false);
+        nodes.push(Some(node));
+        dbs.push(Some(db));
+    }
+    wait_all_apply_level(&nodes, 2, Duration::from_secs(10));
+
+    // Seed one >= 2 KiB offloaded JSON object attribute span and one < 2 KiB inline control span
+    // through Raft, then flush every replica so the >= 2 KiB attribute is stored offloaded.
+    let make_obj_span = |pad_len: usize, ts: u64| {
+        let mut inner = BTreeMap::new();
+        inner.insert("code".into(), JsonValue::String(r#"print("done")"#.into()));
+        inner.insert("pad".into(), JsonValue::String("p".repeat(pad_len)));
+        let mut attrs = BTreeMap::new();
+        attrs.insert("request".into(), JsonValue::Object(inner));
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("upgrade_obj_{pad_len}"),
+            kind: SpanKind::Llm,
+            start_ns: ts,
+            end_ns: ts + 1000,
+            status: SpanStatus::Ok,
+            model: "gpt-4o".into(),
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+    let seeded_spans = vec![
+        make_obj_span(2100, 1_760_000_000_000_000_001),
+        make_obj_span(100, 1_760_000_000_000_000_002),
+    ];
+    let seed_idx = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (leader_idx, _) = wait_for_leader(&nodes, Duration::from_secs(6));
+            let group = nodes[leader_idx]
+                .as_ref()
+                .expect("leader")
+                .shard_group(0)
+                .expect("shard 0");
+            if let Ok(Ok((idx, term, n))) =
+                group.propose_cmd_local(MultiRaftCmd::from_spans(0, &seeded_spans), None)
+                && group
+                    .wait_for_commit(idx, term, n, Duration::from_secs(5))
+                    .is_ok()
+            {
+                break idx;
+            }
+            assert!(Instant::now() < deadline, "failed to commit seeded spans");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    wait_all_applied(&nodes, seed_idx, Duration::from_secs(10));
+    for db in dbs.iter().flatten() {
+        db.flush().expect("flush seeded spans");
+    }
+
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE l3_probe (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id",
+    );
+
+    // 2. Rolling upgrade nodes 1 & 2 to APPLY_LEVEL_MAX (3) while node 3 remains on level 2.
+    for idx in [0usize, 1usize] {
+        let id = addrs[idx].0;
+        let addr = addrs[idx].1.clone();
+        if let Some(old) = nodes[idx].take() {
+            old.stop();
+        }
+        dbs[idx] = None;
+        let (upgraded, db) = spawn_replica(&dir, id, &addr, &addrs, None, false);
+        nodes[idx] = Some(upgraded);
+        dbs[idx] = Some(db);
+    }
+
+    let _ = wait_for_leader(&nodes, Duration::from_secs(6));
+    let l2_probe_idx = commit_ddl(
+        &nodes,
+        r#"INSERT INTO l3_probe SELECT 1, count() FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')"#,
+    );
+    wait_all_applied(&nodes, l2_probe_idx, Duration::from_secs(10));
+    std::thread::sleep(Duration::from_millis(350));
+
+    // All 3 replicas MUST stay at apply level 2 and agree on level-2 DML count = 1 (inline only).
+    for (i, n) in nodes.iter().flatten().enumerate() {
+        assert_eq!(
+            n.shard_status(0).expect("status").apply_level,
+            2,
+            "mixed level-2/level-3 cluster node {i} must stay at apply level 2"
+        );
+    }
+    let query_cnt = |db: &TrajectDb, id: i64| -> i64 {
+        let res = db
+            .query(&format!("SELECT cnt FROM l3_probe WHERE id = {id}"))
+            .expect("query l3_probe");
+        assert_eq!(res.rows.len(), 1, "expected 1 row for id={id}");
+        res.rows[0][0].as_i64().expect("integer cnt")
+    };
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert_eq!(
+            query_cnt(db, 1),
+            1,
+            "node {i} must match v1.13.2 level-2 filter count (1) before level-3 adoption"
+        );
+    }
+
+    // 3. Upgrade node 3 to APPLY_LEVEL_MAX (3): cluster automatically adopts level 3.
+    if let Some(old3) = nodes[2].take() {
+        old3.stop();
+    }
+    dbs[2] = None;
+    let (n3_up, db3_up) = spawn_replica(&dir, 3, &addrs[2].1, &addrs, None, false);
+    nodes[2] = Some(n3_up);
+    dbs[2] = Some(db3_up);
+
+    wait_all_apply_level(&nodes, APPLY_LEVEL_MAX, Duration::from_secs(10));
+    let l3_probe_idx = commit_ddl(
+        &nodes,
+        r#"INSERT INTO l3_probe SELECT 2, count() FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')"#,
+    );
+    wait_all_applied(&nodes, l3_probe_idx, Duration::from_secs(10));
+
+    // Historical row stays 1; post-adoption level-3 DML row evaluates to 2 on every replica.
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert_eq!(query_cnt(db, 1), 1, "node {i} historical level-2 row");
+        assert_eq!(
+            query_cnt(db, 2),
+            2,
+            "node {i} post-adoption level-3 DML must match both offloaded and inline spans"
+        );
+    }
+
+    // 4. Verify `apply_level.state` persisted `active_level=3` and a level-2 build refuses open.
+    for n in nodes.drain(..).flatten() {
+        n.stop();
+    }
+    let db3_existing = dbs[2].take().expect("db3");
+    dbs.clear();
+    for &(id, _) in &addrs {
+        let state_path = dir
+            .join(format!("node_{id}"))
+            .join("multi_raft")
+            .join("shard_0")
+            .join(APPLY_LEVEL_STATE_FILE);
+        assert_eq!(
+            fs::read_to_string(&state_path).expect("read apply_level.state"),
+            encode_apply_level_state(APPLY_LEVEL_MAX),
+            "node {id} must persist active_level={APPLY_LEVEL_MAX}"
+        );
+    }
+
+    let mut downgraded_cfg = ShardRaftConfig::new(
+        0,
+        3,
+        addrs[2].1.clone(),
+        peers_excluding(&addrs, 3),
+        dir.join("node_3"),
+        db3_existing,
+    );
+    downgraded_cfg.apply_level_max_override = Some(2);
+    let open_err = ShardRaftGroup::open(downgraded_cfg)
+        .err()
+        .expect("a level-2 build must refuse to open a level-3 shard directory");
+    assert!(open_err.to_string().contains("apply level"), "{open_err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

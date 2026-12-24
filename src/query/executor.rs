@@ -136289,7 +136289,7 @@ mod tests {
 
     #[test]
     fn parallel_ctseg_join_agg_empty_not_in_respects_apply_level_on_worker_threads() {
-        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
         use crate::storage::custom_tables::{BulkColumnInput, with_ct_worker_cap_for_test};
 
         // 1. Scoped worker pool threads must inherit the caller's apply-level and
@@ -136330,6 +136330,10 @@ mod tests {
             let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_worker_flags(true, true);
             let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            // Level 2 satisfies LEVEL_TUPLE_IN_3VL (`legacy_tuple_in_apply == false`), while
+            // level-3 legacy gates remain forwarded to worker threads during level-2 rolling upgrades.
+            assert_worker_flags(false, true);
+            let _lvl_max = ApplyLevelScope::enter(APPLY_LEVEL_MAX);
             assert_worker_flags(false, false);
         }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {
