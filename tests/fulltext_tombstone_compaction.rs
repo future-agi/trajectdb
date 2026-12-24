@@ -231,3 +231,59 @@ fn sql_lww_span_updates_keep_inmem_fulltext_terms_bounded() {
         span_count
     );
 }
+
+/// At `MAX_INMEM_FULLTEXT_DOCS` (250,000), single-document updates and deletes must NOT rebuild
+/// the full index on every mutation: `is_at_capacity` reflects live docs and `ensure_capacity_for_insert`
+/// uses bounded tombstone headroom before performing one amortized compaction pass.
+#[test]
+fn fulltext_250k_boundary_avoids_single_doc_rebuild_thrash() {
+    const CAP: usize = 250_000;
+    let mut idx = FullTextIndex::new();
+    for i in 1..=(CAP as u64) {
+        let (tid, sid) = make_ids(i);
+        idx.index_document_scoped("t", tid, sid, &["seed"], &[]);
+    }
+    assert_eq!(idx.doc_count(), CAP);
+    assert!(idx.is_at_capacity(CAP));
+    assert_eq!(idx.compaction_count(), 0);
+
+    // 500 single-document delete + insert cycles at 250,000 live docs must perform ZERO full
+    // index rebuilds (using bounded headroom slots in O(1)).
+    for step in 1..=500u64 {
+        let (old_tid, old_sid) = make_ids(step);
+        assert!(idx.remove_document(old_tid, old_sid));
+        assert!(
+            !idx.is_at_capacity(CAP),
+            "deleting 1 doc from 250k must clear is_at_capacity without rebuilding"
+        );
+        assert!(idx.ensure_capacity_for_insert(CAP));
+        let (new_tid, new_sid) = make_ids((CAP as u64) + step);
+        idx.index_document_scoped("t", new_tid, new_sid, &["updated"], &[]);
+    }
+    assert_eq!(
+        idx.compaction_count(),
+        0,
+        "500 single-doc updates at 250k must not thrash full-index rebuilds"
+    );
+    assert_eq!(idx.doc_count(), CAP);
+    assert_eq!(idx.deleted_doc_count(), 500);
+
+    // Continue until headroom fills (`slot_headroom(250_000) == 15_625`): exactly ONE amortized
+    // compaction runs and reclaims all accumulated tombstones.
+    let headroom = FullTextIndex::slot_headroom(CAP);
+    assert!(headroom >= 10_000);
+    for step in 501..=(headroom as u64 + 1) {
+        let (old_tid, old_sid) = make_ids(step);
+        assert!(idx.remove_document(old_tid, old_sid));
+        assert!(idx.ensure_capacity_for_insert(CAP));
+        let (new_tid, new_sid) = make_ids((CAP as u64) + step);
+        idx.index_document_scoped("t", new_tid, new_sid, &["updated"], &[]);
+    }
+    assert_eq!(
+        idx.compaction_count(),
+        1,
+        "crossing tombstone headroom should trigger exactly one amortized compaction"
+    );
+    assert_eq!(idx.doc_count(), CAP);
+    assert!(idx.total_slot_count() <= CAP + 1);
+}

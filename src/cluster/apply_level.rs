@@ -787,6 +787,10 @@ std::thread_local! {
     /// preserve level-1 parity without entering a broad `ApplyLevelScope` (which would affect
     /// unrelated level-2 gates).
     static LEGACY_EQVER_VIEW_REPLAY: Cell<bool> = const { Cell::new(false) };
+    /// Narrow open-time WAL replay / reconciliation flag set when opening a Multi-Raft database
+    /// whose recorded shard apply level is below level 3 so startup MV replay and rebuilds
+    /// preserve level-2 view semantics without altering unrelated gates.
+    static LEGACY_LEVEL3_VIEW_REPLAY: Cell<bool> = const { Cell::new(false) };
     /// Active during level-1 Multi-Raft apply before `non_finite_float_v1` activates: span,
     /// custom-table, and catalog writes keep canonical RFC-8259 JSON (replacing non-finite floats
     /// in JSON-serialized span fields, custom-table rows, and MV catalog records with `Null`
@@ -909,7 +913,8 @@ pub(crate) fn legacy_iceberg_monotonic_timestamps_active() -> bool {
 /// `ALTER TABLE` built-in extension defaults/coercions (`apply_level >= 3` or standalone).
 #[inline]
 pub(crate) fn span_mv_aliases_and_defaults_active() -> bool {
-    !replicated_apply_below(LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS)
+    !LEGACY_LEVEL3_VIEW_REPLAY.with(Cell::get)
+        && !replicated_apply_below(LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS)
         && !WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS.with(Cell::get)
 }
 
@@ -935,7 +940,8 @@ pub(crate) fn legacy_mv_shared_rls_read_filter_active() -> bool {
 /// that leave the view's live RLS scope (`apply_level >= 3` or standalone).
 #[inline]
 pub(crate) fn mv_scope_exit_retraction_active() -> bool {
-    !replicated_apply_below(LEVEL_MV_SCOPE_EXIT_RETRACTION)
+    !LEGACY_LEVEL3_VIEW_REPLAY.with(Cell::get)
+        && !replicated_apply_below(LEVEL_MV_SCOPE_EXIT_RETRACTION)
         && !WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION.with(Cell::get)
 }
 
@@ -948,7 +954,8 @@ pub(crate) fn legacy_mv_scope_exit_retraction_active() -> bool {
 /// inherited `tenant_scope` column match (`apply_level >= 3` or standalone).
 #[inline]
 pub(crate) fn mv_owned_custom_scope_active() -> bool {
-    !replicated_apply_below(LEVEL_MV_OWNED_CUSTOM_SCOPE)
+    !LEGACY_LEVEL3_VIEW_REPLAY.with(Cell::get)
+        && !replicated_apply_below(LEVEL_MV_OWNED_CUSTOM_SCOPE)
         && !WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE.with(Cell::get)
 }
 
@@ -1378,6 +1385,25 @@ impl LegacyEqverViewReplayGuard {
 impl Drop for LegacyEqverViewReplayGuard {
     fn drop(&mut self) {
         LEGACY_EQVER_VIEW_REPLAY.with(|c| c.set(self.prev));
+    }
+}
+
+/// Narrow RAII guard for open-time MV replay, rebuild, and custom-table reconciliation on a
+/// Multi-Raft database whose recorded shard apply level is below level 3.
+pub(crate) struct LegacyLevel3ViewReplayGuard {
+    prev: bool,
+}
+
+impl LegacyLevel3ViewReplayGuard {
+    pub(crate) fn enter(active: bool) -> Self {
+        let prev = LEGACY_LEVEL3_VIEW_REPLAY.with(|c| c.replace(active));
+        Self { prev }
+    }
+}
+
+impl Drop for LegacyLevel3ViewReplayGuard {
+    fn drop(&mut self) {
+        LEGACY_LEVEL3_VIEW_REPLAY.with(|c| c.set(self.prev));
     }
 }
 

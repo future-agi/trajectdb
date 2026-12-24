@@ -3851,16 +3851,44 @@ impl IcebergRestCatalog {
                             "table sequence number overflow",
                         );
                     };
-                    let snap_ts = snap
-                        .get("timestamp-ms")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or_else(|| {
-                            if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
-                                monotonic_last_updated_ms(&updated_meta, now_ms, prev_updated_ms)
+                    let monotonic_ts =
+                        crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+                    let prev_snap_floor = if monotonic_ts {
+                        let existing_snap_max = updated_meta
+                            .get("snapshots")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|s| s.get("timestamp-ms").and_then(|v| v.as_i64()))
+                                    .fold(i64::MIN, i64::max)
+                            })
+                            .unwrap_or(i64::MIN);
+                        let added_max = added_snapshots
+                            .iter()
+                            .map(|&(_, ts, _)| ts)
+                            .fold(i64::MIN, i64::max);
+                        max_log_timestamp_ms(&updated_meta, "snapshot-log")
+                            .max(existing_snap_max)
+                            .max(added_max)
+                    } else {
+                        i64::MIN
+                    };
+                    let snap_ts = match snap.get("timestamp-ms").and_then(|v| v.as_i64()) {
+                        Some(client_ts) if monotonic_ts => {
+                            if prev_snap_floor != i64::MIN && client_ts < prev_snap_floor {
+                                prev_snap_floor.saturating_add(1)
                             } else {
-                                now_ms
+                                client_ts
                             }
-                        });
+                        }
+                        Some(client_ts) => client_ts,
+                        None if monotonic_ts => monotonic_last_updated_ms(
+                            &updated_meta,
+                            now_ms.max(prev_snap_floor),
+                            prev_updated_ms,
+                        ),
+                        None => now_ms,
+                    };
                     let cur_schema_id = updated_meta
                         .get("current-schema-id")
                         .and_then(|v| v.as_i64())
@@ -4051,18 +4079,23 @@ impl IcebergRestCatalog {
                             .and_then(|v| v.as_array())
                             .map(<[JsonValue]>::to_vec)
                             .unwrap_or_default();
-                        let snap_ts = added_snapshots
+                        let monotonic_ts =
+                            crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+                        let raw_snap_ts = added_snapshots
                             .iter()
                             .find(|(id, _, _)| *id == sid)
                             .map(|(_, ts, _)| *ts)
-                            .unwrap_or_else(|| {
-                                if crate::cluster::apply_level::iceberg_monotonic_timestamps_active()
-                                {
-                                    monotonic_last_updated_ms(&updated_meta, now_ms, prev_updated_ms)
-                                } else {
-                                    now_ms
-                                }
-                            });
+                            .unwrap_or(now_ms);
+                        let snap_ts = if monotonic_ts {
+                            let log_floor = max_log_timestamp_ms(&updated_meta, "snapshot-log");
+                            if log_floor != i64::MIN && raw_snap_ts < log_floor {
+                                log_floor.saturating_add(1)
+                            } else {
+                                raw_snap_ts
+                            }
+                        } else {
+                            raw_snap_ts
+                        };
                         let mut log_entry = BTreeMap::new();
                         log_entry.insert("timestamp-ms".into(), JsonValue::Int(snap_ts));
                         log_entry.insert("snapshot-id".into(), JsonValue::Int(sid));
@@ -4306,7 +4339,17 @@ impl IcebergRestCatalog {
                     .map(<[JsonValue]>::to_vec)
                     .unwrap_or_default();
                 let mut log_entry = BTreeMap::new();
-                log_entry.insert("timestamp-ms".into(), JsonValue::Int(snap_ts));
+                let log_ts = if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+                    let log_floor = max_log_timestamp_ms(&updated_meta, "snapshot-log");
+                    if log_floor != i64::MIN && snap_ts < log_floor {
+                        log_floor.saturating_add(1)
+                    } else {
+                        snap_ts
+                    }
+                } else {
+                    snap_ts
+                };
+                log_entry.insert("timestamp-ms".into(), JsonValue::Int(log_ts));
                 log_entry.insert("snapshot-id".into(), JsonValue::Int(sid));
                 snapshot_log.push(JsonValue::Object(log_entry));
                 updated_meta.insert("snapshot-log".into(), JsonValue::Array(snapshot_log));
@@ -4327,9 +4370,17 @@ impl IcebergRestCatalog {
         );
         meta_log.push(JsonValue::Object(prev_log_entry));
         updated_meta.insert("metadata-log".into(), JsonValue::Array(meta_log));
+        let max_added_snap_ts = added_snapshots
+            .iter()
+            .map(|&(_, ts, _)| ts)
+            .fold(i64::MIN, i64::max);
         let final_updated_ms =
             if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
-                monotonic_last_updated_ms(&updated_meta, now_ms, prev_updated_ms)
+                monotonic_last_updated_ms(
+                    &updated_meta,
+                    now_ms.max(max_added_snap_ts),
+                    prev_updated_ms,
+                )
             } else {
                 now_ms
             };

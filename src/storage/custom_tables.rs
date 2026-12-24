@@ -9610,6 +9610,22 @@ fn strip_named_tuple_field(part: &str) -> Option<&str> {
     .then_some(rest)
 }
 
+/// Returns `true` when `expr` evaluates wall-clock time or random values (`now()`, `now64(...)`,
+/// `toUnixTimestamp64*`, `generateUUIDv4()`), which cannot be evaluated independently per replica
+/// during materialized view ingestion.
+pub(crate) fn is_nondeterministic_default_expr(expr: &str) -> bool {
+    let lower = expr.trim().to_ascii_lowercase();
+    lower == "now()"
+        || lower.starts_with("now(")
+        || lower == "now64()"
+        || lower.starts_with("now64(")
+        || lower.contains("tounixtimestamp64nano")
+        || lower.contains("tounixtimestamp64micro")
+        || lower.contains("tounixtimestamp64milli")
+        || lower == "generateuuidv4()"
+        || lower.starts_with("generateuuidv4(")
+}
+
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
 /// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
 pub fn eval_default_expr(expr: &str) -> JsonValue {
@@ -18787,6 +18803,8 @@ impl CustomTableStore {
                 coerced: Vec::new(),
                 seq_range: None,
                 table_uuid: None,
+                owner_role: None,
+                tenant_scope: None,
             });
         }
         let lease = self.tables.lease(table, true)?;
@@ -18798,6 +18816,8 @@ impl CustomTableStore {
         let actual_table = state.schema.name.clone();
         let table_uuid = (!state.schema.table_uuid.is_empty())
             .then(|| state.schema.table_uuid.clone());
+        let owner_role = state.schema.owner_role.clone();
+        let tenant_scope = state.schema.tenant_scope.clone();
         let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
         if let Some((shard_id, raft_index, step)) = raft_step
             && state.is_raft_step_applied(shard_id, raft_index, step)
@@ -18824,6 +18844,8 @@ impl CustomTableStore {
                 coerced: coerced_out,
                 seq_range: recorded_seq_range,
                 table_uuid,
+                owner_role,
+                tenant_scope,
             });
         }
         if let Some(oid) = op_id
@@ -18835,6 +18857,8 @@ impl CustomTableStore {
                 coerced: Vec::new(),
                 seq_range: None,
                 table_uuid,
+                owner_role,
+                tenant_scope,
             });
         }
         let kr = self.key_ring_clone();
@@ -18956,6 +18980,8 @@ impl CustomTableStore {
             coerced: coerced_out,
             seq_range,
             table_uuid,
+            owner_role,
+            tenant_scope,
         })
     }
 
@@ -34924,8 +34950,9 @@ impl CustomTableStore {
             }
         };
 
-        // Flush pre-ALTER memtable so WAL & segments match exact schema versions.
-        self.flush_state_locked(table, state, false)?;
+        // Flush pre-ALTER memtable and ensure the WAL is cleanly reset BEFORE persisting a schema
+        // change (so pre-ALTER WAL frames can never conflict with new/encrypted columns on reopen).
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         col.col_id = state.schema.next_col_id;
         state.schema.next_col_id = state.schema.next_col_id.saturating_add(1);
@@ -35030,7 +35057,7 @@ impl CustomTableStore {
             }
         }
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let removed = state.schema.columns.remove(idx);
         if !state.schema.dropped_col_ids.contains(&removed.col_id) {
@@ -35096,7 +35123,7 @@ impl CustomTableStore {
             )));
         };
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
@@ -35189,7 +35216,7 @@ impl CustomTableStore {
             }
         }
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         state.schema.columns[idx].name = new_name.to_string();
         for idx_def in &mut state.schema.indexes {
@@ -35302,7 +35329,7 @@ impl CustomTableStore {
             )));
         };
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let cutoff = state.next_seq;
         state
@@ -35664,8 +35691,13 @@ impl CustomTableStore {
         drop(guard);
         drop(_publish_guard);
         drop(lease);
-        if updated_count > 0 {
-            self.checkpoint_catalog_after_delta()?;
+        if updated_count > 0
+            && let Err(err) = self.checkpoint_catalog_after_delta()
+        {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after update failed ({err}); will retry later",
+                table
+            );
         }
         Ok(updated_count)
     }
@@ -36534,12 +36566,20 @@ impl CustomTableStore {
         let report = lease.rewrite(
             table,
             |state| self.compact_snapshot(table, state, opts, shutdown_cancel),
-            || init_wal_file(&self.wal_path(table)),
+            || {
+                init_wal_file(&self.wal_path(table))?;
+                remove_file_if_exists(&self.snap_path(table))
+            },
         )?;
         // A compaction to empty appends a catalog delta; checkpoint with no lease held.
         drop(_publish_guard);
         drop(lease);
-        self.checkpoint_catalog_after_delta()?;
+        if let Err(err) = self.checkpoint_catalog_after_delta() {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after compaction failed ({err}); will retry later",
+                table
+            );
+        }
         Ok(report)
     }
 
@@ -40289,6 +40329,34 @@ impl CustomTableStore {
         state.shredded_memtable_col_ids.clear();
         self.record_flushed_rows_in_catalog(state);
         self.reset_wal_and_snap_after_manifest_commit(table, state, false);
+        Ok(())
+    }
+
+    /// Flush any buffered memtable rows and require the table WAL file to be cleanly reset to an
+    /// empty header BEFORE persisting a schema `ALTER` (e.g. adding, renaming, or dropping an
+    /// encrypted column). If flushing committed a manifest whose WAL reset failed, or if prior
+    /// already-flushed WAL frames remain on disk, retry WAL reset strictly and return an error
+    /// without mutating the schema so crash-recovery reopen always decodes the WAL against its
+    /// matching schema.
+    fn ensure_wal_reset_for_schema_alter(
+        &self,
+        table: &str,
+        state: &mut TableState,
+    ) -> Result<()> {
+        self.flush_state_locked(table, state, false)?;
+        if state.wal_reset_pending
+            || state.wal_frames > 0
+            || state.wal_bytes > WAL_HEADER_LEN as u64
+        {
+            debug_assert!(
+                state.memtable.is_empty(),
+                "flush_state_locked must empty memtable before schema-alter WAL reset"
+            );
+            init_wal_file(&self.wal_path(table))?;
+            state.wal_reset_pending = false;
+            state.wal_frames = 0;
+            state.wal_bytes = WAL_HEADER_LEN as u64;
+        }
         Ok(())
     }
 
@@ -134223,6 +134291,8 @@ pub(crate) struct CustomInsertWithSeq {
     pub(crate) coerced: Vec<CustomRow>,
     pub(crate) seq_range: Option<(u64, u64)>,
     pub(crate) table_uuid: Option<String>,
+    pub(crate) owner_role: Option<String>,
+    pub(crate) tenant_scope: Option<String>,
 }
 
 /// Verify integrity of a `.ctb` split-block bloom sidecar (plaintext CRC32C or Whole-DB TDE AEAD).

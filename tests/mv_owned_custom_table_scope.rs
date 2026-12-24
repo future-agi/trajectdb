@@ -169,3 +169,117 @@ fn mv_over_owned_custom_table_still_enforces_explicit_custom_rls() {
     assert_eq!(res.rows[0][0], JsonValue::String("us".into()));
     assert!((res.rows[0][1].as_f64().unwrap() - 15.0).abs() < 1e-6);
 }
+
+/// Source-table ownership must stay bound dynamically and to the original table's unique ID across
+/// `DROP TABLE` and `RENAME TABLE`: if another tenant recreates a custom table with the same name,
+/// its rows must never flow into the original owner's materialized view.
+#[test]
+fn owned_custom_mv_rejects_rows_after_drop_or_rename_and_other_tenant_recreate() {
+    let g = DirGuard(temp_dir("drop_rename_recreate"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+
+    db.query("CREATE ROLE tenant_a WRITE API_KEY 'k_ta'").unwrap();
+    db.query("GRANT WRITE ON * TO tenant_a").unwrap();
+    db.query("CREATE POLICY p_a ON spans FOR tenant_a USING project_id = 'proj_a'")
+        .unwrap();
+
+    db.query("CREATE ROLE tenant_b WRITE API_KEY 'k_tb'").unwrap();
+    db.query("GRANT WRITE ON * TO tenant_b").unwrap();
+    db.query("CREATE POLICY p_b ON spans FOR tenant_b USING project_id = 'proj_b'")
+        .unwrap();
+
+    // Subcase A: DROP TABLE by tenant_a, then tenant_b creates a new table with the same name.
+    db.query_as_role(
+        "CREATE TABLE metrics_a (id Int64, region String, amt Float64) ENGINE = MergeTree ORDER BY id",
+        Some("tenant_a"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "INSERT INTO metrics_a VALUES (1, 'us', 10.0)",
+        Some("tenant_a"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "CREATE MATERIALIZED VIEW mv_a ENGINE = AggregatingMergeTree() ORDER BY region POPULATE AS \
+         SELECT region, sumState(amt) AS s FROM metrics_a GROUP BY region",
+        Some("tenant_a"),
+    )
+    .unwrap();
+
+    db.query_as_role("DROP TABLE metrics_a", Some("tenant_a"))
+        .unwrap();
+    db.query_as_role(
+        "CREATE TABLE metrics_a (id Int64, region String, amt Float64) ENGINE = MergeTree ORDER BY id",
+        Some("tenant_b"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "INSERT INTO metrics_a VALUES (2, 'us', 999.0), (3, 'eu', 500.0)",
+        Some("tenant_b"),
+    )
+    .unwrap();
+
+    let after_drop = db
+        .query_as_role(
+            "SELECT region, sumMerge(s) FROM mv_a GROUP BY region ORDER BY region",
+            Some("tenant_a"),
+        )
+        .unwrap();
+    assert_eq!(
+        after_drop.rows.len(),
+        1,
+        "tenant_b rows after DROP+recreate must never flow into tenant_a's mv_a: {:?}",
+        after_drop.rows
+    );
+    assert_eq!(after_drop.rows[0][0], JsonValue::String("us".into()));
+    assert!((after_drop.rows[0][1].as_f64().unwrap() - 10.0).abs() < 1e-6);
+
+    // Subcase B: RENAME TABLE by tenant_a, then tenant_b creates a new table under the old name.
+    db.query_as_role(
+        "CREATE TABLE metrics_r (id Int64, region String, amt Float64) ENGINE = MergeTree ORDER BY id",
+        Some("tenant_a"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "INSERT INTO metrics_r VALUES (1, 'ap', 25.0)",
+        Some("tenant_a"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "CREATE MATERIALIZED VIEW mv_r ENGINE = AggregatingMergeTree() ORDER BY region POPULATE AS \
+         SELECT region, sumState(amt) AS s FROM metrics_r GROUP BY region",
+        Some("tenant_a"),
+    )
+    .unwrap();
+
+    db.query_as_role(
+        "RENAME TABLE metrics_r TO metrics_r_archived",
+        Some("tenant_a"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "CREATE TABLE metrics_r (id Int64, region String, amt Float64) ENGINE = MergeTree ORDER BY id",
+        Some("tenant_b"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "INSERT INTO metrics_r VALUES (2, 'ap', 777.0), (3, 'eu', 888.0)",
+        Some("tenant_b"),
+    )
+    .unwrap();
+
+    let after_rename = db
+        .query_as_role(
+            "SELECT region, sumMerge(s) FROM mv_r GROUP BY region ORDER BY region",
+            Some("tenant_a"),
+        )
+        .unwrap();
+    assert_eq!(
+        after_rename.rows.len(),
+        1,
+        "tenant_b rows after RENAME+recreate must never flow into tenant_a's mv_r: {:?}",
+        after_rename.rows
+    );
+    assert_eq!(after_rename.rows[0][0], JsonValue::String("ap".into()));
+    assert!((after_rename.rows[0][1].as_f64().unwrap() - 25.0).abs() < 1e-6);
+}

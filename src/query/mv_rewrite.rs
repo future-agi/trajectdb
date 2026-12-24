@@ -52,7 +52,31 @@ enum CanonKey {
     Attr(String),
 }
 
-fn canonical_col_name(raw: &str) -> String {
+/// Returns `true` if `raw` names a span column or SQL alias that pre-level-3 (`v1.13.2`)
+/// `SpanAccessor` did not resolve (and therefore stored as `NULL` in pre-upgrade MVs).
+fn is_l3_only_span_mv_column(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = lower
+        .rsplit_once('.')
+        .map_or(lower.as_str(), |(_, col)| col);
+    matches!(
+        stripped,
+        "id" | "parent_id"
+            | "output_text"
+            | "output"
+            | "input_text"
+            | "input"
+            | "tool_args"
+            | "tool_result"
+            | "mcp_resource_uri"
+            | "context_depth"
+            | "tags"
+            | "events"
+            | "embedding"
+    )
+}
+
+fn canonical_col_name_for(raw: &str, l3_aliases: bool) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stripped = lower
         .rsplit_once('.')
@@ -70,16 +94,22 @@ fn canonical_col_name(raw: &str) -> String {
         "provider" | "gen_ai_system" => "provider".to_string(),
         "agent_name" | "agent" => "agent_name".to_string(),
         "tool_name" | "tool" => "tool_name".to_string(),
-        "session_id" | "trace_session_id" => "session_id".to_string(),
+        "session_id" => "session_id".to_string(),
+        "trace_session_id" if l3_aliases => "session_id".to_string(),
         "conversation_id" => "conversation_id".to_string(),
         "experiment_id" => "experiment_id".to_string(),
         "trace_id" => "trace_id".to_string(),
-        "span_id" | "id" => "span_id".to_string(),
-        "input_tokens" | "prompt_tokens" => "input_tokens".to_string(),
-        "output_tokens" | "completion_tokens" => "output_tokens".to_string(),
+        "span_id" => "span_id".to_string(),
+        "id" if l3_aliases => "span_id".to_string(),
+        "input_tokens" => "input_tokens".to_string(),
+        "prompt_tokens" if l3_aliases => "input_tokens".to_string(),
+        "output_tokens" => "output_tokens".to_string(),
+        "completion_tokens" if l3_aliases => "output_tokens".to_string(),
         "total_tokens" => "total_tokens".to_string(),
-        "output_text" | "output" => "output_text".to_string(),
-        "input_text" | "input" => "input_text".to_string(),
+        "output_text" => "output_text".to_string(),
+        "output" if l3_aliases => "output_text".to_string(),
+        "input_text" => "input_text".to_string(),
+        "input" if l3_aliases => "input_text".to_string(),
         "name" | "span_name" => "name".to_string(),
         other => other.to_string(),
     }
@@ -95,7 +125,7 @@ fn is_promoted_tenant_key(k: &str) -> bool {
     )
 }
 
-fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
+fn canonical_expr_key_for(expr: &Expr, l3_aliases: bool) -> Option<CanonKey> {
     match expr {
         Expr::Column(c) => {
             if let Some(rest) = c
@@ -109,7 +139,7 @@ fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
                     Some(CanonKey::Attr(rest.trim().to_string()))
                 }
             } else {
-                Some(CanonKey::Col(canonical_col_name(c)))
+                Some(CanonKey::Col(canonical_col_name_for(c, l3_aliases)))
             }
         }
         Expr::JsonExtract { column, path, .. } => {
@@ -133,7 +163,10 @@ fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
     }
 }
 
-fn canonical_mv_group_key(k: &MvGroupKey) -> Option<(CanonKey, Option<TimeBucketGranularity>)> {
+fn canonical_mv_group_key_for(
+    k: &MvGroupKey,
+    l3_aliases: bool,
+) -> Option<(CanonKey, Option<TimeBucketGranularity>)> {
     match k {
         MvGroupKey::Column(c) => {
             let low = c.trim().to_ascii_lowercase();
@@ -151,7 +184,12 @@ fn canonical_mv_group_key(k: &MvGroupKey) -> Option<(CanonKey, Option<TimeBucket
                     Some((CanonKey::Attr(rest.trim().to_string()), None))
                 }
             } else {
-                Some((CanonKey::Col(canonical_col_name(c)), None))
+                // Never rewrite onto a pre-level-3 MV whose group key uses a column that
+                // `v1.13.2` stored as NULL (e.g. `id`, `output_text`, `output`, `input_text`).
+                if !l3_aliases && is_l3_only_span_mv_column(c) {
+                    return None;
+                }
+                Some((CanonKey::Col(canonical_col_name_for(c, l3_aliases)), None))
             }
         }
         MvGroupKey::Attribute { key, .. } => {
@@ -166,7 +204,15 @@ fn canonical_mv_group_key(k: &MvGroupKey) -> Option<(CanonKey, Option<TimeBucket
             column,
             granularity,
             ..
-        } => Some((CanonKey::Col(canonical_col_name(column)), Some(*granularity))),
+        } => {
+            if !l3_aliases && is_l3_only_span_mv_column(column) {
+                return None;
+            }
+            Some((
+                CanonKey::Col(canonical_col_name_for(column, l3_aliases)),
+                Some(*granularity),
+            ))
+        }
         MvGroupKey::Expr { .. } => None,
     }
 }
@@ -199,21 +245,27 @@ fn can_rollup_granularity(finer: TimeBucketGranularity, coarser: TimeBucketGranu
     }
 }
 
-fn parse_time_bucket_expr(expr: &Expr) -> Option<(CanonKey, TimeBucketGranularity)> {
+fn parse_time_bucket_expr_for(
+    expr: &Expr,
+    l3_aliases: bool,
+) -> Option<(CanonKey, TimeBucketGranularity)> {
     let Expr::Function { name, args } = expr else {
         return None;
     };
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
-        "TOSTARTOFMINUTE" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Minute))
-        }
-        "TOSTARTOFHOUR" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Hour))
-        }
-        "TOSTARTOFDAY" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Day))
-        }
+        "TOSTARTOFMINUTE" if args.len() == 1 => Some((
+            canonical_expr_key_for(&args[0], l3_aliases)?,
+            TimeBucketGranularity::Minute,
+        )),
+        "TOSTARTOFHOUR" if args.len() == 1 => Some((
+            canonical_expr_key_for(&args[0], l3_aliases)?,
+            TimeBucketGranularity::Hour,
+        )),
+        "TOSTARTOFDAY" if args.len() == 1 => Some((
+            canonical_expr_key_for(&args[0], l3_aliases)?,
+            TimeBucketGranularity::Day,
+        )),
         "DATE_TRUNC" if args.len() == 2 => {
             let Expr::Literal(Literal::Str(unit)) = &args[0] else {
                 return None;
@@ -224,7 +276,7 @@ fn parse_time_bucket_expr(expr: &Expr) -> Option<(CanonKey, TimeBucketGranularit
                 "day" => TimeBucketGranularity::Day,
                 _ => return None,
             };
-            Some((canonical_expr_key(&args[1])?, gran))
+            Some((canonical_expr_key_for(&args[1], l3_aliases)?, gran))
         }
         _ => None,
     }
@@ -377,6 +429,7 @@ fn flatten_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn match_where_for_mv(
     where_clause: Option<&Expr>,
     def: &MaterializedViewDef,
+    l3_aliases: bool,
 ) -> Option<Vec<MvWherePred>> {
     let Some(w) = where_clause else {
         return Some(Vec::new());
@@ -387,7 +440,7 @@ fn match_where_for_mv(
     let mut direct_keys: BTreeMap<CanonKey, String> = BTreeMap::new();
     let mut time_keys: Vec<(CanonKey, TimeBucketGranularity, String)> = Vec::new();
     for gk in &def.group_by_keys {
-        if let Some((ck, gran_opt)) = canonical_mv_group_key(gk) {
+        if let Some((ck, gran_opt)) = canonical_mv_group_key_for(gk, l3_aliases) {
             if let Some(gran) = gran_opt {
                 time_keys.push((ck, gran, gk.output_name().to_string()));
             } else {
@@ -413,7 +466,7 @@ fn match_where_for_mv(
                 if matches!(lit, Literal::Null) {
                     return None;
                 }
-                if let Some(ck) = canonical_expr_key(col_expr)
+                if let Some(ck) = canonical_expr_key_for(col_expr, l3_aliases)
                     && let Some(mv_k) = direct_keys.get(&ck)
                 {
                     preds.push(MvWherePred::Eq {
@@ -425,7 +478,7 @@ fn match_where_for_mv(
                 return None;
             }
             Expr::InList { expr, list } => {
-                let ck = canonical_expr_key(expr)?;
+                let ck = canonical_expr_key_for(expr, l3_aliases)?;
                 let mv_k = direct_keys.get(&ck)?;
                 // SQL 3-valued logic: drop `NULL` entries from `IN (...)` so NULL never matches NULL.
                 preds.push(MvWherePred::In {
@@ -454,7 +507,7 @@ fn match_where_for_mv(
                     }
                     _ => return None,
                 };
-                let ck = canonical_expr_key(col_expr)?;
+                let ck = canonical_expr_key_for(col_expr, l3_aliases)?;
                 let bound_ns = literal_to_timestamp_ns(lit)?;
                 // Only safe for `>=` and `<` when `bound_ns` lies strictly on a bucket boundary!
                 if !matches!(eff_op, BinOp::Ge | BinOp::Lt) {
@@ -485,6 +538,7 @@ fn is_non_null_core_numeric(canon: &str) -> bool {
 fn match_agg_for_mv(
     expr: &Expr,
     def: &MaterializedViewDef,
+    l3_aliases: bool,
 ) -> Option<QueryAggSpec> {
     let find_mv_agg = |func_match: &dyn Fn(&MvAggregateFunc) -> bool,
                        target_col: Option<&CanonKey>|
@@ -510,7 +564,10 @@ fn match_agg_for_mv(
                         CanonKey::Attr(rest.trim().to_string())
                     }
                 } else {
-                    CanonKey::Col(canonical_col_name(&a.expr))
+                    if !l3_aliases && is_l3_only_span_mv_column(&a.expr) {
+                        continue;
+                    }
+                    CanonKey::Col(canonical_col_name_for(&a.expr, l3_aliases))
                 };
                 if &mv_col_canon != tc {
                     continue;
@@ -548,7 +605,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "SUM" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key_for(&args[0], l3_aliases)?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Sum), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -556,7 +613,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "AVG" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key_for(&args[0], l3_aliases)?;
                     if let Some(mv_alias) =
                         find_mv_agg(&|f| matches!(f, MvAggregateFunc::Avg), Some(&ck))
                     {
@@ -581,7 +638,7 @@ fn match_agg_for_mv(
                     None
                 }
                 "MIN" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key_for(&args[0], l3_aliases)?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Min), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -589,7 +646,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "MAX" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key_for(&args[0], l3_aliases)?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Max), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -597,7 +654,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "UNIQ" | "UNIQCOMBINED" | "UNIQHLL12" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key_for(&args[0], l3_aliases)?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Uniq), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -612,7 +669,7 @@ fn match_agg_for_mv(
                         (e, Expr::Literal(Literal::Float(f))) => (*f, e),
                         _ => return None,
                     };
-                    let ck = canonical_expr_key(col_expr)?;
+                    let ck = canonical_expr_key_for(col_expr, l3_aliases)?;
                     let mv_alias = find_mv_agg(
                         &|f| matches!(f, MvAggregateFunc::Quantile(_) | MvAggregateFunc::Quantiles(_)),
                         Some(&ck),
@@ -802,18 +859,25 @@ pub fn try_transparent_mv_rewrite(
             continue;
         }
 
+        // Only enable level-3 span column aliases when both the current execution level AND this
+        // candidate MV itself were built under level-3 alias resolution, so pre-upgrade `v1.13.2`
+        // MVs (which stored NULL for newly supported alias columns) are never matched.
+        let use_l3_aliases = def.span_alias_v3
+            && crate::cluster::apply_level::span_mv_aliases_and_defaults_active();
+
         // Match WHERE predicates against MV group keys
-        let Some(where_preds) = match_where_for_mv(stmt.where_clause.as_ref(), def) else {
+        let Some(where_preds) = match_where_for_mv(stmt.where_clause.as_ref(), def, use_l3_aliases)
+        else {
             continue;
         };
 
         // Match GROUP BY expressions (exact OR coarser time-bucket roll-up!)
         let mut group_specs: Vec<(Expr, QueryGroupSpec)> = Vec::with_capacity(gb_exprs.len());
         for gbe in &gb_exprs {
-            if let Some((ck, q_gran)) = parse_time_bucket_expr(gbe) {
+            if let Some((ck, q_gran)) = parse_time_bucket_expr_for(gbe, use_l3_aliases) {
                 let mut found = None;
                 for gk in &def.group_by_keys {
-                    if let Some((mck, Some(m_gran))) = canonical_mv_group_key(gk)
+                    if let Some((mck, Some(m_gran))) = canonical_mv_group_key_for(gk, use_l3_aliases)
                         && mck == ck
                         && can_rollup_granularity(m_gran, q_gran)
                     {
@@ -828,10 +892,10 @@ pub fn try_transparent_mv_rewrite(
                     continue 'cand;
                 };
                 group_specs.push((gbe.clone(), spec));
-            } else if let Some(ck) = canonical_expr_key(gbe) {
+            } else if let Some(ck) = canonical_expr_key_for(gbe, use_l3_aliases) {
                 let mut found = None;
                 for gk in &def.group_by_keys {
-                    if let Some((mck, None)) = canonical_mv_group_key(gk)
+                    if let Some((mck, None)) = canonical_mv_group_key_for(gk, use_l3_aliases)
                         && mck == ck
                     {
                         found = Some(QueryGroupSpec::Direct {
@@ -864,7 +928,7 @@ pub fn try_transparent_mv_rewrite(
                 .unwrap_or_else(|| default_col_name_for_expr(expr, pidx));
             if let Some(gidx) = group_specs.iter().position(|(ge, _)| ge == expr) {
                 proj_plans.push((out_name, QueryProjPlan::GroupKey(gidx)));
-            } else if let Some(aspec) = match_agg_for_mv(expr, def) {
+            } else if let Some(aspec) = match_agg_for_mv(expr, def, use_l3_aliases) {
                 let aidx = agg_specs.len();
                 agg_specs.push(aspec);
                 has_any_agg = true;

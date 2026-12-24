@@ -81,7 +81,12 @@ enum Delta {
     Spans(Vec<Span>),
     Scores(Vec<EvalScore>),
     ScoreDeletes(Vec<(String, u64)>),
-    Rows(Vec<CustomRow>, Option<(u64, u64)>, Option<String>),
+    Rows(
+        Vec<CustomRow>,
+        Option<(u64, u64)>,
+        Option<String>,
+        Option<(Option<String>, Option<String>)>,
+    ),
 }
 
 struct Queue {
@@ -278,9 +283,11 @@ impl Populations {
         rows: &[R],
         seq_range: Option<(u64, u64)>,
         table_uuid: Option<&str>,
+        source_owner: Option<(Option<&str>, Option<&str>)>,
     ) {
         if self.active.load(AtomicOrdering::Acquire) {
             let uid = table_uuid.map(str::to_string);
+            let owner = source_owner.map(|(r, t)| (r.map(str::to_string), t.map(str::to_string)));
             self.capture(
                 &MvSourceTable::Custom(table.into()),
                 || {
@@ -298,6 +305,7 @@ impl Populations {
                         rows.iter().map(|r| r.borrow().clone()).collect(),
                         seq_range,
                         uid,
+                        owner,
                     )
                 },
             );
@@ -594,7 +602,12 @@ impl<'a> Population<'a> {
         }
     }
 
-    pub(crate) fn rows(&mut self, rows: &[CustomRow]) -> Result<usize> {
+    pub(crate) fn rows_for_source(
+        &mut self,
+        rows: &[CustomRow],
+        source_table_uuid: Option<&str>,
+        source_owner: Option<(Option<&str>, Option<&str>)>,
+    ) -> Result<usize> {
         #[cfg(test)]
         fold_hook(self.ctx);
         let mut count = 0;
@@ -603,8 +616,9 @@ impl<'a> Population<'a> {
         for chunk in rows.chunks(256) {
             self.ctx.check()?;
             for row in chunk {
+                let accessor = CustomRowAccessor::with_source(row, source_table_uuid, source_owner);
                 count += usize::from(
-                    mv.ingest_row_returning_key(&CustomRowAccessor(row), canonical_mode)
+                    mv.ingest_row_returning_key(&accessor, canonical_mode)
                         .is_some(),
                 );
             }
@@ -639,8 +653,11 @@ impl<'a> Population<'a> {
                 Delta::Spans(rows) => self.spans(&rows, false)?,
                 Delta::Scores(rows) => self.scores(&rows)?,
                 Delta::ScoreDeletes(deletes) => self.score_deletes(&deletes)?,
-                Delta::Rows(rows, seq_range, table_uuid) => {
-                    let count = self.rows(&rows)?;
+                Delta::Rows(rows, seq_range, table_uuid, source_owner) => {
+                    let owner_ref = source_owner
+                        .as_ref()
+                        .map(|(r, t)| (r.as_deref(), t.as_deref()));
+                    let count = self.rows_for_source(&rows, table_uuid.as_deref(), owner_ref)?;
                     if let Some((start_seq, end_seq)) = seq_range
                         && let Some(mv) = self.mv.as_mut()
                     {

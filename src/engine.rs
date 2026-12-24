@@ -1235,14 +1235,16 @@ impl AsyncIndexer {
                         IndexMsg::Remove(ids) => {
                             if let Ok(mut idx) = indexes.write() {
                                 apply_remove_index_ids(&mut idx, &ids);
-                                ft_flag.store(
-                                    idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
-                                    Ordering::Relaxed,
-                                );
-                                vec_flag.store(
-                                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-                                    Ordering::Relaxed,
-                                );
+                                if !disable_inmem {
+                                    ft_flag.store(
+                                        idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
+                                        Ordering::Relaxed,
+                                    );
+                                    vec_flag.store(
+                                        idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                             }
                         }
                         IndexMsg::Sync(w) => {
@@ -1843,11 +1845,6 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
         removed = true;
     }
     if removed {
-        if idx.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
-            && idx.fulltext.deleted_doc_count() > 0
-        {
-            idx.fulltext.compact_in_memory();
-        }
         idx.dirty = true;
     }
     removed
@@ -8270,11 +8267,16 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level ONLY for
-        // equal-version live replacement and global MV retraction, without entering a broad
-        // `ApplyLevelScope` that would flip unrelated level-2 gates away from dev's replay rules.
+        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level for
+        // level-2 equal-version replacement / global MV retraction AND for level-3 MV rules,
+        // without entering a broad `ApplyLevelScope` that would flip unrelated level-2 gates.
         let _legacy_eqver_view_replay_guard =
             crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
+        let legacy_l3_view_replay = replay_apply_level.is_some_and(|l| {
+            l < crate::cluster::apply_level::LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS
+        });
+        let _legacy_l3_view_replay_guard =
+            crate::cluster::apply_level::LegacyLevel3ViewReplayGuard::enter(legacy_l3_view_replay);
         let replay_ingest_flags = IngestPrepFlags {
             enable_pii_redaction: config.enable_pii_redaction,
             auto_cost_estimation: config.auto_cost_estimation,
@@ -8304,12 +8306,45 @@ impl TrajectDb {
                 if !mv_replay_spans.is_empty() {
                     // WAL frames carry Merkle pointers for large attributes and payloads. Live
                     // ingest fed the views raw values, so never group replayed rows by a pointer.
+                    // When heavy payloads are needed, hydrate and ingest in bounded chunks so
+                    // startup never materializes every WAL payload in RAM simultaneously.
                     let mh = merkle.read_handle();
-                    if mv_catalog.spans_mvs_need_payloads() {
-                        for sp in &mut mv_replay_spans {
+                    if mv_catalog.spans_mvs_need_payloads()
+                        && crate::cluster::apply_level::span_mv_aliases_and_defaults_active()
+                    {
+                        const MV_REPLAY_HYDRATE_CHUNK_SPANS: usize = 256;
+                        const MV_REPLAY_HYDRATE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+                        let mut chunk: Vec<Span> = Vec::with_capacity(
+                            MV_REPLAY_HYDRATE_CHUNK_SPANS.min(mv_replay_spans.len()),
+                        );
+                        let mut chunk_bytes = 0usize;
+                        for mut sp in mv_replay_spans.drain(..) {
                             if !sp.is_lww_deleted() {
-                                let _ = hydrate_span_with_handle(sp, &mh)?;
+                                let _ = hydrate_span_with_handle(&mut sp, &mh)?;
+                                let msg_bytes: usize = sp
+                                    .input_messages
+                                    .iter()
+                                    .map(|m| m.content.len())
+                                    .sum();
+                                chunk_bytes = chunk_bytes.saturating_add(
+                                    sp.output_text
+                                        .len()
+                                        .saturating_add(sp.tool_args.len())
+                                        .saturating_add(sp.tool_result.len())
+                                        .saturating_add(msg_bytes),
+                                );
                             }
+                            chunk.push(sp);
+                            if chunk.len() >= MV_REPLAY_HYDRATE_CHUNK_SPANS
+                                || chunk_bytes >= MV_REPLAY_HYDRATE_CHUNK_BYTES
+                            {
+                                mv_catalog.on_spans_ingested(&chunk)?;
+                                chunk.clear();
+                                chunk_bytes = 0;
+                            }
+                        }
+                        if !chunk.is_empty() {
+                            mv_catalog.on_spans_ingested(&chunk)?;
                         }
                     } else {
                         let mut attrs = HashMap::new();
@@ -8319,8 +8354,8 @@ impl TrajectDb {
                             &mut attrs,
                             |key| mv_catalog.spans_mvs_read_attribute(key),
                         )?;
+                        mv_catalog.on_spans_ingested(&mv_replay_spans)?;
                     }
-                    mv_catalog.on_spans_ingested(&mv_replay_spans)?;
                 }
             }
             if !mv_replay_scores.is_empty() {
@@ -9457,6 +9492,10 @@ impl TrajectDb {
             // recovery. This reader's snapshot may predate the manifest commit.
             opened.mv_catalog.set_span_rebuild_pending(true);
         } else if rebuild_views {
+            let _open_rebuild_l3_guard =
+                crate::cluster::apply_level::LegacyLevel3ViewReplayGuard::enter(
+                    legacy_l3_view_replay,
+                );
             let (_gate, db) = opened.quiesce_bg_flush_and_lock_write()?;
             opened.mv_catalog.set_span_rebuild_pending(pending_rebuild);
             opened.begin_span_view_rebuild(&db)?;
@@ -9534,6 +9573,8 @@ impl TrajectDb {
         // between base-table WAL commit and MV WAL commit) or behind unbridged UPDATE ranges.
         // Never fail database open when a table is unavailable, locked under TDE, or holds a
         // shredded column; log and continue.
+        let _reconcile_l3_guard =
+            crate::cluster::apply_level::LegacyLevel3ViewReplayGuard::enter(legacy_l3_view_replay);
         for (table_name, min_seq) in opened.mv_catalog.custom_table_watermarks() {
             let Some(max_seq) = opened
                 .custom_tables
@@ -9547,6 +9588,12 @@ impl TrajectDb {
                 continue;
             }
             let table_schema = opened.custom_tables.describe_table(&table_name).ok();
+            let table_uuid_ref = table_schema
+                .as_ref()
+                .and_then(|s| (!s.table_uuid.is_empty()).then_some(s.table_uuid.as_str()));
+            let table_owner_ref = table_schema
+                .as_ref()
+                .map(|s| (s.owner_role.as_deref(), s.tenant_scope.as_deref()));
             let needed_cols = opened
                 .mv_catalog
                 .needed_columns_for_custom_table(&table_name, table_schema.as_ref());
@@ -9568,6 +9615,8 @@ impl TrajectDb {
                             batch,
                             &[],
                             &empty_raft_steps,
+                            table_uuid_ref,
+                            table_owner_ref,
                             !opened.read_only,
                         ) {
                             reconcile_err = Some(e);
@@ -9593,6 +9642,8 @@ impl TrajectDb {
                     &[],
                     &update_ranges,
                     &table_raft_steps,
+                    table_uuid_ref,
+                    table_owner_ref,
                     !opened.read_only,
                 )
             {
@@ -9601,6 +9652,7 @@ impl TrajectDb {
                 );
             }
         }
+        drop(_reconcile_l3_guard);
         // Rollup views whose saved totals miss pruned write-ahead log, or whose earlier
         // rebuild failed, are rebuilt from stored spans now. A failure keeps their reads
         // refused, and the next open retries.
@@ -12133,6 +12185,8 @@ impl TrajectDb {
         let coerced_rows = insert_res.coerced;
         let seq_range = insert_res.seq_range;
         let table_uuid = insert_res.table_uuid;
+        let table_owner_role = insert_res.owner_role;
+        let table_tenant_scope = insert_res.tenant_scope;
         // In stateless S3 mode the rows survive the loss of this node only once a published
         // catalog bundle holds them, so every insert route publishes before it acknowledges,
         // whether or not a view reads the table, and an upload that kept the previous bundle
@@ -12150,6 +12204,7 @@ impl TrajectDb {
                     &coerced_rows,
                     seq_range,
                     table_uuid.as_deref(),
+                    Some((table_owner_role.as_deref(), table_tenant_scope.as_deref())),
                 )?;
             }
             if !publish && has_mvs && !coerced_rows.is_empty() {
@@ -23135,7 +23190,13 @@ impl TrajectDb {
         }
         let kr = self.unlocked_keyring_for(db)?;
         let rollups = self.has_rollup_views.load(Ordering::Acquire);
-        self.mv_catalog.rebuild_span_views(kr.as_ref(), |update_mvs, mv_attr| {
+        let legacy_l3_rebuild = !crate::cluster::apply_level::in_scoped_apply_level()
+            && self.multi_raft_apply_level_below(
+                crate::cluster::apply_level::LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS,
+            );
+        let _rebuild_l3_guard =
+            crate::cluster::apply_level::LegacyLevel3ViewReplayGuard::enter(legacy_l3_rebuild);
+        self.mv_catalog.rebuild_span_views(kr.as_ref(), |update_mvs, mv_attr, mv_needs_payloads| {
             self.rollup_engine.rebuild_from_spans(|update_rollups, rollup_attr| {
                 if let Some(s3) = self.stateless_s3() {
                     return s3.visit_span_winners(|batch| {
@@ -23146,16 +23207,24 @@ impl TrajectDb {
                         update_rollups(batch)
                     });
                 }
-                // View accessors read scalar fields and attributes, never the
-                // prompt DAG, output text or tool blobs. Dereference only the CDC
-                // attribute pointers a view reads, including filters and scope.
-                // The view registry is not locked during this scan, so use the copied predicates.
+                // Stream winner batches in bounded chunks, hydrating heavy text/tool payloads only
+                // when a span MV references payload columns (`output_text`, `input_text`,
+                // `tool_args`, `tool_result`, etc.) and otherwise dereferencing only needed CDC
+                // attributes. Each batch is dropped immediately after folding into the views.
                 let merkle = db.merkle.read_handle();
                 let mut attrs: HashMap<String, bool> = HashMap::new();
                 self.visit_local_span_winners(db, kr.as_ref(), |batch| {
-                    hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
-                        mv_attr(key) || rollup_attr(key)
-                    })?;
+                    if mv_needs_payloads {
+                        for sp in batch.iter_mut() {
+                            if !sp.is_lww_deleted() {
+                                let _ = hydrate_span_with_handle(sp, &merkle)?;
+                            }
+                        }
+                    } else {
+                        hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
+                            mv_attr(key) || rollup_attr(key)
+                        })?;
+                    }
                     update_mvs(batch)?;
                     update_rollups(batch)
                 })
@@ -26172,6 +26241,38 @@ impl TrajectDb {
         Ok(())
     }
 
+    /// Drop any expired session transactions (e.g. timed-out Arrow Flight SQL transactions) so
+    /// their `Drop` impl immediately releases their share of the process-wide staged byte limit.
+    fn reap_expired_txs_locked(&self, db: &mut DbInner) {
+        if db.active_txs.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let before = db.active_txs.len();
+        db.active_txs
+            .retain(|_, tx| tx.expires_at.is_none_or(|deadline| now < deadline));
+        if db.active_txs.len() != before {
+            self.active_tx_count
+                .store(db.active_txs.len(), Ordering::Release);
+        }
+    }
+
+    /// Attach a TTL deadline to an active session transaction (used for remote Arrow Flight SQL
+    /// transactions so abandoned sessions are automatically rolled back and release process-wide
+    /// staged bytes even if no subsequent Flight RPC arrives).
+    pub fn set_tx_ttl_in(&self, session_id: &str, ttl: std::time::Duration) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let tx = db
+            .active_txs
+            .get_mut(session_id)
+            .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+        tx.expires_at = std::time::Instant::now().checked_add(ttl);
+        Ok(())
+    }
+
     /// Stage a built-in `spans`/`scores` SQL write inside an active session transaction.
     /// Returns `Ok(true)` when buffered (to be flushed on `COMMIT` or dropped on `ROLLBACK`),
     /// or `Ok(false)` when no transaction is active in `session_id`.
@@ -26184,6 +26285,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let Some(tx) = db.active_txs.get_mut(session_id) else {
             return Ok(false);
         };
@@ -26218,6 +26320,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         if db.active_txs.contains_key(session_id) {
             return Err(DbError::InvalidArgument(format!(
                 "transaction already active in session '{session_id}'; commit or rollback before starting a new transaction"
@@ -27139,6 +27242,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let key = name.to_ascii_lowercase();
         if is_builtin_table_name(&key) {
             return Err(DbError::InvalidArgument(format!(
@@ -27199,6 +27303,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let key = name.to_ascii_lowercase();
         if db.active_txs.contains_key(session_id) {
             if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
@@ -27273,6 +27378,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let key = name.to_ascii_lowercase();
         if let Some(tx) = db.active_txs.get_mut(session_id) {
             if tx.read_only {
@@ -27280,6 +27386,7 @@ impl TrajectDb {
                     "cannot execute write statement in a read-only transaction".into(),
                 ));
             }
+            tx.reserve_staged_bytes(64)?;
             tx.insert_overlay(key.clone(), StagedTableOverlay::new_dropped());
             tx.deltas.push(TxDelta::DropTable { table: key });
         } else {
@@ -27365,6 +27472,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let key = name.to_ascii_lowercase();
         let count = rows.len();
         if db.active_txs.contains_key(session_id) {
@@ -27402,11 +27510,21 @@ impl TrajectDb {
                 return Err(DbError::NotFound(format!("table '{name}' not found")));
             }
             if !rows.is_empty() {
-                let added_bytes: usize = rows
+                let eff_cols = tx
+                    .overlays
+                    .get(&key)
+                    .and_then(|ov| ov.effective_columns(committed.map(|c| c.table.columns.as_slice())))
+                    .or_else(|| committed.map(|c| c.table.columns.clone()))
+                    .unwrap_or_default();
+                let pre_bytes: usize = rows
                     .iter()
-                    .map(crate::storage::relations::estimate_row_bytes)
+                    .map(|r| crate::storage::relations::estimate_row_bytes_with_schema(r, &eff_cols))
                     .fold(0usize, usize::saturating_add);
-                tx.reserve_staged_bytes(added_bytes)?;
+                let stmt_ckpt = tx.begin_internal_checkpoint();
+                if let Err(e) = tx.reserve_staged_bytes(pre_bytes) {
+                    tx.rollback_internal_checkpoint(stmt_ckpt);
+                    return Err(e);
+                }
                 let prepared = match tx.stage_insert_cancellable(
                     &key,
                     committed,
@@ -27416,14 +27534,25 @@ impl TrajectDb {
                 ) {
                     Ok(p) => p,
                     Err(e) => {
-                        tx.release_staged_bytes(added_bytes);
+                        tx.rollback_internal_checkpoint(stmt_ckpt);
                         return Err(e);
                     }
                 };
+                let actual_bytes: usize = prepared
+                    .iter()
+                    .map(|e| crate::storage::relations::estimate_row_bytes(&e.row))
+                    .fold(0usize, usize::saturating_add);
+                if actual_bytes > pre_bytes
+                    && let Err(e) = tx.reserve_staged_bytes(actual_bytes - pre_bytes)
+                {
+                    tx.rollback_internal_checkpoint(stmt_ckpt);
+                    return Err(e);
+                }
                 tx.deltas.push(TxDelta::InsertRows {
                     table: key,
                     rows: prepared,
                 });
+                tx.commit_internal_checkpoint();
             }
         } else {
             let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
@@ -27467,6 +27596,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let key = name.to_ascii_lowercase();
         let count = if db.active_txs.contains_key(session_id) {
             if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
@@ -27481,6 +27611,7 @@ impl TrajectDb {
                 .active_txs
                 .get_mut(session_id)
                 .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+            tx.reserve_staged_bytes(64)?;
             tx.stage_truncate(&key);
             tx.deltas.push(TxDelta::TruncateTable { table: key });
             n
@@ -27528,6 +27659,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let key = name.to_ascii_lowercase();
         let coerce_enabled = crate::storage::relations::relational_type_coercion_enabled();
         let affected = if db.active_txs.contains_key(session_id) {
@@ -27709,6 +27841,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let key = name.to_ascii_lowercase();
         let affected = if db.active_txs.contains_key(session_id) {
             if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
@@ -27946,12 +28079,16 @@ impl TrajectDb {
                 let tx = active_txs
                     .get_mut(session_id)
                     .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+                let eff_cols = &after.columns;
                 let mut added_bytes: usize = 0;
                 for op in &ops {
                     if let UserTableDeltaOp::InsertRows { rows, .. } = op {
                         for r in rows {
-                            added_bytes = added_bytes
-                                .saturating_add(crate::storage::relations::estimate_row_bytes(r));
+                            added_bytes = added_bytes.saturating_add(
+                                crate::storage::relations::estimate_row_bytes_with_schema(
+                                    r, eff_cols,
+                                ),
+                            );
                         }
                     }
                 }
@@ -27959,22 +28096,38 @@ impl TrajectDb {
                     added_bytes = added_bytes
                         .saturating_add(crate::storage::relations::estimate_row_bytes(&u.row));
                 }
-                if added_bytes > 0 {
-                    tx.reserve_staged_bytes(added_bytes)?;
+                added_bytes = added_bytes.saturating_add(
+                    tx_deletes
+                        .len()
+                        .saturating_mul(std::mem::size_of::<TxDeleteEntry>() + 32),
+                );
+                let batch_ckpt = tx.begin_internal_checkpoint();
+                if added_bytes > 0
+                    && let Err(e) = tx.reserve_staged_bytes(added_bytes)
+                {
+                    tx.rollback_internal_checkpoint(batch_ckpt);
+                    return Err(e);
                 }
                 let mut tx_deletes_opt = Some(tx_deletes);
                 let mut tx_updates_opt = Some(tx_updates);
                 for op in ops {
                     match op {
                         UserTableDeltaOp::AlterAddColumn { table, column } => {
-                            let _ = tx.stage_alter_add_column(
+                            if let Err(e) = tx.stage_alter_add_column(
                                 &key,
                                 committed.map(|c| c.table.columns.as_slice()),
                                 column.clone(),
-                            )?;
+                            ) {
+                                tx.rollback_internal_checkpoint(batch_ckpt);
+                                return Err(e);
+                            }
                             tx.deltas.push(TxDelta::AlterAddColumn { table, column });
                         }
                         UserTableDeltaOp::TruncateTable { table } => {
+                            if let Err(e) = tx.reserve_staged_bytes(64) {
+                                tx.rollback_internal_checkpoint(batch_ckpt);
+                                return Err(e);
+                            }
                             tx.stage_truncate(&key);
                             tx.deltas.push(TxDelta::TruncateTable { table });
                         }
@@ -28004,7 +28157,7 @@ impl TrajectDb {
                             let staged = match tx.stage_insert(&key, committed, name, rows) {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    tx.release_staged_bytes(added_bytes);
+                                    tx.rollback_internal_checkpoint(batch_ckpt);
                                     return Err(e);
                                 }
                             };
@@ -28016,6 +28169,7 @@ impl TrajectDb {
                         _ => {}
                     }
                 }
+                tx.commit_internal_checkpoint();
             } else {
                 let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
                 if let Some(step) = raft_step

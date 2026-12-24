@@ -20,6 +20,7 @@ use trajectdb::error::DbError;
 use trajectdb::storage::relations::ColumnDef;
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
+static PROC_CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct DirGuard(PathBuf);
 impl Drop for DirGuard {
@@ -175,6 +176,7 @@ fn tx_staged_builtin_span_writes_enforce_byte_limit() {
 /// (default 256 MiB) and released when an open transaction rolls back.
 #[test]
 fn tx_process_wide_staged_byte_cap_and_release_on_rollback() {
+    let _proc_lock = PROC_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let g = DirGuard(temp_dir("proc_cap"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     db.create_table(
@@ -333,4 +335,327 @@ fn tx_per_row_savepoints_are_o_delta_without_cloning_overlay() {
         heavy_ms < 50.0,
         "60 per-row savepoints over 20,000 staged rows must be O(delta), not O(N*S): heavy={heavy_ms:.2}ms (baseline={baseline_ms:.2}ms)"
     );
+}
+
+/// Failed multi-op `mutate_user_table_in` batches inside a transaction must roll back earlier ops
+/// in the same batch atomically and release their reserved staged bytes; `TransactionState` undo
+/// entries also preserve exact overlay key casing for mixed-case tables.
+#[test]
+fn tx_failed_multi_op_mutate_rolls_back_atomically_and_preserves_overlay_case() {
+    use trajectdb::storage::relations::TransactionState;
+
+    // 1. Direct mixed-case overlay key rollback check on TransactionState::stage_insert.
+    let mut tx = TransactionState::new(1);
+    let cols = vec![
+        ColumnDef {
+            name: "id".into(),
+            col_type: "INT".into(),
+            primary_key: true,
+            not_null: true,
+        },
+        ColumnDef {
+            name: "v".into(),
+            col_type: "TEXT".into(),
+            primary_key: false,
+            not_null: true,
+        },
+    ];
+    let ov = trajectdb::storage::relations::StagedTableOverlay::new_created(
+        trajectdb::storage::relations::UserTable::new("MixedCaseTbl".into(), cols),
+    );
+    tx.insert_overlay("MixedCaseTbl".into(), ov);
+    tx.savepoint("sp_case").unwrap();
+    let mut r = BTreeMap::new();
+    r.insert("id".into(), JsonValue::Int(1));
+    r.insert("v".into(), JsonValue::String("a".into()));
+    tx.stage_insert("MixedCaseTbl", None, "MixedCaseTbl", vec![r])
+        .unwrap();
+    assert_eq!(tx.overlays["MixedCaseTbl"].inserted_rows.len(), 1);
+    tx.rollback_to_savepoint("sp_case").unwrap();
+    assert_eq!(
+        tx.overlays["MixedCaseTbl"].inserted_rows.len(),
+        0,
+        "ROLLBACK TO SAVEPOINT must undo inserts on mixed-case overlay keys"
+    );
+
+    // 2. Multi-op `mutate_user_table_in` (DELETE + INSERT with duplicate PK failure) must leave
+    //    both the transaction's overlay and staged-byte accounting completely unchanged.
+    let g = DirGuard(temp_dir("mutate_atom"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.create_table(
+        "mt",
+        vec![
+            ColumnDef {
+                name: "id".into(),
+                col_type: "INT".into(),
+                primary_key: true,
+                not_null: true,
+            },
+            ColumnDef {
+                name: "v".into(),
+                col_type: "TEXT".into(),
+                primary_key: false,
+                not_null: true,
+            },
+        ],
+    )
+    .unwrap();
+    db.query("INSERT INTO mt VALUES (1, 'keep1'), (2, 'keep2')")
+        .unwrap();
+
+    db.begin_tx_in("s_mut").unwrap();
+    let err = db.mutate_user_table_in("s_mut", "mt", |tbl| {
+        // Delete row 2 and append two rows that share duplicate PK id = 99 (triggers InsertRows failure).
+        tbl.rows.retain(|r| r.get("id").and_then(|v| v.as_i64()) != Some(2));
+        for _ in 0..2 {
+            let mut nr = BTreeMap::new();
+            nr.insert("id".into(), JsonValue::Int(99));
+            nr.insert("v".into(), JsonValue::String("dup".into()));
+            tbl.rows.push(nr);
+        }
+        Ok(3)
+    });
+    assert!(err.is_err(), "duplicate PK insert in multi-op mutate must fail");
+
+    // Row 2 must still be visible inside the transaction (partial DeleteRows rolled back).
+    let vis = db
+        .query_in_session("SELECT id FROM mt ORDER BY id", None, "s_mut")
+        .unwrap();
+    let ids: Vec<i64> = vis.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+    assert_eq!(ids, vec![1, 2]);
+    db.rollback_tx_in("s_mut").unwrap();
+}
+
+/// Verifies:
+/// 1. Staging limits are skipped inside replicated apply (so committed leader/migration entries
+///    never halt followers), while still releasing 100% of tracked bytes on rollback/drop.
+/// 2. Sparse inserts count filled-in `NULL` columns and `ALTER TABLE ADD COLUMN` inside a
+///    transaction counts newly materialized `NULL` cells against staged byte limits.
+/// 3. Timed-out transactions with a TTL deadline are reaped automatically and release their
+///    share of the process-wide staged byte limit.
+#[test]
+fn tx_replicated_apply_skips_caps_counts_nulls_alter_and_reaps_ttl() {
+    let _proc_lock = PROC_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = DirGuard(temp_dir("tx_limits_full"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+
+    // 1. Wide table (500 nullable columns): each sparse row with only `id` materializes 500
+    //    `NULL` cells (~27.5 KiB), so 2,600 sparse rows (~71.5 MiB) exceed the 64 MiB per-tx cap
+    //    with `DbError::ResourceExhausted`.
+    let mut wide_cols = vec![ColumnDef {
+        name: "id".into(),
+        col_type: "INT".into(),
+        primary_key: true,
+        not_null: true,
+    }];
+    for i in 0..500 {
+        wide_cols.push(ColumnDef {
+            name: format!("col_{i:03}"),
+            col_type: "TEXT".into(),
+            primary_key: false,
+            not_null: false,
+        });
+    }
+    db.create_table("wide_t", wide_cols).unwrap();
+
+    db.begin_tx_in("s_wide").unwrap();
+    let mut wide_hit_cap = false;
+    for batch_idx in 0..15i64 {
+        let sparse_rows: Vec<BTreeMap<String, JsonValue>> = (0..200i64)
+            .map(|j| {
+                let mut r = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int(batch_idx * 200 + j + 1));
+                r
+            })
+            .collect();
+        match db.insert_into_table_in("s_wide", "wide_t", sparse_rows) {
+            Ok(_) => {}
+            Err(DbError::ResourceExhausted(_)) => {
+                wide_hit_cap = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error on sparse wide insert: {other:?}"),
+        }
+    }
+    assert!(
+        wide_hit_cap,
+        "sparse inserts filling 500 NULL columns per row must be counted and hit ResourceExhausted"
+    );
+    db.rollback_tx_in("s_wide").unwrap();
+
+    // 2. Narrow table + ALTER TABLE ADD COLUMN inside tx must charge staged bytes for all staged
+    //    rows (~1.2 MiB per ALTER over 20,000 staged rows -> breaches 64 MiB within 60 ALTERs).
+    db.create_table(
+        "narrow_t",
+        vec![ColumnDef {
+            name: "id".into(),
+            col_type: "INT".into(),
+            primary_key: true,
+            not_null: true,
+        }],
+    )
+    .unwrap();
+    db.begin_tx_in("s_alt").unwrap();
+    let seed_rows: Vec<BTreeMap<String, JsonValue>> = (1..=20_000i64)
+        .map(|id| {
+            let mut r = BTreeMap::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r
+        })
+        .collect();
+    db.insert_into_table_in("s_alt", "narrow_t", seed_rows)
+        .unwrap();
+    let mut alt_failed = false;
+    for i in 0..70 {
+        match db.alter_table_add_column_in(
+            "s_alt",
+            "narrow_t",
+            ColumnDef {
+                name: format!("extra_col_{i:02}"),
+                col_type: "TEXT".into(),
+                primary_key: false,
+                not_null: false,
+            },
+        ) {
+            Ok(_) => {}
+            Err(DbError::ResourceExhausted(_)) => {
+                alt_failed = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error on ALTER TABLE ADD COLUMN: {other:?}"),
+        }
+    }
+    assert!(
+        alt_failed,
+        "repeated ALTER TABLE ADD COLUMN over staged rows must be counted against tx staged byte limit"
+    );
+    db.rollback_tx_in("s_alt").unwrap();
+
+    // 3. Replicated apply context must NEVER fail staging byte or savepoint caps (even past
+    //    64 MiB and past 64 active savepoints on a relational migration transaction).
+    {
+        db.create_table(
+            "rep_bulk",
+            vec![
+                ColumnDef {
+                    name: "id".into(),
+                    col_type: "INT".into(),
+                    primary_key: true,
+                    not_null: true,
+                },
+                ColumnDef {
+                    name: "payload".into(),
+                    col_type: "TEXT".into(),
+                    primary_key: false,
+                    not_null: true,
+                },
+            ],
+        )
+        .unwrap();
+        db.query_in_session_replicated_apply("BEGIN", None, "s_rep")
+            .unwrap();
+        for sp in 0..70usize {
+            db.query_in_session_replicated_apply(&format!("SAVEPOINT sp_rep_{sp}"), None, "s_rep")
+                .expect("replicated apply must never fail savepoint depth limit");
+        }
+        let big = "r".repeat(1024 * 1024);
+        for i in 1..=68i64 {
+            let sql = format!("INSERT INTO rep_bulk (id, payload) VALUES ({i}, '{big}')");
+            db.query_in_session_replicated_apply(&sql, None, "s_rep")
+                .expect("replicated apply must never fail per-tx or process staged byte limits");
+        }
+        db.query_in_session_replicated_apply("COMMIT", None, "s_rep")
+            .unwrap();
+        let cnt = db.query("SELECT count() FROM rep_bulk").unwrap();
+        assert_eq!(cnt.rows[0][0].as_i64(), Some(68));
+    }
+
+    // 4. Timed-out TTL transaction (e.g. abandoned Flight tx) releases its share of the
+    //    process-wide 256 MiB limit automatically once its deadline passes.
+    db.create_table(
+        "ttl_bulk",
+        vec![
+            ColumnDef {
+                name: "id".into(),
+                col_type: "INT".into(),
+                primary_key: true,
+                not_null: true,
+            },
+            ColumnDef {
+                name: "payload".into(),
+                col_type: "TEXT".into(),
+                primary_key: false,
+                not_null: true,
+            },
+        ],
+    )
+    .unwrap();
+    let chunk = "q".repeat(1024 * 1024);
+    let mut next_id = 1i64;
+    let mut held_sessions = Vec::new();
+    for s_idx in 0..4usize {
+        let sess = format!("ttl_hold_{s_idx}");
+        db.begin_tx_in(&sess).unwrap();
+        held_sessions.push(sess.clone());
+        let rows: Vec<BTreeMap<String, JsonValue>> = (0..58)
+            .map(|_| {
+                let id = next_id;
+                next_id += 1;
+                let mut r = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int(id));
+                r.insert("payload".into(), JsonValue::String(chunk.clone()));
+                r
+            })
+            .collect();
+        db.insert_into_table_in(&sess, "ttl_bulk", rows).unwrap();
+    }
+
+    // Stage 20 MiB in a short-TTL transaction (total ~252 MiB / 256 MiB).
+    db.begin_tx_in("s_flight_ttl").unwrap();
+    db.set_tx_ttl_in("s_flight_ttl", std::time::Duration::from_millis(120))
+        .unwrap();
+    let ttl_rows: Vec<BTreeMap<String, JsonValue>> = (0..20)
+        .map(|_| {
+            let id = next_id;
+            next_id += 1;
+            let mut r = BTreeMap::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r.insert("payload".into(), JsonValue::String(chunk.clone()));
+            r
+        })
+        .collect();
+    db.insert_into_table_in("s_flight_ttl", "ttl_bulk", ttl_rows)
+        .unwrap();
+
+    // Immediately (before expiry), staging 10 MiB in another tx exceeds the 256 MiB process cap.
+    db.begin_tx_in("s_other").unwrap();
+    let other_rows: Vec<BTreeMap<String, JsonValue>> = (0..10)
+        .map(|_| {
+            let id = next_id;
+            next_id += 1;
+            let mut r = BTreeMap::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r.insert("payload".into(), JsonValue::String(chunk.clone()));
+            r
+        })
+        .collect();
+    let before_exp = db.insert_into_table_in("s_other", "ttl_bulk", other_rows.clone());
+    assert!(
+        matches!(before_exp, Err(DbError::ResourceExhausted(_))),
+        "before TTL expiry, abandoned tx should hold process-wide budget, got {before_exp:?}"
+    );
+
+    // Wait past TTL and retry — expired tx is reaped and its process-wide bytes are reclaimed.
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    db.insert_into_table_in("s_other", "ttl_bulk", other_rows)
+        .expect("after TTL expiry, abandoned tx must be reaped and release process-wide budget");
+    assert!(
+        !db.in_transaction_in("s_flight_ttl"),
+        "expired TTL transaction should be rolled back and removed"
+    );
+
+    db.rollback_tx_in("s_other").unwrap();
+    for s in held_sessions {
+        db.rollback_tx_in(&s).unwrap();
+    }
 }

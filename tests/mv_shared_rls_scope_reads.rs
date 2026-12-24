@@ -227,3 +227,212 @@ fn shared_mv_read_for_multi_policy_and_multi_tenant_key_views() {
     assert_eq!(mv_b.rows[0][1], JsonValue::String("p1".into()));
     assert_eq!(mv_b.rows[0][2].as_i64(), Some(3));
 }
+
+/// Shared admin materialized views over custom tables must keep tenant isolation even when a
+/// role also has a non-tenant policy (such as `region = 'eu'`), enforce ALL active policies with
+/// `AND` semantics (never `OR`), and enforce `customer_id` / `user_id` policies consistently.
+#[test]
+fn shared_custom_mv_keeps_tenant_filter_with_non_tenant_policy_and_enforces_all_policies() {
+    let g = DirGuard(temp_dir("custom_shared"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+
+    db.query(
+        "CREATE TABLE ev (id Int64, project_id String, tenant_id String, region String, customer_id String, v Int64) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO ev VALUES \
+         (1, 'p1', 't1', 'eu', 'cust_a', 10), \
+         (2, 'p2', 't1', 'eu', 'cust_b', 20), \
+         (3, 'p1', 't2', 'eu', 'cust_a', 30), \
+         (4, 'p1', 't1', 'us', 'cust_a', 40), \
+         (5, 'p2', 't2', 'eu', 'cust_b', 50)",
+    )
+    .unwrap();
+
+    // Shared admin MVs over `ev`:
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_proj_reg_mv ENGINE = AggregatingMergeTree() \
+         ORDER BY (project_id, region) POPULATE AS \
+         SELECT project_id, region, sumState(v) AS s FROM ev GROUP BY project_id, region",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_ten_reg_mv ENGINE = AggregatingMergeTree() \
+         ORDER BY (tenant_id, region) POPULATE AS \
+         SELECT tenant_id, region, sumState(v) AS s FROM ev GROUP BY tenant_id, region",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_reg_only_mv ENGINE = AggregatingMergeTree() \
+         ORDER BY region POPULATE AS \
+         SELECT region, sumState(v) AS s FROM ev GROUP BY region",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_proj_ten_mv ENGINE = AggregatingMergeTree() \
+         ORDER BY (project_id, tenant_id) POPULATE AS \
+         SELECT project_id, tenant_id, sumState(v) AS s FROM ev GROUP BY project_id, tenant_id",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_cust_reg_mv ENGINE = AggregatingMergeTree() \
+         ORDER BY (customer_id, region) POPULATE AS \
+         SELECT customer_id, region, sumState(v) AS s FROM ev GROUP BY customer_id, region",
+    )
+    .unwrap();
+
+    // Case 1: Role has `project_id = 'p1'` on `spans` AND a non-tenant policy `region = 'eu'` on `ev`.
+    db.query("CREATE ROLE eu_p1_role API_KEY 'k_eu_p1'").unwrap();
+    db.query("CREATE POLICY p_spans_p1 ON spans FOR eu_p1_role USING project_id = 'p1'")
+        .unwrap();
+    db.query("CREATE POLICY p_ev_eu ON ev FOR eu_p1_role USING region = 'eu'")
+        .unwrap();
+    for v in ["ev", "ev_proj_reg_mv", "ev_ten_reg_mv", "ev_reg_only_mv"] {
+        db.query(&format!("GRANT SELECT ON {v} TO eu_p1_role"))
+            .unwrap();
+    }
+
+    // Must see ONLY ('p1', 'eu') = 40 (rows 1 + 3), NEVER ('p2', 'eu')!
+    let r1 = db
+        .query_as_role(
+            "SELECT project_id, region, sumMerge(s) FROM ev_proj_reg_mv GROUP BY project_id, region ORDER BY project_id, region",
+            Some("eu_p1_role"),
+        )
+        .unwrap();
+    assert_eq!(r1.rows.len(), 1, "must keep tenant filter alongside region policy: {:?}", r1.rows);
+    assert_eq!(r1.rows[0][0], JsonValue::String("p1".into()));
+    assert_eq!(r1.rows[0][1], JsonValue::String("eu".into()));
+    assert_eq!(r1.rows[0][2].as_i64(), Some(40));
+
+    // View without `project_id` must be denied when `ev` declares `project_id` and role has spans `project_id` policy.
+    assert!(
+        db.query_as_role(
+            "SELECT region, sumMerge(s) FROM ev_reg_only_mv GROUP BY region",
+            Some("eu_p1_role"),
+        )
+        .is_err(),
+        "shared custom MV missing required tenant policy column must fail closed"
+    );
+
+    // Table with ONLY `tenant_id` (not `project_id`) + shared MV `(tenant_id, region)` + role with
+    // `project_id = 'p1'` on spans and `region = 'eu'` on table: tenant name filter stays active!
+    db.query(
+        "CREATE TABLE ev_ten_only (id Int64, tenant_id String, region String, v Int64) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO ev_ten_only VALUES (1, 'p1', 'eu', 7), (2, 'p2', 'eu', 80)")
+        .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW ev_to_mv ENGINE = AggregatingMergeTree() ORDER BY (tenant_id, region) POPULATE AS \
+         SELECT tenant_id, region, sumState(v) AS s FROM ev_ten_only GROUP BY tenant_id, region",
+    )
+    .unwrap();
+    db.query("CREATE POLICY p_ev_to_eu ON ev_ten_only FOR eu_p1_role USING region = 'eu'")
+        .unwrap();
+    db.query("GRANT SELECT ON ev_to_mv TO eu_p1_role").unwrap();
+    let r_to = db
+        .query_as_role(
+            "SELECT tenant_id, region, sumMerge(s) FROM ev_to_mv GROUP BY tenant_id, region",
+            Some("eu_p1_role"),
+        )
+        .unwrap();
+    assert_eq!(
+        r_to.rows.len(),
+        1,
+        "region policy must never disable tenant column filtering on shared custom MV: {:?}",
+        r_to.rows
+    );
+    assert_eq!(r_to.rows[0][0], JsonValue::String("p1".into()));
+    assert_eq!(r_to.rows[0][2].as_i64(), Some(7));
+
+    // Case 2: Role with TWO policies on `ev` (`project_id = 'p1'` AND `tenant_id = 't1'`):
+    // BOTH must match (AND, never OR).
+    db.query("CREATE ROLE two_pol_role API_KEY 'k_two'").unwrap();
+    db.query("CREATE POLICY p_ev_p1 ON ev FOR two_pol_role USING project_id = 'p1'")
+        .unwrap();
+    db.query("CREATE POLICY p_ev_t1 ON ev FOR two_pol_role USING tenant_id = 't1'")
+        .unwrap();
+    db.query("GRANT SELECT ON ev_proj_ten_mv TO two_pol_role")
+        .unwrap();
+    let r2 = db
+        .query_as_role(
+            "SELECT project_id, tenant_id, sumMerge(s) FROM ev_proj_ten_mv GROUP BY project_id, tenant_id",
+            Some("two_pol_role"),
+        )
+        .unwrap();
+    assert_eq!(
+        r2.rows.len(),
+        1,
+        "two policies must enforce AND semantics, got {:?}",
+        r2.rows
+    );
+    assert_eq!(r2.rows[0][0], JsonValue::String("p1".into()));
+    assert_eq!(r2.rows[0][1], JsonValue::String("t1".into()));
+    assert_eq!(r2.rows[0][2].as_i64(), Some(50)); // rows 1 (10) + 4 (40)
+
+    // Direct `query_mv_rows_scoped` on multi-tenant-key MV must ALSO enforce AND, never OR:
+    // caller_tenant = "t1" must NOT match row (project_id="p2", tenant_id="t1")!
+    let scoped_direct = db
+        .mv_catalog()
+        .query_mv_rows_scoped("ev_proj_ten_mv", Some("t1"), false)
+        .unwrap();
+    assert!(
+        scoped_direct.is_empty(),
+        "query_mv_rows_scoped must require all present tenant keys to match (AND), got {:?}",
+        scoped_direct
+    );
+
+    // Case 3: Role scoped by `customer_id = 'cust_a'` on `spans` reading both a shared `spans` MV
+    // and a shared custom-table MV exposing `customer_id`.
+    let mut sp_a = mk_span(21, "ua", Some("p1"), None, None);
+    sp_a.attributes
+        .insert("customer_id".into(), JsonValue::String("cust_a".into()));
+    let mut sp_b = mk_span(22, "ub", Some("p1"), None, None);
+    sp_b.attributes
+        .insert("customer_id".into(), JsonValue::String("cust_b".into()));
+    db.ingest_spans(vec![sp_a, sp_b]).unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW spans_by_cust ENGINE = AggregatingMergeTree() ORDER BY customer_id POPULATE AS \
+         SELECT customer_id, countState() AS c FROM spans GROUP BY customer_id",
+    )
+    .unwrap();
+    db.query("CREATE ROLE cust_a_role API_KEY 'k_cust_a'").unwrap();
+    db.query("CREATE POLICY p_cust_a ON spans FOR cust_a_role USING customer_id = 'cust_a'")
+        .unwrap();
+    db.query("GRANT SELECT ON spans_by_cust TO cust_a_role").unwrap();
+    db.query("GRANT SELECT ON ev_cust_reg_mv TO cust_a_role").unwrap();
+    db.query("GRANT SELECT ON ev_reg_only_mv TO cust_a_role").unwrap();
+
+    let rc_spans = db
+        .query_as_role(
+            "SELECT customer_id, countMerge(c) FROM spans_by_cust GROUP BY customer_id",
+            Some("cust_a_role"),
+        )
+        .unwrap();
+    assert_eq!(rc_spans.rows.len(), 1, "got {:?}", rc_spans.rows);
+    assert_eq!(rc_spans.rows[0][0], JsonValue::String("cust_a".into()));
+    assert_eq!(rc_spans.rows[0][1].as_i64(), Some(1));
+
+    let rc_custom = db
+        .query_as_role(
+            "SELECT customer_id, region, sumMerge(s) FROM ev_cust_reg_mv GROUP BY customer_id, region ORDER BY region",
+            Some("cust_a_role"),
+        )
+        .unwrap();
+    assert_eq!(rc_custom.rows.len(), 2, "got {:?}", rc_custom.rows);
+    assert!(rc_custom
+        .rows
+        .iter()
+        .all(|r| r[0] == JsonValue::String("cust_a".into())));
+
+    assert!(
+        db.query_as_role(
+            "SELECT region, sumMerge(s) FROM ev_reg_only_mv GROUP BY region",
+            Some("cust_a_role"),
+        )
+        .is_err(),
+        "shared custom MV omitting customer_id must fail closed for customer_id-scoped role"
+    );
+}

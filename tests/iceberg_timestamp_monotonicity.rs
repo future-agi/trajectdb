@@ -55,6 +55,7 @@ fn assert_iceberg_metadata_timestamps_valid(meta: &JsonValue, label: &str) {
         .and_then(|v| v.as_i64())
         .unwrap_or_else(|| panic!("{label}: missing integer last-updated-ms in {meta:?}"));
     if let Some(snap_log) = meta.get("snapshot-log").and_then(|v| v.as_array()) {
+        let mut prev_ts = i64::MIN;
         for (i, entry) in snap_log.iter().enumerate() {
             let ts = entry
                 .get("timestamp-ms")
@@ -65,9 +66,15 @@ fn assert_iceberg_metadata_timestamps_valid(meta: &JsonValue, label: &str) {
                 "{label}: invalid update timestamp {last_updated} before snapshot-log[{i}] at {ts} (skew={}ms)",
                 last_updated - ts
             );
+            assert!(
+                ts >= prev_ts,
+                "{label}: non-monotonic snapshot-log[{i}] timestamp {ts} < previous {prev_ts}"
+            );
+            prev_ts = ts;
         }
     }
     if let Some(meta_log) = meta.get("metadata-log").and_then(|v| v.as_array()) {
+        let mut prev_ts = i64::MIN;
         for (i, entry) in meta_log.iter().enumerate() {
             let ts = entry
                 .get("timestamp-ms")
@@ -78,6 +85,11 @@ fn assert_iceberg_metadata_timestamps_valid(meta: &JsonValue, label: &str) {
                 "{label}: invalid update timestamp {last_updated} before metadata-log[{i}] at {ts} (skew={}ms)",
                 last_updated - ts
             );
+            assert!(
+                ts >= prev_ts,
+                "{label}: non-monotonic metadata-log[{i}] timestamp {ts} < previous {prev_ts}"
+            );
+            prev_ts = ts;
         }
     }
 }
@@ -220,6 +232,57 @@ fn iceberg_rest_commit_client_skew_and_monotonic_subsequent_ops() {
     assert!(
         ts4 >= client_future_ms,
         "legacy commit_table_snapshot server timestamp must stay non-decreasing (>= {client_future_ms}), got {ts4}"
+    );
+
+    // 5. Staged / non-main branch `add-snapshot` with a further-ahead client timestamp (no
+    //    `snapshot-log` entry written for non-main refs) must still advance `last-updated-ms`.
+    let staged_future_ms = client_future_ms + 120_000;
+    let branch_updates = vec![
+        json::parse(&format!(
+            r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":203,"timestamp-ms":{staged_future_ms},"manifest-list":"file:///tmp/ml203.avro","summary":{{"operation":"append"}}}}}}"#
+        ))
+        .unwrap(),
+        json::parse(
+            r#"{"action":"set-snapshot-ref","ref-name":"dev_branch","type":"branch","snapshot-id":203}"#,
+        )
+        .unwrap(),
+    ];
+    let (st5, resp5) = cat.commit_table_updates("ns", "skewed", &[], &branch_updates);
+    assert_eq!(st5, 200, "{resp5:?}");
+    let meta5 = resp5.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(meta5, "non_main_branch_future_snapshot");
+    assert!(
+        meta5.get("last-updated-ms").and_then(|v| v.as_i64()).unwrap() >= staged_future_ms,
+        "non-main branch add-snapshot must advance last-updated-ms >= {staged_future_ms}"
+    );
+
+    // 6. Second writer with a slower client clock (older `timestamp-ms` than the prior snapshot)
+    //    must have its snapshot and `snapshot-log` timestamp clamped monotonically so readers
+    //    never observe a backward `snapshot-log` step.
+    let lagging_client_ms = (now_unix_nanos() / 1_000_000) as i64 - 60_000;
+    let lagging_updates = vec![
+        json::parse(&format!(
+            r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":204,"timestamp-ms":{lagging_client_ms},"manifest-list":"file:///tmp/ml204.avro","summary":{{"operation":"append"}}}}}}"#
+        ))
+        .unwrap(),
+        json::parse(
+            r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":204}"#,
+        )
+        .unwrap(),
+    ];
+    let (st6, resp6) = cat.commit_table_updates("ns", "skewed", &[], &lagging_updates);
+    assert_eq!(st6, 200, "{resp6:?}");
+    let meta6 = resp6.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(meta6, "lagging_second_writer");
+    let snap_log6 = meta6.get("snapshot-log").and_then(|v| v.as_array()).unwrap();
+    let ts6 = snap_log6
+        .last()
+        .and_then(|e| e.get("timestamp-ms"))
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert!(
+        ts6 > staged_future_ms,
+        "lagging client snapshot timestamp must be clamped above prior metadata floor ({staged_future_ms}), got {ts6}"
     );
 }
 
