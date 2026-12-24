@@ -13934,6 +13934,10 @@ struct CtsegMeta {
     cols_by_id: HashMap<u32, CtsegColEntry>,
     json_subcols: HashMap<(u32, String), JsonSubcolMeta>,
     json_residual_blooms: HashMap<u32, JsonResidualBloom>,
+    json_dotted_meta: HashMap<u32, JsonDottedMeta>,
+    /// Lazy in-memory cache of `JsonDottedMeta` computed once per `(segment, parent_col_id)` for
+    /// legacy segments lacking `__jshred_flags:`. Shared across clones via `Arc<RwLock<_>>`.
+    json_dotted_cache: Arc<RwLock<HashMap<u32, JsonDottedMeta>>>,
     pgm_index: Option<CtsegPgmIndex>,
     text_indexes: HashMap<u32, CtsegTextIndex>,
     tde_encrypted: bool,
@@ -26873,8 +26877,9 @@ impl CustomTableStore {
                 all_check_names.push(pn);
             }
         }
+        let kr = self.key_ring_clone();
         let Some((overlay_schema_opt, col_idx_by_low, agg_check_names)) =
-            resolve_fast_agg_schema_and_cols(state, &all_check_names)
+            resolve_fast_agg_schema_and_cols(state, &all_check_names, kr.as_ref())
         else {
             return Ok(None);
         };
@@ -26882,7 +26887,6 @@ impl CustomTableStore {
 
         let count_star_only =
             group_cols.is_empty() && aggs.iter().all(|a| matches!(a, CustomFastAgg::CountStar));
-        let kr = self.key_ring_clone();
         validate_table_read_access(state, Some(&agg_check_names), kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, eff_schema, kr.as_ref())?;
 
@@ -29512,14 +29516,13 @@ impl CustomTableStore {
                 all_check_names.push(pn);
             }
         }
+        let kr = self.key_ring_clone();
         let Some((overlay_schema_opt, col_idx_by_low, agg_check_names)) =
-            resolve_fast_agg_schema_and_cols(state, &all_check_names)
+            resolve_fast_agg_schema_and_cols(state, &all_check_names, kr.as_ref())
         else {
             return Ok(None);
         };
         let eff_schema: &CustomTableSchema = overlay_schema_opt.as_ref().unwrap_or(&state.schema);
-
-        let kr = self.key_ring_clone();
         validate_table_read_access(state, Some(&agg_check_names), kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, eff_schema, kr.as_ref())?;
 
@@ -35547,14 +35550,19 @@ impl CustomTableStore {
                         let meta = match crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                             self.node_local_legacy_relational_coercion_for_table(state),
                             || {
-                                write_ctseg_file_with_profile(
-                                    &new_path,
-                                    new_id,
-                                    &state.schema,
-                                    &out_rows,
-                                    next_seq,
-                                    kr.as_ref(),
-                                    self.compression_profile(),
+                                crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                                    self.node_local_legacy_json_shred_for_table(state),
+                                    || {
+                                        write_ctseg_file_with_profile(
+                                            &new_path,
+                                            new_id,
+                                            &state.schema,
+                                            &out_rows,
+                                            next_seq,
+                                            kr.as_ref(),
+                                            self.compression_profile(),
+                                        )
+                                    },
                                 )
                             },
                         ) {
@@ -36338,11 +36346,11 @@ impl CustomTableStore {
         }
     }
 
-    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+    fn shard_apply_level_below(&self, shard_id: u32, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && let Some(&lvl) = levels.get(&shard_id)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
         let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
@@ -36354,9 +36362,55 @@ impl CustomTableStore {
                 .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
         }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
         true
+    }
+
+    fn store_wide_apply_level_below(&self, min_level: u32) -> bool {
+        if let Ok(levels) = self.shard_apply_levels.read()
+            && !levels.is_empty()
+        {
+            return levels.values().any(|&lvl| lvl < min_level);
+        }
+        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+            return false;
+        }
+        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
+            return true;
+        };
+        let Ok(entries) = fs::read_dir(&mr_dir) else {
+            return true;
+        };
+        let mut saw_shard = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("shard_") {
+                continue;
+            }
+            saw_shard = true;
+            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                Ok(Some(lvl)) if lvl >= min_level => {}
+                _ => return true,
+            }
+        }
+        !saw_shard
+    }
+
+    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        self.shard_apply_level_below(
+            shard_id,
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
     }
 
     /// Returns `true` when a node-local maintenance rewrite (`flush_state_locked`,
@@ -36393,45 +36447,50 @@ impl CustomTableStore {
     }
 
     fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
-        if let Ok(levels) = self.shard_apply_levels.read()
-            && !levels.is_empty()
-        {
-            return levels
-                .values()
-                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    /// Returns `true` when a node-local segment write (`flush_state_locked`, compaction, TDE
+    /// rewrite, snapshot chunk import, or NDJSON ingest) on `state` must preserve pre-level-3
+    /// shredded JSON residual Bloom behavior.
+    fn node_local_legacy_json_shred_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+            return true;
         }
-        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
-        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
-        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
             return false;
         }
-        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
-            return true;
-        };
-        let Ok(entries) = fs::read_dir(&mr_dir) else {
-            return true;
-        };
-        let mut saw_shard = false;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("shard_") {
-                continue;
-            }
-            saw_shard = true;
-            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
-            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
-                Ok(Some(lvl))
-                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
-                _ => return true,
-            }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| {
+                    self.shard_apply_level_below(
+                        sid,
+                        crate::cluster::apply_level::LEVEL_JSON_SHRED_ALT_SPELLING_AND_OBJ,
+                    )
+                });
         }
-        !saw_shard
+        self.node_local_legacy_json_shred_store_wide()
+    }
+
+    fn node_local_legacy_json_shred_store_wide(&self) -> bool {
+        if crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_JSON_SHRED_ALT_SPELLING_AND_OBJ,
+        )
     }
 
     /// Compact `table` with explicit TTL and delete-row options.
@@ -38164,38 +38223,45 @@ impl CustomTableStore {
         };
 
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
         let merged_cols: Option<Vec<MergedColOut>> =
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || -> Result<Option<Vec<MergedColOut>>> {
-                    if cols_slice.len() >= 2 {
-                        let cap_workers = if total_rows >= 2_000_000 {
-                            4
-                        } else {
-                            cols_slice.len()
-                        };
-                        let workers = ct_worker_count().min(cols_slice.len()).min(cap_workers);
-                        let results = run_scoped_map(workers, cols_slice.len(), |idx| {
-                            merge_one_col(&cols_slice[idx])
-                        });
-                        let mut out = Vec::with_capacity(cols_slice.len());
-                        for item in results {
-                            let Some(triple) = item? else {
-                                return Ok(None);
-                            };
-                            out.push(triple);
-                        }
-                        Ok(Some(out))
-                    } else {
-                        let mut out = Vec::with_capacity(cols_slice.len());
-                        for col in cols_slice {
-                            let Some(triple) = merge_one_col(col)? else {
-                                return Ok(None);
-                            };
-                            out.push(triple);
-                        }
-                        Ok(Some(out))
-                    }
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                        legacy_jshred,
+                        || -> Result<Option<Vec<MergedColOut>>> {
+                            if cols_slice.len() >= 2 {
+                                let cap_workers = if total_rows >= 2_000_000 {
+                                    4
+                                } else {
+                                    cols_slice.len()
+                                };
+                                let workers =
+                                    ct_worker_count().min(cols_slice.len()).min(cap_workers);
+                                let results = run_scoped_map(workers, cols_slice.len(), |idx| {
+                                    merge_one_col(&cols_slice[idx])
+                                });
+                                let mut out = Vec::with_capacity(cols_slice.len());
+                                for item in results {
+                                    let Some(triple) = item? else {
+                                        return Ok(None);
+                                    };
+                                    out.push(triple);
+                                }
+                                Ok(Some(out))
+                            } else {
+                                let mut out = Vec::with_capacity(cols_slice.len());
+                                for col in cols_slice {
+                                    let Some(triple) = merge_one_col(col)? else {
+                                        return Ok(None);
+                                    };
+                                    out.push(triple);
+                                }
+                                Ok(Some(out))
+                            }
+                        },
+                    )
                 },
             )?;
         let Some(merged_cols) = merged_cols else {
@@ -39233,13 +39299,19 @@ impl CustomTableStore {
                 let mut next_seg_id = 1u64;
                 if !rows.is_empty() {
                     let seg_path = ctseg_path_in(&stage_table_dir, next_seg_id);
-                    let meta = write_ctseg_file(
-                        &seg_path,
-                        next_seg_id,
-                        schema,
-                        rows,
-                        *next_seq,
-                        kr.as_ref(),
+                    let legacy_jshred = self.node_local_legacy_json_shred_store_wide();
+                    let meta = crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                        legacy_jshred,
+                        || {
+                            write_ctseg_file(
+                                &seg_path,
+                                next_seg_id,
+                                schema,
+                                rows,
+                                *next_seq,
+                                kr.as_ref(),
+                            )
+                        },
                     )?;
                     segments.push(meta);
                     next_seg_id += 1;
@@ -39948,13 +40020,19 @@ impl CustomTableStore {
             let next_seg_id = seg_id.saturating_add(1);
             let next_seq = state.next_seq.max(max_seq.saturating_add(1));
             let seg_path = ctseg_path_in(&table_dir, seg_id);
-            let meta = write_ctseg_file(
-                &seg_path,
-                seg_id,
-                &state.schema,
-                &rows,
-                next_seq,
-                kr.as_ref(),
+            let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+            let meta = crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                legacy_jshred,
+                || {
+                    write_ctseg_file(
+                        &seg_path,
+                        seg_id,
+                        &state.schema,
+                        &rows,
+                        next_seq,
+                        kr.as_ref(),
+                    )
+                },
             )?;
             let clean_snap =
                 !state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty();
@@ -40069,10 +40147,14 @@ impl CustomTableStore {
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
-        crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
-            legacy_coercion,
-            || -> Result<()> {
+        crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+            legacy_jshred,
+            || {
+                crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                    legacy_coercion,
+                    || -> Result<()> {
                 if let Some(ref spec) = part_spec {
                     let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
                     let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
@@ -40182,6 +40264,8 @@ impl CustomTableStore {
                     }
                 }
                 Ok(())
+            },
+                )
             },
         )?;
 
@@ -40485,14 +40569,18 @@ impl CustomTableStore {
             } else {
                 self.node_local_legacy_relational_coercion_for_table(state)
             };
+            let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
             let chunk_raw_budget = if mark_clean_deduped {
                 COMPACT_CTSEG_MAX_RAW_BYTES
             } else {
                 MAX_CTSEG_RAW_BYTES
             };
-            crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
-                legacy_coercion,
-                || -> Result<()> {
+            crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                legacy_jshred,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                        legacy_coercion,
+                        || -> Result<()> {
                     if let Some(spec) = parse_time_partition_spec(&state.schema) {
                         let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
                         let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
@@ -40590,6 +40678,8 @@ impl CustomTableStore {
                         }
                     }
                     Ok(())
+                },
+                    )
                 },
             )?;
         }
@@ -53986,6 +54076,8 @@ mod ctseg_tile_index_tests {
             cols_by_id: entries.into_iter().map(|e| (e.col_id, e)).collect(),
             json_subcols: HashMap::new(),
             json_residual_blooms: HashMap::new(),
+            json_dotted_meta: HashMap::new(),
+            json_dotted_cache: Arc::new(RwLock::new(HashMap::new())),
             pgm_index: None,
             text_indexes: HashMap::new(),
             tde_encrypted: false,
@@ -56079,7 +56171,8 @@ fn write_ctseg_from_encoded_blocks_full(
 
     let cols_by_id: HashMap<u32, CtsegColEntry> =
         entries.into_iter().map(|e| (e.col_id, e)).collect();
-    let (json_subcols, json_residual_blooms) = extract_json_shred_meta_from_cols(&cols_by_id);
+    let (json_subcols, json_residual_blooms, json_dotted_meta) =
+        extract_json_shred_meta_from_cols(&cols_by_id);
     let persisted_pgm = if let Some(pgm) = pgm_index
         && pgm.index.len() as u64 == row_count
         && let Some(col_entry) = cols_by_id.get(&pgm.col_id)
@@ -56149,6 +56242,8 @@ fn write_ctseg_from_encoded_blocks_full(
         cols_by_id,
         json_subcols,
         json_residual_blooms,
+        json_dotted_meta,
+        json_dotted_cache: Arc::new(RwLock::new(HashMap::new())),
         pgm_index: persisted_pgm,
         text_indexes: HashMap::new(),
         tde_encrypted,
@@ -58068,7 +58163,8 @@ fn open_ctseg_meta_from_reader(
         }
     }
 
-    let (json_subcols, json_residual_blooms) = extract_json_shred_meta_from_cols(&cols_by_id);
+    let (json_subcols, json_residual_blooms, json_dotted_meta) =
+        extract_json_shred_meta_from_cols(&cols_by_id);
     let init_bloom_state = if !tde_encrypted
         && version == CTSEG_VERSION_V2
         && matches!(source, CtsegSource::Local(_))
@@ -58091,6 +58187,8 @@ fn open_ctseg_meta_from_reader(
         cols_by_id,
         json_subcols,
         json_residual_blooms,
+        json_dotted_meta,
+        json_dotted_cache: Arc::new(RwLock::new(HashMap::new())),
         pgm_index: None,
         text_indexes: HashMap::new(),
         tde_encrypted,
