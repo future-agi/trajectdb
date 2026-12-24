@@ -1015,7 +1015,6 @@ impl SecondaryIndexes {
     /// Unified explicit-embedding insertion: evicts any previous placement of `(trace_id, span_id)`
     /// across all dimensions, inserts into the exact-width primary graph or per-dimension
     /// partition, and updates `ivf_delta` (marking `ivf_delta_overflowed` past the 50k cap).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upsert_explicit_embedding(
         &mut self,
         trace_id: TraceId,
@@ -4668,7 +4667,6 @@ fn open_manifest_remote_segments_and_catalog_excluding(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn refresh_primary_manifest_if_newer(
     inner: &RwLock<DbInner>,
     manifest_refresh_lock: &Mutex<()>,
@@ -17135,16 +17133,19 @@ impl TrajectDb {
                         let owned_spans: Vec<Span> =
                             job.spans.iter().map(|s| (**s).clone()).collect();
                         let write_res =
-                            crate::storage::columnar_seg::ColumnarSegment::write_with_options_handle_profile(
+                            crate::storage::columnar_seg::ColumnarSegment::write_with_segment_options(
                                 &job.seg_dir,
                                 job.seg_id,
-                                job.min_lsn,
-                                job.max_lsn,
                                 &owned_spans,
-                                job.key_ring.clone(),
-                                Some(&job.merkle_handle),
-                                job.allow_mmap,
-                                job.compression_profile,
+                                crate::storage::columnar_seg::SegmentWriteOptions {
+                                    min_lsn: job.min_lsn,
+                                    max_lsn: job.max_lsn,
+                                    key_ring: job.key_ring.clone(),
+                                    merkle_handle: Some(&job.merkle_handle),
+                                    allow_mmap: job.allow_mmap,
+                                    build_fst: true,
+                                    profile: job.compression_profile,
+                                },
                             );
                         let seg = match write_res {
                             Ok(s) => s,
@@ -20160,7 +20161,6 @@ impl TrajectDb {
     ///
     /// The returned `deduplicated` / `stored_bytes` reflect the global blob store. Replies to
     /// non-admin callers must use [`TrajectDb::append_media_chunk_scoped`] instead.
-    #[allow(clippy::too_many_arguments)]
     pub fn append_media_chunk(
         &self,
         track_id: &str,
@@ -20177,7 +20177,6 @@ impl TrajectDb {
     /// Same as [`TrajectDb::append_media_chunk`], and also returns a [`MediaChunkAppendScope`]
     /// whose fields never depend on blobs stored by other tracks or tenants. The stored chunk,
     /// the WAL records and the track counters are identical to `append_media_chunk`.
-    #[allow(clippy::too_many_arguments)]
     pub fn append_media_chunk_scoped(
         &self,
         track_id: &str,
@@ -20471,13 +20470,12 @@ impl TrajectDb {
     /// (decodes `SILENCE_DTX`, `PCM16_DELTA_DTX`, `FRAME_XOR_DELTA` against its keyframe, and `RAW_LZ4`).
     /// Enforces [`Self::DEFAULT_MEDIA_SLICE_MAX_BYTES`] (64 MiB) before decoding and releases the
     /// database read lock before reading/decoding blobs.
-    #[allow(clippy::type_complexity)]
     pub fn slice_media_track_raw(
         &self,
         track_id: &str,
         start_ms: u64,
         end_ms: u64,
-    ) -> Result<(MediaTrack, Vec<(MediaChunkRef, Vec<u8>)>)> {
+    ) -> Result<MediaTrackSlice> {
         self.slice_media_track_raw_capped(
             track_id,
             start_ms,
@@ -20488,14 +20486,13 @@ impl TrajectDb {
 
     /// Like [`Self::slice_media_track_raw`], enforcing an explicit `max_bytes` total decoded cap
     /// BEFORE reading or decoding any chunk, and releasing `DbInner`'s read lock before blob I/O.
-    #[allow(clippy::type_complexity)]
     pub fn slice_media_track_raw_capped(
         &self,
         track_id: &str,
         start_ms: u64,
         end_ms: u64,
         max_bytes: usize,
-    ) -> Result<(MediaTrack, Vec<(MediaChunkRef, Vec<u8>)>)> {
+    ) -> Result<MediaTrackSlice> {
         self.maybe_inject_test_fault()?;
         let (track, selected, merkle) = {
             let db = self
@@ -24735,10 +24732,7 @@ impl TrajectDb {
     }
 
     /// Snapshot all active legacy user table schemas together with their declared primary-key columns.
-    #[allow(clippy::type_complexity)]
-    pub fn list_user_table_schemas_with_pks(
-        &self,
-    ) -> Vec<(String, Vec<(String, String)>, Vec<String>)> {
+    pub fn list_user_table_schemas_with_pks(&self) -> Vec<UserTableSchemaWithPks> {
         let Ok(db) = self.inner.read() else {
             return Vec::new();
         };
@@ -48815,6 +48809,11 @@ fn entity_matches_rls_policies(
     })
 }
 
+/// Decoded media track metadata alongside its matching `(chunk_ref, raw_bytes)` chunks.
+pub type MediaTrackSlice = (MediaTrack, Vec<(MediaChunkRef, Vec<u8>)>);
+/// Legacy user table schema summary: `(table_name, (col_name, col_type) pairs, primary_key_cols)`.
+pub type UserTableSchemaWithPks = (String, Vec<(String, String)>, Vec<String>);
+
 #[derive(Default)]
 pub(crate) struct SpanScanFilter<'a> {
     pub experiment_ids: Option<&'a HashSet<String>>,
@@ -54733,7 +54732,6 @@ impl TrajectDb {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn diff_branches_with_tenants(
         &self,
         base: &str,
@@ -60600,7 +60598,13 @@ impl TrajectDb {
                     (Err(e), _) => Err(DbError::InvalidArgument(e.to_string())),
                     (Ok(worker), StreamSourceKind::Kafka { .. }) => {
                         worker.poll_kafka_staged(
-                            id, part, 1024 * 1024, None, true,
+                            crate::streaming::kafka_nats::KafkaPollParams {
+                                source_id: id,
+                                partition: part,
+                                max_bytes: 1024 * 1024,
+                                tls_cfg: None,
+                                commit_immediately: true,
+                            },
                             |spans| self.ingest_stream_batch(spans),
                             |_, staged, ack| self.commit_stream_checkpoint(&snapshot, id, staged, ack),
                         ).map(|batch| {
@@ -63441,14 +63445,6 @@ pub(crate) fn format_safe_query_log_full(
         }
         _ => redact_sql_secrets(raw_sql),
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn format_safe_query_log(stmt: &crate::query::ast::Statement, raw_sql: &str) -> String {
-    format_safe_query_log_full(stmt, raw_sql)
-        .chars()
-        .take(256)
-        .collect()
 }
 
 /// Redact inline SQL credential literals (e.g. `API_KEY '...'`, `"..."`, `E'...'`, `$$...$$`,

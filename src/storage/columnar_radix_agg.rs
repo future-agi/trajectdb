@@ -7947,16 +7947,13 @@ fn scan_multi_int_str_bp128_fdbp_nullfree_tile(
     true
 }
 
-/// Disjoint-Lane Radix Engine for `(1..=2 Ints, 1 Column Str) + COUNT(*)`.
-///
-/// Exact drop-in replacement for `execute_multi_seg_multi_int_empty_str_radix` combining:
-/// - Direct fused BP128 + `DictStrFdbp` null-free block scanner with O(1) all-empty & same-minute skips
-/// - Zero-division GCD-scale-aware `FastMinuteWindow`
-/// - 3-tier Lane-0 coalescing (register RLE -> 16 KiB L1D write-back cache -> 256 KiB L2 contiguous
-///   `FlatSlabScatterBufs` -> `64 KiB` contiguous `FlatSlabPartChunks`)
-/// - Exact 8-bit saturating L2-resident `TopKCountSketch` with cross-lane `global_kth_lb` propagation
-///   for `ORDER BY COUNT(*) DESC LIMIT K` (zero false negatives, 100% exact tie-breakers & `OFFSET`).
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+// Disjoint-Lane Radix Engine for `(1..=2 Ints, 1 Column Str) + COUNT(*)`:
+// - Direct fused BP128 + `DictStrFdbp` null-free block scanner with O(1) all-empty & same-minute skips
+// - Zero-division GCD-scale-aware `FastMinuteWindow`
+// - 3-tier Lane-0 coalescing (register RLE -> 16 KiB L1D write-back cache -> 256 KiB L2 contiguous
+//   `FlatSlabScatterBufs` -> `64 KiB` contiguous `FlatSlabPartChunks`)
+// - Exact 8-bit saturating L2-resident `TopKCountSketch` with cross-lane `global_kth_lb` propagation
+//   for `ORDER BY COUNT(*) DESC LIMIT K` (zero false negatives, 100% exact tie-breakers & `OFFSET`).
 #[cfg(test)]
 pub(super) static MULTI_KEY_CMS_PREFILTER_HITS: AtomicU64 = AtomicU64::new(0);
 

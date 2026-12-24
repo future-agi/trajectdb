@@ -1706,6 +1706,7 @@ pub fn for_each_token(text: &str, mut emit: impl FnMut(&str)) {
                     emit(lower_str);
                 }
             } else {
+                // SAFETY: `raw` is a subslice of `text` whose bytes are all ASCII alphanumeric/underscore.
                 let raw_str = unsafe { std::str::from_utf8_unchecked(raw) };
                 let mut tmp = Vec::new();
                 emit_identifier_tokens(raw_str, &mut tmp);

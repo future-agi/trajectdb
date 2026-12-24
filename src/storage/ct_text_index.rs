@@ -8040,8 +8040,9 @@ where
             }
             let tier1_term_id = (block_idx * TIER1_BLOCK_TERMS + in_blk) as u32;
             if tlen >= 3 {
-                #[allow(clippy::absurd_extreme_comparisons)]
-                let index_in_sec3 = !is_pure_hex_bytes(tb) || tlen <= TRIGRAM_HEX_MAX_LEN;
+                let hex_within_limit =
+                    matches!(TRIGRAM_HEX_MAX_LEN, limit if limit > 0 && tlen <= limit);
+                let index_in_sec3 = !is_pure_hex_bytes(tb) || hex_within_limit;
                 if index_in_sec3 {
                     term_tris_dedup.clear();
                     for w in tb.windows(3) {
@@ -8741,6 +8742,15 @@ impl std::fmt::Debug for CtTextIndexReader {
             .finish()
     }
 }
+
+pub type FacetCountBucket = (Option<String>, u64);
+pub type TwoFacetCountBucket = (Option<String>, Option<String>, u64);
+type FacetSketchPlan<'a> = (
+    FxHashMap<(u32, usize), Arc<DecodedFacetSketchSb>>,
+    Vec<(&'a FacetSketchColumn, usize, FacetSketchSbEntry)>,
+    Vec<ByteRange>,
+);
+type WeightedTermEntry = (DictTermEntry, f64, Option<u32>);
 
 impl CtTextIndexReader {
     /// Update the local file path metadata after an O(1) parent table directory rename
@@ -9772,12 +9782,11 @@ impl CtTextIndexReader {
     /// Tier-0 entry (single term, mined 2-term phrase bigram, or wildcard/regex/fuzzy expanding
     /// to `0` or `1` Tier-0 term). Returns `Ok(None)` for multi-term `And`/`Or`/cold Tier-1 terms
     /// so callers fall back seamlessly to columnar `.ctseg` aggregation!
-    #[allow(clippy::type_complexity)]
     pub fn facet_counts_for_query(
         &self,
         col_id: u32,
         q: &CtTextQuery,
-    ) -> Result<Option<Vec<(Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<FacetCountBucket>>> {
         let Some(col) = self.facet_histograms.iter().find(|c| c.col_id == col_id) else {
             return Ok(None);
         };
@@ -9807,12 +9816,11 @@ impl CtTextIndexReader {
             .collect()
     }
 
-    #[allow(clippy::type_complexity)]
     fn facet_counts_for_query_col(
         &self,
         col: &FacetColumnHistograms,
         q: &CtTextQuery,
-    ) -> Result<Option<Vec<(Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<FacetCountBucket>>> {
         match q {
             CtTextQuery::Term(t) => {
                 let lower = normalize_query_lower(t);
@@ -9893,12 +9901,11 @@ impl CtTextIndexReader {
         }
     }
 
-    #[allow(clippy::type_complexity)]
     fn facet_counts_for_expanded(
         &self,
         col: &FacetColumnHistograms,
         expanded: &[DictTermEntry],
-    ) -> Result<Option<Vec<(Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<FacetCountBucket>>> {
         if expanded.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -14379,13 +14386,12 @@ impl CtTextIndexReader {
     /// and optional `row_ranges`, folding 128-doc bitmasks directly against either Mode-A
     /// Contiguous Run Tables (in RAM) or lazily fetched Mode-B 4-mode Bitplane Facet Sketches in
     /// **ONE SINGLE `read_ranges_coalesced` WAVE** alongside query bitsets/postings!
-    #[allow(clippy::type_complexity)]
     pub fn group_by_facet_blocks(
         &self,
         col_id: u32,
         q: &CtTextQuery,
         row_ranges: Option<&[(u32, u32)]>,
-    ) -> Result<Option<Vec<(Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<FacetCountBucket>>> {
         let Some(col) = self.facet_sketches.iter().find(|c| c.col_id == col_id) else {
             if row_ranges.is_none() {
                 return self.facet_counts_for_query(col_id, q);
@@ -14515,14 +14521,13 @@ impl CtTextIndexReader {
     /// Compute exact 2-column `GROUP BY (col_0, col_1)` counts for ANY
     /// `CtTextQuery` and optional `row_ranges`, intersecting 128-doc bitplanes / Run Tables
     /// directly in **ONE SINGLE `read_ranges_coalesced` WAVE**!
-    #[allow(clippy::type_complexity)]
     pub fn group_by_two_facet_blocks(
         &self,
         col_id_0: u32,
         col_id_1: u32,
         q: &CtTextQuery,
         row_ranges: Option<&[(u32, u32)]>,
-    ) -> Result<Option<Vec<(Option<String>, Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<TwoFacetCountBucket>>> {
         let Some(col0) = self.facet_sketches.iter().find(|c| c.col_id == col_id_0) else {
             return Ok(None);
         };
@@ -14680,16 +14685,11 @@ impl CtTextIndexReader {
 
     // ── V3 Facet Sketch Superblock Planning & Caching Helpers ──
 
-    #[allow(clippy::type_complexity)]
     fn plan_facet_sketch_sbs<'a>(
         &'a self,
         cols: &[&'a FacetSketchColumn],
         norm_ranges: &[(u32, u32)],
-    ) -> Result<(
-        FxHashMap<(u32, usize), Arc<DecodedFacetSketchSb>>,
-        Vec<(&'a FacetSketchColumn, usize, FacetSketchSbEntry)>,
-        Vec<ByteRange>,
-    )> {
+    ) -> Result<FacetSketchPlan<'a>> {
         let mut sb_map: FxHashMap<(u32, usize), Arc<DecodedFacetSketchSb>> = FxHashMap::default();
         let mut missing: Vec<(&'a FacetSketchColumn, usize, FacetSketchSbEntry)> = Vec::new();
         let mut ranges: Vec<ByteRange> = Vec::new();
@@ -17151,14 +17151,13 @@ impl CtTextIndexReader {
 
     /// Flatten a disjunctive `Or(sub)` into pairwise-distinct weighted entries
     /// `(entry, weight_idf, tier0_idx)` supporting Term, AnyTerms, Wildcards/Regex/Fuzzy, AND
-    /// V3 mined template `Phrase`s ( -> unified Disjunctive BMW with 0 Section-5 GETs!).
-    #[allow(clippy::type_complexity)]
+    /// V3 mined template `Phrase`s (unified Disjunctive BMW with 0 Section-5 GETs!).
     fn try_flatten_or_weighted_entries(
         &self,
         sub: &[CtTextQuery],
         corpus_n: u64,
         global_dfs: &HashMap<String, u64>,
-    ) -> Result<Option<Vec<(DictTermEntry, f64, Option<u32>)>>> {
+    ) -> Result<Option<Vec<WeightedTermEntry>>> {
         let mut out: Vec<(DictTermEntry, f64, Option<u32>)> = Vec::new();
         let mut seen: FxHashSet<String> = FxHashSet::default();
         for sq in sub {

@@ -979,7 +979,6 @@ struct ScopedRaftApplyEntry {
 
 impl ScopedRaftApplyEntry {
     #[cfg(test)]
-    #[allow(dead_code)]
     fn enter(shard_id: u32, raft_index: u64) -> Self {
         Self::enter_with_key_tracking(shard_id, raft_index, true)
     }
@@ -4904,7 +4903,6 @@ fn decode_lww_tombstones_json(v: &JsonValue, what: &str) -> Result<Vec<(SpanLwwK
     Ok(out)
 }
 
-#[allow(dead_code)]
 struct ShardSnapshotPayload {
     /// Payload format version. A payload without the marker decodes as `1`.
     snapshot_format_version: u32,
@@ -4938,7 +4936,6 @@ fn snapshot_uses_internal_floats(
         || apply_level >= crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
 }
 
-#[allow(dead_code)]
 impl ShardSnapshotPayload {
     fn to_bytes(&self) -> Vec<u8> {
         self.to_bytes_at_level(None)
@@ -25084,14 +25081,15 @@ fn materialize_ch_jsoneachrow_body(
     Ok(Some(out.into_bytes()))
 }
 
+type ParsedChJsonInsert = (Option<String>, String, Vec<BTreeMap<String, JsonValue>>);
+
 /// Parse a replicated ClickHouse HTTP `INSERT INTO <custom table> FORMAT JSONEachRow` write into
 /// `(header line, table name, rows)`; `None` for anything else.
-#[allow(clippy::type_complexity)]
 fn parse_ch_jsoneachrow_insert(
     db: &TrajectDb,
     query: &str,
     body: &[u8],
-) -> Option<(Option<String>, String, Vec<BTreeMap<String, JsonValue>>)> {
+) -> Option<ParsedChJsonInsert> {
     let body_str = std::str::from_utf8(body).ok()?;
     let trimmed_body = body_str.trim_start();
     let (header_opt, ndjson) = if trimmed_body
@@ -26801,23 +26799,6 @@ fn inspect_raft_dir_encryption(persist_dir: &Path) -> Result<(bool, bool)> {
         }
     }
     Ok((has_any, has_enc))
-}
-
-/// Return `true` only when `persist_dir` is an unmigrated legacy all-plaintext Raft shard
-/// directory (no `raft_tde.marker`, at least one existing Raft data file, and ZERO encrypted
-/// Raft files), or an interrupted migration (`raft_tde_migrating.marker` present without
-/// `raft_tde.marker`). Once `raft_tde.marker` exists, this always returns `false`.
-#[cfg(test)]
-#[allow(dead_code)]
-fn is_unmigrated_legacy_plaintext_raft_dir(persist_dir: &Path) -> Result<bool> {
-    if persist_dir.join(RAFT_TDE_MARKER_FILE).exists() {
-        return Ok(false);
-    }
-    if persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists() {
-        return Ok(true);
-    }
-    let (has_any, has_enc) = inspect_raft_dir_encryption(persist_dir)?;
-    Ok(has_any && !has_enc)
 }
 
 /// Atomically encrypt every legacy plaintext Raft file in `persist_dir` with `kr` and prune any

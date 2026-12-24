@@ -41,6 +41,30 @@ use crate::storage::kernel_io::MmapRegion;
 use crate::storage::merkle_dag::MerkleDagStore;
 use crate::storage::object_store::{ByteRange, ObjectStore};
 
+#[inline]
+fn read_u16_le(slice: &[u8]) -> Result<u16> {
+    let arr: [u8; 2] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u16 field in .tidx".into()))?;
+    Ok(u16::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_u32_le(slice: &[u8]) -> Result<u32> {
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u32 field in .tidx".into()))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_u64_le(slice: &[u8]) -> Result<u64> {
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u64 field in .tidx".into()))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
 /// Legacy plaintext `.tidx` magic bytes (`v1`, pre-Unicode-3-gram-folding).
 pub const TIX1_MAGIC: &[u8; 4] = b"TIX1";
 /// Current plaintext `.tidx` magic bytes (`v2`, Rust `char::to_lowercase()` Unicode case-folding).
@@ -208,15 +232,15 @@ impl Hasher for FxHasher {
     fn write(&mut self, mut bytes: &[u8]) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h = self.0;
-        while bytes.len() >= 8 {
-            let v = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            let v = u64::from_le_bytes(*chunk);
             h = (h.rotate_left(5) ^ v).wrapping_mul(K);
-            bytes = &bytes[8..];
+            bytes = rest;
         }
-        if bytes.len() >= 4 {
-            let v = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            let v = u32::from_le_bytes(*chunk) as u64;
             h = (h.rotate_left(5) ^ v).wrapping_mul(K);
-            bytes = &bytes[4..];
+            bytes = rest;
         }
         for &b in bytes {
             h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
@@ -476,10 +500,10 @@ fn parse_for_skip_table(
 
     for i in 0..block_count {
         let off = pos + i * 8;
-        let max_row_id = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        let max_row_id = read_u32_le(&raw[off..off + 4])?;
         let count = (raw[off + 4] as u16) + 1;
         let bit_width = raw[off + 5];
-        let payload_len = u16::from_le_bytes(raw[off + 6..off + 8].try_into().unwrap()) as usize;
+        let payload_len = read_u16_le(&raw[off + 6..off + 8])? as usize;
 
         if count as usize > POSTING_BLOCK_SIZE {
             return Err(DbError::Corruption("TIX1 posting block count > 128".into()));
@@ -544,7 +568,7 @@ fn decode_for_block(
     if blk_bytes.len() < 4 {
         return Err(DbError::Corruption("TIX1 truncated FOR block header".into()));
     }
-    let first_row = u32::from_le_bytes(blk_bytes[0..4].try_into().unwrap());
+    let first_row = read_u32_le(&blk_bytes[0..4])?;
     if row_count > 0 && first_row >= row_count {
         return Err(DbError::Corruption("TIX1 FOR block first_row out of bounds".into()));
     }
@@ -641,7 +665,7 @@ fn unwrap_posting_bytes(raw: &[u8], framed: bool) -> Result<std::borrow::Cow<'_,
             if raw.len() < 5 {
                 return Err(DbError::Corruption("TIX2 truncated Zstd posting header".into()));
             }
-            let expected = u32::from_le_bytes(raw[1..5].try_into().unwrap()) as usize;
+            let expected = read_u32_le(&raw[1..5])? as usize;
             if expected as u64 > MAX_POSTING_BYTES {
                 return Err(DbError::Corruption(format!(
                     "TIX2 Zstd posting decompressed size {expected} exceeds safety ceiling"
@@ -736,7 +760,7 @@ pub fn intersect_sorted_with_for_postings(
 
         let sk = &skips[b_idx];
         let blk_bytes = &p_raw[sk.payload_off..sk.payload_off + sk.payload_len];
-        let first_row = u32::from_le_bytes(blk_bytes[0..4].try_into().unwrap());
+        let first_row = read_u32_le(&blk_bytes[0..4])?;
         if first_row > sk.max_row_id {
             return Err(DbError::Corruption(
                 "TIX1 FOR block first_row > max_row_id".into(),
@@ -854,7 +878,7 @@ fn decode_dict_block_and_find(
         return Err(DbError::Corruption("TIX1 truncated dictionary block".into()));
     }
     let outer_body = &blk_raw[..blk_raw.len() - 4];
-    let stored_crc = u32::from_le_bytes(blk_raw[blk_raw.len() - 4..].try_into().unwrap());
+    let stored_crc = read_u32_le(&blk_raw[blk_raw.len() - 4..])?;
     let computed_crc = crc32c(outer_body);
     if stored_crc != computed_crc {
         return Err(DbError::Corruption(format!(
@@ -873,7 +897,7 @@ fn decode_dict_block_and_find(
                 if rest.len() < 4 {
                     return Err(DbError::Corruption("TIX2 truncated Zstd dict header".into()));
                 }
-                let orig_len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+                let orig_len = read_u32_le(&rest[0..4])? as usize;
                 if orig_len > MAX_DICT_BLOCK_BYTES as usize {
                     return Err(DbError::Corruption(format!(
                         "TIX2 Zstd dict block orig_len {orig_len} exceeds cap {MAX_DICT_BLOCK_BYTES}"
@@ -903,7 +927,7 @@ fn decode_dict_block_and_find(
         return Err(DbError::Corruption("TIX1 truncated dictionary block body".into()));
     }
 
-    let entry_count = u16::from_le_bytes(body[0..2].try_into().unwrap()) as usize;
+    let entry_count = read_u16_le(&body[0..2])? as usize;
     if entry_count == 0 || entry_count > DICT_BLOCK_TERMS {
         return Err(DbError::Corruption(format!(
             "TIX1 invalid dictionary block entry_count {entry_count}"
@@ -1049,7 +1073,7 @@ impl TidxHeader {
             return Err(DbError::Corruption("TIX truncated 80-byte header".into()));
         }
         let magic = &head[0..4];
-        let ver = u32::from_le_bytes(head[4..8].try_into().unwrap());
+        let ver = read_u32_le(&head[4..8])?;
         let valid_pair = (magic == TIX2_MAGIC && ver == TIX_VERSION)
             || (magic == TIX1_MAGIC && ver == TIX_VERSION_V1);
         if !valid_pair {
@@ -1058,16 +1082,16 @@ impl TidxHeader {
             }
             return Err(DbError::Corruption(format!("unsupported TIX version {ver}")));
         }
-        let seg_id = u64::from_le_bytes(head[8..16].try_into().unwrap());
-        let row_count = u32::from_le_bytes(head[16..20].try_into().unwrap());
-        let flags = u32::from_le_bytes(head[20..24].try_into().unwrap());
-        let term_count = u64::from_le_bytes(head[24..32].try_into().unwrap());
-        let dict_offset = u64::from_le_bytes(head[32..40].try_into().unwrap());
-        let dict_len = u64::from_le_bytes(head[40..48].try_into().unwrap());
-        let postings_offset = u64::from_le_bytes(head[48..56].try_into().unwrap());
-        let postings_len = u64::from_le_bytes(head[56..64].try_into().unwrap());
-        let footer_offset = u64::from_le_bytes(head[64..72].try_into().unwrap());
-        let footer_len = u64::from_le_bytes(head[72..80].try_into().unwrap());
+        let seg_id = read_u64_le(&head[8..16])?;
+        let row_count = read_u32_le(&head[16..20])?;
+        let flags = read_u32_le(&head[20..24])?;
+        let term_count = read_u64_le(&head[24..32])?;
+        let dict_offset = read_u64_le(&head[32..40])?;
+        let dict_len = read_u64_le(&head[40..48])?;
+        let postings_offset = read_u64_le(&head[48..56])?;
+        let postings_len = read_u64_le(&head[56..64])?;
+        let footer_offset = read_u64_le(&head[64..72])?;
+        let footer_len = read_u64_le(&head[72..80])?;
 
         if term_count > MAX_TERM_COUNT {
             return Err(DbError::Corruption(format!(
@@ -1247,7 +1271,7 @@ pub fn open_tidx_envelope(envelope: &[u8], key_ring: &KeyRing) -> Result<(u64, V
     if &envelope[0..4] != TIXE_MAGIC || &envelope[len - 4..len] != TIXE_MAGIC {
         return Err(DbError::Corruption("invalid TIXE magic bytes".into()));
     }
-    let ver = u32::from_le_bytes(envelope[4..8].try_into().unwrap());
+    let ver = read_u32_le(&envelope[4..8])?;
     if ver != TIX_VERSION && ver != TIX_VERSION_V1 {
         return Err(DbError::Corruption(format!(
             "unsupported TIXE version {ver}"
@@ -1255,15 +1279,15 @@ pub fn open_tidx_envelope(envelope: &[u8], key_ring: &KeyRing) -> Result<(u64, V
     }
     let payload = &envelope[..len - TIXE_TRAILER_BYTES];
     let stored_crc =
-        u32::from_le_bytes(envelope[len - TIXE_TRAILER_BYTES..len - 4].try_into().unwrap());
+        read_u32_le(&envelope[len - TIXE_TRAILER_BYTES..len - 4])?;
     let computed_crc = crc32c(payload);
     if stored_crc != computed_crc {
         return Err(DbError::Corruption(format!(
             "TIXE outer CRC32C mismatch (stored={stored_crc:#010x}, computed={computed_crc:#010x})"
         )));
     }
-    let seg_id = u64::from_le_bytes(envelope[8..16].try_into().unwrap());
-    let sealed_len = u64::from_le_bytes(envelope[16..24].try_into().unwrap());
+    let seg_id = read_u64_le(&envelope[8..16])?;
+    let sealed_len = read_u64_le(&envelope[16..24])?;
     let expected_len = (TIXE_HEADER_BYTES as u64)
         .checked_add(sealed_len)
         .and_then(|v| v.checked_add(TIXE_TRAILER_BYTES as u64))
@@ -1772,7 +1796,7 @@ impl SegmentFstIndex {
                     head.len()
                 )));
             }
-            let sealed_len = u64::from_le_bytes(head[16..24].try_into().unwrap());
+            let sealed_len = read_u64_le(&head[16..24])?;
             let expected_len = (TIXE_HEADER_BYTES as u64)
                 .checked_add(sealed_len)
                 .and_then(|v| v.checked_add(TIXE_TRAILER_BYTES as u64))
@@ -1938,11 +1962,7 @@ impl SegmentFstIndex {
             )));
         }
         let payload = &bytes[..bytes.len() - TIX_TRAILER_BYTES];
-        let stored_file_crc = u32::from_le_bytes(
-            bytes[bytes.len() - TIX_TRAILER_BYTES..bytes.len() - 4]
-                .try_into()
-                .unwrap(),
-        );
+        let stored_file_crc = read_u32_le(&bytes[bytes.len() - TIX_TRAILER_BYTES..bytes.len() - 4])?;
         let computed_file_crc = crc32c(payload);
         if stored_file_crc != computed_file_crc {
             return Err(DbError::Corruption(format!(
@@ -1987,11 +2007,7 @@ impl SegmentFstIndex {
             }
             TidxBacking::Memory { bytes: buf, .. } => {
                 let payload = &buf[..buf.len() - TIX_TRAILER_BYTES];
-                let stored = u32::from_le_bytes(
-                    buf[buf.len() - TIX_TRAILER_BYTES..buf.len() - 4]
-                        .try_into()
-                        .unwrap(),
-                );
+                let stored = read_u32_le(&buf[buf.len() - TIX_TRAILER_BYTES..buf.len() - 4])?;
                 let computed = crc32c(payload);
                 if stored != computed {
                     return Err(DbError::Corruption(format!(
@@ -2008,11 +2024,7 @@ impl SegmentFstIndex {
                     ));
                 }
                 let payload = &buf[..buf.len() - TIX_TRAILER_BYTES];
-                let stored = u32::from_le_bytes(
-                    buf[buf.len() - TIX_TRAILER_BYTES..buf.len() - 4]
-                        .try_into()
-                        .unwrap(),
-                );
+                let stored = read_u32_le(&buf[buf.len() - TIX_TRAILER_BYTES..buf.len() - 4])?;
                 let computed = crc32c(payload);
                 if stored != computed {
                     return Err(DbError::Corruption(format!(
@@ -2458,17 +2470,19 @@ impl SegmentFstIndex {
     /// parallel round. When `allow_word_shortcut` is true, a namespace has zero overflow rows,
     /// and `rarest_trigram.doc_freq == word_meta.doc_freq`, skips fetching all trigram postings
     /// for that namespace and reuses the exact-word posting list directly (100% set equality).
-    #[allow(clippy::too_many_arguments)]
     fn fetch_trigram_groups_and_words(
         &self,
         tri_groups: &[&[Option<DictTermMeta>]],
         word_metas: &[Option<DictTermMeta>],
         ns_overflow_empty: &[bool],
-        allow_word_shortcut: bool,
-        include_verified_words: bool,
-        all_dense_any: bool,
+        flags: TrigramFetchFlags,
         stats: &mut RangeReadStats,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let TrigramFetchFlags {
+            allow_word_shortcut,
+            include_verified_words,
+            all_dense_any,
+        } = flags;
         enum GroupPlan {
             Empty,
             Trigrams(usize, usize),
@@ -2935,7 +2949,6 @@ impl SegmentFstIndex {
     /// merges BOTH Core and Attr Stage-1 probes into ONE `lookup_dict_metas_backing` call
     /// (1 round-trip instead of 2 sequential round-trips on Cold S3/GCS!), and on local SSD
     /// defers `NS_CORE_WORD`/`NS_ATTR_WORD` lookups until a namespace's trigram probes all hit!
-    #[allow(clippy::type_complexity)]
     fn resolve_all_text_two_stage(
         &self,
         core_terms: &[Vec<u8>],
@@ -2943,10 +2956,7 @@ impl SegmentFstIndex {
         core_wt: Option<&Vec<u8>>,
         attr_wt: Option<&Vec<u8>>,
         stats: &mut RangeReadStats,
-    ) -> Result<(
-        (Vec<Option<DictTermMeta>>, Option<DictTermMeta>),
-        (Vec<Option<DictTermMeta>>, Option<DictTermMeta>),
-    )> {
+    ) -> Result<TwoStageTextResolution> {
         let is_remote = self.is_remote();
         let probe_k = if is_remote { 3 } else { 2 };
         let plan_probes = |terms: &[Vec<u8>]| -> Vec<usize> {
@@ -3031,24 +3041,20 @@ impl SegmentFstIndex {
         };
 
         // On local SSD, look up deferred exact-word term(s) ONLY for namespaces whose probes all hit.
-        let need_defer_core_wt = core_wt.is_some() && core_wt_slot.is_none() && core_s1_ok;
-        let need_defer_attr_wt = attr_wt.is_some() && attr_wt_slot.is_none() && attr_s1_ok;
-        if need_defer_core_wt || need_defer_attr_wt {
+        let defer_core_wt = core_wt.filter(|_| core_wt_slot.is_none() && core_s1_ok);
+        let defer_attr_wt = attr_wt.filter(|_| attr_wt_slot.is_none() && attr_s1_ok);
+        if defer_core_wt.is_some() || defer_attr_wt.is_some() {
             let mut wt_terms: Vec<Vec<u8>> = Vec::with_capacity(2);
-            let c_pos = if need_defer_core_wt {
+            let c_pos = defer_core_wt.map(|wt| {
                 let p = wt_terms.len();
-                wt_terms.push(core_wt.unwrap().clone());
-                Some(p)
-            } else {
-                None
-            };
-            let a_pos = if need_defer_attr_wt {
+                wt_terms.push(wt.clone());
+                p
+            });
+            let a_pos = defer_attr_wt.map(|wt| {
                 let p = wt_terms.len();
-                wt_terms.push(attr_wt.unwrap().clone());
-                Some(p)
-            } else {
-                None
-            };
+                wt_terms.push(wt.clone());
+                p
+            });
             let wt_metas = self.lookup_dict_metas_backing(&wt_terms, stats)?;
             if let Some(p) = c_pos {
                 core_wm = wt_metas[p];
@@ -3329,12 +3335,11 @@ impl SegmentFstIndex {
     /// exact substring candidate lookup returning `(exact_trigram_rows, overflow_rows)`
     /// separately so unordered `LIMIT K` queries can scan exact trigram hits FIRST before ever hydrating
     /// multi-MB overflow spans!
-    #[allow(clippy::type_complexity)]
     pub fn search_substring_rows_partitioned(
         &self,
         needle: &str,
         scope: FstQueryScope,
-    ) -> Result<(Option<(Vec<u32>, Vec<u32>)>, RangeReadStats)> {
+    ) -> Result<SubstringPartitionedRows> {
         let mut stats = RangeReadStats::default();
         if self.header.version < TIX_VERSION
             && (!needle.is_ascii()
@@ -3413,9 +3418,11 @@ impl SegmentFstIndex {
                         &[&tri_metas],
                         &[word_meta],
                         &[core_ov_empty],
-                        wt.is_some(),
-                        false,
-                        false,
+                        TrigramFetchFlags {
+                            allow_word_shortcut: wt.is_some(),
+                            include_verified_words: false,
+                            all_dense_any: false,
+                        },
                         &mut stats,
                     )?
                     .0
@@ -3436,9 +3443,11 @@ impl SegmentFstIndex {
                         &[&tri_metas],
                         &[word_meta],
                         &[attr_ov_empty],
-                        wt.is_some(),
-                        false,
-                        false,
+                        TrigramFetchFlags {
+                            allow_word_shortcut: wt.is_some(),
+                            include_verified_words: false,
+                            all_dense_any: false,
+                        },
                         &mut stats,
                     )?
                     .0
@@ -3471,9 +3480,11 @@ impl SegmentFstIndex {
                         &[&core_metas, &attr_metas],
                         &[core_wm, attr_wm],
                         &[core_ov_empty, attr_ov_empty],
-                        exact_word_low.is_some(),
-                        false,
-                        false,
+                        TrigramFetchFlags {
+                            allow_word_shortcut: exact_word_low.is_some(),
+                            include_verified_words: false,
+                            all_dense_any: false,
+                        },
                         &mut stats,
                     )?
                     .0
@@ -3490,13 +3501,12 @@ impl SegmentFstIndex {
     /// read round, and trigram postings AND exact-word posting(s) into ONE postings read round!
     /// Eliminates the second `.tidx` pass on `SEARCH_TEXT('<word>')` and `ANY_ATTR_CONTAINS('<word>')`
     /// while remaining 100% sound for substring matches (`'foo'` inside `'foobar'`).
-    #[allow(clippy::type_complexity)]
     pub fn search_substring_and_exact_word_partitioned(
         &self,
         needle: &str,
         scope: FstQueryScope,
         exact_word_low: Option<&str>,
-    ) -> Result<(Option<(Vec<u32>, Vec<u32>, Option<Vec<u32>>)>, RangeReadStats)> {
+    ) -> Result<SubstringAndExactRows> {
         let Some(word_low) = exact_word_low else {
             let (res, stats) = self.search_substring_rows_partitioned(needle, scope)?;
             return Ok((res.map(|(e, o)| (e, o, None)), stats));
@@ -3570,9 +3580,11 @@ impl SegmentFstIndex {
                     &[&tri_metas],
                     &[word_meta],
                     &[core_ov_empty],
-                    allow_word_shortcut,
-                    true,
-                    all_dense,
+                    TrigramFetchFlags {
+                        allow_word_shortcut,
+                        include_verified_words: true,
+                        all_dense_any: all_dense,
+                    },
                     &mut stats,
                 )?
             }
@@ -3586,9 +3598,11 @@ impl SegmentFstIndex {
                     &[&tri_metas],
                     &[word_meta],
                     &[attr_ov_empty],
-                    allow_word_shortcut,
-                    true,
-                    all_dense,
+                    TrigramFetchFlags {
+                        allow_word_shortcut,
+                        include_verified_words: true,
+                        all_dense_any: all_dense,
+                    },
                     &mut stats,
                 )?
             }
@@ -3611,9 +3625,11 @@ impl SegmentFstIndex {
                     &[&core_metas, &attr_metas],
                     &[core_wm, attr_wm],
                     &[core_ov_empty, attr_ov_empty],
-                    allow_word_shortcut,
-                    true,
-                    core_all_dense || attr_all_dense,
+                    TrigramFetchFlags {
+                        allow_word_shortcut,
+                        include_verified_words: true,
+                        all_dense_any: core_all_dense || attr_all_dense,
+                    },
                     &mut stats,
                 )?
             }
@@ -4224,33 +4240,29 @@ impl TidxBuilder {
     #[inline]
     fn feed_core_text(&mut self, row_idx: u32, text: &str, state: &mut SpanBudgetState) {
         self.note_upper_case_expansion(text);
-        feed_text_into_maps(
-            row_idx,
-            text,
-            state,
-            &mut self.core_words,
-            &mut self.core_trigrams,
-            &mut self.core_dense_set,
-            self.dense_tri_thresh,
-            &mut self.word_scratch,
-            &mut self.folded_scratch,
-        );
+        let mut maps = TidxTextMaps {
+            words_map: &mut self.core_words,
+            tris_map: &mut self.core_trigrams,
+            dense_set: &mut self.core_dense_set,
+            dense_thresh: self.dense_tri_thresh,
+            word_scratch: &mut self.word_scratch,
+            folded_scratch: &mut self.folded_scratch,
+        };
+        feed_text_into_maps(row_idx, text, state, &mut maps);
     }
 
     #[inline]
     fn feed_attr_text(&mut self, row_idx: u32, text: &str, state: &mut SpanBudgetState) {
         self.note_upper_case_expansion(text);
-        feed_text_into_maps(
-            row_idx,
-            text,
-            state,
-            &mut self.attr_words,
-            &mut self.attr_trigrams,
-            &mut self.attr_dense_set,
-            self.dense_tri_thresh,
-            &mut self.word_scratch,
-            &mut self.folded_scratch,
-        );
+        let mut maps = TidxTextMaps {
+            words_map: &mut self.attr_words,
+            tris_map: &mut self.attr_trigrams,
+            dense_set: &mut self.attr_dense_set,
+            dense_thresh: self.dense_tri_thresh,
+            word_scratch: &mut self.word_scratch,
+            folded_scratch: &mut self.folded_scratch,
+        };
+        feed_text_into_maps(row_idx, text, state, &mut maps);
     }
 
     fn merge_from(&mut self, other: TidxBuilder) {
@@ -4559,18 +4571,51 @@ fn push_word_dedup(map: &mut FxHashMap<Vec<u8>, Vec<u32>>, word: &[u8], row_idx:
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Partitioned substring candidate rows `(exact_trigram_rows, overflow_rows)` with I/O stats.
+pub type SubstringPartitionedRows = (Option<(Vec<u32>, Vec<u32>)>, RangeReadStats);
+/// Fused substring + exact-word candidate rows `(exact_trigram_rows, overflow_rows, verified_word_rows)`.
+pub type SubstringAndExactRows = (Option<(Vec<u32>, Vec<u32>, Option<Vec<u32>>)>, RangeReadStats);
+type NsTermResolution = (Vec<Option<DictTermMeta>>, Option<DictTermMeta>);
+type TwoStageTextResolution = (NsTermResolution, NsTermResolution);
+type ParsedTidxFooter = (
+    Vec<DictBlockAnchor>,
+    RoaringBitmap32,
+    RoaringBitmap32,
+    Vec<u32>,
+    Vec<u32>,
+);
+
+#[derive(Clone, Copy)]
+struct TrigramFetchFlags {
+    allow_word_shortcut: bool,
+    include_verified_words: bool,
+    all_dense_any: bool,
+}
+
+struct TidxTextMaps<'a> {
+    words_map: &'a mut FxHashMap<Vec<u8>, Vec<u32>>,
+    tris_map: &'a mut FxHashMap<u32, Vec<u32>>,
+    dense_set: &'a mut FxHashSet<u32>,
+    dense_thresh: usize,
+    word_scratch: &'a mut Vec<u8>,
+    folded_scratch: &'a mut Vec<u8>,
+}
+
 fn feed_text_into_maps(
     row_idx: u32,
     text: &str,
     state: &mut SpanBudgetState,
-    words_map: &mut FxHashMap<Vec<u8>, Vec<u32>>,
-    tris_map: &mut FxHashMap<u32, Vec<u32>>,
-    dense_set: &mut FxHashSet<u32>,
-    dense_thresh: usize,
-    word_scratch: &mut Vec<u8>,
-    folded_scratch: &mut Vec<u8>,
+    maps: &mut TidxTextMaps<'_>,
 ) {
+    let TidxTextMaps {
+        words_map,
+        tris_map,
+        dense_set,
+        dense_thresh,
+        word_scratch,
+        folded_scratch,
+    } = maps;
+    let dense_thresh = *dense_thresh;
     if state.overflowed || text.is_empty() {
         return;
     }
@@ -4845,7 +4890,7 @@ fn decode_dense_trigrams_footer(buf: &[u8], pos: &mut usize) -> Result<Vec<u32>>
     if end_u32 > buf.len() {
         return Err(DbError::Corruption("TIX2 truncated dense trigram len".into()));
     }
-    let blen = u32::from_le_bytes(buf[*pos..end_u32].try_into().unwrap()) as usize;
+    let blen = read_u32_le(&buf[*pos..end_u32])? as usize;
     *pos = end_u32;
     if blen == 0 {
         return Ok(Vec::new());
@@ -4864,7 +4909,7 @@ fn decode_dense_trigrams_footer(buf: &[u8], pos: &mut usize) -> Result<Vec<u32>>
             if body.len() < 5 {
                 return Err(DbError::Corruption("TIX2 truncated dense trigram zstd header".into()));
             }
-            let expected = u32::from_le_bytes(body[1..5].try_into().unwrap()) as usize;
+            let expected = read_u32_le(&body[1..5])? as usize;
             if expected as u64 > MAX_FOOTER_BYTES || !expected.is_multiple_of(3) {
                 return Err(DbError::Corruption("TIX2 invalid dense trigram decompressed len".into()));
             }
@@ -4894,18 +4939,11 @@ fn decode_dense_trigrams_footer(buf: &[u8], pos: &mut usize) -> Result<Vec<u32>>
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
 fn parse_footer_and_trailer(
     head: &[u8],
     header: &TidxHeader,
     foot_and_tail: &[u8],
-) -> Result<(
-    Vec<DictBlockAnchor>,
-    RoaringBitmap32,
-    RoaringBitmap32,
-    Vec<u32>,
-    Vec<u32>,
-)> {
+) -> Result<ParsedTidxFooter> {
     let foot_len = header.footer_len as usize;
     if foot_and_tail.len() != foot_len + TIX_TRAILER_BYTES {
         return Err(DbError::Corruption("TIX1 footer+trailer length mismatch".into()));
@@ -4917,7 +4955,7 @@ fn parse_footer_and_trailer(
 
     let foot_body = &foot_and_tail[..foot_len - 4];
     let stored_foot_crc =
-        u32::from_le_bytes(foot_and_tail[foot_len - 4..foot_len].try_into().unwrap());
+        read_u32_le(&foot_and_tail[foot_len - 4..foot_len])?;
     let computed_foot_crc = crc32c_append(crc32c(head), foot_body);
     if stored_foot_crc != computed_foot_crc {
         return Err(DbError::Corruption(format!(
@@ -4929,7 +4967,7 @@ fn parse_footer_and_trailer(
     if foot_body.len() < 4 {
         return Err(DbError::Corruption("TIX1 truncated anchor count".into()));
     }
-    let block_count = u32::from_le_bytes(foot_body[0..4].try_into().unwrap());
+    let block_count = read_u32_le(&foot_body[0..4])?;
     pos += 4;
     if block_count > MAX_DICT_BLOCKS {
         return Err(DbError::Corruption(format!(
@@ -4955,7 +4993,7 @@ fn parse_footer_and_trailer(
         if pos + 2 > foot_body.len() {
             return Err(DbError::Corruption("TIX1 truncated anchor term len".into()));
         }
-        let tlen = u16::from_le_bytes(foot_body[pos..pos + 2].try_into().unwrap()) as usize;
+        let tlen = read_u16_le(&foot_body[pos..pos + 2])? as usize;
         pos += 2;
         if tlen == 0 || tlen > MAX_TERM_LEN {
             return Err(DbError::Corruption(format!(
@@ -4971,8 +5009,8 @@ fn parse_footer_and_trailer(
         }
         let term = foot_body[pos..pos + tlen].to_vec();
         pos += tlen;
-        let block_offset = u64::from_le_bytes(foot_body[pos..pos + 8].try_into().unwrap());
-        let block_len = u32::from_le_bytes(foot_body[pos + 8..pos + 12].try_into().unwrap());
+        let block_offset = read_u64_le(&foot_body[pos..pos + 8])?;
+        let block_len = read_u32_le(&foot_body[pos + 8..pos + 12])?;
         pos += 12;
 
         if let Some(ref prev) = prev_term
@@ -5028,7 +5066,7 @@ fn decode_len_prefixed_roaring(buf: &[u8], pos: &mut usize) -> Result<RoaringBit
     if end_u32 > buf.len() {
         return Err(DbError::Corruption("TIX1 truncated overflow bitmap len".into()));
     }
-    let blen = u32::from_le_bytes(buf[*pos..end_u32].try_into().unwrap()) as usize;
+    let blen = read_u32_le(&buf[*pos..end_u32])? as usize;
     *pos = end_u32;
     let body_end = pos
         .checked_add(blen)
@@ -5064,7 +5102,7 @@ fn verify_stream_file_crc(
     if &trailer[4..8] != expected_magic {
         return Err(DbError::Corruption("invalid TIX1/TIX2 trailing magic".into()));
     }
-    let stored = u32::from_le_bytes(trailer[0..4].try_into().unwrap());
+    let stored = read_u32_le(&trailer[0..4])?;
     if stored != crc {
         return Err(DbError::Corruption(format!(
             "TIX1 full-file CRC32C mismatch (stored={stored:#010x}, computed={crc:#010x})"

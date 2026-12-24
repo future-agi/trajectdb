@@ -6500,6 +6500,8 @@ impl PartitionedDupFilter {
                                 as usize)
                                 & bit_mask)
                                 >> 6;
+                            // SAFETY: `bit_mask == (seen1.len() << 6) - 1`, so `pf_w1` and `pf_w2`
+                            // are in bounds of `seen1`; `_mm_prefetch` is a non-faulting cache hint.
                             unsafe {
                                 std::arch::x86_64::_mm_prefetch(
                                     seen1.as_ptr().add(pf_w1) as *const i8,

@@ -56,6 +56,12 @@ const MAX_JOURNAL_HISTORY: usize = 256;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+struct PairDigestError {
+    message: String,
+    source_digest: Option<PartitionDigest>,
+    target_digest: Option<PartitionDigest>,
+}
+
 // ── Backwards-Compatible Coordinator Rebalance State ──────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4043,9 +4049,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             &mut migrated_traces,
         ) {
             Ok(pair) => pair,
-            Err((err_msg, sd, td)) => {
-                let aborted = self.abort_and_rollback(rec, err_msg)?;
-                return Ok(self.build_aborted_report(aborted, sd, td, started));
+            Err(err) => {
+                let aborted = self.abort_and_rollback(rec, err.message)?;
+                return Ok(self.build_aborted_report(aborted, err.source_digest, err.target_digest, started));
             }
         };
 
@@ -4079,10 +4085,8 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         // pruning executes OUTSIDE `route_epoch.write()`; until it finishes, `route_scatter_query`
         // excludes the unpruned migrated traces on source shards for the query shapes
         // `inject_exclude_trace_ids_sql` can rewrite.
-        type VerifyOutcome = std::result::Result<
-            (PartitionDigest, PartitionDigest),
-            (String, Option<PartitionDigest>, Option<PartitionDigest>),
-        >;
+        type VerifyOutcome =
+            std::result::Result<(PartitionDigest, PartitionDigest), Box<PairDigestError>>;
         let verify_result: VerifyOutcome = {
             let mut ep_w = self
                 .route_epoch
@@ -4090,13 +4094,17 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
             if !self.drain_all_in_flight(self.config.quiescence_timeout) {
-                Err((
-                    "timed out waiting for in-flight dual-writers before cutover".into(),
-                    None,
-                    None,
-                ))
+                Err(Box::new(PairDigestError {
+                    message: "timed out waiting for in-flight dual-writers before cutover".into(),
+                    source_digest: None,
+                    target_digest: None,
+                }))
             } else if let Some(dw_err) = self.take_dual_write_error() {
-                Err((dw_err, None, None))
+                Err(Box::new(PairDigestError {
+                    message: dw_err,
+                    source_digest: None,
+                    target_digest: None,
+                }))
             } else {
                 // Fold every trace dual-written during Phases 2-3 into `migrated_traces`.
                 if let Ok(mut dwt) = self.dual_written_traces.lock() {
@@ -4123,14 +4131,14 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                         .transport
                         .flush_shard(rec.new_shard_id, &rec.new_endpoints)
                     {
-                        Err(e) => Err((
-                            format!(
+                        Err(e) => Err(Box::new(PairDigestError {
+                            message: format!(
                                 "target shard {} verify flush failed: {e}",
                                 rec.new_shard_id
                             ),
-                            None,
-                            None,
-                        )),
+                            source_digest: None,
+                            target_digest: None,
+                        })),
                         Ok(()) => self.compute_pair_digests(
                             &source_endpoints,
                             &rec,
@@ -4145,8 +4153,8 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                     Err(e) => Err(e),
                     Ok((source_digest, target_digest)) => {
                         if !source_digest.matches(&target_digest) {
-                            Err((
-                                format!(
+                            Err(Box::new(PairDigestError {
+                                message: format!(
                                     "verification mismatch (fail-closed): source(spans={}, traces={}, blake3={}) != target(spans={}, traces={}, blake3={})",
                                     source_digest.span_count,
                                     source_digest.trace_count,
@@ -4155,9 +4163,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                                     target_digest.trace_count,
                                     target_digest.blake3_hex
                                 ),
-                                Some(source_digest),
-                                Some(target_digest),
-                            ))
+                                source_digest: Some(source_digest),
+                                target_digest: Some(target_digest),
+                            }))
                         } else {
                             let new_ring_epoch = self.ring_epoch.load(Ordering::Acquire) + 1;
                             rec.migrated_traces_by_source = migrated_traces
@@ -4187,11 +4195,11 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                                 new_ring_epoch,
                                 &rec.target_ring,
                             ) {
-                                Err(e) => Err((
-                                    format!("failed to persist Committed journal snapshot: {e}"),
-                                    Some(source_digest),
-                                    Some(target_digest),
-                                )),
+                                Err(e) => Err(Box::new(PairDigestError {
+                                    message: format!("failed to persist Committed journal snapshot: {e}"),
+                                    source_digest: Some(source_digest),
+                                    target_digest: Some(target_digest),
+                                })),
                                 Ok(next_records) => {
                                     // O(1) atomic in-memory cutover!
                                     {
@@ -4279,9 +4287,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                     record: rec,
                 })
             }
-            Err((reason, sd, td)) => {
-                let aborted = self.abort_and_rollback(rec, reason)?;
-                Ok(self.build_aborted_report(aborted, sd, td, started))
+            Err(err) => {
+                let aborted = self.abort_and_rollback(rec, err.message)?;
+                Ok(self.build_aborted_report(aborted, err.source_digest, err.target_digest, started))
             }
         }
     }
@@ -4461,7 +4469,6 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity, clippy::result_large_err)]
     fn compute_pair_digests(
         &self,
         source_endpoints: &[(u32, Vec<String>)],
@@ -4469,12 +4476,13 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         page_size: usize,
         tag: &str,
         migrated_traces: &mut BTreeMap<u32, BTreeSet<String>>,
-    ) -> std::result::Result<
-        (PartitionDigest, PartitionDigest),
-        (String, Option<PartitionDigest>, Option<PartitionDigest>),
-    > {
+    ) -> std::result::Result<(PartitionDigest, PartitionDigest), Box<PairDigestError>> {
         if let Err(msg) = self.verify_spans_clear_modes_compatible(source_endpoints, rec) {
-            return Err((msg, None, None));
+            return Err(Box::new(PairDigestError {
+                message: msg,
+                source_digest: None,
+                target_digest: None,
+            }));
         }
         let mut source_parts = Vec::with_capacity(source_endpoints.len());
         for (src_sid, src_eps) in source_endpoints {
@@ -4495,11 +4503,13 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                     source_parts.push(d);
                 }
                 Err(e) => {
-                    return Err((
-                        format!("source shard {src_sid} verification digest failed: {e}"),
-                        None,
-                        None,
-                    ));
+                    return Err(Box::new(PairDigestError {
+                        message: format!(
+                            "source shard {src_sid} verification digest failed: {e}"
+                        ),
+                        source_digest: None,
+                        target_digest: None,
+                    }));
                 }
             }
         }
@@ -4513,14 +4523,14 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             rec.new_shard_id,
             page_size,
         ) {
-            Err(e) => Err((
-                format!(
+            Err(e) => Err(Box::new(PairDigestError {
+                message: format!(
                     "target shard {} verification digest failed: {e}",
                     rec.new_shard_id
                 ),
-                Some(source_digest),
-                None,
-            )),
+                source_digest: Some(source_digest),
+                target_digest: None,
+            })),
             Ok(target_digest) => Ok((source_digest, target_digest)),
         }
     }

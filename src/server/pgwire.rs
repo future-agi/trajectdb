@@ -34,6 +34,58 @@ use crate::error::{DbError, Result};
 use crate::query::executor::QueryResult;
 use crate::security::{ScramVerifier, SCRAM_DEFAULT_ITERATIONS};
 
+#[inline]
+fn next_char_len(s: &str, i: usize) -> usize {
+    s.get(i..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(1, char::len_utf8)
+}
+
+#[inline]
+fn read_u16_be(slice: &[u8]) -> Option<u16> {
+    <[u8; 2]>::try_from(slice).ok().map(u16::from_be_bytes)
+}
+
+#[inline]
+fn read_i16_be(slice: &[u8]) -> Option<i16> {
+    <[u8; 2]>::try_from(slice).ok().map(i16::from_be_bytes)
+}
+
+#[inline]
+fn read_u32_be(slice: &[u8]) -> Option<u32> {
+    <[u8; 4]>::try_from(slice).ok().map(u32::from_be_bytes)
+}
+
+#[inline]
+fn read_i32_be(slice: &[u8]) -> Option<i32> {
+    <[u8; 4]>::try_from(slice).ok().map(i32::from_be_bytes)
+}
+
+#[inline]
+fn read_i64_be(slice: &[u8]) -> Option<i64> {
+    <[u8; 8]>::try_from(slice).ok().map(i64::from_be_bytes)
+}
+
+#[inline]
+fn read_f32_be(slice: &[u8]) -> Option<f32> {
+    <[u8; 4]>::try_from(slice).ok().map(f32::from_be_bytes)
+}
+
+#[inline]
+fn read_f64_be(slice: &[u8]) -> Option<f64> {
+    <[u8; 8]>::try_from(slice).ok().map(f64::from_be_bytes)
+}
+
+#[inline]
+fn pg_proto_trunc() -> (String, String) {
+    ("08P01".into(), "truncated PostgreSQL protocol message".into())
+}
+
+#[inline]
+fn pg_param_trunc() -> (&'static str, String) {
+    ("22P02", "truncated PostgreSQL binary parameter".into())
+}
+
 const SSL_REQUEST_CODE: u32 = 80877103;
 const CANCEL_REQUEST_CODE: u32 = 80877102;
 const PROTOCOL_V3: u32 = 196608; // (3 << 16) | 0
@@ -777,13 +829,19 @@ fn handle_pg_session(
         }
         let mut body = vec![0u8; msg_len - 4];
         read_exact_deadline(&mut stream, &mut body, startup_deadline, &shutdown)?;
-        let code = u32::from_be_bytes(body[0..4].try_into().unwrap());
+        let code = read_u32_be(&body[0..4]).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated startup code")
+        })?;
 
         if code == CANCEL_REQUEST_CODE {
             // Live Query Cancellation (CancelRequest: length=16, code=80877102, pid:u32, secret:u32)
             if body.len() >= 12 {
-                let target_pid = u32::from_be_bytes(body[4..8].try_into().unwrap());
-                let target_secret = u32::from_be_bytes(body[8..12].try_into().unwrap());
+                let target_pid = read_u32_be(&body[4..8]).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated cancel pid")
+                })?;
+                let target_secret = read_u32_be(&body[8..12]).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated cancel secret")
+                })?;
                 if let Ok(reg) = cancel_registry.lock()
                     && let Some(flag) = reg.get(&(target_pid, target_secret))
                 {
@@ -1068,8 +1126,8 @@ fn handle_pg_session(
     fill_csprng(&mut rnd)?;
     // PostgreSQL BackendKeyData PID & `pg_backend_pid()` are signed INT4 (`1..=i32::MAX`);
     // masking bit 31 prevents >i32::MAX PIDs from overflowing binary INT4 encoding (`asyncpg`).
-    let backend_pid = (u32::from_be_bytes(rnd[0..4].try_into().unwrap()) & 0x7FFF_FFFF).max(1);
-    let secret_key = u32::from_be_bytes(rnd[4..8].try_into().unwrap()).max(1);
+    let backend_pid = (u32::from_be_bytes([rnd[0], rnd[1], rnd[2], rnd[3]]) & 0x7FFF_FFFF).max(1);
+    let secret_key = u32::from_be_bytes([rnd[4], rnd[5], rnd[6], rnd[7]]).max(1);
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut reg) = cancel_registry.lock() {
         reg.insert((backend_pid, secret_key), cancel_flag.clone());
@@ -1626,8 +1684,9 @@ fn handle_pg_session(
                     continue;
                 }
                 let portal_name = String::from_utf8_lossy(&body[..zpos]).to_string();
-                let max_rows =
-                    u32::from_be_bytes(body[zpos + 1..zpos + 5].try_into().unwrap()) as usize;
+                let max_rows = read_u32_be(&body[zpos + 1..zpos + 5]).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated Execute max_rows")
+                })? as usize;
                 let Some(portal) = portals.get_mut(&portal_name) else {
                     send_error(
                         &mut stream,
@@ -1874,7 +1933,12 @@ where
         let _ = stream.flush();
         return Ok(None);
     }
-    let init_len = i32::from_be_bytes(body[zpos + 1..zpos + 5].try_into().unwrap());
+    let init_len = read_i32_be(&body[zpos + 1..zpos + 5]).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated SCRAM initial response length",
+        )
+    })?;
     if init_len <= 0 || zpos + 5 + (init_len as usize) > body.len() {
         send_error(stream, "28P01", "missing SCRAM client-first-message")?;
         let _ = stream.flush();
@@ -2062,7 +2126,7 @@ fn parse_ext_parse(
     if rest2.len() < 2 {
         return Err(("08P01".into(), "truncated param count in Parse".into()));
     }
-    let n_params = u16::from_be_bytes(rest2[0..2].try_into().unwrap()) as usize;
+    let n_params = read_u16_be(&rest2[0..2]).ok_or_else(pg_proto_trunc)? as usize;
     if n_params > MAX_PG_PARAMS {
         return Err((
             "54000".into(),
@@ -2079,7 +2143,7 @@ fn parse_ext_parse(
     let mut oids = Vec::with_capacity(n_params);
     for i in 0..n_params {
         let off = 2 + i * 4;
-        oids.push(u32::from_be_bytes(rest2[off..off + 4].try_into().unwrap()));
+        oids.push(read_u32_be(&rest2[off..off + 4]).ok_or_else(pg_proto_trunc)?);
     }
     oids.resize(placeholders.max(n_params), 0);
     Ok((stmt_name, sql, oids))
@@ -2918,7 +2982,7 @@ fn parse_ext_bind(
     if pos + 2 > body.len() {
         return Err(("08P01".into(), "truncated param format count in Bind".into()));
     }
-    let n_pfmt = u16::from_be_bytes(body[pos..pos + 2].try_into().unwrap()) as usize;
+    let n_pfmt = read_u16_be(&body[pos..pos + 2]).ok_or_else(pg_proto_trunc)? as usize;
     if n_pfmt > MAX_PG_PARAMS {
         return Err((
             "54000".into(),
@@ -2931,7 +2995,7 @@ fn parse_ext_bind(
     }
     let mut param_fmts = Vec::with_capacity(n_pfmt);
     for _ in 0..n_pfmt {
-        param_fmts.push(i16::from_be_bytes(body[pos..pos + 2].try_into().unwrap()));
+        param_fmts.push(read_i16_be(&body[pos..pos + 2]).ok_or_else(pg_proto_trunc)?);
         pos += 2;
     }
 
@@ -2939,7 +3003,7 @@ fn parse_ext_bind(
     if pos + 2 > body.len() {
         return Err(("08P01".into(), "truncated param count in Bind".into()));
     }
-    let n_params = u16::from_be_bytes(body[pos..pos + 2].try_into().unwrap()) as usize;
+    let n_params = read_u16_be(&body[pos..pos + 2]).ok_or_else(pg_proto_trunc)? as usize;
     if n_params > MAX_PG_PARAMS {
         return Err((
             "54000".into(),
@@ -2954,7 +3018,7 @@ fn parse_ext_bind(
         if pos + 4 > body.len() {
             return Err(("08P01".into(), "truncated param len in Bind".into()));
         }
-        let vlen = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+        let vlen = read_i32_be(&body[pos..pos + 4]).ok_or_else(pg_proto_trunc)?;
         pos += 4;
         if vlen < 0 {
             bound_literals.push("NULL".into());
@@ -2988,7 +3052,7 @@ fn parse_ext_bind(
     if pos + 2 > body.len() {
         return Err(("08P01".into(), "truncated result format count in Bind".into()));
     }
-    let n_rfmt = u16::from_be_bytes(body[pos..pos + 2].try_into().unwrap()) as usize;
+    let n_rfmt = read_u16_be(&body[pos..pos + 2]).ok_or_else(pg_proto_trunc)? as usize;
     if n_rfmt > MAX_PG_PARAMS {
         return Err((
             "54000".into(),
@@ -3001,7 +3065,7 @@ fn parse_ext_bind(
     }
     let mut res_fmts = Vec::with_capacity(n_rfmt);
     for _ in 0..n_rfmt {
-        res_fmts.push(i16::from_be_bytes(body[pos..pos + 2].try_into().unwrap()));
+        res_fmts.push(read_i16_be(&body[pos..pos + 2]).ok_or_else(pg_proto_trunc)?);
         pos += 2;
     }
 
@@ -3422,9 +3486,9 @@ fn decode_pg_binary_array_to_sql_literal(
     if raw.len() < 12 {
         return Err(("22P02", "truncated binary array parameter header".into()));
     }
-    let ndim = i32::from_be_bytes(raw[0..4].try_into().unwrap());
-    let _has_null = i32::from_be_bytes(raw[4..8].try_into().unwrap());
-    let elem_oid = u32::from_be_bytes(raw[8..12].try_into().unwrap());
+    let ndim = read_i32_be(&raw[0..4]).ok_or_else(pg_param_trunc)?;
+    let _has_null = read_i32_be(&raw[4..8]).ok_or_else(pg_param_trunc)?;
+    let elem_oid = read_u32_be(&raw[8..12]).ok_or_else(pg_param_trunc)?;
     if !pg_param_binary_input_supported(elem_oid) {
         return Err((
             "42883",
@@ -3461,8 +3525,8 @@ fn decode_pg_binary_array_to_sql_literal(
         if pos + 8 > raw.len() {
             return Err(("22P02", "truncated binary array dimension header".into()));
         }
-        let dim = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
-        let _lbound = i32::from_be_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
+        let dim = read_i32_be(&raw[pos..pos + 4]).ok_or_else(pg_param_trunc)?;
+        let _lbound = read_i32_be(&raw[pos + 4..pos + 8]).ok_or_else(pg_param_trunc)?;
         pos += 8;
         if dim < 0 {
             return Err((
@@ -3489,7 +3553,7 @@ fn decode_pg_binary_array_to_sql_literal(
         if pos + 4 > raw.len() {
             return Err(("22P02", "truncated binary array element length".into()));
         }
-        let elen = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
+        let elen = read_i32_be(&raw[pos..pos + 4]).ok_or_else(pg_param_trunc)?;
         pos += 4;
         if elen == -1 {
             elems.push("NULL".into());
@@ -3752,7 +3816,7 @@ fn decode_pg_param_to_sql_literal_at(
                     ));
                 }
                 return Ok(format_pg_numeric_sql_literal(
-                    i16::from_be_bytes(raw.try_into().unwrap()).to_string(),
+                    read_i16_be(raw).ok_or_else(pg_param_trunc)?.to_string(),
                 ));
             }
             OID_INT4 => {
@@ -3763,7 +3827,7 @@ fn decode_pg_param_to_sql_literal_at(
                     ));
                 }
                 return Ok(format_pg_numeric_sql_literal(
-                    i32::from_be_bytes(raw.try_into().unwrap()).to_string(),
+                    read_i32_be(raw).ok_or_else(pg_param_trunc)?.to_string(),
                 ));
             }
             OID_OID | OID_REGCLASS | OID_REGPROC => {
@@ -3773,7 +3837,7 @@ fn decode_pg_param_to_sql_literal_at(
                         format!("invalid binary oid parameter length {} (expected 4)", raw.len()),
                     ));
                 }
-                return Ok(u32::from_be_bytes(raw.try_into().unwrap()).to_string());
+                return Ok(read_u32_be(raw).ok_or_else(pg_param_trunc)?.to_string());
             }
             OID_INT8 => {
                 if raw.len() != 8 {
@@ -3783,7 +3847,7 @@ fn decode_pg_param_to_sql_literal_at(
                     ));
                 }
                 return Ok(format_pg_numeric_sql_literal(
-                    i64::from_be_bytes(raw.try_into().unwrap()).to_string(),
+                    read_i64_be(raw).ok_or_else(pg_param_trunc)?.to_string(),
                 ));
             }
             OID_FLOAT4 => {
@@ -3796,7 +3860,7 @@ fn decode_pg_param_to_sql_literal_at(
                         ),
                     ));
                 }
-                let f = f32::from_be_bytes(raw.try_into().unwrap());
+                let f = read_f32_be(raw).ok_or_else(pg_param_trunc)?;
                 return Ok(if f.is_finite() {
                     format_pg_numeric_sql_literal(format!("{f}"))
                 } else {
@@ -3813,7 +3877,7 @@ fn decode_pg_param_to_sql_literal_at(
                         ),
                     ));
                 }
-                let f = f64::from_be_bytes(raw.try_into().unwrap());
+                let f = read_f64_be(raw).ok_or_else(pg_param_trunc)?;
                 return Ok(if f.is_finite() {
                     format_pg_numeric_sql_literal(format!("{f}"))
                 } else {
@@ -3830,7 +3894,7 @@ fn decode_pg_param_to_sql_literal_at(
                         ),
                     ));
                 }
-                let arr: [u8; 16] = raw.try_into().unwrap();
+                let arr: [u8; 16] = raw.try_into().map_err(|_| pg_param_trunc())?;
                 return Ok(format!("'{}'", format_pg_uuid_bytes(&arr)));
             }
             OID_DATE => {
@@ -3840,7 +3904,7 @@ fn decode_pg_param_to_sql_literal_at(
                         format!("invalid binary date parameter length {} (expected 4)", raw.len()),
                     ));
                 }
-                let days = i32::from_be_bytes(raw.try_into().unwrap());
+                let days = read_i32_be(raw).ok_or_else(pg_param_trunc)?;
                 return Ok(format!("'{}'", format_pg_date_days(days)));
             }
             OID_TIMESTAMP | OID_TIMESTAMPTZ => {
@@ -3853,7 +3917,7 @@ fn decode_pg_param_to_sql_literal_at(
                         ),
                     ));
                 }
-                let micros = i64::from_be_bytes(raw.try_into().unwrap());
+                let micros = read_i64_be(raw).ok_or_else(pg_param_trunc)?;
                 return Ok(format!("'{}'", format_pg_timestamp_micros(micros)));
             }
             OID_JSONB => {
@@ -4107,7 +4171,7 @@ fn substitute_pg_params(
                 if bytes[i] == b'\\' {
                     i += 1;
                     if i < bytes.len() {
-                        i += sql[i..].chars().next().unwrap().len_utf8();
+                        i += next_char_len(sql, i);
                     }
                 } else if bytes[i] == b'\'' {
                     if bytes.get(i + 1) == Some(&b'\'') {
@@ -4117,7 +4181,7 @@ fn substitute_pg_params(
                         break;
                     }
                 } else {
-                    i += sql[i..].chars().next().unwrap().len_utf8();
+                    i += next_char_len(sql, i);
                 }
             }
             push_pg_sql_bounded(&mut out, &sql[start..i])?;
@@ -4137,7 +4201,7 @@ fn substitute_pg_params(
                         break;
                     }
                 } else {
-                    i += sql[i..].chars().next().unwrap().len_utf8();
+                    i += next_char_len(sql, i);
                 }
             }
             push_pg_sql_bounded(&mut out, &sql[start..i])?;
@@ -4197,7 +4261,7 @@ fn substitute_pg_params(
                 continue;
             }
         }
-        let ch = sql[i..].chars().next().unwrap();
+        let Some(ch) = sql[i..].chars().next() else { break; };
         let ch_len = ch.len_utf8();
         push_pg_sql_bounded(&mut out, &sql[i..i + ch_len])?;
         i += ch_len;
@@ -4234,7 +4298,7 @@ fn count_sql_placeholders(sql: &str) -> std::result::Result<usize, (String, Stri
                 if bytes[i] == b'\\' {
                     i += 1;
                     if i < bytes.len() {
-                        i += sql[i..].chars().next().unwrap().len_utf8();
+                        i += next_char_len(sql, i);
                     }
                 } else if bytes[i] == b'\'' {
                     if bytes.get(i + 1) == Some(&b'\'') {
@@ -4244,7 +4308,7 @@ fn count_sql_placeholders(sql: &str) -> std::result::Result<usize, (String, Stri
                         break;
                     }
                 } else {
-                    i += sql[i..].chars().next().unwrap().len_utf8();
+                    i += next_char_len(sql, i);
                 }
             }
             continue;
@@ -4261,7 +4325,7 @@ fn count_sql_placeholders(sql: &str) -> std::result::Result<usize, (String, Stri
                         break;
                     }
                 } else {
-                    i += sql[i..].chars().next().unwrap().len_utf8();
+                    i += next_char_len(sql, i);
                 }
             }
             continue;
@@ -4306,7 +4370,7 @@ fn count_sql_placeholders(sql: &str) -> std::result::Result<usize, (String, Stri
             i = j;
             continue;
         }
-        i += sql[i..].chars().next().unwrap().len_utf8();
+        i += next_char_len(sql, i);
     }
     Ok(max_idx)
 }
@@ -4501,7 +4565,7 @@ fn strip_pg_sql_comments_with_nesting(sql: &str, nested_blocks: bool) -> String 
                 if bytes[i] == b'\\' {
                     i += 1;
                     if i < len {
-                        i += sql[i..].chars().next().unwrap().len_utf8();
+                        i += next_char_len(sql, i);
                     }
                 } else if bytes[i] == b'\'' {
                     if bytes.get(i + 1) == Some(&b'\'') {
@@ -4511,7 +4575,7 @@ fn strip_pg_sql_comments_with_nesting(sql: &str, nested_blocks: bool) -> String 
                         break;
                     }
                 } else {
-                    i += sql[i..].chars().next().unwrap().len_utf8();
+                    i += next_char_len(sql, i);
                 }
             }
             cleaned.push_str(&sql[start..i]);
@@ -4531,7 +4595,7 @@ fn strip_pg_sql_comments_with_nesting(sql: &str, nested_blocks: bool) -> String 
                         break;
                     }
                 } else {
-                    i += sql[i..].chars().next().unwrap().len_utf8();
+                    i += next_char_len(sql, i);
                 }
             }
             cleaned.push_str(&sql[start..i]);
@@ -4556,7 +4620,7 @@ fn strip_pg_sql_comments_with_nesting(sql: &str, nested_blocks: bool) -> String 
             cleaned.push_str(&sql[start..i]);
             continue;
         }
-        let ch = sql[i..].chars().next().unwrap();
+        let Some(ch) = sql[i..].chars().next() else { break; };
         cleaned.push(ch);
         i += ch.len_utf8();
     }
@@ -5974,7 +6038,7 @@ fn is_pg_write_statement(upper_no_comments: &str) -> bool {
                     if bytes[i] == b'\\' {
                         i += 1;
                         if i < len {
-                            i += s[i..].chars().next().unwrap().len_utf8();
+                            i += next_char_len(s, i);
                         }
                     } else if bytes[i] == b'\'' {
                         if bytes.get(i + 1) == Some(&b'\'') {
@@ -5984,7 +6048,7 @@ fn is_pg_write_statement(upper_no_comments: &str) -> bool {
                             break;
                         }
                     } else {
-                        i += s[i..].chars().next().unwrap().len_utf8();
+                        i += next_char_len(s, i);
                     }
                 }
                 just_opened_paren = false;
@@ -6002,7 +6066,7 @@ fn is_pg_write_statement(upper_no_comments: &str) -> bool {
                             break;
                         }
                     } else {
-                        i += s[i..].chars().next().unwrap().len_utf8();
+                        i += next_char_len(s, i);
                     }
                 }
                 just_opened_paren = false;
@@ -6055,7 +6119,7 @@ fn is_pg_write_statement(upper_no_comments: &str) -> bool {
                 continue;
             }
             just_opened_paren = false;
-            i += s[i..].chars().next().unwrap().len_utf8();
+            i += next_char_len(s, i);
         }
     }
 
@@ -9004,7 +9068,7 @@ fn pg_schema_tokens(sql: &str) -> Vec<(String, bool)> {
                         break;
                     }
                 } else {
-                    let ch = sql[i..].chars().next().unwrap();
+                    let Some(ch) = sql[i..].chars().next() else { break; };
                     ident.push(ch);
                     i += ch.len_utf8();
                 }
@@ -9053,7 +9117,7 @@ fn pg_schema_tokens(sql: &str) -> Vec<(String, bool)> {
             tokens.push((sql[start..i].to_string(), false));
             continue;
         }
-        let ch = sql[i..].chars().next().unwrap();
+        let Some(ch) = sql[i..].chars().next() else { break; };
         i += ch.len_utf8();
     }
 
@@ -9241,7 +9305,7 @@ fn find_top_level_sql_keyword(sql: &str, keyword: &str) -> Option<usize> {
                 return Some(i);
             }
         }
-        let ch = sql[i..].chars().next().unwrap();
+        let Some(ch) = sql[i..].chars().next() else { break; };
         i += ch.len_utf8();
     }
     None
@@ -9586,7 +9650,7 @@ fn split_top_level_logical_op(expr: &str, op: &str) -> Vec<String> {
                 }
             }
         }
-        let ch = expr[i..].chars().next().unwrap();
+        let Some(ch) = expr[i..].chars().next() else { break; };
         i += ch.len_utf8();
     }
     if start < expr.len() {
@@ -9641,7 +9705,7 @@ fn find_top_level_pattern_ci(s: &str, pat: &str) -> Option<usize> {
                 return Some(i);
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else { break; };
         i += ch.len_utf8();
     }
     None
@@ -10035,7 +10099,7 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
                 last_as = Some(i);
             }
         }
-        let ch = trimmed[i..].chars().next().unwrap();
+        let Some(ch) = trimmed[i..].chars().next() else { break; };
         i += ch.len_utf8();
     }
     if let Some(ap) = last_as
@@ -10080,7 +10144,7 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
                 last_ws = Some(i);
             }
         }
-        let ch = trimmed[i..].chars().next().unwrap();
+        let Some(ch) = trimmed[i..].chars().next() else { break; };
         i += ch.len_utf8();
     }
     if let Some(ws) = last_ws
@@ -16231,13 +16295,15 @@ fn describe_statement_columns_detailed_with_params(
                     out_known.push(true);
                 }
             } else {
-                for (cname, _, oid) in built_in_catalog_tables().into_iter().next().unwrap().1 {
-                    if check_star_names {
-                        star_positions.push(out_cols.len());
+                if let Some((_, cols)) = built_in_catalog_tables().into_iter().next() {
+                    for (cname, _, oid) in cols {
+                        if check_star_names {
+                            star_positions.push(out_cols.len());
+                        }
+                        out_cols.push(cname.into());
+                        out_oids.push(oid.into());
+                        out_known.push(false);
                     }
-                    out_cols.push(cname.into());
-                    out_oids.push(oid.into());
-                    out_known.push(false);
                 }
             }
             continue;
@@ -17219,7 +17285,7 @@ fn split_sql_statements(raw: &str) -> Vec<String> {
     while i < bytes.len() {
         let b = bytes[i];
         if line_comment {
-            let ch = raw[i..].chars().next().unwrap();
+            let Some(ch) = raw[i..].chars().next() else { break; };
             cur.push(ch);
             i += ch.len_utf8();
             if ch == '\n' {
@@ -17237,7 +17303,7 @@ fn split_sql_statements(raw: &str) -> Vec<String> {
                 cur.push_str("*/");
                 i += 2;
             } else {
-                let ch = raw[i..].chars().next().unwrap();
+                let Some(ch) = raw[i..].chars().next() else { break; };
                 cur.push(ch);
                 i += ch.len_utf8();
             }
@@ -17249,14 +17315,14 @@ fn split_sql_statements(raw: &str) -> Vec<String> {
                 i += tag.len();
                 dollar_tag = None;
             } else {
-                let ch = raw[i..].chars().next().unwrap();
+                let Some(ch) = raw[i..].chars().next() else { break; };
                 cur.push(ch);
                 i += ch.len_utf8();
             }
             continue;
         }
         if let Some(q) = quote {
-            let ch = raw[i..].chars().next().unwrap();
+            let Some(ch) = raw[i..].chars().next() else { break; };
             cur.push(ch);
             i += ch.len_utf8();
             if ch == q as char {
@@ -17275,19 +17341,17 @@ fn split_sql_statements(raw: &str) -> Vec<String> {
             && bytes.get(i + 1) == Some(&b'\'')
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
         {
-            let ch = raw[i..].chars().next().unwrap();
-            cur.push(ch);
-            i += ch.len_utf8();
-            let q = raw[i..].chars().next().unwrap();
-            cur.push(q);
-            i += q.len_utf8();
+            cur.push(b as char);
+            cur.push('\'');
+            i += 2;
             while i < bytes.len() {
-                let ch = raw[i..].chars().next().unwrap();
+                let Some(ch) = raw[i..].chars().next() else {
+                    break;
+                };
                 cur.push(ch);
                 i += ch.len_utf8();
                 if ch == '\\' {
-                    if i < bytes.len() {
-                        let escaped = raw[i..].chars().next().unwrap();
+                    if let Some(escaped) = raw[i..].chars().next() {
                         cur.push(escaped);
                         i += escaped.len_utf8();
                     }
@@ -17324,7 +17388,7 @@ fn split_sql_statements(raw: &str) -> Vec<String> {
             }
             i += 1;
         } else {
-            let ch = raw[i..].chars().next().unwrap();
+            let Some(ch) = raw[i..].chars().next() else { break; };
             cur.push(ch);
             i += ch.len_utf8();
         }
@@ -17397,7 +17461,7 @@ fn pg_sql_lexically_complete(sql: &str) -> bool {
                 if bytes[i] == b'\\' {
                     i += 1;
                     if i < bytes.len() {
-                        i += sql[i..].chars().next().unwrap().len_utf8();
+                        i += next_char_len(sql, i);
                     }
                 } else if bytes[i] == b'\'' {
                     if bytes.get(i + 1) == Some(&b'\'') {
@@ -17408,7 +17472,7 @@ fn pg_sql_lexically_complete(sql: &str) -> bool {
                         break;
                     }
                 } else {
-                    i += sql[i..].chars().next().unwrap().len_utf8();
+                    i += next_char_len(sql, i);
                 }
             }
             if !closed {

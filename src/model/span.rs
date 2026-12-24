@@ -2937,7 +2937,6 @@ impl Span {
         self.set_partial_mask(Some(&cur_mask));
     }
 
-    #[allow(clippy::field_reassign_with_default)]
     pub fn from_json(v: &JsonValue) -> Result<Self> {
         let enforce_i64_max_ts = !crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
@@ -2963,7 +2962,6 @@ impl Span {
         )
     }
 
-    #[allow(clippy::field_reassign_with_default)]
     fn from_json_inner(
         v: &JsonValue,
         default_trace_id: Option<TraceId>,
@@ -2971,7 +2969,6 @@ impl Span {
         default_now_ns: Option<u64>,
         enforce_i64_max_ts: bool,
     ) -> Result<Self> {
-        let mut s = Span::default();
         let first_non_empty_str = |keys: &[&str]| -> Option<&str> {
             keys.iter()
                 .filter_map(|k| v.get(k).and_then(|x| x.as_str()).map(str::trim))
@@ -2986,12 +2983,15 @@ impl Span {
             Some(ts) => TraceId::parse_lossless(ts),
             None => (default_trace_id.unwrap_or_else(TraceId::new_random), None),
         };
-        s.trace_id = trace_id;
         let (span_id, raw_span_id) = match first_non_empty_str(&["span_id", "id"]) {
             Some(ss) => SpanId::parse_lossless(ss),
             None => (default_span_id.unwrap_or_else(SpanId::new_random), None),
         };
-        s.span_id = span_id;
+        let mut s = Span {
+            trace_id,
+            span_id,
+            ..Span::default()
+        };
         let mut raw_parent_span_id: Option<String> = None;
         if let Some(ps) = first_non_empty_str(&["parent_span_id", "parent_id"])
             && !is_nil_uuid_or_zero_hex(ps)

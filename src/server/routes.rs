@@ -3069,6 +3069,8 @@ fn image_body_names_owner(val: &JsonValue) -> bool {
     })
 }
 
+pub(crate) type StampedImageOwnerResult = std::result::Result<(Option<Vec<u8>>, bool), (u16, String)>;
+
 /// Leader side of a replicated `POST /api/v1/media/image`. Resolves the owner as a single node
 /// does (the body's fields, else the caller's policy scopes), with the same `400` and `403`
 /// checks, and writes the resolved `user_id` and `attributes` into the body. A
@@ -3076,12 +3078,11 @@ fn image_body_names_owner(val: &JsonValue) -> bool {
 /// changed, and whether the image has an owner; the caller marks an owned entry in the Raft log
 /// envelope, which the body cannot do. A body that is not a JSON object is left unchanged; apply
 /// rejects it on every replica.
-#[allow(clippy::type_complexity)]
 pub(crate) fn stamp_replicated_image_owner(
     db: &TrajectDb,
     body: &[u8],
     principal: &AuthenticatedPrincipal,
-) -> std::result::Result<(Option<Vec<u8>>, bool), (u16, String)> {
+) -> StampedImageOwnerResult {
     let Some(JsonValue::Object(mut fields)) =
         std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok())
     else {

@@ -167,6 +167,8 @@ impl Drop for DataDirLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.lock_file` holds an open file descriptor until `Drop` finishes;
+            // `flock(fd, LOCK_UN)` is a best-effort advisory unlock.
             let _ = unsafe { flock(self.lock_file.as_raw_fd(), LOCK_UN) };
         }
         if let Ok(mut held) = active_data_dir_locks().lock() {

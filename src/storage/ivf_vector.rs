@@ -5036,30 +5036,6 @@ impl IvfVectorIndex {
         Ok((scratch.scored.clone(), stats))
     }
 
-    /// SIGMOD 2025 Extended Multi-Bit RaBitQ++ (`B = 2` / `B = 4`) search path:
-    /// - Single-stage zero-rerank when `!self.has_exact_tv01` (zero SQ8, zero TV01 disk I/O!)
-    /// - Direct sparse `TV01` rerank (`rerank_k = (2*k).max(16)` for `B=4`, skipping SQ8!) when `self.has_exact_tv01`.
-    #[allow(dead_code)]
-    fn search_multibit_with_scratch(
-        &self,
-        query_vec: &[f32],
-        k: usize,
-        nprobe: usize,
-        rerank_k_arg: usize,
-        tenant_id: Option<&str>,
-        scratch: &mut SearchScratch,
-    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
-        self.search_multibit_with_scratch_filtered(
-            query_vec,
-            k,
-            nprobe,
-            rerank_k_arg,
-            tenant_id,
-            &EvalPrefilter::None,
-            scratch,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn search_multibit_with_scratch_filtered(
         &self,
@@ -6523,6 +6499,7 @@ fn default_worker_count() -> usize {
 }
 
 /// Scalar 4-way unrolled dot product reference kernel.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
@@ -6547,6 +6524,7 @@ fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Scalar 4-way unrolled squared Euclidean distance reference kernel.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn l2_sq_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
@@ -8212,20 +8190,20 @@ pub fn simd_rabitq_b2_fastscan_16(
     lut_lo: &[[u8; 16]],
     lut_hi: &[[u8; 16]],
 ) -> [u32; 16] {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::fastscan_b2_16_neon(transposed_codes, lut_lo, lut_hi) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::fastscan_b2_16_avx2(transposed_codes, lut_lo, lut_hi) };
         }
+        scalar_rabitq_b2_fastscan_16(transposed_codes, lut_lo, lut_hi)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::fastscan_b2_16_neon(transposed_codes, lut_lo, lut_hi) };
-    }
-    #[allow(unreachable_code)]
-    scalar_rabitq_b2_fastscan_16(transposed_codes, lut_lo, lut_hi)
 }
 
 /// Scalar reference 4-bit RaBitQ++ `u4 × i8` dot product.
@@ -8244,13 +8222,6 @@ pub fn scalar_rabitq_b4_dot_i8(codes: &[u8], q_lo: &[i8], q_hi: &[i8]) -> i32 {
 /// 4-bit RaBitQ++ `u4 × i8` dot product (exact integer parity with `scalar_rabitq_b4_dot_i8`).
 #[inline]
 pub fn simd_rabitq_b4_dot_i8(codes: &[u8], q_lo: &[i8], q_hi: &[i8]) -> i32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 verified at runtime.
-            return unsafe { simd_vec::u4_dot_i8_avx2(codes, q_lo, q_hi) };
-        }
-    }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -8258,10 +8229,17 @@ pub fn simd_rabitq_b4_dot_i8(codes: &[u8], q_lo: &[i8], q_hi: &[i8]) -> i32 {
             return unsafe { simd_vec::u4_dot_i8_dotprod(codes, q_lo, q_hi) };
         }
         // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::u4_dot_i8_neon(codes, q_lo, q_hi) };
+        unsafe { simd_vec::u4_dot_i8_neon(codes, q_lo, q_hi) }
     }
-    #[allow(unreachable_code)]
-    scalar_rabitq_b4_dot_i8(codes, q_lo, q_hi)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified at runtime.
+            return unsafe { simd_vec::u4_dot_i8_avx2(codes, q_lo, q_hi) };
+        }
+        scalar_rabitq_b4_dot_i8(codes, q_lo, q_hi)
+    }
 }
 
 /// Hardware SIMD 4-way batched 4-bit RaBitQ++ `u4 × i8` dot product.
@@ -8274,13 +8252,6 @@ pub fn simd_rabitq_b4_dot_i8_4(
     q_lo: &[i8],
     q_hi: &[i8],
 ) -> [i32; 4] {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 verified at runtime.
-            return unsafe { simd_vec::u4_dot_i8_4_avx2(c0, c1, c2, c3, q_lo, q_hi) };
-        }
-    }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -8288,17 +8259,25 @@ pub fn simd_rabitq_b4_dot_i8_4(
             return unsafe { simd_vec::u4_dot_i8_4_dotprod(c0, c1, c2, c3, q_lo, q_hi) };
         }
         // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::u4_dot_i8_4_neon(c0, c1, c2, c3, q_lo, q_hi) };
+        unsafe { simd_vec::u4_dot_i8_4_neon(c0, c1, c2, c3, q_lo, q_hi) }
     }
-    #[allow(unreachable_code)]
-    [
-        scalar_rabitq_b4_dot_i8(c0, q_lo, q_hi),
-        scalar_rabitq_b4_dot_i8(c1, q_lo, q_hi),
-        scalar_rabitq_b4_dot_i8(c2, q_lo, q_hi),
-        scalar_rabitq_b4_dot_i8(c3, q_lo, q_hi),
-    ]
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified at runtime.
+            return unsafe { simd_vec::u4_dot_i8_4_avx2(c0, c1, c2, c3, q_lo, q_hi) };
+        }
+        [
+            scalar_rabitq_b4_dot_i8(c0, q_lo, q_hi),
+            scalar_rabitq_b4_dot_i8(c1, q_lo, q_hi),
+            scalar_rabitq_b4_dot_i8(c2, q_lo, q_hi),
+            scalar_rabitq_b4_dot_i8(c3, q_lo, q_hi),
+        ]
+    }
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn sq8_dot_stats_scalar(q: &[f32], codes: &[u8]) -> (f32, u32, u32) {
     let n = q.len().min(codes.len());
@@ -8319,8 +8298,14 @@ fn simd_sq8_dot_and_stats(q: &[f32], codes: &[u8]) -> (f32, u32, u32) {
     let n = q.len().min(codes.len());
     let q = &q[..n];
     let codes = &codes[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::sq8_dot_stats_neon(q, codes) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -8329,17 +8314,12 @@ fn simd_sq8_dot_and_stats(q: &[f32], codes: &[u8]) -> (f32, u32, u32) {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::sq8_dot_stats_avx2(q, codes) };
         }
+        sq8_dot_stats_scalar(q, codes)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::sq8_dot_stats_neon(q, codes) };
-    }
-    #[allow(unreachable_code)]
-    sq8_dot_stats_scalar(q, codes)
 }
 
 /// Scalar 4-way unrolled raw SQ8 inner product: `sum_i q[i] * (codes[i] as f32)`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn sq8_dot_raw_scalar(q: &[f32], codes: &[u8]) -> f32 {
     let n = q.len().min(codes.len());
@@ -8364,6 +8344,7 @@ fn sq8_dot_raw_scalar(q: &[f32], codes: &[u8]) -> f32 {
 }
 
 /// Scalar 4-way unrolled SQ8 squared Euclidean distance: `sum_i (q[i] - (min + codes[i] * scale))^2`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn sq8_l2_sq_scalar(q: &[f32], codes: &[u8], min: f32, scale: f32) -> f32 {
     let n = q.len().min(codes.len());
@@ -8399,8 +8380,14 @@ pub fn simd_sq8_dot_raw(q: &[f32], codes: &[u8]) -> f32 {
     let n = q.len().min(codes.len());
     let q = &q[..n];
     let codes = &codes[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::sq8_dot_raw_neon(q, codes) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -8409,14 +8396,8 @@ pub fn simd_sq8_dot_raw(q: &[f32], codes: &[u8]) -> f32 {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::sq8_dot_raw_avx2(q, codes) };
         }
+        sq8_dot_raw_scalar(q, codes)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::sq8_dot_raw_neon(q, codes) };
-    }
-    #[allow(unreachable_code)]
-    sq8_dot_raw_scalar(q, codes)
 }
 
 /// Hardware SIMD SQ8 dot product `sum_i q[i] * (min + codes[i] * scale)` using algebraic
@@ -8438,8 +8419,14 @@ pub fn simd_sq8_l2_sq(q: &[f32], codes: &[u8], min: f32, scale: f32) -> f32 {
     let n = q.len().min(codes.len());
     let q = &q[..n];
     let codes = &codes[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::sq8_l2_sq_neon(q, codes, min, scale) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -8448,14 +8435,8 @@ pub fn simd_sq8_l2_sq(q: &[f32], codes: &[u8], min: f32, scale: f32) -> f32 {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::sq8_l2_sq_avx2(q, codes, min, scale) };
         }
+        sq8_l2_sq_scalar(q, codes, min, scale)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::sq8_l2_sq_neon(q, codes, min, scale) };
-    }
-    #[allow(unreachable_code)]
-    sq8_l2_sq_scalar(q, codes, min, scale)
 }
 
 /// Compute `(sq8_distance, provable_exact_distance_lower_bound)` for an SQ8 vector!
@@ -8665,8 +8646,14 @@ pub fn simd_dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let a = &a[..n];
     let b = &b[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::dot_f32_neon(a, b) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -8675,14 +8662,8 @@ pub fn simd_dot_f32(a: &[f32], b: &[f32]) -> f32 {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::dot_f32_avx2(a, b) };
         }
+        dot_f32_scalar(a, b)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::dot_f32_neon(a, b) };
-    }
-    #[allow(unreachable_code)]
-    dot_f32_scalar(a, b)
 }
 
 /// Hardware SIMD (AVX2+FMA / AVX2 / ARM64 NEON / scalar fallback) `f32` squared L2 distance.
@@ -8691,8 +8672,14 @@ pub fn simd_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let a = &a[..n];
     let b = &b[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::l2_sq_f32_neon(a, b) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -8701,14 +8688,8 @@ pub fn simd_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::l2_sq_f32_avx2(a, b) };
         }
+        l2_sq_f32_scalar(a, b)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::l2_sq_f32_neon(a, b) };
-    }
-    #[allow(unreachable_code)]
-    l2_sq_f32_scalar(a, b)
 }
 
 #[inline]
@@ -8717,27 +8698,27 @@ fn simd_dot_4x1_f32(v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32], c: &[f32]) -
     debug_assert_eq!(v1.len(), c.len());
     debug_assert_eq!(v2.len(), c.len());
     debug_assert_eq!(v3.len(), c.len());
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64 and all slice lengths equal `c.len()`.
+        unsafe { simd_vec::dot_4x1_f32_neon(v0, v1, v2, v3, c) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2 + FMA verified at runtime and all slice lengths equal `c.len()`.
             return unsafe { simd_vec::dot_4x1_f32_avx2_fma(v0, v1, v2, v3, c) };
         }
+        [
+            simd_dot_f32(v0, c),
+            simd_dot_f32(v1, c),
+            simd_dot_f32(v2, c),
+            simd_dot_f32(v3, c),
+        ]
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64 and all slice lengths equal `c.len()`.
-        return unsafe { simd_vec::dot_4x1_f32_neon(v0, v1, v2, v3, c) };
-    }
-    #[allow(unreachable_code)]
-    [
-        simd_dot_f32(v0, c),
-        simd_dot_f32(v1, c),
-        simd_dot_f32(v2, c),
-        simd_dot_f32(v3, c),
-    ]
 }
 
 #[inline]
@@ -8746,27 +8727,27 @@ fn simd_l2_sq_4x1_f32(v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32], c: &[f32])
     debug_assert_eq!(v1.len(), c.len());
     debug_assert_eq!(v2.len(), c.len());
     debug_assert_eq!(v3.len(), c.len());
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64 and all slice lengths equal `c.len()`.
+        unsafe { simd_vec::l2_sq_4x1_f32_neon(v0, v1, v2, v3, c) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2 + FMA verified at runtime and all slice lengths equal `c.len()`.
             return unsafe { simd_vec::l2_sq_4x1_f32_avx2_fma(v0, v1, v2, v3, c) };
         }
+        [
+            simd_l2_sq_f32(v0, c),
+            simd_l2_sq_f32(v1, c),
+            simd_l2_sq_f32(v2, c),
+            simd_l2_sq_f32(v3, c),
+        ]
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64 and all slice lengths equal `c.len()`.
-        return unsafe { simd_vec::l2_sq_4x1_f32_neon(v0, v1, v2, v3, c) };
-    }
-    #[allow(unreachable_code)]
-    [
-        simd_l2_sq_f32(v0, c),
-        simd_l2_sq_f32(v1, c),
-        simd_l2_sq_f32(v2, c),
-        simd_l2_sq_f32(v3, c),
-    ]
 }
 
 // ── Internal Math, Compression & Serialization Helpers ───────────────────────────────────────────

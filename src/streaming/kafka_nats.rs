@@ -2278,6 +2278,50 @@ pub struct KafkaWireClient {
     next_corr_id: i32,
 }
 
+/// Target partition and acknowledgement policy for a Kafka `Produce` request.
+#[derive(Clone, Copy)]
+pub struct KafkaProduceTarget<'a> {
+    pub topic: &'a str,
+    pub partition: i32,
+    pub acks: i16,
+    pub timeout_ms: i32,
+}
+
+/// Optional deadline and cancellation flag controlling Kafka wire I/O.
+#[derive(Clone, Copy, Default)]
+pub struct KafkaIoControl<'a> {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+struct OffsetCommitEntry<'a> {
+    group_id: &'a str,
+    topic: &'a str,
+    partition: i32,
+    committed_offset: i64,
+    metadata: Option<&'a str>,
+}
+
+pub(crate) struct SequenceCommitParams<'a> {
+    pub source_id: &'a str,
+    pub partition: i32,
+    pub seq: u64,
+    pub initial_base: u64,
+    pub records_delta: u64,
+    pub last_timestamp_ns: u64,
+    pub source_ts_ns: u64,
+    pub stream_created: Option<&'a str>,
+    pub stream_first_seq: Option<u64>,
+}
+
+pub(crate) struct KafkaPollParams<'a> {
+    pub source_id: &'a str,
+    pub partition: i32,
+    pub max_bytes: i32,
+    pub tls_cfg: Option<&'a TlsClientConfig>,
+    pub commit_immediately: bool,
+}
+
 impl KafkaWireClient {
     /// Connect to a Kafka/Redpanda broker over SSRF-validated TCP or TLS 1.3 and optionally
     /// authenticate via SASL PLAIN (`SaslHandshake` + `SaslAuthenticate`).
@@ -2860,7 +2904,17 @@ impl KafkaWireClient {
         timeout_ms: i32,
         records: &[KafkaProduceRecord],
     ) -> Result<KafkaProducePartitionResponse> {
-        self.produce_with_version_io(3, topic, partition, acks, timeout_ms, records, None, None)
+        self.produce_with_version_io(
+            3,
+            KafkaProduceTarget {
+                topic,
+                partition,
+                acks,
+                timeout_ms,
+            },
+            records,
+            KafkaIoControl::default(),
+        )
     }
 
     /// `Produce` (API key `0`, v3) enforcing one overall wall-clock `deadline` and polling
@@ -2876,9 +2930,27 @@ impl KafkaWireClient {
         deadline: Option<Instant>,
         cancel: Option<&AtomicBool>,
     ) -> Result<KafkaProducePartitionResponse> {
-        self.produce_with_version_io(
-            3, topic, partition, acks, timeout_ms, records, deadline, cancel,
+        self.produce_with_opts(
+            KafkaProduceTarget {
+                topic,
+                partition,
+                acks,
+                timeout_ms,
+            },
+            records,
+            KafkaIoControl { deadline, cancel },
         )
+    }
+
+    /// `Produce` (API key `0`, v3) using typed [`KafkaProduceTarget`] and [`KafkaIoControl`]
+    /// options.
+    pub fn produce_with_opts(
+        &mut self,
+        target: KafkaProduceTarget<'_>,
+        records: &[KafkaProduceRecord],
+        io_ctl: KafkaIoControl<'_>,
+    ) -> Result<KafkaProducePartitionResponse> {
+        self.produce_with_version_io(3, target, records, io_ctl)
     }
 
     /// `Produce` (API key `0`, v3 or v7) encoding a valid CRC32C Kafka RecordBatch v2.
@@ -2893,28 +2965,31 @@ impl KafkaWireClient {
     ) -> Result<KafkaProducePartitionResponse> {
         self.produce_with_version_io(
             api_version,
+            KafkaProduceTarget {
+                topic,
+                partition,
+                acks,
+                timeout_ms,
+            },
+            records,
+            KafkaIoControl::default(),
+        )
+    }
+
+    fn produce_with_version_io(
+        &mut self,
+        api_version: i16,
+        target: KafkaProduceTarget<'_>,
+        records: &[KafkaProduceRecord],
+        io_ctl: KafkaIoControl<'_>,
+    ) -> Result<KafkaProducePartitionResponse> {
+        let KafkaProduceTarget {
             topic,
             partition,
             acks,
             timeout_ms,
-            records,
-            None,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn produce_with_version_io(
-        &mut self,
-        api_version: i16,
-        topic: &str,
-        partition: i32,
-        acks: i16,
-        timeout_ms: i32,
-        records: &[KafkaProduceRecord],
-        deadline: Option<Instant>,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<KafkaProducePartitionResponse> {
+        } = target;
+        let KafkaIoControl { deadline, cancel } = io_ctl;
         if api_version != 3 && api_version != 7 {
             return Err(DbError::InvalidArgument(format!(
                 "Kafka Produce supports v3 or v7, got v{api_version}"
@@ -3300,17 +3375,19 @@ impl KafkaCoordinatorSession {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn offset_commit_with_retry(
         &mut self,
         bootstrap_client: &mut KafkaWireClient,
         ctx: &CoordinatorConnectCtx<'_>,
-        group_id: &str,
-        topic: &str,
-        partition: i32,
-        committed_offset: i64,
-        metadata: Option<&str>,
+        entry: OffsetCommitEntry<'_>,
     ) -> Result<()> {
+        let OffsetCommitEntry {
+            group_id,
+            topic,
+            partition,
+            committed_offset,
+            metadata,
+        } = entry;
         let mut force_refresh = false;
         let mut last_err: Option<DbError> = None;
         for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
@@ -3936,7 +4013,6 @@ impl NatsJetStreamClient {
     }
 
     /// Publish a NATS `HPUB` message with `NATS/1.0` headers enforcing `deadline` and optional `cancel`.
-    #[allow(clippy::too_many_arguments)]
     pub fn publish_with_headers_with_deadline_cancel(
         &mut self,
         subject: &str,
@@ -5054,32 +5130,31 @@ impl OffsetCheckpointStore {
         records_delta: u64,
         last_timestamp_ns: u64,
     ) -> u64 {
-        self.commit_sequence_with_metadata(
+        self.commit_sequence_with_metadata(SequenceCommitParams {
             source_id,
             partition,
             seq,
             initial_base,
             records_delta,
             last_timestamp_ns,
-            0,
-            None,
-            None,
-        )
+            source_ts_ns: 0,
+            stream_created: None,
+            stream_first_seq: None,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_sequence_with_metadata(
-        &mut self,
-        source_id: &str,
-        partition: i32,
-        seq: u64,
-        initial_base: u64,
-        records_delta: u64,
-        last_timestamp_ns: u64,
-        source_ts_ns: u64,
-        stream_created: Option<&str>,
-        stream_first_seq: Option<u64>,
-    ) -> u64 {
+    pub(crate) fn commit_sequence_with_metadata(&mut self, params: SequenceCommitParams<'_>) -> u64 {
+        let SequenceCommitParams {
+            source_id,
+            partition,
+            seq,
+            initial_base,
+            records_delta,
+            last_timestamp_ns,
+            source_ts_ns,
+            stream_created,
+            stream_first_seq,
+        } = params;
         let now = now_unix_nanos();
         let entry = self
             .checkpoints
@@ -6594,7 +6669,14 @@ impl StreamSourceCatalog {
             ));
         }
         self.poll_kafka_staged(
-            source_id, partition, max_bytes, tls_cfg, commit_immediately, ingest_fn,
+            KafkaPollParams {
+                source_id,
+                partition,
+                max_bytes,
+                tls_cfg,
+                commit_immediately,
+            },
+            ingest_fn,
             |catalog, staged, acknowledge| match persist_path {
                 Some(path) => catalog.save_to_path_with_checkpoints(path, keyring, staged, acknowledge),
                 None => acknowledge(),
@@ -6602,14 +6684,9 @@ impl StreamSourceCatalog {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn poll_kafka_staged<F, P>(
         &mut self,
-        source_id: &str,
-        partition: i32,
-        max_bytes: i32,
-        tls_cfg: Option<&TlsClientConfig>,
-        commit_immediately: bool,
+        params: KafkaPollParams<'_>,
         ingest_fn: F,
         persist: P,
     ) -> Result<KafkaPollBatch>
@@ -6617,6 +6694,13 @@ impl StreamSourceCatalog {
         F: FnOnce(&[Span]) -> Result<()>,
         P: FnOnce(&Self, &OffsetCheckpointStore, &mut dyn FnMut() -> Result<()>) -> Result<()>,
     {
+        let KafkaPollParams {
+            source_id,
+            partition,
+            max_bytes,
+            tls_cfg,
+            commit_immediately,
+        } = params;
         let def = self
             .sources
             .get(source_id)
@@ -6774,11 +6858,13 @@ impl StreamSourceCatalog {
                 coordinator.offset_commit_with_retry(
                     &mut client,
                     &coord_ctx,
-                    consumer_group,
-                    topic,
-                    partition,
-                    next_off as i64,
-                    Some("trajectdb"),
+                    OffsetCommitEntry {
+                        group_id: consumer_group,
+                        topic,
+                        partition,
+                        committed_offset: next_off as i64,
+                        metadata: Some("trajectdb"),
+                    },
                 )
             })?;
             self.checkpoints = staged_checkpoints;
@@ -6829,7 +6915,6 @@ impl StreamSourceCatalog {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn poll_nats_staged<F, P>(
         &mut self,
         source_id: &str,
@@ -7157,17 +7242,17 @@ impl StreamSourceCatalog {
         // Phase 3: Commit staged checkpoint updates, send +ACKs + PING, persist to disk, and
         // install staged checkpoints into self.checkpoints ONLY AFTER all succeed.
         for &(seq, n_spans, msg_ts_ns, msg_source_ts_ns) in &seqs_to_commit {
-            staged_checkpoints.commit_sequence_with_metadata(
+            staged_checkpoints.commit_sequence_with_metadata(SequenceCommitParams {
                 source_id,
-                0,
+                partition: 0,
                 seq,
-                1,
-                n_spans,
-                msg_ts_ns,
-                msg_source_ts_ns,
-                probed_stream_created.as_deref(),
-                probed_stream_first_seq,
-            );
+                initial_base: 1,
+                records_delta: n_spans,
+                last_timestamp_ns: msg_ts_ns,
+                source_ts_ns: msg_source_ts_ns,
+                stream_created: probed_stream_created.as_deref(),
+                stream_first_seq: probed_stream_first_seq,
+            });
         }
 
         failures.apply(&mut staged_checkpoints, source_id, 0);
@@ -7523,17 +7608,17 @@ mod tests {
 
         let mut store = OffsetCheckpointStore::new();
         for seq in 1..=5u64 {
-            store.commit_sequence_with_metadata(
-                "s1",
-                0,
+            store.commit_sequence_with_metadata(SequenceCommitParams {
+                source_id: "s1",
+                partition: 0,
                 seq,
-                1,
-                1,
-                100 + seq,
-                1_000 + seq,
-                Some("2026-04-12T10:00:00Z"),
-                Some(1),
-            );
+                initial_base: 1,
+                records_delta: 1,
+                last_timestamp_ns: 100 + seq,
+                source_ts_ns: 1_000 + seq,
+                stream_created: Some("2026-04-12T10:00:00Z"),
+                stream_first_seq: Some(1),
+            });
         }
         let cp = store.get("s1", 0).unwrap();
         assert_eq!(cp.next_offset, 6);
@@ -7733,17 +7818,18 @@ mod tests {
 
         let mut cat = StreamSourceCatalog::new();
         cat.register_source(mk_nats("STREAM_A", 100)).unwrap();
-        cat.checkpoints_mut().commit_sequence_with_metadata(
-            "src_rb",
-            0,
-            1,
-            1,
-            1,
-            50,
-            500,
-            Some("2026-04-12T10:00:00Z"),
-            Some(1),
-        );
+        cat.checkpoints_mut()
+            .commit_sequence_with_metadata(SequenceCommitParams {
+                source_id: "src_rb",
+                partition: 0,
+                seq: 1,
+                initial_base: 1,
+                records_delta: 1,
+                last_timestamp_ns: 50,
+                source_ts_ns: 500,
+                stream_created: Some("2026-04-12T10:00:00Z"),
+                stream_first_seq: Some(1),
+            });
         let ep = cat.checkpoints_mut().reset_for_recreated_stream_with_meta(
             "src_rb",
             0,
@@ -7754,17 +7840,18 @@ mod tests {
         assert_eq!(ep, 1);
         cat.register_source(mk_nats("STREAM_B", 200)).unwrap();
         assert_eq!(cat.registration_gen("src_rb"), Some(2));
-        cat.checkpoints_mut().commit_sequence_with_metadata(
-            "src_rb",
-            0,
-            1,
-            1,
-            1,
-            60,
-            600,
-            Some("2026-04-12T10:06:00Z"),
-            Some(1),
-        );
+        cat.checkpoints_mut()
+            .commit_sequence_with_metadata(SequenceCommitParams {
+                source_id: "src_rb",
+                partition: 0,
+                seq: 1,
+                initial_base: 1,
+                records_delta: 1,
+                last_timestamp_ns: 60,
+                source_ts_ns: 600,
+                stream_created: Some("2026-04-12T10:06:00Z"),
+                stream_first_seq: Some(1),
+            });
         cat.checkpoints_mut().reset_for_recreated_stream_with_meta(
             "src_rb",
             0,

@@ -3390,7 +3390,6 @@ impl DictionaryStore {
     /// Background `LIFETIME` auto-refresh variant of
     /// [`Self::reload_dictionary_from_table_with_rls`]. Yields without installing when a
     /// concurrent mutation commits first.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reload_dictionary_from_table_with_rls_auto(
         &self,
         dict_name: &str,

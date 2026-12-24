@@ -2452,8 +2452,6 @@ fn send_io_error_exception<W: Write>(w: &mut W, err: &io::Error) {
 // ============================================================================
 
 struct ParsedQueryPacket {
-    #[allow(dead_code)]
-    query_id: String,
     settings: BTreeMap<String, String>,
     compression: bool,
     query: String,
@@ -2466,7 +2464,7 @@ fn read_query_packet<R: Read>(
     cfg: &ClickHouseTcpConfig,
 ) -> io::Result<ParsedQueryPacket> {
     let max_str = DEFAULT_MAX_STRING_BYTES.min(cfg.max_packet_bytes);
-    let query_id = read_ch_string(r, MAX_HELLO_FIELD_BYTES)?;
+    let _query_id = read_ch_string(r, MAX_HELLO_FIELD_BYTES)?;
 
     if rev >= REV_CLIENT_INFO {
         let query_kind = read_u8(r)?;
@@ -2530,7 +2528,6 @@ fn read_query_packet<R: Read>(
     };
 
     Ok(ParsedQueryPacket {
-        query_id,
         settings,
         compression,
         query,

@@ -3271,6 +3271,8 @@ fn run_health_probe_listener(
     let _ = h_listener.set_nonblocking(true);
     // Raise kernel listen backlog above Rust std's default 128 so sudden 300+ idle-connection
     // bursts on Linux never drop SYNs before the health reactor drains accept().
+    // SAFETY: `h_listener` owns a live bound socket fd; calling POSIX `listen` with backlog 1024
+    // only adjusts the kernel listen queue depth and ignores any non-fatal OS error.
     unsafe {
         let _ = poll_sys::listen(h_listener.as_raw_fd(), 1024);
     }
@@ -5901,21 +5903,6 @@ impl AsRef<MaybeTlsStream> for MaybeTlsStream {
     fn as_ref(&self) -> &MaybeTlsStream {
         self
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn read_http_request_from_reader(
-    reader: &mut BufReader<MaybeTlsStream>,
-    first_line_timeout: Duration,
-    is_keepalive_idle: bool,
-) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
-    let Some(mut parsed) =
-        read_http_request_from_reader_raw(reader, first_line_timeout, is_keepalive_idle)?
-    else {
-        return Ok(None);
-    };
-    parsed.req.decode_content_encoding()?;
-    Ok(Some(parsed))
 }
 
 pub(crate) const MAX_HTTP_REQUEST_LINE_BYTES: usize = 8192;
