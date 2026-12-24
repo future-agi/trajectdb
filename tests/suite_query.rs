@@ -217,3 +217,5 @@ mod e2e_lww_mixed_fast_count;
 mod tra287_mv_work_stats;
 #[path = "e2e_regex_deadline_explain_and_guardrails.rs"]
 mod e2e_regex_deadline_explain_and_guardrails;
+#[path = "sql_select_alias_shadowing_dialect.rs"]
+mod sql_select_alias_shadowing_dialect;

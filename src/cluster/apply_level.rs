@@ -114,6 +114,13 @@ pub const LEVEL_MV_OWNED_CUSTOM_SCOPE: u32 = 3;
 /// level-2 uncapped group insertion.
 pub const LEVEL_MV_MAX_GROUPS_LIMIT: u32 = 3;
 
+/// First level at which Multi-Raft apply resolves SELECT aliases that shadow source columns using
+/// dialect-aware rules (`clickhouse_dialect` substitutes shadowing aliases in `WHERE`, aggregate
+/// arguments, and subsequent projections; `pg_dialect` resolves `GROUP BY` and `HAVING` bare names
+/// to input columns before shadowing aliases). Below level 3 (rolling upgrades from `v1.13.2`),
+/// replicated apply preserves level-2 mixed resolution rules.
+pub const LEVEL_SQL_DIALECT_ALIAS_SHADOWING: u32 = 3;
+
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
 pub const APPLY_LEVEL_UNSTAMPED: u32 = 1;
@@ -776,6 +783,7 @@ std::thread_local! {
     static WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MV_MAX_GROUPS_LIMIT: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_SQL_DIALECT_ALIAS_SHADOWING: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -868,6 +876,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_mv_scope_exit_retraction: bool,
     legacy_mv_owned_custom_scope: bool,
     legacy_mv_max_groups_limit: bool,
+    legacy_sql_dialect_alias_shadowing: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -898,6 +907,7 @@ impl ApplyContextSnapshot {
             || self.legacy_mv_scope_exit_retraction
             || self.legacy_mv_owned_custom_scope
             || self.legacy_mv_max_groups_limit
+            || self.legacy_sql_dialect_alias_shadowing
     }
 }
 
@@ -978,6 +988,19 @@ pub(crate) fn mv_max_groups_limit_active() -> bool {
 #[inline]
 pub(crate) fn legacy_mv_max_groups_limit_active() -> bool {
     !mv_max_groups_limit_active()
+}
+
+/// Returns `true` when SQL SELECT alias shadowing follows dialect-specific ClickHouse/PostgreSQL
+/// rules (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn sql_dialect_alias_shadowing_active() -> bool {
+    !replicated_apply_below(LEVEL_SQL_DIALECT_ALIAS_SHADOWING)
+        && !WORKER_LEGACY_SQL_DIALECT_ALIAS_SHADOWING.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_sql_dialect_alias_shadowing_active() -> bool {
+    !sql_dialect_alias_shadowing_active()
 }
 
 /// Returns `true` when `ORDER BY` window evaluation must use level-1 legacy rules on this thread
@@ -1203,6 +1226,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_mv_scope_exit_retraction: legacy_mv_scope_exit_retraction_active(),
         legacy_mv_owned_custom_scope: legacy_mv_owned_custom_scope_active(),
         legacy_mv_max_groups_limit: legacy_mv_max_groups_limit_active(),
+        legacy_sql_dialect_alias_shadowing: legacy_sql_dialect_alias_shadowing_active(),
     }
 }
 
@@ -1235,6 +1259,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_mv_scope_exit: bool,
         prev_mv_owned_custom: bool,
         prev_mv_max_groups: bool,
+        prev_sql_dialect_alias: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1266,6 +1291,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION.with(|c| c.set(self.prev_mv_scope_exit));
             WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE.with(|c| c.set(self.prev_mv_owned_custom));
             WORKER_LEGACY_MV_MAX_GROUPS_LIMIT.with(|c| c.set(self.prev_mv_max_groups));
+            WORKER_LEGACY_SQL_DIALECT_ALIAS_SHADOWING.with(|c| c.set(self.prev_sql_dialect_alias));
         }
     }
     let _restore = Restore {
@@ -1316,6 +1342,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_mv_owned_custom_scope)),
         prev_mv_max_groups: WORKER_LEGACY_MV_MAX_GROUPS_LIMIT
             .with(|c| c.replace(ctx.legacy_mv_max_groups_limit)),
+        prev_sql_dialect_alias: WORKER_LEGACY_SQL_DIALECT_ALIAS_SHADOWING
+            .with(|c| c.replace(ctx.legacy_sql_dialect_alias_shadowing)),
     };
     f()
 }
