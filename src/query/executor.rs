@@ -27797,6 +27797,20 @@ fn resolve_table_ref_known_cols(
     shuffle_known_table_cols(tr).map(|cols| cols.iter().map(|c| (*c).to_string()).collect())
 }
 
+#[inline]
+fn stmt_has_col_aliases(stmt: &SelectStmt) -> bool {
+    !stmt.from_column_aliases.is_empty() || stmt.joins.iter().any(|j| !j.column_aliases.is_empty())
+}
+
+#[inline]
+fn stmt_has_non_subquery_col_aliases(stmt: &SelectStmt) -> bool {
+    (!stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)))
+        || stmt
+            .joins
+            .iter()
+            .any(|j| !j.column_aliases.is_empty() && !matches!(j.table, TableRef::Subquery(_)))
+}
+
 fn resolve_known_inner_cols(
     db: &TrajectDb,
     sub: &SelectStmt,
@@ -27806,7 +27820,13 @@ fn resolve_known_inner_cols(
         return None;
     }
     let mut out: HashSet<String> = HashSet::new();
-    let from_cols = resolve_table_ref_known_cols(db, &sub.from, sub.from_raw_name.as_deref(), ctes)?;
+    let from_cols = if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && !sub.from_column_aliases.is_empty()
+    {
+        sub.from_column_aliases.clone()
+    } else {
+        resolve_table_ref_known_cols(db, &sub.from, sub.from_raw_name.as_deref(), ctes)?
+    };
     for c in from_cols {
         out.insert(c.to_ascii_lowercase());
     }
@@ -28566,8 +28586,13 @@ fn resolve_known_inner_cols_dml(
     ctes: &CteMap,
 ) -> Option<HashSet<String>> {
     let mut out: HashSet<String> = HashSet::new();
-    let from_cols =
-        resolve_table_ref_known_cols_dml(db, &sub.from, sub.from_raw_name.as_deref(), ctes)?;
+    let from_cols = if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && !sub.from_column_aliases.is_empty()
+    {
+        sub.from_column_aliases.clone()
+    } else {
+        resolve_table_ref_known_cols_dml(db, &sub.from, sub.from_raw_name.as_deref(), ctes)?
+    };
     for c in from_cols {
         out.insert(c.to_ascii_lowercase());
     }
@@ -32692,7 +32717,11 @@ fn build_outer_scope_info(
                         crate::storage::custom_tables::CustomTableEngine::ReplacingMergeTree { .. }
                     );
                 schema_opt = Some(schema.clone());
-                custom_rels.insert(al_low.clone(), (actual, apply_final, schema));
+                if crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+                    || col_aliases.is_empty()
+                {
+                    custom_rels.insert(al_low.clone(), (actual, apply_final, schema));
+                }
             }
         }
 
@@ -33876,8 +33905,10 @@ fn try_execute_copart_exists_agg(
     use crate::storage::custom_tables::{
         CustomTableEngine, ct_bitset_int_from_keys, ct_worker_count,
     };
+    let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
     if active_role.is_some()
         || !caller_id.is_admin
+        || (alias_fix && stmt_has_col_aliases(stmt))
         || !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
         || stmt.having.is_some()
@@ -33924,7 +33955,8 @@ fn try_execute_copart_exists_agg(
     let Some(sub) = exists_sub else {
         return Ok(None);
     };
-    if !(subquery_is_correlated(db, sub, ctes)
+    if (alias_fix && stmt_has_col_aliases(sub))
+        || !(subquery_is_correlated(db, sub, ctes)
         && sub.joins.is_empty()
         && sub.array_joins.is_empty()
         && sub.ctes.is_empty()
@@ -34343,8 +34375,10 @@ fn try_execute_copart_self_antimatch_agg(
     use crate::storage::custom_tables::{
         CtColPred, CtJoinTileCol, ct_bitset_int_from_keys, ct_worker_count,
     };
+    let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
     if active_role.is_some()
         || !caller_id.is_admin
+        || (alias_fix && stmt_has_col_aliases(stmt))
         || stmt.joins.is_empty()
         || !stmt.joins.iter().all(|j| {
             matches!(j.kind, JoinKind::Inner) && !j.any_strictness && j.using_cols.is_empty()
@@ -34406,7 +34440,8 @@ fn try_execute_copart_self_antimatch_agg(
             _ => None,
         };
         if let Some((negated, sub)) = ex_opt {
-            if !(subquery_is_correlated(db, sub, ctes)
+            if (alias_fix && stmt_has_col_aliases(sub))
+                || !(subquery_is_correlated(db, sub, ctes)
                 && sub.joins.is_empty()
                 && sub.array_joins.is_empty()
                 && sub.ctes.is_empty()
@@ -35650,8 +35685,10 @@ fn try_execute_fused_self_corr_scalar_agg(
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{CtColPred, CtJoinTileCol};
+    let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
     if active_role.is_some()
         || !caller_id.is_admin
+        || (alias_fix && stmt_has_col_aliases(stmt))
         || stmt.joins.len() != 1
         || !matches!(stmt.joins[0].kind, JoinKind::Inner)
         || stmt.joins[0].any_strictness
@@ -35788,7 +35825,8 @@ fn try_execute_fused_self_corr_scalar_agg(
         if let Some((outer_e, cmp_op, outer_scale, sub)) = match_corr_scalar_cmp(c)
             && subquery_is_correlated(db, sub, ctes)
         {
-            if corr_info.is_some()
+            if (alias_fix && stmt_has_col_aliases(sub))
+                || corr_info.is_some()
                 || sub.projections.len() != 1
                 || !sub.joins.is_empty()
                 || !sub.group_by.is_empty()
@@ -36619,6 +36657,10 @@ fn decorrelate_where_subqueries(
     depth: usize,
     caller_id: &CallerIdentity,
 ) -> Result<()> {
+    let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
+    if alias_fix && stmt_has_non_subquery_col_aliases(stmt) {
+        return Ok(());
+    }
     let Some(ref where_orig) = stmt.where_clause else {
         return Ok(());
     };
@@ -36666,7 +36708,8 @@ fn decorrelate_where_subqueries(
             let Some((negated, sub)) = exists_match else {
                 continue;
             };
-            if !(subquery_is_correlated(db, sub, ctes)
+            if (alias_fix && stmt_has_col_aliases(sub))
+                || !(subquery_is_correlated(db, sub, ctes)
                 && sub.joins.is_empty()
                 && sub.array_joins.is_empty()
                 && sub.ctes.is_empty()
@@ -37322,6 +37365,7 @@ fn decorrelate_where_subqueries(
         // Pattern 1: Correlated Scalar Aggregate Subquery (`Q02`, `Q17`, `Q20`)
         // -------------------------------------------------------------------------
         if let Some((outer_expr, cmp_op, outer_scale, sub)) = match_corr_scalar_cmp(conj)
+            && (!alias_fix || !stmt_has_col_aliases(sub))
             && subquery_is_correlated(db, sub, ctes)
             && sub.projections.len() == 1
             && sub.group_by.is_empty()
@@ -37546,6 +37590,7 @@ fn decorrelate_where_subqueries(
             _ => None,
         };
         if let Some((negated, sub)) = exists_match
+            && (!alias_fix || !stmt_has_col_aliases(sub))
             && subquery_is_correlated(db, sub, ctes)
             && sub.joins.is_empty()
             && sub.array_joins.is_empty()
@@ -38481,6 +38526,11 @@ fn extract_general_corr_eqs(
     outer: &OuterScopeInfo,
     ctes: &CteMap,
 ) -> Option<GeneralCorrEqs> {
+    if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && (stmt_has_col_aliases(sub) || stmt_has_col_aliases(outer_stmt))
+    {
+        return None;
+    }
     let sub_where = sub.where_clause.as_ref()?;
     let inner_aliases = collect_stmt_table_aliases(sub);
     let inner_cols = resolve_known_inner_cols(db, sub, ctes);
@@ -39421,6 +39471,11 @@ fn decorrelate_general_subqueries(
     depth: usize,
 ) -> Result<()> {
     if crate::storage::custom_tables::ct_int_expr_legacy() {
+        return Ok(());
+    }
+    if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && stmt_has_col_aliases(stmt)
+    {
         return Ok(());
     }
     let outer = build_outer_scope_info(db, stmt, ctes);
@@ -40398,8 +40453,11 @@ fn execute_select_leaf_inner(
     // Invention #8c: General Semi-Join Pushdown Into Uncorrelated `outer_col IN (SELECT inner_col
     // FROM inner_tbl WHERE ...)` (`TPC-H Q20`: pushes 400 CANADA `s_suppkey`s into `partsupp` AND
     // transitively into its correlated `lineitem` subquery -> 25x fewer rows scanned!).
+    let semi_alias_fix =
+        !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
     if active_role.is_none()
         && caller_id.is_admin
+        && (!semi_alias_fix || !stmt_has_non_subquery_col_aliases(&stmt))
         && !stmt.joins.is_empty()
         && let Some(ref w_snap) = stmt.where_clause
         && split_and_conjuncts_vec(w_snap)
@@ -40414,6 +40472,7 @@ fn execute_select_leaf_inner(
             for conj in &mut conjs {
                 if let Expr::InSubquery { expr, subquery } = conj
                     && let Expr::Column(outer_c) = expr.as_ref()
+                    && (!semi_alias_fix || !stmt_has_col_aliases(subquery))
                     && subquery.joins.is_empty()
                     && subquery.projections.len() == 1
                     && subquery.group_by.is_empty()
@@ -46185,11 +46244,36 @@ fn execute_select_leaf_inner(
                         caller_id.tenant_scope.as_deref(),
                     )?;
                 }
-                prepare_numeric_predicates(&mut stmt, Some(&schema))?;
+                let alias_fix =
+                    !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
                 let mut cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-                ctx.bind_subscript_types(&schema, stmt.from_alias.as_deref().unwrap_or(&actual_name));
+                let aliased_schema_for_ctx: Option<CustomTableSchema> = if alias_fix
+                    && !stmt.from_column_aliases.is_empty()
+                    && (stmt.from_column_aliases.len() == schema.columns.len()
+                        || (schema.allow_extra_columns
+                            && stmt.from_column_aliases.len() >= schema.columns.len()))
                 {
-                    let ns_cols: HashSet<String> = schema
+                    let mut s = schema.clone();
+                    for (c, alias_name) in s.columns.iter_mut().zip(&stmt.from_column_aliases) {
+                        c.name = alias_name.clone();
+                    }
+                    Some(s)
+                } else {
+                    None
+                };
+                let effective_schema_opt: Option<&CustomTableSchema> =
+                    if !alias_fix || stmt.from_column_aliases.is_empty() {
+                        Some(&schema)
+                    } else {
+                        aliased_schema_for_ctx.as_ref()
+                    };
+                prepare_numeric_predicates(&mut stmt, effective_schema_opt)?;
+                if let Some(effective_schema) = effective_schema_opt {
+                    ctx.bind_subscript_types(
+                        effective_schema,
+                        stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                    );
+                    let ns_cols: HashSet<String> = effective_schema
                         .columns
                         .iter()
                         .filter(|c| {
@@ -46211,12 +46295,17 @@ fn execute_select_leaf_inner(
                     || matches!(schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
 
                 // Extract zero-RowMap `.ctseg` columnar pushdown predicates (`CtColPred`) up front!
+                // When a `FROM t AS x(col, ...)` column alias list is present, skip physical-name
+                // predicate pushdown so `WHERE` evaluates after the positional rename.
                 // For join queries (all INNER/LEFT), extract necessary single-alias filters
                 // (including disjunctive OR branches) while keeping `all_where_pushed = false`
                 // so full post-join `WHERE` still evaluates afterward.
                 let select_aliases = collect_select_alias_names(&stmt.projections);
                 let select_aliases_opt = (!select_aliases.is_empty()).then_some(&select_aliases);
-                let (mut ct_preds, all_where_pushed) = if stmt.joins.is_empty() {
+                let (mut ct_preds, all_where_pushed) =
+                    if alias_fix && !stmt.from_column_aliases.is_empty() {
+                        (Vec::new(), stmt.where_clause.is_none())
+                    } else if stmt.joins.is_empty() {
                     extract_custom_ct_predicates_with_extras_and_aliases(
                         stmt.where_clause.as_ref(),
                         stmt.from_alias.as_deref(),
@@ -46247,7 +46336,10 @@ fn execute_select_leaf_inner(
                 // (e.g. TPC-H Q15 `supplier JOIN revenue0 WHERE s_suppkey = supplier_no AND
                 // total_revenue = <max>` -> pushes `s_suppkey = 8449` into `supplier` BEFORE
                 // decoding 10,000 supplier rows!).
-                if stmt.joins.len() == 1
+                if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Inner)
                     && stmt.joins[0].using_cols.is_empty()
                     && !stmt.joins[0].any_strictness
@@ -46408,7 +46500,32 @@ fn execute_select_leaf_inner(
                                 cols.iter()
                                     .any(|c| c.eq_ignore_ascii_case(&p.filter_column))
                             })));
+                let alias_allows_count_star_fast_agg = !stmt.from_column_aliases.is_empty()
+                    && stmt.where_clause.is_none()
+                    && stmt.group_by.is_empty()
+                    && stmt.group_by_exprs.is_empty()
+                    && stmt.having.is_none()
+                    && stmt.order_by.is_empty()
+                    && stmt.from_column_aliases.len() == schema.columns.len()
+                    && stmt.projections.iter().all(|p| {
+                        matches!(
+                            p,
+                            SelectItem::Expr {
+                                expr: Expr::Function { name, args },
+                                ..
+                            } if name.eq_ignore_ascii_case("COUNT")
+                                && (args.is_empty()
+                                    || matches!(
+                                        args.as_slice(),
+                                        [Expr::Column(c)] if c == "*"
+                                    )
+                                    || matches!(args.as_slice(), [Expr::Literal(v)] if !matches!(v, Literal::Null)))
+                        )
+                    });
                 if !rls_applies_to_custom
+                    && (!alias_fix
+                        || stmt.from_column_aliases.is_empty()
+                        || alias_allows_count_star_fast_agg)
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46471,6 +46588,7 @@ fn execute_select_leaf_inner(
                     }
                 }
                 if !rls_applies_to_custom
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46523,6 +46641,7 @@ fn execute_select_leaf_inner(
                     && !stmt.with_rollup
                     && !stmt_has_window(&stmt)
                     && (!single_col_fast_path_v2 || stmt.from_column_aliases.is_empty())
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
                     && stmt.projections.len() == 1
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
@@ -46846,6 +46965,7 @@ fn execute_select_leaf_inner(
                 // Zero-RowMap exact corpus-wide Okapi BM25 Top-K fast path for custom tables
                 // (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`, SearchBench Q33–Q53!).
                 if !rls_applies_to_custom
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46875,7 +46995,10 @@ fn execute_select_leaf_inner(
                 // Vectorized `.ctidx`-driven `COUNT(DISTINCT a.key)` semi-join (`Q84–Q92`):
                 // builds compact `u128` hex32 key set on the smaller/non-text side and probes
                 // the `.ctidx`-filtered side with 0 bytes of `Body` read!
-                if stmt.joins.len() == 1
+                if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Inner)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -46919,7 +47042,10 @@ fn execute_select_leaf_inner(
                 // Zero-`RowMap` pipelined vectorized columnar multi-way INNER JOIN + aggregation
                 // engine (Yannakakis+ acyclic semi-join reduction + BloomInt pushdown +
                 // pre-materialized dimension-to-group-slot folding + parallel probe!).
-                if !stmt.joins.is_empty()
+                if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && !stmt.joins.is_empty()
                     && stmt.joins.iter().all(|j| {
                         matches!(j.kind, JoinKind::Inner)
                             && !j.any_strictness
@@ -46976,7 +47102,10 @@ fn execute_select_leaf_inner(
                 }
 
                 // Zero-`RowMap` vectorized `.ctseg` standalone `LEFT OUTER JOIN + GROUP BY left.k + COUNT(right.c)`!
-                if stmt.joins.len() == 1
+                if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Left)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -47045,13 +47174,34 @@ fn execute_select_leaf_inner(
                     return Ok(lj_res);
                 }
 
-                let custom_proj: Option<Vec<String>> = if stmt.joins.is_empty()
+                let alias_proj_ok = alias_fix
+                    && !stmt.from_column_aliases.is_empty()
+                    && stmt.from_column_aliases.len() == schema.columns.len()
+                    && !has_ci_duplicate_cols(&stmt.from_column_aliases);
+                let custom_proj: Option<Vec<String>> = if (!alias_fix
+                    || stmt.from_column_aliases.is_empty()
+                    || alias_proj_ok)
+                    && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !ctx.has_correlated_subqueries
                 {
                     let mut cols_needed: HashSet<String> = HashSet::new();
                     let mut need_all = false;
-                    let declared_by_low: HashMap<String, String> = schema
+                    let declared_by_low: HashMap<String, String> = if alias_proj_ok {
+                        schema
+                            .columns
+                            .iter()
+                            .zip(stmt.from_column_aliases.iter())
+                            .map(|(c, a)| (a.to_ascii_lowercase(), c.name.clone()))
+                            .collect()
+                    } else {
+                        schema
+                            .columns
+                            .iter()
+                            .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
+                            .collect()
+                    };
+                    let phys_declared_by_low: HashMap<String, String> = schema
                         .columns
                         .iter()
                         .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
@@ -47381,9 +47531,14 @@ fn execute_select_leaf_inner(
                         need_all = true;
                     }
                     if !caller_is_admin {
+                        let rls_lookup = if alias_fix {
+                            &phys_declared_by_low
+                        } else {
+                            &declared_by_low
+                        };
                         for pol in &rls_policies {
                             if let Some(actual) =
-                                declared_by_low.get(&pol.filter_column.to_ascii_lowercase())
+                                rls_lookup.get(&pol.filter_column.to_ascii_lowercase())
                             {
                                 cols_needed.insert(actual.clone());
                             } else {
@@ -47394,7 +47549,7 @@ fn execute_select_leaf_inner(
                     if !caller_id.is_admin {
                         for pol in &span_rls_policies {
                             if let Some(actual) =
-                                declared_by_low.get(&pol.filter_column.to_ascii_lowercase())
+                                phys_declared_by_low.get(&pol.filter_column.to_ascii_lowercase())
                             {
                                 cols_needed.insert(actual.clone());
                             } else if schema.allow_extra_columns {
@@ -47407,7 +47562,8 @@ fn execute_select_leaf_inner(
                     } else {
                         Some(cols_needed.into_iter().collect())
                     }
-                } else if !stmt.joins.is_empty()
+                } else if (!alias_fix || stmt.from_column_aliases.is_empty())
+                    && !stmt.joins.is_empty()
                     && stmt.joins.iter().all(|j| j.using_cols.is_empty())
                     && stmt.array_joins.is_empty()
                     && !ctx.has_correlated_subqueries
@@ -47466,6 +47622,9 @@ fn execute_select_leaf_inner(
                 });
                 let push_limit: Option<usize> = if all_where_pushed
                     && !rls_applies_to_custom
+                    && (!alias_fix
+                        || stmt.from_column_aliases.is_empty()
+                        || stmt.from_column_aliases.len() == schema.columns.len())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -47486,6 +47645,7 @@ fn execute_select_leaf_inner(
                 type TopkColSpec = (String, bool, Option<bool>);
                 let push_topk: Option<(Vec<TopkColSpec>, usize)> = if all_where_pushed
                     && !rls_applies_to_custom
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -47570,11 +47730,12 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
-                    let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
-                        &rls_policies
-                    } else {
-                        &[]
-                    };
+                    let ct_push_rls: &[RlsPolicy] =
+                        if alias_fix || stmt.from_column_aliases.is_empty() {
+                            &rls_policies
+                        } else {
+                            &[]
+                        };
                     push_rls_ct_preds(
                         &schema,
                         ct_push_rls,
@@ -47598,15 +47759,17 @@ fn execute_select_leaf_inner(
                     };
                     let apply_table_rls = !caller_is_admin
                         && !rls_policies.is_empty()
-                        && (stmt.from_column_aliases.is_empty()
+                        && (alias_fix
+                            || stmt.from_column_aliases.is_empty()
                             || (!schema.allow_extra_columns
                                 && stmt.from_column_aliases.len() == cols.len()));
                     let ct_cols_have_dups = apply_table_rls
+                        && !alias_fix
                         && !stmt.from_column_aliases.is_empty()
                         && has_ci_duplicate_cols(&cols);
                     let rls_filter = |row: &CustomRow| -> bool {
                         if apply_table_rls {
-                            let visible = if stmt.from_column_aliases.is_empty() {
+                            let visible = if alias_fix || stmt.from_column_aliases.is_empty() {
                                 row_satisfies_rls(row, &rls_policies)
                             } else {
                                 row_satisfies_rls_aliased(
@@ -47658,10 +47821,12 @@ fn execute_select_leaf_inner(
                 if all_where_pushed && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
                     streamed_where_applied = true;
                 }
-                ctx.comparison_sources.bind_col_classes_schema(
-                    &schema,
-                    stmt.from_alias.as_deref().unwrap_or(&actual_name),
-                );
+                if let Some(effective_schema) = effective_schema_opt {
+                    ctx.comparison_sources.bind_col_classes_schema(
+                        effective_schema,
+                        stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                    );
+                }
                 if let Ok((total, pruned, scanned)) = db
                     .custom_tables()
                     .explain_segment_counts(&actual_name, &ct_preds, apply_final)
@@ -47670,9 +47835,9 @@ fn execute_select_leaf_inner(
                     plan.segments_pruned = pruned;
                     plan.segments_scanned = scanned;
                 }
+                let mut extra_cols: BTreeSet<String> = BTreeSet::new();
                 if schema.allow_extra_columns {
                     let declared: HashSet<String> = cols.iter().cloned().collect();
-                    let mut extra_cols: BTreeSet<String> = BTreeSet::new();
                     for row in &rows {
                         for k in row.keys() {
                             if !declared.contains(k) && !k.starts_with("__trajectdb_") {
@@ -47681,15 +47846,26 @@ fn execute_select_leaf_inner(
                         }
                     }
                     if !extra_cols.is_empty() {
-                        ctx.comparison_sources.bind_custom(
-                            &schema, stmt.from_alias.as_deref().unwrap_or(&actual_name),
-                        );
-                        cols.extend(extra_cols);
+                        if let Some(effective_schema) = effective_schema_opt {
+                            ctx.comparison_sources.bind_custom(
+                                effective_schema,
+                                stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                            );
+                        }
+                        if !alias_fix
+                            || stmt.from_column_aliases.is_empty()
+                            || stmt.from_column_aliases.len() != cols.len()
+                        {
+                            cols.extend(extra_cols.iter().cloned());
+                        }
                     }
                 }
                 if !caller_id.is_admin && !span_rls_policies.is_empty() {
-                    let col_set: HashSet<String> =
-                        cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                    let col_set: HashSet<String> = cols
+                        .iter()
+                        .chain(extra_cols.iter())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
                     let applicable: Vec<&RlsPolicy> = span_rls_policies
                         .iter()
                         .filter(|p| col_set.contains(&p.filter_column.to_ascii_lowercase()))
@@ -47704,7 +47880,10 @@ fn execute_select_leaf_inner(
                         });
                     }
                 }
-                if !rls_applies_to_custom && stmt.joins.is_empty() {
+                if !rls_applies_to_custom
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
+                    && stmt.joins.is_empty()
+                {
                     populate_custom_bm25_stats_in_ctx(
                         db,
                         &actual_name,
@@ -47780,7 +47959,9 @@ fn execute_select_leaf_inner(
                     for (i, vals) in mv_rows.into_iter().enumerate() {
                         let visible = if rls_policies.is_empty() {
                             true
-                        } else if stmt.from_column_aliases.is_empty() {
+                        } else if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+                            || stmt.from_column_aliases.is_empty()
+                        {
                             slice_row_satisfies_rls(&cols, &vals, &rls_policies)
                         } else {
                             aliased_slice_row_satisfies_rls(
@@ -47850,7 +48031,9 @@ fn execute_select_leaf_inner(
                     let mut kept = Vec::new();
                     let mut pending_ut = 0usize;
                     for (i, r) in ut.rows.into_iter().enumerate() {
-                        let visible = if stmt.from_column_aliases.is_empty() {
+                        let visible = if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+                            || stmt.from_column_aliases.is_empty()
+                        {
                             row_satisfies_rls(&r, &rls_policies)
                         } else {
                             row_satisfies_rls_aliased(
@@ -48313,7 +48496,12 @@ fn execute_select_leaf_inner(
     } else {
         (default_cols, source_rows)
     };
-    if !stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)) {
+    let pre_rename_rls =
+        !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
+    if !pre_rename_rls
+        && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_))
+    {
         rename_rowmaps_with_column_aliases(
             &mut default_cols,
             &mut source_rows,
@@ -48415,6 +48603,17 @@ fn execute_select_leaf_inner(
                     .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
             });
         }
+    }
+    if pre_rename_rls
+        && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_))
+    {
+        rename_rowmaps_with_column_aliases(
+            &mut default_cols,
+            &mut source_rows,
+            &stmt.from_column_aliases,
+            "table alias",
+        )?;
     }
 
     // Apply `from_alias` qualification (e.g. `s.trace_id`) while preserving bare column names.
@@ -48533,7 +48732,9 @@ fn execute_select_leaf_inner(
         let direct_custom_target: Option<String> = if matches!(
             jc.kind,
             JoinKind::Inner | JoinKind::Left
-        ) {
+        ) && (crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+            || jc.column_aliases.is_empty())
+        {
             let cand_opt = match &jc.table {
                 TableRef::MaterializedView(n) => Some(join_raw_name.as_deref().unwrap_or(n.as_str())),
                 _ => join_raw_name.as_deref(),
@@ -93704,6 +93905,11 @@ fn compute_ctseg_left_join_key_counts(
     if !matches!(jc.kind, JoinKind::Left) || jc.any_strictness || !jc.using_cols.is_empty() {
         return Ok(None);
     }
+    if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && (!inner.from_column_aliases.is_empty() || !jc.column_aliases.is_empty())
+    {
+        return Ok(None);
+    }
     let Some(ref on_expr) = jc.on else {
         return Ok(None);
     };
@@ -122462,6 +122668,9 @@ fn optimize_custom_inner_join_order(
 ) -> bool {
     if stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
+        || (!crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+            && (!stmt.from_column_aliases.is_empty()
+                || stmt.joins.iter().any(|j| !j.column_aliases.is_empty())))
         || !stmt
             .joins
             .iter()
@@ -146376,7 +146585,8 @@ mod tests {
     #[test]
     fn single_column_fast_path_column_aliases_and_qualifier_gated_by_apply_level() {
         use crate::cluster::apply_level::{
-            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_STREAMING_EXPORT_BUDGET,
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_CUSTOM_TABLE_FROM_COL_ALIASES,
+            LEVEL_STREAMING_EXPORT_BUDGET,
         };
 
         let dir = test_temp_dir("single_col_fast_path_apply_level");
@@ -146396,36 +146606,40 @@ mod tests {
         db.query("CREATE TABLE dst_fp_l2 (v Int64) ENGINE = MergeTree ORDER BY v")
             .unwrap();
         db.query("INSERT INTO dst_fp_l2 VALUES (20)").unwrap();
+        db.query("CREATE TABLE dst_fp_l3 (v Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO dst_fp_l3 VALUES (10), (20)").unwrap();
 
         let swapped_sql = "SELECT b FROM t_fp AS x(b, a)";
         let mismatch_sql = "SELECT b FROM t_fp AS x(only_one)";
         let wrong_qual_sql = "SELECT other_tbl.b FROM t_fp";
         let str_swapped_sql = "SELECT b FROM t_fp_str AS x(b, a)";
 
-        // Direct queries use the strict level-2 guards: column aliases fall back to slow path
-        // (no longer returning t_fp.b = 20), alias-count mismatches error, and unknown qualifiers
-        // fall back to slow path (returning NULL instead of 20).
+        // Direct queries use the strict level-3 guards: column aliases fall back to slow path
+        // (returning physical t_fp.a = 10 under alias b), alias-count mismatches error, and unknown
+        // qualifiers fall back to slow path (returning NULL instead of 20).
         let direct_swapped = db.query(swapped_sql).unwrap();
-        assert_ne!(
+        assert_eq!(
             direct_swapped.rows,
-            vec![vec![JsonValue::Int(20)]],
-            "direct query must fall back to slow path instead of fast-pathing t_fp.b"
+            vec![vec![JsonValue::Int(10)]],
+            "direct query must return physical column a (10) under swapped alias b"
         );
         let direct_mismatch = db.query(mismatch_sql);
         assert!(
             matches!(direct_mismatch, Err(DbError::InvalidArgument(_))),
-            "direct alias-count mismatch must error, got {direct_mismatch:?}"
+            "direct query must reject alias-count mismatch, got {direct_mismatch:?}"
         );
         let direct_wrong_qual = db.query(wrong_qual_sql).unwrap();
         assert_eq!(direct_wrong_qual.rows, vec![vec![JsonValue::Null]]);
         let direct_str_swapped = db.query(str_swapped_sql).unwrap();
-        assert_ne!(
+        assert_eq!(
             direct_str_swapped.rows,
-            vec![vec![JsonValue::String("bb".into())]]
+            vec![vec![JsonValue::String("aa".into())]]
         );
 
-        // Level-1 replicated apply preserves exact dev behavior (`Int*` takes fast path even with
-        // column aliases / alias mismatch / unknown qualifier; `String` stays on slow path).
+        // Level-1 replicated apply preserves exact prior-release behavior (`Int*` takes fast path
+        // even with column aliases / alias mismatch / unknown qualifier; `String` stays on slow
+        // path with prior-release projection pruning, returning NULL).
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 779, || {
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
             assert_eq!(
@@ -146445,8 +146659,8 @@ mod tests {
             );
             assert_eq!(
                 db.query(str_swapped_sql).unwrap().rows,
-                direct_str_swapped.rows,
-                "level-1 apply must keep String columns on slow path like dev"
+                vec![vec![JsonValue::Null]],
+                "level-1 apply must preserve prior-release String slow-path result (NULL)"
             );
             db.query("DELETE FROM dst_fp_l1 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
                 .unwrap();
@@ -146456,13 +146670,15 @@ mod tests {
             "level-1 replicated DELETE IN (subquery) must match dev and delete v=20"
         );
 
-        // Level-2 replicated apply adopts the strict guards, matching direct queries.
+        // Level-2 replicated apply matches shipped v1.13.2 bit-for-bit: single-column fast path is
+        // declined on swapped aliases/mismatch/wrong qualifier, while pre-level-3 projection
+        // pruning preserves NULL for swapped aliases.
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 780, || {
             let _level = ApplyLevelScope::enter(LEVEL_STREAMING_EXPORT_BUDGET);
             assert_eq!(
                 db.query(swapped_sql).unwrap().rows,
-                direct_swapped.rows,
-                "level-2 apply must match direct query for swapped column aliases"
+                vec![vec![JsonValue::Null]],
+                "level-2 apply must match v1.13.2 slow-path result (NULL) for swapped column aliases"
             );
             let l2_mismatch = db.query(mismatch_sql);
             assert!(
@@ -146476,7 +146692,8 @@ mod tests {
             );
             assert_eq!(
                 db.query(str_swapped_sql).unwrap().rows,
-                direct_str_swapped.rows
+                vec![vec![JsonValue::Null]],
+                "level-2 apply must match v1.13.2 slow-path result (NULL) for swapped String aliases"
             );
             db.query("DELETE FROM dst_fp_l2 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
                 .unwrap();
@@ -146484,7 +146701,39 @@ mod tests {
         assert_eq!(
             db.query("SELECT v FROM dst_fp_l2").unwrap().rows,
             vec![vec![JsonValue::Int(20)]],
-            "level-2 replicated DELETE IN (subquery) must use strict slow-path result"
+            "level-2 replicated DELETE IN (subquery) must match v1.13.2 and keep v=20"
+        );
+
+        // Level-3 replicated apply adopts full FROM column-alias guards and matches direct queries.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
+            let _level = ApplyLevelScope::enter(LEVEL_CUSTOM_TABLE_FROM_COL_ALIASES);
+            assert_eq!(
+                db.query(swapped_sql).unwrap().rows,
+                direct_swapped.rows,
+                "level-3 apply must match direct query for swapped column aliases"
+            );
+            let l3_mismatch = db.query(mismatch_sql);
+            assert!(
+                matches!(l3_mismatch, Err(DbError::InvalidArgument(_))),
+                "level-3 apply must reject alias-count mismatch, got {l3_mismatch:?}"
+            );
+            assert_eq!(
+                db.query(wrong_qual_sql).unwrap().rows,
+                direct_wrong_qual.rows,
+                "level-3 apply must match direct query for unknown table qualifier"
+            );
+            assert_eq!(
+                db.query(str_swapped_sql).unwrap().rows,
+                direct_str_swapped.rows,
+                "level-3 apply must match direct query for swapped String column aliases"
+            );
+            db.query("DELETE FROM dst_fp_l3 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT v FROM dst_fp_l3 ORDER BY v").unwrap().rows,
+            vec![vec![JsonValue::Int(20)]],
+            "level-3 replicated DELETE IN (subquery) must delete v=10 and keep v=20"
         );
 
         drop(db);
@@ -146545,8 +146794,9 @@ mod tests {
         )
         .unwrap();
 
-        // Direct query: FROM column aliases rename (tenant, v) -> (z, tenant) before RLS
-        // evaluates `tenant = 'acme'`, so row 2 ('beta', 'acme') is kept and row 1 is filtered.
+        // Direct query (apply level 3): RLS evaluates `tenant = 'acme'` on the stored columns
+        // BEFORE renaming (tenant, v) -> (z, tenant), so row 1 ('acme', 'x') is kept and
+        // row 2 ('beta', 'acme') is filtered out by the policy.
         let direct = db
             .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
             .unwrap();
@@ -146554,8 +146804,39 @@ mod tests {
         assert_eq!(
             direct.rows,
             vec![vec![
-                JsonValue::String("beta".into()),
                 JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
+            ]]
+        );
+
+        // JOIN with swapped column aliases on the joined side must also evaluate RLS on the
+        // stored `tenant` column before renaming so only rows matching tenant = 'acme' are returned.
+        let join_by_z = db
+            .query_as_role(
+                "SELECT d.k, r.z, r.tenant FROM dst_rls_alias d JOIN ct_rls_alias AS r(z, tenant) ON d.k = r.z",
+                Some("r_ct_alias"),
+            )
+            .unwrap();
+        assert_eq!(
+            join_by_z.rows,
+            vec![vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
+            ]]
+        );
+        let join_by_tenant_alias = db
+            .query_as_role(
+                "SELECT d.k, r.z, r.tenant FROM dst_rls_alias d JOIN ct_rls_alias AS r(z, tenant) ON d.k = r.tenant",
+                Some("r_ct_alias"),
+            )
+            .unwrap();
+        assert_eq!(
+            join_by_tenant_alias.rows,
+            vec![vec![
+                JsonValue::String("x".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
             ]]
         );
 
@@ -146569,15 +146850,19 @@ mod tests {
             "expected InvalidArgument for alias-count mismatch, got {mismatch:?}"
         );
 
-        // Level-1 replicated apply preserves exact post-rename RLS semantics for both SELECT
-        // and DML subqueries.
+        // Level-1 and level-2 replicated apply preserve v1.13.2 post-rename RLS semantics for
+        // rolling-upgrade determinism.
+        let legacy_expected = vec![vec![
+            JsonValue::String("beta".into()),
+            JsonValue::String("acme".into()),
+        ]];
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
             let l1_sel = db
                 .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
                 .unwrap();
             assert_eq!(l1_sel.columns, vec!["z", "tenant"]);
-            assert_eq!(l1_sel.rows, direct.rows);
+            assert_eq!(l1_sel.rows, legacy_expected);
 
             db.query_as_role(
                 "DELETE FROM dst_rls_alias WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)",
@@ -146639,8 +146924,33 @@ mod tests {
             db.custom_tables().insert_rows("ct_fixed_rls", batch).unwrap();
             db.custom_tables().flush_table("ct_fixed_rls").unwrap();
 
+            // Fixed-schema table for level-3 pre-rename RLS budget check: 1,000 hidden `beta` rows
+            // whose `v` column is `acme` (would exceed 64 KiB if not filtered in-scan) and 2 visible `acme` rows.
+            db.query(
+                "CREATE TABLE ct_fixed_rls_l3 (tenant String, v String, payload String)                  ENGINE = MergeTree ORDER BY tenant SETTINGS allow_extra_columns = 0",
+            )
+            .unwrap();
+            let mut batch_l3 = Vec::with_capacity(1_002);
+            for i in 0..1_000i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("beta".into()));
+                row.insert("v".into(), JsonValue::String("acme".into()));
+                row.insert("payload".into(), JsonValue::String(format!("h-{i:04}:{pad}")));
+                batch_l3.push(row);
+            }
+            for i in 0..2i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("acme".into()));
+                row.insert("v".into(), JsonValue::String("other".into()));
+                row.insert("payload".into(), JsonValue::String(format!("ok-{i}")));
+                batch_l3.push(row);
+            }
+            db.custom_tables().insert_rows("ct_fixed_rls_l3", batch_l3).unwrap();
+            db.custom_tables().flush_table("ct_fixed_rls_l3").unwrap();
+
             let allowed: std::collections::HashSet<String> = [
                 "ct_fixed_rls".to_string(),
+                "ct_fixed_rls_l3".to_string(),
                 "dst_fixed_rls".to_string(),
             ]
             .into_iter()
@@ -146658,6 +146968,15 @@ mod tests {
             db.create_policy(RlsPolicy {
                 policy_name: "p_fixed_rls_tenant".into(),
                 table_name: "ct_fixed_rls".into(),
+                role_name: "r_fixed_rls".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "p_fixed_rls_l3_tenant".into(),
+                table_name: "ct_fixed_rls_l3".into(),
                 role_name: "r_fixed_rls".into(),
                 filter_column: "tenant".into(),
                 filter_value: "acme".into(),
@@ -146691,30 +147010,43 @@ mod tests {
             "expected ResourceExhausted for admin scan, got {admin_err:?}"
         );
 
-        // Direct query: fixed-schema aliased RLS runs `row_satisfies_rls_aliased` in-scan before
-        // memory reservation, returning the 2 visible rows without tripping the 64 KiB budget.
-        let direct = db
+        // Direct query (level 3): fixed-schema aliased RLS evaluates stored `tenant = 'acme'`
+        // in-scan before memory reservation, returning only the 2 visible `acme` rows without
+        // tripping the 64 KiB budget.
+        let direct_l3 = db
             .query_as_role(
-                "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                "SELECT * FROM ct_fixed_rls_l3 AS x(z, tenant, payload) ORDER BY payload",
                 Some("r_fixed_rls"),
             )
-            .expect("fixed-schema aliased RLS must filter hidden rows before charging budget");
-        assert_eq!(direct.columns, vec!["z", "tenant", "payload"]);
+            .expect("level-3 fixed-schema aliased RLS must filter hidden beta rows before charging budget");
+        assert_eq!(direct_l3.columns, vec!["z", "tenant", "payload"]);
         assert_eq!(
-            direct.rows,
+            direct_l3.rows,
             vec![
                 vec![
-                    JsonValue::String("beta".into()),
                     JsonValue::String("acme".into()),
+                    JsonValue::String("other".into()),
                     JsonValue::String("ok-0".into()),
                 ],
                 vec![
-                    JsonValue::String("beta".into()),
                     JsonValue::String("acme".into()),
+                    JsonValue::String("other".into()),
                     JsonValue::String("ok-1".into()),
                 ],
             ]
         );
+        let legacy_rows = vec![
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-0".into()),
+            ],
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-1".into()),
+            ],
+        ];
 
         // Alias-count mismatch on a fixed-schema table fails early with InvalidArgument rather
         // than charging hidden rows and failing with ResourceExhausted.
@@ -146736,8 +147068,8 @@ mod tests {
                     Some("r_fixed_rls"),
                 )
                 .unwrap();
-            assert_eq!(l1.columns, direct.columns);
-            assert_eq!(l1.rows, direct.rows);
+            assert_eq!(l1.columns, vec!["z", "tenant", "payload"]);
+            assert_eq!(l1.rows, legacy_rows);
 
             db.query_as_role(
                 "DELETE FROM dst_fixed_rls WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_fixed_rls AS x(z, tenant, payload)) AS s)",
@@ -146751,6 +147083,98 @@ mod tests {
                 .rows,
             vec![vec![JsonValue::String("other".into())]],
             "level-1 replicated DELETE using fixed-schema aliased RLS must delete 'acme'"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn standalone_migration_delete_in_subquery_with_column_aliases_honors_where() {
+        let dir = test_temp_dir("standalone_mig_col_alias_where");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE t_mig (p Int64, q Int64) ENGINE = MergeTree ORDER BY p")
+            .unwrap();
+        db.query("INSERT INTO t_mig VALUES (10, 100), (20, 200)")
+            .unwrap();
+        db.custom_tables().flush_table("t_mig").unwrap();
+        db.query("CREATE TABLE dst_mig (v Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO dst_mig VALUES (100), (200)")
+            .unwrap();
+
+        // Standalone migration runs inside ReplicatedApplyGuard::enter(0) (outside Multi-Raft).
+        // The one-column fast path must NOT ignore `WHERE a = 10` on `t_mig AS x(a, b)`.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query("DELETE FROM dst_mig WHERE v IN (SELECT b FROM t_mig AS x(a, b) WHERE a = 10)")
+                .unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT v FROM dst_mig ORDER BY v").unwrap().rows,
+            vec![vec![JsonValue::Int(200)]],
+            "standalone migration DELETE must filter by WHERE a = 10 and keep v = 200"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_with_aliased_subquery_preserves_from_table_column_pruning_and_exists_decorr() {
+        let dir = test_temp_dir("join_aliased_subq_pruning");
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query(
+                "CREATE TABLE events_big (k Int64, v Int64, payload String) ENGINE = MergeTree ORDER BY k SETTINGS allow_extra_columns = 0",
+            )
+            .unwrap();
+            let pad = "p".repeat(512);
+            let mut batch = Vec::with_capacity(600);
+            for i in 1..=600i64 {
+                let mut row = BTreeMap::new();
+                row.insert("k".into(), JsonValue::Int(i));
+                row.insert("v".into(), JsonValue::Int(i * 10));
+                row.insert("payload".into(), JsonValue::String(format!("row-{i:04}:{pad}")));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("events_big", batch).unwrap();
+            db.custom_tables().flush_table("events_big").unwrap();
+
+            db.query("CREATE TABLE other_ev (k Int64) ENGINE = MergeTree ORDER BY k")
+                .unwrap();
+            db.query("INSERT INTO other_ev VALUES (2), (4)").unwrap();
+        }
+
+        // Tight budget: reading the 512-byte `payload` column across all 600 rows (~340 KiB)
+        // exceeds 160 KiB, while pruning `events_big` to `(k, v)` fits comfortably!
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = 160 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let full_err = db
+            .query("SELECT * FROM events_big")
+            .expect_err("reading payload across all rows must exceed 160 KiB budget");
+        assert!(matches!(full_err, DbError::ResourceExhausted(_)));
+
+        let joined = db
+            .query(
+                "SELECT l.k, l.v, u.n FROM events_big l JOIN (SELECT 2 AS a, 'hit' AS b UNION ALL SELECT 4 AS a, 'hit4' AS b) u(k, n) ON l.k = u.k WHERE EXISTS (SELECT 1 FROM other_ev o WHERE o.k = l.k) ORDER BY l.k",
+            )
+            .expect("joining events_big against an aliased subquery must keep column pruning on events_big");
+        assert_eq!(
+            joined.rows,
+            vec![
+                vec![JsonValue::Int(2), JsonValue::Int(20), JsonValue::String("hit".into())],
+                vec![JsonValue::Int(4), JsonValue::Int(40), JsonValue::String("hit4".into())],
+            ]
         );
 
         drop(db);

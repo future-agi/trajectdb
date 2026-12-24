@@ -739,6 +739,12 @@ pub const LEVEL_EXPR_TO_SQL_LIKE_REGEX: u32 = 3;
 /// entries committed by a level-2 leader apply identically on every replica.
 pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 
+/// First level at which Multi-Raft apply binds custom-table `FROM`/`JOIN` column alias lists
+/// to effective schema positions, skips physical-column fast paths for aliased tables, and
+/// evaluates table RLS policies on stored columns before column-alias renaming. Below this
+/// level (levels 1 and 2), replicated apply keeps the v1.13.2 behavior.
+pub const LEVEL_CUSTOM_TABLE_FROM_COL_ALIASES: u32 = 3;
+
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
 
@@ -784,6 +790,7 @@ std::thread_local! {
     static WORKER_LEGACY_EXPR_TO_SQL_LIKE_REGEX: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_TUPLE_ELEMENT_OBJECT: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_LEFT_JOIN_LC_NULLABLE_COUNT: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_CUSTOM_TABLE_FROM_COL_ALIASES: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -876,6 +883,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_expr_to_sql_like_regex: bool,
     legacy_tuple_element_object: bool,
     legacy_left_join_lc_nullable_count: bool,
+    legacy_custom_table_from_col_aliases: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -906,6 +914,7 @@ impl ApplyContextSnapshot {
             || self.legacy_expr_to_sql_like_regex
             || self.legacy_tuple_element_object
             || self.legacy_left_join_lc_nullable_count
+            || self.legacy_custom_table_from_col_aliases
     }
 }
 
@@ -1151,6 +1160,15 @@ pub(crate) fn legacy_left_join_lc_nullable_count_active() -> bool {
         || WORKER_LEGACY_LEFT_JOIN_LC_NULLABLE_COUNT.with(Cell::get)
 }
 
+/// Returns `true` when custom-table `FROM`/`JOIN` column alias lists must keep v1.13.2
+/// (level 1/2) behavior on this thread or on a scoped worker executing on its behalf.
+/// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
+#[inline]
+pub(crate) fn legacy_custom_table_from_col_aliases_active() -> bool {
+    !apply_semantics_at_least(LEVEL_CUSTOM_TABLE_FROM_COL_ALIASES)
+        || WORKER_LEGACY_CUSTOM_TABLE_FROM_COL_ALIASES.with(Cell::get)
+}
+
 /// Run `f` with this thread's [`legacy_relational_type_coercion_active`] worker flag set to
 /// `legacy`, restoring the previous value afterwards (also on unwind).
 pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
@@ -1197,6 +1215,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_expr_to_sql_like_regex: legacy_expr_to_sql_like_regex_active(),
         legacy_tuple_element_object: legacy_tuple_element_object_active(),
         legacy_left_join_lc_nullable_count: legacy_left_join_lc_nullable_count_active(),
+        legacy_custom_table_from_col_aliases: legacy_custom_table_from_col_aliases_active(),
     }
 }
 
@@ -1229,6 +1248,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_expr_to_sql_like_regex: bool,
         prev_tuple_elem_obj: bool,
         prev_left_join_lc_nullable: bool,
+        prev_ct_from_col_aliases: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1262,6 +1282,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_EXPR_TO_SQL_LIKE_REGEX.with(|c| c.set(self.prev_expr_to_sql_like_regex));
             WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(|c| c.set(self.prev_tuple_elem_obj));
             WORKER_LEGACY_LEFT_JOIN_LC_NULLABLE_COUNT.with(|c| c.set(self.prev_left_join_lc_nullable));
+            WORKER_LEGACY_CUSTOM_TABLE_FROM_COL_ALIASES
+                .with(|c| c.set(self.prev_ct_from_col_aliases));
         }
     }
     let _restore = Restore {
@@ -1312,6 +1334,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_tuple_element_object)),
         prev_left_join_lc_nullable: WORKER_LEGACY_LEFT_JOIN_LC_NULLABLE_COUNT
             .with(|c| c.replace(ctx.legacy_left_join_lc_nullable_count)),
+        prev_ct_from_col_aliases: WORKER_LEGACY_CUSTOM_TABLE_FROM_COL_ALIASES
+            .with(|c| c.replace(ctx.legacy_custom_table_from_col_aliases)),
     };
     f()
 }
@@ -2548,8 +2572,10 @@ mod tests {
 
         assert_eq!(LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT, 3);
         assert_eq!(LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT, 3);
+        assert_eq!(LEVEL_CUSTOM_TABLE_FROM_COL_ALIASES, 3);
         assert!(!legacy_tuple_element_object_active());
         assert!(!legacy_left_join_lc_nullable_count_active());
+        assert!(!legacy_custom_table_from_col_aliases_active());
 
         let pool = crate::query::morsel::ScopedWorkerPool::new(2);
         let caller_tid = std::thread::current().id();
@@ -2565,12 +2591,17 @@ mod tests {
                 barrier.wait();
                 assert!(legacy_tuple_element_object_active());
                 assert!(legacy_left_join_lc_nullable_count_active());
+                assert!(legacy_custom_table_from_col_aliases_active());
                 if std::thread::current().id() != caller_tid {
                     helper_checked_l2.store(true, Ordering::SeqCst);
                 }
             });
             let worker_saw_l2 = std::thread::spawn(move || {
-                with_worker_apply_context(worker_ctx, || legacy_tuple_element_object_active() && legacy_left_join_lc_nullable_count_active())
+                with_worker_apply_context(worker_ctx, || {
+                    legacy_tuple_element_object_active()
+                        && legacy_left_join_lc_nullable_count_active()
+                        && legacy_custom_table_from_col_aliases_active()
+                })
             })
             .join()
             .unwrap();
@@ -2595,12 +2626,17 @@ mod tests {
                 barrier.wait();
                 assert!(!legacy_tuple_element_object_active());
                 assert!(!legacy_left_join_lc_nullable_count_active());
+                assert!(!legacy_custom_table_from_col_aliases_active());
                 if std::thread::current().id() != caller_tid {
                     helper_checked_l3.store(true, Ordering::SeqCst);
                 }
             });
             let worker_saw_l3 = std::thread::spawn(move || {
-                with_worker_apply_context(worker_ctx, || legacy_tuple_element_object_active() || legacy_left_join_lc_nullable_count_active())
+                with_worker_apply_context(worker_ctx, || {
+                    legacy_tuple_element_object_active()
+                        || legacy_left_join_lc_nullable_count_active()
+                        || legacy_custom_table_from_col_aliases_active()
+                })
             })
             .join()
             .unwrap();
@@ -2621,10 +2657,12 @@ mod tests {
         {
             let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
             assert!(!legacy_left_join_lc_nullable_count_active());
+            assert!(!legacy_custom_table_from_col_aliases_active());
             let barrier = Barrier::new(2);
             pool.run_scoped_limited(2, 2, |_| {
                 barrier.wait();
                 assert!(!legacy_left_join_lc_nullable_count_active());
+                assert!(!legacy_custom_table_from_col_aliases_active());
                 if std::thread::current().id() != caller_tid {
                     helper_checked_mig.store(true, Ordering::SeqCst);
                 }
