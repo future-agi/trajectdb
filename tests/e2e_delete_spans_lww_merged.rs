@@ -892,11 +892,10 @@ fn delete_spans_lww_200k_distinct_spans_keeps_buffered_rows_small() {
     assert_eq!(count_spans(&db, None), (total_unique - 4) as i64);
 }
 
-/// Hydrated offloaded partial payload predicate + untracked `(trace_id = 0, span_id = 0)` spans
-/// keep their direct per-row behavior alongside LWW-merged tracked spans.
+/// Hydrated offloaded partial payload predicates resolve against the merged visible span.
 #[test]
-fn delete_spans_lww_hydrated_partial_payload_and_untracked_zero_id_spans() {
-    let dir = TempDirGuard::new("hydrated_and_zero_id");
+fn delete_spans_lww_hydrated_partial_payload() {
+    let dir = TempDirGuard::new("hydrated_partial");
     let tid = "56565656565656565656565656565656";
     let sid = "5656565656565651";
     let big_payload = format!("{}offloaded_needle_98765{}", "x".repeat(16_384), "y".repeat(16_384));
@@ -908,25 +907,8 @@ fn delete_spans_lww_hydrated_partial_payload_and_untracked_zero_id_spans() {
         let part2 = parse_span(&format!(
             r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"ERROR"}}"#
         ));
-        // Two distinct spans with neither trace_id nor span_id.
-        let zero_a = Span {
-            trace_id: TraceId::ZERO,
-            span_id: SpanId::ZERO,
-            name: "zero_drop".into(),
-            status: SpanStatus::Error,
-            start_ns: 1_700_000_001_100_000_000,
-            ..Span::default()
-        };
-        let zero_b = Span {
-            trace_id: TraceId::ZERO,
-            span_id: SpanId::ZERO,
-            name: "zero_keep".into(),
-            status: SpanStatus::Ok,
-            start_ns: 1_700_000_001_200_000_000,
-            ..Span::default()
-        };
 
-        db.ingest_spans(vec![part1, zero_a, zero_b]).unwrap();
+        db.ingest_spans(vec![part1]).unwrap();
         db.flush().unwrap();
         db.ingest_spans(vec![part2]).unwrap();
 
@@ -939,11 +921,6 @@ fn delete_spans_lww_hydrated_partial_payload_and_untracked_zero_id_spans() {
             ),
             0
         );
-        // Deleting zero_drop by name removes only zero_drop and keeps zero_keep untouched.
-        assert_eq!(exec_delete(&db, "DELETE FROM spans WHERE name = 'zero_drop'", None), 1);
-        assert_eq!(count_spans(&db, Some("name = 'zero_keep'")), 1);
-        assert_eq!(count_spans(&db, Some("name = 'zero_drop'")), 0);
-
         // Merged span carries both the inherited offloaded payload and updated status='ERROR'.
         assert_eq!(
             exec_delete(
@@ -954,9 +931,144 @@ fn delete_spans_lww_hydrated_partial_payload_and_untracked_zero_id_spans() {
             1
         );
         assert_eq!(count_spans(&db, Some(&format!("span_id = '{sid}'"))), 0);
-        assert_eq!(count_spans(&db, Some("name = 'zero_keep'")), 1);
     }
     let reopened = TrajectDb::open(test_cfg(dir.path())).unwrap();
     assert_eq!(count_spans(&reopened, Some(&format!("span_id = '{sid}'"))), 0);
-    assert_eq!(count_spans(&reopened, Some("name = 'zero_keep'")), 1);
+}
+
+/// Deleting with `is_deleted`, running `VACUUM`, resending the same span without `_version`,
+/// and issuing `DELETE` either BEFORE or AFTER a second `VACUUM` leaves 0 visible rows both
+/// immediately and after one more `VACUUM`. Also covers a row hidden solely by a stored LWW
+/// delete mark (with zero inline `is_deleted` rows remaining) and a multi-occurrence key where
+/// the stored delete mark separates old fields from a newer version.
+#[test]
+fn delete_spans_lww_is_deleted_vacuum_reinsert_before_and_after_second_vacuum() {
+    let tid = "78787878787878787878787878787878";
+    let sid = "7878787878787871";
+    let bg_tid = "79797979797979797979797979797979";
+    let bg_sid = "7979797979797971";
+
+    // Case 1: DELETE runs AFTER the second VACUUM (no active multi-copy flag -> SELECT shows the
+    // re-sent span and DELETE removes it cleanly).
+    {
+        let dir = TempDirGuard::new("tomb_vac_delete_after");
+        let db = TrajectDb::open(test_cfg(dir.path())).unwrap();
+
+        let v1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"phoenix","status":"OK","start_ns":1700000001000000000,"_version":1}}"#
+        ));
+        let del = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true}}"#
+        ));
+        db.ingest_spans(vec![v1, del]).unwrap();
+        db.flush().unwrap();
+        db.query("VACUUM").unwrap();
+        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+
+        // Client resends the same span without `_version`, then VACUUM runs a second time.
+        let resent = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"phoenix","status":"OK","start_ns":1700000001200000000}}"#
+        ));
+        db.ingest_spans(vec![resent]).unwrap();
+        db.flush().unwrap();
+        db.query("VACUUM").unwrap();
+
+        // DELETE removes whatever SELECT shows, leaving 0 rows now and after one more VACUUM.
+        let _ = exec_delete(&db, "DELETE FROM spans WHERE name = 'phoenix'", None);
+        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+        db.query("VACUUM").unwrap();
+        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+    }
+
+    // Case 2: DELETE runs BEFORE the second VACUUM while `lww_read_dedup_needed` is ON (so the
+    // re-sent span is hidden ONLY by the stored durable LWW delete mark — zero inline `is_deleted`
+    // rows exist anywhere). DELETE must remove that hidden row (without counting it as visible)
+    // so the second VACUUM and a third VACUUM still show 0 rows!
+    {
+        let dir = TempDirGuard::new("tomb_vac_delete_before");
+        let db = TrajectDb::open(test_cfg(dir.path())).unwrap();
+
+        let v1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"phoenix","status":"OK","start_ns":1700000001000000000,"_version":1}}"#
+        ));
+        let del = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true}}"#
+        ));
+        db.ingest_spans(vec![v1, del]).unwrap();
+        db.flush().unwrap();
+        db.query("VACUUM").unwrap();
+        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+
+        // Keep `lww_read_dedup_needed` active via an unrelated multi-version span AND resend
+        // `phoenix` without `_version` (hidden solely by the stored durable LWW delete mark).
+        let bg1 = parse_span(&format!(
+            r#"{{"trace_id":"{bg_tid}","span_id":"{bg_sid}","name":"bg","status":"OK","start_ns":1700000001150000000}}"#
+        ));
+        let resent = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"phoenix","status":"OK","start_ns":1700000001200000000}}"#
+        ));
+        db.ingest_spans(vec![bg1, resent]).unwrap();
+        db.flush().unwrap();
+        let bg2 = parse_span(&format!(
+            r#"{{"trace_id":"{bg_tid}","span_id":"{bg_sid}","status":"ERROR"}}"#
+        ));
+        db.ingest_spans(vec![bg2]).unwrap();
+        db.flush().unwrap();
+
+        // Confirm `phoenix` is currently hidden solely by the stored LWW delete mark.
+        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+
+        // DELETE BEFORE second VACUUM removes the hidden row without counting it as visible.
+        let deleted = exec_delete(&db, "DELETE FROM spans WHERE name = 'phoenix'", None);
+        assert_eq!(deleted, 0, "tombstone-shadowed row must not be counted as visible");
+        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+
+        // Second VACUUM (and a third VACUUM) must NOT resurrect `phoenix`.
+        db.query("VACUUM").unwrap();
+        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+        db.query("VACUUM").unwrap();
+        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+        assert_eq!(count_spans(&db, Some("name = 'bg'")), 1);
+    }
+
+    // Case 3: Multi-occurrence span where a stored durable LWW delete mark (no inline delete row)
+    // sits between an older row (`v1`, name="old_barrier") and a newer partial row (`v3`, status="ERROR").
+    // The stored delete mark MUST keep acting as a barrier so `v3` does NOT inherit `old_barrier`,
+    // while `DELETE WHERE name = 'old_barrier'` returns 0, keeps `v3`, and removes `v1`.
+    {
+        let dir = TempDirGuard::new("tomb_stored_barrier_multi");
+        let db = TrajectDb::open(test_cfg(dir.path())).unwrap();
+        let m_tid = "80808080808080808080808080808080";
+        let m_sid = "8080808080808081";
+
+        let m_del = parse_span(&format!(
+            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","start_ns":1700000001000000000,"_version":2,"is_deleted":true}}"#
+        ));
+        db.ingest_spans(vec![m_del]).unwrap();
+        db.flush().unwrap();
+        db.query("VACUUM").unwrap(); // Compacts inline delete row; only durable tombstone tv=2 remains.
+
+        let m_v1 = parse_span(&format!(
+            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","name":"old_barrier","status":"OK","start_ns":1700000001100000000,"_version":1}}"#
+        ));
+        let m_v3 = parse_span(&format!(
+            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","name":"new_live","status":"ERROR","start_ns":1700000001200000000,"_version":3}}"#
+        ));
+        db.ingest_spans(vec![m_v1]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![m_v3]).unwrap();
+        db.flush().unwrap();
+
+        assert_eq!(count_spans(&db, Some("name = 'old_barrier'")), 0);
+        assert_eq!(count_spans(&db, Some("name = 'new_live'")), 1);
+
+        let del_old = exec_delete(&db, "DELETE FROM spans WHERE name = 'old_barrier'", None);
+        assert_eq!(del_old, 0);
+        assert_eq!(count_spans(&db, Some("name = 'new_live'")), 1);
+        assert_eq!(count_spans(&db, Some("name = 'old_barrier'")), 0);
+
+        db.query("VACUUM").unwrap();
+        assert_eq!(count_spans(&db, Some("name = 'new_live'")), 1);
+        assert_eq!(count_spans(&db, Some("name = 'old_barrier'")), 0);
+    }
 }

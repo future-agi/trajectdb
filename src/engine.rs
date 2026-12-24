@@ -24020,9 +24020,7 @@ impl TrajectDb {
             };
         let by_visible = !is_plain_form
             && !crate::cluster::apply_level::in_scoped_apply_level()
-            && (db.lww_read_dedup_needed.load(Ordering::Acquire)
-                || db.memtable_has_lww_attrs()
-                || db.has_active_lww_tombstones());
+            && (db.lww_read_dedup_needed.load(Ordering::Acquire) || db.memtable_has_lww_attrs());
 
         let visible_selection = if by_visible {
             // Resolve visible merged spans BEFORE flushing the memtable so equal-version tie
@@ -24162,7 +24160,7 @@ impl TrajectDb {
             (n, n)
         } else if visible_selection
             .as_ref()
-            .is_some_and(|sel| sel.keys.is_empty() && !sel.has_untracked_segment_rows)
+            .is_some_and(|sel| sel.has_no_segment_work())
         {
             (0, 0)
         } else {
@@ -24253,50 +24251,120 @@ impl TrajectDb {
                                 cold_removed += 1;
                                 return Ok(());
                             }
-                            let mut sp = Span::decode_bin(row)?;
-                            let is_tracked = !sp.trace_id.is_zero() || !sp.span_id.is_zero();
-                            if let Some(ref sel) = visible_selection
-                                && is_tracked
-                            {
-                                if !sel.keys.contains(&sp.lww_key()) {
-                                    if cold {
-                                        kept.push(sp);
-                                    }
-                                    return Ok(());
-                                }
-                            } else {
-                                if !rls_policies.is_empty()
-                                    && !span_matches_rls_policies(&sp, rls_policies)
-                                {
-                                    if cold {
-                                        kept.push(sp);
-                                    }
-                                    return Ok(());
-                                }
-                                if let Some(wc) = where_clause {
-                                    let hydrated = if need_hydrate_for_where {
-                                        hydrate_span_with_handle(&mut sp, &mh)
-                                            .map_err(map_del_hydration_err)?
-                                    } else {
-                                        0
-                                    };
-                                    if !crate::query::executor::eval_where_on_span_with_ctx_checked(
-                                        wc, &sp, eval_ctx,
-                                    )? {
+                            if let Some(ref sel) = visible_selection {
+                                let id = span_row_id(row)?;
+                                if *id != [0u8; 24] {
+                                    if sel.unique_ids.contains(id) {
+                                        plan.add_row(*id, row);
+                                        if wan_feed_on {
+                                            let sp = Span::decode_bin(row)?;
+                                            if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                                &sp,
+                                                wan_oidc_col.as_deref(),
+                                            ) {
+                                                wan_targets.push(t);
+                                            }
+                                        }
                                         if cold {
-                                            // Never rewrite hydrated attributes over stored refs.
-                                            kept.push(if hydrated == 0 {
-                                                sp
-                                            } else {
-                                                Span::decode_bin(row)?
-                                            });
+                                            cold_removed += 1;
+                                        } else {
+                                            rows.push(idx as u32);
                                         }
                                         return Ok(());
                                     }
+                                    if !sel.multi_id_filter.contains(id) {
+                                        if cold {
+                                            kept.push(Span::decode_bin(row)?);
+                                        }
+                                        return Ok(());
+                                    }
+                                    let mut sp = Span::decode_bin(row)?;
+                                    let key = sp.lww_key();
+                                    let matched_multi = if sel.multi_keys.contains(&key) {
+                                        true
+                                    } else if let Some(&tv) = sel.hidden_multi_keys.get(&key)
+                                        && !span_is_deleted(&sp)
+                                        && span_lww_version(&sp) <= tv
+                                    {
+                                        let rls_ok = rls_policies.is_empty()
+                                            || span_matches_rls_policies(&sp, rls_policies);
+                                        if !rls_ok {
+                                            false
+                                        } else if let Some(wc) = where_clause {
+                                            let hydrated = if need_hydrate_for_where {
+                                                hydrate_span_with_handle(&mut sp, &mh)
+                                                    .map_err(map_del_hydration_err)?
+                                            } else {
+                                                0
+                                            };
+                                            let ok = crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                                wc, &sp, eval_ctx,
+                                            )?;
+                                            if !ok && cold && hydrated > 0 {
+                                                sp = Span::decode_bin(row)?;
+                                            }
+                                            ok
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if !matched_multi {
+                                        if cold {
+                                            kept.push(sp);
+                                        }
+                                        return Ok(());
+                                    }
+                                    plan.add_row(*id, row);
+                                    if wan_feed_on
+                                        && let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
+                                            &sp,
+                                            wan_oidc_col.as_deref(),
+                                        )
+                                    {
+                                        wan_targets.push(t);
+                                    }
+                                    if cold {
+                                        cold_removed += 1;
+                                    } else {
+                                        rows.push(idx as u32);
+                                    }
+                                    return Ok(());
                                 }
-                                if visible_selection.is_some() {
-                                    untracked_deleted += 1;
+                            }
+                            let mut sp = Span::decode_bin(row)?;
+                            if !rls_policies.is_empty()
+                                && !span_matches_rls_policies(&sp, rls_policies)
+                            {
+                                if cold {
+                                    kept.push(sp);
                                 }
+                                return Ok(());
+                            }
+                            if let Some(wc) = where_clause {
+                                let hydrated = if need_hydrate_for_where {
+                                    hydrate_span_with_handle(&mut sp, &mh)
+                                        .map_err(map_del_hydration_err)?
+                                } else {
+                                    0
+                                };
+                                if !crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                    wc, &sp, eval_ctx,
+                                )? {
+                                    if cold {
+                                        // Never rewrite hydrated attributes over stored refs.
+                                        kept.push(if hydrated == 0 {
+                                            sp
+                                        } else {
+                                            Span::decode_bin(row)?
+                                        });
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                            if visible_selection.is_some() {
+                                untracked_deleted += 1;
                             }
                             plan.add_row(pack_ivf_id(sp.trace_id, sp.span_id), row);
                             if wan_feed_on
@@ -24371,7 +24439,7 @@ impl TrajectDb {
                 return Err(e);
             }
             let visible_deleted = match visible_selection {
-                Some(ref sel) => sel.keys.len() + untracked_deleted,
+                Some(ref sel) => sel.visible_count + untracked_deleted,
                 None => total_deleted,
             };
             (total_deleted, visible_deleted)
