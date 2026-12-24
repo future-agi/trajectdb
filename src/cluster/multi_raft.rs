@@ -7459,7 +7459,8 @@ fn classify_local_http_write_response(
             let is_deterministic_403 = resp.status == 403
                 && !low.contains("unknown role")
                 && !low.contains("unknown caller_role")
-                && (!principal_can_write
+                && (err_class.as_deref() == Some("deterministic_client")
+                    || !principal_can_write
                     || (!principal_is_superuser && low.contains("superuser privilege required"))
                     || (!principal_is_admin
                         && (low.contains("admin/superuser privilege required")
@@ -11447,7 +11448,8 @@ impl ShardRaftGroup {
     ///
     /// Replay guards:
     /// - Earlier entries that succeed before a mid-batch error are persisted before returning `Err`.
-    /// - Custom table mutations (INSERT, TRUNCATE, UPDATE, DELETE, CLEAR COLUMN), built-in
+    /// - Custom table mutations (INSERT, TRUNCATE, UPDATE, DELETE, CLEAR COLUMN), relational user
+    ///   table mutations (CREATE, ALTER, INSERT, UPDATE, DELETE, TRUNCATE, DROP), built-in
     ///   `CLEAR COLUMN`, and custom-table-sourced MV feeds record the highest applied
     ///   `(shard_id, raft_index, step_ordinal)` per table / MV and skip any write at or below it.
     ///   Step ordinals are assigned deterministically by top-level statement position (and action
@@ -13202,6 +13204,36 @@ impl ShardRaftGroup {
             });
         }
 
+        // Pre-check media track chunk appends and robotics ingest endpoints on the leader BEFORE
+        // appending to the Raft log so unknown tracks, missing MCAP master channels, unauthorized
+        // tenants, or geo-blocked robotics writes are refused without entering consensus.
+        if method == "POST"
+            && segs.len() == 6
+            && segs[0] == "api"
+            && segs[1] == "v1"
+            && segs[2] == "media"
+            && segs[3] == "tracks"
+            && segs[5] == "chunks"
+        {
+            let track_id = crate::server::routes::url_decode_path_segment(segs[4]);
+            crate::server::routes::precheck_media_track_chunk_append(
+                &self.db,
+                &track_id,
+                principal,
+            )?;
+        }
+        if method == "POST" && path == "/api/v1/robotics/mcap" {
+            crate::server::routes::precheck_robotics_mcap_request(&self.db, req, principal)?;
+        }
+        if method == "POST"
+            && matches!(
+                path,
+                "/api/v1/robotics/video/ingest" | "/api/v1/robotics/spatial/ingest"
+            )
+        {
+            crate::server::routes::precheck_robotics_json_tenant_and_geo(&self.db, req, principal)?;
+        }
+
         // SQL endpoints (`/api/v1/query` and ClickHouse `POST /`): pre-authorize SQL privileges,
         // database/object existence, and cross-owner DDL access BEFORE proposing to Raft so
         // missing databases/tables/columns or cross-owner DDL are rejected on the leader instead
@@ -13629,10 +13661,8 @@ impl ShardRaftGroup {
                         .filter(|s| !s.is_empty());
                     let mut best: Option<String> = None;
                     let mut best_priority = usize::MAX;
-                    for p in guard.all_policies_effective()? {
-                        if p.role_name.eq_ignore_ascii_case(rn)
-                            && (p.table_name == "spans" || p.table_name == "*")
-                        {
+                    for p in guard.policies_for_role_effective(rn)? {
+                        if p.table_name == "spans" || p.table_name == "*" {
                             let col_low = p.filter_column.trim().to_ascii_lowercase();
                             let prio = match col_low.as_str() {
                                 "tenant_id" => 0,
@@ -59121,7 +59151,7 @@ mod tests {
         assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader_init, adopt_idx);
-        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader_init.status().unwrap().active_features.is_empty());
         drop(leader_init);
 
@@ -59151,7 +59181,7 @@ mod tests {
         commit_through(&leader, noop_idx2);
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader.status().unwrap().active_features.is_empty());
 
         // 3. Write +inf, -inf, and NaN via both level-2 `ExecuteDdl` and level-2 SQL
@@ -59194,7 +59224,7 @@ mod tests {
         assert!(ins_http_idx > ins_ddl_idx && ins_ddl_idx > ddl_idx);
         commit_through(&leader, ins_http_idx);
 
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(
             leader.status().unwrap().active_features.is_empty(),
             "non_finite_float_v1 must remain inactive under preserve_downgrade"
@@ -59265,8 +59295,8 @@ mod tests {
             let chunk_json = stream_chunk_json(&bytes);
             assert_eq!(
                 chunk_json.get(APPLY_LEVEL_LOG_KEY).and_then(JsonValue::as_u64),
-                Some(u64::from(LEVEL_NON_NULLABLE_FLOAT_CHECKS)),
-                "stream chunk {seq} must carry apply_level=2"
+                Some(u64::from(APPLY_LEVEL_MAX)),
+                "stream chunk {seq} must carry apply_level={APPLY_LEVEL_MAX}"
             );
             assert!(
                 chunk_json
@@ -59291,7 +59321,7 @@ mod tests {
                 "stream chunk {seq} install must succeed"
             );
         }
-        assert_eq!(follower_stream.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(follower_stream.apply_level(), APPLY_LEVEL_MAX);
         assert!(follower_stream.status().unwrap().active_features.is_empty());
         assert_custom_rows("follower_stream", &follower_stream_db);
 
@@ -59922,7 +59952,7 @@ mod tests {
         assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader_init, adopt_idx);
-        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         drop(leader_init);
 
         // 2. Reopen leader at level 2 with preserve_downgrade=true so `non_finite_float_v1`
@@ -59951,7 +59981,7 @@ mod tests {
         commit_through(&leader, noop_idx2);
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader.status().unwrap().active_features.is_empty());
 
         // 3. Create a span MV with `WHERE latency_ms > 1e400` (+inf) and a custom-table MV with
@@ -60535,9 +60565,7 @@ mod tests {
     #[test]
     fn multiraft_level1_to_level2_non_finite_mv_upgrade_without_restart_matches_restarted_replica()
     {
-        use crate::cluster::apply_level::{
-            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-        };
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
         use crate::storage::materialized_views::MvFilter;
 
         let dir = temp_dir("mr_lvl1_to_lvl2_mv_snap_parity");
@@ -60654,7 +60682,7 @@ mod tests {
         assert!(leader.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader, adopt_idx);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
 
         // Also create a brand-new level-2 MV (`mv_l2_def`, including a `*If` condition) and a
         // brand-new level-2 overflow group (`'h'`) to prove post-adoption level-2 non-finite
@@ -60842,7 +60870,7 @@ mod tests {
             .unwrap();
         assert!(ae_l2.success);
         follower_a_reopened.apply_committed().unwrap();
-        assert_eq!(follower_a_reopened.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(follower_a_reopened.apply_level(), APPLY_LEVEL_MAX);
 
         // 4a. Finite level-2 write into level-1-overflowed group `'g'`: 0.0 + 42.5 = 42.5 on ALL 3!
         let (g_fin_idx, _, _) = leader
@@ -63341,7 +63369,10 @@ mod tests {
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
-        assert_eq!(group.apply_level(), 2);
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::APPLY_LEVEL_MAX
+        );
 
         group.db.query("CREATE ROLE owner_role").unwrap();
         group.db.query("GRANT ALL ON * TO owner_role").unwrap();

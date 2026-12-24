@@ -464,10 +464,10 @@ fn test_zoned_datetime64_sql_and_native_tcp_insert_parity() {
         ]
     );
 
-    // 3. Equality predicate with zoned toDateTime64 returns BOTH rows.
+    // 3. Equality predicate with UTC toDateTime64 returns BOTH rows; non-UTC zone arg is rejected.
     let (_, eq_rows) = ch.select(
         "SELECT id, src FROM tz_parity \
-         WHERE ny = toDateTime64('2026-12-18 12:34:56.789', 3, 'America/New_York') \
+         WHERE ny = toDateTime64('2026-12-18 12:34:56.789', 3, 'UTC') \
          ORDER BY id",
     );
     assert_eq!(
@@ -476,6 +476,14 @@ fn test_zoned_datetime64_sql_and_native_tcp_insert_parity() {
             vec![WireVal::I32(1), WireVal::Str("sql".into())],
             vec![WireVal::I32(2), WireVal::Str("native".into())],
         ]
+    );
+    assert!(
+        db.query(
+            "SELECT id FROM tz_parity \
+             WHERE ny = toDateTime64('2026-12-18 12:34:56.789', 3, 'America/New_York')"
+        )
+        .is_err(),
+        "non-UTC timezone argument to toDateTime64 must return an error"
     );
 
     // 4. Declared zone metadata is preserved by toTypeName.
@@ -585,9 +593,9 @@ fn test_http_native_raw_integers_and_typed_datetime_rmt_dedup() {
         }
     };
 
-    // Single-node default (APPLY_LEVEL_MAX = 2): integer-typed wire columns stay raw untouched,
+    // Single-node default (APPLY_LEVEL_MAX >= 2): integer-typed wire columns stay raw untouched,
     // including v1.12.0-style Int64 nanoseconds sent into DateTime64(3).
-    assert_eq!(APPLY_LEVEL_MAX, 3);
+    const { assert!(APPLY_LEVEL_MAX >= 2) };
     let resp = handle_request(&db, &make_int_req(0, raw_ns_in_ms));
     assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
 

@@ -4,7 +4,7 @@
 //! Keeps immutable columnar `.tseg` trace segments untouched while supporting high-throughput
 //! upserts, LWW versioning, tombstones, sorted `.tsst` SSTables, Bloom filters, and leveled compaction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -2098,6 +2098,98 @@ struct CachedUserTable {
     dirty: bool,
 }
 
+static POLICY_DECODE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Total calls to `RlsPolicy::decode_bin` performed by `EvalLsmStore` policy scans.
+#[cfg(test)]
+pub(crate) fn eval_lsm_policy_decode_count() -> u64 {
+    POLICY_DECODE_COUNT.load(Ordering::Relaxed)
+}
+
+#[derive(Default)]
+struct PolicyRoleIndex {
+    /// Lowercase policy name -> `(version_ns, Option<RlsPolicy>)`.
+    /// Tombstones are retained as `None` with their `version_ns` so an older out-of-order
+    /// write arriving after a newer delete never resurrects a deleted policy in memory.
+    by_name: HashMap<String, (u64, Option<RlsPolicy>)>,
+    /// Lowercase role name -> lowercase policy names owned by that role.
+    by_role: HashMap<String, Vec<String>>,
+    /// Number of live (non-tombstone) policies currently indexed.
+    live_count: usize,
+}
+
+impl PolicyRoleIndex {
+    fn upsert(&mut self, key_low: String, version_ns: u64, policy: RlsPolicy) {
+        if let Some((old_ver, old_pol_opt)) = self.by_name.get(&key_low) {
+            if version_ns < *old_ver {
+                return;
+            }
+            let new_role = policy.role_name.to_ascii_lowercase();
+            match old_pol_opt {
+                Some(old_pol) => {
+                    let old_role = old_pol.role_name.to_ascii_lowercase();
+                    if old_role != new_role {
+                        if let Some(list) = self.by_role.get_mut(&old_role) {
+                            list.retain(|k| k != &key_low);
+                            if list.is_empty() {
+                                self.by_role.remove(&old_role);
+                            }
+                        }
+                        self.by_role.entry(new_role).or_default().push(key_low.clone());
+                    }
+                }
+                None => {
+                    self.by_role.entry(new_role).or_default().push(key_low.clone());
+                    self.live_count += 1;
+                }
+            }
+            self.by_name.insert(key_low, (version_ns, Some(policy)));
+        } else {
+            let role_low = policy.role_name.to_ascii_lowercase();
+            self.by_role
+                .entry(role_low)
+                .or_default()
+                .push(key_low.clone());
+            self.by_name.insert(key_low, (version_ns, Some(policy)));
+            self.live_count += 1;
+        }
+    }
+
+    fn remove(&mut self, key_low: &str, version_ns: u64) {
+        if let Some((old_ver, old_pol_opt)) = self.by_name.get(key_low) {
+            if version_ns < *old_ver {
+                return;
+            }
+            if let Some(old_pol) = old_pol_opt {
+                let role_low = old_pol.role_name.to_ascii_lowercase();
+                if let Some(list) = self.by_role.get_mut(&role_low) {
+                    list.retain(|k| k != key_low);
+                    if list.is_empty() {
+                        self.by_role.remove(&role_low);
+                    }
+                }
+                self.live_count = self.live_count.saturating_sub(1);
+            }
+            self.by_name.insert(key_low.to_string(), (version_ns, None));
+        } else {
+            self.by_name.insert(key_low.to_string(), (version_ns, None));
+        }
+    }
+
+    fn policies_for_role(&self, role_low: &str) -> Vec<RlsPolicy> {
+        let Some(names) = self.by_role.get(role_low) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some((_, Some(pol))) = self.by_name.get(name) {
+                out.push(pol.clone());
+            }
+        }
+        out
+    }
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
@@ -2134,6 +2226,11 @@ pub struct EvalLsmStore {
     pending_remote_deletes: Vec<String>,
     /// Lazily-populated bounded hot score index shared across concurrent readers via `Arc`.
     hot_score_cache: RwLock<Option<Arc<ScoreHotIndex>>>,
+    /// Lazily-populated per-role RLS policy index for O(1) policy lookup per tenant query.
+    policy_index: RwLock<Option<PolicyRoleIndex>>,
+    /// Lazily-populated O(1) secondary index mapping `session_id -> { "{trace_hex}:{session_id}" }`
+    /// so voice session authorization avoids full-namespace scans and record decoding.
+    voice_session_index: RwLock<Option<HashMap<String, BTreeSet<String>>>>,
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
@@ -2265,6 +2362,8 @@ impl EvalLsmStore {
             held_remote_deletes,
             pending_remote_deletes,
             hot_score_cache: RwLock::new(None),
+            policy_index: RwLock::new(None),
+            voice_session_index: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
             shard_ownership: ShardKeyOwnership {
@@ -2378,10 +2477,50 @@ impl EvalLsmStore {
     }
 
     #[inline]
-    fn invalidate_inventory_cache(&mut self) {
+    fn invalidate_policy_index(&mut self) {
+        if let Ok(slot) = self.policy_index.get_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_inventory_cache(&mut self) {
+        self.invalidate_policy_index();
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
             *slot = None;
+        }
+        if let Ok(slot) = self.voice_session_index.get_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    fn voice_session_id_from_raw_key(raw_key: &str) -> Option<&str> {
+        raw_key
+            .split_once(':')
+            .map(|(_, sid)| sid)
+            .filter(|sid| !sid.is_empty())
+    }
+
+    #[inline]
+    fn update_voice_session_index_on_write(&mut self, raw_key: &str, deleted: bool) {
+        let Some(sid) = Self::voice_session_id_from_raw_key(raw_key) else {
+            return;
+        };
+        if let Ok(Some(map)) = self.voice_session_index.get_mut().map(Option::as_mut) {
+            if deleted {
+                if let Some(keys) = map.get_mut(sid) {
+                    keys.remove(raw_key);
+                    if keys.is_empty() {
+                        map.remove(sid);
+                    }
+                }
+            } else {
+                map.entry(sid.to_string())
+                    .or_default()
+                    .insert(raw_key.to_string());
+            }
         }
     }
 
@@ -2943,6 +3082,22 @@ impl EvalLsmStore {
         if should_insert {
             if ns == LsmNamespace::Score {
                 self.invalidate_score_cache();
+            } else if ns == LsmNamespace::VoiceSession {
+                self.update_voice_session_index_on_write(key, false);
+            }
+            if ns == LsmNamespace::RlsPolicy
+                && let Ok(slot) = self.policy_index.get_mut()
+                && let Some(idx) = slot.as_mut()
+            {
+                match RlsPolicy::decode_bin(&payload) {
+                    Ok(pol) => {
+                        POLICY_DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                        idx.upsert(key.to_ascii_lowercase(), version_ns, pol);
+                    }
+                    Err(_) => {
+                        *slot = None;
+                    }
+                }
             }
             self.update_inventory_on_write(ns, &ck, false);
             self.memtable_bytes += ck.len() + payload.len() + 16;
@@ -2991,11 +3146,18 @@ impl EvalLsmStore {
             if ck.starts_with(SCORE_NS_PREFIX) {
                 self.invalidate_score_cache();
             }
-            if let Some(ns) = ck
-                .split_once(':')
-                .and_then(|(p, _)| p.parse::<u8>().ok())
-                .and_then(LsmNamespace::from_u8)
+            if let Some((p, raw_key)) = ck.split_once(':')
+                && let Some(ns) = p.parse::<u8>().ok().and_then(LsmNamespace::from_u8)
             {
+                if ns == LsmNamespace::RlsPolicy
+                    && let Ok(slot) = self.policy_index.get_mut()
+                    && let Some(idx) = slot.as_mut()
+                {
+                    idx.remove(&raw_key.to_ascii_lowercase(), version_ns);
+                }
+                if ns == LsmNamespace::VoiceSession {
+                    self.update_voice_session_index_on_write(raw_key, true);
+                }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {
                 self.invalidate_inventory_cache();
@@ -6393,12 +6555,27 @@ impl EvalLsmStore {
 
     /// Apply a single O(1) relational-table delta directly to the live in-memory overlay without
     /// serializing the whole table; whole-table snapshots are written to SSTs on flush/checkpoint.
+    #[cfg(test)]
     pub(crate) fn apply_user_table_delta(
         &mut self,
         op: &UserTableDeltaOp,
         updated_ns: u64,
         wal_lsn: u64,
         respect_lsn_gate: bool,
+    ) -> Result<bool> {
+        self.apply_user_table_delta_with_raft(op, updated_ns, wal_lsn, respect_lsn_gate, None)
+    }
+
+    /// Apply a relational-table delta with an optional Multi-Raft apply step watermark
+    /// `(shard_id, raft_index, step_ordinal)`. Entries at or below the table's recorded watermark
+    /// for that shard are skipped idempotently.
+    pub(crate) fn apply_user_table_delta_with_raft(
+        &mut self,
+        op: &UserTableDeltaOp,
+        updated_ns: u64,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+        raft_step: Option<(u32, u64, u32)>,
     ) -> Result<bool> {
         match op {
             UserTableDeltaOp::CreateTable {
@@ -6408,12 +6585,16 @@ impl EvalLsmStore {
             } => {
                 let low = table.to_ascii_lowercase();
                 self.load_user_table_into_cache(&low)?;
-                if respect_lsn_gate
-                    && let Some(existing) = self.user_tables.get(&low)
-                {
+                if let Some(existing) = self.user_tables.get(&low) {
                     match &existing.state {
                         LiveUserTableState::Live(live) => {
-                            if wal_lsn > 0
+                            if let Some(step) = raft_step
+                                && live.table.raft_step_already_applied(step)
+                            {
+                                return Ok(false);
+                            }
+                            if respect_lsn_gate
+                                && wal_lsn > 0
                                 && live.table.last_wal_lsn > 0
                                 && wal_lsn <= live.table.last_wal_lsn
                             {
@@ -6421,11 +6602,15 @@ impl EvalLsmStore {
                             }
                         }
                         LiveUserTableState::Deleted(del_ver) => {
-                            if updated_ns <= *del_ver {
+                            if respect_lsn_gate && updated_ns <= *del_ver {
                                 return Ok(false);
                             }
                         }
                     }
+                }
+                let mut raft_watermarks = BTreeMap::new();
+                if let Some((sid, ridx, ord)) = raft_step {
+                    raft_watermarks.insert(sid, (ridx, ord));
                 }
                 let tbl = UserTable {
                     name: low.clone(),
@@ -6435,6 +6620,7 @@ impl EvalLsmStore {
                     created_ns: *created_ns,
                     updated_ns,
                     last_wal_lsn: wal_lsn,
+                    raft_watermarks,
                 };
                 self.user_tables.insert(
                     low,
@@ -6446,6 +6632,16 @@ impl EvalLsmStore {
                 Ok(true)
             }
             UserTableDeltaOp::DropTable { table } => {
+                if let Some(step) = raft_step {
+                    let low = table.to_ascii_lowercase();
+                    self.load_user_table_into_cache(&low)?;
+                    if let Some(existing) = self.user_tables.get(&low)
+                        && let LiveUserTableState::Live(live) = &existing.state
+                        && live.table.raft_step_already_applied(step)
+                    {
+                        return Ok(false);
+                    }
+                }
                 self.delete_user_table_at_lsn(table, updated_ns, wal_lsn, respect_lsn_gate)?;
                 Ok(true)
             }
@@ -6458,6 +6654,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6466,6 +6667,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_alter_add_column(column.clone(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6478,6 +6682,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6486,6 +6695,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_truncate(updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6502,6 +6714,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6510,6 +6727,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_insert_rows(rows.clone(), *next_rowid, updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6526,6 +6746,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6534,6 +6759,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_update_rows(rows.clone(), positions.as_deref(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6550,6 +6778,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6558,6 +6791,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_delete_rows(rowids, positions.as_deref(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6822,10 +7058,56 @@ impl EvalLsmStore {
             && policy_entry.is_some_and(|e| e.version_ns == policy.created_ns))
     }
 
+    fn with_policy_index<T>(&self, f: impl FnOnce(&PolicyRoleIndex) -> T) -> Result<T> {
+        if let Ok(guard) = self.policy_index.read()
+            && let Some(idx) = guard.as_ref()
+        {
+            return Ok(f(idx));
+        }
+        let merged = self.merged_prefix(Self::composite_key(LsmNamespace::RlsPolicy, ""), None)?;
+        let ns_strip = format!("{}:", LsmNamespace::RlsPolicy as u8);
+        let mut idx = PolicyRoleIndex::default();
+        for (ck, entry) in merged {
+            let key_low = ck.strip_prefix(&ns_strip).unwrap_or(&ck).to_ascii_lowercase();
+            if entry.deleted {
+                idx.remove(&key_low, entry.version_ns);
+                continue;
+            }
+            let pol = RlsPolicy::decode_bin(&entry.payload)?;
+            POLICY_DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+            idx.upsert(key_low, entry.version_ns, pol);
+        }
+        let out = f(&idx);
+        if let Ok(mut guard) = self.policy_index.write() {
+            *guard = Some(idx);
+        }
+        Ok(out)
+    }
+
+    /// O(1) lookup of durable RLS policies belonging to `role_name` (case-insensitive).
+    pub fn policies_for_role(&self, role_name: &str) -> Result<Vec<RlsPolicy>> {
+        let low = role_name.to_ascii_lowercase();
+        self.with_policy_index(|idx| idx.policies_for_role(&low))
+    }
+
+    /// O(1) check whether any durable RLS policy belongs to `role_name` (case-insensitive).
+    pub fn has_policy_for_role(&self, role_name: &str) -> Result<bool> {
+        let low = role_name.to_ascii_lowercase();
+        self.with_policy_index(|idx| idx.by_role.get(&low).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// O(1) check whether any durable RLS policy exists in the store.
+    pub fn has_any_policy(&self) -> Result<bool> {
+        self.with_policy_index(|idx| idx.live_count > 0)
+    }
+
     pub fn all_policies(&self) -> Result<Vec<RlsPolicy>> {
         let rows = self.scan_prefix(LsmNamespace::RlsPolicy, "")?;
         rows.into_iter()
-            .map(|(_, b)| RlsPolicy::decode_bin(&b))
+            .map(|(_, b)| {
+                POLICY_DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                RlsPolicy::decode_bin(&b)
+            })
             .collect()
     }
 
@@ -6875,6 +7157,54 @@ impl EvalLsmStore {
         rows.into_iter()
             .map(|(_, b)| VoiceSession::decode_bin(&b))
             .collect()
+    }
+
+    /// O(1) indexed lookup of all live `VoiceSession` records matching `session_id`.
+    /// Builds the `session_id -> lsm_keys` key-only map once lazily (without decoding payloads)
+    /// and maintains it incrementally on `VoiceSession` puts and deletes.
+    pub fn get_voice_sessions_by_id(&self, session_id: &str) -> Result<Vec<VoiceSession>> {
+        if session_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matching_keys: Vec<String> = {
+            let cached = self
+                .voice_session_index
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|m| m.get(session_id).cloned()));
+            if let Some(opt_keys) = cached {
+                opt_keys.map(|s| s.into_iter().collect()).unwrap_or_default()
+            } else {
+                // Cold path (runs at most once after open or bulk SST replacement):
+                // index live VoiceSession keys without decoding any VoiceSession payload.
+                let rows = self.scan_prefix(LsmNamespace::VoiceSession, "")?;
+                let mut built: HashMap<String, BTreeSet<String>> =
+                    HashMap::with_capacity(rows.len());
+                for (raw_key, _) in rows {
+                    if let Some(sid) = Self::voice_session_id_from_raw_key(&raw_key) {
+                        built
+                            .entry(sid.to_string())
+                            .or_default()
+                            .insert(raw_key);
+                    }
+                }
+                let matched = built
+                    .get(session_id)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                if let Ok(mut wg) = self.voice_session_index.write() {
+                    *wg = Some(built);
+                }
+                matched
+            }
+        };
+        let mut out = Vec::with_capacity(matching_keys.len());
+        for lsm_key in matching_keys {
+            if let Some(bytes) = self.get_exact(LsmNamespace::VoiceSession, &lsm_key)? {
+                out.push(VoiceSession::decode_bin(&bytes)?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn delete_voice_session(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
