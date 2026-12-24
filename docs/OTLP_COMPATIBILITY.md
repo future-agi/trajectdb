@@ -68,6 +68,7 @@ See [Collector recipes](guides/otel-recipes.md) to configure a local traces pipe
 | **Traceloop** | `traceloop.entity.name`, `traceloop.entity.input`, `traceloop.entity.output` | Fallback `tool_name`, `tool_args`, `tool_result` on tool spans |
 | **Traceloop** | `traceloop.association.properties.user_id`, `traceloop.association.properties.session_id` | Fallback `user_id` and `session_id` after standard aliases, including integer aliases |
 | **OpenLLMetry** | `llm.request.type` | `chat` and `completion` → `LLM`, `embedding` and `embeddings` → `EMBEDDING`, `rerank` → `RETRIEVER` |
+| **OpenLLMetry** | `gen_ai.usage.cache_read_input_tokens`, `gen_ai.usage.cache_creation_input_tokens` | Fallback `cache_read_tokens` and `cache_write_tokens` after dotted OTel GenAI / OpenInference aliases (active on direct writes and Multi-Raft apply level 3; fed into automatic cost estimation) |
 | **OpenLLMetry** | `gen_ai.prompt.{i}.role`, `gen_ai.prompt.{i}.content`, `gen_ai.completion.{i}.content` | Fallback `input_messages` and `output_text` |
 | **TrajectDB Eval** | `trajectdb.experiment_id`, `trajectdb.dataset_item_id` | `experiment_id`, `dataset_item_id` |
 
@@ -109,9 +110,9 @@ SQL `input_text` joins each message's nonempty read text with newlines, unless t
 
 ### Span cost estimation
 
-For OTLP and native JSON spans, automatic cost estimation preserves a nonzero `cost_usd`. When estimating a missing or zero cost, it charges the regular input rate on `input_tokens - cache_read_tokens - cache_write_tokens` and bills reads and writes separately at their respective rates.
+For OTLP and native JSON spans, automatic cost estimation preserves a nonzero `cost_usd`. When estimating a missing or zero cost, it charges the regular input rate on `input_tokens - cache_read_tokens - cache_write_tokens` and bills reads and writes separately at their respective rates. This matches OpenTelemetry GenAI and OpenLLMetry prompt-caching exports (including OpenLLMetry's Anthropic instrumentation, which sums uncached input, `cache_read_input_tokens`, and `cache_creation_input_tokens` into `gen_ai.usage.input_tokens`, and OpenAI-compatible instrumentations whose `prompt_tokens` already include cached tokens).
 
-If the two cache counts together exceed `input_tokens`, the estimator treats `input_tokens` as uncached input and charges for both cache counts in addition. If your source reports uncached input separately, add both cache counts to it before sending: the estimator cannot detect that convention when the counts fit within the reported input.
+If the two cache counts together exceed `input_tokens`, the estimator treats `input_tokens` as uncached input and charges for both cache counts in addition. If a custom exporter reports uncached input separately without adding cached tokens into `gen_ai.usage.input_tokens`, add both cache counts to `input_tokens` before sending: the estimator cannot detect that convention when the cache counts fit within the reported input.
 
 **Upgrade note:** The corrected calculation applies only to new estimates. Previously stored `cost_usd` values are not recalculated, so historical totals can still include the extra regular input charge for cache writes.
 
