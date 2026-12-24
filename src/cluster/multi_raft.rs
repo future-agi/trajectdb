@@ -9065,17 +9065,17 @@ impl ShardRaftGroup {
 
     /// If this replica is the shard leader, `preserve_downgrade` is off, the shard's effective
     /// apply level is below this replica's highest supported level, and every voting peer has
-    /// reported support for a higher level in the current term (with the leader's current-term
-    /// no-op applied and no unconfirmed peer RPC failure), append a replicated
-    /// [`MultiRaftCmd::AdoptApplyLevel`] entry for the highest voter-supported level (stepping
-    /// `1 -> 2 -> 3` across mixed-version rolling upgrades, preceded by a routed-replication
-    /// barrier if this term has not written one yet). Returns `Ok(true)` when an adoption entry
-    /// was appended.
+    /// reported support for a higher level (up to this replica's highest supported level) in the
+    /// current term (with the leader's current-term no-op applied and no unconfirmed peer RPC
+    /// failure), append a replicated [`MultiRaftCmd::AdoptApplyLevel`] entry for the highest
+    /// mutually supported level (stepping `1 -> 2 -> 3` across mixed-version rolling upgrades,
+    /// preceded by a routed-replication barrier if this term has not written one yet). Returns
+    /// `Ok(true)` when an adoption entry was appended.
     pub fn maybe_propose_apply_level_adoption(&self) -> Result<bool> {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let max_target = self.apply_level_max();
+        let max_supported = self.apply_level_max();
         let is_single_node = {
             let mut rt = self
                 .runtime
@@ -9085,10 +9085,10 @@ impl ShardRaftGroup {
                 return Ok(false);
             }
             let current = rt.effective_apply_level();
-            if max_target <= current {
+            if max_supported <= current {
                 return Ok(false);
             }
-            let Some(target) = ((current + 1)..=max_target)
+            let Some(target) = ((current + 1)..=max_supported)
                 .rev()
                 .find(|&lvl| Self::check_voters_support_apply_level_locked(&rt, lvl).is_ok())
             else {
@@ -13747,6 +13747,9 @@ impl ShardRaftGroup {
                             } if old_name != new_name
                                 && schema.columns.iter().any(|c| c.name == *old_name) =>
                             {
+                                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                    self.effective_apply_level(),
+                                );
                                 let deps = self
                                     .db
                                     .mv_catalog()
@@ -15049,6 +15052,13 @@ impl ShardRaftGroup {
                         _ => DbError::InvalidArgument(msg),
                     })?;
                     pre_check_apply_level = Some(edge_level);
+                }
+                if method.eq_ignore_ascii_case("POST") && path == "/api/v1/compaction/record" {
+                    crate::server::routes::pre_check_replicated_compaction_record(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    )?;
                 }
                 if method.eq_ignore_ascii_case("POST")
                     && path.trim_end_matches('/') == "/api/v1/robotics/mcap"
