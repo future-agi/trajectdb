@@ -25174,6 +25174,19 @@ impl TrajectDb {
             .is_some()
     }
 
+    /// Canonical tenant label for an RBAC role (matching `AuthenticatedPrincipal::tenant_label`).
+    pub(crate) fn role_tenant_label(&self, role_name: &str) -> String {
+        if let Ok(Some(role)) = self.lookup_cached_role_by_name(role_name) {
+            if role.is_superuser || role.can_admin {
+                return "*".into();
+            }
+            if let Some(first) = role.tenant_scopes.first() {
+                return first.clone();
+            }
+        }
+        role_name.to_string()
+    }
+
     /// Resolve persisted SCRAM-SHA-256 verifier for a named RBAC role plus in-memory admin API keys
     /// (enables RFC 7677 SCRAM-SHA-256 authentication on PGwire without storing role passwords in plaintext!).
     /// Only keys that resolve to an admin/superuser identity (never non-admin roles such as

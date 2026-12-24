@@ -6565,6 +6565,14 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
         DbError::PayloadTooLarge(msg) => (413, msg.into_bytes()),
         DbError::NotFound(msg) => multiraft_not_found_reply(msg),
         DbError::Conflict(msg) => (409, msg.into_bytes()),
+        DbError::ResourceExhausted(msg) if msg.contains("58030") => {
+            let err_json = JsonValue::String(msg).to_canonical_string();
+            (503, format!(r#"{{"error":{err_json}}}"#).into_bytes())
+        }
+        DbError::Storage(msg) if msg.contains("58030") => {
+            let err_json = JsonValue::String(msg).to_canonical_string();
+            (500, format!(r#"{{"error":{err_json}}}"#).into_bytes())
+        }
         // A refusal that carries a retry hint, such as an overloaded leader, keeps its reason and
         // hint in a JSON body, so a reply that is this body alone gets a `Retry-After` header.
         e @ DbError::Unavailable { .. } => (503, multiraft_write_failure_body(sid, &e)),
@@ -7766,6 +7774,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         // Each shard keeps its own audit ledger: read and verify all of them, not shard 0 only.
         ("GET", "/api/v1/audit/logs") => scatter_gather_audit_logs(state, req, &fwd_hdrs),
         ("GET", "/api/v1/audit/verify") => scatter_gather_audit_verify(state, &fwd_hdrs),
+        ("GET", "/api/v1/audit/reconcile") => scatter_gather_audit_reconcile(state, req),
         ("POST", "/api/v1/contamination/check")
         | ("POST", "/api/v1/experiments/diff")
         | ("POST", "/api/v1/security/verify-proof")
@@ -13517,6 +13526,67 @@ fn scatter_gather_audit_logs(
     m.insert("count".into(), JsonValue::Int(entries.len() as i64));
     m.insert("entries".into(), JsonValue::Array(entries));
     m.insert("shards_queried".into(), JsonValue::Int(shards.len() as i64));
+    HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+}
+
+/// `GET /api/v1/audit/reconcile` through a coordinator.
+///
+/// Compares committed replicated delete log positions on every Multi-Raft shard against the
+/// `mutation.intent` (`requested`) and `mutation.committed` records across all replica audit
+/// ledgers, listing any committed delete without a verified `requested` intent.
+fn scatter_gather_audit_reconcile(state: &CoordinatorState, req: &HttpRequest) -> HttpResponse {
+    if !state.check_coord_auth(req) {
+        return HttpResponse::error_json(401, "unauthorized: valid API key required");
+    }
+    if !state.check_coord_admin_auth(req) {
+        return HttpResponse::error_json(
+            403,
+            "forbidden: admin API key required for /api/v1/audit/reconcile",
+        );
+    }
+    let Some(ref router) = state.multi_raft_router else {
+        let mut m = BTreeMap::new();
+        m.insert("valid".into(), JsonValue::Bool(true));
+        m.insert("shards_checked".into(), JsonValue::Int(0));
+        m.insert("committed_deletes_checked".into(), JsonValue::Int(0));
+        m.insert("unaudited_count".into(), JsonValue::Int(0));
+        m.insert("unaudited".into(), JsonValue::Array(Vec::new()));
+        return HttpResponse::json(200, JsonValue::Object(m).to_canonical_string());
+    };
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let mut total_checked = 0usize;
+    let mut all_unaudited: Vec<JsonValue> = Vec::new();
+    for (sid, _) in &shards {
+        match router.reconcile_shard_audit(*sid) {
+            Ok(rep) => {
+                total_checked = total_checked.saturating_add(rep.committed_deletes_checked);
+                for pos in rep.unaudited {
+                    all_unaudited.push(pos.to_json());
+                }
+            }
+            Err(e) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!("shard {sid} audit reconciliation failed: {e}"),
+                );
+            }
+        }
+    }
+    let mut m = BTreeMap::new();
+    m.insert("valid".into(), JsonValue::Bool(all_unaudited.is_empty()));
+    m.insert("shards_checked".into(), JsonValue::Int(shards.len() as i64));
+    m.insert(
+        "committed_deletes_checked".into(),
+        JsonValue::Int(total_checked as i64),
+    );
+    m.insert(
+        "unaudited_count".into(),
+        JsonValue::Int(all_unaudited.len() as i64),
+    );
+    m.insert("unaudited".into(), JsonValue::Array(all_unaudited));
     HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
 }
 
@@ -19384,7 +19454,7 @@ fn broadcast_cluster_ddl(
     } else {
         None
     };
-    let spans_clear_propose_fields: Vec<(&str, JsonValue)> = expected_spans_clear_level
+    let mut spans_clear_propose_fields: Vec<(&str, JsonValue)> = expected_spans_clear_level
         .map(|lvl| {
             vec![(
                 crate::cluster::multi_raft::EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY,
@@ -19392,13 +19462,21 @@ fn broadcast_cluster_ddl(
             )]
         })
         .unwrap_or_default();
-    let spans_clear_propose_fields_ref = spans_clear_propose_fields.as_slice();
     let mut q_obj = BTreeMap::new();
     q_obj.insert("query".into(), JsonValue::String(sql.to_string()));
     let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
     let role_ref = caller_role.as_deref();
     let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, role_ref)
         && direct_multiraft_sql_context(fwd_hdrs);
+    if allow_direct_multiraft
+        && let Some(r) = role_ref
+    {
+        spans_clear_propose_fields.push((
+            crate::cluster::multi_raft::PROPOSE_CALLER_ACTOR_KEY,
+            JsonValue::String(format!("api_key_role:{r}")),
+        ));
+    }
+    let spans_clear_propose_fields_ref = spans_clear_propose_fields.as_slice();
     let ddl_assertion = (allow_direct_multiraft && role_ref.is_none())
         .then(|| state.multiraft_admin_assertion(req, "coordinator DDL"))
         .flatten();

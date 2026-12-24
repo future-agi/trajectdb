@@ -131,5 +131,7 @@ mod e2e_v180_redteam_cluster_wal;
 mod e2e_v181_lww_dedup_marker_and_replication;
 #[path = "e2e_partial_span_merge_and_raft_sql_insert.rs"]
 mod e2e_partial_span_merge_and_raft_sql_insert;
+#[path = "e2e_replicated_delete_audit_failclosed.rs"]
+mod e2e_replicated_delete_audit_failclosed;
 #[path = "enterprise_protocols_cdc_rls.rs"]
 mod enterprise_protocols_cdc_rls;
