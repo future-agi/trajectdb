@@ -21222,6 +21222,10 @@ impl TrajectDb {
         // stale append handles pointing at replaced pack files cannot accept later writes and the
         // next restart rescans all packs cleanly (`TRA-19`).
         if any_chunk_written {
+            // Chunk files on disk changed: reset any persisted remote published watermark so
+            // restored and previously unpublished local bytes are streamed cleanly to object
+            // storage without ever being skipped.
+            MerkleDagStore::reset_persisted_remote_watermark(&chunks_dir);
             let merkle_idx_dir = chunks_dir.join("merkle_idx");
             let merkle_idx_bak = chunks_dir.join(format!("merkle_idx.restore_bak.{}", std::process::id()));
             let had_old_idx = if merkle_idx_dir.exists() {

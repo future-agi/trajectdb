@@ -26,6 +26,8 @@ mod e2e_lww_equal_version_tiebreak;
 mod e2e_merkle_lww_reclaim;
 #[path = "e2e_merkle_remote_watermark_and_windowing.rs"]
 mod e2e_merkle_remote_watermark_and_windowing;
+#[path = "e2e_merkle_crash_gap_ram_cap_multipart.rs"]
+mod e2e_merkle_crash_gap_ram_cap_multipart;
 #[path = "e2e_non_finite_float_preservation.rs"]
 mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
