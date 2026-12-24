@@ -4152,8 +4152,14 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
     let next_ft = AtomicUsize::new(0);
     let next_ft_ref = &next_ft;
 
+    let ts_scale = if crate::cluster::apply_level::legacy_columnar_temporal_precision_active() {
+        FastTsScale::Auto
+    } else {
+        FastTsScale::from_col_type(&schema.columns[ts_col_idx].col_type, false)
+    };
+
     #[inline(always)]
-    fn fast_hour_slot(ts: i64, is_micro: bool) -> usize {
+    fn fast_hour_slot(ts: i64, is_micro: bool, ts_scale: FastTsScale) -> usize {
         if is_micro {
             if ts >= 0 {
                 (((ts as u64 / 1_000_000) % 86_400) / 3_600) as usize
@@ -4161,7 +4167,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                 epoch_us_i64_to_hour_of_day(ts) as usize
             }
         } else {
-            epoch_i64_to_hour_of_day(ts) as usize
+            ts_scale.i64_to_hour_of_day(ts) as usize
         }
     }
 
@@ -4220,7 +4226,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                                 let h_slot = if (nbm[r >> 3] & (1u8 << (r & 7))) != 0 {
                                     24
                                 } else {
-                                    fast_hour_slot(t_buf[j], is_micro)
+                                    fast_hour_slot(t_buf[j], is_micro, ts_scale)
                                 };
                                 counts[s_slot * HOURS_STRIDE + h_slot] += 1;
                             }
@@ -4231,7 +4237,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                                 } else {
                                     remap[c_buf[j] as usize] as usize
                                 };
-                                let h_slot = fast_hour_slot(t_buf[j], is_micro);
+                                let h_slot = fast_hour_slot(t_buf[j], is_micro, ts_scale);
                                 counts[s_slot * HOURS_STRIDE + h_slot] += 1;
                             }
                         }
@@ -4243,7 +4249,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                             {
                                 24
                             } else {
-                                fast_hour_slot(ts_v, is_micro)
+                                fast_hour_slot(ts_v, is_micro, ts_scale)
                             };
                             counts[null_str_slot * HOURS_STRIDE + h_slot] += 1;
                         }
@@ -4289,7 +4295,7 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
                         null_str_slot
                     };
                     let h_slot = match t_reader.get(&ps.views[tv], row, ps.row_count) {
-                        Some(ts) => fast_hour_slot(ts, is_micro),
+                        Some(ts) => fast_hour_slot(ts, is_micro, ts_scale),
                         None => 24,
                     };
                     counts[s_slot * HOURS_STRIDE + h_slot] += 1;
@@ -9505,13 +9511,16 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
             let parsed_ref = parsed.as_slice();
             let ft_ref = flat_tiles.as_slice();
             let next_ft_ref = &next_ft;
+            let bypass_mem = CtAtomicMemGuard::current();
+            let bypass_mem_ref = &bypass_mem;
             let worker_maps: Vec<FlatMultiIntStrCountMap> = run_ct_workers(workers, |_| {
-                let mut map = FlatMultiIntStrCountMap::with_capacity(
-                    (flat_work_rows / workers.max(1)).clamp(64, 4096),
-                    16_384,
+                let mut map = FlatMultiIntStrCountMap::try_with_capacity_mem(
+                    (flat_work_rows / workers.max(1)).clamp(16, 256),
+                    0,
                     n_ints,
                     1,
-                );
+                    bypass_mem_ref,
+                )?;
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
                 let mut scratch0 = Vec::new();
@@ -9526,7 +9535,8 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                 let mut last_seg: Option<usize> = None;
 
                 loop {
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
+                    if fb_ref.load(AtomicOrdering::Relaxed) || bypass_mem_ref.is_failed() {
+                        bypass_mem_ref.check()?;
                         return Ok(map);
                     }
                     let pos = next_ft_ref.fetch_add(1, AtomicOrdering::Relaxed);
@@ -9573,7 +9583,9 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                             &mut sel_buf,
                             &mut str_cursors,
                             |row, _curs| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
+                                if fb_ref.load(AtomicOrdering::Relaxed)
+                                    || bypass_mem_ref.is_failed()
+                                {
                                     return Ok(());
                                 }
                                 let mut int_nulls = 0u8;
@@ -9635,7 +9647,15 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                                     s0_h,
                                     nulls,
                                 );
-                                if !map.try_add_key([v0, v1, 0], s0, &[], nulls, h, 1) {
+                                if !map.try_add_key_with_mem(
+                                    [v0, v1, 0],
+                                    s0,
+                                    &[],
+                                    nulls,
+                                    h,
+                                    1,
+                                    bypass_mem_ref,
+                                )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }
                                 Ok(())
@@ -9654,7 +9674,9 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                             &mut sel_buf,
                             &mut str_cursors,
                             |row, curs| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
+                                if fb_ref.load(AtomicOrdering::Relaxed)
+                                    || bypass_mem_ref.is_failed()
+                                {
                                     return Ok(());
                                 }
                                 let mut ints = [0i64; 2];
@@ -9693,7 +9715,15 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                                     1,
                                     nulls,
                                 );
-                                if !map.try_add_key([ints[0], ints[1], 0], s0, &[], nulls, h, 1) {
+                                if !map.try_add_key_with_mem(
+                                    [ints[0], ints[1], 0],
+                                    s0,
+                                    &[],
+                                    nulls,
+                                    h,
+                                    1,
+                                    bypass_mem_ref,
+                                )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }
                                 Ok(())
@@ -9706,22 +9736,29 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
             if fallback.load(AtomicOrdering::Relaxed) {
                 return Ok(None);
             }
+            bypass_mem.check()?;
             let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
-            let mut maps_iter = worker_maps.into_iter().filter(|m| !m.is_empty());
-            let Some(mut merged) = maps_iter.next() else {
-                return Ok(Some((Vec::new(), total_sk)));
-            };
-            for m in maps_iter {
-                for slot in &m.slots {
-                    if slot.hash == 0 {
-                        continue;
-                    }
-                    let s0 = m.s0_slice(slot).unwrap_or(&[]);
-                    if !merged.try_add_key(slot.ints, s0, &[], slot.nulls, slot.hash, slot.count) {
-                        return Ok(None);
+            let mut merged_opt: Option<FlatMultiIntStrCountMap> = None;
+            for m in worker_maps {
+                if m.is_empty() {
+                    let b = m.mem_bytes();
+                    drop(m);
+                    bypass_mem.release(b);
+                    continue;
+                }
+                match merged_opt {
+                    None => merged_opt = Some(m),
+                    Some(ref mut merged) => {
+                        if !merged.try_merge_from_with_mem(m, &bypass_mem)? {
+                            return Ok(None);
+                        }
                     }
                 }
             }
+            let Some(merged) = merged_opt else {
+                return Ok(Some((Vec::new(), total_sk)));
+            };
+            bypass_mem.check()?;
             let topk_spec = top_k.filter(|tk| {
                 tk.limit >= 1
                     && tk.limit <= 65_536
@@ -9784,8 +9821,20 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
             }
             let unordered_lim =
                 top_k.and_then(|tk| (tk.order_by.is_empty() && tk.limit >= 1).then_some(tk.limit));
-            let mut rows =
-                Vec::with_capacity(unordered_lim.map_or(merged.len, |lim| merged.len.min(lim)));
+            let out_count = unordered_lim.map_or(merged.len, |lim| merged.len.min(lim));
+            let per_row_est = 96usize.saturating_add(key_order.len().saturating_mul(32));
+            let est_str_bytes = if merged.len == 0 {
+                0
+            } else {
+                (merged.arena.len() as u128)
+                    .saturating_mul(out_count as u128)
+                    .div_ceil(merged.len as u128) as usize
+            };
+            let out_bytes = out_count
+                .saturating_mul(per_row_est)
+                .saturating_add(est_str_bytes);
+            bypass_mem.reserve(out_bytes)?;
+            let mut rows = Vec::with_capacity(out_count);
             for slot in &merged.slots {
                 if slot.hash == 0 {
                     continue;
@@ -12843,6 +12892,7 @@ mod tests {
             cols_by_id,
             json_subcols: HashMap::new(),
             json_residual_blooms: HashMap::new(),
+            json_dotted_meta: HashMap::new(),
             pgm_index: None,
             text_indexes: HashMap::new(),
             tde_encrypted: false,

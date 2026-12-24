@@ -1210,3 +1210,169 @@ fn mv_catalog_checkpoint_with_non_finite_filter_reopens_cleanly() {
             .unwrap_or_else(|e| panic!("{label}: query mv_normal failed: {e}"));
     }
 }
+
+#[test]
+fn custom_table_min_max_nan_parity_across_paths_and_rls() {
+    let dir = TempDirGuard::new("nan_minmax_parity");
+    let db = open_db(dir.path());
+    db.query("CREATE TABLE nan_agg_t (id Int64, grp Int64, x Float64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO nan_agg_t VALUES (1, 1, 10.0), (2, 1, 99.0), (3, 1, 'nan'), (4, 2, 'nan')")
+        .unwrap();
+
+    // Non-admin role with an all-matching RLS policy to force the row-scan path.
+    db.create_role(trajectdb::security::RoleDef {
+        role_name: "nan_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: std::collections::HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: 1,
+    })
+    .unwrap();
+    db.create_policy(trajectdb::security::RlsPolicy {
+        policy_name: "nan_grp_1_pol".into(),
+        table_name: "nan_agg_t".into(),
+        role_name: "nan_reader".into(),
+        filter_column: "grp".into(),
+        filter_value: "1".into(),
+        created_ns: 1,
+    })
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("nan_agg_t").unwrap();
+        }
+        // Positive control: columnar fast path skips NaN.
+        let fast_g1 = db
+            .query("SELECT max(x), min(x) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            fast_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] fast path grp=1"
+        );
+        let fast_g2 = db
+            .query("SELECT max(x), min(x) FROM nan_agg_t WHERE grp = 2")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            fast_g2,
+            vec![vec![JsonValue::Null, JsonValue::Null]],
+            "[{phase}] fast path all-NaN grp=2"
+        );
+
+        // Conditional aggregates (row path) must match fast path.
+        let cond_g1 = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            cond_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] maxIf/minIf grp=1"
+        );
+        let cond_g2 = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 2")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            cond_g2,
+            vec![vec![JsonValue::Null, JsonValue::Null]],
+            "[{phase}] maxIf/minIf all-NaN grp=2"
+        );
+
+        // Window MIN/MAX (both full partition and sliding frame) must match fast path.
+        let win_g1 = db
+            .query("SELECT max(x) OVER (), min(x) OVER () FROM nan_agg_t WHERE grp = 1 LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            win_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] window OVER () grp=1"
+        );
+        let win_slide = db
+            .query(
+                "SELECT id, max(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) \
+                 FROM nan_agg_t WHERE grp = 1 ORDER BY id",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            win_slide,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Float(99.0)],
+                vec![JsonValue::Int(2), JsonValue::Float(99.0)],
+                vec![JsonValue::Int(3), JsonValue::Float(99.0)],
+            ],
+            "[{phase}] sliding window MAX grp=1"
+        );
+
+        // Non-admin RLS role (row path) must agree with admin fast path.
+        let rls_g1 = db
+            .query_as_role(
+                "SELECT max(x), min(x) FROM nan_agg_t",
+                Some("nan_reader"),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rls_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] RLS non-admin grp=1"
+        );
+
+        // Unpushed expression filter (row path) must agree with fast path.
+        let expr_g1 = db
+            .query("SELECT max(x), min(x) FROM nan_agg_t WHERE grp = 1 AND id + 0 >= 0")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            expr_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] expression filter grp=1"
+        );
+    }
+
+    // Level-2 vs level-3 determinism check: level 2 keeps prior-release NaN ordering on row and
+    // window paths, while level 3 skips NaN across all paths.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_cond = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert!(
+            matches!(l2_cond[0][0], JsonValue::Float(f) if f.is_nan()),
+            "level-2 maxIf must preserve prior-release NaN max, got {:?}",
+            l2_cond[0][0]
+        );
+        let l2_win = db
+            .query("SELECT max(x) OVER () FROM nan_agg_t WHERE grp = 1 LIMIT 1")
+            .unwrap()
+            .rows;
+        assert!(
+            matches!(l2_win[0][0], JsonValue::Float(f) if f.is_nan()),
+            "level-2 window MAX must preserve prior-release NaN max, got {:?}",
+            l2_win[0][0]
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_cond = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_cond,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "level-3 maxIf/minIf must skip NaN"
+        );
+    }
+
+    drop(db);
+}

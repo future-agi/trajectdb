@@ -2773,3 +2773,495 @@ fn datetime64_storage_topk_malformed_offset_does_not_false_prune() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn datetime64_fractional_unix_seconds_values_json_and_copy_parity() {
+    let dir = DirGuard(temp_dir("dt64_frac_secs"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+
+    for (tbl, prec, whole_tick_f) in [
+        ("dt_p3", 3u8, "1704067200500.0"),
+        ("dt_p6", 6u8, "1704067200500000.0"),
+        ("dt_p9", 9u8, "1704067200500000000.0"),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, ts DateTime64({prec})) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        // Fractional float, decimal string, ISO positive control, exact-second `.0` float,
+        // and whole-tick float control.
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES \
+             (1, 1704067200.5), \
+             (2, '1704067200.5'), \
+             (3, '2024-01-01 00:00:00.500'), \
+             (4, {whole_tick_f}), \
+             (8, 1704067200.0)"
+        ))
+        .unwrap();
+
+        // JSONEachRow fractional Unix seconds (Python time.time() style).
+        let (st, body) = send_http(
+            &http.addr,
+            &format!("/?query=INSERT%20INTO%20{tbl}%20FORMAT%20JSONEachRow"),
+            Some("application/json"),
+            "{\"id\":5,\"ts\":1704067200.5}\n",
+        );
+        assert_eq!(st, 200, "{tbl} JSONEachRow insert failed: {body}");
+
+        // COPY CSV with both `.0` and `.5` fractional Unix seconds.
+        let export_dir = dir.0.join("exports");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let csv_path = export_dir.join(format!("{tbl}.csv"));
+        std::fs::write(&csv_path, "id,ts\n6,1704067200.0\n7,1704067200.5\n").unwrap();
+        db.query(&format!(
+            "COPY {tbl} FROM '{}' FORMAT CSV",
+            csv_path.display()
+        ))
+        .unwrap();
+
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.custom_tables().flush_table(tbl).unwrap();
+            }
+            let rows = db
+                .query(&format!(
+                    "SELECT id, toYear(ts), toUnixTimestamp(ts), ts = '2024-01-01 00:00:00.500' \
+                     FROM {tbl} WHERE ts >= '2024-01-01 00:00:00' ORDER BY id"
+                ))
+                .unwrap()
+                .rows;
+            let ids: Vec<i64> = rows.iter().filter_map(|r| r[0].as_i64()).collect();
+            assert_eq!(
+                ids,
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+                "{tbl} [{phase}]: every 2024 row (including exact-second float 1704067200.0) must satisfy ts >= 2024-01-01"
+            );
+            for r in &rows {
+                let id = r[0].as_i64().unwrap();
+                assert_eq!(r[1].as_i64(), Some(2024), "{tbl} [{phase}] id={id} toYear");
+                assert_eq!(
+                    r[2].as_i64(),
+                    Some(1_704_067_200),
+                    "{tbl} [{phase}] id={id} toUnixTimestamp"
+                );
+                let expect_half = id != 6 && id != 8;
+                assert_eq!(
+                    json_cell_bool(&r[3]),
+                    expect_half,
+                    "{tbl} [{phase}] id={id} half-second equality"
+                );
+            }
+        }
+    }
+
+    // Coercion edge cases:
+    // (a) Millisecond-magnitude fractional float (`>= 1e10`) must NOT multiply by 10^3 into year 56,000.
+    // (b) Float and decimal-string inputs must agree on half-away-from-zero rounding.
+    // (c) Apply level 2 preserves prior-release truncation/string behavior while level 3 scales and validates.
+    db.query("CREATE TABLE dt_edge (id Int64, ts DateTime64(3)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO dt_edge VALUES \
+         (1, 1704067200.5559), \
+         (2, '1704067200.5559'), \
+         (3, 1704067200.9999), \
+         (4, '1704067200.9999'), \
+         (5, 1704067200500.5)",
+    )
+    .unwrap();
+    let edge_rows = db
+        .query("SELECT id, toUnixTimestamp64Milli(ts), toYear(ts) FROM dt_edge ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(edge_rows[0][1].as_i64(), Some(1_704_067_200_556));
+    assert_eq!(edge_rows[1][1].as_i64(), Some(1_704_067_200_556));
+    assert_eq!(edge_rows[2][1].as_i64(), Some(1_704_067_201_000));
+    assert_eq!(edge_rows[3][1].as_i64(), Some(1_704_067_201_000));
+    assert_eq!(edge_rows[4][1].as_i64(), Some(1_704_067_200_500));
+    assert_eq!(edge_rows[4][2].as_i64(), Some(2024));
+
+    db.query("CREATE TABLE dt_lvl9 (id Int64, ts DateTime64(9)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        // At level 2, 9223372037.5 truncates to raw ticks (fits i64) and is accepted just like v1.13.2.
+        db.query("INSERT INTO dt_lvl9 VALUES (1, 9223372037.5)")
+            .unwrap();
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        // At level 3, 9223372037.5 Unix seconds overflows signed 64-bit ns and is rejected.
+        let err = db.query("INSERT INTO dt_lvl9 VALUES (2, 9223372037.5)");
+        assert!(
+            matches!(err, Err(trajectdb::error::DbError::InvalidArgument(_))),
+            "level-3 DateTime64(9) must reject overflowing fractional Unix seconds, got {err:?}"
+        );
+    }
+
+    http.stop();
+}
+
+#[test]
+fn columnar_datetime64_group_by_and_extract_honors_declared_precision() {
+    let dir = DirGuard(temp_dir("dt64_gb_prec"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. DateTime64(6) integer ticks (2026-01-01 00:00:00 and 01:00:00 UTC in microseconds).
+    db.query("CREATE TABLE dt6_grp (grp String, ts DateTime64(6)) ENGINE = MergeTree ORDER BY grp")
+        .unwrap();
+    db.query("INSERT INTO dt6_grp VALUES ('a', 1767225600000000), ('b', 1767229200000000)")
+        .unwrap();
+
+    // 2. DateTime64(6) string-stored numeric tick segment (e.g. mixed ISO + numeric tick string).
+    db.query("CREATE TABLE dt6_str (id Int64, ts DateTime64(6)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.custom_tables()
+        .ingest_columnar_segment_no_wal(
+            "dt6_str",
+            2,
+            vec![
+                (
+                    "id".to_string(),
+                    trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                        values: vec![1, 2],
+                        null_bm: None,
+                    },
+                ),
+                (
+                    "ts".to_string(),
+                    trajectdb::storage::custom_tables::BulkColumnInput::Str {
+                        values: vec![
+                            "2026-01-01 00:00:00".to_string(),
+                            "1767225600000000".to_string(),
+                        ],
+                        null_bm: None,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+
+    // 3. Date column with integer day epoch (day 20000 = 2024-10-04 00:00:00 UTC -> hour 0).
+    db.query("CREATE TABLE d_days (id Int64, d Date) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO d_days VALUES (1, 20000)").unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("dt6_grp").unwrap();
+            db.custom_tables().flush_table("d_days").unwrap();
+        }
+        // Positive control: plain row-path evaluation.
+        let plain_grp = db
+            .query("SELECT grp, toHour(ts) FROM dt6_grp ORDER BY grp")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            plain_grp,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(0)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(1)],
+            ],
+            "[{phase}] plain SELECT toHour(ts)"
+        );
+
+        let gb_str_hour = db
+            .query("SELECT grp, toHour(ts), count() FROM dt6_grp GROUP BY grp, toHour(ts) ORDER BY grp")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_str_hour,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(0), JsonValue::Int(1)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(1), JsonValue::Int(1)],
+            ],
+            "[{phase}] GROUP BY grp, toHour(ts) on DateTime64(6)"
+        );
+
+        let gb_str_min = db
+            .query("SELECT toStartOfMinute(ts), count() FROM dt6_str GROUP BY toStartOfMinute(ts)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_str_min,
+            vec![vec![
+                JsonValue::Int(1_767_225_600_000_000_000),
+                JsonValue::Int(2),
+            ]],
+            "[{phase}] GROUP BY toStartOfMinute(ts) on string-encoded DateTime64(6)"
+        );
+
+        let gb_str_hr = db
+            .query("SELECT toHour(ts), count() FROM dt6_str GROUP BY toHour(ts)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_str_hr,
+            vec![vec![JsonValue::Int(0), JsonValue::Int(2)]],
+            "[{phase}] GROUP BY toHour(ts) on string-encoded DateTime64(6)"
+        );
+
+        // Date(days) GROUP BY must match plain SELECT toStartOfMinute(d) / toHour(d).
+        let plain_d = db
+            .query("SELECT toStartOfMinute(d), toHour(d) FROM d_days")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            plain_d,
+            vec![vec![
+                JsonValue::Int(20_000i64 * 86_400_000_000_000),
+                JsonValue::Int(0),
+            ]],
+            "[{phase}] plain SELECT on Date(days)"
+        );
+        let gb_d_min = db
+            .query("SELECT toStartOfMinute(d), count() FROM d_days GROUP BY toStartOfMinute(d)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_d_min,
+            vec![vec![
+                JsonValue::Int(20_000i64 * 86_400_000_000_000),
+                JsonValue::Int(1),
+            ]],
+            "[{phase}] GROUP BY toStartOfMinute(d) on Date(days)"
+        );
+        let gb_d_hr = db
+            .query("SELECT toHour(d), count() FROM d_days GROUP BY toHour(d)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            gb_d_hr,
+            vec![vec![JsonValue::Int(0), JsonValue::Int(1)]],
+            "[{phase}] GROUP BY toHour(d) on Date(days)"
+        );
+    }
+
+    // String-stored timezone offsets, 10-byte YYYY-MM-DD dates, and decimal epoch strings in
+    // columnar `GROUP BY toHour(ts)` (validates `is_valid_utc_sec_tail` and fallbacks).
+    db.query("CREATE TABLE dt_str_hr_edge (id Int64, ts String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.custom_tables()
+        .ingest_columnar_segment_no_wal(
+            "dt_str_hr_edge",
+            3,
+            vec![
+                (
+                    "id".to_string(),
+                    trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                        values: vec![1, 2, 3],
+                        null_bm: None,
+                    },
+                ),
+                (
+                    "ts".to_string(),
+                    trajectdb::storage::custom_tables::BulkColumnInput::Str {
+                        values: vec![
+                            "2026-01-01T02:00:00-05:00".to_string(), // UTC 07:00
+                            "2024-10-04".to_string(),                // UTC 00:00
+                            "1704070800.5".to_string(),              // 2024-01-01 01:00:00.5 UTC -> hour 1
+                        ],
+                        null_bm: None,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+    let edge_hr = db
+        .query("SELECT toHour(ts), count() FROM dt_str_hr_edge GROUP BY toHour(ts) ORDER BY toHour(ts)")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        edge_hr,
+        vec![
+            vec![JsonValue::Int(0), JsonValue::Int(1)],
+            vec![JsonValue::Int(1), JsonValue::Int(1)],
+            vec![JsonValue::Int(7), JsonValue::Int(1)],
+        ],
+        "columnar toHour(ts) must handle 10-byte Date, decimal epoch string, and timezone offset"
+    );
+
+    // Level-2 vs level-3 determinism for Date(days) columnar GROUP BY toHour(d):
+    // Day 20000 interpreted as untyped epoch seconds gives hour 5 (`20000 % 86400 / 3600 == 5`)
+    // at level 2 (matching v1.13.2), and hour 0 (DateDays) at level 3.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_d_hr = db
+            .query("SELECT toHour(d), count() FROM d_days GROUP BY toHour(d)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_d_hr,
+            vec![vec![JsonValue::Int(5), JsonValue::Int(1)]],
+            "level-2 apply must preserve pre-level-3 Auto scaling on Date(days) columnar GROUP BY"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_d_hr = db
+            .query("SELECT toHour(d), count() FROM d_days GROUP BY toHour(d)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_d_hr,
+            vec![vec![JsonValue::Int(0), JsonValue::Int(1)]],
+            "level-3 apply must use DateDays scaling on Date(days) columnar GROUP BY"
+        );
+    }
+}
+
+
+#[test]
+fn datetime64_level1_and_migration_preserve_declared_precision() {
+    let dir = DirGuard(temp_dir("dt64_l1_mig_prec"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 2026-01-01 00:00:00 UTC and 2026-01-01 01:00:00 UTC in microseconds (DateTime64(6)).
+    db.query("CREATE TABLE dt6_prec_l1 (id Int64, ts DateTime64(6)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO dt6_prec_l1 VALUES (1, 1767225600000000), (2, 1767229200000000)")
+        .unwrap();
+    db.custom_tables().flush_table("dt6_prec_l1").unwrap();
+
+    // Level-1 apply must preserve declared DateTime64(6) precision in columnar GROUP BY
+    // (1767225600000000 us -> hour 0 and 1767229200000000 us -> hour 1, identical to v1.13.2).
+    {
+        let _l1 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+        let l1_hr = db
+            .query("SELECT toHour(ts), count() FROM dt6_prec_l1 GROUP BY toHour(ts) ORDER BY toHour(ts)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l1_hr,
+            vec![
+                vec![JsonValue::Int(0), JsonValue::Int(1)],
+                vec![JsonValue::Int(1), JsonValue::Int(1)],
+            ],
+            "level-1 apply must preserve declared DateTime64(6) precision in columnar GROUP BY"
+        );
+    }
+
+    // Single-server migration (query_in_session_replicated_apply) must also preserve declared
+    // DateTime64(6) precision.
+    let mig_hr = db
+        .query_in_session_replicated_apply(
+            "SELECT toHour(ts), count() FROM dt6_prec_l1 GROUP BY toHour(ts) ORDER BY toHour(ts)",
+            None,
+            "mig_dt6_prec",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        mig_hr,
+        vec![
+            vec![JsonValue::Int(0), JsonValue::Int(1)],
+            vec![JsonValue::Int(1), JsonValue::Int(1)],
+        ],
+        "migrations must preserve declared DateTime64(6) precision in columnar GROUP BY"
+    );
+}
+
+#[test]
+fn datetime64_whole_and_fractional_float_select_update_delete_parity() {
+    let dir = DirGuard(temp_dir("dt64_float_pred_dml"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        let tbl = format!("dt3_pred_{phase}");
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, ts DateTime64(3), tag String) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES              (1, 1704067200.0, 'whole_sec_float'),              (2, 1704067200.5, 'half_sec_float'),              (3, 1704067200.123, 'ms_float'),              (4, -0.5, 'neg_half_float'),              (5, 1704067200, 'raw_int_ticks')"
+        ))
+        .unwrap();
+        if phase == "flushed" {
+            db.custom_tables().flush_table(&tbl).unwrap();
+        }
+
+        // Exact SELECT matches for whole-second float, fractional float, non-dyadic ms float,
+        // negative fractional float, decimal epoch string, and raw integer ticks.
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = 1704067200.0")).unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "[{phase}] WHERE ts = 1704067200.0 must match inserted 1704067200.0"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = 1704067200.5")).unwrap().rows,
+            vec![vec![JsonValue::Int(2)]],
+            "[{phase}] WHERE ts = 1704067200.5 must match inserted 1704067200.5"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = 1704067200.123")).unwrap().rows,
+            vec![vec![JsonValue::Int(3)]],
+            "[{phase}] WHERE ts = 1704067200.123 must match inserted 1704067200.123"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = -0.5")).unwrap().rows,
+            vec![vec![JsonValue::Int(4)]],
+            "[{phase}] WHERE ts = -0.5 must match inserted -0.5"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = 1704067200")).unwrap().rows,
+            vec![vec![JsonValue::Int(5)]],
+            "[{phase}] WHERE ts = 1704067200 (integer) must match raw integer ticks"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = '1704067200.0'")).unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "[{phase}] WHERE ts = '1704067200.0' must match inserted 1704067200.0"
+        );
+
+        // UPDATE and DELETE with `WHERE ts = 1704067200.0` must find and mutate row 1.
+        db.query(&format!(
+            "UPDATE {tbl} SET tag = 'updated' WHERE ts = 1704067200.0"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.query(&format!("SELECT tag FROM {tbl} WHERE id = 1")).unwrap().rows,
+            vec![vec![JsonValue::String("updated".into())]],
+            "[{phase}] UPDATE WHERE ts = 1704067200.0 must update row 1"
+        );
+
+        db.query(&format!("DELETE FROM {tbl} WHERE ts = 1704067200.0"))
+            .unwrap();
+        let remaining: Vec<i64> = db
+            .query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![2, 3, 4, 5],
+            "[{phase}] DELETE WHERE ts = 1704067200.0 must delete only row 1"
+        );
+    }
+
+    // Level-2 parity: under apply level 2, INSERT 1704067200.0 stores raw ticks (1704067200) and
+    // WHERE ts = 1704067200.0 matches that raw-tick row identically to v1.13.2.
+    db.query("CREATE TABLE dt3_l2_par (id Int64, ts DateTime64(3)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        db.query("INSERT INTO dt3_l2_par VALUES (1, 1704067200.0)")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM dt3_l2_par WHERE ts = 1704067200.0").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "level-2 apply must preserve v1.13.2 raw-tick parity on INSERT and WHERE"
+        );
+    }
+}

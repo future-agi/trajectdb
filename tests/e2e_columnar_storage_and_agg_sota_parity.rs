@@ -1368,3 +1368,844 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     let _ = fs::remove_dir_all(&s3_writer_dir);
     let _ = fs::remove_dir_all(&s3_reader_dir);
 }
+
+#[test]
+fn custom_table_from_column_alias_where_projection_and_topk() {
+    let dir = temp_dir("from_col_alias");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE t_alias (a Int64, b Int64) ENGINE = MergeTree ORDER BY a")
+        .unwrap();
+    db.query("INSERT INTO t_alias VALUES (10, 20), (5, 1)")
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("t_alias").unwrap();
+        }
+        // Positive control without column aliases.
+        let ctrl = db
+            .query("SELECT a, b FROM t_alias ORDER BY a")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            ctrl,
+            vec![
+                vec![JsonValue::Int(5), JsonValue::Int(1)],
+                vec![JsonValue::Int(10), JsonValue::Int(20)],
+            ],
+            "{phase}: positive control without column alias list"
+        );
+
+        // Projection pruning must not drop physical column `a` when selecting alias `b`.
+        let proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            proj,
+            vec![vec![JsonValue::Int(5)], vec![JsonValue::Int(10)]],
+            "{phase}: SELECT b FROM t_alias AS x(b, a)"
+        );
+
+        // WHERE predicate on aliased column `b` must filter physical column `a`, not `b`.
+        let filtered = db
+            .query("SELECT a FROM t_alias AS x(b, a) WHERE b = 10")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            filtered,
+            vec![vec![JsonValue::Int(20)]],
+            "{phase}: SELECT a FROM t_alias AS x(b, a) WHERE b = 10"
+        );
+
+        // Qualified alias WHERE predicate.
+        let qual_filtered = db
+            .query("SELECT x.a FROM t_alias AS x(b, a) WHERE x.b = 10")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            qual_filtered,
+            vec![vec![JsonValue::Int(20)]],
+            "{phase}: SELECT x.a FROM t_alias AS x(b, a) WHERE x.b = 10"
+        );
+
+        // Top-K ORDER BY + LIMIT must sort by aliased column `b` (physical `a`).
+        let topk = db
+            .query("SELECT b, a FROM t_alias AS x(b, a) ORDER BY b LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            topk,
+            vec![vec![JsonValue::Int(5), JsonValue::Int(1)]],
+            "{phase}: ORDER BY b LIMIT 1 with swapped column aliases"
+        );
+
+        // Fast aggregate must also respect column alias list.
+        let agg = db
+            .query("SELECT SUM(b) FROM t_alias AS x(b, a)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            agg,
+            vec![vec![JsonValue::Int(15)]],
+            "{phase}: SUM(b) with swapped column aliases"
+        );
+    }
+
+    // Type-swapped schema (`prepare_numeric_predicates`), JOIN column aliases, BM25 Top-K,
+    // and live SQL VIEW semi-join pushdown must all respect FROM/JOIN column aliases.
+    db.query("CREATE TABLE t_swp (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_swp VALUES (1, 'alpha'), (2, 'beta')")
+        .unwrap();
+    db.query("CREATE TABLE t_rhs (k Int64, v Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO t_rhs VALUES (10, 100), (20, 200)")
+        .unwrap();
+    db.custom_tables().flush_table("t_swp").unwrap();
+    db.custom_tables().flush_table("t_rhs").unwrap();
+
+    // Swapping `(id Int64, label String)` to `(label, id)` must filter string `'alpha'` on alias
+    // `id` (physical `label`) and numeric `2` on alias `label` (physical `id`).
+    let swp_rows = db
+        .query("SELECT label, id FROM t_swp AS s(label, id) WHERE label = 2")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        swp_rows,
+        vec![vec![JsonValue::Int(2), JsonValue::String("beta".into())]]
+    );
+
+    // INNER JOIN + aggregation with swapped left column aliases and swapped right column aliases.
+    let ij_rows = db
+        .query(
+            "SELECT x.b, SUM(r.k) FROM t_alias AS x(b, a) \
+             INNER JOIN t_rhs AS r(v, k) ON x.b = r.v \
+             GROUP BY x.b ORDER BY x.b",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(ij_rows, vec![vec![JsonValue::Int(10), JsonValue::Int(100)]]);
+
+    // LEFT JOIN + COUNT with swapped right column aliases.
+    let lj_rows = db
+        .query(
+            "SELECT x.b, COUNT(r.k) FROM t_alias AS x(b, a) \
+             LEFT JOIN t_rhs AS r(v, k) ON x.b = r.v \
+             GROUP BY x.b ORDER BY x.b",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lj_rows,
+        vec![
+            vec![JsonValue::Int(5), JsonValue::Int(0)],
+            vec![JsonValue::Int(10), JsonValue::Int(1)],
+        ]
+    );
+
+    // COUNT(DISTINCT ...) semi-join with swapped column aliases.
+    let dj_rows = db
+        .query(
+            "SELECT COUNT(DISTINCT x.b) FROM t_alias AS x(b, a) \
+             INNER JOIN t_rhs AS r(v, k) ON x.b = r.v",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(dj_rows, vec![vec![JsonValue::Int(1)]]);
+
+    // BM25 Top-K fast path with swapped `(id, label)` aliases must score aliased `id` (physical
+    // `label`), not physical `id`.
+    let bm25_rows = db
+        .query(
+            "SELECT label, id FROM t_swp AS s(label, id) \
+             ORDER BY BM25_SCORE(id, 'alpha') DESC LIMIT 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        bm25_rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("alpha".into())]]
+    );
+
+    // Live SQL VIEW semi-join pushdown must not push physical column `b` when FROM aliases swap
+    // `(a, b)` to `(b, a)`.
+    db.query("CREATE VIEW v_rhs_live AS SELECT k AS r_key, v AS r_val FROM t_rhs")
+        .unwrap();
+    let lv_rows = db
+        .query(
+            "SELECT x.b, x.a, v.r_val FROM t_alias AS x(b, a) \
+             INNER JOIN v_rhs_live AS v ON x.b = v.r_key \
+             WHERE v.r_val = 100",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lv_rows,
+        vec![vec![
+            JsonValue::Int(10),
+            JsonValue::Int(20),
+            JsonValue::Int(100),
+        ]]
+    );
+
+    // Level-2 vs level-3 determinism check for FROM column aliases.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_proj,
+            vec![vec![JsonValue::Null], vec![JsonValue::Null]],
+            "level-2 apply must preserve pre-level-3 projection behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_proj,
+            vec![vec![JsonValue::Int(5)], vec![JsonValue::Int(10)]],
+            "level-3 apply must match direct query for swapped FROM column aliases"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn variant_column_selects_exact_fit_member_before_first_kind() {
+    let dir = temp_dir("variant_exact_fit");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query(
+        "CREATE TABLE v_fit (\
+            id Int64, \
+            x Variant(UInt8, Int64), \
+            y Variant(UInt64, Int64), \
+            z Variant(Array(UInt8), Array(Int64)), \
+            f Variant(Float32, Float64), \
+            s Variant(FixedString(4), String), \
+            m Variant(Map(Int64, UInt8), Map(Int64, Int64)), \
+            mb Variant(Map(Bool, UInt8), Map(Bool, Int64))\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO v_fit VALUES \
+         (1, 300, -5, [300], 1.1, 'hello world', map('1', 300), map('true', 300)), \
+         (2, 42, 7, [10], 1.5, 'ok', map('1', 10), map('false', 7))",
+    )
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("v_fit").unwrap();
+        }
+        let rows = db
+            .query("SELECT id, x, y, z, f, s, m, mb FROM v_fit ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2, "{phase}: row count");
+
+        // Row 1 requires the wider second member of each Variant to store without loss.
+        assert_eq!(rows[0][1], JsonValue::Int(300), "{phase}: x Variant(UInt8, Int64)");
+        assert_eq!(rows[0][2], JsonValue::Int(-5), "{phase}: y Variant(UInt64, Int64)");
+        assert_eq!(
+            rows[0][3],
+            JsonValue::Array(vec![JsonValue::Int(300)]),
+            "{phase}: z Variant(Array(UInt8), Array(Int64))"
+        );
+        assert_eq!(rows[0][4], JsonValue::Float(1.1), "{phase}: f Variant(Float32, Float64)");
+        assert_eq!(
+            rows[0][5],
+            JsonValue::String("hello world".into()),
+            "{phase}: s Variant(FixedString(4), String)"
+        );
+        let mut exp_m1 = std::collections::BTreeMap::new();
+        exp_m1.insert("1".to_string(), JsonValue::Int(300));
+        assert_eq!(
+            rows[0][6],
+            JsonValue::Object(exp_m1),
+            "{phase}: m Variant(Map(Int64, UInt8), Map(Int64, Int64))"
+        );
+        let mut exp_mb1 = std::collections::BTreeMap::new();
+        exp_mb1.insert("true".to_string(), JsonValue::Int(300));
+        assert_eq!(
+            rows[0][7],
+            JsonValue::Object(exp_mb1),
+            "{phase}: mb Variant(Map(Bool, UInt8), Map(Bool, Int64))"
+        );
+
+        // Positive control: Row 2 fits the first member of every Variant cleanly.
+        assert_eq!(rows[1][1], JsonValue::Int(42), "{phase}: control x");
+        assert_eq!(rows[1][2], JsonValue::Int(7), "{phase}: control y");
+        assert_eq!(
+            rows[1][3],
+            JsonValue::Array(vec![JsonValue::Int(10)]),
+            "{phase}: control z"
+        );
+        assert_eq!(rows[1][4], JsonValue::Float(1.5), "{phase}: control f");
+        assert_eq!(rows[1][5], JsonValue::String("ok".into()), "{phase}: control s");
+    }
+
+    // Level-2 vs level-3 determinism check: level 2 keeps prior-release declared-order clamping,
+    // while level 3 selects exact-fit members losslessly.
+    db.query(
+        "CREATE TABLE v_fit_lvl (id Int64, x Variant(UInt8, Int64), y Variant(UInt64, Int64)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        db.query("INSERT INTO v_fit_lvl VALUES (1, 300, -5)").unwrap();
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        db.query("INSERT INTO v_fit_lvl VALUES (2, 300, -5)").unwrap();
+    }
+    let lvl_rows = db
+        .query("SELECT id, x, y FROM v_fit_lvl ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lvl_rows[0],
+        vec![JsonValue::Int(1), JsonValue::Int(255), JsonValue::Int(0)],
+        "level-2 apply must preserve prior-release declared-order clamping"
+    );
+    assert_eq!(
+        lvl_rows[1],
+        vec![JsonValue::Int(2), JsonValue::Int(300), JsonValue::Int(-5)],
+        "level-3 apply must preserve exact-fit Variant dispatch"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn variant_level2_snapshot_export_and_node_local_rewrites_preserve_declared_order() {
+    let dir = temp_dir("variant_l2_snap_and_rewrites");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. Snapshot export (`stream_snapshot_chunks_at_level` + `export_state_bytes_with_internal_floats`)
+    //    on an evolved segment (`Int64` -> `Variant(UInt8, Int64)`): level 2 must coerce `300`
+    //    using declared-order `UInt8` clamping (`255`), while level 3 selects exact-fit `Int64`
+    //    (`300`).
+    db.query("CREATE TABLE v_ev_exp (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_exp VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_exp").unwrap();
+    db.query("ALTER TABLE v_ev_exp MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+
+    let extract_exported_x = |chunks: &[String]| -> i64 {
+        for c in chunks {
+            let v = trajectdb::codec::json::parse(c).unwrap();
+            if v.get("table").and_then(|t| t.as_str()) == Some("v_ev_exp")
+                && let Some(rows) = v.get("rows").and_then(|r| r.as_array())
+                && let Some(first) = rows.first()
+            {
+                return first
+                    .get("data")
+                    .and_then(|d| d.get("x"))
+                    .and_then(|x| x.as_i64())
+                    .expect("exported x must be Int");
+            }
+        }
+        panic!("v_ev_exp row chunk not found in {chunks:?}");
+    };
+
+    let mut l2_chunks = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks_at_level(64 * 1024, 2, |c| {
+            l2_chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        extract_exported_x(&l2_chunks),
+        255,
+        "level-2 snapshot export must preserve declared-order Variant clamping"
+    );
+
+    let mut l3_chunks = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks_at_level(64 * 1024, 3, |c| {
+            l3_chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        extract_exported_x(&l3_chunks),
+        300,
+        "level-3 snapshot export must use exact-fit Variant dispatch"
+    );
+
+    let state_bytes = db
+        .custom_tables()
+        .export_state_bytes_with_internal_floats(false)
+        .unwrap();
+    let state_json =
+        trajectdb::codec::json::parse(std::str::from_utf8(&state_bytes).unwrap()).unwrap();
+    let exported_state_x = state_json
+        .get("tables")
+        .and_then(|t| t.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e.get("schema").and_then(|s| s.get("name")).and_then(|n| n.as_str()) == Some("v_ev_exp"))
+        })
+        .and_then(|e| e.get("rows"))
+        .and_then(|r| r.as_array())
+        .and_then(|rows| rows.first())
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("x"))
+        .and_then(|x| x.as_i64())
+        .expect("exported state x must be Int");
+    assert_eq!(
+        exported_state_x, 255,
+        "legacy export_state_bytes_with_internal_floats must preserve declared-order Variant clamping"
+    );
+
+    // 2. Node-local `compact_table`, `upgrade_to_tde_key_ring`, and encrypted `RENAME TABLE`
+    //    outside `ApplyLevelScope` on a shard at apply level 2 must preserve level-2 Variant
+    //    clamping during segment-evolution rewrites.
+    db.custom_tables().set_shard_apply_level(0, 2);
+
+    db.query("CREATE TABLE v_ev_cmp (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_cmp VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_cmp").unwrap();
+    db.query("ALTER TABLE v_ev_cmp MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    db.query("INSERT INTO v_ev_cmp VALUES (2, 42)").unwrap();
+    db.custom_tables().flush_table("v_ev_cmp").unwrap();
+    db.custom_tables().compact_table("v_ev_cmp").unwrap();
+    let cmp_rows = db
+        .query("SELECT id, x FROM v_ev_cmp ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        cmp_rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(255)],
+            vec![JsonValue::Int(2), JsonValue::Int(42)],
+        ],
+        "node-local compact_table on level-2 shard must preserve declared-order Variant clamping"
+    );
+
+    db.query("CREATE TABLE v_ev_tde (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_tde VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_tde").unwrap();
+    db.query("ALTER TABLE v_ev_tde MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    db.custom_tables()
+        .upgrade_to_tde_key_ring(|| {
+            Ok(trajectdb::crypto::aead::KeyRing::new(
+                1,
+                trajectdb::crypto::aead::derive_key_from_secret("variant-l2-tde-test"),
+            ))
+        })
+        .unwrap();
+    let tde_rows = db
+        .query("SELECT id, x FROM v_ev_tde ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        tde_rows,
+        vec![vec![JsonValue::Int(1), JsonValue::Int(255)]],
+        "node-local upgrade_to_tde_key_ring on level-2 shard must preserve declared-order Variant clamping"
+    );
+
+    db.query("CREATE TABLE v_ev_ren (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_ren VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_ren").unwrap();
+    db.query("ALTER TABLE v_ev_ren MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    db.query("RENAME TABLE v_ev_ren TO v_ev_ren2").unwrap();
+    let ren_rows = db
+        .query("SELECT id, x FROM v_ev_ren2 ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        ren_rows,
+        vec![vec![JsonValue::Int(1), JsonValue::Int(255)]],
+        "encrypted RENAME TABLE on level-2 shard must preserve declared-order Variant clamping"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn variant_out_of_range_mixed_list_and_single_node_migration_parity() {
+    let dir = temp_dir("variant_oob_mig_list");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. Out-of-range fallback must NOT clamp values that prior releases preserved unchanged:
+    //    - Variant(UInt128, String) with -5 keeps -5 (not 0).
+    //    - Variant(Int64, String) with u64::MAX keeps 18446744073709551615 (not i64::MAX).
+    db.query(
+        "CREATE TABLE v_oob (id Int64, u128_v Variant(UInt128, String), i64_v Variant(Int64, String)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO v_oob VALUES (1, -5, 18446744073709551615)")
+        .unwrap();
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("v_oob").unwrap();
+        }
+        let rows = db
+            .query("SELECT id, u128_v, i64_v FROM v_oob ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            vec![vec![
+                JsonValue::Int(1),
+                JsonValue::Int(-5),
+                JsonValue::UInt(u64::MAX),
+            ]],
+            "[{phase}] Variant fallback must not clamp -5 on UInt128 or u64::MAX on Int64"
+        );
+    }
+
+    // 2. Mixed int/float lists and lists containing NULL must select a lossless Variant member.
+    db.query(
+        "CREATE TABLE v_lists (            id Int64,             mix Variant(Array(Int64), Array(Float64)),             prefer_int Variant(Array(Float64), Array(Int64)),             with_null Variant(Array(Int8), Array(Int64)),             mix_null Variant(Array(Int8), Array(Float64))        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO v_lists VALUES (1, [1, 2.5], [1, 2], [1000, NULL], [1, 2.5, NULL])",
+    )
+    .unwrap();
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("v_lists").unwrap();
+        }
+        let rows = db
+            .query("SELECT mix, prefer_int, with_null, mix_null FROM v_lists WHERE id = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows[0][0],
+            JsonValue::Array(vec![JsonValue::Float(1.0), JsonValue::Float(2.5)]),
+            "[{phase}] Variant(Array(Int64), Array(Float64)) must preserve [1, 2.5] without truncating 2.5"
+        );
+        assert_eq!(
+            rows[0][1],
+            JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]),
+            "[{phase}] Variant(Array(Float64), Array(Int64)) must keep all-int [1, 2] as integers"
+        );
+        assert_eq!(
+            rows[0][2],
+            JsonValue::Array(vec![JsonValue::Int(1000), JsonValue::Null]),
+            "[{phase}] Variant(Array(Int8), Array(Int64)) must preserve [1000, NULL] without clamping 1000 to 127"
+        );
+        assert_eq!(
+            rows[0][3],
+            JsonValue::Array(vec![
+                JsonValue::Float(1.0),
+                JsonValue::Float(2.5),
+                JsonValue::Null
+            ]),
+            "[{phase}] Variant(Array(Int8), Array(Float64)) must preserve [1, 2.5, NULL]"
+        );
+    }
+
+    // 3. Single-server migrations (query_in_session_replicated_apply outside Multi-Raft) must use
+    //    level-3 exact-fit Variant dispatch, never clamping values that normal INSERT stored.
+    db.query(
+        "CREATE TABLE v_mig (id Int64, v Variant(Int8, Int64), tag String) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO v_mig VALUES (1, 1000, 'init')")
+        .unwrap();
+    db.custom_tables().flush_table("v_mig").unwrap();
+
+    // Migration UPDATE touching an unrelated column must NOT clamp `v = 1000` to 127.
+    db.query_in_session_replicated_apply(
+        "UPDATE v_mig SET tag = 'migrated' WHERE id = 1",
+        None,
+        "mig_s1",
+    )
+    .unwrap();
+    // Migration UPDATE modifying `v` and migration INSERT must also keep exact-fit values.
+    db.query_in_session_replicated_apply(
+        "INSERT INTO v_mig VALUES (2, 2000, 'mig_ins')",
+        None,
+        "mig_s2",
+    )
+    .unwrap();
+    db.query_in_session_replicated_apply(
+        "UPDATE v_mig SET v = 3000 WHERE id = 2",
+        None,
+        "mig_s3",
+    )
+    .unwrap();
+    let mig_rows = db
+        .query("SELECT id, v, tag FROM v_mig ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        mig_rows,
+        vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::Int(1000),
+                JsonValue::String("migrated".into()),
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::Int(3000),
+                JsonValue::String("mig_ins".into()),
+            ],
+        ],
+        "single-server migrations must preserve exact-fit Variant values on INSERT and UPDATE"
+    );
+
+    // Multi-Raft apply at level 2 must STILL keep legacy declared-order clamping (1000 -> 127),
+    // while level 3 keeps exact-fit (1000).
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        db.query("INSERT INTO v_mig VALUES (3, 1000, 'l2')")
+            .unwrap();
+    }
+    {
+        let _l3 = ApplyLevelScope::enter(3);
+        db.query("INSERT INTO v_mig VALUES (4, 1000, 'l3')")
+            .unwrap();
+    }
+    let raft_rows = db
+        .query("SELECT id, v FROM v_mig WHERE id >= 3 ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        raft_rows,
+        vec![
+            vec![JsonValue::Int(3), JsonValue::Int(127)],
+            vec![JsonValue::Int(4), JsonValue::Int(1000)],
+        ],
+        "Multi-Raft level 2 must preserve legacy clamping while level 3 uses exact-fit"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn from_column_aliases_extra_columns_preserves_span_row_level_filter() {
+    let dir = temp_dir("from_col_aliases_extra_span_rls");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE t_extra_rls (a Int64, b String) ENGINE = MergeTree ORDER BY a")
+        .unwrap();
+    db.query("CREATE ROLE reader_a").unwrap();
+    db.query("GRANT SELECT ON t_extra_rls TO reader_a").unwrap();
+    db.query("CREATE POLICY pol_a ON spans FOR reader_a USING (project_id = 'tenant_a')")
+        .unwrap();
+
+    let mk_row = |a: i64, b: &str, tenant: &str| {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("a".to_string(), JsonValue::Int(a));
+        m.insert("b".to_string(), JsonValue::String(b.to_string()));
+        m.insert("project_id".to_string(), JsonValue::String(tenant.to_string()));
+        m
+    };
+    db.custom_tables()
+        .insert_rows(
+            "t_extra_rls",
+            vec![
+                mk_row(1, "a1", "tenant_a"),
+                mk_row(2, "b1", "tenant_b"),
+                mk_row(3, "a2", "tenant_a"),
+                mk_row(4, "b2", "tenant_b"),
+            ],
+        )
+        .unwrap();
+
+    let expected = vec![
+        vec![JsonValue::Int(1), JsonValue::String("a1".into())],
+        vec![JsonValue::Int(3), JsonValue::String("a2".into())],
+    ];
+    for phase in ["memtable", "flushed"] {
+        let res = db
+            .query_as_role(
+                "SELECT x, y FROM t_extra_rls AS u(x, y) ORDER BY x",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows, expected,
+            "{phase}: aliased select must apply span row-level filter on undeclared extra column"
+        );
+
+        let lim = db
+            .query_as_role(
+                "SELECT x, y FROM t_extra_rls AS u(x, y) ORDER BY x LIMIT 10",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            lim.rows, expected,
+            "{phase}: aliased LIMIT select must apply span row-level filter on undeclared extra column"
+        );
+
+        let cnt = db
+            .query_as_role(
+                "SELECT count() FROM t_extra_rls AS u(x, y)",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            cnt.rows,
+            vec![vec![JsonValue::Int(2)]],
+            "{phase}: aliased COUNT(*) must count only rows matching span row-level filter"
+        );
+
+        if phase == "memtable" {
+            db.custom_tables().flush_table("t_extra_rls").unwrap();
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn from_column_aliases_extra_columns_limit_and_count_star_parity() {
+    use trajectdb::storage::custom_tables::{
+        CustomColDef, CustomColType, CustomRow, CustomTableEngine, CustomTableSchema,
+    };
+
+    let dir = temp_dir("from_aliases_extra_lim_cnt");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. Table with allow_extra_columns=true holding an undeclared extra column.
+    let mut extra_schema = CustomTableSchema::new(
+        "t_extra_alias",
+        vec![
+            CustomColDef::new("a", CustomColType::Int64),
+            CustomColDef::new("b", CustomColType::String),
+        ],
+        CustomTableEngine::MergeTree,
+        vec!["a".into()],
+    );
+    extra_schema.allow_extra_columns = true;
+    db.custom_tables()
+        .create_table(extra_schema, false)
+        .unwrap();
+    let mut r1 = CustomRow::new();
+    r1.insert("a".into(), JsonValue::Int(10));
+    r1.insert("b".into(), JsonValue::String("alpha".into()));
+    r1.insert("extra_c".into(), JsonValue::Int(999));
+    let mut r2 = CustomRow::new();
+    r2.insert("a".into(), JsonValue::Int(20));
+    r2.insert("b".into(), JsonValue::String("beta".into()));
+    r2.insert("extra_c".into(), JsonValue::Int(888));
+    db.custom_tables()
+        .insert_rows("t_extra_alias", vec![r1, r2])
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("t_extra_alias").unwrap();
+        }
+        // 2 aliases matching the 2 declared columns succeed even when extra_c exists.
+        let res = db
+            .query("SELECT x, y FROM t_extra_alias AS u(x, y) WHERE y = 'beta'")
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![vec![JsonValue::Int(20), JsonValue::String("beta".into())]],
+            "[{phase}] 2-alias SELECT on table with extra column must succeed"
+        );
+        let star = db
+            .query("SELECT * FROM t_extra_alias AS u(x, y) ORDER BY x")
+            .unwrap();
+        assert_eq!(star.columns, vec!["x".to_string(), "y".to_string()]);
+        assert_eq!(star.rows.len(), 2, "[{phase}] SELECT * with 2 aliases");
+
+        // 3 aliases covering (a, b, extra_c) also succeed.
+        let res3 = db
+            .query("SELECT x, y, z FROM t_extra_alias AS u(x, y, z) ORDER BY x")
+            .unwrap();
+        assert_eq!(
+            res3.rows,
+            vec![
+                vec![
+                    JsonValue::Int(10),
+                    JsonValue::String("alpha".into()),
+                    JsonValue::Int(999),
+                ],
+                vec![
+                    JsonValue::Int(20),
+                    JsonValue::String("beta".into()),
+                    JsonValue::Int(888),
+                ],
+            ],
+            "[{phase}] 3-alias SELECT including undeclared column must succeed"
+        );
+
+        // Wrong arity (1 alias) must still be rejected.
+        let bad = db.query("SELECT x FROM t_extra_alias AS u(x)");
+        assert!(
+            bad.is_err(),
+            "[{phase}] wrong alias arity must fail, got {bad:?}"
+        );
+    }
+
+    // 2. LIMIT and COUNT(*) on a large table with column aliases must NOT load the whole table
+    //    into memory (enforced via tight max_query_memory_bytes budget!).
+    db.query("CREATE TABLE t_big_alias (k Int64, payload String) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    let pad = "p".repeat(512);
+    let mut batch = Vec::with_capacity(4_000);
+    for i in 0..4_000i64 {
+        let mut r = CustomRow::new();
+        r.insert("k".into(), JsonValue::Int(i));
+        r.insert("payload".into(), JsonValue::String(format!("{pad}_{i}")));
+        batch.push(r);
+    }
+    db.custom_tables().insert_rows("t_big_alias", batch).unwrap();
+    db.custom_tables().flush_table("t_big_alias").unwrap();
+    drop(db);
+
+    // Reopen with a tight 512 KiB memory budget (full 4,000 * 512B table is > 2 MiB!).
+    let mut tight = DbConfig::new(&dir);
+    tight.enable_query_cache = false;
+    tight.max_query_memory_bytes = 512 * 1024;
+    let db_tight = TrajectDb::open(tight).unwrap();
+
+    let cnt = db_tight
+        .query("SELECT COUNT(*) FROM t_big_alias AS u(id, body)")
+        .expect("COUNT(*) with column aliases must use metadata/fast-agg without loading whole table");
+    assert_eq!(cnt.rows, vec![vec![JsonValue::Int(4_000)]]);
+
+    let lim = db_tight
+        .query("SELECT id, body FROM t_big_alias AS u(id, body) LIMIT 5")
+        .expect("LIMIT with column aliases must push limit without loading whole table");
+    assert_eq!(lim.rows.len(), 5);
+
+    drop(db_tight);
+    let _ = fs::remove_dir_all(&dir);
+}

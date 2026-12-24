@@ -11,8 +11,8 @@
 //!   `DateTime` and `DateTime64(P)` with `P < 9` (single-node and coordinator scatter-gather).
 //! - Integer-typed wire columns (`UInt8..=UInt64`, `Int8..=Int64`) targeting `DateTime` /
 //!   `DateTime64(P)` remain stored as supplied without automatic rescaling across SQL `INSERT`,
-//!   single-node Native TCP, coordinator Native TCP, and HTTP `FORMAT Native` at both apply
-//!   level 1 and apply level 2 (`APPLY_LEVEL_MAX = 2`).
+//!   single-node Native TCP, coordinator Native TCP, and HTTP `FORMAT Native` across apply
+//!   levels 1 through `APPLY_LEVEL_MAX`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -764,7 +764,7 @@ fn test_native_tcp_integer_wire_preserves_raw_values_and_rmt_dedup() {
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
 
     // 1. Int64 nanoseconds sent over Native TCP into DateTime64(3) stay unchanged at
-    //    APPLY_LEVEL_MAX = 2 (matches v1.12.0; no saturation and no InvalidArgument refusal).
+    //    APPLY_LEVEL_MAX (matches v1.12.0; no saturation and no InvalidArgument refusal).
     db.query(
         "CREATE TABLE tcp_int_ns (id Int32, ts DateTime64(3)) ENGINE = MergeTree() ORDER BY id",
     )
@@ -797,7 +797,7 @@ fn test_native_tcp_integer_wire_preserves_raw_values_and_rmt_dedup() {
     assert_eq!(stored.rows, vec![vec![JsonValue::Int(raw_ns)]]);
 
     // 2. ReplacingMergeTree(ver) ORDER BY (id, ts): a v1.12.0-shaped UInt32 epoch-second row
-    //    deduplicates cleanly when re-sent as UInt32 over Native TCP at APPLY_LEVEL_MAX = 2.
+    //    deduplicates cleanly when re-sent as UInt32 over Native TCP at APPLY_LEVEL_MAX.
     db.query(
         "CREATE TABLE rmt_int_s (\
             id Int32, \

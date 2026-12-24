@@ -6008,6 +6008,76 @@ impl<V: Default> FlatArenaStrMap<V> {
         }
     }
 
+    #[inline]
+    fn mem_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ArenaStrSlot<V>>())
+            .saturating_add(self.arena.capacity())
+    }
+
+    #[inline(always)]
+    fn try_get_or_insert_with_mem<F: FnOnce() -> V>(
+        &mut self,
+        bytes: &[u8],
+        hash: u64,
+        mem: &CtAtomicMemGuard,
+        init: F,
+    ) -> Result<Option<&mut V>> {
+        if (self.len + 1) * 3 >= self.slots.len() * 2 {
+            let old_slot_bytes = self
+                .slots
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ArenaStrSlot<V>>());
+            let new_cap = (self.slots.len() * 2).max(16);
+            let new_slot_bytes = new_cap.saturating_mul(std::mem::size_of::<ArenaStrSlot<V>>());
+            mem.reserve(new_slot_bytes)?;
+            self.grow();
+            mem.release(old_slot_bytes);
+        }
+        let mut idx = (hash as usize) & self.mask;
+        loop {
+            let off = self.slots[idx].off;
+            if off == u32::MAX {
+                let start = self.arena.len();
+                let Some(new_end) = start.checked_add(bytes.len()) else {
+                    return Ok(None);
+                };
+                if new_end >= u32::MAX as usize {
+                    return Ok(None);
+                }
+                if new_end > self.arena.capacity() {
+                    let old_cap = self.arena.capacity();
+                    let new_cap = new_end
+                        .next_power_of_two()
+                        .max(old_cap.saturating_mul(2))
+                        .max(4096);
+                    mem.reserve(new_cap.saturating_sub(old_cap))?;
+                    self.arena
+                        .reserve_exact(new_cap.saturating_sub(self.arena.len()));
+                }
+                self.arena.extend_from_slice(bytes);
+                let slot = &mut self.slots[idx];
+                slot.hash = hash;
+                slot.off = start as u32;
+                slot.len = bytes.len() as u32;
+                slot.val = init();
+                self.len += 1;
+                return Ok(Some(&mut self.slots[idx].val));
+            }
+            if self.slots[idx].hash == hash && self.slots[idx].len as usize == bytes.len() {
+                if bytes.is_empty() {
+                    return Ok(Some(&mut self.slots[idx].val));
+                }
+                let s = off as usize;
+                if &self.arena[s..s + bytes.len()] == bytes {
+                    return Ok(Some(&mut self.slots[idx].val));
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
     #[inline(always)]
     fn get_or_insert_with<F: FnOnce() -> V>(
         &mut self,
@@ -7059,6 +7129,186 @@ impl FlatMultiIntStrCountMap {
         }
     }
 
+    #[inline]
+    fn estimated_bytes(est_entries: usize, est_arena_bytes: usize) -> usize {
+        let cap = (est_entries.saturating_mul(2)).max(16).next_power_of_two();
+        cap.saturating_mul(std::mem::size_of::<FlatMultiIntStrSlot>())
+            .saturating_add(est_arena_bytes)
+    }
+
+    #[inline]
+    fn try_with_capacity_mem(
+        est_entries: usize,
+        est_arena_bytes: usize,
+        n_ints: u8,
+        n_strs: u8,
+        mem: &CtAtomicMemGuard,
+    ) -> Result<Self> {
+        let est = Self::estimated_bytes(est_entries, est_arena_bytes);
+        mem.reserve(est)?;
+        let map = Self::with_capacity(est_entries, est_arena_bytes, n_ints, n_strs);
+        let actual = map.mem_bytes();
+        if actual > est {
+            mem.reserve(actual - est)?;
+        }
+        Ok(map)
+    }
+
+    #[inline]
+    fn mem_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<FlatMultiIntStrSlot>())
+            .saturating_add(self.arena.capacity())
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_add_key_with_mem(
+        &mut self,
+        ints: [i64; 3],
+        s0: &[u8],
+        s1: &[u8],
+        nulls: u8,
+        hash: u64,
+        delta: u64,
+        mem: &CtAtomicMemGuard,
+    ) -> Result<bool> {
+        if delta == 0 {
+            return Ok(true);
+        }
+        if (self.len + 1) * 3 >= self.slots.len() * 2 {
+            let old_slot_bytes = self
+                .slots
+                .capacity()
+                .saturating_mul(std::mem::size_of::<FlatMultiIntStrSlot>());
+            let new_cap = (self.slots.len() * 2).max(16);
+            let new_slot_bytes =
+                new_cap.saturating_mul(std::mem::size_of::<FlatMultiIntStrSlot>());
+            mem.reserve(new_slot_bytes)?;
+            self.grow();
+            mem.release(old_slot_bytes);
+        }
+        let stored_hash = hash | 1;
+        let has_s0 = self.n_strs >= 1 && (nulls & (1 << 3)) == 0;
+        let has_s1 = self.n_strs >= 2 && (nulls & (1 << 4)) == 0;
+        let mut idx = (stored_hash as usize) & self.mask;
+        loop {
+            let sh = self.slots[idx].hash;
+            if sh == 0 {
+                let add0 = if has_s0 { s0.len() } else { 0 };
+                let add1 = if has_s1 { s1.len() } else { 0 };
+                let Some(end1) = self
+                    .arena
+                    .len()
+                    .checked_add(add0)
+                    .and_then(|x| x.checked_add(add1))
+                else {
+                    return Ok(false);
+                };
+                if end1 >= u32::MAX as usize {
+                    return Ok(false);
+                }
+                if end1 > self.arena.capacity() {
+                    let old_cap = self.arena.capacity();
+                    let new_cap = end1
+                        .next_power_of_two()
+                        .max(old_cap.saturating_mul(2))
+                        .max(4096);
+                    mem.reserve(new_cap.saturating_sub(old_cap))?;
+                    self.arena
+                        .reserve_exact(new_cap.saturating_sub(self.arena.len()));
+                }
+                let s0_off = if add0 > 0 {
+                    let o = self.arena.len() as u32;
+                    self.arena.extend_from_slice(s0);
+                    o
+                } else {
+                    0
+                };
+                let s1_off = if add1 > 0 {
+                    let o = self.arena.len() as u32;
+                    self.arena.extend_from_slice(s1);
+                    o
+                } else {
+                    0
+                };
+                self.slots[idx] = FlatMultiIntStrSlot {
+                    hash: stored_hash,
+                    ints,
+                    s0_off,
+                    s0_len: add0 as u32,
+                    s1_off,
+                    s1_len: add1 as u32,
+                    count: delta,
+                    nulls,
+                };
+                self.len += 1;
+                return Ok(true);
+            }
+            if sh == stored_hash
+                && self.slots[idx].nulls == nulls
+                && self.slots[idx].ints == ints
+            {
+                let slot = &self.slots[idx];
+                let s0_eq = !has_s0
+                    || (slot.s0_len as usize == s0.len()
+                        && (s0.is_empty()
+                            || &self.arena[slot.s0_off as usize..slot.s0_off as usize + s0.len()]
+                                == s0));
+                if s0_eq {
+                    let s1_eq = !has_s1
+                        || (slot.s1_len as usize == s1.len()
+                            && (s1.is_empty()
+                                || &self.arena
+                                    [slot.s1_off as usize..slot.s1_off as usize + s1.len()]
+                                    == s1));
+                    if s1_eq {
+                        self.slots[idx].count += delta;
+                        return Ok(true);
+                    }
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    fn try_merge_from_with_mem(
+        &mut self,
+        other: Self,
+        mem: &CtAtomicMemGuard,
+    ) -> Result<bool> {
+        if self.n_ints != other.n_ints || self.n_strs != other.n_strs {
+            return Ok(false);
+        }
+        let other_bytes = other.mem_bytes();
+        let mut ok = true;
+        let mut err: Option<DbError> = None;
+        for s in &other.slots {
+            if s.hash != 0 {
+                let b0 = other.s0_slice(s).unwrap_or(&[]);
+                let b1 = other.s1_slice(s).unwrap_or(&[]);
+                match self.try_add_key_with_mem(s.ints, b0, b1, s.nulls, s.hash, s.count, mem) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ok = false;
+                        break;
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        drop(other);
+        mem.release(other_bytes);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(ok)
+    }
+
     /// Add `delta` to key `(ints, s0, s1, nulls)`. Returns `false` ONLY if appending new string
     /// bytes would overflow the 4 GiB per-partition `u32` arena offset guard.
     #[inline(always)]
@@ -7201,6 +7451,7 @@ impl FlatMultiIntStrCountMap {
 
     /// Merge all groups from `other` into `self`, copying only newly inserted string slices.
     /// Returns `false` iff the 4 GiB per-partition arena offset guard would be exceeded.
+    #[cfg(test)]
     fn try_merge_from_ref(&mut self, other: &Self) -> bool {
         if self.n_ints != other.n_ints || self.n_strs != other.n_strs {
             return false;
@@ -7217,6 +7468,7 @@ impl FlatMultiIntStrCountMap {
         true
     }
 
+    #[cfg(test)]
     fn try_merge_from(&mut self, other: Self) -> bool {
         self.try_merge_from_ref(&other)
     }
@@ -7348,6 +7600,7 @@ impl CompiledRegexpReplace {
 enum FastTsScale {
     Auto,
     RawNs,
+    DateDays,
     Prec(u8),
 }
 
@@ -7357,9 +7610,12 @@ impl FastTsScale {
         if force_raw_ns {
             return Self::RawNs;
         }
+        let legacy_col_prec =
+            crate::cluster::apply_level::legacy_columnar_temporal_precision_active();
         match CtTemporalKind::from_col_type(ct) {
             CtTemporalKind::DateTimePrec(p) if p >= 7 => Self::RawNs,
             CtTemporalKind::DateTimePrec(p) => Self::Prec(p),
+            CtTemporalKind::DateDays if !legacy_col_prec => Self::DateDays,
             CtTemporalKind::None | CtTemporalKind::DateDays => Self::Auto,
         }
     }
@@ -7368,6 +7624,13 @@ impl FastTsScale {
     fn i64_to_ns(self, v: i64) -> i64 {
         match self {
             Self::RawNs => v,
+            Self::DateDays => {
+                if v.unsigned_abs() < 10_000_000 {
+                    v.saturating_mul(86_400_000_000_000)
+                } else {
+                    scale_epoch_4band_signed(v)
+                }
+            }
             Self::Prec(p) => {
                 let factor = 10i64.pow(9 - u32::from(p));
                 v.checked_mul(factor)
@@ -7435,6 +7698,7 @@ fn epoch_i64_to_minute_of_hour(v: i64) -> i64 {
 #[inline]
 fn timestamp_bytes_to_minute_of_hour(
     b: &[u8],
+    scale: FastTsScale,
     prefix_cache: &mut Option<([u8; 16], i64)>,
 ) -> Option<i64> {
     if b.len() >= 19
@@ -7457,7 +7721,7 @@ fn timestamp_bytes_to_minute_of_hour(
         *prefix_cache = Some((pfx, m));
         return Some(m);
     }
-    let min_ns = timestamp_bytes_to_minute_ns(b, prefix_cache)?;
+    let min_ns = timestamp_bytes_to_minute_ns(b, scale, prefix_cache)?;
     Some(min_ns.div_euclid(1_000_000_000).rem_euclid(3600) / 60)
 }
 
@@ -7468,7 +7732,7 @@ fn json_value_to_minute_of_hour_with_scale(v: &JsonValue, scale: FastTsScale) ->
         JsonValue::Float(f) if f.is_finite() => Some(scale.i64_to_minute_of_hour(*f as i64)),
         JsonValue::String(s) => {
             let mut cache = None;
-            timestamp_bytes_to_minute_of_hour(s.as_bytes(), &mut cache)
+            timestamp_bytes_to_minute_of_hour(s.as_bytes(), scale, &mut cache)
         }
         _ => None,
     }
@@ -7497,7 +7761,9 @@ fn epoch_i64_to_hour_of_day(v: i64) -> i64 {
 }
 
 #[inline]
-fn timestamp_bytes_to_hour_of_day(b: &[u8]) -> Option<i64> {
+fn timestamp_bytes_to_hour_of_day(b: &[u8], scale: FastTsScale) -> Option<i64> {
+    let legacy_col_prec =
+        crate::cluster::apply_level::legacy_columnar_temporal_precision_active();
     if b.len() >= 19
         && b[4] == b'-'
         && b[7] == b'-'
@@ -7506,6 +7772,7 @@ fn timestamp_bytes_to_hour_of_day(b: &[u8]) -> Option<i64> {
         && b[16] == b':'
         && b[11].is_ascii_digit()
         && b[12].is_ascii_digit()
+        && (legacy_col_prec || is_valid_utc_sec_tail(&b[17..]))
     {
         let h = ((b[11] - b'0') as i64) * 10 + ((b[12] - b'0') as i64);
         if (0..=23).contains(&h) {
@@ -7514,7 +7781,19 @@ fn timestamp_bytes_to_hour_of_day(b: &[u8]) -> Option<i64> {
     }
     let s = std::str::from_utf8(b).ok()?.trim();
     if let Ok(iv) = s.parse::<i64>() {
-        return Some(epoch_i64_to_hour_of_day(iv));
+        return Some(if legacy_col_prec {
+            epoch_i64_to_hour_of_day(iv)
+        } else {
+            scale.i64_to_hour_of_day(iv)
+        });
+    }
+    if !legacy_col_prec {
+        if let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(s) {
+            return Some(ns.div_euclid(1_000_000_000).rem_euclid(86_400) / 3_600);
+        }
+        if let Some(ns) = parse_timestamp_str_to_i64_ns(s) {
+            return Some(ns.div_euclid(1_000_000_000).rem_euclid(86_400) / 3_600);
+        }
     }
     None
 }
@@ -7523,7 +7802,7 @@ fn json_value_to_hour_of_day_with_scale(v: &JsonValue, scale: FastTsScale) -> Op
     match v {
         JsonValue::Int(i) => Some(scale.i64_to_hour_of_day(*i)),
         JsonValue::Float(f) if f.is_finite() => Some(scale.i64_to_hour_of_day(*f as i64)),
-        JsonValue::String(s) => timestamp_bytes_to_hour_of_day(s.as_bytes()),
+        JsonValue::String(s) => timestamp_bytes_to_hour_of_day(s.as_bytes(), scale),
         _ => None,
     }
 }
@@ -8703,9 +8982,9 @@ impl CustomColType {
             CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
                 inner.coerce_write_value(val)
             }
-            CustomColType::DateTime(_) => coerce_datetime_value(val, 0),
+            CustomColType::DateTime(_) => coerce_datetime_value(val, 0, false),
             CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
-                coerce_datetime_value(val, *p)
+                coerce_datetime_value(val, *p, true)
             }
             _ => self.coerce_value(val),
         }
@@ -8943,7 +9222,115 @@ fn is_exact_overflow_unix_ns_str(s: &str) -> bool {
         )
 }
 
-fn coerce_datetime_value(val: &JsonValue, prec: u8) -> JsonValue {
+#[inline]
+fn dt64_effective_tick_prec(prec: u8) -> u32 {
+    if prec >= 7 { 9 } else { u32::from(prec) }
+}
+
+/// Convert a finite Unix-seconds float whose integer part satisfies `|whole| < 10_000_000_000`
+/// (covering both fractional values like `1704067200.5` and exact-second floats like
+/// `1704067200.0`, while leaving raw ms/us/ns tick floats like `1704067200500.0` untouched) into
+/// signed 64-bit `DateTime64(prec)` ticks (`10^-p` s for `prec <= 6`, `10^-9` s for `prec >= 7`),
+/// rounding half away from zero to match [`parse_decimal_unix_seconds_to_dt64_ticks`].
+pub(crate) fn f64_unix_seconds_to_dt64_ticks(f: f64, prec: u8) -> Option<Result<i64>> {
+    if !f.is_finite() {
+        return None;
+    }
+    let whole_f = f.trunc();
+    if whole_f.abs() >= 10_000_000_000.0 {
+        return None;
+    }
+    let eff_prec = dt64_effective_tick_prec(prec);
+    let ticks_per_sec = 10i128.pow(eff_prec);
+    let whole = whole_f as i128;
+    let frac = f - whole_f;
+    let frac_ticks = (frac * (ticks_per_sec as f64)).round() as i128;
+    Some(
+        whole
+            .checked_mul(ticks_per_sec)
+            .and_then(|w| w.checked_add(frac_ticks))
+            .and_then(|t| i64::try_from(t).ok())
+            .ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
+                ))
+            }),
+    )
+}
+
+/// Parse a signed decimal Unix-seconds string (e.g. `"1704067200.5"`, `"1704067200.0"`, `"-0.5"`)
+/// whose integer part has `|whole| < 10_000_000_000` into exact `DateTime64(prec)` ticks,
+/// rounding half away from zero to match [`f64_unix_seconds_to_dt64_ticks`].
+/// Returns `None` if `s` is not a decimal Unix-seconds string (e.g. ISO string, pure integer,
+/// or millisecond/microsecond magnitude decimal string).
+fn parse_decimal_unix_seconds_to_dt64_ticks(s: &str, prec: u8) -> Option<Result<i64>> {
+    let t = s.trim();
+    let (int_raw, frac_part) = t.split_once('.')?;
+    if int_raw.is_empty()
+        || frac_part.is_empty()
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (neg, int_digits) = if let Some(r) = int_raw.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = int_raw.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, int_raw)
+    };
+    if int_digits.is_empty() || !int_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole_abs = int_digits.parse::<u128>().ok()?;
+    if whole_abs >= 10_000_000_000 {
+        return None;
+    }
+    let eff_prec = dt64_effective_tick_prec(prec);
+    let ticks_per_sec = 10i128.pow(eff_prec);
+    let mut frac_ticks = 0i128;
+    let frac_bytes = frac_part.as_bytes();
+    for i in 0..(eff_prec as usize) {
+        let d = if i < frac_bytes.len() {
+            (frac_bytes[i] - b'0') as i128
+        } else {
+            0
+        };
+        frac_ticks = frac_ticks * 10 + d;
+    }
+    let round_up = frac_bytes
+        .get(eff_prec as usize)
+        .is_some_and(|&d| d >= b'5');
+    let abs_ticks = (whole_abs as i128)
+        .checked_mul(ticks_per_sec)
+        .and_then(|w| w.checked_add(frac_ticks))
+        .and_then(|w| w.checked_add(i128::from(round_up)));
+    let signed_ticks = abs_ticks.and_then(|v| if neg { v.checked_neg() } else { Some(v) });
+    Some(
+        signed_ticks
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "DateTime64({prec}) value '{t}' is outside signed 64-bit range"
+                ))
+            }),
+    )
+}
+
+/// Parse a signed decimal Unix-epoch string (e.g. `"1704067200.5"`, `"-0.5"`) into signed Unix
+/// nanoseconds for temporal readers when pre-existing decimal strings are stored on disk.
+pub(crate) fn parse_decimal_epoch_str_to_unix_ns_signed(s: &str) -> Option<i64> {
+    if let Some(res) = parse_decimal_unix_seconds_to_dt64_ticks(s, 9) {
+        return res.ok();
+    }
+    let t = s.trim();
+    if t.contains('.') && t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return parse_timestamp_str_to_ns(t).and_then(|u| i64::try_from(u).ok());
+    }
+    None
+}
+
+fn coerce_datetime_value(val: &JsonValue, prec: u8, is_dt64: bool) -> JsonValue {
     if crate::cluster::apply_level::epoch_datetime_compare_active()
         && let JsonValue::String(s) = val
         && let Ok(u) = s.trim().parse::<u64>()
@@ -8986,6 +9373,23 @@ fn coerce_datetime_value(val: &JsonValue, prec: u8) -> JsonValue {
             Some(d) => JsonValue::Int((u / d) as i64),
             None => JsonValue::String(u.to_string()),
         };
+    }
+    if is_dt64
+        && !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+    {
+        match val {
+            JsonValue::Float(f) => {
+                if let Some(Ok(ticks)) = f64_unix_seconds_to_dt64_ticks(*f, prec) {
+                    return JsonValue::Int(ticks);
+                }
+            }
+            JsonValue::String(s) => {
+                if let Some(Ok(ticks)) = parse_decimal_unix_seconds_to_dt64_ticks(s, prec) {
+                    return JsonValue::Int(ticks);
+                }
+            }
+            _ => {}
+        }
     }
     coerce_i64_or_preserve(val)
 }
@@ -9047,40 +9451,269 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
     }
 }
 
-/// Select the first `Variant` member that matches `val`'s native JSON kind.
-/// Shared by write-side `coerce_value_inner` and read-side level-2 float-string coercion
-/// so `Variant` container dispatch cannot diverge between memtables, predicates, and segments.
+#[inline]
+fn variant_member_matches_kind(ty: &CustomColType, val: &JsonValue) -> bool {
+    let inner = match ty {
+        CustomColType::Nullable(i) | CustomColType::LowCardinality(i) => i.as_ref(),
+        other => other,
+    };
+    matches!(
+        (inner, val),
+        (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
+            | (CustomColType::Bool, JsonValue::Bool(_))
+            | (
+                CustomColType::Int8
+                    | CustomColType::Int16
+                    | CustomColType::Int32
+                    | CustomColType::Int64
+                    | CustomColType::Int128
+                    | CustomColType::UInt8
+                    | CustomColType::UInt16
+                    | CustomColType::UInt32
+                    | CustomColType::UInt64
+                    | CustomColType::UInt128,
+                JsonValue::Int(_) | JsonValue::UInt(_),
+            )
+            | (
+                CustomColType::Float32
+                    | CustomColType::Float64
+                    | CustomColType::Decimal { .. },
+                JsonValue::Float(_),
+            )
+            | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
+            | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
+    )
+}
+
+fn variant_member_fits(
+    ty: &CustomColType,
+    val: &JsonValue,
+    allow_widen: bool,
+    allow_null_in_non_nullable: bool,
+) -> bool {
+    if matches!(val, JsonValue::Null) {
+        return allow_null_in_non_nullable
+            || ty.is_nullable()
+            || matches!(ty, CustomColType::Dynamic);
+    }
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            variant_member_fits(inner, val, allow_widen, allow_null_in_non_nullable)
+        }
+        CustomColType::Dynamic => true,
+        CustomColType::Variant(inner_types) => inner_types
+            .iter()
+            .any(|it| variant_member_fits(it, val, allow_widen, allow_null_in_non_nullable)),
+        CustomColType::Bool => matches!(val, JsonValue::Bool(_)),
+        CustomColType::String => matches!(val, JsonValue::String(_)),
+        CustomColType::FixedString(max_bytes) => {
+            matches!(val, JsonValue::String(s) if s.len() <= *max_bytes)
+        }
+        CustomColType::Int8 => match val {
+            JsonValue::Int(i) => i8::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i8::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int16 => match val {
+            JsonValue::Int(i) => i16::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i16::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int32 => match val {
+            JsonValue::Int(i) => i32::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i32::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int64 => match val {
+            JsonValue::Int(_) => true,
+            JsonValue::UInt(u) => i64::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int128 => matches!(val, JsonValue::Int(_) | JsonValue::UInt(_)),
+        CustomColType::UInt8 => match val {
+            JsonValue::Int(i) => u8::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u8::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt16 => match val {
+            JsonValue::Int(i) => u16::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u16::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt32 => match val {
+            JsonValue::Int(i) => u32::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u32::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt64 | CustomColType::UInt128 => match val {
+            JsonValue::Int(i) => *i >= 0,
+            JsonValue::UInt(_) => true,
+            _ => false,
+        },
+        CustomColType::Float32 => match val {
+            JsonValue::Float(f) => f.is_nan() || ((*f as f32) as f64) == *f,
+            JsonValue::Int(i) if allow_widen => ((*i as f32) as i128) == (*i as i128),
+            JsonValue::UInt(u) if allow_widen => ((*u as f32) as u128) == (*u as u128),
+            _ => false,
+        },
+        CustomColType::Float64 => match val {
+            JsonValue::Float(_) => true,
+            JsonValue::Int(i) if allow_widen => ((*i as f64) as i128) == (*i as i128),
+            JsonValue::UInt(u) if allow_widen => ((*u as f64) as u128) == (*u as u128),
+            _ => false,
+        },
+        CustomColType::Decimal { precision, scale } => match val {
+            JsonValue::Float(f) if f.is_finite() => {
+                let factor = 10f64.powi(i32::from(*scale));
+                let scaled = *f * factor;
+                scaled.is_finite()
+                    && (scaled.round() / factor) == *f
+                    && scaled.round().abs() < 10f64.powi(i32::from(*precision))
+            }
+            JsonValue::Int(i) if allow_widen && *precision >= *scale => {
+                let int_digits = *precision - *scale;
+                let fits_digits =
+                    int_digits >= 19 || (*i as i128).unsigned_abs() < 10u128.pow(u32::from(int_digits));
+                fits_digits && ((*i as f64) as i128) == (*i as i128)
+            }
+            JsonValue::UInt(u) if allow_widen && *precision >= *scale => {
+                let int_digits = *precision - *scale;
+                let fits_digits =
+                    int_digits >= 20 || (*u as u128) < 10u128.pow(u32::from(int_digits));
+                fits_digits && ((*u as f64) as u128) == (*u as u128)
+            }
+            _ => false,
+        },
+        CustomColType::Array(elem_ty) => match val {
+            JsonValue::Array(items) => items.iter().all(|item| {
+                variant_member_fits(elem_ty, item, allow_widen, allow_null_in_non_nullable)
+            }),
+            _ => false,
+        },
+        CustomColType::Tuple(elem_tys) => match val {
+            JsonValue::Array(items) => {
+                items.len() == elem_tys.len()
+                    && items.iter().zip(elem_tys.iter()).all(|(item, et)| {
+                        variant_member_fits(et, item, allow_widen, allow_null_in_non_nullable)
+                    })
+            }
+            _ => false,
+        },
+        CustomColType::Json => matches!(val, JsonValue::Object(_)),
+        CustomColType::Map(kty, vty) => match val {
+            JsonValue::Object(map) => map.iter().all(|(k, v)| {
+                variant_map_key_fits_exact(kty, k)
+                    && variant_member_fits(vty, v, allow_widen, allow_null_in_non_nullable)
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
+    variant_member_fits(ty, val, false, false)
+}
+
+fn variant_map_key_fits_exact(kty: &CustomColType, k: &str) -> bool {
+    match kty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            variant_map_key_fits_exact(inner, k)
+        }
+        CustomColType::Dynamic | CustomColType::String => true,
+        CustomColType::FixedString(max_bytes) => k.len() <= *max_bytes,
+        CustomColType::Bool => matches!(
+            k.trim().to_ascii_lowercase().as_str(),
+            "true" | "false" | "1" | "0"
+        ),
+        CustomColType::Int8 => k.trim().parse::<i8>().is_ok(),
+        CustomColType::Int16 => k.trim().parse::<i16>().is_ok(),
+        CustomColType::Int32 => k.trim().parse::<i32>().is_ok(),
+        CustomColType::Int64 => k.trim().parse::<i64>().is_ok(),
+        CustomColType::Int128 => k.trim().parse::<i128>().is_ok(),
+        CustomColType::UInt8 => k.trim().parse::<u8>().is_ok(),
+        CustomColType::UInt16 => k.trim().parse::<u16>().is_ok(),
+        CustomColType::UInt32 => k.trim().parse::<u32>().is_ok(),
+        CustomColType::UInt64 => k.trim().parse::<u64>().is_ok(),
+        CustomColType::UInt128 => k.trim().parse::<u128>().is_ok(),
+        CustomColType::Float32 => k
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|f| f.is_nan() || ((f as f32) as f64) == f),
+        CustomColType::Float64 => k.trim().parse::<f64>().is_ok(),
+        CustomColType::Decimal { precision, scale } => k.trim().parse::<f64>().is_ok_and(|f| {
+            variant_member_fits_exact(
+                &CustomColType::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                },
+                &JsonValue::Float(f),
+            )
+        }),
+        _ => false,
+    }
+}
+
+#[inline]
+fn variant_member_matches_kind_legacy(ty: &CustomColType, val: &JsonValue) -> bool {
+    matches!(
+        (ty, val),
+        (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
+            | (CustomColType::Bool, JsonValue::Bool(_))
+            | (
+                CustomColType::Int8
+                    | CustomColType::Int16
+                    | CustomColType::Int32
+                    | CustomColType::Int64
+                    | CustomColType::UInt8
+                    | CustomColType::UInt16
+                    | CustomColType::UInt32
+                    | CustomColType::UInt64,
+                JsonValue::Int(_),
+            )
+            | (
+                CustomColType::Float32
+                    | CustomColType::Float64
+                    | CustomColType::Decimal { .. },
+                JsonValue::Float(_),
+            )
+            | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
+            | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
+    )
+}
+
+/// Select the best `Variant` member for `val`: under apply level 3+, prefer the first
+/// kind-matching member that represents `val` losslessly (range, precision/scale, length,
+/// parseable map keys, and nested element types) before falling back to declared order. Shared by
+/// write-side `coerce_value_inner` and read-side float-string coercion so `Variant` container
+/// dispatch cannot diverge between memtables, predicates, and segments.
 #[inline]
 fn variant_matching_member<'a>(
     types: &'a [CustomColType],
     val: &JsonValue,
 ) -> Option<&'a CustomColType> {
-    types.iter().find(|ty| {
-        matches!(
-            (ty, val),
-            (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
-                | (CustomColType::Bool, JsonValue::Bool(_))
-                | (
-                    CustomColType::Int8
-                        | CustomColType::Int16
-                        | CustomColType::Int32
-                        | CustomColType::Int64
-                        | CustomColType::UInt8
-                        | CustomColType::UInt16
-                        | CustomColType::UInt32
-                        | CustomColType::UInt64,
-                    JsonValue::Int(_),
-                )
-                | (
-                    CustomColType::Float32
-                        | CustomColType::Float64
-                        | CustomColType::Decimal { .. },
-                    JsonValue::Float(_),
-                )
-                | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
-                | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
-        )
-    })
+    if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+        return types.iter().find(|ty| variant_member_matches_kind_legacy(ty, val));
+    }
+    for (allow_widen, allow_null) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+    ] {
+        if let Some(exact) = types.iter().find(|ty| {
+            variant_member_matches_kind(ty, val)
+                && variant_member_fits(ty, val, allow_widen, allow_null)
+        }) {
+            return Some(exact);
+        }
+    }
+    // When no member fits losslessly, fall back to the narrower legacy matcher rather than
+    // clamping out-of-range integer values (such as negative ints on `UInt128` or `u64::MAX` on
+    // `Int64`) that prior releases preserved unchanged.
+    types
+        .iter()
+        .find(|ty| variant_member_matches_kind_legacy(ty, val))
 }
 
 #[inline]
@@ -12137,9 +12770,7 @@ impl CustomColDef {
         }
         match ty {
             CustomColType::DateTime64(prec) | CustomColType::DateTime64Tz(prec, _) => {
-                if !crate::cluster::apply_level::replicated_apply_below(
-                    crate::cluster::apply_level::LEVEL_STRICT_DATETIME64_RANGE,
-                ) {
+                if !crate::cluster::apply_level::legacy_strict_datetime64_range_active() {
                     validate_datetime64_value(&self.name, *prec, value)?;
                 }
                 return Ok(self.col_type.coerce_write_value(value));
@@ -12233,11 +12864,30 @@ fn validate_datetime64_value(col_name: &str, prec: u8, value: &JsonValue) -> Res
                     "column '{col_name}' DateTime64({prec}) numeric value is outside signed 64-bit range"
                 )));
             }
+            if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+                && let Some(res) = f64_unix_seconds_to_dt64_ticks(*f, prec)
+            {
+                res.map_err(|_| {
+                    DbError::InvalidArgument(format!(
+                        "column '{col_name}' DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
+                    ))
+                })?;
+            }
             Ok(())
         }
         JsonValue::String(s) => {
             let t = s.trim();
             if t.is_empty() {
+                return Ok(());
+            }
+            if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+                && let Some(res) = parse_decimal_unix_seconds_to_dt64_ticks(t, prec)
+            {
+                res.map_err(|_| {
+                    DbError::InvalidArgument(format!(
+                        "column '{col_name}' DateTime64({prec}) value '{t}' exceeds signed 64-bit range"
+                    ))
+                })?;
                 return Ok(());
             }
             // Pure integer string: verify signed 64-bit range without changing in-range semantics.
@@ -13934,6 +14584,7 @@ struct CtsegMeta {
     cols_by_id: HashMap<u32, CtsegColEntry>,
     json_subcols: HashMap<(u32, String), JsonSubcolMeta>,
     json_residual_blooms: HashMap<u32, JsonResidualBloom>,
+    json_dotted_meta: HashMap<u32, JsonDottedMeta>,
     pgm_index: Option<CtsegPgmIndex>,
     text_indexes: HashMap<u32, CtsegTextIndex>,
     tde_encrypted: bool,
@@ -17630,9 +18281,15 @@ impl CustomTableStore {
                 continue;
             };
             let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(&snap);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(&snap);
             let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || read_all_rows_evolved_locked(&snap, true, old_kr.as_ref()),
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || read_all_rows_evolved_locked(&snap, true, old_kr.as_ref()),
+                    )
+                },
             )?;
             snapshots.push((
                 tname.clone(),
@@ -17717,10 +18374,16 @@ impl CustomTableStore {
             let (rows, was_clean, was_clean_l2) = if TdeTableVersion::of(&cur) != snap_info.version
             {
                 let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(&cur);
+                let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(&cur);
                 let fresh_rows =
                     crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                         legacy_coercion,
-                        || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                            )
+                        },
                     )?;
                 (fresh_rows, cur.clean_deduped, cur.clean_deduped_level2)
             } else {
@@ -17868,10 +18531,17 @@ impl CustomTableStore {
                         };
                         let legacy_coercion =
                             self.node_local_legacy_relational_coercion_for_table(&cur);
+                        let legacy_variant =
+                            self.node_local_legacy_variant_exact_fit_for_table(&cur);
                         let fresh_rows =
                             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                                 legacy_coercion,
-                                || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                                || {
+                                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                        legacy_variant,
+                                        || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                                    )
+                                },
                             )?;
                         let was_clean = cur.clean_deduped;
                         let was_clean_l2 = cur.clean_deduped_level2;
@@ -30168,32 +30838,66 @@ impl CustomTableStore {
         {
             let per_seg = (total_workers / seg_workers).max(1);
             let segs_ref = active_segs.as_slice();
+            let seg_out_mem = CtAtomicMemGuard::current();
+            let seg_out_mem_ref = &seg_out_mem;
             let results = run_scoped_map(seg_workers, segs_ref.len(), |i| {
+                seg_out_mem_ref.check()?;
                 ct_query_check()?;
-                eval_seg_time_bucket(segs_ref[i], Some(per_seg), false, None)
+                let out = eval_seg_time_bucket(segs_ref[i], Some(per_seg), false, None)?;
+                let mut seg_est = 0usize;
+                if let Some((SegmentAggOut::Mergeable(ref seg_groups), _)) = out {
+                    let mut batch = 0usize;
+                    for (gidx, (gkey, _)) in seg_groups.iter().enumerate() {
+                        batch = batch
+                            .saturating_add(estimate_canonical_keys_bytes(gkey))
+                            .saturating_add(keys_acc_base);
+                        if (gidx & 255) == 255 {
+                            seg_out_mem_ref.reserve(batch)?;
+                            seg_est = seg_est.saturating_add(batch);
+                            batch = 0;
+                        }
+                    }
+                    if batch > 0 {
+                        seg_out_mem_ref.reserve(batch)?;
+                        seg_est = seg_est.saturating_add(batch);
+                    }
+                }
+                Ok::<_, DbError>((out, seg_est))
             });
             for res in results {
-                let Some((SegmentAggOut::Mergeable(seg_groups), sk)) = res? else {
+                let (out, seg_est) = res?;
+                let Some((SegmentAggOut::Mergeable(seg_groups), sk)) = out else {
+                    seg_out_mem.release(seg_est);
                     return Ok(None);
                 };
                 pgm_tiles_skipped = pgm_tiles_skipped.saturating_add(sk);
                 let mut seg_batch = 0usize;
+                let mut seg_drained = 0usize;
+                let mut seg_released = 0usize;
                 for (gidx, (gkey, seg_accs)) in seg_groups.into_iter().enumerate() {
-                    if (gidx & 255) == 0 {
-                        keys_mem.reserve(seg_batch)?;
-                        seg_batch = 0;
-                    }
+                    let entry_bytes =
+                        estimate_canonical_keys_bytes(&gkey).saturating_add(keys_acc_base);
+                    seg_drained = seg_drained.saturating_add(entry_bytes);
                     if let Some(existing) = global_groups.get_mut(&gkey) {
                         for (dst, src) in existing.iter_mut().zip(seg_accs) {
                             dst.merge(src);
                         }
                     } else {
-                        seg_batch = seg_batch
-                            .saturating_add(estimate_canonical_keys_bytes(&gkey))
-                            .saturating_add(keys_acc_base);
+                        seg_batch = seg_batch.saturating_add(entry_bytes);
                         global_groups.insert(gkey, seg_accs);
                     }
+                    if (gidx & 255) == 255 {
+                        seg_out_mem.release(seg_drained);
+                        seg_released = seg_released.saturating_add(seg_drained);
+                        seg_drained = 0;
+                        if seg_batch > 0 {
+                            keys_mem.reserve(seg_batch)?;
+                            seg_batch = 0;
+                        }
+                    }
                 }
+                let rem = seg_est.saturating_sub(seg_released).max(seg_drained);
+                seg_out_mem.release(rem);
                 if seg_batch > 0 {
                     keys_mem.reserve(seg_batch)?;
                 }
@@ -35547,14 +36251,24 @@ impl CustomTableStore {
                         let meta = match crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                             self.node_local_legacy_relational_coercion_for_table(state),
                             || {
-                                write_ctseg_file_with_profile(
-                                    &new_path,
-                                    new_id,
-                                    &state.schema,
-                                    &out_rows,
-                                    next_seq,
-                                    kr.as_ref(),
-                                    self.compression_profile(),
+                                crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                                    self.node_local_legacy_json_shred_for_table(state),
+                                    || {
+                                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                            self.node_local_legacy_variant_exact_fit_for_table(state),
+                                            || {
+                                                write_ctseg_file_with_profile(
+                                                    &new_path,
+                                                    new_id,
+                                                    &state.schema,
+                                                    &out_rows,
+                                                    next_seq,
+                                                    kr.as_ref(),
+                                                    self.compression_profile(),
+                                                )
+                                            },
+                                        )
+                                    },
                                 )
                             },
                         ) {
@@ -35983,7 +36697,17 @@ impl CustomTableStore {
             st.clean_deduped_level2 = state.clean_deduped_level2;
             st.applied_raft_indices = state.applied_raft_indices.clone();
             st.applied_raft_steps = state.applied_raft_steps.clone();
-            let rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
+            let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
+            let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || read_all_rows_evolved_locked(state, true, kr.as_ref()),
+                    )
+                },
+            )?;
             let committed = self
                 .replace_all_data_in_dir_locked(
                     new_name,
@@ -36338,11 +37062,11 @@ impl CustomTableStore {
         }
     }
 
-    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+    fn shard_apply_level_below(&self, shard_id: u32, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && let Some(&lvl) = levels.get(&shard_id)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
         let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
@@ -36354,9 +37078,55 @@ impl CustomTableStore {
                 .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
         }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
         true
+    }
+
+    fn store_wide_apply_level_below(&self, min_level: u32) -> bool {
+        if let Ok(levels) = self.shard_apply_levels.read()
+            && !levels.is_empty()
+        {
+            return levels.values().any(|&lvl| lvl < min_level);
+        }
+        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+            return false;
+        }
+        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
+            return true;
+        };
+        let Ok(entries) = fs::read_dir(&mr_dir) else {
+            return true;
+        };
+        let mut saw_shard = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("shard_") {
+                continue;
+            }
+            saw_shard = true;
+            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                Ok(Some(lvl)) if lvl >= min_level => {}
+                _ => return true,
+            }
+        }
+        !saw_shard
+    }
+
+    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        self.shard_apply_level_below(
+            shard_id,
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
     }
 
     /// Returns `true` when a node-local maintenance rewrite (`flush_state_locked`,
@@ -36393,45 +37163,90 @@ impl CustomTableStore {
     }
 
     fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
-        if let Ok(levels) = self.shard_apply_levels.read()
-            && !levels.is_empty()
-        {
-            return levels
-                .values()
-                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    /// Returns `true` when a node-local segment write (`flush_state_locked`, compaction, TDE
+    /// rewrite, snapshot chunk import, or NDJSON ingest) on `state` must preserve pre-level-3
+    /// shredded JSON residual Bloom behavior.
+    fn node_local_legacy_json_shred_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+            return true;
         }
-        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
-        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
-        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
             return false;
         }
-        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
-            return true;
-        };
-        let Ok(entries) = fs::read_dir(&mr_dir) else {
-            return true;
-        };
-        let mut saw_shard = false;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("shard_") {
-                continue;
-            }
-            saw_shard = true;
-            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
-            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
-                Ok(Some(lvl))
-                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
-                _ => return true,
-            }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| {
+                    self.shard_apply_level_below(
+                        sid,
+                        crate::cluster::apply_level::LEVEL_JSON_SHRED_ALT_SPELLING_AND_OBJ,
+                    )
+                });
         }
-        !saw_shard
+        self.node_local_legacy_json_shred_store_wide()
+    }
+
+    fn node_local_legacy_json_shred_store_wide(&self) -> bool {
+        if crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_JSON_SHRED_ALT_SPELLING_AND_OBJ,
+        )
+    }
+
+    /// Returns `true` when a node-local segment-evolution read/rewrite on `state` must preserve
+    /// pre-level-3 declared-order `Variant` member dispatch.
+    fn node_local_legacy_variant_exact_fit_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| {
+                    self.shard_apply_level_below(
+                        sid,
+                        crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH,
+                    )
+                });
+        }
+        self.node_local_legacy_variant_exact_fit_store_wide()
+    }
+
+    fn node_local_legacy_variant_exact_fit_store_wide(&self) -> bool {
+        if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH,
+        )
     }
 
     /// Compact `table` with explicit TTL and delete-row options.
@@ -36731,16 +37546,22 @@ impl CustomTableStore {
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
         check_shutdown()?;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
             || {
-                read_all_rows_evolved_projected_locked_cancellable(
-                    state,
-                    required_compact_cols.as_ref(),
-                    true,
-                    true,
-                    kr.as_ref(),
-                    shutdown_cancel,
+                crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                    legacy_variant,
+                    || {
+                        read_all_rows_evolved_projected_locked_cancellable(
+                            state,
+                            required_compact_cols.as_ref(),
+                            true,
+                            true,
+                            kr.as_ref(),
+                            shutdown_cancel,
+                        )
+                    },
                 )
             },
         )?;
@@ -36757,12 +37578,17 @@ impl CustomTableStore {
                 crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                     legacy_coercion,
                     || {
-                        resolve_engine_final_for_compaction_cancellable(
-                            &all_rows,
-                            &state.schema,
-                            &state.col_types,
-                            opts.keep_delete_rows,
-                            shutdown_cancel,
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || {
+                                resolve_engine_final_for_compaction_cancellable(
+                                    &all_rows,
+                                    &state.schema,
+                                    &state.col_types,
+                                    opts.keep_delete_rows,
+                                    shutdown_cancel,
+                                )
+                            },
                         )
                     },
                 )?
@@ -38164,38 +38990,53 @@ impl CustomTableStore {
         };
 
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let merged_cols: Option<Vec<MergedColOut>> =
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || -> Result<Option<Vec<MergedColOut>>> {
-                    if cols_slice.len() >= 2 {
-                        let cap_workers = if total_rows >= 2_000_000 {
-                            4
-                        } else {
-                            cols_slice.len()
-                        };
-                        let workers = ct_worker_count().min(cols_slice.len()).min(cap_workers);
-                        let results = run_scoped_map(workers, cols_slice.len(), |idx| {
-                            merge_one_col(&cols_slice[idx])
-                        });
-                        let mut out = Vec::with_capacity(cols_slice.len());
-                        for item in results {
-                            let Some(triple) = item? else {
-                                return Ok(None);
-                            };
-                            out.push(triple);
-                        }
-                        Ok(Some(out))
-                    } else {
-                        let mut out = Vec::with_capacity(cols_slice.len());
-                        for col in cols_slice {
-                            let Some(triple) = merge_one_col(col)? else {
-                                return Ok(None);
-                            };
-                            out.push(triple);
-                        }
-                        Ok(Some(out))
-                    }
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                        legacy_jshred,
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || -> Result<Option<Vec<MergedColOut>>> {
+                                    if cols_slice.len() >= 2 {
+                                        let cap_workers = if total_rows >= 2_000_000 {
+                                            4
+                                        } else {
+                                            cols_slice.len()
+                                        };
+                                        let workers = ct_worker_count()
+                                            .min(cols_slice.len())
+                                            .min(cap_workers);
+                                        let results =
+                                            run_scoped_map(workers, cols_slice.len(), |idx| {
+                                                merge_one_col(&cols_slice[idx])
+                                            });
+                                        let mut out = Vec::with_capacity(cols_slice.len());
+                                        for item in results {
+                                            let Some(triple) = item? else {
+                                                return Ok(None);
+                                            };
+                                            out.push(triple);
+                                        }
+                                        Ok(Some(out))
+                                    } else {
+                                        let mut out = Vec::with_capacity(cols_slice.len());
+                                        for col in cols_slice {
+                                            let Some(triple) = merge_one_col(col)? else {
+                                                return Ok(None);
+                                            };
+                                            out.push(triple);
+                                        }
+                                        Ok(Some(out))
+                                    }
+                                },
+                            )
+                        },
+                    )
                 },
             )?;
         let Some(merged_cols) = merged_cols else {
@@ -39058,10 +39899,16 @@ impl CustomTableStore {
         for name in names {
             let st = &guard[name];
             // Keep the unversioned state-object encoding identical to earlier builds (legacy
-            // segment-evolution coercion and no `non_finite_floats` side list).
+            // segment-evolution coercion, legacy Variant dispatch, and no `non_finite_floats`
+            // side list).
             let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 true,
-                || read_all_rows_evolved_locked(st, true, kr.as_ref()),
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        true,
+                        || read_all_rows_evolved_locked(st, true, kr.as_ref()),
+                    )
+                },
             )?;
             let mut obj = BTreeMap::new();
             obj.insert("schema".into(), st.schema.to_json());
@@ -39233,13 +40080,25 @@ impl CustomTableStore {
                 let mut next_seg_id = 1u64;
                 if !rows.is_empty() {
                     let seg_path = ctseg_path_in(&stage_table_dir, next_seg_id);
-                    let meta = write_ctseg_file(
-                        &seg_path,
-                        next_seg_id,
-                        schema,
-                        rows,
-                        *next_seq,
-                        kr.as_ref(),
+                    let legacy_jshred = self.node_local_legacy_json_shred_store_wide();
+                    let legacy_variant = self.node_local_legacy_variant_exact_fit_store_wide();
+                    let meta = crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                        legacy_jshred,
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || {
+                                    write_ctseg_file(
+                                        &seg_path,
+                                        next_seg_id,
+                                        schema,
+                                        rows,
+                                        *next_seq,
+                                        kr.as_ref(),
+                                    )
+                                },
+                            )
+                        },
                     )?;
                     segments.push(meta);
                     next_seg_id += 1;
@@ -39454,6 +40313,8 @@ impl CustomTableStore {
         let encode_non_finite =
             snapshot_apply_level >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
         let legacy_coercion = !encode_non_finite;
+        let legacy_variant =
+            snapshot_apply_level < crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH;
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && !unavail.is_empty()
         {
@@ -39620,7 +40481,20 @@ impl CustomTableStore {
                 let seg_rows =
                     crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                         legacy_coercion,
-                        || read_segment_rows_evolved(seg, &st.schema, None, true, kr.as_ref()),
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || {
+                                    read_segment_rows_evolved(
+                                        seg,
+                                        &st.schema,
+                                        None,
+                                        true,
+                                        kr.as_ref(),
+                                    )
+                                },
+                            )
+                        },
                     )?;
                 self.check_snapshot_export_pin(&st, name, cancel_generation)?;
                 for r in &seg_rows {
@@ -39631,7 +40505,12 @@ impl CustomTableStore {
             for mr in &st.memtable {
                 let r = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                     legacy_coercion,
-                    || materialize_memtable_row(mr, &st.schema, None),
+                    || {
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || materialize_memtable_row(mr, &st.schema, None),
+                        )
+                    },
                 );
                 push_row(&r)?;
             }
@@ -39948,13 +40827,25 @@ impl CustomTableStore {
             let next_seg_id = seg_id.saturating_add(1);
             let next_seq = state.next_seq.max(max_seq.saturating_add(1));
             let seg_path = ctseg_path_in(&table_dir, seg_id);
-            let meta = write_ctseg_file(
-                &seg_path,
-                seg_id,
-                &state.schema,
-                &rows,
-                next_seq,
-                kr.as_ref(),
+            let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
+            let meta = crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                legacy_jshred,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || {
+                            write_ctseg_file(
+                                &seg_path,
+                                seg_id,
+                                &state.schema,
+                                &rows,
+                                next_seq,
+                                kr.as_ref(),
+                            )
+                        },
+                    )
+                },
             )?;
             let clean_snap =
                 !state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty();
@@ -40069,119 +40960,133 @@ impl CustomTableStore {
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
         crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
-            || -> Result<()> {
-                if let Some(ref spec) = part_spec {
-                    let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
-                    let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
-                    for row in &state.memtable {
-                        let b = spec
-                            .bucket_for_json(row.data.get(pcol_name).unwrap_or(&JsonValue::Null));
-                        buckets.entry(b).or_default().push(row.clone());
-                    }
-                    let num_buckets = buckets.len();
-                    for (b_idx, (_, mut b_rows)) in buckets.into_iter().enumerate() {
-                        if !state.schema.order_by.is_empty()
-                            && !state.schema.engine.has_final_merge_semantics()
-                        {
-                            sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
-                        }
-                        let b_total = b_rows.len();
-                        let mut offset = 0usize;
-                        while offset < b_total {
-                            let end = next_ctseg_chunk_end(
-                                &b_rows,
-                                offset,
-                                chunk_size,
-                                MAX_CTSEG_RAW_BYTES,
-                            );
-                            let slice = &b_rows[offset..end];
-                            let chunk_next_seq = if b_idx + 1 == num_buckets && end == b_total {
-                                state.next_seq
-                            } else {
-                                slice
-                                    .iter()
-                                    .map(|r| r.write_seq)
-                                    .max()
-                                    .unwrap_or(0)
-                                    .saturating_add(1)
-                            };
-                            let seg_id = next_seg_id;
-                            next_seg_id = next_seg_id.saturating_add(1);
-                            let seg_path = ctseg_path_in(&table_dir, seg_id);
-                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                                &seg_path,
-                                seg_id,
-                                &state.schema,
-                                slice,
-                                chunk_next_seq,
-                                kr.as_ref(),
-                                self.compression_profile(),
-                                &retired_keys,
-                            ) {
-                                Ok(m) => m,
-                                Err(err) => {
-                                    for p in &written_paths {
-                                        remove_ctseg_and_sidecars(p);
+            || {
+                crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                    legacy_jshred,
+                    || {
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || -> Result<()> {
+                                if let Some(ref spec) = part_spec {
+                                    let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
+                                    let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
+                                    for row in &state.memtable {
+                                        let b = spec.bucket_for_json(
+                                            row.data.get(pcol_name).unwrap_or(&JsonValue::Null),
+                                        );
+                                        buckets.entry(b).or_default().push(row.clone());
                                     }
-                                    return Err(err);
+                                    let num_buckets = buckets.len();
+                                    for (b_idx, (_, mut b_rows)) in buckets.into_iter().enumerate() {
+                                        if !state.schema.order_by.is_empty()
+                                            && !state.schema.engine.has_final_merge_semantics()
+                                        {
+                                            sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
+                                        }
+                                        let b_total = b_rows.len();
+                                        let mut offset = 0usize;
+                                        while offset < b_total {
+                                            let end = next_ctseg_chunk_end(
+                                                &b_rows,
+                                                offset,
+                                                chunk_size,
+                                                MAX_CTSEG_RAW_BYTES,
+                                            );
+                                            let slice = &b_rows[offset..end];
+                                            let chunk_next_seq =
+                                                if b_idx + 1 == num_buckets && end == b_total {
+                                                    state.next_seq
+                                                } else {
+                                                    slice
+                                                        .iter()
+                                                        .map(|r| r.write_seq)
+                                                        .max()
+                                                        .unwrap_or(0)
+                                                        .saturating_add(1)
+                                                };
+                                            let seg_id = next_seg_id;
+                                            next_seg_id = next_seg_id.saturating_add(1);
+                                            let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                                &seg_path,
+                                                seg_id,
+                                                &state.schema,
+                                                slice,
+                                                chunk_next_seq,
+                                                kr.as_ref(),
+                                                self.compression_profile(),
+                                                &retired_keys,
+                                            ) {
+                                                Ok(m) => m,
+                                                Err(err) => {
+                                                    for p in &written_paths {
+                                                        remove_ctseg_and_sidecars(p);
+                                                    }
+                                                    return Err(err);
+                                                }
+                                            };
+                                            written_paths.push(seg_path);
+                                            new_metas.push(meta);
+                                            offset = end;
+                                        }
+                                    }
+                                } else {
+                                    let total = state.memtable.len();
+                                    let mut offset = 0usize;
+                                    while offset < total {
+                                        let end = next_ctseg_chunk_end(
+                                            &state.memtable,
+                                            offset,
+                                            chunk_size,
+                                            MAX_CTSEG_RAW_BYTES,
+                                        );
+                                        let slice = &state.memtable[offset..end];
+                                        let chunk_next_seq = if end == total {
+                                            state.next_seq
+                                        } else {
+                                            slice
+                                                .iter()
+                                                .map(|r| r.write_seq)
+                                                .max()
+                                                .unwrap_or(0)
+                                                .saturating_add(1)
+                                        };
+                                        let seg_id = next_seg_id;
+                                        next_seg_id = next_seg_id.saturating_add(1);
+                                        let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                        let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                            &seg_path,
+                                            seg_id,
+                                            &state.schema,
+                                            slice,
+                                            chunk_next_seq,
+                                            kr.as_ref(),
+                                            self.compression_profile(),
+                                            &retired_keys,
+                                        ) {
+                                            Ok(m) => m,
+                                            Err(err) => {
+                                                for p in &written_paths {
+                                                    remove_ctseg_and_sidecars(p);
+                                                }
+                                                return Err(err);
+                                            }
+                                        };
+                                        written_paths.push(seg_path);
+                                        new_metas.push(meta);
+                                        offset = end;
+                                    }
                                 }
-                            };
-                            written_paths.push(seg_path);
-                            new_metas.push(meta);
-                            offset = end;
-                        }
-                    }
-                } else {
-                    let total = state.memtable.len();
-                    let mut offset = 0usize;
-                    while offset < total {
-                        let end = next_ctseg_chunk_end(
-                            &state.memtable,
-                            offset,
-                            chunk_size,
-                            MAX_CTSEG_RAW_BYTES,
-                        );
-                        let slice = &state.memtable[offset..end];
-                        let chunk_next_seq = if end == total {
-                            state.next_seq
-                        } else {
-                            slice
-                                .iter()
-                                .map(|r| r.write_seq)
-                                .max()
-                                .unwrap_or(0)
-                                .saturating_add(1)
-                        };
-                        let seg_id = next_seg_id;
-                        next_seg_id = next_seg_id.saturating_add(1);
-                        let seg_path = ctseg_path_in(&table_dir, seg_id);
-                        let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                            &seg_path,
-                            seg_id,
-                            &state.schema,
-                            slice,
-                            chunk_next_seq,
-                            kr.as_ref(),
-                            self.compression_profile(),
-                            &retired_keys,
-                        ) {
-                            Ok(m) => m,
-                            Err(err) => {
-                                for p in &written_paths {
-                                    remove_ctseg_and_sidecars(p);
-                                }
-                                return Err(err);
-                            }
-                        };
-                        written_paths.push(seg_path);
-                        new_metas.push(meta);
-                        offset = end;
-                    }
-                }
-                Ok(())
+                                Ok(())
+                            },
+                        )
+                    },
+                )
             },
         )?;
 
@@ -40485,6 +41390,8 @@ impl CustomTableStore {
             } else {
                 self.node_local_legacy_relational_coercion_for_table(state)
             };
+            let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
             let chunk_raw_budget = if mark_clean_deduped {
                 COMPACT_CTSEG_MAX_RAW_BYTES
             } else {
@@ -40492,104 +41399,123 @@ impl CustomTableStore {
             };
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || -> Result<()> {
-                    if let Some(spec) = parse_time_partition_spec(&state.schema) {
-                        let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
-                        let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
-                        for (ridx, row) in rows.iter().enumerate() {
-                            if (ridx & 1023) == 0 {
-                                check_shutdown(&written_paths)?;
-                            }
-                            let b = spec.bucket_for_json(
-                                row.data.get(pcol_name).unwrap_or(&JsonValue::Null),
-                            );
-                            buckets.entry(b).or_default().push(row.clone());
-                        }
-                        for (_, mut b_rows) in buckets {
-                            check_shutdown(&written_paths)?;
-                            if !state.schema.order_by.is_empty()
-                                && !state.schema.engine.has_final_merge_semantics()
-                                && let Err(err) = sort_stored_rows_by_order_by_cancellable(
-                                    &mut b_rows,
-                                    &state.schema,
-                                    shutdown_cancel,
-                                )
-                            {
-                                for p in &written_paths {
-                                    remove_ctseg_and_sidecars(p);
-                                }
-                                return Err(err);
-                            }
-                            let mut offset = 0usize;
-                            while offset < b_rows.len() {
-                                check_shutdown(&written_paths)?;
-                                let end = next_ctseg_chunk_end(
-                                    &b_rows,
-                                    offset,
-                                    b_rows.len(),
-                                    chunk_raw_budget,
-                                );
-                                let slice = &b_rows[offset..end];
-                                let seg_id = next_seg_id;
-                                next_seg_id = next_seg_id.saturating_add(1);
-                                let seg_path = ctseg_path_in(&table_dir, seg_id);
-                                let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                                    &seg_path,
-                                    seg_id,
-                                    &state.schema,
-                                    slice,
-                                    state.next_seq,
-                                    kr,
-                                    self.compression_profile(),
-                                    &retired_keys,
-                                ) {
-                                    Ok(m) => m,
-                                    Err(err) => {
-                                        for p in &written_paths {
-                                            remove_ctseg_and_sidecars(p);
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                        legacy_jshred,
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || -> Result<()> {
+                                    if let Some(spec) = parse_time_partition_spec(&state.schema) {
+                                        let pcol_name =
+                                            state.schema.columns[spec.col_idx()].name.as_str();
+                                        let mut buckets: BTreeMap<i64, Vec<StoredRow>> =
+                                            BTreeMap::new();
+                                        for (ridx, row) in rows.iter().enumerate() {
+                                            if (ridx & 1023) == 0 {
+                                                check_shutdown(&written_paths)?;
+                                            }
+                                            let b = spec.bucket_for_json(
+                                                row.data
+                                                    .get(pcol_name)
+                                                    .unwrap_or(&JsonValue::Null),
+                                            );
+                                            buckets.entry(b).or_default().push(row.clone());
                                         }
-                                        return Err(err);
+                                        for (_, mut b_rows) in buckets {
+                                            check_shutdown(&written_paths)?;
+                                            if !state.schema.order_by.is_empty()
+                                                && !state.schema.engine.has_final_merge_semantics()
+                                                && let Err(err) =
+                                                    sort_stored_rows_by_order_by_cancellable(
+                                                        &mut b_rows,
+                                                        &state.schema,
+                                                        shutdown_cancel,
+                                                    )
+                                            {
+                                                for p in &written_paths {
+                                                    remove_ctseg_and_sidecars(p);
+                                                }
+                                                return Err(err);
+                                            }
+                                            let mut offset = 0usize;
+                                            while offset < b_rows.len() {
+                                                check_shutdown(&written_paths)?;
+                                                let end = next_ctseg_chunk_end(
+                                                    &b_rows,
+                                                    offset,
+                                                    b_rows.len(),
+                                                    chunk_raw_budget,
+                                                );
+                                                let slice = &b_rows[offset..end];
+                                                let seg_id = next_seg_id;
+                                                next_seg_id = next_seg_id.saturating_add(1);
+                                                let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                                let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                                    &seg_path,
+                                                    seg_id,
+                                                    &state.schema,
+                                                    slice,
+                                                    state.next_seq,
+                                                    kr,
+                                                    self.compression_profile(),
+                                                    &retired_keys,
+                                                ) {
+                                                    Ok(m) => m,
+                                                    Err(err) => {
+                                                        for p in &written_paths {
+                                                            remove_ctseg_and_sidecars(p);
+                                                        }
+                                                        return Err(err);
+                                                    }
+                                                };
+                                                written_paths.push(seg_path);
+                                                new_segments.push(meta);
+                                                offset = end;
+                                            }
+                                        }
+                                    } else {
+                                        let mut offset = 0usize;
+                                        while offset < rows.len() {
+                                            check_shutdown(&written_paths)?;
+                                            let end = next_ctseg_chunk_end(
+                                                rows,
+                                                offset,
+                                                rows.len(),
+                                                chunk_raw_budget,
+                                            );
+                                            let slice = &rows[offset..end];
+                                            let seg_id = next_seg_id;
+                                            next_seg_id = next_seg_id.saturating_add(1);
+                                            let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                                &seg_path,
+                                                seg_id,
+                                                &state.schema,
+                                                slice,
+                                                state.next_seq,
+                                                kr,
+                                                self.compression_profile(),
+                                                &retired_keys,
+                                            ) {
+                                                Ok(m) => m,
+                                                Err(err) => {
+                                                    for p in &written_paths {
+                                                        remove_ctseg_and_sidecars(p);
+                                                    }
+                                                    return Err(err);
+                                                }
+                                            };
+                                            written_paths.push(seg_path);
+                                            new_segments.push(meta);
+                                            offset = end;
+                                        }
                                     }
-                                };
-                                written_paths.push(seg_path);
-                                new_segments.push(meta);
-                                offset = end;
-                            }
-                        }
-                    } else {
-                        let mut offset = 0usize;
-                        while offset < rows.len() {
-                            check_shutdown(&written_paths)?;
-                            let end =
-                                next_ctseg_chunk_end(rows, offset, rows.len(), chunk_raw_budget);
-                            let slice = &rows[offset..end];
-                            let seg_id = next_seg_id;
-                            next_seg_id = next_seg_id.saturating_add(1);
-                            let seg_path = ctseg_path_in(&table_dir, seg_id);
-                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                                &seg_path,
-                                seg_id,
-                                &state.schema,
-                                slice,
-                                state.next_seq,
-                                kr,
-                                self.compression_profile(),
-                                &retired_keys,
-                            ) {
-                                Ok(m) => m,
-                                Err(err) => {
-                                    for p in &written_paths {
-                                        remove_ctseg_and_sidecars(p);
-                                    }
-                                    return Err(err);
-                                }
-                            };
-                            written_paths.push(seg_path);
-                            new_segments.push(meta);
-                            offset = end;
-                        }
-                    }
-                    Ok(())
+                                    Ok(())
+                                },
+                            )
+                        },
+                    )
                 },
             )?;
         }
@@ -41650,7 +42576,7 @@ fn extract_ctidx_timestamps_ns(
                     let Some(b) = view.dict_bytes_at(r)? else {
                         return Ok(None);
                     };
-                    let Some(min_ns) = timestamp_bytes_to_minute_ns(b, &mut cache) else {
+                    let Some(min_ns) = timestamp_bytes_to_minute_ns(b, scale, &mut cache) else {
                         return Ok(None);
                     };
                     out.push(min_ns);
@@ -41673,7 +42599,7 @@ fn extract_ctidx_timestamps_ns(
                         let Some(b) = cursor.bytes_at(r)? else {
                             return Ok(None);
                         };
-                        let Some(min_ns) = timestamp_bytes_to_minute_ns(b, &mut cache) else {
+                        let Some(min_ns) = timestamp_bytes_to_minute_ns(b, scale, &mut cache) else {
                             return Ok(None);
                         };
                         out.push(min_ns);
@@ -53986,6 +54912,7 @@ mod ctseg_tile_index_tests {
             cols_by_id: entries.into_iter().map(|e| (e.col_id, e)).collect(),
             json_subcols: HashMap::new(),
             json_residual_blooms: HashMap::new(),
+            json_dotted_meta: HashMap::new(),
             pgm_index: None,
             text_indexes: HashMap::new(),
             tde_encrypted: false,
@@ -56079,7 +57006,8 @@ fn write_ctseg_from_encoded_blocks_full(
 
     let cols_by_id: HashMap<u32, CtsegColEntry> =
         entries.into_iter().map(|e| (e.col_id, e)).collect();
-    let (json_subcols, json_residual_blooms) = extract_json_shred_meta_from_cols(&cols_by_id);
+    let (json_subcols, json_residual_blooms, json_dotted_meta) =
+        extract_json_shred_meta_from_cols(&cols_by_id);
     let persisted_pgm = if let Some(pgm) = pgm_index
         && pgm.index.len() as u64 == row_count
         && let Some(col_entry) = cols_by_id.get(&pgm.col_id)
@@ -56149,6 +57077,7 @@ fn write_ctseg_from_encoded_blocks_full(
         cols_by_id,
         json_subcols,
         json_residual_blooms,
+        json_dotted_meta,
         pgm_index: persisted_pgm,
         text_indexes: HashMap::new(),
         tde_encrypted,
@@ -58068,7 +58997,8 @@ fn open_ctseg_meta_from_reader(
         }
     }
 
-    let (json_subcols, json_residual_blooms) = extract_json_shred_meta_from_cols(&cols_by_id);
+    let (json_subcols, json_residual_blooms, json_dotted_meta) =
+        extract_json_shred_meta_from_cols(&cols_by_id);
     let init_bloom_state = if !tde_encrypted
         && version == CTSEG_VERSION_V2
         && matches!(source, CtsegSource::Local(_))
@@ -58091,6 +59021,7 @@ fn open_ctseg_meta_from_reader(
         cols_by_id,
         json_subcols,
         json_residual_blooms,
+        json_dotted_meta,
         pgm_index: None,
         text_indexes: HashMap::new(),
         tde_encrypted,
@@ -61350,6 +62281,24 @@ impl CtTemporalKind {
         if !f.is_finite() || f < 0.0 {
             return None;
         }
+        if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+            && let Self::DateTimePrec(p) = self
+            && p >= 1
+        {
+            match f64_unix_seconds_to_dt64_ticks(f, p) {
+                Some(Ok(ticks)) => return self.i64_to_ns_u64_exact(ticks),
+                Some(Err(_)) => {
+                    let whole_f = f.trunc();
+                    let frac = f - whole_f;
+                    let whole_ns = (whole_f as u128).checked_mul(1_000_000_000)?;
+                    let frac_ns = (frac * 1_000_000_000.0).round().max(0.0) as u128;
+                    return whole_ns
+                        .checked_add(frac_ns)
+                        .and_then(|t| u64::try_from(t).ok());
+                }
+                None => {}
+            }
+        }
         if let Some(exact_i) = f64_to_exact_i64(f) {
             return self.i64_to_ns_u64_exact(exact_i);
         }
@@ -61401,6 +62350,11 @@ impl CtTemporalKind {
         {
             return self.i64_to_ns_u64_exact(i);
         }
+        if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+            && let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(t)
+        {
+            return u64::try_from(ns).ok();
+        }
         crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
             .and_then(|ns| u64::try_from(ns).ok())
     }
@@ -61409,6 +62363,17 @@ impl CtTemporalKind {
     pub(crate) fn f64_to_ns_signed(self, f: f64) -> Option<i64> {
         if !self.is_temporal() || !f.is_finite() {
             return None;
+        }
+        if !legacy_ct_temporal_apply()
+            && !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+            && let Self::DateTimePrec(p) = self
+            && p >= 1
+        {
+            match f64_unix_seconds_to_dt64_ticks(f, p) {
+                Some(Ok(ticks)) => return self.i64_to_ns_signed(ticks),
+                Some(Err(_)) => return None,
+                None => {}
+            }
         }
         if let Some(u) = self.f64_to_ns_u64(f)
             && let Ok(i) = i64::try_from(u)
@@ -61448,6 +62413,11 @@ impl CtTemporalKind {
             && let Ok(i) = t.parse::<i64>()
         {
             return self.i64_to_ns_signed(i);
+        }
+        if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+            && let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(t)
+        {
+            return Some(ns);
         }
         crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
     }
@@ -79287,14 +80257,12 @@ fn multi_int_str_to_canon_key(
     out
 }
 
-#[allow(clippy::type_complexity)]
-fn finalize_multi_int_str_maps(
-    merged_maps: &[FlatMultiIntStrCountMap],
-    key_order: &[(bool, u8)],
+#[inline]
+fn multi_int_str_uses_bounded_topk(
     top_k: Option<&CtAggTopK>,
-) -> Vec<(Vec<JsonValue>, Vec<JsonValue>)> {
-    type OwnedEntry = ([i64; 3], Option<Vec<u8>>, Option<Vec<u8>>, u8, u64);
-    let topk_spec = top_k.filter(|tk| {
+    key_order: &[(bool, u8)],
+) -> bool {
+    top_k.is_some_and(|tk| {
         tk.limit >= 1
             && tk.limit <= 65_536
             && !tk.order_by.is_empty()
@@ -79305,7 +80273,17 @@ fn finalize_multi_int_str_maps(
                     ok.index == 0
                 }
             })
-    });
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn finalize_multi_int_str_maps(
+    merged_maps: &[FlatMultiIntStrCountMap],
+    key_order: &[(bool, u8)],
+    top_k: Option<&CtAggTopK>,
+) -> Vec<(Vec<JsonValue>, Vec<JsonValue>)> {
+    type OwnedEntry = ([i64; 3], Option<Vec<u8>>, Option<Vec<u8>>, u8, u64);
+    let topk_spec = top_k.filter(|_| multi_int_str_uses_bounded_topk(top_k, key_order));
     if let Some(tk) = topk_spec {
         let k_lim = tk.limit;
         let order_by = &tk.order_by;
@@ -88187,11 +89165,16 @@ fn execute_segment_vectorized_agg(
             if bound_aggs.len() == 1 && matches!(bound_aggs[0], BoundAggOp::CountStar) {
                 type StrCountPartial = (Vec<FlatArenaStrMap<u64>>, u64);
                 let ov_ref = &arena_overflow;
+                let str1_mem = CtAtomicMemGuard::current();
+                let str1_mem_ref = &str1_mem;
                 let partials: Vec<StrCountPartial> = if workers >= 2 {
                     run_ct_workers(workers, |_| {
                         let mut maps: Vec<FlatArenaStrMap<u64>> = (0..p_parts)
                             .map(|_| FlatArenaStrMap::with_capacity(64, 4096))
                             .collect();
+                        let init_bytes: usize =
+                            maps.iter().map(FlatArenaStrMap::mem_bytes).sum();
+                        str1_mem_ref.reserve(init_bytes)?;
                         let mut null_cnt = 0u64;
                         let mut mask_buf = Vec::new();
                         let mut sel_buf = Vec::new();
@@ -88199,7 +89182,7 @@ fn execute_segment_vectorized_agg(
                             .map(|_| CtTileStrCursor::new_empty())
                             .collect();
                         loop {
-                            if ov_ref.load(AtomicOrdering::Relaxed) {
+                            if ov_ref.load(AtomicOrdering::Relaxed) || str1_mem_ref.is_failed() {
                                 break;
                             }
                             let t = next_tile.fetch_add(1, AtomicOrdering::Relaxed);
@@ -88218,7 +89201,9 @@ fn execute_segment_vectorized_agg(
                                 &mut sel_buf,
                                 &mut str_cursors,
                                 |row, curs| {
-                                    if ov_ref.load(AtomicOrdering::Relaxed) {
+                                    if ov_ref.load(AtomicOrdering::Relaxed)
+                                        || str1_mem_ref.is_failed()
+                                    {
                                         return Ok(());
                                     }
                                     match curs[gv].bytes_at(row)? {
@@ -88226,9 +89211,12 @@ fn execute_segment_vectorized_agg(
                                         Some(b) => {
                                             let h = ct_hash_bytes(b);
                                             let p = ((h >> 56) as usize) & p_mask;
-                                            if let Some(cnt) =
-                                                maps[p].get_or_insert_with(b, h, || 0u64)
-                                            {
+                                            if let Some(cnt) = maps[p].try_get_or_insert_with_mem(
+                                                b,
+                                                h,
+                                                str1_mem_ref,
+                                                || 0u64,
+                                            )? {
                                                 *cnt += 1;
                                             } else {
                                                 ov_ref.store(true, AtomicOrdering::Relaxed);
@@ -88239,11 +89227,13 @@ fn execute_segment_vectorized_agg(
                                 },
                             )?;
                         }
+                        str1_mem_ref.check()?;
                         Ok((maps, null_cnt))
                     })?
                 } else {
                     let mut maps: Vec<FlatArenaStrMap<u64>> =
                         vec![FlatArenaStrMap::with_capacity(64, 4096)];
+                    str1_mem_ref.reserve(maps[0].mem_bytes())?;
                     let mut null_cnt = 0u64;
                     let mut mask_buf = Vec::new();
                     let mut sel_buf = Vec::new();
@@ -88273,9 +89263,12 @@ fn execute_segment_vectorized_agg(
                                     None => null_cnt += 1,
                                     Some(b) => {
                                         let h = ct_hash_bytes(b);
-                                        if let Some(cnt) =
-                                            maps[0].get_or_insert_with(b, h, || 0u64)
-                                        {
+                                        if let Some(cnt) = maps[0].try_get_or_insert_with_mem(
+                                            b,
+                                            h,
+                                            str1_mem_ref,
+                                            || 0u64,
+                                        )? {
                                             *cnt += 1;
                                         } else {
                                             ov_ref.store(true, AtomicOrdering::Relaxed);
@@ -88299,6 +89292,8 @@ fn execute_segment_vectorized_agg(
                         for (p, m) in maps.into_iter().enumerate() {
                             if !m.is_empty() {
                                 by_part[p].push(m);
+                            } else {
+                                str1_mem_ref.release(m.mem_bytes());
                             }
                         }
                     }
@@ -88315,13 +89310,34 @@ fn execute_segment_vectorized_agg(
                                 return FlatArenaStrMap::with_capacity(16, 0);
                             };
                             for m in it {
+                                if str1_mem_ref.is_failed() {
+                                    return base;
+                                }
+                                let m_bytes = m.mem_bytes();
+                                let mut stop = false;
                                 for (b, h, &c) in m.iter() {
-                                    if let Some(dst) = base.get_or_insert_with(b, h, || 0u64) {
-                                        *dst += c;
-                                    } else {
-                                        merge_ov_ref.store(true, AtomicOrdering::Relaxed);
-                                        return base;
+                                    match base.try_get_or_insert_with_mem(
+                                        b,
+                                        h,
+                                        str1_mem_ref,
+                                        || 0u64,
+                                    ) {
+                                        Ok(Some(dst)) => *dst += c,
+                                        Ok(None) => {
+                                            merge_ov_ref.store(true, AtomicOrdering::Relaxed);
+                                            stop = true;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            stop = true;
+                                            break;
+                                        }
                                     }
+                                }
+                                drop(m);
+                                str1_mem_ref.release(m_bytes);
+                                if stop {
+                                    return base;
                                 }
                             }
                             base
@@ -88335,6 +89351,7 @@ fn execute_segment_vectorized_agg(
                             })
                             .collect()
                     };
+                    str1_mem.check()?;
 
                     if !merge_ov.load(AtomicOrdering::Relaxed) {
                         let topk_spec = top_k.filter(|tk| {
@@ -88455,6 +89472,9 @@ fn execute_segment_vectorized_agg(
                         let total_groups: usize =
                             merged_maps.iter().map(|m| m.len).sum::<usize>()
                                 + usize::from(merged_null > 0);
+                        let total_arena: usize =
+                            merged_maps.iter().map(|m| m.arena.len()).sum();
+                        str1_mem.reserve(total_groups.saturating_mul(80).saturating_add(total_arena))?;
                         if finalize_direct {
                             let mut rows = Vec::with_capacity(total_groups);
                             for m in &merged_maps {
@@ -88502,6 +89522,12 @@ fn execute_segment_vectorized_agg(
                 let make_ref = &make_tile_accs;
                 let baggs_ref = &bound_aggs;
                 let ov_ref = &arena_overflow;
+                let str1b_mem = CtAtomicMemGuard::current();
+                let str1b_mem_ref = &str1b_mem;
+                let acc_entry_bytes = bound_aggs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<TileAcc>())
+                    .saturating_add(24);
                 type StrPartBucket = (FlatArenaStrMap<usize>, Vec<Vec<TileAcc>>);
                 type StrGenPartial = (Vec<StrPartBucket>, Option<Vec<TileAcc>>);
                 let partials: Vec<StrGenPartial> = if workers >= 2 {
@@ -88509,6 +89535,9 @@ fn execute_segment_vectorized_agg(
                         let mut parts: Vec<StrPartBucket> = (0..p_parts)
                             .map(|_| (FlatArenaStrMap::with_capacity(64, 4096), Vec::new()))
                             .collect();
+                        let init_bytes: usize =
+                            parts.iter().map(|(m, _)| m.mem_bytes()).sum();
+                        str1b_mem_ref.reserve(init_bytes)?;
                         let mut null_acc: Option<Vec<TileAcc>> = None;
                         let mut mask_buf = Vec::new();
                         let mut sel_buf = Vec::new();
@@ -88516,7 +89545,7 @@ fn execute_segment_vectorized_agg(
                             .map(|_| CtTileStrCursor::new_empty())
                             .collect();
                         loop {
-                            if ov_ref.load(AtomicOrdering::Relaxed) {
+                            if ov_ref.load(AtomicOrdering::Relaxed) || str1b_mem_ref.is_failed() {
                                 break;
                             }
                             let t = next_tile.fetch_add(1, AtomicOrdering::Relaxed);
@@ -88535,7 +89564,9 @@ fn execute_segment_vectorized_agg(
                                 &mut sel_buf,
                                 &mut str_cursors,
                                 |row, curs| {
-                                    if ov_ref.load(AtomicOrdering::Relaxed) {
+                                    if ov_ref.load(AtomicOrdering::Relaxed)
+                                        || str1b_mem_ref.is_failed()
+                                    {
                                         return Ok(());
                                     }
                                     match curs[gv].bytes_at(row)? {
@@ -88550,14 +89581,19 @@ fn execute_segment_vectorized_agg(
                                             let p = ((h >> 56) as usize) & p_mask;
                                             let (ref mut map, ref mut acc_vec) = parts[p];
                                             let next_id = acc_vec.len();
-                                            let Some(slot_id) =
-                                                map.get_or_insert_with(b, h, || next_id)
+                                            let Some(slot_id) = map.try_get_or_insert_with_mem(
+                                                b,
+                                                h,
+                                                str1b_mem_ref,
+                                                || next_id,
+                                            )?
                                             else {
                                                 ov_ref.store(true, AtomicOrdering::Relaxed);
                                                 return Ok(());
                                             };
                                             let sid = *slot_id;
                                             if sid == acc_vec.len() {
+                                                str1b_mem_ref.reserve(acc_entry_bytes)?;
                                                 acc_vec.push(make_ref());
                                             }
                                             let accs = &mut acc_vec[sid];
@@ -88570,11 +89606,13 @@ fn execute_segment_vectorized_agg(
                                 },
                             )?;
                         }
+                        str1b_mem_ref.check()?;
                         Ok((parts, null_acc))
                     })?
                 } else {
                     let mut parts: Vec<StrPartBucket> =
                         vec![(FlatArenaStrMap::with_capacity(64, 4096), Vec::new())];
+                    str1b_mem_ref.reserve(parts[0].0.mem_bytes())?;
                     let mut null_acc: Option<Vec<TileAcc>> = None;
                     let mut mask_buf = Vec::new();
                     let mut sel_buf = Vec::new();
@@ -88611,14 +89649,19 @@ fn execute_segment_vectorized_agg(
                                         let h = ct_hash_bytes(b);
                                         let (ref mut map, ref mut acc_vec) = parts[0];
                                         let next_id = acc_vec.len();
-                                        let Some(slot_id) =
-                                            map.get_or_insert_with(b, h, || next_id)
+                                        let Some(slot_id) = map.try_get_or_insert_with_mem(
+                                            b,
+                                            h,
+                                            str1b_mem_ref,
+                                            || next_id,
+                                        )?
                                         else {
                                             ov_ref.store(true, AtomicOrdering::Relaxed);
                                             return Ok(());
                                         };
                                         let sid = *slot_id;
                                         if sid == acc_vec.len() {
+                                            str1b_mem_ref.reserve(acc_entry_bytes)?;
                                             acc_vec.push(make_tile_accs());
                                         }
                                         let accs = &mut acc_vec[sid];
@@ -88643,6 +89686,8 @@ fn execute_segment_vectorized_agg(
                         for (p, pb) in parts.into_iter().enumerate() {
                             if !pb.0.is_empty() {
                                 by_part[p].push(pb);
+                            } else {
+                                str1b_mem_ref.release(pb.0.mem_bytes());
                             }
                         }
                         if let Some(na) = nopt {
@@ -88668,23 +89713,50 @@ fn execute_segment_vectorized_agg(
                                 return (FlatArenaStrMap::with_capacity(16, 0), Vec::new());
                             };
                             for (m, mut acc_vec) in it {
+                                if str1b_mem_ref.is_failed() {
+                                    return (base_map, base_accs);
+                                }
+                                let m_bytes = m
+                                    .mem_bytes()
+                                    .saturating_add(acc_vec.len().saturating_mul(acc_entry_bytes));
+                                let mut stop = false;
                                 for (b, h, &sid) in m.iter() {
                                     let src_accs = std::mem::take(&mut acc_vec[sid]);
                                     let next_id = base_accs.len();
-                                    let Some(dst_id) =
-                                        base_map.get_or_insert_with(b, h, || next_id)
-                                    else {
-                                        merge_ov_ref.store(true, AtomicOrdering::Relaxed);
-                                        return (base_map, base_accs);
+                                    let dst_id = match base_map.try_get_or_insert_with_mem(
+                                        b,
+                                        h,
+                                        str1b_mem_ref,
+                                        || next_id,
+                                    ) {
+                                        Ok(Some(id)) => id,
+                                        Ok(None) => {
+                                            merge_ov_ref.store(true, AtomicOrdering::Relaxed);
+                                            stop = true;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            stop = true;
+                                            break;
+                                        }
                                     };
                                     let did = *dst_id;
                                     if did == base_accs.len() {
+                                        if !str1b_mem_ref.reserve_ok(acc_entry_bytes) {
+                                            stop = true;
+                                            break;
+                                        }
                                         base_accs.push(src_accs);
                                     } else {
                                         for (d, s) in base_accs[did].iter_mut().zip(src_accs) {
                                             d.merge(s);
                                         }
                                     }
+                                }
+                                drop((m, acc_vec));
+                                str1b_mem_ref.release(m_bytes);
+                                if stop {
+                                    return (base_map, base_accs);
                                 }
                             }
                             (base_map, base_accs)
@@ -88698,11 +89770,19 @@ fn execute_segment_vectorized_agg(
                             })
                             .collect()
                     };
+                    str1b_mem.check()?;
 
                     if !merge_ov.load(AtomicOrdering::Relaxed) {
                         let total_groups: usize =
                             merged_parts.iter().map(|(m, _)| m.len).sum::<usize>()
                                 + usize::from(merged_null.is_some());
+                        let total_arena: usize =
+                            merged_parts.iter().map(|(m, _)| m.arena.len()).sum();
+                        str1b_mem.reserve(
+                            total_groups
+                                .saturating_mul(acc_entry_bytes.saturating_add(80))
+                                .saturating_add(total_arena),
+                        )?;
                         if finalize_direct {
                             let mut rows = Vec::with_capacity(total_groups);
                             for (m, acc_vec) in &merged_parts {
@@ -92012,6 +93092,7 @@ fn timestamp_bytes_to_ns_fast(
 
 fn timestamp_bytes_to_minute_ns(
     b: &[u8],
+    scale: FastTsScale,
     prefix_cache: &mut Option<([u8; 16], i64)>,
 ) -> Option<i64> {
     // Fast path for UTC `YYYY-MM-DD HH:MM:SS[.frac][Z]` or `YYYY-MM-DDTHH:MM:SS[.frac][Z]`
@@ -92042,7 +93123,18 @@ fn timestamp_bytes_to_minute_ns(
     let s = std::str::from_utf8(b).ok()?;
     let trimmed = s.trim();
     if let Ok(i) = trimmed.parse::<i64>() {
-        let ns = epoch_i64_to_i64_ns(i);
+        let ns = if crate::cluster::apply_level::legacy_columnar_temporal_precision_active() {
+            epoch_i64_to_i64_ns(i)
+        } else {
+            scale.i64_to_ns(i)
+        };
+        return ns
+            .div_euclid(NANOS_PER_MINUTE)
+            .checked_mul(NANOS_PER_MINUTE);
+    }
+    if !crate::cluster::apply_level::legacy_columnar_temporal_precision_active()
+        && let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(trimmed)
+    {
         return ns
             .div_euclid(NANOS_PER_MINUTE)
             .checked_mul(NANOS_PER_MINUTE);
@@ -92071,7 +93163,7 @@ fn json_value_to_minute_ns_with_scale(v: &JsonValue, scale: FastTsScale) -> Opti
         }
         JsonValue::String(s) => {
             let mut cache = None;
-            timestamp_bytes_to_minute_ns(s.as_bytes(), &mut cache)
+            timestamp_bytes_to_minute_ns(s.as_bytes(), scale, &mut cache)
         }
         _ => None,
     }
@@ -92163,13 +93255,13 @@ fn eval_view_minute_ns<'a>(
         }
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => v
             .dict_bytes_at(row)?
-            .and_then(|b| timestamp_bytes_to_minute_ns(b, minute_cache)),
+            .and_then(|b| timestamp_bytes_to_minute_ns(b, scale, minute_cache)),
         CtBlockView::ChunkedStr(_)
         | CtBlockView::TiledZstdStr(_)
         | CtBlockView::Hex32Tiled(_)
         | CtBlockView::PlainStr { .. } => cur
             .bytes_at(row)?
-            .and_then(|b| timestamp_bytes_to_minute_ns(b, minute_cache)),
+            .and_then(|b| timestamp_bytes_to_minute_ns(b, scale, minute_cache)),
         CtBlockView::Bool { .. } => None,
     })
 }
@@ -92192,13 +93284,13 @@ fn eval_view_extract_minute<'a>(
             .map(|f| scale.i64_to_minute_of_hour(f as i64)),
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => v
             .dict_bytes_at(row)?
-            .and_then(|b| timestamp_bytes_to_minute_of_hour(b, minute_cache)),
+            .and_then(|b| timestamp_bytes_to_minute_of_hour(b, scale, minute_cache)),
         CtBlockView::ChunkedStr(_)
         | CtBlockView::TiledZstdStr(_)
         | CtBlockView::Hex32Tiled(_)
         | CtBlockView::PlainStr { .. } => cur
             .bytes_at(row)?
-            .and_then(|b| timestamp_bytes_to_minute_of_hour(b, minute_cache)),
+            .and_then(|b| timestamp_bytes_to_minute_of_hour(b, scale, minute_cache)),
         CtBlockView::Bool { .. } => None,
     })
 }
@@ -92220,13 +93312,13 @@ fn eval_view_extract_hour<'a>(
             .map(|f| scale.i64_to_hour_of_day(f as i64)),
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => v
             .dict_bytes_at(row)?
-            .and_then(timestamp_bytes_to_hour_of_day),
+            .and_then(|b| timestamp_bytes_to_hour_of_day(b, scale)),
         CtBlockView::ChunkedStr(_)
         | CtBlockView::TiledZstdStr(_)
         | CtBlockView::Hex32Tiled(_)
         | CtBlockView::PlainStr { .. } => cur
             .bytes_at(row)?
-            .and_then(timestamp_bytes_to_hour_of_day),
+            .and_then(|b| timestamp_bytes_to_hour_of_day(b, scale)),
         CtBlockView::Bool { .. } => None,
     })
 }
@@ -92508,6 +93600,7 @@ fn eval_multi_int_str_row_into_map<'a>(
     s0_buf: &mut Vec<u8>,
     maps: &mut [FlatMultiIntStrCountMap],
     p_mask: usize,
+    mem: &CtAtomicMemGuard,
 ) -> Result<bool> {
     let n_ints = int_idxs.len() as u8;
     let n_strs = str_idxs.len() as u8;
@@ -92545,7 +93638,7 @@ fn eval_multi_int_str_row_into_map<'a>(
         };
         let h = FlatMultiIntStrCountMap::hash_key(ints, n_ints, s0, &[], 1, nulls);
         let p = ((h >> 56) as usize) & p_mask;
-        return Ok(maps[p].try_add_key(ints, s0, &[], nulls, h, 1));
+        return maps[p].try_add_key_with_mem(ints, s0, &[], nulls, h, 1, mem);
     }
     // 2 string keys (e.g. Q39 `Src` and `Dst`): copy non-empty `s0` into reusable L1 scratch so `s1`
     // can borrow directly from `curs` with ZERO per-row heap allocations!
@@ -92587,7 +93680,7 @@ fn eval_multi_int_str_row_into_map<'a>(
     };
     let h = FlatMultiIntStrCountMap::hash_key(ints, n_ints, s0, s1, 2, nulls);
     let p = ((h >> 56) as usize) & p_mask;
-    Ok(maps[p].try_add_key(ints, s0, s1, nulls, h, 1))
+    maps[p].try_add_key_with_mem(ints, s0, s1, nulls, h, 1, mem)
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -94400,12 +95493,17 @@ fn execute_segment_time_bucket_agg(
         let next_tile = AtomicUsize::new(tile_start);
         let arena_ov = std::sync::atomic::AtomicBool::new(false);
         let ov_ref = &arena_ov;
+        let k5_mem = CtAtomicMemGuard::current();
+        let k5_mem_ref = &k5_mem;
 
         let partials: Vec<Vec<FlatMultiIntStrCountMap>> = if workers >= 2 {
             run_ct_workers(workers, |_| {
                 let mut maps: Vec<FlatMultiIntStrCountMap> = (0..k5_parts)
                     .map(|_| FlatMultiIntStrCountMap::with_capacity(64, 4096, n_ints, n_strs))
                     .collect();
+                let init_bytes: usize =
+                    maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
+                k5_mem_ref.reserve(init_bytes)?;
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
                 let mut scratch0 = Vec::new();
@@ -94419,7 +95517,7 @@ fn execute_segment_time_bucket_agg(
                     .map(|_| CachedI64BlockReader::new())
                     .collect();
                 loop {
-                    if ov_ref.load(AtomicOrdering::Relaxed) {
+                    if ov_ref.load(AtomicOrdering::Relaxed) || k5_mem_ref.is_failed() {
                         break;
                     }
                     let t = next_tile.fetch_add(1, AtomicOrdering::Relaxed);
@@ -94438,7 +95536,7 @@ fn execute_segment_time_bucket_agg(
                         &mut sel_buf,
                         &mut str_cursors,
                         |row, curs| {
-                            if ov_ref.load(AtomicOrdering::Relaxed) {
+                            if ov_ref.load(AtomicOrdering::Relaxed) || k5_mem_ref.is_failed() {
                                 return Ok(());
                             }
                             if !eval_multi_int_str_row_into_map(
@@ -94456,6 +95554,7 @@ fn execute_segment_time_bucket_agg(
                                 &mut s0_buf,
                                 &mut maps,
                                 k5_pmask,
+                                k5_mem_ref,
                             )? {
                                 ov_ref.store(true, AtomicOrdering::Relaxed);
                             }
@@ -94463,11 +95562,13 @@ fn execute_segment_time_bucket_agg(
                         },
                     )?;
                 }
+                k5_mem_ref.check()?;
                 Ok(maps)
             })?
         } else {
             let mut maps: Vec<FlatMultiIntStrCountMap> =
                 vec![FlatMultiIntStrCountMap::with_capacity(64, 4096, n_ints, n_strs)];
+            k5_mem_ref.reserve(maps[0].mem_bytes())?;
             let mut mask_buf = Vec::new();
             let mut sel_buf = Vec::new();
             let mut scratch0 = Vec::new();
@@ -94514,6 +95615,7 @@ fn execute_segment_time_bucket_agg(
                             &mut s0_buf,
                             &mut maps,
                             0,
+                            k5_mem_ref,
                         )? {
                             ov_ref.store(true, AtomicOrdering::Relaxed);
                         }
@@ -94532,6 +95634,8 @@ fn execute_segment_time_bucket_agg(
                 for (p, m) in maps.into_iter().enumerate() {
                     if !m.is_empty() {
                         by_part[p].push(m);
+                    } else {
+                        k5_mem_ref.release(m.mem_bytes());
                     }
                 }
             }
@@ -94547,9 +95651,18 @@ fn execute_segment_time_bucket_agg(
                         return FlatMultiIntStrCountMap::with_capacity(16, 0, n_ints, n_strs);
                     };
                     for m in it {
-                        if !base.try_merge_from(m) {
-                            merge_ov_ref.store(true, AtomicOrdering::Relaxed);
+                        if k5_mem_ref.is_failed() {
                             return base;
+                        }
+                        match base.try_merge_from_with_mem(m, k5_mem_ref) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                merge_ov_ref.store(true, AtomicOrdering::Relaxed);
+                                return base;
+                            }
+                            Err(_) => {
+                                return base;
+                            }
                         }
                     }
                     base
@@ -94564,13 +95677,30 @@ fn execute_segment_time_bucket_agg(
                     })
                     .collect()
             };
+            k5_mem.check()?;
 
             if !merge_ov.load(AtomicOrdering::Relaxed) {
                 if finalize_direct {
+                    if !multi_int_str_uses_bounded_topk(top_k, &key_order) {
+                        let total_groups: usize = merged_maps.iter().map(|m| m.len).sum();
+                        let total_arena: usize =
+                            merged_maps.iter().map(|m| m.arena.len()).sum();
+                        k5_mem.reserve(
+                            total_groups
+                                .saturating_mul(key_order.len().saturating_mul(48).saturating_add(32))
+                                .saturating_add(total_arena),
+                        )?;
+                    }
                     let rows = finalize_multi_int_str_maps(&merged_maps, &key_order, top_k);
                     return Ok(Some(SegmentAggOut::FinalRows(rows)));
                 } else {
                     let total_groups: usize = merged_maps.iter().map(|m| m.len).sum();
+                    let total_arena: usize = merged_maps.iter().map(|m| m.arena.len()).sum();
+                    k5_mem.reserve(
+                        total_groups
+                            .saturating_mul(key_order.len().saturating_mul(48).saturating_add(32))
+                            .saturating_add(total_arena),
+                    )?;
                     let mut rows = Vec::with_capacity(total_groups);
                     for m in &merged_maps {
                         for s in m.iter_slots() {
@@ -105235,6 +106365,7 @@ fn execute_multi_seg_shape_a_1int(
             if fb_ref.load(AtomicOrdering::Relaxed) {
                 return Ok(None);
             }
+            crate::query::executor::check_active_query_limits()?;
             let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
             if idx >= active_segs.len() {
                 break;
@@ -105292,8 +106423,13 @@ fn execute_multi_seg_shape_a_1int(
                 }
                 let gv_nbm = view.null_bitmap();
                 let mut row = 0usize;
+                let mut batch_i = 0usize;
                 if let Some(bm) = gv_nbm {
                     while row < row_count {
+                        if (batch_i & 1) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
+                        batch_i += 1;
                         let take = (row_count - row).min(128);
                         view.unpack_i64_range(row, take, &mut ibuf[..take]);
                         let mut has_run = false;
@@ -105324,6 +106460,10 @@ fn execute_multi_seg_shape_a_1int(
                     let mut run_v = 0i64;
                     let mut run_len = 0u32;
                     while row < row_count {
+                        if (batch_i & 1) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
+                        batch_i += 1;
                         let take = (row_count - row).min(128);
                         view.unpack_i64_range(row, take, &mut ibuf[..take]);
                         for &v in &ibuf[..take] {
@@ -105690,6 +106830,7 @@ fn execute_multi_seg_shape_a_1int(
                 cmp_1int_topk(a, b, order_by)
             };
             loop {
+                crate::query::executor::check_active_query_limits()?;
                 let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
                 if p >= num_parts {
                     break;
@@ -105701,7 +106842,10 @@ fn execute_multi_seg_shape_a_1int(
                 let part_items: usize = chunks.iter().map(IntRunChunk::len).sum();
                 map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
                 for chunk in chunks {
-                    for (&k, &c) in chunk.keys.iter().zip(chunk.cnts.iter()) {
+                    for (ci, (&k, &c)) in chunk.keys.iter().zip(chunk.cnts.iter()).enumerate() {
+                        if (ci & 1023) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
                         map.add(k, c as u64);
                     }
                 }
@@ -121364,15 +122508,27 @@ fn execute_multi_seg_shape_d_multi_int_str(
         );
     }
 
-    let shards: Vec<Mutex<FlatMultiIntStrCountMap>> = (0..MULTI_SEG_SHARDS)
-        .map(|_| Mutex::new(FlatMultiIntStrCountMap::with_capacity(2048, 32768, n_ints, n_strs)))
-        .collect();
+    let multi_k5_mem = CtAtomicMemGuard::current();
+    let multi_k5_mem_ref = &multi_k5_mem;
+    let init_k5_maps = |mem: &CtAtomicMemGuard| -> Result<Vec<FlatMultiIntStrCountMap>> {
+        let per_map_est = FlatMultiIntStrCountMap::estimated_bytes(16, 0);
+        let batch_est = MULTI_SEG_SHARDS.saturating_mul(per_map_est);
+        mem.reserve(batch_est)?;
+        let maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
+            .map(|_| FlatMultiIntStrCountMap::with_capacity(16, 0, n_ints, n_strs))
+            .collect();
+        let actual: usize = maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
+        if actual > batch_est {
+            mem.reserve(actual - batch_est)?;
+        }
+        Ok(maps)
+    };
+    let mut shards: Option<Vec<Mutex<FlatMultiIntStrCountMap>>> = None;
     let pgm_skipped = AtomicU64::new(0);
     let fallback = AtomicBool::new(false);
     let next_seg = AtomicUsize::new(0);
     let (seg_workers, per_seg_workers) = multi_seg_worker_plan(active_segs);
 
-    let shards_ref = shards.as_slice();
     let pgm_ref = &pgm_skipped;
     let fb_ref = &fallback;
     let next_ref = &next_seg;
@@ -121552,6 +122708,11 @@ fn execute_multi_seg_shape_d_multi_int_str(
         }
 
         if !flat_tiles.is_empty() {
+            let shard_vec: Vec<Mutex<FlatMultiIntStrCountMap>> = init_k5_maps(multi_k5_mem_ref)?
+                .into_iter()
+                .map(Mutex::new)
+                .collect();
+            let shards_ref = shard_vec.as_slice();
             let workers = ct_worker_count()
                 .min(flat_tiles.len())
                 .min(flat_work_rows.div_ceil(4096).max(1))
@@ -121561,9 +122722,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
             let ft_ref = flat_tiles.as_slice();
             let next_ft_ref = &next_ft;
             let _ = run_ct_workers(workers, |wid| {
-                let mut local_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
-                    .map(|_| FlatMultiIntStrCountMap::with_capacity(128, 4096, n_ints, n_strs))
-                    .collect();
+                let mut local_maps = init_k5_maps(multi_k5_mem_ref)?;
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
                 let mut scratch0 = Vec::new();
@@ -121581,7 +122740,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                 let mut last_seg: Option<usize> = None;
 
                 loop {
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
+                    if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
                         return Ok(());
                     }
                     let pos = next_ft_ref.fetch_add(1, AtomicOrdering::Relaxed);
@@ -121622,6 +122781,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                             let no_int_nulls = nbm0.is_none() && nbm1.is_none();
                             let mut row = r_lo;
                             while row < r_hi {
+                                if multi_k5_mem_ref.is_failed() {
+                                    return Ok(());
+                                }
                                 let take = (r_hi - row).min(128);
                                 views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
                                 if let Some((iv1, _)) = i1_spec {
@@ -121654,9 +122816,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                             ints, n_ints, s0_h, nulls,
                                         );
                                         let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                        if !local_maps[p]
-                                            .try_add_key(ints, s0, &[], nulls, h, 1)
-                                        {
+                                        if !local_maps[p].try_add_key_with_mem(
+                                            ints,
+                                            s0,
+                                            &[],
+                                            nulls,
+                                            h,
+                                            1,
+                                            multi_k5_mem_ref,
+                                        )? {
                                             fb_ref.store(true, AtomicOrdering::Relaxed);
                                             return Ok(());
                                         }
@@ -121703,9 +122871,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                             ints, n_ints, s0_h, nulls,
                                         );
                                         let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                        if !local_maps[p]
-                                            .try_add_key(ints, s0, &[], nulls, h, 1)
-                                        {
+                                        if !local_maps[p].try_add_key_with_mem(
+                                            ints,
+                                            s0,
+                                            &[],
+                                            nulls,
+                                            h,
+                                            1,
+                                            multi_k5_mem_ref,
+                                        )? {
                                             fb_ref.store(true, AtomicOrdering::Relaxed);
                                             return Ok(());
                                         }
@@ -121727,7 +122901,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                             &mut sel_buf,
                             &mut str_cursors,
                             |row, _| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
+                                if fb_ref.load(AtomicOrdering::Relaxed)
+                                    || multi_k5_mem_ref.is_failed()
+                                {
                                     return Ok(());
                                 }
                                 let mut nulls = 0u8;
@@ -121768,7 +122944,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                     ints, n_ints, s0_h, nulls,
                                 );
                                 let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                if !local_maps[p].try_add_key(ints, s0, &[], nulls, h, 1) {
+                                if !local_maps[p].try_add_key_with_mem(
+                                    ints,
+                                    s0,
+                                    &[],
+                                    nulls,
+                                    h,
+                                    1,
+                                    multi_k5_mem_ref,
+                                )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }
                                 Ok(())
@@ -121792,7 +122976,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                         &mut sel_buf,
                         &mut str_cursors,
                         |row, curs| {
-                            if fb_ref.load(AtomicOrdering::Relaxed) {
+                            if fb_ref.load(AtomicOrdering::Relaxed)
+                                || multi_k5_mem_ref.is_failed()
+                            {
                                 return Ok(());
                             }
                             if !eval_multi_int_str_row_into_map(
@@ -121810,6 +122996,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 &mut s0_buf,
                                 &mut local_maps,
                                 MULTI_SEG_SHARD_MASK,
+                                multi_k5_mem_ref,
                             )? {
                                 fb_ref.store(true, AtomicOrdering::Relaxed);
                             }
@@ -121817,24 +123004,33 @@ fn execute_multi_seg_shape_d_multi_int_str(
                         },
                     )?;
                 }
-                if fb_ref.load(AtomicOrdering::Relaxed) {
-                    return Ok(());
+                if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
+                    return multi_k5_mem_ref.check();
                 }
+                let mut local_maps_opt: Vec<Option<FlatMultiIntStrCountMap>> =
+                    local_maps.into_iter().map(Some).collect();
                 let off = (wid * 7) & MULTI_SEG_SHARD_MASK;
                 for k in 0..MULTI_SEG_SHARDS {
                     let p = (k + off) & MULTI_SEG_SHARD_MASK;
-                    if !local_maps[p].is_empty()
-                        && !shards_ref[p]
-                            .lock()
-                            .unwrap()
-                            .try_merge_from_ref(&local_maps[p])
+                    let m = local_maps_opt[p].take().unwrap();
+                    if m.is_empty() {
+                        let b = m.mem_bytes();
+                        drop(m);
+                        multi_k5_mem_ref.release(b);
+                    } else if !shards_ref[p]
+                        .lock()
+                        .unwrap()
+                        .try_merge_from_with_mem(m, multi_k5_mem_ref)?
                     {
                         fb_ref.store(true, AtomicOrdering::Relaxed);
                         return Ok(());
                     }
                 }
+                multi_k5_mem_ref.check()?;
                 Ok(())
             })?;
+            multi_k5_mem.check()?;
+            shards = Some(shard_vec);
         }
     } else {
     if let Some(res) = try_execute_multi_seg_shape_d_dict_codes(
@@ -121854,14 +123050,17 @@ fn execute_multi_seg_shape_d_multi_int_str(
         note_ct_sota_fast_path_hit();
             return Ok(Some(res));
     }
+    let shard_vec: Vec<Mutex<FlatMultiIntStrCountMap>> = init_k5_maps(multi_k5_mem_ref)?
+        .into_iter()
+        .map(Mutex::new)
+        .collect();
+    let shards_ref = shard_vec.as_slice();
     let _ = run_ct_workers(seg_workers, |wid| {
-        let mut worker_local_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
-            .map(|_| FlatMultiIntStrCountMap::with_capacity(128, 4096, n_ints, n_strs))
-            .collect();
+        let mut worker_local_maps = init_k5_maps(multi_k5_mem_ref)?;
         let mut local_sk = 0u64;
         loop {
-            if fb_ref.load(AtomicOrdering::Relaxed) {
-                return Ok(());
+            if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
+                return multi_k5_mem_ref.check();
             }
             let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
             if idx >= active_segs.len() {
@@ -122016,8 +123215,8 @@ fn execute_multi_seg_shape_d_multi_int_str(
                         .collect();
 
                     loop {
-                        if fb_ref.load(AtomicOrdering::Relaxed) {
-                            return Ok(());
+                        if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
+                            return multi_k5_mem_ref.check();
                         }
                         let t = next_t.fetch_add(1, AtomicOrdering::Relaxed);
                         if t >= tile_end {
@@ -122038,6 +123237,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 let no_int_nulls = nbm0.is_none() && nbm1.is_none();
                                 let mut row = r_lo;
                                 while row < r_hi {
+                                    if multi_k5_mem_ref.is_failed() {
+                                        return multi_k5_mem_ref.check();
+                                    }
                                     let take = (r_hi - row).min(128);
                                     views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
                                     if let Some((iv1, _)) = i1_spec {
@@ -122073,9 +123275,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                                 ints, n_ints, s0_h, nulls,
                                             );
                                             let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                            if !local_maps[p]
-                                                .try_add_key(ints, s0, &[], nulls, h, 1)
-                                            {
+                                            if !local_maps[p].try_add_key_with_mem(
+                                                ints,
+                                                s0,
+                                                &[],
+                                                nulls,
+                                                h,
+                                                1,
+                                                multi_k5_mem_ref,
+                                            )? {
                                                 fb_ref.store(true, AtomicOrdering::Relaxed);
                                                 return Ok(());
                                             }
@@ -122122,9 +123330,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                                 ints, n_ints, s0_h, nulls,
                                             );
                                             let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                            if !local_maps[p]
-                                                .try_add_key(ints, s0, &[], nulls, h, 1)
-                                            {
+                                            if !local_maps[p].try_add_key_with_mem(
+                                                ints,
+                                                s0,
+                                                &[],
+                                                nulls,
+                                                h,
+                                                1,
+                                                multi_k5_mem_ref,
+                                            )? {
                                                 fb_ref.store(true, AtomicOrdering::Relaxed);
                                                 return Ok(());
                                             }
@@ -122146,7 +123360,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 &mut sel_buf,
                                 &mut str_cursors,
                                 |row, _| {
-                                    if fb_ref.load(AtomicOrdering::Relaxed) {
+                                    if fb_ref.load(AtomicOrdering::Relaxed)
+                                        || multi_k5_mem_ref.is_failed()
+                                    {
                                         return Ok(());
                                     }
                                     let mut nulls = 0u8;
@@ -122188,7 +123404,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                         ints, n_ints, s0_h, nulls,
                                     );
                                     let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                    if !local_maps[p].try_add_key(ints, s0, &[], nulls, h, 1) {
+                                    if !local_maps[p].try_add_key_with_mem(
+                                        ints,
+                                        s0,
+                                        &[],
+                                        nulls,
+                                        h,
+                                        1,
+                                        multi_k5_mem_ref,
+                                    )? {
                                         fb_ref.store(true, AtomicOrdering::Relaxed);
                                     }
                                     Ok(())
@@ -122208,7 +123432,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                             &mut sel_buf,
                             &mut str_cursors,
                             |row, curs| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
+                                if fb_ref.load(AtomicOrdering::Relaxed)
+                                    || multi_k5_mem_ref.is_failed()
+                                {
                                     return Ok(());
                                 }
                                 if !eval_multi_int_str_row_into_map(
@@ -122226,6 +123452,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                     &mut s0_buf,
                                     local_maps,
                                     MULTI_SEG_SHARD_MASK,
+                                    multi_k5_mem_ref,
                                 )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }
@@ -122238,64 +123465,89 @@ fn execute_multi_seg_shape_d_multi_int_str(
 
             if tile_workers >= 2 {
                 let _ = run_ct_workers(tile_workers, |tw_id| {
-                    let mut t_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
-                        .map(|_| {
-                            FlatMultiIntStrCountMap::with_capacity(256, 8192, n_ints, n_strs)
-                        })
-                        .collect();
+                    let mut t_maps = init_k5_maps(multi_k5_mem_ref)?;
                     scan_shape_d(&mut t_maps)?;
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
-                        return Ok(());
+                    if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
+                        return multi_k5_mem_ref.check();
                     }
+                    let mut t_maps_opt: Vec<Option<FlatMultiIntStrCountMap>> =
+                        t_maps.into_iter().map(Some).collect();
                     let off = ((wid * 7).wrapping_add(tw_id * 5)) & MULTI_SEG_SHARD_MASK;
                     for k in 0..MULTI_SEG_SHARDS {
                         let p = (k + off) & MULTI_SEG_SHARD_MASK;
-                        if !t_maps[p].is_empty()
-                            && !shards_ref[p]
-                                .lock()
-                                .unwrap()
-                                .try_merge_from_ref(&t_maps[p])
+                        let m = t_maps_opt[p].take().unwrap();
+                        if m.is_empty() {
+                            let b = m.mem_bytes();
+                            drop(m);
+                            multi_k5_mem_ref.release(b);
+                        } else if !shards_ref[p]
+                            .lock()
+                            .unwrap()
+                            .try_merge_from_with_mem(m, multi_k5_mem_ref)?
                         {
                             fb_ref.store(true, AtomicOrdering::Relaxed);
                             return Ok(());
                         }
                     }
+                    multi_k5_mem_ref.check()?;
                     Ok(())
                 })?;
             } else {
                 scan_shape_d(&mut worker_local_maps)?;
             }
         }
-        if !fb_ref.load(AtomicOrdering::Relaxed) {
+        if !fb_ref.load(AtomicOrdering::Relaxed) && !multi_k5_mem_ref.is_failed() {
+            let mut w_maps_opt: Vec<Option<FlatMultiIntStrCountMap>> =
+                worker_local_maps.into_iter().map(Some).collect();
             let off = (wid * 7) & MULTI_SEG_SHARD_MASK;
             for k in 0..MULTI_SEG_SHARDS {
                 let p = (k + off) & MULTI_SEG_SHARD_MASK;
-                if !worker_local_maps[p].is_empty()
-                    && !shards_ref[p]
-                        .lock()
-                        .unwrap()
-                        .try_merge_from_ref(&worker_local_maps[p])
+                let m = w_maps_opt[p].take().unwrap();
+                if m.is_empty() {
+                    let b = m.mem_bytes();
+                    drop(m);
+                    multi_k5_mem_ref.release(b);
+                } else if !shards_ref[p]
+                    .lock()
+                    .unwrap()
+                    .try_merge_from_with_mem(m, multi_k5_mem_ref)?
                 {
                     fb_ref.store(true, AtomicOrdering::Relaxed);
                     return Ok(());
                 }
             }
         }
+        multi_k5_mem_ref.check()?;
         if local_sk > 0 {
             pgm_ref.fetch_add(local_sk, AtomicOrdering::Relaxed);
         }
         Ok(())
     })?;
+    multi_k5_mem.check()?;
+    shards = Some(shard_vec);
     }
 
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
     }
 
+    let Some(shards) = shards else {
+        return Ok(Some((Vec::new(), pgm_skipped.load(AtomicOrdering::Relaxed))));
+    };
     let merged_maps: Vec<FlatMultiIntStrCountMap> =
         shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    if !multi_int_str_uses_bounded_topk(top_k, key_order) {
+        let total_groups: usize = merged_maps.iter().map(|m| m.len).sum();
+        let total_arena: usize = merged_maps.iter().map(|m| m.arena.len()).sum();
+        multi_k5_mem.reserve(
+            total_groups
+                .saturating_mul(key_order.len().saturating_mul(48).saturating_add(32))
+                .saturating_add(total_arena),
+        )?;
+    }
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
     let rows = finalize_multi_int_str_maps(&merged_maps, key_order, top_k);
+    drop(multi_k5_mem);
     Ok(Some((rows, total_sk)))
 }
 
@@ -152285,14 +153537,17 @@ mod scan_perf_tests {
     fn datetime64_numeric_string_partition_compaction_matches_dev() {
         use crate::cluster::apply_level::{
             ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+            LEVEL_DATETIME64_FRACTIONAL_SECONDS,
         };
 
         // Concrete case: partitioned `MergeTree` (`PARTITION BY toYYYYMM(part_ts)`, `ORDER BY ts`)
         // where `part_ts` is stored as a dotted numeric string `'1704067200.5'` (preserved as a
-        // string by `coerce_i64_or_preserve`, 2024-01-01 00:00:00.5 UTC) or mixed int+ISO string.
-        // `compute_zone_map` MUST keep dev's Int ns zone map (with `TemporalZmMode::Legacy`) so
-        // `compact_table` sees a single time bucket and takes the exact same columnar fast path
-        // and row order `[1, 3, 4, 2]` as dev on both background and level-1 apply threads.
+        // string under apply level <= 2, 2024-01-01 00:00:00.5 UTC) or mixed int+ISO string.
+        // At apply level <= 2, `compute_zone_map` MUST keep dev's Int ns zone map (with
+        // `TemporalZmMode::Legacy`) so `compact_table` sees a single time bucket and takes the
+        // exact same columnar fast path and row order `[1, 3, 4, 2]` on both level-2 background
+        // and level-1 apply threads. At apply level 3+, `'1704067200.5'` coerces to raw ms ticks
+        // `1_704_067_200_500` and compacts cleanly with `TemporalZmMode::RawTicks`.
         let make_row = |id: i64, part_val: JsonValue, dt: i64| -> CustomRow {
             let mut r = CustomRow::new();
             r.insert("id".into(), JsonValue::Int(id));
@@ -152326,18 +153581,23 @@ mod scan_perf_tests {
         let dir = tdir("dt64_num_str_part_compact");
         let store = Arc::new(CustomTableStore::open(&dir).unwrap());
         let p_num_str = || JsonValue::String("1704067200.5".into());
-        for tbl in ["num_bg", "num_apply"] {
-            store.create_table(make_schema(tbl), false).unwrap();
-            store
-                .insert_rows(
-                    tbl,
-                    vec![
-                        make_row(1, p_num_str(), 5_000_000_000),
-                        make_row(2, p_num_str(), 1_700_000_000_000),
-                        make_row(3, p_num_str(), 10_000_000_001),
-                    ],
-                )
-                .unwrap();
+        // Insert legacy numeric-string rows under apply level 2 so they remain preserved as
+        // strings (matching shipped v1.13.2).
+        {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DATETIME64_FRACTIONAL_SECONDS - 1);
+            for tbl in ["num_bg", "num_apply"] {
+                store.create_table(make_schema(tbl), false).unwrap();
+                store
+                    .insert_rows(
+                        tbl,
+                        vec![
+                            make_row(1, p_num_str(), 5_000_000_000),
+                            make_row(2, p_num_str(), 1_700_000_000_000),
+                            make_row(3, p_num_str(), 10_000_000_001),
+                        ],
+                    )
+                    .unwrap();
+            }
         }
         // Also verify mixed int + ISO string temporal partition column keeps dev's Int ns zone map
         // with `TemporalZmMode::Legacy` and takes the exact same columnar compaction path.
@@ -152355,6 +153615,7 @@ mod scan_perf_tests {
 
         let store_bg = Arc::clone(&store);
         std::thread::spawn(move || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DATETIME64_FRACTIONAL_SECONDS - 1);
             store_bg.flush_table("num_bg").unwrap();
             store_bg
                 .insert_rows("num_bg", vec![make_row(4, JsonValue::String("1704067200.5".into()), 20_000_000_000)])
@@ -152385,11 +153646,34 @@ mod scan_perf_tests {
             store.compact_table("mixed_apply").unwrap();
         });
 
-        // All three must take dev's columnar fast path -> exact row order `[1, 3, 4, 2]`.
+        // Level-3 compaction check: `'1704067200.5'` coerces to raw ms ticks `1_704_067_200_500`
+        // and compacts cleanly with `TemporalZmMode::RawTicks`.
+        store.create_table(make_schema("num_l3"), false).unwrap();
+        {
+            let _l3 = ApplyLevelScope::enter(LEVEL_DATETIME64_FRACTIONAL_SECONDS);
+            store
+                .insert_rows(
+                    "num_l3",
+                    vec![
+                        make_row(1, p_num_str(), 5_000_000_000),
+                        make_row(2, p_num_str(), 1_700_000_000_000),
+                        make_row(3, p_num_str(), 10_000_000_001),
+                    ],
+                )
+                .unwrap();
+            store.flush_table("num_l3").unwrap();
+            store
+                .insert_rows("num_l3", vec![make_row(4, p_num_str(), 20_000_000_000)])
+                .unwrap();
+            store.flush_table("num_l3").unwrap();
+            store.compact_table("num_l3").unwrap();
+        }
+
+        // All four must take the columnar fast path -> exact row order `[1, 3, 4, 2]`.
         assert_eq!(
             read_ids(&store, "num_bg"),
             vec![1, 3, 4, 2],
-            "background compaction with numeric-string partition col must match dev columnar path"
+            "level-2 compaction with numeric-string partition col must match dev columnar path"
         );
         assert_eq!(
             read_ids(&store, "num_apply"),
@@ -152401,14 +153685,20 @@ mod scan_perf_tests {
             vec![1, 3, 4, 2],
             "level-1 apply compaction with mixed int+string partition col must match dev columnar path"
         );
+        assert_eq!(
+            read_ids(&store, "num_l3"),
+            vec![1, 3, 4, 2],
+            "level-3 compaction with coerced decimal-string partition col must match columnar path"
+        );
 
-        // Verify `part_ts` carries dev's Int ns zone map AND `TemporalZmMode::Legacy` (never
-        // `CanonicalNs`, so level-2 query pruning stays sound on numeric-string and mixed blocks).
+        // Verify legacy tables carry dev's Int ns zone map AND `TemporalZmMode::Legacy`, while
+        // level-3 carries raw ms ticks AND `TemporalZmMode::RawTicks`.
         let tables = store.tables.read().unwrap();
-        for (tbl, expected_ns) in [
-            ("num_bg", 1_704_067_200_500_000_000i64),
-            ("num_apply", 1_704_067_200_500_000_000i64),
-            ("mixed_apply", 1_704_067_200_000_000_000i64),
+        for (tbl, expected_zm, expected_mode) in [
+            ("num_bg", 1_704_067_200_500_000_000i64, TemporalZmMode::Legacy),
+            ("num_apply", 1_704_067_200_500_000_000i64, TemporalZmMode::Legacy),
+            ("mixed_apply", 1_704_067_200_000_000_000i64, TemporalZmMode::Legacy),
+            ("num_l3", 1_704_067_200_500i64, TemporalZmMode::RawTicks),
         ] {
             let state = tables.get(tbl).unwrap();
             assert_eq!(state.segments.len(), 1);
@@ -152417,15 +153707,15 @@ mod scan_perf_tests {
             assert_eq!(
                 ent.zone_map,
                 Some(ZoneMapRange::Int {
-                    min: expected_ns,
-                    max: expected_ns,
+                    min: expected_zm,
+                    max: expected_zm,
                 }),
-                "{tbl} part_ts zone map must match dev"
+                "{tbl} part_ts zone map mismatch"
             );
             assert_eq!(
                 ent.temporal_zm_mode,
-                TemporalZmMode::Legacy,
-                "{tbl} numeric-string/mixed part_ts must stay TemporalZmMode::Legacy"
+                expected_mode,
+                "{tbl} part_ts temporal_zm_mode mismatch"
             );
         }
         drop(tables);
