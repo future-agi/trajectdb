@@ -128,6 +128,7 @@ fn sibling_lww_journal_bytes(data_dir: &Path) -> u64 {
     let mut total = 0u64;
     for name in [
         "lww_reclaim.pending",
+        "lww_reclaim.owners",
         "lww_reclaim.repacked",
         "lww_reclaim.epoch",
         "lww_reclaim.seal",
@@ -3195,6 +3196,485 @@ fn gdpr_erasure_sweeps_superseded_lww_span_payloads_and_redacts_wal() -> Result<
     assert!(
         merkle.read_blob(h_bob).is_ok(),
         "positive control: bob's live chunk must remain readable in chunks/"
+    );
+    Ok(())
+}
+
+#[test]
+fn gdpr_erasure_superseded_shared_input_redacts_wal_while_preserving_live_chunk() -> Result<()> {
+    let f = Fixture::new("gdpr_superseded_shared_input");
+    let db = TrajectDb::open(f.config())?;
+
+    let shared_prompt = format!("shared-prompt-payload-{}", pseudo_payload(0xAAAA_1111, 24));
+    let alice_v1_out = format!("alice-v1-unique-out-{}", pseudo_payload(0xBBBB_2222, 24));
+    let alice_v2_out = format!("alice-v2-unique-out-{}", pseudo_payload(0xCCCC_3333, 24));
+    let bob_out = format!("bob-live-unique-out-{}", pseudo_payload(0xDDDD_4444, 24));
+
+    let tid_alice = TraceId::new_random();
+    let sid_alice = SpanId::new_random();
+    let mut alice_v1 = Span {
+        trace_id: tid_alice,
+        span_id: sid_alice,
+        user_id: "alice".into(),
+        name: "chat".into(),
+        input_messages: vec![ChatMessage::new("user", shared_prompt.clone())],
+        output_text: alice_v1_out.clone(),
+        start_ns: 1_731_000_000_000_000_001,
+        end_ns: 1_731_000_000_000_000_002,
+        ..Span::default()
+    };
+    alice_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_spans_lww(vec![alice_v1])?;
+    db.flush()?;
+
+    let stored_v1 = db.get_trace_spans(&tid_alice)?[0].clone();
+    let h_shared_input = stored_v1
+        .context_dag_head
+        .expect("alice v1 input must be offloaded to Merkle DAG");
+    let h_alice_v1_out = stored_v1
+        .output_blob_ref
+        .expect("alice v1 output must be offloaded to Merkle chunk");
+
+    let mut alice_v2 = Span {
+        trace_id: tid_alice,
+        span_id: sid_alice,
+        user_id: "alice".into(),
+        name: "chat".into(),
+        input_messages: vec![ChatMessage::new("user", shared_prompt.clone())],
+        output_text: alice_v2_out.clone(),
+        start_ns: 1_731_000_000_000_000_003,
+        end_ns: 1_731_000_000_000_000_004,
+        ..Span::default()
+    };
+    alice_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![alice_v2])?;
+    db.flush()?;
+    let h_alice_v2_out = db.get_trace_spans(&tid_alice)?[0]
+        .output_blob_ref
+        .expect("alice v2 output must be offloaded");
+
+    let tid_bob = TraceId::new_random();
+    let bob_span = Span {
+        trace_id: tid_bob,
+        span_id: SpanId::new_random(),
+        user_id: "bob".into(),
+        name: "chat".into(),
+        input_messages: vec![ChatMessage::new("user", shared_prompt.clone())],
+        output_text: bob_out.clone(),
+        start_ns: 1_731_000_000_000_000_005,
+        end_ns: 1_731_000_000_000_000_006,
+        ..Span::default()
+    };
+    db.ingest_spans_lww(vec![bob_span])?;
+    db.flush()?;
+    let stored_bob = db.get_trace_spans(&tid_bob)?[0].clone();
+    assert_eq!(
+        stored_bob.context_dag_head,
+        Some(h_shared_input),
+        "bob must deduplicate onto the shared input DAG head"
+    );
+    let h_bob_out = stored_bob
+        .output_blob_ref
+        .expect("bob output must be offloaded");
+
+    db.delete_user_data("alice")?;
+    let vac = db.vacuum()?;
+    assert_eq!(
+        vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+
+    // WAL entries for alice v1/v2 must be redacted while bob's live span stays intact.
+    let wal_entries = db.wal_entries_since(0, 5000)?;
+    let mut saw_bob = false;
+    for entry in &wal_entries {
+        let s = String::from_utf8_lossy(&entry.payload);
+        assert!(
+            !s.contains(&alice_v1_out),
+            "WAL must redact alice superseded v1 output"
+        );
+        assert!(
+            !s.contains(&alice_v2_out),
+            "WAL must redact alice v2 output"
+        );
+        if s.contains(&bob_out) {
+            saw_bob = true;
+        }
+    }
+    assert!(saw_bob, "bob's live WAL entry must remain readable");
+
+    // Bob's hydrated span must still read both bob_out and the shared input prompt.
+    let bob_hydrated = db.get_trace_spans_hydrated(&tid_bob)?;
+    assert_eq!(bob_hydrated.len(), 1);
+    assert_eq!(bob_hydrated[0].output_text, bob_out);
+    assert_eq!(bob_hydrated[0].input_messages[0].content, shared_prompt);
+
+    drop(db);
+    let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+    assert!(
+        merkle.read_blob(h_alice_v1_out).is_err(),
+        "alice superseded v1 unique output chunk must be physically deleted"
+    );
+    assert!(
+        merkle.read_blob(h_alice_v2_out).is_err(),
+        "alice v2 unique output chunk must be physically deleted"
+    );
+    assert!(
+        merkle.reconstruct_messages(h_shared_input).is_ok(),
+        "live shared input DAG head referenced by bob must survive erasure + vacuum"
+    );
+    assert!(
+        merkle.read_blob(h_bob_out).is_ok(),
+        "bob's live output chunk must survive"
+    );
+    Ok(())
+}
+
+#[test]
+fn gdpr_erasure_reopen_after_vacuum_does_not_requeue_or_erase_later_shared_chunk() -> Result<()> {
+    let f = Fixture::new("gdpr_reopen_no_requeue");
+    let shared_bytes = format!("reused-later-payload-{}", pseudo_payload(0x1234_ABCD, 28));
+    let alice_v2_text = format!("alice-v2-other-{}", pseudo_payload(0x5678_EF01, 28));
+
+    let tid_alice = TraceId::new_random();
+    let sid_alice = SpanId::new_random();
+    let h_shared = {
+        let db = TrajectDb::open(f.config())?;
+        let mut v1 = Span {
+            trace_id: tid_alice,
+            span_id: sid_alice,
+            user_id: "alice".into(),
+            name: "chat".into(),
+            output_text: shared_bytes.clone(),
+            start_ns: 1_732_000_000_000_000_001,
+            end_ns: 1_732_000_000_000_000_002,
+            ..Span::default()
+        };
+        v1.attributes.insert("_version".into(), JsonValue::Int(1));
+        db.ingest_spans_lww(vec![v1])?;
+        db.flush()?;
+        let h = db.get_trace_spans(&tid_alice)?[0]
+            .output_blob_ref
+            .expect("v1 output must be offloaded");
+
+        let mut v2 = Span {
+            trace_id: tid_alice,
+            span_id: sid_alice,
+            user_id: "alice".into(),
+            name: "chat".into(),
+            output_text: alice_v2_text,
+            start_ns: 1_732_000_000_000_000_003,
+            end_ns: 1_732_000_000_000_000_004,
+            ..Span::default()
+        };
+        v2.attributes.insert("_version".into(), JsonValue::Int(2));
+        db.ingest_spans_lww(vec![v2])?;
+        db.flush()?;
+
+        db.delete_user_data("alice")?;
+        let vac = db.vacuum()?;
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert!(
+            !f.0.join("chunks").join("purge.pending").exists(),
+            "purge.pending must be cleared after VACUUM"
+        );
+        h
+    };
+
+    // Reopen: historical WAL still holds DeleteUser("alice"), but restart MUST NOT re-queue
+    // already-vacuumed hashes into chunks/purge.pending!
+    let tid_bob = TraceId::new_random();
+    {
+        let db = TrajectDb::open(f.config())?;
+        assert!(
+            !f.0.join("chunks").join("purge.pending").exists(),
+            "reopening after VACUUM must NOT re-create chunks/purge.pending"
+        );
+
+        // Later live user writes content with the exact same hash `h_shared`, flushes, and vacuums.
+        let bob = Span {
+            trace_id: tid_bob,
+            span_id: SpanId::new_random(),
+            user_id: "bob".into(),
+            name: "chat".into(),
+            output_text: shared_bytes.clone(),
+            start_ns: 1_732_000_000_000_000_010,
+            end_ns: 1_732_000_000_000_000_011,
+            ..Span::default()
+        };
+        db.ingest_spans_lww(vec![bob])?;
+        db.flush()?;
+        assert_eq!(db.get_trace_spans(&tid_bob)?[0].output_blob_ref, Some(h_shared));
+        let vac2 = db.vacuum()?;
+        assert_eq!(
+            vac2.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("not_needed")
+        );
+    }
+
+    // Reopen again and verify bob's later live span with identical hash survives intact!
+    let db = TrajectDb::open(f.config())?;
+    assert!(!f.0.join("chunks").join("purge.pending").exists());
+    let bob_live = db.get_trace_spans_hydrated(&tid_bob)?;
+    assert_eq!(bob_live.len(), 1);
+    assert_eq!(bob_live[0].output_text, shared_bytes);
+    let report = db.verify_integrity()?;
+    assert!(report.is_healthy(), "integrity check failed: {report:?}");
+    Ok(())
+}
+
+#[test]
+fn open_read_only_does_not_create_or_mutate_purge_pending_or_reclaim_owners() -> Result<()> {
+    fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let to = dst.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_tree(&entry.path(), &to)?;
+            } else {
+                fs::copy(entry.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+
+    let f = Fixture::new("gdpr_read_only_no_mutate");
+    let src_dir = f.0.join("src");
+    let ro_copy = f.0.join("ro_copy");
+    let mut cfg = DbConfig::new(&src_dir);
+    cfg.auto_sketch_embeddings = false;
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    {
+        let db = TrajectDb::open(cfg.clone())?;
+        let mut v1 = make_lww_span(tid, sid, 1, 1, 20, 10);
+        v1.user_id = "alice".into();
+        let mut v2 = make_lww_span(tid, sid, 1, 2, 20, 10);
+        v2.user_id = "alice".into();
+        db.ingest_spans_lww(vec![v1])?;
+        db.flush()?;
+        db.ingest_spans_lww(vec![v2])?;
+        db.flush()?;
+        // Erase alice without flushing/vacuuming so WAL tail has DeleteUser("alice").
+        db.delete_user_data("alice")?;
+        drop(db);
+    }
+
+    // Clone directory and remove purge.pending on the copy so read-only WAL replay actually
+    // encounters the un-flushed DeleteUser record with no purge.pending file present on disk.
+    copy_tree(&src_dir, &ro_copy)?;
+    let ro_pending = ro_copy.join("chunks").join("purge.pending");
+    if ro_pending.exists() {
+        fs::remove_file(&ro_pending)?;
+    }
+    let owners_path = ro_copy.join("lww_reclaim.owners");
+    let owners_before = fs::read(&owners_path).ok();
+
+    let mut ro_cfg = DbConfig::new(&ro_copy).with_read_only(true);
+    ro_cfg.auto_sketch_embeddings = false;
+    let ro_db = TrajectDb::open(ro_cfg)?;
+    assert!(ro_db.get_trace_spans(&tid)?.is_empty());
+    drop(ro_db);
+
+    assert!(
+        !ro_pending.exists(),
+        "open with read_only=true must NEVER create chunks/purge.pending during WAL replay"
+    );
+    let owners_after = fs::read(&owners_path).ok();
+    assert_eq!(
+        owners_before, owners_after,
+        "open with read_only=true must NEVER mutate lww_reclaim.owners"
+    );
+    Ok(())
+}
+
+#[test]
+fn gdpr_erasure_with_concurrent_ingest_has_no_wal_tear_error() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let f = Fixture::new("gdpr_concurrent_ingest_wal");
+    let db = Arc::new(TrajectDb::open(f.config())?);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let mut handles = Vec::new();
+    for worker in 0..2u64 {
+        let db_ref = Arc::clone(&db);
+        let stop_ref = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || -> Result<usize> {
+            let mut written = 0usize;
+            for seq in 0..200u64 {
+                if stop_ref.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut sp = make_lww_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    (worker * 1000 + seq) as usize,
+                    1,
+                    12,
+                    6,
+                );
+                sp.user_id = format!("writer_{worker}");
+                db_ref.ingest_spans_lww(vec![sp])?;
+                written += 1;
+                if seq % 20 == 0 {
+                    db_ref.flush()?;
+                }
+            }
+            Ok(written)
+        }));
+    }
+
+    let mut erased_v1_hashes = Vec::new();
+    for round in 0..5u64 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let uname = format!("erase_user_{round}");
+        let mut v1 = make_lww_span(tid, sid, round as usize, 1, 20, 10);
+        v1.user_id = uname.clone();
+        db.ingest_spans_lww(vec![v1])?;
+        db.flush()?;
+        if let Some(h) = db.get_trace_spans(&tid)?[0].output_blob_ref {
+            erased_v1_hashes.push(h);
+        }
+        let mut v2 = make_lww_span(tid, sid, round as usize, 2, 20, 10);
+        v2.user_id = uname.clone();
+        db.ingest_spans_lww(vec![v2])?;
+        db.flush()?;
+
+        if round % 2 == 0 {
+            db.delete_user_data(&uname)?;
+        } else {
+            db.query(&format!("PURGE TRACE '{}'", tid.to_hex()))?;
+        }
+        let _ = db.vacuum()?;
+    }
+
+    stop.store(true, Ordering::Release);
+    for h in handles {
+        let n = h.join().expect("writer thread panicked")?;
+        assert!(n > 0);
+    }
+    db.flush()?;
+    let _ = db.vacuum()?;
+    let report = db.verify_integrity()?;
+    assert!(
+        report.is_healthy(),
+        "integrity check failed after concurrent ingest + erasure: {report:?}"
+    );
+    drop(db);
+
+    let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+    for h in erased_v1_hashes {
+        assert!(
+            merkle.read_blob(h).is_err(),
+            "erased superseded v1 chunk must be physically removed even under concurrent ingest"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gdpr_erasure_preserves_post_purge_writes_across_backup_and_restart() -> Result<()> {
+    let f = Fixture::new("gdpr_post_purge_backup_safe");
+    let data_dir = f.0.join("data");
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.copy_allowed_dir = Some(f.0.clone());
+
+    let tid_old = TraceId::new_random();
+    let sid_old = SpanId::new_random();
+    let tid_post = TraceId::new_random();
+    let sid_post = SpanId::new_random();
+
+    let post_output = format!("alice-post-purge-live-{}", pseudo_payload(0xFACE_B00C, 24));
+    let post_prompt = format!("alice-post-purge-prompt-{}", pseudo_payload(0xCAFE_BABE, 16));
+
+    let (h_old_v1, h_post_out) = {
+        let db = TrajectDb::open(cfg.clone())?;
+        let mut old_v1 = make_lww_span(tid_old, sid_old, 1, 1, 24, 12);
+        old_v1.user_id = "alice".into();
+        db.ingest_spans_lww(vec![old_v1])?;
+        db.flush()?;
+        let h_v1 = db.get_trace_spans(&tid_old)?[0]
+            .output_blob_ref
+            .expect("old v1 output must be offloaded");
+
+        let mut old_v2 = make_lww_span(tid_old, sid_old, 1, 2, 24, 12);
+        old_v2.user_id = "alice".into();
+        db.ingest_spans_lww(vec![old_v2])?;
+        db.flush()?;
+
+        // Erase alice and vacuum away pre-purge v1/v2 payloads.
+        db.delete_user_data("alice")?;
+        let vac = db.vacuum()?;
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+
+        // Alice returns AFTER erasure and writes a fresh post-purge span.
+        let post_span = Span {
+            trace_id: tid_post,
+            span_id: sid_post,
+            user_id: "alice".into(),
+            name: "post_purge_chat".into(),
+            input_messages: vec![ChatMessage::new("user", post_prompt.clone())],
+            output_text: post_output.clone(),
+            start_ns: 1_733_000_000_000_000_001,
+            end_ns: 1_733_000_000_000_000_002,
+            ..Span::default()
+        };
+        db.ingest_spans_lww(vec![post_span])?;
+        db.flush()?;
+        let h_post = db.get_trace_spans(&tid_post)?[0]
+            .output_blob_ref
+            .expect("post-purge output must be offloaded");
+
+        // Create a local backup under `data_dir/backups/snap1` containing the post-purge span.
+        let backup_dir = data_dir.join("backups").join("snap1");
+        fs::create_dir_all(backup_dir.parent().unwrap())?;
+        db.backup_to(&backup_dir)?;
+
+        // Also trigger an unrelated trace purge + vacuum to exercise maintenance paths.
+        let tid_other = TraceId::new_random();
+        let other = make_lww_span(tid_other, SpanId::new_random(), 99, 1, 16, 8);
+        db.ingest_spans_lww(vec![other])?;
+        db.flush()?;
+        db.query(&format!("PURGE TRACE '{}'", tid_other.to_hex()))?;
+        let _ = db.vacuum()?;
+        drop(db);
+        (h_v1, h_post)
+    };
+
+    // Restart and vacuum again: alice's post-purge span MUST remain intact & readable!
+    let db = TrajectDb::open(cfg)?;
+    let _ = db.vacuum()?;
+    assert!(db.get_trace_spans(&tid_old)?.is_empty());
+    let post_live = db.get_trace_spans_hydrated(&tid_post)?;
+    assert_eq!(post_live.len(), 1);
+    assert_eq!(post_live[0].output_text, post_output);
+    assert_eq!(post_live[0].input_messages[0].content, post_prompt);
+    let report = db.verify_integrity()?;
+    assert!(report.is_healthy(), "integrity check failed: {report:?}");
+    drop(db);
+
+    let merkle = MerkleDagStore::open(data_dir.join("chunks"))?;
+    assert!(
+        merkle.read_blob(h_old_v1).is_err(),
+        "pre-purge superseded v1 chunk must remain deleted"
+    );
+    assert!(
+        merkle.read_blob(h_post_out).is_ok(),
+        "post-purge chunk must NOT be erased by restart or backup scan"
     );
     Ok(())
 }
