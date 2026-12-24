@@ -7788,6 +7788,24 @@ enum ZoneMapKind {
 }
 
 impl CustomColType {
+    /// Returns `true` when values of this declared type can be traversed via dotted field access
+    /// (`col.field`), i.e. semi-structured or composite object/map/tuple types rather than scalars.
+    pub(crate) fn can_have_nested_field(&self) -> bool {
+        match self {
+            CustomColType::Json
+            | CustomColType::Dynamic
+            | CustomColType::Map(_, _)
+            | CustomColType::Tuple(_) => true,
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                inner.can_have_nested_field()
+            }
+            CustomColType::Variant(variants) => {
+                variants.iter().any(CustomColType::can_have_nested_field)
+            }
+            _ => false,
+        }
+    }
+
     /// Construct a `DateTime64` type with optional timezone.
     pub fn datetime64(precision: u8, tz: Option<String>) -> Self {
         let p = precision.min(9);

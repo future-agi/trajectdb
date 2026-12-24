@@ -47296,6 +47296,14 @@ fn execute_select_leaf_inner(
                             || tbl_alias.is_some_and(|ta| name.eq_ignore_ascii_case(ta))
                     };
                     let is_self_table_qualifier = |pfx: &str| -> bool {
+                        let root_pfx = pfx.split('.').next().unwrap_or(pfx);
+                        if schema.columns.iter().any(|c| {
+                            c.col_type.can_have_nested_field()
+                                && (c.name.eq_ignore_ascii_case(pfx)
+                                    || c.name.eq_ignore_ascii_case(root_pfx))
+                        }) {
+                            return false;
+                        }
                         if matches_table_name(pfx) {
                             return true;
                         }
@@ -47334,13 +47342,7 @@ fn execute_select_leaf_inner(
                                 .filter(|resolved| resolved.eq_ignore_ascii_case(col_name));
                         }
                         raw.rsplit_once('.').and_then(|(pfx, col)| {
-                            if col.eq_ignore_ascii_case(col_name)
-                                && is_self_table_qualifier(pfx)
-                                && !schema
-                                    .columns
-                                    .iter()
-                                    .any(|c| c.name.eq_ignore_ascii_case(pfx))
-                            {
+                            if col.eq_ignore_ascii_case(col_name) && is_self_table_qualifier(pfx) {
                                 resolve_schema_col(col)
                             } else {
                                 None
@@ -50655,10 +50657,21 @@ fn order_by_uses_only_source_columns(
         if non_identity_aliases.contains(&low) {
             return false;
         }
-        default_cols.iter().any(|c| c.eq_ignore_ascii_case(name))
-            || rows
-                .first()
-                .is_some_and(|r| r.contains_key(name) || r.keys().any(|k| k.eq_ignore_ascii_case(name)))
+        let default_matches = default_cols
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case(name))
+            .count();
+        if default_matches > 1 {
+            return false;
+        }
+        let row_matches = rows
+            .first()
+            .map(|r| r.keys().filter(|k| k.eq_ignore_ascii_case(name)).count())
+            .unwrap_or(0);
+        if row_matches > 1 {
+            return false;
+        }
+        default_matches == 1 || row_matches == 1
     };
     stmt.order_by.iter().all(|ob| {
         if ob.column.trim().parse::<usize>().is_ok() {
@@ -147609,7 +147622,42 @@ mod tests {
                 .unwrap();
             assert_eq!(r_sel.rows.len(), 1, "[{phase}] 3-part select+order");
             assert_eq!(r_sel.rows[0][0].as_i64(), Some(3), "[{phase}] 3-part select+order ts");
+
+            // 3-part column reference in outer IN-subquery LHS and window PARTITION BY.
+            let r_in = db
+                .query("SELECT ts FROM mydb.events WHERE mydb.events.ts IN (SELECT ts FROM mydb.events WHERE ts >= 2) ORDER BY mydb.events.ts DESC LIMIT 1")
+                .unwrap();
+            assert_eq!(r_in.rows.len(), 1, "[{phase}] 3-part IN subquery LHS");
+            assert_eq!(r_in.rows[0][0].as_i64(), Some(3), "[{phase}] 3-part IN subquery LHS ts");
+
+            let r_win = db
+                .query("SELECT ts, row_number() OVER (PARTITION BY mydb.events.v ORDER BY mydb.events.ts DESC) AS rn FROM mydb.events ORDER BY mydb.events.ts DESC LIMIT 1")
+                .unwrap();
+            assert_eq!(r_win.rows.len(), 1, "[{phase}] 3-part window PARTITION BY");
+            assert_eq!(r_win.rows[0][0].as_i64(), Some(3), "[{phase}] 3-part window ts");
+            assert_eq!(r_win.rows[0][1].as_i64(), Some(1), "[{phase}] 3-part window rn");
         }
+
+        // If a table `mydb2.events2` declares a JSON column named `mydb2`, `mydb2.events2.ts`
+        // addresses the nested JSON field rather than the table column `ts`, so `push_topk` must
+        // refuse treating `mydb2.events2` as a self-table qualifier.
+        db.query("CREATE DATABASE mydb2").unwrap();
+        db.query("CREATE TABLE mydb2.events2 (mydb2 JSON, ts Int64, v String) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO mydb2.events2 VALUES ('{"events2":{"ts":50}}', 1, 'high_json_low_ts'), ('{"events2":{"ts":5}}', 100, 'low_json_high_ts')"#,
+        )
+        .unwrap();
+        let r_shadow = db
+            .query("SELECT ts, v FROM mydb2.events2 ORDER BY mydb2.events2.ts DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(r_shadow.rows.len(), 1);
+        assert_eq!(
+            r_shadow.rows[0][0].as_i64(),
+            Some(1),
+            "ORDER BY mydb2.events2.ts must sort by JSON column mydb2.events2.ts, not table column ts"
+        );
+        assert_eq!(r_shadow.rows[0][1].as_str(), Some("high_json_low_ts"));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -147650,6 +147698,203 @@ mod tests {
             assert_eq!(r.rows.len(), 1, "{sql}");
             assert_eq!(r.rows[0][0].as_i64(), Some(5), "{sql}");
         }
+        // Unaliased `SELECT `ID` ... ORDER BY id` resolves exact-case source column `id` (1 < 2 -> 100).
+        let r_exact_src = db
+            .query("SELECT `ID` FROM ct_case WHERE `ID` + 0 < 1000 ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_exact_src.rows.len(), 1);
+        assert_eq!(r_exact_src.rows[0][0].as_i64(), Some(100));
+
+        // Case-ambiguous `ORDER BY Id` when only `` `id` `` is projected must sort by projected
+        // `` `id` `` (returning 1 from (100, 1)), not by raw `` `ID` `` (which would return 2).
+        for sql in [
+            "SELECT `id` FROM ct_case ORDER BY Id LIMIT 1",
+            "SELECT `id` FROM ct_case WHERE `id` + 0 < 10 ORDER BY Id LIMIT 1",
+        ] {
+            let r = db.query(sql).unwrap();
+            assert_eq!(r.rows.len(), 1, "{sql}");
+            assert_eq!(r.rows[0][0].as_i64(), Some(1), "{sql}");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scalar_column_sharing_table_name_keeps_topk_fast_path_under_tight_memory() {
+        let dir = test_temp_dir("metric_self_col_topk");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.max_query_memory_bytes = 512 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE metric (metric Float64, ts Int64, pad String) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        let pad = "p".repeat(12_000);
+        let mut rows = Vec::with_capacity(260);
+        for i in 1..=260i64 {
+            let mut m = BTreeMap::new();
+            m.insert("metric".into(), JsonValue::Float(i as f64 * 1.5));
+            m.insert("ts".into(), JsonValue::Int(i));
+            m.insert("pad".into(), JsonValue::String(pad.clone()));
+            rows.push(m);
+        }
+        db.custom_tables().insert_rows("metric", rows).unwrap();
+
+        // Scalar column `metric Float64` cannot hold nested fields, so `ORDER BY metric.ts DESC LIMIT 20`
+        // must remain on the top-k fast path without reading the whole ~3 MiB table into memory.
+        let r = db
+            .query("SELECT metric, ts FROM metric ORDER BY metric.ts DESC LIMIT 20")
+            .unwrap();
+        assert_eq!(r.rows.len(), 20);
+        assert_eq!(r.rows[0][1].as_i64(), Some(260));
+        assert_eq!(r.rows[19][1].as_i64(), Some(241));
+
+        // Positive control: unpushable ORDER BY hits the 512 KiB budget.
+        let err = db.query("SELECT metric, ts, pad FROM metric ORDER BY ts + 0 DESC LIMIT 20");
+        assert!(
+            err.is_err(),
+            "positive control ORDER BY ts + 0 must exceed 512 KiB budget, got {err:?}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_undeclared_json_column_matching_db_table_name_not_stripped() {
+        let dir = test_temp_dir("undeclared_json_db_tbl");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE DATABASE data").unwrap();
+        db.query("CREATE TABLE data.commit (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(1));
+        let mut commit_obj = BTreeMap::new();
+        commit_obj.insert("x".into(), JsonValue::Int(42));
+        let mut data_obj = BTreeMap::new();
+        data_obj.insert("commit".into(), JsonValue::Object(commit_obj));
+        row.insert("data".into(), JsonValue::Object(data_obj));
+        db.custom_tables().insert_rows("commit", vec![row]).unwrap();
+
+        // `data` is an undeclared extra JSON key and `x` is not a declared column of `data.commit`,
+        // so `SELECT data.commit.x FROM data.commit` must evaluate the JSON path and return 42.
+        let r_json = db.query("SELECT data.commit.x FROM data.commit").unwrap();
+        assert_eq!(r_json.rows.len(), 1);
+        assert_eq!(r_json.rows[0][0].as_i64(), Some(42));
+
+        // Declared column `id` still resolves cleanly via `data.commit.id`.
+        let r_decl = db
+            .query("SELECT data.commit.id FROM data.commit ORDER BY data.commit.id DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(r_decl.rows.len(), 1);
+        assert_eq!(r_decl.rows[0][0].as_i64(), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_level2_preserves_legacy_behavior_across_all_four_guarded_paths() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = test_temp_dir("level2_all_four_guards");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // Setup for Guard 1 (`finish_select_with_scratch` pre-projection LIMIT):
+        db.query("CREATE TABLE l2_ev (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO l2_ev VALUES (1, '2026-01-01 00:00:00'), (2, 'not_a_ts')")
+            .unwrap();
+
+        // Setup for Guard 2 (`declared_by_low` single-table case-variant pruning):
+        db.query("CREATE TABLE l2_case (`ID` Int64, `id` Int64) ENGINE = MergeTree ORDER BY `id`")
+            .unwrap();
+        db.query("INSERT INTO l2_case (`ID`, `id`) VALUES (100, 1), (5, 2)")
+            .unwrap();
+
+        // Setup for Guard 3 (`push_topk` dotted-path shadowing check):
+        db.query("CREATE TABLE l2_td (id Int64, meta JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO l2_td VALUES (100, '{"id": 5}'), (1, '{"id": 50}')"#,
+        )
+        .unwrap();
+
+        // Setup for Guard 4 (`namespace.rs` db.table.col prefix stripping):
+        db.query("CREATE DATABASE l2db").unwrap();
+        db.query("CREATE TABLE l2db.l2_ns (ts Int64, v String) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        db.query("INSERT INTO l2db.l2_ns VALUES (1, 'a'), (3, 'c')")
+            .unwrap();
+
+        // Level 2 replicated apply MUST preserve v1.13.2 behavior on ALL 4 guarded sites:
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 71, || {
+            let _l2 = ApplyLevelScope::enter(2);
+
+            // Guard 1: post-projection LIMIT projects row 2 and fails on invalid DateTime cast.
+            assert!(
+                db.query("SELECT CAST(s AS DateTime) FROM l2_ev WHERE id + 0 < 10 ORDER BY id LIMIT 1")
+                    .is_err(),
+                "level 2 must project row 2 before LIMIT 1"
+            );
+
+            // Guard 2: lowercased `declared_by_low` prunes `ID` when `id` is last in schema.
+            let r_case_l2 = db
+                .query("SELECT `ID` FROM l2_case WHERE `id` + 0 < 10 ORDER BY `id` LIMIT 1")
+                .unwrap();
+            assert_eq!(
+                r_case_l2.rows[0][0],
+                JsonValue::Int(1),
+                "level 2 must keep legacy lowercased single-table column pruning (reading `id`=1 instead of `ID`=100)"
+            );
+
+            // Guard 3: legacy `push_topk` does not treat unaliased `meta.id` as shadowing `id` (returns 50).
+            let r_td_l2 = db
+                .query("SELECT meta.id FROM l2_td ORDER BY id LIMIT 1")
+                .unwrap();
+            assert_eq!(
+                r_td_l2.rows[0][0].as_i64(),
+                Some(50),
+                "level 2 must keep legacy push_topk behavior on unaliased meta.id"
+            );
+
+            // Guard 4 (`namespace.rs`): level 2 does NOT strip `l2db.l2_ns.ts` -> WHERE matches 0 rows.
+            let r_ns_l2 = db
+                .query("SELECT ts FROM l2db.l2_ns WHERE l2db.l2_ns.ts = 3")
+                .unwrap();
+            assert_eq!(
+                r_ns_l2.rows.len(),
+                0,
+                "level 2 must keep legacy namespace binding without db.table.col stripping"
+            );
+        });
+
+        // Level 3 replicated apply activates ALL 4 improvements identically to direct queries:
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 72, || {
+            let _l3 = ApplyLevelScope::enter(3);
+
+            assert!(
+                db.query("SELECT CAST(s AS DateTime) FROM l2_ev WHERE id + 0 < 10 ORDER BY id LIMIT 1")
+                    .is_ok(),
+                "level 3 must slice LIMIT 1 before projecting row 2"
+            );
+
+            let r_case_l3 = db
+                .query("SELECT `ID` FROM l2_case WHERE `id` + 0 < 10 ORDER BY `id` LIMIT 1")
+                .unwrap();
+            assert_eq!(r_case_l3.rows[0][0].as_i64(), Some(100));
+
+            let r_td_l3 = db
+                .query("SELECT meta.id FROM l2_td ORDER BY id LIMIT 1")
+                .unwrap();
+            assert_eq!(r_td_l3.rows[0][0].as_i64(), Some(5));
+
+            let r_ns_l3 = db
+                .query("SELECT ts FROM l2db.l2_ns WHERE l2db.l2_ns.ts = 3")
+                .unwrap();
+            assert_eq!(r_ns_l3.rows.len(), 1);
+            assert_eq!(r_ns_l3.rows[0][0].as_i64(), Some(3));
+        });
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
