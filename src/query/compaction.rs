@@ -343,6 +343,91 @@ pub fn rehydrate_trajectory_from_head(
     rehydrate_trajectory_with_handle(&merkle, trace_id, tenant_id, head_override, mode)
 }
 
+/// Canonicalize hex/UUID trace IDs to lowercase 32-hex while preserving non-hex trace IDs.
+pub(crate) fn canonical_compaction_trace_id(trace_id: &str) -> String {
+    let trimmed = trace_id.trim();
+    if let Ok(tid) = crate::model::ids::TraceId::from_hex(trimmed) {
+        tid.to_hex()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Candidate trace ID spellings for compaction lookups so records written under dashed, uppercase,
+/// or plain-hex forms of the same 128-bit TraceId are always matched consistently.
+pub(crate) fn compaction_trace_id_candidates(trace_id: &str) -> Vec<String> {
+    let trimmed = trace_id.trim();
+    let mut out = Vec::with_capacity(5);
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if let Ok(tid) = crate::model::ids::TraceId::from_hex(trimmed) {
+        let hex = tid.to_hex();
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        let hex_upper = hex.to_ascii_uppercase();
+        let dashed_upper = dashed.to_ascii_uppercase();
+        push_unique(hex);
+        push_unique(trimmed.to_string());
+        push_unique(dashed);
+        push_unique(hex_upper);
+        push_unique(dashed_upper);
+    } else {
+        push_unique(trimmed.to_string());
+    }
+    out
+}
+
+/// Load tenant-verified compaction edges for `trace_id` across canonical and legacy UUID spellings.
+pub(crate) fn compaction_edges_for_trace_any_spelling(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+) -> Result<Vec<CompactionEdge>> {
+    let mut seen_ids: HashSet<[u8; 32]> = HashSet::new();
+    let mut seen_summaries: HashSet<[u8; 32]> = HashSet::new();
+    let mut merged: Vec<CompactionEdge> = Vec::new();
+    for cand in compaction_trace_id_candidates(trace_id) {
+        let edges = merkle.compaction_edges_for_trace(&cand, tenant_id)?;
+        for edge in edges {
+            if seen_ids.insert(edge.edge_id) && seen_summaries.insert(edge.summary_node_hash) {
+                merged.push(edge);
+            }
+        }
+    }
+    merged.sort_by(|a, b| {
+        a.compaction_seq
+            .cmp(&b.compaction_seq)
+            .then_with(|| a.timestamp_ns.cmp(&b.timestamp_ns))
+            .then_with(|| a.edge_id.cmp(&b.edge_id))
+    });
+    Ok(merged)
+}
+
+/// Load tenant-verified recorded trace head for `trace_id` across canonical and legacy UUID spellings.
+pub(crate) fn trace_head_any_spelling(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+) -> Result<Option<[u8; 32]>> {
+    let mut found: Option<[u8; 32]> = None;
+    for cand in compaction_trace_id_candidates(trace_id) {
+        let h = merkle.trace_head(&cand, tenant_id)?;
+        if found.is_none() {
+            found = h;
+        }
+    }
+    Ok(found)
+}
+
 /// Lock-free rehydration directly over a [`MerkleReadHandle`].
 pub fn rehydrate_trajectory_with_handle(
     merkle: &MerkleReadHandle,
@@ -352,8 +437,8 @@ pub fn rehydrate_trajectory_with_handle(
     mode: RehydrateMode,
 ) -> Result<RehydratedTrajectory> {
     // Strict fail-closed tenant validation via MerkleReadHandle.
-    let edges = merkle.compaction_edges_for_trace(trace_id, tenant_id)?;
-    let recorded_head = merkle.trace_head(trace_id, tenant_id)?;
+    let edges = compaction_edges_for_trace_any_spelling(merkle, trace_id, tenant_id)?;
+    let recorded_head = trace_head_any_spelling(merkle, trace_id, tenant_id)?;
 
     let mut node_cache: HashMap<Hash256, DagNode> = HashMap::new();
     let live_chain = resolve_live_chain_nodes(
@@ -403,10 +488,15 @@ pub fn rehydrate_trajectory_with_handle(
             let mut orig_cursor = 0usize;
             for node in &live_chain {
                 if let Some(&edge) = edge_by_summary.get(&node.node_hash.0) {
+                    // If the summary hash was never stored as a DAG message node (synthetic
+                    // compaction marker from `resolve_live_chain_nodes`), fail closed with
+                    // `NotFound` in `ExactLlmView` rather than silently dropping compacted
+                    // turns or attempting to read a zero chunk hash.
+                    let resolved = resolve_node_cached(merkle, node.node_hash, &mut node_cache)?;
                     let idx = out.len();
                     let span = timeline.summary_spans.get(&node.node_hash.0).copied();
                     out.push(EmittedSlot {
-                        node: *node,
+                        node: resolved,
                         original_turn_index: None,
                         is_summary: true,
                         compaction_seq: Some(edge.compaction_seq),
@@ -857,21 +947,98 @@ fn resolve_live_chain_nodes(
         )));
     };
 
-    let mut chain = resolve_chain_cached(merkle, head, node_cache)?;
-    // Support detached post-compaction segments where post-compaction turns started with `parent_hash = None`.
-    if head_override.is_none()
-        && let Some(last) = edges.last()
+    let make_synthetic_summary = |edge: &CompactionEdge| DagNode {
+        node_hash: Hash256(edge.summary_node_hash),
+        parent_hash: None,
+        chunk_hash: Hash256::ZERO,
+        depth: 0,
+        approx_tokens: edge.summary_tokens.min(u32::MAX as u64) as u32,
+    };
+
+    // If `head` points directly to a compaction edge's `summary_node_hash` that was never
+    // stored as a DAG message node, emit a synthetic marker node (not inserted into
+    // `node_cache`) so `FullLossless` (and pre-compaction `AtTurn`) still expands all
+    // `compacted_turn_hashes`, while `ExactLlmView` / post-compaction `AtTurn` fail with a
+    // clear `NotFound` error.
+    let mut chain = if merkle.resolve_dag_node(head)?.is_none()
+        && let Some(edge) = edges.iter().find(|e| e.summary_node_hash == head.0)
+    {
+        vec![make_synthetic_summary(edge)]
+    } else {
+        resolve_chain_cached(merkle, head, node_cache)?
+    };
+
+    // Support detached post-compaction segments where post-compaction turns omitted the summary
+    // node from `input_messages` (for example, `parent_hash = None` or sharing only a system
+    // prompt prefix). Skip prepending only when `head` itself is already on or before a compacted
+    // pre-compaction branch. If the summary was never stored as a DAG message node, prepend a
+    // synthetic summary marker so `FullLossless` expands the compacted turns instead of silently
+    // omitting them, and `ExactLlmView` / post-compaction `AtTurn` report `NotFound`.
+    if let Some(last) = edges.last()
         && !chain.iter().any(|n| n.node_hash.0 == last.summary_node_hash)
-        && merkle
+        && !is_head_in_or_before_compaction(merkle, head, &chain, edges, node_cache)?
+    {
+        if merkle
             .resolve_dag_node(Hash256(last.summary_node_hash))?
             .is_some()
-    {
-        let mut prefix =
-            resolve_chain_cached(merkle, Hash256(last.summary_node_hash), node_cache)?;
-        prefix.extend(chain);
-        chain = prefix;
+        {
+            let mut prefix =
+                resolve_chain_cached(merkle, Hash256(last.summary_node_hash), node_cache)?;
+            let prefix_hashes: HashSet<[u8; 32]> = prefix.iter().map(|n| n.node_hash.0).collect();
+            for node in chain {
+                if !prefix_hashes.contains(&node.node_hash.0) {
+                    prefix.push(node);
+                }
+            }
+            chain = prefix;
+        } else {
+            let mut prefix = Vec::with_capacity(chain.len() + 1);
+            prefix.push(make_synthetic_summary(last));
+            prefix.extend(chain);
+            chain = prefix;
+        }
     }
     Ok(chain)
+}
+
+fn is_head_in_or_before_compaction(
+    merkle: &MerkleReadHandle,
+    head: Hash256,
+    chain: &[DagNode],
+    edges: &[CompactionEdge],
+    node_cache: &mut HashMap<Hash256, DagNode>,
+) -> Result<bool> {
+    for edge in edges {
+        if head.0 == edge.pre_compaction_head
+            || edge.compacted_turn_hashes.contains(&head.0)
+            || chain.iter().any(|n| n.node_hash.0 == edge.pre_compaction_head)
+        {
+            return Ok(true);
+        }
+        let mut curr = Some(Hash256(edge.pre_compaction_head));
+        let mut guard = 0usize;
+        while let Some(h) = curr {
+            if h == head {
+                return Ok(true);
+            }
+            guard += 1;
+            if guard > 100_000 {
+                break;
+            }
+            let node = match node_cache.get(&h).copied() {
+                Some(n) => n,
+                None => match merkle.resolve_dag_node(h)? {
+                    Some(n) => {
+                        node_cache.insert(h, n);
+                        n
+                    }
+                    None => break,
+                },
+            };
+            curr = node.parent_hash;
+        }
+    }
+    Ok(false)
 }
 
 fn resolve_node_cached(
@@ -1275,8 +1442,8 @@ pub fn analyze_compaction_with_handle(
     tenant_id: &str,
     turn_heads: &[Hash256],
 ) -> Result<CompactionAnalysis> {
-    let edges = merkle.compaction_edges_for_trace(trace_id, tenant_id)?;
-    let recorded_head = merkle.trace_head(trace_id, tenant_id)?;
+    let edges = compaction_edges_for_trace_any_spelling(merkle, trace_id, tenant_id)?;
+    let recorded_head = trace_head_any_spelling(merkle, trace_id, tenant_id)?;
     let mut node_cache: HashMap<Hash256, DagNode> = HashMap::new();
 
     // Compute exact nesting depth across trace edges iteratively.
@@ -2136,7 +2303,7 @@ pub fn analyze_fleet_compaction_causality(
         if !item.succeeded {
             total_failed += 1;
         }
-        let edges = merkle.compaction_edges_for_trace(&item.trace_id, &item.tenant_id)?;
+        let edges = compaction_edges_for_trace_any_spelling(&merkle, &item.trace_id, &item.tenant_id)?;
         if !edges.is_empty() {
             compacted_traces += 1;
             total_edges += edges.len();
@@ -2654,6 +2821,177 @@ mod tests {
         assert!(analysis.dropped_entities.iter().any(|e| e.kind == EntityKind::ToolName && e.value == "fs_read"));
         assert!(analysis.preserved_entities.iter().any(|e| e.kind == EntityKind::FilePath && e.value == "src/storage/wal.rs"));
         assert!(analysis.to_json().get("overall_compression_ratio").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reopen_duplicate_dashed_and_undashed_compaction_records_returns_each_turn_once() {
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::{Span, SpanKind};
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_dup_compaction_reopen_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tid = TraceId::new_random();
+        let undashed = tid.to_hex();
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &undashed[0..8],
+            &undashed[8..12],
+            &undashed[12..16],
+            &undashed[16..20],
+            &undashed[20..32]
+        );
+
+        let m_a = ChatMessage::new("user", "Turn A before compaction.");
+        let m_b = ChatMessage::new("assistant", "Turn B before compaction.");
+        let m_sum = ChatMessage::new("system", "[Summary] Compacted A+B.");
+        let m_c = ChatMessage::new("user", "Turn C after compaction.");
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                name: "pre_turns".into(),
+                start_ns: 1_000,
+                end_ns: 2_000,
+                step_index: 1,
+                input_messages: vec![m_a.clone(), m_b.clone()],
+                ..Span::default()
+            })
+            .unwrap();
+            let pre_head = db.get_trace_spans(&tid).unwrap()[0]
+                .context_dag_head
+                .expect("pre head");
+
+            let helper = TraceId::new_random();
+            db.ingest_span(Span {
+                trace_id: helper,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                start_ns: 1_100,
+                end_ns: 1_200,
+                step_index: 1,
+                input_messages: vec![m_a.clone()],
+                ..Span::default()
+            })
+            .unwrap();
+            db.ingest_span(Span {
+                trace_id: helper,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                start_ns: 2_100,
+                end_ns: 2_200,
+                step_index: 2,
+                input_messages: vec![m_sum.clone()],
+                ..Span::default()
+            })
+            .unwrap();
+            db.ingest_span(Span {
+                trace_id: helper,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                start_ns: 2_300,
+                end_ns: 2_400,
+                step_index: 3,
+                input_messages: vec![m_sum.clone(), m_c.clone()],
+                ..Span::default()
+            })
+            .unwrap();
+            let hspans = db.get_trace_spans(&helper).unwrap();
+            let pre0_hash = hspans
+                .iter()
+                .find(|s| s.step_index == 1)
+                .unwrap()
+                .context_dag_head
+                .unwrap();
+            let sum_hash = hspans
+                .iter()
+                .find(|s| s.step_index == 2)
+                .unwrap()
+                .context_dag_head
+                .unwrap();
+            let post_head = hspans
+                .iter()
+                .find(|s| s.step_index == 3)
+                .unwrap()
+                .context_dag_head
+                .unwrap();
+
+            // Simulate a v1.13.2 store where the exact same compaction was persisted under BOTH
+            // undashed and dashed trace ID spellings (distinct BLAKE3 edge_ids on v1.13.2).
+            let edge_undashed = CompactionEdge::new(
+                &undashed,
+                "default",
+                1,
+                pre_head.0,
+                vec![pre0_hash.0, pre_head.0],
+                sum_hash.0,
+                Some(post_head.0),
+                80,
+                20,
+                3_000,
+                "summary",
+                BTreeMap::new(),
+            );
+            let edge_dashed = CompactionEdge::new(
+                &dashed,
+                "default",
+                1,
+                pre_head.0,
+                vec![pre0_hash.0, pre_head.0],
+                sum_hash.0,
+                Some(post_head.0),
+                80,
+                20,
+                3_001,
+                "summary",
+                BTreeMap::new(),
+            );
+            assert_ne!(edge_undashed.edge_id, edge_dashed.edge_id);
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                db.record_compaction_edge(edge_undashed).unwrap();
+                db.record_compaction_edge(edge_dashed).unwrap();
+                db.record_compaction_trace_head(&undashed, "default", post_head.0)
+                    .unwrap();
+                db.record_compaction_trace_head(&dashed, "default", post_head.0)
+                    .unwrap();
+            });
+        }
+
+        // Reopen with the current build: store must open cleanly, FULL_LOSSLESS must return each
+        // turn exactly once under both spellings, and ANALYZE COMPACTION must count it once.
+        let reopened = TrajectDb::open(DbConfig::new(&dir))
+            .expect("store with duplicate dashed/undashed compaction records must reopen cleanly");
+        for query_tid in [&undashed, &dashed] {
+            let full = reopened
+                .rehydrate_trajectory(query_tid, "default", RehydrateMode::FullLossless)
+                .unwrap();
+            let contents: Vec<&str> = full.turns.iter().map(|t| t.content.as_str()).collect();
+            assert_eq!(
+                contents,
+                vec![
+                    "Turn A before compaction.",
+                    "Turn B before compaction.",
+                    "Turn C after compaction.",
+                ],
+                "FULL_LOSSLESS for `{query_tid}` must return each turn exactly once"
+            );
+            let analysis = reopened.analyze_compaction(query_tid, "default").unwrap();
+            assert_eq!(
+                analysis.compaction_count, 1,
+                "ANALYZE COMPACTION for `{query_tid}` must count duplicate spelling edges once"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

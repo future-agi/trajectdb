@@ -25330,12 +25330,23 @@ fn handle_compaction_record(
         );
     }
 
-    let edge = match crate::storage::merkle_dag::CompactionEdge::from_json(&JsonValue::Object(
+    let mut edge = match crate::storage::merkle_dag::CompactionEdge::from_json(&JsonValue::Object(
         edge_obj,
     )) {
         Ok(e) => e,
         Err(e) => return db_err_to_http_resp(e),
     };
+    if !crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active() {
+        let old_computed_id = edge.compute_canonical_id();
+        let canon_tid = crate::query::compaction::canonical_compaction_trace_id(&edge.trace_id);
+        if canon_tid != edge.trace_id {
+            let valid_id = edge.edge_id == [0u8; 32] || edge.edge_id == old_computed_id;
+            edge.trace_id = canon_tid;
+            if valid_id {
+                edge.edge_id = edge.compute_canonical_id();
+            }
+        }
+    }
 
     let trace_head_opt: Option<[u8; 32]> = match val.get("trace_head") {
         None | Some(JsonValue::Null) => None,
@@ -25353,6 +25364,7 @@ fn handle_compaction_record(
         Ok(id) => id,
         Err(e) => return db_err_to_http_resp(e),
     };
+    edge.edge_id = edge_id;
     let mut trace_head_recorded = false;
     if let Some(head) = trace_head_opt {
         if let Err(e) = db.record_compaction_trace_head(&edge.trace_id, &eff_tenant, head) {

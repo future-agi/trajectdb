@@ -2417,6 +2417,23 @@ impl Default for CompactionEdgeIndex {
     }
 }
 
+/// Lookup keys for a trace ID in [`CompactionEdgeIndex`].
+/// When `cross_spelling` is `true` (direct calls, standalone migrations, and apply-level >= 3),
+/// returns canonical 32-hex first followed by alternate UUID/hex spellings so reads and
+/// write-time invariant checks span both legacy dashed/uppercase keys (written at level <= 2)
+/// and canonical 32-hex keys. When `cross_spelling` is `false` (apply-level < 3 or log replay
+/// with `enforce_new_write_caps == false`), checks only the exact persisted string.
+fn trace_lookup_keys(trace_id: &str, cross_spelling: bool) -> Vec<String> {
+    if !cross_spelling {
+        return vec![trace_id.to_string()];
+    }
+    let mut keys = crate::query::compaction::compaction_trace_id_candidates(trace_id);
+    if !keys.iter().any(|k| k == trace_id) {
+        keys.push(trace_id.to_string());
+    }
+    keys
+}
+
 impl CompactionEdgeIndex {
     #[inline]
     fn effective_per_tenant_cap(&self) -> usize {
@@ -2541,7 +2558,14 @@ impl CompactionEdgeIndex {
     ) -> Result<(CompactionEdge, bool)> {
         let enforce_id_cap_512 = !crate::cluster::apply_level::legacy_compaction_id_cap_active();
         let enforce_mem_budget = !crate::cluster::apply_level::is_in_replicated_apply_scope();
-        self.validate_and_insert_edge_with_limits(edge, enforce_id_cap_512, enforce_mem_budget)
+        let cross_spelling =
+            !crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active();
+        self.validate_and_insert_edge_with_limits(
+            edge,
+            enforce_id_cap_512,
+            enforce_mem_budget,
+            cross_spelling,
+        )
     }
 
     fn validate_and_insert_edge_with_limits(
@@ -2549,6 +2573,7 @@ impl CompactionEdgeIndex {
         mut edge: CompactionEdge,
         enforce_id_cap_512: bool,
         enforce_mem_budget: bool,
+        cross_spelling: bool,
     ) -> Result<(CompactionEdge, bool)> {
         if edge.tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2627,15 +2652,21 @@ impl CompactionEdgeIndex {
             return Ok((existing.clone(), false));
         }
 
-        // Strict fail-closed tenant ownership check per trace.
+        // Strict fail-closed tenant ownership check. On new level-3/direct writes, check all
+        // equivalent UUID/hex spellings so legacy level-2 dashed keys and canonical keys share
+        // ownership, duplicate, chain-depth, and cycle invariants while maps stay keyed by exact
+        // persisted `edge.trace_id`.
+        let lookup_keys = trace_lookup_keys(edge.trace_id.as_str(), cross_spelling);
         let is_new_trace = !self.trace_owner_tenant.contains_key(edge.trace_id.as_str());
-        if let Some(owner) = self.trace_owner_tenant.get(edge.trace_id.as_str())
-            && owner.as_ref() != edge.tenant_id.as_str()
-        {
-            return Err(DbError::PermissionDenied(format!(
-                "trace '{}' belongs to another tenant; cross-tenant compaction write denied",
-                edge.trace_id
-            )));
+        for key in &lookup_keys {
+            if let Some(owner) = self.trace_owner_tenant.get(key.as_str())
+                && owner.as_ref() != edge.tenant_id.as_str()
+            {
+                return Err(DbError::PermissionDenied(format!(
+                    "trace '{}' belongs to another tenant; cross-tenant compaction write denied",
+                    edge.trace_id
+                )));
+            }
         }
 
         let delta_mem = Self::estimate_edge_mem_bytes(&edge, is_new_trace);
@@ -2650,7 +2681,6 @@ impl CompactionEdgeIndex {
                     .into(),
             ));
         }
-        let trace_compacted = self.compacted_by_edge.get(edge.trace_id.as_str());
         let mut seen_turns: HashSet<[u8; 32]> =
             HashSet::with_capacity(edge.compacted_turn_hashes.len());
         for &th in &edge.compacted_turn_hashes {
@@ -2670,13 +2700,19 @@ impl CompactionEdgeIndex {
                     "CompactionEdge compacted_turn_hashes contains duplicate turn hash".into(),
                 ));
             }
-            if let Some(prev_eid) = trace_compacted.and_then(|m| m.get(&th)) {
-                return Err(DbError::InvalidArgument(format!(
-                    "diamond compaction edge rejected: turn/summary hash {} in trace '{}' was already compacted by edge {}",
-                    hex_encode(&th),
-                    edge.trace_id,
-                    hex_encode(prev_eid)
-                )));
+            for key in &lookup_keys {
+                if let Some(prev_eid) = self
+                    .compacted_by_edge
+                    .get(key.as_str())
+                    .and_then(|m| m.get(&th))
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "diamond compaction edge rejected: turn/summary hash {} in trace '{}' was already compacted by edge {}",
+                        hex_encode(&th),
+                        edge.trace_id,
+                        hex_encode(prev_eid)
+                    )));
+                }
             }
         }
         if let Some(post) = edge.post_compaction_first_hash
@@ -2690,8 +2726,11 @@ impl CompactionEdgeIndex {
             ));
         }
 
-        let trace_summaries = self.by_trace_summary.get(edge.trace_id.as_str());
-        if trace_summaries.is_some_and(|m| m.contains_key(&edge.summary_node_hash)) {
+        if lookup_keys.iter().any(|key| {
+            self.by_trace_summary
+                .get(key.as_str())
+                .is_some_and(|m| m.contains_key(&edge.summary_node_hash))
+        }) {
             return Err(DbError::InvalidArgument(format!(
                 "duplicate summary_node_hash {} in trace '{}'",
                 hex_encode(&edge.summary_node_hash),
@@ -2699,48 +2738,59 @@ impl CompactionEdgeIndex {
             )));
         }
 
-        let existing_ids = self.by_trace.get(edge.trace_id.as_str());
-        let existing_count = existing_ids.map_or(0, Vec::len);
+        let mut existing_count = 0usize;
+        for key in &lookup_keys {
+            if let Some(ids) = self.by_trace.get(key.as_str()) {
+                existing_count = existing_count.saturating_add(ids.len());
+                for eid in ids {
+                    if let Some(ex) = self.edges_by_id.get(eid)
+                        && ex.compaction_seq == edge.compaction_seq
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "duplicate compaction_seq {} for trace '{}'",
+                            edge.compaction_seq, edge.trace_id
+                        )));
+                    }
+                }
+            }
+        }
         if existing_count >= MAX_COMPACTION_CHAIN_DEPTH {
             return Err(DbError::InvalidArgument(format!(
                 "compaction chain depth exceeds MAX_COMPACTION_CHAIN_DEPTH ({MAX_COMPACTION_CHAIN_DEPTH}) for trace '{}'",
                 edge.trace_id
             )));
         }
-        if let Some(ids) = existing_ids {
-            for eid in ids {
-                if let Some(ex) = self.edges_by_id.get(eid)
-                    && ex.compaction_seq == edge.compaction_seq
-                {
-                    return Err(DbError::InvalidArgument(format!(
-                        "duplicate compaction_seq {} for trace '{}'",
-                        edge.compaction_seq, edge.trace_id
-                    )));
-                }
-            }
-        }
 
         // Fast-path chronological DAG validation vs full iterative Kahn cycle & depth verification.
-        let referenced = self.by_trace_referenced.get(edge.trace_id.as_str());
-        let summary_unreferenced =
-            referenced.is_none_or(|set| !set.contains(&edge.summary_node_hash));
+        let summary_unreferenced = lookup_keys.iter().all(|key| {
+            self.by_trace_referenced
+                .get(key.as_str())
+                .is_none_or(|set| !set.contains(&edge.summary_node_hash))
+        });
         let post_unreferenced = match edge.post_compaction_first_hash {
             None => true,
-            Some(p) => {
-                referenced.is_none_or(|set| !set.contains(&p))
-                    && !trace_summaries.is_some_and(|m| m.contains_key(&p))
-            }
+            Some(p) => lookup_keys.iter().all(|key| {
+                self.by_trace_referenced
+                    .get(key.as_str())
+                    .is_none_or(|set| !set.contains(&p))
+                    && !self
+                        .by_trace_summary
+                        .get(key.as_str())
+                        .is_some_and(|m| m.contains_key(&p))
+            }),
         };
 
         let computed_depth = if summary_unreferenced && post_unreferenced {
             let mut max_child_depth = 0usize;
-            if let Some(depths) = self.summary_depth.get(edge.trace_id.as_str()) {
-                if let Some(&d) = depths.get(&edge.pre_compaction_head) {
-                    max_child_depth = max_child_depth.max(d);
-                }
-                for &th in &edge.compacted_turn_hashes {
-                    if let Some(&d) = depths.get(&th) {
+            for key in &lookup_keys {
+                if let Some(depths) = self.summary_depth.get(key.as_str()) {
+                    if let Some(&d) = depths.get(&edge.pre_compaction_head) {
                         max_child_depth = max_child_depth.max(d);
+                    }
+                    for &th in &edge.compacted_turn_hashes {
+                        if let Some(&d) = depths.get(&th) {
+                            max_child_depth = max_child_depth.max(d);
+                        }
                     }
                 }
             }
@@ -2756,12 +2806,14 @@ impl CompactionEdgeIndex {
         };
 
         // Out-of-order insertion: run full iterative Kahn topological sort over all edges in trace.
-        let updated_depths: Option<Vec<([u8; 32], usize)>> = if computed_depth.is_none() {
+        let updated_depths: Option<Vec<(String, [u8; 32], usize)>> = if computed_depth.is_none() {
             let mut all_trace_edges: Vec<&CompactionEdge> = Vec::with_capacity(existing_count + 1);
-            if let Some(ids) = existing_ids {
-                for eid in ids {
-                    if let Some(e) = self.edges_by_id.get(eid) {
-                        all_trace_edges.push(e);
+            for key in &lookup_keys {
+                if let Some(ids) = self.by_trace.get(key.as_str()) {
+                    for eid in ids {
+                        if let Some(e) = self.edges_by_id.get(eid) {
+                            all_trace_edges.push(e);
+                        }
                     }
                 }
             }
@@ -2845,10 +2897,10 @@ impl CompactionEdgeIndex {
                     edge.trace_id
                 )));
             }
-            let pairs: Vec<([u8; 32], usize)> = all_trace_edges
+            let pairs: Vec<(String, [u8; 32], usize)> = all_trace_edges
                 .iter()
                 .enumerate()
-                .map(|(i, e)| (e.summary_node_hash, depths[i]))
+                .map(|(i, e)| (e.trace_id.clone(), e.summary_node_hash, depths[i]))
                 .collect();
             Some(pairs)
         } else {
@@ -2895,12 +2947,9 @@ impl CompactionEdgeIndex {
                 .or_default()
                 .insert(summary_hash, d);
         } else if let Some(pairs) = updated_depths {
-            let depth_map = self
-                .summary_depth
-                .entry(Arc::clone(&trace_key))
-                .or_default();
-            for (sh, d) in pairs {
-                depth_map.insert(sh, d);
+            for (tid, sh, d) in pairs {
+                let tk = self.intern_trace_id(&tid);
+                self.summary_depth.entry(tk).or_default().insert(sh, d);
             }
         }
         self.edges_by_id.insert(edge_id, edge.clone());
@@ -2925,12 +2974,15 @@ impl CompactionEdgeIndex {
     fn set_trace_head(&mut self, trace_id: &str, tenant_id: &str, head: [u8; 32]) -> Result<()> {
         let enforce_id_cap_512 = !crate::cluster::apply_level::legacy_compaction_id_cap_active();
         let enforce_mem_budget = !crate::cluster::apply_level::is_in_replicated_apply_scope();
+        let cross_spelling =
+            !crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active();
         self.set_trace_head_with_limits(
             trace_id,
             tenant_id,
             head,
             enforce_id_cap_512,
             enforce_mem_budget,
+            cross_spelling,
         )
     }
 
@@ -2941,6 +2993,7 @@ impl CompactionEdgeIndex {
         head: [u8; 32],
         enforce_id_cap_512: bool,
         enforce_mem_budget: bool,
+        cross_spelling: bool,
     ) -> Result<()> {
         if tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2967,13 +3020,16 @@ impl CompactionEdgeIndex {
                 "trace head hash must not be zero".into(),
             ));
         }
+        let lookup_keys = trace_lookup_keys(trace_id, cross_spelling);
         let is_new_trace = !self.trace_owner_tenant.contains_key(trace_id);
-        if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner.as_ref() != tenant_id
-        {
-            return Err(DbError::PermissionDenied(format!(
-                "trace '{trace_id}' belongs to another tenant; cross-tenant head update denied"
-            )));
+        for key in &lookup_keys {
+            if let Some(owner) = self.trace_owner_tenant.get(key.as_str())
+                && owner.as_ref() != tenant_id
+            {
+                return Err(DbError::PermissionDenied(format!(
+                    "trace '{trace_id}' belongs to another tenant; cross-tenant head update denied"
+                )));
+            }
         }
         let delta_mem = if is_new_trace {
             trace_id.len().saturating_add(tenant_id.len()).saturating_add(512)
@@ -3003,14 +3059,24 @@ impl CompactionEdgeIndex {
                 "tenant_id must not be empty for trace head lookup".into(),
             ));
         }
-        if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner.as_ref() != tenant_id
-        {
-            return Err(DbError::PermissionDenied(format!(
-                "trace '{trace_id}' belongs to another tenant; cross-tenant read denied"
-            )));
+        let cross_spelling =
+            !crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active();
+        let lookup_keys = trace_lookup_keys(trace_id, cross_spelling);
+        for key in &lookup_keys {
+            if let Some(owner) = self.trace_owner_tenant.get(key.as_str())
+                && owner.as_ref() != tenant_id
+            {
+                return Err(DbError::PermissionDenied(format!(
+                    "trace '{trace_id}' belongs to another tenant; cross-tenant read denied"
+                )));
+            }
         }
-        Ok(self.trace_heads.get(trace_id).copied())
+        for key in &lookup_keys {
+            if let Some(&head) = self.trace_heads.get(key.as_str()) {
+                return Ok(Some(head));
+            }
+        }
+        Ok(None)
     }
 
     fn edges_for_trace(&self, trace_id: &str, tenant_id: &str) -> Result<Vec<CompactionEdge>> {
@@ -3019,26 +3085,47 @@ impl CompactionEdgeIndex {
                 "tenant_id must not be empty for compaction edge queries".into(),
             ));
         }
-        if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner.as_ref() != tenant_id
-        {
-            return Err(DbError::PermissionDenied(format!(
-                "trace '{trace_id}' belongs to another tenant; cross-tenant compaction read denied"
-            )));
-        }
-        let Some(ids) = self.by_trace.get(trace_id) else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::with_capacity(ids.len());
-        for eid in ids {
-            if let Some(edge) = self.edges_by_id.get(eid) {
-                if edge.tenant_id != tenant_id {
-                    return Err(DbError::PermissionDenied(format!(
-                        "trace '{trace_id}' compaction edge belongs to another tenant"
-                    )));
-                }
-                out.push(edge.clone());
+        let cross_spelling =
+            !crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active();
+        let lookup_keys = trace_lookup_keys(trace_id, cross_spelling);
+        for key in &lookup_keys {
+            if let Some(owner) = self.trace_owner_tenant.get(key.as_str())
+                && owner.as_ref() != tenant_id
+            {
+                return Err(DbError::PermissionDenied(format!(
+                    "trace '{trace_id}' belongs to another tenant; cross-tenant compaction read denied"
+                )));
             }
+        }
+        let mut seen_ids: HashSet<[u8; 32]> = HashSet::new();
+        let mut out: Vec<CompactionEdge> = Vec::new();
+        let mut matched_keys = 0usize;
+        for key in &lookup_keys {
+            let Some(ids) = self.by_trace.get(key.as_str()) else {
+                continue;
+            };
+            matched_keys += 1;
+            for eid in ids {
+                if !seen_ids.insert(*eid) {
+                    continue;
+                }
+                if let Some(edge) = self.edges_by_id.get(eid) {
+                    if edge.tenant_id != tenant_id {
+                        return Err(DbError::PermissionDenied(format!(
+                            "trace '{trace_id}' compaction edge belongs to another tenant"
+                        )));
+                    }
+                    out.push(edge.clone());
+                }
+            }
+        }
+        if matched_keys > 1 {
+            out.sort_by(|a, b| {
+                a.compaction_seq
+                    .cmp(&b.compaction_seq)
+                    .then_with(|| a.timestamp_ns.cmp(&b.timestamp_ns))
+                    .then_with(|| a.edge_id.cmp(&b.edge_id))
+            });
         }
         Ok(out)
     }
@@ -3177,7 +3264,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log frame AAD edge_id mismatch".into(),
                     ));
                 }
-                let _ = index.validate_and_insert_edge_with_limits(edge, false, false)?;
+                let _ = index.validate_and_insert_edge_with_limits(edge, false, false, false)?;
             }
             COMPACTION_KIND_TRACE_HEAD => {
                 let (trace_id, tenant_id, head) = decode_trace_head_binary(raw_slice)?;
@@ -3187,7 +3274,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log trace_head frame AAD mismatch".into(),
                     ));
                 }
-                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false, false)?;
+                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false, false, false)?;
             }
             other => {
                 return Err(DbError::Corruption(format!(

@@ -1790,10 +1790,10 @@ impl MerkleDagStore {
                     .retain(|t, _| !remove.contains(t.as_ref()));
                 idx.recompute_approx_mem_bytes();
                 for edge in retained_edges {
-                    idx.validate_and_insert_edge_with_limits(edge, false, false)?;
+                    idx.validate_and_insert_edge_with_limits(edge, false, false, false)?;
                 }
                 for (trace, tenant, head) in retained_heads {
-                    idx.set_trace_head_with_limits(&trace, &tenant, head, false, false)?;
+                    idx.set_trace_head_with_limits(&trace, &tenant, head, false, false, false)?;
                 }
             }
             self.rewrite_compaction_edges_log_atomic()?;

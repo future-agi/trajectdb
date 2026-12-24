@@ -12154,6 +12154,37 @@ impl ShardRaftGroup {
                             idempotency_replayed: false,
                         })
                     }
+                    Err(err)
+                        if matches!(err, DbError::NotFound(_))
+                            && !crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active()
+                            && crate::query::parser::parse_query(&sql)
+                                .ok()
+                                .and_then(|s| {
+                                    self.resolve_leader_precheck_stmt(
+                                        &s,
+                                        effective_role,
+                                        crate::query::lexer::SqlDialect::Standard,
+                                    )
+                                })
+                                .is_some_and(|s| {
+                                    matches!(
+                                        s,
+                                        crate::query::ast::Statement::RehydrateTrajectory { .. }
+                                            | crate::query::ast::Statement::AnalyzeCompaction { .. }
+                                    )
+                                }) =>
+                    {
+                        Ok(ApplyEntryOutcome {
+                            applied_count: 0,
+                            fence_bump: None,
+                            added_traces: Vec::new(),
+                            removed_trace: None,
+                            touched_keyed: Vec::new(),
+                            apply_error: Some(AppliedEntryError::NotFound(err.to_string())),
+                            http_response: None,
+                            idempotency_replayed: false,
+                        })
+                    }
                     Err(err) => Err(err),
                 }
             }
@@ -12274,6 +12305,7 @@ impl ShardRaftGroup {
                 let principal_can_write = principal_for_apply.can_write;
                 let principal_is_admin = principal_for_apply.is_admin;
                 let principal_is_superuser = principal_for_apply.is_superuser;
+                let principal_role_for_apply = principal_for_apply.resolved_role.clone();
                 let resp = crate::server::routes::handle_request_with_principal(
                     &self.db,
                     &local_req,
@@ -12286,6 +12318,38 @@ impl ShardRaftGroup {
                     (principal_can_write, principal_is_admin, principal_is_superuser),
                     is_locally_proposed,
                 ) {
+                    if matches!(err, DbError::NotFound(_))
+                        && !crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active()
+                        && extract_local_http_sql(&local_req).is_some_and(|(sql, dialect)| {
+                            crate::query::parser::parse_query_with_dialect(&sql, dialect)
+                                .ok()
+                                .and_then(|s| {
+                                    self.resolve_leader_precheck_stmt(
+                                        &s,
+                                        principal_role_for_apply.as_deref(),
+                                        dialect,
+                                    )
+                                })
+                                .is_some_and(|s| {
+                                    matches!(
+                                        s,
+                                        crate::query::ast::Statement::RehydrateTrajectory { .. }
+                                            | crate::query::ast::Statement::AnalyzeCompaction { .. }
+                                    )
+                                })
+                        })
+                    {
+                        return Ok(ApplyEntryOutcome {
+                            applied_count: 0,
+                            fence_bump: None,
+                            added_traces: Vec::new(),
+                            removed_trace: None,
+                            touched_keyed: Vec::new(),
+                            apply_error: None,
+                            http_response: Some((resp.status, resp.body)),
+                            idempotency_replayed: false,
+                        });
+                    }
                     if is_idempotent_http_ddl_replay_applied(
                         &self.db,
                         &local_req,
@@ -13334,14 +13398,65 @@ impl ShardRaftGroup {
                         .iter()
                         .find(|s| !s.starts_with("rls:") && !s.is_empty())
                         .map(String::as_str);
-                    self.pre_check_leader_sql_objects(
+                    let resolved_stmt = self.resolve_leader_precheck_stmt(
                         &stmt,
                         principal.resolved_role.as_deref(),
-                        Some(principal.is_admin || principal.is_superuser),
-                        principal_tenant,
-                        explicit_db.as_deref(),
                         dialect,
-                    )?;
+                    );
+                    let mut compaction_read_checked = false;
+                    if let Some(ref inner) = resolved_stmt {
+                        match inner {
+                            crate::query::ast::Statement::RehydrateTrajectory {
+                                trace_id,
+                                mode,
+                                tenant,
+                            } => {
+                                let is_wrapped = !matches!(
+                                    stmt,
+                                    crate::query::ast::Statement::RehydrateTrajectory { .. }
+                                );
+                                let below_l3 = self.effective_apply_level()
+                                    < crate::cluster::apply_level::LEVEL_CANONICAL_COMPACTION_TRACE_KEYS;
+                                if is_wrapped || below_l3 {
+                                    self.pre_check_leader_rehydrate_trace(
+                                        trace_id,
+                                        *mode,
+                                        tenant.as_deref(),
+                                        principal.resolved_role.as_deref(),
+                                    )?;
+                                } else {
+                                    let _ = crate::query::executor::resolve_merkle_tenant_scope(
+                                        &self.db,
+                                        tenant.as_deref(),
+                                        principal.resolved_role.as_deref(),
+                                    )?;
+                                }
+                                compaction_read_checked = true;
+                            }
+                            crate::query::ast::Statement::AnalyzeCompaction {
+                                trace_id,
+                                tenant,
+                            } => {
+                                self.pre_check_leader_analyze_compaction(
+                                    trace_id,
+                                    tenant.as_deref(),
+                                    principal.resolved_role.as_deref(),
+                                )?;
+                                compaction_read_checked = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !compaction_read_checked {
+                        self.pre_check_leader_sql_objects(
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            Some(principal.is_admin || principal.is_superuser),
+                            principal_tenant,
+                            explicit_db.as_deref(),
+                            dialect,
+                        )?;
+                    }
                 } else if (req_read_only || !principal.can_write)
                     && !crate::query::executor::is_read_only_sql_allow_parse_err(sql_to_parse)
                 {
@@ -13395,6 +13510,46 @@ impl ShardRaftGroup {
                     if let Ok(stmt) =
                         crate::query::parser::parse_query_with_dialect(trimmed, dialect)
                     {
+                        let resolved_mcp = self.resolve_leader_precheck_stmt(
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            dialect,
+                        );
+                        if let Some(ref inner) = resolved_mcp {
+                            match inner {
+                                crate::query::ast::Statement::RehydrateTrajectory {
+                                    trace_id,
+                                    mode,
+                                    tenant,
+                                } => {
+                                    let is_wrapped = !matches!(
+                                        stmt,
+                                        crate::query::ast::Statement::RehydrateTrajectory { .. }
+                                    );
+                                    let below_l3 = self.effective_apply_level()
+                                        < crate::cluster::apply_level::LEVEL_CANONICAL_COMPACTION_TRACE_KEYS;
+                                    if is_wrapped || below_l3 {
+                                        self.pre_check_leader_rehydrate_trace(
+                                            trace_id,
+                                            *mode,
+                                            tenant.as_deref(),
+                                            principal.resolved_role.as_deref(),
+                                        )?;
+                                    }
+                                }
+                                crate::query::ast::Statement::AnalyzeCompaction {
+                                    trace_id,
+                                    tenant,
+                                } => {
+                                    self.pre_check_leader_analyze_compaction(
+                                        trace_id,
+                                        tenant.as_deref(),
+                                        principal.resolved_role.as_deref(),
+                                    )?;
+                                }
+                                _ => {}
+                            }
+                        }
                         let require_no_row_policies = self.apply_level()
                             < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
                         crate::query::executor::pre_check_statement_dict_reads_with_dialect(
@@ -14248,6 +14403,62 @@ impl ShardRaftGroup {
                     }
                 }
             }
+            Statement::RehydrateTrajectory {
+                trace_id,
+                mode,
+                tenant,
+            } => {
+                if self.effective_apply_level()
+                    < crate::cluster::apply_level::LEVEL_CANONICAL_COMPACTION_TRACE_KEYS
+                {
+                    self.pre_check_leader_rehydrate_trace(
+                        trace_id,
+                        *mode,
+                        tenant.as_deref(),
+                        active_role,
+                    )?;
+                } else {
+                    let _ = crate::query::executor::resolve_merkle_tenant_scope(
+                        &self.db,
+                        tenant.as_deref(),
+                        active_role,
+                    )?;
+                }
+            }
+            Statement::AnalyzeCompaction { trace_id, tenant } => {
+                self.pre_check_leader_analyze_compaction(
+                    trace_id,
+                    tenant.as_deref(),
+                    active_role,
+                )?;
+            }
+            Statement::ExplainAnalyze(_) | Statement::ExecutePrepared { .. } => {
+                if let Some(resolved) = self.resolve_leader_precheck_stmt(stmt, active_role, dialect)
+                {
+                    match resolved {
+                        Statement::RehydrateTrajectory {
+                            trace_id,
+                            mode,
+                            tenant,
+                        } => {
+                            self.pre_check_leader_rehydrate_trace(
+                                &trace_id,
+                                mode,
+                                tenant.as_deref(),
+                                active_role,
+                            )?;
+                        }
+                        Statement::AnalyzeCompaction { trace_id, tenant } => {
+                            self.pre_check_leader_analyze_compaction(
+                                &trace_id,
+                                tenant.as_deref(),
+                                active_role,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
         // Pre-authorize all dictionary lookup expressions (`dictGet*`, `dictHas`) on the leader
@@ -14264,6 +14475,209 @@ impl ShardRaftGroup {
             require_no_row_policies,
             dialect,
         )?;
+        Ok(())
+    }
+
+    /// Unwrap `EXPLAIN ANALYZE <stmt>` and `EXECUTE <prepared>` statements for leader pre-checks
+    /// so prepared or analyzed `REHYDRATE TRAJECTORY` / `ANALYZE COMPACTION` commands are
+    /// validated before proposing.
+    fn resolve_leader_precheck_stmt(
+        &self,
+        stmt: &crate::query::ast::Statement,
+        active_role: Option<&str>,
+        dialect: crate::query::lexer::SqlDialect,
+    ) -> Option<crate::query::ast::Statement> {
+        use crate::query::ast::Statement;
+        let mut curr = stmt.clone();
+        let mut execute_depth = 0usize;
+        for _ in 0..64 {
+            match curr {
+                Statement::ExplainAnalyze(inner) => {
+                    curr = *inner;
+                }
+                Statement::ExecutePrepared { ref name, ref params } => {
+                    execute_depth += 1;
+                    if execute_depth > 8 {
+                        return None;
+                    }
+                    let template = self
+                        .db
+                        .get_prepared_statement(active_role, name)
+                        .ok()
+                        .flatten()?;
+                    let bound = crate::security::bind_prepared_params(&template, params).ok()?;
+                    let parsed = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                        .or_else(|_| {
+                            crate::query::parser::parse_query_with_dialect(
+                                bound.trim(),
+                                crate::query::lexer::SqlDialect::Standard,
+                            )
+                        })
+                        .ok()?;
+                    curr = parsed;
+                }
+                other => return Some(other),
+            }
+        }
+        None
+    }
+
+    fn stmt_needs_compaction_read_catchup(stmt: &crate::query::ast::Statement) -> bool {
+        use crate::query::ast::Statement;
+        let mut curr = stmt;
+        for _ in 0..64 {
+            match curr {
+                Statement::Explain(inner)
+                | Statement::ExplainAnalyze(inner)
+                | Statement::ExplainEstimate(inner) => {
+                    curr = inner;
+                }
+                Statement::RehydrateTrajectory { .. }
+                | Statement::AnalyzeCompaction { .. }
+                | Statement::ExecutePrepared { .. } => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn cmd_needs_compaction_read_catchup(cmd: &MultiRaftCmd) -> bool {
+        match cmd {
+            MultiRaftCmd::ExecuteDdl { sql, .. } => {
+                crate::query::parser::parse_query(sql.trim())
+                    .is_ok_and(|s| Self::stmt_needs_compaction_read_catchup(&s))
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                method,
+                path,
+                body_b64,
+                query,
+                headers,
+                ..
+            } => {
+                if !method.eq_ignore_ascii_case("POST") {
+                    return false;
+                }
+                let p = path.trim_end_matches('/');
+                if p != "/api/v1/query" && p != "/mcp" && !p.is_empty() {
+                    return false;
+                }
+                let body = if body_b64.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::codec::base64::base64_decode(body_b64).unwrap_or_default()
+                };
+                let req = HttpRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    query: query.clone(),
+                    headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    body,
+                };
+                let sql_and_dialect = if p == "/mcp" {
+                    std::str::from_utf8(&req.body)
+                        .ok()
+                        .and_then(|txt| json::parse(txt).ok())
+                        .and_then(|v| {
+                            if v.get("method").and_then(|m| m.as_str()) != Some("tools/call") {
+                                return None;
+                            }
+                            let params = v.get("params")?;
+                            if params.get("name").and_then(|n| n.as_str())
+                                != Some("trajectdb_query_sql")
+                            {
+                                return None;
+                            }
+                            let args = params.get("arguments")?;
+                            let sql = args
+                                .get("query")
+                                .or_else(|| args.get("sql"))
+                                .and_then(|s| s.as_str())?
+                                .trim()
+                                .to_string();
+                            let dialect = if req.headers.iter().any(|(k, v)| {
+                                k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                                    && v.trim().eq_ignore_ascii_case("clickhouse")
+                            }) {
+                                crate::query::lexer::SqlDialect::ClickHouse
+                            } else {
+                                crate::query::lexer::SqlDialect::Standard
+                            };
+                            Some((sql, dialect))
+                        })
+                } else {
+                    extract_local_http_sql(&req)
+                };
+                sql_and_dialect.is_some_and(|(sql, dialect)| {
+                    crate::query::parser::parse_query_with_dialect(&sql, dialect)
+                        .is_ok_and(|s| Self::stmt_needs_compaction_read_catchup(&s))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Wait up to 2 seconds WITHOUT holding `self.catalog_order` when a parsed proposal executes
+    /// `REHYDRATE TRAJECTORY`, `ANALYZE COMPACTION`, or `EXECUTE` and the leader still has
+    /// committed entries pending local apply.
+    fn wait_for_compaction_read_catchup(&self, cmd: &MultiRaftCmd) -> Result<()> {
+        if !Self::cmd_needs_compaction_read_catchup(cmd) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let caught_up = {
+                let rt = self
+                    .runtime
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if rt.node.role != RaftRole::Leader {
+                    return Ok(());
+                }
+                rt.persisted_applied_index >= rt.node.commit_index
+            };
+            if caught_up || Instant::now() >= deadline {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Pre-check on the leader that `REHYDRATE TRAJECTORY` resolves on the leader before
+    /// proposing to Raft, so missing traces never enter the Raft log and halt followers.
+    fn pre_check_leader_rehydrate_trace(
+        &self,
+        trace_id: &str,
+        mode: crate::query::compaction::RehydrateMode,
+        tenant: Option<&str>,
+        active_role: Option<&str>,
+    ) -> Result<()> {
+        if !self.leader_ready_for_catalog_check()? {
+            return Ok(());
+        }
+        let eff_tenant =
+            crate::query::executor::resolve_merkle_tenant_scope(&self.db, tenant, active_role)?
+                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let _ = self.db.rehydrate_trajectory(trace_id, &eff_tenant, mode)?;
+        Ok(())
+    }
+
+    /// Pre-check on the leader that `ANALYZE COMPACTION` (direct or via `EXECUTE` / `EXPLAIN
+    /// ANALYZE`) resolves on the leader before proposing to Raft, so missing traces never enter
+    /// the Raft log and halt followers.
+    fn pre_check_leader_analyze_compaction(
+        &self,
+        trace_id: &str,
+        tenant: Option<&str>,
+        active_role: Option<&str>,
+    ) -> Result<()> {
+        if !self.leader_ready_for_catalog_check()? {
+            return Ok(());
+        }
+        let eff_tenant =
+            crate::query::executor::resolve_merkle_tenant_scope(&self.db, tenant, active_role)?
+                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let _ = self.db.analyze_compaction(trace_id, &eff_tenant)?;
         Ok(())
     }
 
@@ -14478,6 +14892,10 @@ impl ShardRaftGroup {
                 return Ok(LocalProposeResult::NotLeader(nl));
             }
         }
+        // If this parsed proposal runs `REHYDRATE TRAJECTORY`, `ANALYZE COMPACTION`, or `EXECUTE`,
+        // wait for pending committed entries to apply BEFORE acquiring `self.catalog_order` so
+        // other shard writes are never blocked.
+        self.wait_for_compaction_read_catchup(&cmd)?;
         // Order this proposal against schema changes (`CatalogEffect`): hold `catalog_order` from
         // here until the entry is appended, and first wait until every schema change appended
         // before it has applied here, so the pre-checks below read the catalog this entry will
@@ -77468,6 +77886,114 @@ mod routed_replication_tests {
         );
 
         drop(dbs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compaction_read_catchup_parses_sql_and_does_not_hold_catalog_order_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_compaction_catchup_no_lock_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let group = Arc::new(
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                Arc::clone(&db),
+            ))
+            .unwrap(),
+        );
+
+        // Ordinary span writes or SQL inserts mentioning `execute_sql`/`rehydrate` in payload
+        // text must NEVER trigger catch-up waits.
+        let span_insert_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"name":"execute_sql","output_text":"REHYDRATE"}"#, 
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        assert!(
+            !ShardRaftGroup::cmd_needs_compaction_read_catchup(&span_insert_cmd),
+            "span ingest containing execute_sql/rehydrate text must not wait for catch-up"
+        );
+        let sql_insert_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"INSERT INTO t VALUES ('execute_sql rehydrate')"}"#, 
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        assert!(
+            !ShardRaftGroup::cmd_needs_compaction_read_catchup(&sql_insert_cmd),
+            "SQL INSERT containing execute_sql/rehydrate string literal must not wait"
+        );
+
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.commit_index = 10;
+            rt.persisted_applied_index = 5;
+        }
+
+        let cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "ANALYZE COMPACTION '00000000000000000000000000000001'".into(),
+            caller_role: None,
+        };
+        assert!(ShardRaftGroup::cmd_needs_compaction_read_catchup(&cmd));
+
+        let g_bg = Arc::clone(&group);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            g_bg.wait_for_compaction_read_catchup(&cmd).unwrap();
+            done_bg.store(true, Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        let _guard = group
+            .catalog_order
+            .try_write()
+            .expect("wait_for_compaction_read_catchup must NEVER hold catalog_order");
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "catch-up should still be waiting while persisted_applied_index < commit_index"
+        );
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.persisted_applied_index = 10;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !done.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "catch-up must complete promptly even while catalog_order write lock is held"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(_guard);
+        handle.join().unwrap();
+
+        drop(group);
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

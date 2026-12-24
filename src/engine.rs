@@ -54557,8 +54557,20 @@ impl TrajectDb {
     /// Durably record a first-class [`CompactionEdge`] in `MerkleDagStore` (`compaction_edges.log`),
     /// enforcing fail-closed tenant ownership, DAG-node authorization, acyclicity, and chain depth
     /// bounds, returning its canonical BLAKE3 `edge_id`.
-    pub fn record_compaction_edge(&self, edge: CompactionEdge) -> Result<[u8; 32]> {
+    pub fn record_compaction_edge(&self, mut edge: CompactionEdge) -> Result<[u8; 32]> {
         self.ensure_writable()?;
+        if !crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active() {
+            let old_computed_id = edge.compute_canonical_id();
+            let canon_tid =
+                crate::query::compaction::canonical_compaction_trace_id(&edge.trace_id);
+            if canon_tid != edge.trace_id {
+                let valid_id = edge.edge_id == [0u8; 32] || edge.edge_id == old_computed_id;
+                edge.trace_id = canon_tid;
+                if valid_id {
+                    edge.edge_id = edge.compute_canonical_id();
+                }
+            }
+        }
         let mut referenced_hashes: Vec<[u8; 32]> =
             Vec::with_capacity(edge.compacted_turn_hashes.len() + 3);
         referenced_hashes.push(edge.pre_compaction_head);
@@ -54589,10 +54601,18 @@ impl TrajectDb {
         head: [u8; 32],
     ) -> Result<()> {
         self.ensure_writable()?;
-        self.authorize_compaction_hashes_for_tenant(trace_id, tenant_id, &[head])?;
+        let effective_tid: std::borrow::Cow<'_, str> =
+            if crate::cluster::apply_level::legacy_canonical_compaction_trace_keys_active() {
+                std::borrow::Cow::Borrowed(trace_id)
+            } else {
+                std::borrow::Cow::Owned(
+                    crate::query::compaction::canonical_compaction_trace_id(trace_id),
+                )
+            };
+        self.authorize_compaction_hashes_for_tenant(&effective_tid, tenant_id, &[head])?;
 
         let mut db = self.compaction_writer(&[head])?;
-        db.merkle.record_trace_head(trace_id, tenant_id, head)?;
+        db.merkle.record_trace_head(&effective_tid, tenant_id, head)?;
         db.merkle.sync_local_only()?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -54615,21 +54635,368 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        let _ = handle.compaction_edges_for_trace(trace_id, tenant_id)?;
-        let recorded_head = handle.trace_head(trace_id, tenant_id)?;
+        let edges = crate::query::compaction::compaction_edges_for_trace_any_spelling(
+            &handle, trace_id, tenant_id,
+        )?;
+        let recorded_head =
+            crate::query::compaction::trace_head_any_spelling(&handle, trace_id, tenant_id)?;
 
-        let mut head_override = None;
-        if recorded_head.is_none() || self.is_stateless_s3() {
-            let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
-            if self.is_stateless_s3() {
-                handle.index_inline_prompts(&mut spans, true);
+        let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
+        if self.is_stateless_s3() {
+            handle.index_inline_prompts(&mut spans, true);
+        }
+        let head_override =
+            Self::select_rehydrate_head_override(&handle, &spans, recorded_head, &edges)?;
+
+        rehydrate_trajectory_with_handle(&handle, trace_id, tenant_id, head_override, mode)
+    }
+
+    /// Walk the uncompacted suffix of `edge.pre_compaction_head` strictly after the last hash in
+    /// `edge.compacted_turn_hashes` (partial / sliding-window compaction where trailing turns were
+    /// kept uncompacted). Returns their `chunk_hash`es in chronological order.
+    fn edge_kept_turn_chunk_hashes(
+        handle: &crate::storage::merkle_dag::MerkleReadHandle,
+        edge: &CompactionEdge,
+    ) -> Result<Vec<Hash256>> {
+        let Some(&last_compacted) = edge.compacted_turn_hashes.last() else {
+            return Ok(Vec::new());
+        };
+        if edge.pre_compaction_head == last_compacted {
+            return Ok(Vec::new());
+        }
+        let compacted_set: std::collections::HashSet<[u8; 32]> =
+            edge.compacted_turn_hashes.iter().copied().collect();
+        let mut kept_rev: Vec<Hash256> = Vec::new();
+        let mut curr = Some(Hash256(edge.pre_compaction_head));
+        let mut steps = 0usize;
+        while let Some(h) = curr {
+            if compacted_set.contains(&h.0) {
+                break;
             }
-            if recorded_head.is_none() {
-                head_override = spans.iter().rev().find_map(|sp| sp.context_dag_head);
+            steps += 1;
+            if steps > 100_000 {
+                break;
+            }
+            let Some(node) = handle.resolve_dag_node(h)? else {
+                break;
+            };
+            kept_rev.push(node.chunk_hash);
+            curr = node.parent_hash;
+        }
+        kept_rev.reverse();
+        Ok(kept_rev)
+    }
+
+    /// Returns `true` if `candidate`'s DAG chain (after `stop_at_summary`, if present) preserves
+    /// every kept turn in `kept_chunks` as an ordered subsequence of chunk hashes.
+    fn chain_preserves_kept_chunks(
+        handle: &crate::storage::merkle_dag::MerkleReadHandle,
+        candidate: Hash256,
+        stop_at_summary: [u8; 32],
+        kept_chunks: &[Hash256],
+    ) -> Result<bool> {
+        if kept_chunks.is_empty() {
+            return Ok(true);
+        }
+        let mut cand_chunks_rev: Vec<Hash256> = Vec::new();
+        let mut curr = Some(candidate);
+        let mut steps = 0usize;
+        while let Some(h) = curr {
+            if h.0 == stop_at_summary {
+                break;
+            }
+            steps += 1;
+            if steps > 100_000 {
+                break;
+            }
+            let Some(node) = handle.resolve_dag_node(h)? else {
+                return Ok(false);
+            };
+            cand_chunks_rev.push(node.chunk_hash);
+            curr = node.parent_hash;
+        }
+        cand_chunks_rev.reverse();
+        let mut needed = 0usize;
+        for ch in cand_chunks_rev {
+            if ch == kept_chunks[needed] {
+                needed += 1;
+                if needed == kept_chunks.len() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Walk up the Merkle-DAG to return the root node hash of `head`.
+    fn dag_root_hash(
+        handle: &crate::storage::merkle_dag::MerkleReadHandle,
+        head: Hash256,
+    ) -> Result<Option<Hash256>> {
+        let mut curr = head;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > 100_000 {
+                return Ok(Some(curr));
+            }
+            let Some(node) = handle.resolve_dag_node(curr)? else {
+                return Ok(None);
+            };
+            match node.parent_hash {
+                Some(p) => curr = p,
+                None => return Ok(Some(curr)),
+            }
+        }
+    }
+
+    /// Returns `true` if `target` lies on or before any compaction edge's pre-compaction branch.
+    fn is_head_in_compaction_edges(
+        merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+        target: Hash256,
+        edges: &[CompactionEdge],
+    ) -> Result<bool> {
+        for edge in edges {
+            if edge.pre_compaction_head == target.0
+                || edge.compacted_turn_hashes.contains(&target.0)
+                || Self::is_dag_ancestor(merkle, target, Hash256(edge.pre_compaction_head))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn select_rehydrate_head_override(
+        handle: &crate::storage::merkle_dag::MerkleReadHandle,
+        spans: &[Span],
+        recorded_head: Option<[u8; 32]>,
+        edges: &[CompactionEdge],
+    ) -> Result<Option<Hash256>> {
+        let span_heads_rev: Vec<Hash256> = spans
+            .iter()
+            .rev()
+            .filter_map(|sp| sp.context_dag_head)
+            .collect();
+        if span_heads_rev.is_empty() {
+            return Ok(None);
+        }
+
+        let last_edge = edges.last();
+        let kept_chunks = match last_edge {
+            Some(edge) => Self::edge_kept_turn_chunk_hashes(handle, edge)?,
+            None => Vec::new(),
+        };
+
+        // Only adopt a recorded or edge-derived baseline start point when that node exists in
+        // the DAG AND switching to it does not lose uncompacted turns kept after the last
+        // compacted turn.
+        let baseline_head: Option<[u8; 32]> = if let Some(rh) = recorded_head {
+            let exists = handle.resolve_dag_node(Hash256(rh))?.is_some();
+            let loses_kept = last_edge
+                .is_some_and(|e| rh == e.summary_node_hash && !kept_chunks.is_empty());
+            if exists && !loses_kept {
+                Some(rh)
+            } else {
+                None
+            }
+        } else if let Some(edge) = last_edge {
+            let cand = edge
+                .post_compaction_first_hash
+                .unwrap_or(edge.summary_node_hash);
+            if handle.resolve_dag_node(Hash256(cand))?.is_some()
+                && Self::chain_preserves_kept_chunks(
+                    handle,
+                    Hash256(cand),
+                    edge.summary_node_hash,
+                    &kept_chunks,
+                )?
+            {
+                Some(cand)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 1. When we have a valid baseline head, prefer the newest span head descending from it
+        //    (or from the latest compaction edge's post-compaction/summary node) so side helper
+        //    calls in the same trace (e.g. title generation) cannot displace the main conversation.
+        if let Some(bh) = baseline_head {
+            for &sh in &span_heads_rev {
+                if sh.0 == bh {
+                    return Ok(None);
+                }
+                if Self::is_dag_ancestor(handle, Hash256(bh), sh)? {
+                    return Ok(Some(sh));
+                }
+            }
+            if let Some(edge) = last_edge {
+                for anchor in [edge.post_compaction_first_hash, Some(edge.summary_node_hash)]
+                    .into_iter()
+                    .flatten()
+                {
+                    for &sh in &span_heads_rev {
+                        if sh.0 == anchor {
+                            if kept_chunks.is_empty() && sh.0 != bh {
+                                return Ok(Some(sh));
+                            }
+                            continue;
+                        }
+                        if Self::is_dag_ancestor(handle, Hash256(anchor), sh)? {
+                            return Ok(Some(sh));
+                        }
+                    }
+                }
+            }
+            // If `bh` is already an explicit conversation head (not merely a standalone
+            // summary node with `post_compaction_first_hash == None`), stay on `bh` rather
+            // than jumping to an unrelated disjoint helper span.
+            let is_standalone_summary = last_edge.is_some_and(|e| {
+                bh == e.summary_node_hash && e.post_compaction_first_hash.is_none()
+            });
+            if !is_standalone_summary {
+                return Ok(None);
+            }
+            // Detached post-compaction case (summary sent outside `input_messages`): pick a
+            // non-behind post-compaction span, preferring one sharing the DAG root with
+            // `pre_compaction_head` (e.g. shared system prompt) over an unrelated helper call.
+            let pre_root = match last_edge {
+                Some(e) => Self::dag_root_hash(handle, Hash256(e.pre_compaction_head))?,
+                None => None,
+            };
+            let mut fallback_detached: Option<Hash256> = None;
+            for &sh in &span_heads_rev {
+                if Self::is_span_head_behind_recorded_head(handle, sh, Hash256(bh), edges)? {
+                    continue;
+                }
+                if pre_root.is_some() && Self::dag_root_hash(handle, sh)? == pre_root {
+                    return Ok(Some(sh));
+                }
+                if fallback_detached.is_none() {
+                    fallback_detached = Some(sh);
+                }
+            }
+            return Ok(fallback_detached);
+        }
+
+        // 2. No valid baseline head: either no compactions exist, or the compaction's summary /
+        //    post-compaction node is not stored yet or would lose kept trailing turns.
+        if let Some(edge) = last_edge {
+            for anchor in [edge.post_compaction_first_hash, Some(edge.summary_node_hash)]
+                .into_iter()
+                .flatten()
+            {
+                for &sh in &span_heads_rev {
+                    if sh.0 == anchor && !kept_chunks.is_empty() {
+                        continue;
+                    }
+                    if Self::is_dag_ancestor(handle, Hash256(anchor), sh)? {
+                        return Ok(Some(sh));
+                    }
+                }
+            }
+            if !kept_chunks.is_empty() {
+                let pre_root = Self::dag_root_hash(handle, Hash256(edge.pre_compaction_head))?;
+                let mut detached_with_kept: Option<Hash256> = None;
+                for &sh in &span_heads_rev {
+                    if Self::is_dag_ancestor(handle, Hash256(edge.pre_compaction_head), sh)?
+                        || Self::is_head_in_compaction_edges(handle, sh, edges)?
+                    {
+                        continue;
+                    }
+                    if Self::chain_preserves_kept_chunks(
+                        handle,
+                        sh,
+                        edge.summary_node_hash,
+                        &kept_chunks,
+                    )? {
+                        if pre_root.is_some() && Self::dag_root_hash(handle, sh)? == pre_root {
+                            return Ok(Some(sh));
+                        }
+                        if detached_with_kept.is_none() {
+                            detached_with_kept = Some(sh);
+                        }
+                    }
+                }
+                if let Some(sh) = detached_with_kept {
+                    return Ok(Some(sh));
+                }
+                for &sh in &span_heads_rev {
+                    if Self::is_dag_ancestor(handle, Hash256(edge.pre_compaction_head), sh)? {
+                        return Ok(Some(sh));
+                    }
+                }
+            } else {
+                let pre_root = Self::dag_root_hash(handle, Hash256(edge.pre_compaction_head))?;
+                let mut fallback_detached: Option<Hash256> = None;
+                for &sh in &span_heads_rev {
+                    if Self::is_head_in_compaction_edges(handle, sh, edges)? {
+                        continue;
+                    }
+                    if pre_root.is_some() && Self::dag_root_hash(handle, sh)? == pre_root {
+                        return Ok(Some(sh));
+                    }
+                    if fallback_detached.is_none() {
+                        fallback_detached = Some(sh);
+                    }
+                }
+                if let Some(sh) = fallback_detached {
+                    return Ok(Some(sh));
+                }
+                for &sh in &span_heads_rev {
+                    if Self::is_dag_ancestor(handle, Hash256(edge.pre_compaction_head), sh)? {
+                        return Ok(Some(sh));
+                    }
+                }
             }
         }
 
-        rehydrate_trajectory_with_handle(&handle, trace_id, tenant_id, head_override, mode)
+        Ok(span_heads_rev.first().copied())
+    }
+
+    /// Returns `true` if `candidate` is an ancestor of (or equal to) `descendant` in the Merkle-DAG.
+    fn is_dag_ancestor(
+        merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+        candidate: Hash256,
+        descendant: Hash256,
+    ) -> Result<bool> {
+        let mut curr = Some(descendant);
+        let mut steps = 0usize;
+        while let Some(h) = curr {
+            if h == candidate {
+                return Ok(true);
+            }
+            steps += 1;
+            if steps > 100_000 {
+                break;
+            }
+            let Some(node) = merkle.resolve_dag_node(h)? else {
+                break;
+            };
+            curr = node.parent_hash;
+        }
+        Ok(false)
+    }
+
+    /// Returns `true` when `span_head` represents an earlier point in the trace than
+    /// `recorded_head` (either directly an ancestor of `recorded_head`, or already superseded by a
+    /// compaction edge while `recorded_head` is post-compaction).
+    fn is_span_head_behind_recorded_head(
+        merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+        span_head: Hash256,
+        recorded_head: Hash256,
+        edges: &[CompactionEdge],
+    ) -> Result<bool> {
+        if Self::is_dag_ancestor(merkle, span_head, recorded_head)? {
+            return Ok(true);
+        }
+        if Self::is_dag_ancestor(merkle, recorded_head, span_head)? {
+            return Ok(false);
+        }
+        Ok(Self::is_head_in_compaction_edges(merkle, span_head, edges)?
+            && !Self::is_head_in_compaction_edges(merkle, recorded_head, edges)?)
     }
 
     /// Analyze context-compaction compression ratios, cumulative tokens saved, dropped-entity recall,
@@ -54647,8 +55014,17 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        let _ = handle.compaction_edges_for_trace(trace_id, tenant_id)?;
+        let edges = crate::query::compaction::compaction_edges_for_trace_any_spelling(
+            &handle, trace_id, tenant_id,
+        )?;
+        let recorded_head =
+            crate::query::compaction::trace_head_any_spelling(&handle, trace_id, tenant_id)?;
         let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
+        if edges.is_empty() && spans.is_empty() && recorded_head.is_none() {
+            return Err(DbError::NotFound(format!(
+                "trace '{trace_id}' not found (tenant '{tenant_id}')"
+            )));
+        }
         if self.is_stateless_s3() {
             handle.index_inline_prompts(&mut spans, true);
         }
@@ -55842,9 +56218,19 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.merkle.read_handle()
         };
-        let _ = handle.compaction_edges_for_trace(trace_id, merkle_tenant_id)?;
+        let edges = crate::query::compaction::compaction_edges_for_trace_any_spelling(
+            &handle,
+            trace_id,
+            merkle_tenant_id,
+        )?;
+        let recorded_head = crate::query::compaction::trace_head_any_spelling(
+            &handle,
+            trace_id,
+            merkle_tenant_id,
+        )?;
         handle.index_inline_prompts(&mut spans, true);
-        let head_override = spans.iter().rev().find_map(|sp| sp.context_dag_head);
+        let head_override =
+            Self::select_rehydrate_head_override(&handle, &spans, recorded_head, &edges)?;
         rehydrate_trajectory_with_handle(
             &handle,
             trace_id,
