@@ -923,45 +923,193 @@ impl ManifestCatalog {
             }
 
             // Protect every `custom_tables` manifest referenced by ANY surviving manifest,
-            // by `custom_tables/_latest`, OR with epoch >= oldest_ep.
-            let ct_prefix = format!("{}/custom_tables/", self.prefix);
-            let ct_latest_key = format!("{}/custom_tables/_latest", self.prefix);
-            let mut ct_latest_ok = true;
-            match self.store.get(&ct_latest_key) {
-                Ok(bytes) => {
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        let target = text.trim();
-                        if !target.is_empty() {
-                            live_custom_manifests.insert(target.to_string());
-                        }
-                    } else {
-                        ct_latest_ok = false;
+            // by `custom_tables/_latest`, OR with epoch >= oldest_ep, and garbage-collect
+            // unreferenced `.ctseg`, `.pgm`, and `.ctidx` segment artifacts past the grace
+            // period using a list-then-read-manifest barrier.
+            pruned += self.prune_custom_tables_artifacts(
+                keep_last_n,
+                Some(oldest_ep),
+                effective_min_age_ns,
+                &mut live_custom_manifests,
+            );
+        } else if all_surviving_loaded && epochs.is_empty() {
+            pruned += self.prune_custom_tables_artifacts(
+                keep_last_n,
+                None,
+                effective_min_age_ns,
+                &mut live_custom_manifests,
+            );
+        }
+        Ok(pruned)
+    }
+
+    fn prune_custom_tables_artifacts(
+        &self,
+        keep_last_n: usize,
+        oldest_span_epoch: Option<u64>,
+        effective_min_age_ns: u64,
+        live_custom_manifests: &mut HashSet<String>,
+    ) -> usize {
+        let mut pruned = 0usize;
+        let ct_prefix = format!("{}/custom_tables/", self.prefix);
+        let ct_latest_key = format!("{}/custom_tables/_latest", self.prefix);
+
+        // List-then-read-manifest barrier: list all keys under `custom_tables/` FIRST,
+        // then read `_latest` and the latest span manifest AFTER listing so any segment
+        // uploaded concurrently with a newly published manifest is protected.
+        let Ok(ct_keys) = self.store.list(&ct_prefix) else {
+            return 0;
+        };
+        if ct_keys.is_empty() {
+            return 0;
+        }
+
+        let mut ct_latest_ok = true;
+        match self.store.get(&ct_latest_key) {
+            Ok(bytes) => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let target = text.trim();
+                    if !target.is_empty() {
+                        live_custom_manifests.insert(target.to_string());
                     }
-                }
-                Err(DbError::NotFound(_)) => {}
-                Err(_) => {
-                    if self.store.exists(&ct_latest_key).unwrap_or(true) {
-                        ct_latest_ok = false;
-                    }
+                } else {
+                    ct_latest_ok = false;
                 }
             }
-            if ct_latest_ok
-                && let Ok(ct_keys) = self.store.list(&ct_prefix)
-            {
-                for ck in ct_keys {
-                    if ck == ct_latest_key || live_custom_manifests.contains(&ck) {
-                        continue;
-                    }
-                    if let Some(ct_ep) = parse_custom_tables_manifest_epoch(&ck)
-                        && ct_ep < oldest_ep
-                        && self.store.delete(&ck).is_ok()
-                    {
-                        pruned += 1;
-                    }
+            Err(DbError::NotFound(_)) => {}
+            Err(_) => {
+                if self.store.exists(&ct_latest_key).unwrap_or(true) {
+                    ct_latest_ok = false;
                 }
             }
         }
-        Ok(pruned)
+        match self.load_latest() {
+            Ok(Some(latest_m)) => {
+                if let Some(ct_key) = latest_m.custom_tables_manifest_key {
+                    live_custom_manifests.insert(ct_key);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                ct_latest_ok = false;
+            }
+        }
+        if !ct_latest_ok {
+            return 0;
+        }
+
+        let mut manifest_entries: Vec<(u64, String)> = Vec::new();
+        let mut segment_candidates: Vec<String> = Vec::new();
+        for ck in ct_keys {
+            if ck == ct_latest_key {
+                continue;
+            }
+            if let Some(ct_ep) = parse_custom_tables_manifest_epoch(&ck) {
+                manifest_entries.push((ct_ep, ck));
+            } else if is_custom_table_segment_artifact_key(&ck) {
+                segment_candidates.push(ck);
+            }
+        }
+
+        let oldest_ep = match oldest_span_epoch {
+            Some(ep) => ep,
+            None => {
+                manifest_entries.sort_by_key(|(ep, _)| *ep);
+                let keep_start = manifest_entries.len().saturating_sub(keep_last_n.max(1));
+                match manifest_entries.get(keep_start) {
+                    Some((ep, _)) => *ep,
+                    None => return 0,
+                }
+            }
+        };
+
+        let mut surviving_ct_manifests: HashSet<String> = live_custom_manifests.clone();
+        let mut manifest_candidates: Vec<(u64, String)> = Vec::new();
+        for (ct_ep, ck) in manifest_entries {
+            if ct_ep >= oldest_ep || surviving_ct_manifests.contains(&ck) {
+                surviving_ct_manifests.insert(ck);
+            } else {
+                manifest_candidates.push((ct_ep, ck));
+            }
+        }
+
+        for (_ct_ep, ck) in manifest_candidates {
+            if surviving_ct_manifests.contains(&ck) {
+                continue;
+            }
+            if self.store.delete(&ck).is_ok() {
+                pruned += 1;
+            } else {
+                surviving_ct_manifests.insert(ck);
+            }
+        }
+
+        if segment_candidates.is_empty() {
+            return pruned;
+        }
+
+        // Collect every `.ctseg`, `.pgm`, and `.ctidx` key referenced by ANY surviving
+        // custom-table manifest. Fail CLOSED if any surviving manifest cannot be loaded
+        // or decrypted so live segments are never deleted blindly.
+        let mut live_ct_objects: HashSet<String> = HashSet::new();
+        let mut all_surviving_ct_manifests_loaded = true;
+        for mk in &surviving_ct_manifests {
+            match load_custom_tables_remote_manifest_for_gc(
+                self.store.as_ref(),
+                mk,
+                self.key_ring.as_ref(),
+            ) {
+                Ok(manifest) => {
+                    for tbl in manifest.tables {
+                        for seg in tbl.segments {
+                            live_ct_objects
+                                .insert(seg.object_key.trim_start_matches('/').to_string());
+                            if let Some(pgm) = seg.pgm_object_key {
+                                live_ct_objects.insert(pgm.trim_start_matches('/').to_string());
+                            }
+                            for tk in seg.text_index_object_keys.into_values() {
+                                live_ct_objects.insert(tk.trim_start_matches('/').to_string());
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    all_surviving_ct_manifests_loaded = false;
+                    break;
+                }
+            }
+        }
+
+        if all_surviving_ct_manifests_loaded {
+            let post_barrier_now_ns = now_unix_nanos();
+            for sk in segment_candidates {
+                let norm = sk.trim_start_matches('/');
+                if live_ct_objects.contains(norm) {
+                    continue;
+                }
+                let age_ok = if effective_min_age_ns == 0 {
+                    true
+                } else {
+                    match self.store.last_modified_secs(&sk) {
+                        Ok(Some(mtime_secs)) => {
+                            mtime_secs
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(effective_min_age_ns)
+                                <= post_barrier_now_ns
+                        }
+                        Ok(None) | Err(_) => false,
+                    }
+                };
+                if !age_ok {
+                    continue;
+                }
+                if self.store.delete(&sk).is_ok() {
+                    self.store.invalidate_cached(&sk);
+                    pruned += 1;
+                }
+            }
+        }
+        pruned
     }
 
     /// Atomically commit `manifest` at `manifest.epoch` using conditional `put_if_none_match`.
@@ -1451,6 +1599,45 @@ fn parse_custom_tables_manifest_epoch(key: &str) -> Option<u64> {
         return ep.split('_').next()?.parse::<u64>().ok();
     }
     None
+}
+
+fn is_custom_table_segment_artifact_key(key: &str) -> bool {
+    let fname = key.rsplit('/').next().unwrap_or("");
+    fname.starts_with("seg_")
+        && (fname.ends_with(".ctseg")
+            || fname.ends_with(".ctseg.pgm")
+            || fname.ends_with(".pgm")
+            || fname.ends_with(".ctidx"))
+}
+
+fn load_custom_tables_remote_manifest_for_gc(
+    store: &dyn ObjectStore,
+    manifest_key: &str,
+    key_ring: Option<&KeyRing>,
+) -> Result<crate::storage::custom_tables::CustomTablesRemoteManifest> {
+    let raw = store.get(manifest_key)?;
+    let has_master = key_ring.is_some_and(|k| k.has_master_key());
+    let plain = if crate::crypto::aead::is_aead_envelope(&raw) {
+        let kr = key_ring.filter(|k| k.has_master_key()).ok_or_else(|| {
+            DbError::PermissionDenied(
+                "remote custom_tables manifest is TDE-encrypted; KMS KeyRing is required".into(),
+            )
+        })?;
+        let epoch = parse_custom_tables_manifest_epoch(manifest_key).ok_or_else(|| {
+            DbError::Corruption(format!(
+                "cannot parse epoch from TDE remote manifest key '{manifest_key}'"
+            ))
+        })?;
+        let aad = format!("ctseg:remote_manifest:{epoch}");
+        kr.decrypt(aad.as_bytes(), &raw)?
+    } else if has_master {
+        return Err(DbError::Corruption(
+            "plaintext remote custom_tables manifest rejected under active Whole-DB TDE".into(),
+        ));
+    } else {
+        raw
+    };
+    crate::storage::custom_tables::CustomTablesRemoteManifest::from_json_bytes(&plain)
 }
 
 fn manifest_entry_to_catalog_input(seg: &ManifestSegmentEntry) -> SegmentCatalogInput {
