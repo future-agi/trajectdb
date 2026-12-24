@@ -699,6 +699,37 @@ fn test_cluster_where_trajectory_matches_and_similar_to() {
         rls_sim.rows
     );
 
+    // Caller query memory budget must be enforced in CLUSTER ... WHERE SIMILAR_TO.
+    let dir_budget = std::env::temp_dir().join(format!(
+        "tdb_cluster_budget_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir_budget);
+    let mut cfg_budget = trajectdb::DbConfig::new(&dir_budget);
+    cfg_budget.max_query_memory_bytes = 128;
+    let db_budget = TrajectDb::open(cfg_budget).unwrap();
+    db_budget
+        .ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "bash".into(),
+            status: SpanStatus::Error,
+            output_text: "budgeted cluster span text".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            ..Span::default()
+        })
+        .unwrap();
+    let budget_res = db_budget.query("CLUSTER FAILURES K = 1 WHERE SIMILAR_TO 'budgeted' TOP 1");
+    assert!(
+        budget_res.is_err(),
+        "CLUSTER WHERE SIMILAR_TO must enforce caller max_query_memory_bytes, got: {budget_res:?}"
+    );
+    drop(db_budget);
+    let _ = fs::remove_dir_all(&dir_budget);
+
     let _ = fs::remove_dir_all(&dir);
 }
 

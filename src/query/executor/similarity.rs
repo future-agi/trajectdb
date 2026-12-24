@@ -372,31 +372,37 @@ impl Ranking {
             .as_mut()
             .and_then(|w| bind(w, dim, &mut predicates));
         let where_pred_count = predicates.len();
-        for p in &mut stmt.projections {
-            if let SelectItem::Expr { expr, .. } = p {
-                bind_unfiltered(expr, dim, &mut predicates);
+        let legacy_atql = crate::cluster::apply_level::legacy_atql_extended_eval_active();
+        let join_on_start;
+        if legacy_atql {
+            join_on_start = predicates.len();
+        } else {
+            for p in &mut stmt.projections {
+                if let SelectItem::Expr { expr, .. } = p {
+                    bind_unfiltered(expr, dim, &mut predicates);
+                }
             }
-        }
-        for e in &mut stmt.group_by_exprs {
-            bind_unfiltered(e, dim, &mut predicates);
-        }
-        if let Some(ref mut h) = stmt.having {
-            bind_unfiltered(h, dim, &mut predicates);
-        }
-        for ob in &mut stmt.order_by {
-            if let Some(ref mut e) = ob.expr {
+            for e in &mut stmt.group_by_exprs {
                 bind_unfiltered(e, dim, &mut predicates);
             }
-        }
-        if let Some((_, ref mut lb_exprs)) = stmt.limit_by {
-            for e in lb_exprs {
-                bind_unfiltered(e, dim, &mut predicates);
+            if let Some(ref mut h) = stmt.having {
+                bind_unfiltered(h, dim, &mut predicates);
             }
-        }
-        let join_on_start = predicates.len();
-        for jc in &mut stmt.joins {
-            if let Some(ref mut on_e) = jc.on {
-                bind_unfiltered(on_e, dim, &mut predicates);
+            for ob in &mut stmt.order_by {
+                if let Some(ref mut e) = ob.expr {
+                    bind_unfiltered(e, dim, &mut predicates);
+                }
+            }
+            if let Some((_, ref mut lb_exprs)) = stmt.limit_by {
+                for e in lb_exprs {
+                    bind_unfiltered(e, dim, &mut predicates);
+                }
+            }
+            join_on_start = predicates.len();
+            for jc in &mut stmt.joins {
+                if let Some(ref mut on_e) = jc.on {
+                    bind_unfiltered(on_e, dim, &mut predicates);
+                }
             }
         }
         // Propagate the query's WHERE/RLS prefilter onto every non-JOIN-ON SIMILAR_TO predicate

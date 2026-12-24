@@ -8206,6 +8206,7 @@ fn handle_query_impl(
         None => s.trim().to_string(),
     };
     let branch_opt = resolve_request_branch_opt(req, parsed_json_opt.as_ref());
+    let req_tenant = resolve_request_tenant_opt(req, parsed_json_opt.as_ref());
     if sql.is_empty() {
         return HttpResponse::error_json(400, "missing 'query' field");
     }
@@ -8268,6 +8269,7 @@ fn handle_query_impl(
                     clickhouse_dialect,
                     read_only,
                     branch_opt.as_deref(),
+                    req_tenant.as_deref(),
                 )
             })
         },
@@ -8358,6 +8360,7 @@ fn handle_query_get(
     // on no-cors GETs, so mutating SQL must use `POST`.
     let read_only = true;
     let branch_opt = resolve_request_branch_opt(req, None);
+    let req_tenant = resolve_request_tenant_opt(req, None);
     with_similar_to_partial_results(req, || {
         execute_audited_http_query_with_filter(
             db,
@@ -8370,6 +8373,7 @@ fn handle_query_get(
             clickhouse_dialect,
             read_only,
             branch_opt.as_deref(),
+            req_tenant.as_deref(),
         )
     })
 }
@@ -8671,6 +8675,7 @@ fn execute_audited_http_query_with_filter(
     clickhouse_dialect: bool,
     read_only_request: bool,
     branch: Option<&str>,
+    req_tenant: Option<&str>,
 ) -> HttpResponse {
     let Some(_permit) =
         global_query_governor().acquire_for_sql_timeout(sql, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
@@ -8685,13 +8690,23 @@ fn execute_audited_http_query_with_filter(
     let eff_branch = branch
         .map(str::trim)
         .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
+    let (branch_scope, extra_rls) = if eff_branch.is_some() {
+        let scope = match resolve_branch_tenant_required_scoped(db, principal, req_tenant) {
+            Ok(s) => s,
+            Err(e) => return db_err_to_http_resp(e),
+        };
+        let (_, extra) = principal_read_rls_args(principal);
+        (Some(scope), extra)
+    } else {
+        (None, Vec::new())
+    };
     let (query_res, saw_named_encrypted_col) =
         crate::storage::custom_tables::track_named_encrypted_col_reads(|| {
             crate::query::executor::with_internal_dremel_aggs_allowed(
                 allow_internal_dremel,
                 || {
                     if read_only_request || eff_branch.is_some() {
-                        db.execute_sql_with_database_role_dialect_filter_ro_and_branch(
+                        db.execute_sql_with_database_role_dialect_filter_ro_branch_and_scope(
                             sql,
                             active_db,
                             principal,
@@ -8699,6 +8714,8 @@ fn execute_audited_http_query_with_filter(
                             exclude_migrated,
                             read_only_request,
                             eff_branch,
+                            branch_scope,
+                            extra_rls,
                         )
                     } else if clickhouse_dialect {
                         db.execute_sql_with_database_role_clickhouse_and_rebalance_filter(
@@ -17183,14 +17200,33 @@ fn handle_mcp_rpc(
                     if sql.trim().is_empty() {
                         return mcp_tool_result(id, "missing required 'query' argument".into(), true);
                     }
-                    let branch_opt = resolve_request_branch_opt(req, Some(&args));
+                    let branch_opt = args
+                        .get("branch")
+                        .or_else(|| args.get("branch_name"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| resolve_request_branch_opt(req, None));
                     let eff_branch = branch_opt
                         .as_deref()
                         .map(str::trim)
                         .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
+                    let req_tenant = args
+                        .get("tenant")
+                        .or_else(|| args.get("tenant_id"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| resolve_request_tenant_opt(req, None));
                     match super::with_query_permit(sql, || {
                         if eff_branch.is_some() {
-                            db.execute_sql_with_database_role_dialect_filter_ro_and_branch(
+                            let scope = resolve_branch_tenant_required_scoped(
+                                db,
+                                principal,
+                                req_tenant.as_deref(),
+                            )?;
+                            let (_, extra_rls) = principal_read_rls_args(principal);
+                            db.execute_sql_with_database_role_dialect_filter_ro_branch_and_scope(
                                 sql,
                                 None,
                                 principal,
@@ -17198,6 +17234,8 @@ fn handle_mcp_rpc(
                                 None,
                                 false,
                                 eff_branch,
+                                Some(scope),
+                                extra_rls,
                             )
                         } else {
                             db.query_stateless_as_role(sql, resolved_role)
@@ -25269,13 +25307,17 @@ fn handle_compaction_record(
         Ok(e) => e,
         Err(e) => return db_err_to_http_resp(e),
     };
-    let old_computed_id = edge.compute_canonical_id();
-    let canon_tid = crate::query::compaction::canonical_compaction_trace_id(&edge.trace_id);
-    if canon_tid != edge.trace_id {
-        let valid_id = edge.edge_id == [0u8; 32] || edge.edge_id == old_computed_id;
-        edge.trace_id = canon_tid;
-        if valid_id {
-            edge.edge_id = edge.compute_canonical_id();
+    if !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_CANONICAL_COMPACTION_TRACE_KEYS,
+    ) {
+        let old_computed_id = edge.compute_canonical_id();
+        let canon_tid = crate::query::compaction::canonical_compaction_trace_id(&edge.trace_id);
+        if canon_tid != edge.trace_id {
+            let valid_id = edge.edge_id == [0u8; 32] || edge.edge_id == old_computed_id;
+            edge.trace_id = canon_tid;
+            if valid_id {
+                edge.edge_id = edge.compute_canonical_id();
+            }
         }
     }
 
@@ -25996,6 +26038,19 @@ fn resolve_request_branch_opt(req: &HttpRequest, body_val: Option<&JsonValue>) -
             body_val
                 .and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))
                 .and_then(|b| b.as_str())
+                .map(ToString::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_request_tenant_opt(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
+    parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"))
+        .or_else(|| {
+            body_val
+                .and_then(|v| v.get("tenant").or_else(|| v.get("tenant_id")))
+                .and_then(|t| t.as_str())
                 .map(ToString::to_string)
         })
         .map(|s| s.trim().to_string())

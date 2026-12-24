@@ -1816,3 +1816,125 @@ fn test_analyze_compaction_missing_trace_and_uuid_spelling_parity() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_branch_rehydrate_preserves_newer_compaction_head_over_stale_span() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+    let dir = temp_dir("branch_rehydrate_newer_head");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::from_hex("7bf92f3577b34da6a3ce929d0e0e4739").unwrap();
+    let tid_hex = tid.to_hex();
+
+    let m0 = ChatMessage::new("user", "Initial pre-compaction user turn.");
+    let m1 = ChatMessage::new("assistant", "Initial pre-compaction assistant turn.");
+    let summary = ChatMessage::new("system", "[Summary] Compacted conversation.");
+    let post_u = ChatMessage::new("user", "Post-compaction follow-up turn.");
+
+    // Ingest only the pre-compaction span on main, then fork branch `rehydrate_br`.
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![m0.clone(), m1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let spans = db.get_trace_spans(&tid).unwrap();
+    let pre_head = spans[0].context_dag_head.unwrap();
+
+    // Intern a post-compaction summary + follow-up chain into the Merkle-DAG under the same
+    // tenant (via a sibling helper trace) and record a compaction edge + newer post-compaction
+    // trace head while `tid`'s only span on the branch still carries `pre_head`.
+    let tid_helper = TraceId::from_hex("8bf92f3577b34da6a3ce929d0e0e4740").unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 2_000,
+        end_ns: 2_500,
+        step_index: 1,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 3_000,
+        end_ns: 3_500,
+        step_index: 2,
+        input_messages: vec![summary.clone(), post_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let helper_spans = db.get_trace_spans(&tid_helper).unwrap();
+    let sum_head = helper_spans
+        .iter()
+        .find(|s| s.step_index == 1)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let post_head = helper_spans
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_head.0],
+        sum_head.0,
+        Some(post_head.0),
+        3_000,
+        200,
+        50,
+        "summary_v1",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", post_head.0)
+        .unwrap();
+
+    db.create_branch("rehydrate_br", Some("main"), "default", "branch compaction head test")
+        .unwrap();
+
+    // Branch rehydration must preserve the newer recorded `post_head` rather than reverting to
+    // the stale pre-compaction `span_head`.
+    let exact = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "rehydrate_br", "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    let exact_contents: Vec<&str> = exact.turns.iter().map(|t| t.content.as_str()).collect();
+    assert!(
+        exact_contents.iter().any(|c| c.contains("Post-compaction follow-up turn.")),
+        "branch ExactLlmView must include post-compaction head turns, got: {exact_contents:?}"
+    );
+    assert!(
+        exact_contents.iter().any(|c| c.contains("[Summary] Compacted conversation.")),
+        "branch ExactLlmView must include compaction summary, got: {exact_contents:?}"
+    );
+
+    let full = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "rehydrate_br", "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let full_contents: Vec<&str> = full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert!(
+        full_contents.iter().any(|c| c.contains("Initial pre-compaction assistant turn.")),
+        "branch FullLossless must preserve compacted pre-compaction turns, got: {full_contents:?}"
+    );
+    assert!(
+        full_contents.iter().any(|c| c.contains("Post-compaction follow-up turn.")),
+        "branch FullLossless must preserve post-compaction head turns, got: {full_contents:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

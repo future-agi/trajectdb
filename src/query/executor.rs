@@ -334,6 +334,10 @@ pub struct QueryExecutionContext {
     pub read_only_request: bool,
     /// Optional TrajectDB CoW data branch name (`?branch=` / `X-TrajectDB-Branch`).
     pub branch: Option<String>,
+    /// Optional pre-resolved branch tenant scope from an authenticated HTTP/MCP principal.
+    pub branch_tenant_scope: Option<crate::engine::BranchTenantScope>,
+    /// Optional extra RLS policies (e.g. OIDC claim predicates) propagated from an HTTP/MCP principal.
+    pub extra_rls: Vec<RlsPolicy>,
     /// Optional LSN floor for incremental Iceberg refresh (skip segments with `max_lsn <= wm`).
     pub min_lsn_exclusive: Option<u64>,
     /// Optional LSN ceiling for incremental Iceberg refresh (keep segments with `max_lsn <= cutoff`).
@@ -488,6 +492,8 @@ impl QueryExecutionContext {
             exclude_migrated_ring: None,
             read_only_request: false,
             branch: None,
+            branch_tenant_scope: None,
+            extra_rls: Vec::new(),
             min_lsn_exclusive: None,
             max_lsn_inclusive: None,
             skip_memtable: false,
@@ -567,6 +573,21 @@ impl QueryExecutionContext {
         if !trimmed.trim().is_empty() {
             self.active_database = Some(trimmed);
         }
+        self
+    }
+
+    /// Attach a pre-resolved branch tenant scope for authenticated HTTP/MCP branch queries/replays.
+    pub(crate) fn with_branch_tenant_scope(
+        mut self,
+        scope: crate::engine::BranchTenantScope,
+    ) -> Self {
+        self.branch_tenant_scope = Some(scope);
+        self
+    }
+
+    /// Attach extra RLS policies (e.g. OIDC tenant predicates) from an authenticated principal.
+    pub(crate) fn with_extra_rls(mut self, extra_rls: Vec<RlsPolicy>) -> Self {
+        self.extra_rls = extra_rls;
         self
     }
 
@@ -7463,7 +7484,13 @@ fn should_use_physical_traces_table(
     // (even when the physical ClickHouse `traces` metadata table has 500k+ rows!), so `LightTrajSpan`
     // columnar matching + `trace_id IN (...)` runs in < 20ms without touching `.ctseg` segments!
     let mut stmt_hints = PushdownHints::default();
-    collect_stmt_index_predicates(stmt, &mut stmt_hints);
+    if crate::cluster::apply_level::legacy_atql_extended_eval_active() {
+        if let Some(ref w) = stmt.where_clause {
+            collect_all_index_predicates(w, &mut stmt_hints);
+        }
+    } else {
+        collect_stmt_index_predicates(stmt, &mut stmt_hints);
+    }
     if !stmt_hints.trajectory_patterns.is_empty() {
         return false;
     }
@@ -16830,9 +16857,20 @@ fn execute_statement_inner_body(
             let plan = if let Some(ref br) = qctx.branch
                 && br != crate::storage::branching::MAIN_BRANCH
             {
-                let scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                let scope = if let Some(ref resolved) = qctx.branch_tenant_scope {
+                    resolved.clone()
+                } else {
+                    resolve_branch_tenant_scope_required(db, None, active_role)?
+                };
                 let tenant = db.resolve_existing_branch_tenant(br, &scope);
-                db.create_replay_plan_on_branch(&tid, from_step, br, &tenant)?
+                db.create_replay_plan_on_branch_for_role(
+                    &tid,
+                    from_step,
+                    br,
+                    &tenant,
+                    active_role,
+                    &qctx.extra_rls,
+                )?
             } else {
                 db.create_replay_plan_with_ctx(&tid, from_step, qctx)?
             };
@@ -16878,13 +16916,14 @@ fn execute_statement_inner_body(
             if let Some(ref w) = where_clause {
                 validate_constant_regexes_in_expr(w)?;
             }
-            let clusters = db.cluster_entities_with_filter(
+            let clusters = db.cluster_entities_with_filter_and_ctx(
                 &entity,
                 k,
                 experiment.as_deref(),
                 where_clause.as_ref(),
                 active_role,
                 qctx.exclude_migrated_ring.as_deref(),
+                Some(qctx),
             )?;
             let rows = clusters
                 .iter()
@@ -40323,7 +40362,14 @@ fn execute_select_leaf_inner(
     let specialized_covers_rrf = !has_rrf || (rrf_calls.len() == 1
         && extract_canonical_rrf_args_key(&stmt).is_some_and(|key| rrf_calls.contains_key(&key)));
     drop(rrf_calls);
-    collect_stmt_index_predicates(&stmt, &mut all_hints);
+    let legacy_atql = crate::cluster::apply_level::legacy_atql_extended_eval_active();
+    if legacy_atql {
+        if let Some(ref w) = stmt.where_clause {
+            collect_all_index_predicates(w, &mut all_hints);
+        }
+    } else {
+        collect_stmt_index_predicates(&stmt, &mut all_hints);
+    }
     // `compile_vec_pred` charges each `MATCHES` / `SIMILAR TO` hit-set copy it makes for a
     // `VecPred` through `extras.qctx`. That was set only for correlated or scalar subqueries,
     // so a plain `WHERE MATCHES` copied the whole hit set uncharged (`TRA-337`).
@@ -40732,7 +40778,11 @@ fn execute_select_leaf_inner(
         .filter(|&b| b != crate::storage::branching::MAIN_BRANCH)
         .map(str::to_string);
     if let Some(ref br_name) = non_main_branch {
-        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+        let br_scope = if let Some(ref resolved) = qctx.branch_tenant_scope {
+            resolved.clone()
+        } else {
+            resolve_branch_tenant_scope_required(db, None, active_role)?
+        };
         let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
         let _ = db.branches.get_branch(br_name, &br_tenant)?;
     }
@@ -44176,208 +44226,108 @@ fn execute_select_leaf_inner(
         }
     }
 
+    let need_entity_traj_maps = !legacy_atql
+        && !all_hints.trajectory_patterns.is_empty()
+        && (matches!(stmt.from, TableRef::Conversations | TableRef::Users)
+            || stmt
+                .joins
+                .iter()
+                .any(|jc| matches!(jc.table, TableRef::Conversations | TableRef::Users)));
+    let mut aux_traj_populated = need_spans || all_hints.trajectory_patterns.is_empty() || legacy_atql;
+
     if !all_hints.trajectory_patterns.is_empty() {
-        let active_db = qctx.active_database.as_deref();
-        let from_ok = table_ref_may_support_trajectory(db, &stmt.from, active_db);
-        let join_ok = stmt
-            .joins
-            .iter()
-            .any(|jc| table_ref_may_support_trajectory(db, &jc.table, active_db));
-        if !from_ok && !join_ok {
-            return Err(DbError::InvalidArgument(
-                "TRAJECTORY requires a span, trace, score, conversation, user, or trace_id-bearing table source".into(),
-            ));
-        }
-
-        let missing: Vec<String> = all_hints
-            .trajectory_patterns
-            .iter()
-            .filter(|p| !ctx.trajectory_traces.contains_key(*p))
-            .cloned()
-            .collect();
-        let need_entity_traj_maps = matches!(
-            stmt.from,
-            TableRef::Conversations | TableRef::Users
-        ) || stmt
-            .joins
-            .iter()
-            .any(|jc| matches!(jc.table, TableRef::Conversations | TableRef::Users));
-
-        let mut aux_traj_spans: Vec<Span> = Vec::new();
-        if (!missing.is_empty() || need_entity_traj_maps) && !need_spans {
-            // Non-span FROM sources (e.g. `scores`, `scores JOIN spans`, or a custom table with
-            // `trace_id`) did not populate `loaded_spans`; scan RLS-visible spans lock-free while
-            // honoring `qctx` budgets and any active non-main branch overlay.
-            qctx.check()?;
-            let had_guard = guard_opt.take().is_some();
-            let span_filter = crate::engine::SpanScanFilter {
-                rls_policies: if span_rls_policies.is_empty() {
-                    None
-                } else {
-                    Some(span_rls_policies.as_slice())
-                },
-                ..Default::default()
-            };
-            aux_traj_spans = db.scan_spans_bounded(&span_filter)?;
-            qctx.check()?;
-            qctx.reserve_memory(aux_traj_spans.len().saturating_mul(512))?;
-            if let Some(ref br_name) = non_main_branch {
-                let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
-                let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
-                let view = db.branches.resolve_branch_view(
-                    br_name,
-                    &br_tenant,
-                    &aux_traj_spans,
-                    &[],
-                )?;
-                aux_traj_spans = view.spans;
-                aux_traj_spans.sort_by_key(|a| (a.start_ns, a.step_index));
-            }
-            if let Some(ref ex) = qctx.exclude_migrated_ring {
-                aux_traj_spans.retain(|sp| !ex.should_exclude_span(sp));
-            }
-            if !span_rls_policies.is_empty() {
-                let mh = {
-                    let g = db
-                        .inner
-                        .read()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    g.merkle.read_handle()
-                };
-                let mut kept = Vec::with_capacity(aux_traj_spans.len());
-                for (i, mut sp) in aux_traj_spans.into_iter().enumerate() {
-                    if i.is_multiple_of(256) {
-                        qctx.check()?;
-                    }
-                    if span_policy_needs_payload
-                        || deferred_policy_value(&sp, &span_rls_policies, &span_extensions)
-                    {
-                        let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, &mh)?;
-                        if hbytes > 0 {
-                            qctx.reserve_memory(hbytes)?;
-                        }
-                    }
-                    let row = span_to_row_with_exts(&sp, &span_extensions);
-                    if row_satisfies_rls(&row, &span_rls_policies) {
-                        kept.push(sp);
-                    }
-                }
-                aux_traj_spans = kept;
-            }
-            if had_guard {
-                guard_opt = Some(
-                    db.inner
-                        .read()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
-                );
+        if !legacy_atql {
+            let active_db = qctx.active_database.as_deref();
+            let from_ok = table_ref_may_support_trajectory(db, &stmt.from, active_db);
+            let join_ok = stmt
+                .joins
+                .iter()
+                .any(|jc| table_ref_may_support_trajectory(db, &jc.table, active_db));
+            if !from_ok && !join_ok {
+                return Err(DbError::InvalidArgument(
+                    "TRAJECTORY requires a span, trace, score, conversation, user, or trace_id-bearing table source".into(),
+                ));
             }
         }
 
-        if !missing.is_empty() {
-            if !need_spans {
-                let visible_refs: Vec<&Span> = aux_traj_spans.iter().collect();
-                evaluate_trajectory_patterns_over_spans(&missing, &visible_refs, &mut ctx)?;
-            } else if !legacy_traj_eval {
-                let mut traj_prefilter_attrs: Vec<String> = Vec::new();
-                let traj_prefilter = if matches!(stmt.from, TableRef::Spans) {
-                    build_trajectory_prefilter(
-                        stmt.where_clause.as_ref(),
-                        &mut traj_prefilter_attrs,
-                        &ctx,
-                    )
-                } else {
-                    None
-                };
-                let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
-                let needs_attr_hydrate = |sp: &Span| -> bool {
-                    traj_prefilter_attrs.iter().any(|k| {
-                        sp.attributes
-                            .get(k)
-                            .and_then(JsonValue::as_str)
-                            .is_some_and(|v| {
-                                v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
-                                    || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
-                            })
-                    })
-                };
-                if let Some(ref mh) = merkle_handle_opt {
-                    for sp in &mut loaded_spans {
-                        let hydrate_for_rls = check_span_rls
-                            && (span_policy_needs_payload
-                                || deferred_policy_value(sp, &span_rls_policies, &span_extensions));
-                        if hydrate_for_rls || needs_attr_hydrate(sp) {
-                            let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
-                            if hbytes > 0 {
-                                qctx.reserve_memory(hbytes)?;
+        if need_spans {
+            let missing: Vec<String> = all_hints
+                .trajectory_patterns
+                .iter()
+                .filter(|p| !ctx.trajectory_traces.contains_key(*p))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                if !legacy_traj_eval {
+                    let mut traj_prefilter_attrs: Vec<String> = Vec::new();
+                    let traj_prefilter = if matches!(stmt.from, TableRef::Spans) {
+                        build_trajectory_prefilter(
+                            stmt.where_clause.as_ref(),
+                            &mut traj_prefilter_attrs,
+                            &ctx,
+                        )
+                    } else {
+                        None
+                    };
+                    let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
+                    let needs_attr_hydrate = |sp: &Span| -> bool {
+                        traj_prefilter_attrs.iter().any(|k| {
+                            sp.attributes
+                                .get(k)
+                                .and_then(JsonValue::as_str)
+                                .is_some_and(|v| {
+                                    v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                        || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                                })
+                        })
+                    };
+                    if let Some(ref mh) = merkle_handle_opt {
+                        for sp in &mut loaded_spans {
+                            let hydrate_for_rls = check_span_rls
+                                && (span_policy_needs_payload
+                                    || deferred_policy_value(
+                                        sp,
+                                        &span_rls_policies,
+                                        &span_extensions,
+                                    ));
+                            if hydrate_for_rls || needs_attr_hydrate(sp) {
+                                let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
+                                if hbytes > 0 {
+                                    qctx.reserve_memory(hbytes)?;
+                                }
                             }
                         }
                     }
+                    let visible_spans: Vec<&Span> = loaded_spans
+                        .iter()
+                        .filter(|sp| {
+                            let rls_ok = !check_span_rls || {
+                                let row = span_to_row_with_exts(sp, &span_extensions);
+                                row_satisfies_rls(&row, &span_rls_policies)
+                            };
+                            rls_ok
+                                && traj_prefilter
+                                    .as_ref()
+                                    .is_none_or(|p| eval_vec_pred_span(p, sp))
+                        })
+                        .collect();
+                    evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
+                } else {
+                    let all_refs: Vec<&Span> = loaded_spans.iter().collect();
+                    evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
                 }
-                let visible_spans: Vec<&Span> = loaded_spans
-                    .iter()
-                    .filter(|sp| {
-                        let rls_ok = !check_span_rls || {
-                            let row = span_to_row_with_exts(sp, &span_extensions);
-                            row_satisfies_rls(&row, &span_rls_policies)
-                        };
-                        rls_ok
-                            && traj_prefilter
-                                .as_ref()
-                                .is_none_or(|p| eval_vec_pred_span(p, sp))
-                    })
-                    .collect();
-                evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
-            } else {
-                let all_refs: Vec<&Span> = loaded_spans.iter().collect();
-                evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
             }
-        }
 
-        if need_entity_traj_maps {
-            let check_span_rls = need_spans && !derived_span_rollup_rls && !span_rls_policies.is_empty();
-            let entity_spans: &[Span] = if need_spans {
-                &loaded_spans
-            } else {
-                &aux_traj_spans
-            };
-            let mut traj_convs: HashMap<String, HashSet<String>> = HashMap::new();
-            let mut traj_users: HashMap<String, HashSet<String>> = HashMap::new();
-            for (pat, matched_tids) in &ctx.trajectory_traces {
-                let mut cset = HashSet::new();
-                let mut uset = HashSet::new();
-                for sp in entity_spans {
-                    if !matched_tids.contains(&sp.trace_id) {
-                        continue;
-                    }
-                    if check_span_rls {
-                        let row = span_to_row_with_exts(sp, &span_extensions);
-                        if !row_satisfies_rls(&row, &span_rls_policies) {
-                            continue;
-                        }
-                    }
-                    let cid = if !sp.conversation_id.is_empty() {
-                        sp.conversation_id.clone()
-                    } else if !sp.session_id.is_empty() {
-                        sp.session_id.clone()
-                    } else {
-                        sp.display_trace_id().into_owned()
-                    };
-                    cset.insert(cid);
-                    let uid = if !sp.user_id.is_empty() {
-                        sp.user_id.clone()
-                    } else {
-                        "anonymous".to_string()
-                    };
-                    uset.insert(uid);
-                }
-                traj_convs.insert(pat.clone(), cset);
-                traj_users.insert(pat.clone(), uset);
+            if need_entity_traj_maps {
+                let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
+                populate_entity_trajectory_maps(
+                    &loaded_spans,
+                    check_span_rls,
+                    &span_rls_policies,
+                    &span_extensions,
+                    &mut ctx,
+                );
             }
-            let ex = ctx
-                .extras
-                .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
-            ex.trajectory_conversations = traj_convs;
-            ex.trajectory_users = traj_users;
         }
     }
 
@@ -46325,7 +46275,7 @@ fn execute_select_leaf_inner(
                     } else {
                         (None, all_where_pushed)
                     };
-                    if fast_all_pushed {
+                    if fast_all_pushed && all_hints.trajectory_patterns.is_empty() {
                         let fast_preds_slice = fast_preds_owned.as_deref().unwrap_or(&ct_preds);
                         if let Some(fast_res) = try_custom_table_fast_agg(
                             db,
@@ -46718,6 +46668,7 @@ fn execute_select_leaf_inner(
                 // Zero-RowMap exact corpus-wide Okapi BM25 Top-K fast path for custom tables
                 // (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`, SearchBench Q33–Q53!).
                 if !rls_applies_to_custom
+                    && all_hints.trajectory_patterns.is_empty()
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -48374,6 +48325,63 @@ fn execute_select_leaf_inner(
         extras.span_bm25_stats = Some(Arc::new(stats));
     }
 
+    // Defer auxiliary span scanning for non-span `TRAJECTORY` sources until source schema/columns
+    // are known so keyless CTEs/subqueries/views fail fast without scanning spans. When a join's
+    // `ON` clause or left-only `WHERE` pre-filter references `TRAJECTORY`, evaluate auxiliary spans
+    // here; otherwise defer until after join column validation below.
+    if !aux_traj_populated {
+        if stmt.joins.is_empty() {
+            if !has_traj_key_col(&default_cols) {
+                return Err(DbError::InvalidArgument(
+                    "TRAJECTORY requires a source with a trace_id, conversation_id, or user_id column"
+                        .into(),
+                ));
+            }
+            populate_aux_trajectory_context(
+                db,
+                &all_hints.trajectory_patterns,
+                need_entity_traj_maps,
+                non_main_branch.as_deref(),
+                active_role,
+                &span_rls_policies,
+                span_policy_needs_payload,
+                &span_extensions,
+                qctx,
+                &mut ctx,
+            )?;
+            aux_traj_populated = true;
+        } else {
+            let join_needs_traj_early = stmt.joins.iter().any(|jc| {
+                jc.on.as_ref().is_some_and(|on_e| {
+                    let mut h = PushdownHints::default();
+                    collect_all_index_predicates(on_e, &mut h);
+                    !h.trajectory_patterns.is_empty()
+                })
+            }) || stmt.from_alias.as_deref().is_some_and(|al| {
+                extract_alias_only_where(stmt.where_clause.as_ref(), al).is_some_and(|lw| {
+                    let mut h = PushdownHints::default();
+                    collect_all_index_predicates(&lw, &mut h);
+                    !h.trajectory_patterns.is_empty()
+                })
+            });
+            if join_needs_traj_early {
+                populate_aux_trajectory_context(
+                    db,
+                    &all_hints.trajectory_patterns,
+                    need_entity_traj_maps,
+                    non_main_branch.as_deref(),
+                    active_role,
+                    &span_rls_policies,
+                    span_policy_needs_payload,
+                    &span_extensions,
+                    qctx,
+                    &mut ctx,
+                )?;
+                aux_traj_populated = true;
+            }
+        }
+    }
+
     // P0-5: Pre-filter left `source_rows` using necessary left-only WHERE predicates BEFORE
     // executing INNER/LEFT JOINs so semi-join keys are minimal and empty left sides short-circuit!
     if !stmt.joins.is_empty()
@@ -49367,18 +49375,26 @@ fn execute_select_leaf_inner(
         )?;
     }
 
-    if !all_hints.trajectory_patterns.is_empty() {
-        let has_traj_col = default_cols.iter().any(|c| {
-            let bare = c.rsplit('.').next().unwrap_or(c);
-            bare.eq_ignore_ascii_case("trace_id")
-                || bare.eq_ignore_ascii_case("conversation_id")
-                || bare.eq_ignore_ascii_case("user_id")
-        });
-        if !has_traj_col {
+    if !legacy_atql && !all_hints.trajectory_patterns.is_empty() {
+        if !has_traj_key_col(&default_cols) {
             return Err(DbError::InvalidArgument(
                 "TRAJECTORY requires a source with a trace_id, conversation_id, or user_id column"
                     .into(),
             ));
+        }
+        if !aux_traj_populated {
+            populate_aux_trajectory_context(
+                db,
+                &all_hints.trajectory_patterns,
+                need_entity_traj_maps,
+                non_main_branch.as_deref(),
+                active_role,
+                &span_rls_policies,
+                span_policy_needs_payload,
+                &span_extensions,
+                qctx,
+                &mut ctx,
+            )?;
         }
     }
 
@@ -53484,6 +53500,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         }
         Expr::Matches(q) => {
             if !ctx.fulltext_hits.contains_key(q) && !ctx.fulltext_traces.contains_key(q) {
+                if crate::cluster::apply_level::legacy_atql_extended_eval_active() {
+                    return JsonValue::Bool(false);
+                }
                 ctx.record_eval_error(DbError::InvalidArgument(format!(
                     "MATCHES query '{q}' was not evaluated in this query context"
                 )));
@@ -53494,6 +53513,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         }
         Expr::SimilarTo { text, .. } => {
             if !ctx.vector_hits.contains_key(text) && !ctx.vector_traces.contains_key(text) {
+                if crate::cluster::apply_level::legacy_atql_extended_eval_active() {
+                    return JsonValue::Bool(false);
+                }
                 ctx.record_eval_error(DbError::InvalidArgument(format!(
                     "SIMILAR_TO query '{text}' was not evaluated in this query context"
                 )));
@@ -53504,7 +53526,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         }
         Expr::Trajectory(pat) => {
             let Some(set) = ctx.trajectory_traces.get(pat) else {
-                if trajectory_prefilter_legacy() {
+                if trajectory_prefilter_legacy()
+                    || crate::cluster::apply_level::legacy_atql_extended_eval_active()
+                {
                     return JsonValue::Bool(false);
                 }
                 ctx.record_eval_error(DbError::InvalidArgument(format!(
@@ -53537,7 +53561,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         Expr::QualifiedTrajectory(qp) => {
             let (alias, pattern) = qp.as_ref();
             let Some(set) = ctx.trajectory_traces.get(pattern) else {
-                if trajectory_prefilter_legacy() {
+                if trajectory_prefilter_legacy()
+                    || crate::cluster::apply_level::legacy_atql_extended_eval_active()
+                {
                     return JsonValue::Bool(false);
                 }
                 ctx.record_eval_error(DbError::InvalidArgument(format!(
@@ -123304,7 +123330,8 @@ pub(crate) fn collect_and_validate_cluster_where(
 }
 
 /// Populate an [`EvalContext`] with `TRAJECTORY`, `MATCHES`, and `SIMILAR_TO` hit sets for
-/// `CLUSTER ... WHERE` evaluation strictly scoped to the caller's RLS-visible `visible_spans`.
+/// `CLUSTER ... WHERE` evaluation strictly scoped to the caller's RLS-visible `visible_spans`,
+/// enforcing the caller's `qctx` deadline, cancellation, and memory budgets.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_cluster_where_context(
     db: &TrajectDb,
@@ -123315,12 +123342,14 @@ pub(crate) fn populate_cluster_where_context(
     fulltext_queries: &[String],
     vector_queries: &[(String, usize)],
     visible_spans: &[&Span],
+    qctx: &QueryExecutionContext,
     ctx: &mut EvalContext,
 ) -> Result<()> {
+    qctx.check()?;
     if !trajectory_patterns.is_empty() {
         evaluate_trajectory_patterns_over_spans(trajectory_patterns, visible_spans, ctx)?;
     }
-    let qctx = db.default_query_ctx(None);
+    let mut transient = QueryScratch::new(qctx);
     if !fulltext_queries.is_empty() {
         db.sync_secondary_indexes();
         let visible_keys: HashSet<(TraceId, SpanId)> = visible_spans
@@ -123329,6 +123358,7 @@ pub(crate) fn populate_cluster_where_context(
             .collect();
         let mut local_ft_opt: Option<crate::storage::fulltext::FullTextIndex> = None;
         for q in fulltext_queries {
+            qctx.check()?;
             validate_fulltext_query_operands("MATCHES", q)?;
             let fast_hits: Option<Vec<(TraceId, SpanId)>> = {
                 let guard = db
@@ -123353,7 +123383,7 @@ pub(crate) fn populate_cluster_where_context(
                     && !ft_wan_hidden
                     && (idx.fulltext.primary_doc_count() as u64) == corpus_rows
                 {
-                    Some(idx.fulltext.matching_docs_budgeted(q, Some(&qctx))?)
+                    Some(idx.fulltext.matching_docs_budgeted(q, Some(qctx))?)
                 } else {
                     None
                 }
@@ -123368,11 +123398,15 @@ pub(crate) fn populate_cluster_where_context(
                     }
                 }
             } else {
-                let local_ft = local_ft_opt.get_or_insert_with(|| {
+                if local_ft_opt.is_none() {
                     let mut ft = crate::storage::fulltext::FullTextIndex::new();
-                    for &sp in visible_spans {
+                    for (i, &sp) in visible_spans.iter().enumerate() {
+                        if i.is_multiple_of(64) {
+                            qctx.check()?;
+                        }
                         let mut hydrated = sp.clone();
-                        let _ = crate::engine::hydrate_span_with_handle(&mut hydrated, merkle_handle);
+                        let hbytes =
+                            crate::engine::hydrate_span_with_handle(&mut hydrated, merkle_handle)?;
                         let mut owned_chunks: Vec<String> = Vec::new();
                         if !hydrated.name.is_empty() {
                             owned_chunks.push(hydrated.name.clone());
@@ -123401,16 +123435,29 @@ pub(crate) fn populate_cluster_where_context(
                         for (ak, av) in &hydrated.attributes {
                             av.flatten_paths(ak, &mut json_paths);
                         }
+                        let chunk_bytes: usize = owned_chunks
+                            .iter()
+                            .map(String::len)
+                            .sum::<usize>()
+                            .saturating_add(
+                                json_paths
+                                    .iter()
+                                    .map(|(k, v)| k.len().saturating_add(v.len()))
+                                    .sum::<usize>(),
+                            );
+                        transient.reserve(hbytes.saturating_add(chunk_bytes).saturating_add(256))?;
                         let refs: Vec<&str> = owned_chunks.iter().map(String::as_str).collect();
                         ft.index_document(hydrated.trace_id, hydrated.span_id, &refs, &json_paths);
                     }
-                    ft
-                });
-                for (tid, sid) in local_ft.matching_docs_budgeted(q, Some(&qctx))? {
+                    local_ft_opt = Some(ft);
+                }
+                let local_ft = local_ft_opt.as_ref().expect("initialized above");
+                for (tid, sid) in local_ft.matching_docs_budgeted(q, Some(qctx))? {
                     sp_set.insert((tid, sid));
                     tr_set.insert(tid);
                 }
             }
+            qctx.reserve_memory(sp_set.len().saturating_mul(64))?;
             ctx.fulltext_hits.insert(q.clone(), sp_set);
             ctx.fulltext_traces.insert(q.clone(), tr_set);
         }
@@ -123425,27 +123472,32 @@ pub(crate) fn populate_cluster_where_context(
         };
         let mut span_vecs: Vec<((TraceId, SpanId), Vec<f32>)> =
             Vec::with_capacity(visible_spans.len());
+        let vec_entry_bytes = vector_dim
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(64);
         let mut text_buf = String::new();
-        for &sp in visible_spans {
-            qctx.check()?;
+        for (i, &sp) in visible_spans.iter().enumerate() {
+            if i.is_multiple_of(64) {
+                qctx.check()?;
+            }
             if only_errors && sp.status != crate::model::span::SpanStatus::Error {
                 continue;
             }
             if let Some(ref emb) = sp.embedding
                 && emb.len() == vector_dim
             {
+                transient.reserve(vec_entry_bytes)?;
                 span_vecs.push(((sp.trace_id, sp.span_id), emb.clone()));
             } else if auto_sketch
-                && matches!(
-                    crate::engine::span_sketch_text(sp, Some(merkle_handle), &mut text_buf, &qctx),
-                    Ok(true)
-                )
+                && crate::engine::span_sketch_text(sp, Some(merkle_handle), &mut text_buf, qctx)?
             {
+                transient.reserve(vec_entry_bytes)?;
                 let v = embed_text_sketch(&text_buf, vector_dim);
                 span_vecs.push(((sp.trace_id, sp.span_id), v));
             }
         }
         for (q, k) in vector_queries {
+            qctx.check()?;
             let qv = embed_text_sketch(q, vector_dim);
             let mut scored: Vec<(f32, (TraceId, SpanId))> = span_vecs
                 .iter()
@@ -123467,9 +123519,160 @@ pub(crate) fn populate_cluster_where_context(
                 sp_set.insert((tid, sid));
                 tr_set.insert(tid);
             }
+            qctx.reserve_memory(sp_set.len().saturating_mul(64))?;
             ctx.vector_hits.insert(q.clone(), sp_set);
             ctx.vector_traces.insert(q.clone(), tr_set);
         }
+    }
+    Ok(())
+}
+
+fn has_traj_key_col(cols: &[String]) -> bool {
+    cols.iter().any(|c| {
+        let bare = c.rsplit('.').next().unwrap_or(c);
+        bare.eq_ignore_ascii_case("trace_id")
+            || bare.eq_ignore_ascii_case("conversation_id")
+            || bare.eq_ignore_ascii_case("user_id")
+    })
+}
+
+fn populate_entity_trajectory_maps(
+    entity_spans: &[Span],
+    check_span_rls: bool,
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
+    ctx: &mut EvalContext,
+) {
+    let mut traj_convs: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut traj_users: HashMap<String, HashSet<String>> = HashMap::new();
+    for (pat, matched_tids) in &ctx.trajectory_traces {
+        let mut cset = HashSet::new();
+        let mut uset = HashSet::new();
+        for sp in entity_spans {
+            if !matched_tids.contains(&sp.trace_id) {
+                continue;
+            }
+            if check_span_rls {
+                let row = span_to_row_with_exts(sp, span_extensions);
+                if !row_satisfies_rls(&row, span_rls_policies) {
+                    continue;
+                }
+            }
+            let cid = if !sp.conversation_id.is_empty() {
+                sp.conversation_id.clone()
+            } else if !sp.session_id.is_empty() {
+                sp.session_id.clone()
+            } else {
+                sp.display_trace_id().into_owned()
+            };
+            cset.insert(cid);
+            let uid = if !sp.user_id.is_empty() {
+                sp.user_id.clone()
+            } else {
+                "anonymous".to_string()
+            };
+            uset.insert(uid);
+        }
+        traj_convs.insert(pat.clone(), cset);
+        traj_users.insert(pat.clone(), uset);
+    }
+    let ex = ctx
+        .extras
+        .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+    ex.trajectory_conversations = traj_convs;
+    ex.trajectory_users = traj_users;
+}
+
+/// Scan RLS-visible spans for non-span `TRAJECTORY` sources while enforcing `qctx` budgets
+/// incrementally and releasing the transient span buffer memory as soon as hit sets are populated.
+#[allow(clippy::too_many_arguments)]
+fn populate_aux_trajectory_context(
+    db: &TrajectDb,
+    trajectory_patterns: &[String],
+    need_entity_traj_maps: bool,
+    non_main_branch: Option<&str>,
+    active_role: Option<&str>,
+    span_rls_policies: &[RlsPolicy],
+    span_policy_needs_payload: bool,
+    span_extensions: &[BuiltinColumnExtension],
+    qctx: &QueryExecutionContext,
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    let missing: Vec<String> = trajectory_patterns
+        .iter()
+        .filter(|p| !ctx.trajectory_traces.contains_key(*p))
+        .cloned()
+        .collect();
+    if missing.is_empty() && !need_entity_traj_maps {
+        return Ok(());
+    }
+    qctx.check()?;
+    let span_filter = crate::engine::SpanScanFilter {
+        rls_policies: if span_rls_policies.is_empty() {
+            None
+        } else {
+            Some(span_rls_policies)
+        },
+        qctx: Some(qctx),
+        ..Default::default()
+    };
+    let mut aux_traj_spans = db.scan_spans_bounded(&span_filter)?;
+    let mut transient = QueryScratch::new(qctx);
+    transient.reserve(aux_traj_spans.len().saturating_mul(512))?;
+    if let Some(br_name) = non_main_branch {
+        let br_scope = if let Some(ref resolved) = qctx.branch_tenant_scope {
+            resolved.clone()
+        } else {
+            resolve_branch_tenant_scope_required(db, None, active_role)?
+        };
+        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+        let view = db
+            .branches
+            .resolve_branch_view(br_name, &br_tenant, &aux_traj_spans, &[])?;
+        let extra_spans = view.spans.len().saturating_sub(aux_traj_spans.len());
+        if extra_spans > 0 {
+            transient.reserve(extra_spans.saturating_mul(512))?;
+        }
+        aux_traj_spans = view.spans;
+        aux_traj_spans.sort_by_key(|a| (a.start_ns, a.step_index));
+    }
+    if let Some(ref ex) = qctx.exclude_migrated_ring {
+        aux_traj_spans.retain(|sp| !ex.should_exclude_span(sp));
+    }
+    if !span_rls_policies.is_empty() {
+        let mh = {
+            let g = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            g.merkle.read_handle()
+        };
+        let mut kept = Vec::with_capacity(aux_traj_spans.len());
+        for (i, mut sp) in aux_traj_spans.into_iter().enumerate() {
+            if i.is_multiple_of(256) {
+                qctx.check()?;
+            }
+            if span_policy_needs_payload
+                || deferred_policy_value(&sp, span_rls_policies, span_extensions)
+            {
+                let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, &mh)?;
+                if hbytes > 0 {
+                    transient.reserve(hbytes)?;
+                }
+            }
+            let row = span_to_row_with_exts(&sp, span_extensions);
+            if row_satisfies_rls(&row, span_rls_policies) {
+                kept.push(sp);
+            }
+        }
+        aux_traj_spans = kept;
+    }
+    if !missing.is_empty() {
+        let visible_refs: Vec<&Span> = aux_traj_spans.iter().collect();
+        evaluate_trajectory_patterns_over_spans(&missing, &visible_refs, ctx)?;
+    }
+    if need_entity_traj_maps {
+        populate_entity_trajectory_maps(&aux_traj_spans, false, span_rls_policies, span_extensions, ctx);
     }
     Ok(())
 }
@@ -136971,6 +137174,8 @@ mod tests {
             let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_worker_flags(true, true);
             let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_worker_flags(false, true);
+            let _lvl_max = ApplyLevelScope::enter(crate::cluster::apply_level::APPLY_LEVEL_MAX);
             assert_worker_flags(false, false);
         }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {

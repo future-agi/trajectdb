@@ -2050,21 +2050,160 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
         .wait_for_commit(mcp_idx, mcp_term, 1, Duration::from_secs(5))
         .expect("commit MCP branch replay");
 
-    // Verify all followers remain completely unhalted.
+    // Trigger 5: Explicit `tenant` on SQL `/api/v1/query` and MCP `trajectdb_query_sql` branch
+    // REPLAY must align leader pre-check and apply across all replicas.
+    let tenant_tid = TraceId::new_random();
+    let mut tenant_span = Span {
+        trace_id: tenant_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 2_000,
+        end_ns: 3_000,
+        step_index: 1,
+        input_messages: vec![ChatMessage::new("user", "tenant hello")],
+        ..Span::default()
+    };
+    tenant_span.attributes.insert(
+        "tenant_id".into(),
+        trajectdb::codec::json::JsonValue::String("acme_replay".into()),
+    );
+    let tenant_span_json = tenant_span.to_json().to_canonical_string();
+    let (ting_idx, ting_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(tenant_span_json.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose tenant span")
+        .expect("leader tenant span");
+    leader_group
+        .wait_for_commit(ting_idx, ting_term, 1, Duration::from_secs(5))
+        .expect("commit tenant span");
+
+    let tenant_br_body = r#"{"name":"tenant_replay_br","parent":"main","tenant_id":"acme_replay"}"#;
+    let (tbr_idx, tbr_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/branches".into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(tenant_br_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose tenant branch")
+        .expect("leader tenant branch");
+    leader_group
+        .wait_for_commit(tbr_idx, tbr_term, 1, Duration::from_secs(5))
+        .expect("commit tenant branch");
+
+    // Wrong tenant must be rejected pre-log on the leader.
+    let wrong_tenant_sql = format!(
+        r#"{{"query":"REPLAY '{}' FROM STEP 1","branch":"tenant_replay_br","tenant":"other_tenant"}}"#,
+        tenant_tid.to_hex()
+    );
+    let wrong_tenant_res = leader_group.propose_cmd_local(
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64::base64_encode(wrong_tenant_sql.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: Some(admin_key.into()),
+            principal: None,
+        },
+        None,
+    );
+    assert!(
+        matches!(wrong_tenant_res, Err(DbError::NotFound(_))),
+        "SQL branch REPLAY for mismatched explicit tenant must be rejected on leader, got: {wrong_tenant_res:?}"
+    );
+
+    // Matching explicit tenant via SQL `/api/v1/query` must commit and apply cleanly.
+    let tenant_sql_body = format!(
+        r#"{{"query":"REPLAY '{}' FROM STEP 1","branch":"tenant_replay_br","tenant":"acme_replay"}}"#,
+        tenant_tid.to_hex()
+    );
+    let (tsql_idx, tsql_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(tenant_sql_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose explicit-tenant SQL branch replay")
+        .expect("leader explicit-tenant SQL branch replay");
+    leader_group
+        .wait_for_commit(tsql_idx, tsql_term, 1, Duration::from_secs(5))
+        .expect("commit explicit-tenant SQL branch replay");
+
+    // Matching explicit tenant via MCP `trajectdb_query_sql` must commit and apply cleanly.
+    let tenant_mcp_body = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"REPLAY '{}' FROM STEP 1","branch":"tenant_replay_br","tenant":"acme_replay"}}}}}}"#,
+        tenant_tid.to_hex()
+    );
+    let (tmcp_idx, tmcp_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(tenant_mcp_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose explicit-tenant MCP branch replay")
+        .expect("leader explicit-tenant MCP branch replay");
+    leader_group
+        .wait_for_commit(tmcp_idx, tmcp_term, 1, Duration::from_secs(5))
+        .expect("commit explicit-tenant MCP branch replay");
+
+    // Verify all followers remain completely unhalted and agree on apply results.
     let br_deadline = Instant::now() + Duration::from_secs(5);
     while nodes
         .iter()
-        .any(|n| n.shard_status(0).unwrap().last_applied < mcp_idx)
+        .any(|n| n.shard_status(0).unwrap().last_applied < tmcp_idx)
     {
         assert!(Instant::now() < br_deadline, "replicas did not apply branch replay");
         std::thread::sleep(Duration::from_millis(20));
     }
+    std::thread::sleep(Duration::from_millis(120));
     for (i, db) in dbs.iter().enumerate() {
         assert!(
             !db.is_multi_raft_apply_halted(),
             "replica {i} halted after missing-trace or branch REPLAY"
         );
     }
+    assert!(
+        leader_group.status().unwrap().apply_results_mismatch_peers.is_empty(),
+        "leader reported apply_results_mismatch_peers after branch REPLAY: {:?}",
+        leader_group.status().unwrap().apply_results_mismatch_peers
+    );
 
     for n in &nodes {
         n.stop();
@@ -2177,29 +2316,47 @@ fn test_rehydrate_trajectory_is_read_only_and_never_halts_followers() {
             query: String::new(),
             body_b64: base64::base64_encode(sql_body.as_bytes()),
             headers: BTreeMap::new(),
-            auth_token: None,
+            auth_token: Some(admin_key.into()),
             principal: None,
         },
         None,
     );
-    if let Ok(Ok((idx, term, _))) = res {
-        let _ = leader_group.wait_for_commit(idx, term, 1, Duration::from_secs(5));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while nodes
-            .iter()
-            .any(|n| n.shard_status(0).unwrap().last_applied < idx)
-        {
-            if dbs.iter().any(|db| db.is_multi_raft_apply_halted()) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "followers stalled applying REHYDRATE entry");
-            std::thread::sleep(Duration::from_millis(20));
+    let (idx, term, _) = res
+        .expect("propose REHYDRATE TRAJECTORY")
+        .expect("leader accept REHYDRATE TRAJECTORY");
+    leader_group
+        .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+        .expect("commit REHYDRATE TRAJECTORY");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while nodes
+        .iter()
+        .any(|n| n.shard_status(0).unwrap().last_applied < idx)
+    {
+        if dbs.iter().any(|db| db.is_multi_raft_apply_halted()) {
+            break;
         }
+        assert!(Instant::now() < deadline, "followers stalled applying REHYDRATE entry");
+        std::thread::sleep(Duration::from_millis(20));
     }
+    // Wait for heartbeats to exchange apply result digests across all 3 replicas.
+    std::thread::sleep(Duration::from_millis(150));
     for (i, db) in dbs.iter().enumerate() {
         assert!(
             !db.is_multi_raft_apply_halted(),
             "replica {i} halted on REHYDRATE TRAJECTORY 'no-such-trace'"
+        );
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let status = node.shard_status(0).unwrap();
+        assert!(
+            status.last_applied >= idx,
+            "replica {i} did not apply REHYDRATE entry (last_applied={} < {idx})",
+            status.last_applied
+        );
+        assert!(
+            status.apply_results_mismatch_peers.is_empty(),
+            "replica {i} reported apply_results_mismatch_peers on REHYDRATE TRAJECTORY 'no-such-trace': {:?}",
+            status.apply_results_mismatch_peers
         );
     }
 

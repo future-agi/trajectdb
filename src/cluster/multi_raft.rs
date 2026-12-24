@@ -12282,12 +12282,7 @@ impl ShardRaftGroup {
                     (principal_can_write, principal_is_admin, principal_is_superuser),
                     is_locally_proposed,
                 ) {
-                    if is_idempotent_http_ddl_replay_applied(
-                        &self.db,
-                        &local_req,
-                        resp.status,
-                        &err,
-                    ) || (matches!(err, DbError::NotFound(_))
+                    if matches!(err, DbError::NotFound(_))
                         && extract_local_http_sql(&local_req).is_some_and(|(sql, dialect)| {
                             crate::query::parser::parse_query_with_dialect(&sql, dialect)
                                 .is_ok_and(|s| {
@@ -12296,8 +12291,25 @@ impl ShardRaftGroup {
                                         crate::query::ast::Statement::RehydrateTrajectory { .. }
                                     )
                                 })
-                        }))
+                        })
                     {
+                        return Ok(ApplyEntryOutcome {
+                            applied_count: 0,
+                            fence_bump: None,
+                            added_traces: Vec::new(),
+                            removed_trace: None,
+                            touched_keyed: Vec::new(),
+                            apply_error: None,
+                            http_response: Some((resp.status, resp.body)),
+                            idempotency_replayed: false,
+                        });
+                    }
+                    if is_idempotent_http_ddl_replay_applied(
+                        &self.db,
+                        &local_req,
+                        resp.status,
+                        &err,
+                    ) {
                         return Ok(ApplyEntryOutcome {
                             applied_count: 0,
                             fence_bump: None,
@@ -13376,6 +13388,16 @@ impl ShardRaftGroup {
                                         &req.query,
                                         "tenant_id",
                                     )
+                                })
+                                .or_else(|| {
+                                    parsed_query_json
+                                        .as_ref()
+                                        .and_then(|v| {
+                                            v.get("tenant").or_else(|| v.get("tenant_id"))
+                                        })
+                                        .and_then(|t| t.as_str())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
                                 });
                         self.pre_check_leader_replay_trace(
                             trace_id,
@@ -62344,7 +62366,7 @@ mod tests {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
         };
-        assert_eq!(APPLY_LEVEL_MAX, 2);
+        assert_eq!(APPLY_LEVEL_MAX, 3);
         let dir = temp_dir("apply_level_2_voter_gated");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         let mut peers = HashMap::new();
@@ -63587,7 +63609,7 @@ mod tests {
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
-        assert_eq!(group.apply_level(), 2);
+        assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_MAX);
 
         group.db.query("CREATE ROLE owner_role").unwrap();
         group.db.query("GRANT ALL ON * TO owner_role").unwrap();

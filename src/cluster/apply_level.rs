@@ -29,6 +29,7 @@
 //! |-------|---------|
 //! | 1 | The baseline apply semantics used before a shard adopts level 2 (including during a mixed-version rolling upgrade from `v1.12.0` or while `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is set). Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`]). |
 //! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), strict temporal validation for `Date`, `Date32`, `DateTime`, `DateTime64`, `TIMESTAMPTZ` and `INTERVAL` literals, casts, comparisons, and DML writes ([`LEVEL_STRICT_TEMPORAL_VALUES`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), exact typed integer aggregates, wide-integer `ORDER BY` / `GREATEST` / `LEAST` ordering, wide-integer subquery/set-op column typing ([`LEVEL_JOIN_EXACT_INT_AGG`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), backtick-quoted SQL text as `Token::QuotedIdent` with backtick stripping on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)` headers ([`LEVEL_BACKTICK_QUOTED_IDENT`]), rejecting explicit `NULL` writes into non-`Nullable` `Float32`/`Float64` columns and adopting IEEE-754 non-finite float SQL evaluation semantics ([`LEVEL_NON_NULLABLE_FLOAT_CHECKS`]), per-model automatic span cost estimation rates ([`LEVEL_PER_MODEL_PRICING`]), quoted field names in `Tuple(...)` DDL column types ([`LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES`]), returning `InvalidArgument` instead of `NotFound` when a SQL mutation targets a built-in table or materialized view that does not support that statement ([`LEVEL_BUILTIN_UNSUPPORTED_DML_INVALID_ARG`]), enforcing source-table row-level security policies on materialized view readers ([`LEVEL_MV_SNAPSHOT_RLS`]), rejecting `ALTER TABLE ... RENAME COLUMN` on custom-table columns referenced by an incremental materialized view ([`LEVEL_MV_RENAME_COLUMN_GUARD`]), scoping `TRAJECTORY` evaluation strictly to RLS-visible spans and evaluating `TRAJECTORY` before span-level prefilters ([`LEVEL_TRAJECTORY_PREFILTER_ORDER`]), RBAC, ownership, source-table identity, and row-policy enforcement on dictionary lookup functions inside replicated DML/DDL along with strict non-default-database `DROP DICTIONARY` replay checks ([`LEVEL_DICTIONARY_READ_ACCESS_CONTROL`]), dictionary lookup errors, refusing replicated `FILE`-source `CREATE [OR REPLACE] DICTIONARY`, atomic table-backed `CREATE [OR REPLACE] DICTIONARY`, `LIFETIME(MIN a MAX b)`, deterministic `RELOAD DICTIONARY` missing-source errors and legacy scope stamping, scoped `SYSTEM RELOAD DICTIONARIES` (skips per-dictionary errors on direct calls and deterministic data, ownership, and cross-tenant denials in replicated apply), default/value coercion, precision-aware `dictGetDateTime`, and suppressing file dictionary auto-refresh during apply ([`LEVEL_DICTIONARY_LOOKUP_ERRORS`]), nested `/* ... */` block-comment depth tracking and unterminated-comment rejection in migration SQL splitting ([`LEVEL_NESTED_MIGRATION_COMMENTS`]), soft-deleting expired spans on `main` via `.tdv` deletion vectors in branch-pinned segments plus reclaiming unpinned zero-live cold-remote segments during `APPLY RETENTION` ([`LEVEL_BRANCH_PINNED_RETENTION_EXPIRY`]), erasing trace-linked Eval LSM records on GDPR user/trace erasure ([`LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`]), skipping the non-replicated process-local HTTP `Idempotency-Key` receipt cache during replicated apply ([`LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`]), replicated `SHRED ENCRYPTION KEY` with idempotent replay ([`LEVEL_REPLICATED_KMS_SHRED`]), strict unknown-trace/span refusal on score writes under active span RLS ([`LEVEL_STRICT_SCORE_TRACE_RLS`]), custom-table flush/compaction maintenance omitting retired named-key columns ([`LEVEL_RETIRED_KEY_MAINTENANCE`]), case-sensitive `hasToken` evaluation and `hasTokenCaseInsensitive` ([`LEVEL_HASTOKEN_CASE_SENSITIVE`]), value-only offloaded chat-message matching in `SEARCH_TEXT` ([`LEVEL_SEARCH_TEXT_VALUE_SCAN`]), geo-residency enforcement across structured write routes plus policy-drop deactivation ([`LEVEL_GEO_RESIDENCY_ENFORCEMENT`]), ClickHouse HTTP `param_*` TabSeparated unescaping, context-aware `Array(T)` literal rendering, and finite scientific-notation `Decimal` binding ([`LEVEL_CH_HTTP_PARAM_BINDING`]), IEEE-754 `NaN` and exact `Int64`/`Float64` SQL comparison semantics ([`LEVEL_IEEE_NAN_COMPARISONS`]), numeric-only `users`/`conversations` rollup `avg_score`/`score_count` ([`LEVEL_NUMERIC_ONLY_ROLLUP_SCORES`]), exact distinct `trace_count`/`conversation_count`/`session_count` on `users`/`conversations` rollups ([`LEVEL_EXACT_ROLLUP_DISTINCT_COUNTS`]), step-prefix Merkle divergence detection across mid-trajectory prompt rewrites ([`LEVEL_MERKLE_STEP_PREFIX_DIFF`]), returning an error when `RELOAD DICTIONARY` targets a table-backed dictionary whose source table does not exist ([`LEVEL_DICT_MISSING_SOURCE_RELOAD`]), LWW-deduplicated `attribute_catalog` counts with shared-tail mixed-type widening and NULL/NaN filtering ([`LEVEL_ATTRIBUTE_CATALOG_LWW_AND_TAIL`]), write-order `cleared_at_epoch` masking, `__trajectdb_write_epoch` stamping and client-value stripping, built-in extension resolution in compact span joins for `ALTER TABLE spans CLEAR COLUMN` ([`LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`]), exact-integer epoch datetime scaling across pushed-down scans, `CompiledPredOp` string arms, generic declared-temporal comparisons, `CAST(... AS DateTime/DateTime64)`, `toDateTime`/`toDateTime64` Float normalization, four-scale `eval_expr_to_unix_ns` for non-`DateTime64(9)` declared temporal columns, `ASOF JOIN` on declared temporal columns, vectorized attribute predicates, and `IN (subquery)` ([`LEVEL_EPOCH_DATETIME_COMPARE`]), durable LWW span tombstones with updated secondary-index reconciliation during replicated WAL apply ([`LEVEL_DURABLE_LWW_TOMBSTONES`]), reserving the internal `__trajectdb_wan_tenant` span attribute key on replicated HTTP/ClickHouse/custom-row ingest ([`LEVEL_WAN_TENANT_PROVENANCE`]), declared custom-table `DateTime` / `DateTime64` instant comparison and epoch normalization in DML ([`LEVEL_DATETIME64_DML_INSTANT_COMPARE`]), enforcing column-alias and table-qualifier guards (plus `String` column eligibility) on the custom-table single-column columnar fast path ([`LEVEL_STREAMING_EXPORT_BUDGET`]), atomic edge-sync blob/Merkle payload resolution, derived metadata storage, and equal-version empty-payload span repair ([`LEVEL_EDGE_SYNC_BLOB_RESOLUTION`]), equal-`_version` live span replacement for changed payloads with auto-estimated cost provenance ([`LEVEL_EQUAL_VERSION_SPAN_REPLACE`]), retraction on global (no `GROUP BY`) incremental materialized views ([`LEVEL_GLOBAL_MV_RETRACTION`]), the Iceberg REST catalog semantics ([`LEVEL_ICEBERG_CATALOG_V2`]), positional `null` preservation and element validation for robotics sensor frames ([`LEVEL_SENSOR_FRAME_NULL_ALIGNMENT`]), spec `DataEnd` (`0x0F`) and linked-block LZ4 decoding for MCAP uploads ([`LEVEL_MCAP_SPEC_DECODE`]), leader-stamped trace-tenant resolution in geo-residency write gates ([`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`]), route-level geo-residency checks on `POST /api/v1/memories` ([`LEVEL_MEMORY_HTTP_GEO_GATE`]), wildcard/role/scope filtering on `POST /api/v1/rl/signals` tenant scopes ([`LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER`]), strict `i64::MAX` span/OTLP timestamp bounds ([`LEVEL_STRICT_SPAN_UINT64_TIMESTAMP`]), lossless `JSONEachRow` `UInt64` parsing ([`LEVEL_STRICT_JSON_EACH_ROW_UINT64`]), strict `DateTime64` tick/nanosecond bounds ([`LEVEL_STRICT_DATETIME64_RANGE`]), PostgreSQL array casts, quantified comparisons, and virtual catalog/scalar compatibility ([`LEVEL_PG_ARRAY_CAST_AND_QUANTIFIED`]), lossless arbitrary trace/span IDs on annotations and `.tivf` builds ([`LEVEL_ARBITRARY_RAW_IDS`]), schema-qualified and PostgreSQL `oid`/`name`/`reg*` and `[]` array `CAST` targets ([`LEVEL_CAST_TARGET_WIDENING`]), extended score source codes `PROGRAMMATIC`, `RLVR` and `API` ([`LEVEL_EXTENDED_SCORE_SOURCES`]), unquoted `UInt64` numeric literals and JSON integers above `i64::MAX` ([`LEVEL_UINT64_LITERALS_AND_JSON`]), projecting `gen_ai.output.messages` arrays and structured message envelopes into `spans.output_text` ([`LEVEL_OTLP_OUTPUT_TEXT_PROJECTION`]), row-level security scoping for non-superuser `can_admin` roles on whole-store routes, trace deletes and `PURGE TRACE` ([`LEVEL_RLS_ADMIN_ROUTE_SCOPING`]), column-qualified branch tenant namespaces for RLS-scoped roles ([`LEVEL_BRANCH_QUALIFIED_TENANT`]), propagating the caller's evaluation context in custom-table global-aggregate `HAVING` and derived projections ([`LEVEL_FAST_AGG_CALLER_CONTEXT`]), refusing `SET ROLE` / `RESET ROLE` (including `PREPARE` wrappers) on ClickHouse/stateless listeners while recording originating SQL dialect flags on `PREPARE` and using them on `EXECUTE` ([`LEVEL_PREPARED_SET_ROLE_AND_DIALECT`]), relational user-table column type coercion, primary-key normalization, and non-finite IEEE float persistence (`NaN`/`Infinity` side-list encoding in `UserTable`, `StoredRow`, custom-table WAL, `.ctseg` segments, and level-2 snapshots) ([`LEVEL_RELATIONAL_TYPE_COERCION`]), refusing `COPY ... FROM '<path>'` inside replicated apply so replicas never read node-local files while direct statements use schema-typed `COPY FROM` parsing for relational and custom tables ([`LEVEL_COPY_SCHEMA_TYPED`]), and temporal normalization in array membership and search functions ([`LEVEL_ARRAY_TEMPORAL_NORMALIZATION`]). |
+//! | 3 | Adopted automatically once every voter supports level 3 and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. Activates canonical 32-hex compaction trace IDs, canonical recomputed BLAKE3 `edge_id`, and canonical `CompactionEdgeIndex` keys ([`LEVEL_CANONICAL_COMPACTION_TRACE_KEYS`]), prompt-aligned `REPLAY` cassette splitting with tool payload read error propagation ([`LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS`]), and extended ATQL `TRAJECTORY`/`MATCHES`/`SIMILAR_TO` evaluation across non-`WHERE` clauses, auxiliary span sources, keyless-source validation, and unevaluated-key errors ([`LEVEL_ATQL_EXTENDED_EVAL`]). Below level 3 (levels 1 and 2, including rolling upgrades from `v1.13.2`), replicated apply preserves the earlier level-2 behaviour. |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -70,7 +71,27 @@ pub const APPLY_LEVEL_MIN: u32 = 1;
 
 /// Highest apply level this build applies. An entry, snapshot or shard directory above it is
 /// refused.
-pub const APPLY_LEVEL_MAX: u32 = 2;
+pub const APPLY_LEVEL_MAX: u32 = 3;
+
+/// First level at which Multi-Raft apply canonicalizes 128-bit hex/UUID compaction `trace_id`
+/// values to lowercase 32-hex, recomputes canonical BLAKE3 `edge_id` on canonicalized inputs,
+/// and keys `CompactionEdgeIndex` maps by canonical trace ID. Below it (levels 1 and 2,
+/// matching `v1.13.2`), replicated apply keeps raw `trace_id`, `edge_id`, and exact index keys.
+pub const LEVEL_CANONICAL_COMPACTION_TRACE_KEYS: u32 = 3;
+
+/// First level at which Multi-Raft apply aligns `REPLAY` tool cassette splitting with the
+/// reconstructed prompt span and promotes Merkle tool payload read errors through
+/// `map_replicated_hydration_error`. Below it (levels 1 and 2, matching `v1.13.2`), replicated
+/// apply keeps step-index splitting and legacy blob-read fallback.
+pub const LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS: u32 = 3;
+
+/// First level at which Multi-Raft apply evaluates `TRAJECTORY`/`MATCHES`/`SIMILAR_TO` predicates
+/// outside `WHERE` (in `SELECT`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT BY`, `JOIN ON`), scans
+/// auxiliary spans for non-span `TRAJECTORY` sources, rejects keyless/unsupported `TRAJECTORY`
+/// sources with `InvalidArgument`, and records `InvalidArgument` for unevaluated `MATCHES` /
+/// `SIMILAR_TO` / `TRAJECTORY` keys. Below it (levels 1 and 2, matching `v1.13.2`), replicated
+/// apply preserves the earlier `WHERE`-only collection and false-return semantics.
+pub const LEVEL_ATQL_EXTENDED_EVAL: u32 = 3;
 
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
@@ -721,6 +742,7 @@ std::thread_local! {
     static WORKER_LEGACY_UINT64_LITERALS_AND_JSON: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_CAST_TARGET_WIDENING: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_RELATIONAL_TYPE_COERCION: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_ATQL_EXTENDED_EVAL: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -806,6 +828,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_uint64_literals_and_json: bool,
     legacy_cast_target_widening: bool,
     legacy_relational_type_coercion: bool,
+    legacy_atql_extended_eval: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -829,6 +852,7 @@ impl ApplyContextSnapshot {
             || self.legacy_uint64_literals_and_json
             || self.legacy_cast_target_widening
             || self.legacy_relational_type_coercion
+            || self.legacy_atql_extended_eval
     }
 }
 
@@ -1016,6 +1040,15 @@ pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
     f()
 }
 
+/// Returns `true` when extended ATQL predicate collection/evaluation (`LEVEL_ATQL_EXTENDED_EVAL`)
+/// must keep pre-level-3 (`v1.13.2`) semantics on this thread or on a scoped worker executing on
+/// its behalf.
+#[inline]
+pub(crate) fn legacy_atql_extended_eval_active() -> bool {
+    replicated_apply_below(LEVEL_ATQL_EXTENDED_EVAL)
+        || WORKER_LEGACY_ATQL_EXTENDED_EVAL.with(Cell::get)
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]
@@ -1039,6 +1072,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_uint64_literals_and_json: legacy_uint64_literals_and_json_active(),
         legacy_cast_target_widening: legacy_cast_target_widening_active(),
         legacy_relational_type_coercion: legacy_relational_type_coercion_active(),
+        legacy_atql_extended_eval: legacy_atql_extended_eval_active(),
     }
 }
 
@@ -1064,6 +1098,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_uint64_literals_and_json: bool,
         prev_cast_target_widening: bool,
         prev_rel_coerce: bool,
+        prev_atql_extended_eval: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1088,6 +1123,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
                 .with(|c| c.set(self.prev_uint64_literals_and_json));
             WORKER_LEGACY_CAST_TARGET_WIDENING.with(|c| c.set(self.prev_cast_target_widening));
             WORKER_LEGACY_RELATIONAL_TYPE_COERCION.with(|c| c.set(self.prev_rel_coerce));
+            WORKER_LEGACY_ATQL_EXTENDED_EVAL.with(|c| c.set(self.prev_atql_extended_eval));
         }
     }
     let _restore = Restore {
@@ -1124,6 +1160,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_cast_target_widening)),
         prev_rel_coerce: WORKER_LEGACY_RELATIONAL_TYPE_COERCION
             .with(|c| c.replace(ctx.legacy_relational_type_coercion)),
+        prev_atql_extended_eval: WORKER_LEGACY_ATQL_EXTENDED_EVAL
+            .with(|c| c.replace(ctx.legacy_atql_extended_eval)),
     };
     f()
 }
@@ -1772,7 +1810,7 @@ mod tests {
 
     #[test]
     fn missing_level_reads_as_unstamped_and_supported_levels_parse() {
-        assert_eq!(APPLY_LEVEL_MAX, 2);
+        assert_eq!(APPLY_LEVEL_MAX, 3);
         assert_eq!(
             parse_apply_level_field(&obj(r#"{"op":"noop"}"#), "entry").unwrap(),
             APPLY_LEVEL_UNSTAMPED
@@ -1784,6 +1822,10 @@ mod tests {
         assert_eq!(
             parse_apply_level_field(&obj(r#"{"op":"noop","apply_level":2}"#), "entry").unwrap(),
             2
+        );
+        assert_eq!(
+            parse_apply_level_field(&obj(r#"{"op":"noop","apply_level":3}"#), "entry").unwrap(),
+            3
         );
     }
 
@@ -2347,5 +2389,166 @@ mod tests {
             helper_checked_l1.load(Ordering::SeqCst),
             "regression test must execute on a ScopedWorkerPool helper thread at level 1"
         );
+    }
+
+    #[test]
+    fn level_3_gates_preserve_level_2_behavior_for_compaction_replay_and_atql() {
+        use std::collections::BTreeMap;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
+        use crate::storage::merkle_dag::CompactionEdge;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_level3_gates_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let tid_hex = "6bf92f3577b34da6a3ce929d0e0e4738";
+        let tid_dashed = "6bf92f35-77b3-4da6-a3ce-929d0e0e4738";
+        let tid = TraceId::from_hex(tid_hex).unwrap();
+        db.ingest_spans(vec![
+            Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                name: "plan".into(),
+                model: "gpt-4o".into(),
+                start_ns: 1_000,
+                end_ns: 2_000,
+                step_index: 1,
+                input_messages: vec![ChatMessage::new("user", "hello")],
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Tool,
+                name: "bash".into(),
+                tool_name: "bash".into(),
+                tool_args: "{\"cmd\":\"ls\"}".into(),
+                tool_result: "ok".into(),
+                status: SpanStatus::Error,
+                start_ns: 3_000,
+                end_ns: 4_000,
+                step_index: 2,
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        // (a) REPLAY cassette split: at level 2 tool at target_step=2 is in prior cassettes;
+        // at level 3 (and direct) it stays in remaining_cassettes.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            let _l2 = ApplyLevelScope::enter(2);
+            let plan_l2 = db.create_replay_plan(&tid, 2).unwrap();
+            assert_eq!(plan_l2.checkpoint.cassettes.len(), 1);
+            assert_eq!(plan_l2.remaining_cassettes.len(), 0);
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            let _l3 = ApplyLevelScope::enter(3);
+            let plan_l3 = db.create_replay_plan(&tid, 2).unwrap();
+            assert_eq!(plan_l3.checkpoint.cassettes.len(), 0);
+            assert_eq!(plan_l3.remaining_cassettes.len(), 1);
+        });
+
+        // (b) ATQL extended eval: at level 2 keyless CTE + non-WHERE predicates keep v1.13.2
+        // false-return behavior (including on scoped pool helper threads); at level 3 they error
+        // on keyless sources and evaluate non-WHERE predicates.
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+        let helper_checked_l2 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+            let _l2 = ApplyLevelScope::enter(2);
+            assert!(legacy_atql_extended_eval_active());
+            let q_cte = db
+                .query("WITH c AS (SELECT 1 AS x) SELECT * FROM c WHERE TRAJECTORY 'TOOL(bash)'")
+                .expect("level-2 replicated apply must preserve v1.13.2 keyless CTE behavior");
+            assert!(q_cte.rows.is_empty());
+            let q_non_where = db
+                .query("SELECT countIf(TRAJECTORY 'TOOL(bash, ERROR)') FROM spans")
+                .expect("level-2 replicated apply must not fail on non-WHERE TRAJECTORY");
+            assert_eq!(q_non_where.rows[0][0].as_i64(), Some(0));
+
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(legacy_atql_extended_eval_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l2.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l2.load(Ordering::SeqCst));
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 44, || {
+            let _l3 = ApplyLevelScope::enter(3);
+            assert!(!legacy_atql_extended_eval_active());
+            assert!(
+                db.query("WITH c AS (SELECT 1 AS x) SELECT * FROM c WHERE TRAJECTORY 'TOOL(bash)'")
+                    .is_err(),
+                "level-3 replicated apply must reject keyless CTE for TRAJECTORY"
+            );
+            let q_non_where = db
+                .query("SELECT countIf(TRAJECTORY 'TOOL(bash, ERROR)') FROM spans")
+                .unwrap();
+            assert_eq!(q_non_where.rows[0][0].as_i64(), Some(2));
+        });
+
+        // (c) Compaction canonical trace_id & edge_id: at level 2 keeps raw dashed trace_id and
+        // un-canonicalized edge_id; at level 3 canonicalizes to 32-hex and recomputes edge_id.
+        let spans = db.get_trace_spans(&tid).unwrap();
+        let head = spans[0].context_dag_head.unwrap();
+        let edge_raw = CompactionEdge::new(
+            tid_dashed,
+            "default",
+            1,
+            head.0,
+            vec![head.0],
+            [0x55u8; 32],
+            None,
+            5_000,
+            100,
+            20,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        let raw_eid = edge_raw.edge_id;
+        let mut edge_canon = edge_raw.clone();
+        edge_canon.trace_id = tid_hex.to_string();
+        let canon_eid = edge_canon.compute_canonical_id();
+        assert_ne!(raw_eid, canon_eid);
+
+        let dir_l2 = dir.join("comp_l2");
+        let db_l2 = TrajectDb::open(DbConfig::new(&dir_l2)).unwrap();
+        db_l2.ingest_spans(vec![spans[0].clone()]).unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 45, || {
+            let _l2 = ApplyLevelScope::enter(2);
+            let recorded_eid = db_l2.record_compaction_edge(edge_raw.clone()).unwrap();
+            assert_eq!(
+                recorded_eid, raw_eid,
+                "level-2 replicated apply must preserve raw un-canonicalized edge_id"
+            );
+        });
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 46, || {
+            let _l3 = ApplyLevelScope::enter(3);
+            let recorded_eid = db.record_compaction_edge(edge_raw).unwrap();
+            assert_eq!(
+                recorded_eid, canon_eid,
+                "level-3 replicated apply must canonicalize dashed trace_id and edge_id"
+            );
+        });
+
+        drop(db_l2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

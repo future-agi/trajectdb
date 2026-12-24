@@ -2369,7 +2369,14 @@ impl Default for CompactionEdgeIndex {
 /// Canonical map key for compaction index entries: 128-bit hex/UUID trace IDs normalize to
 /// lowercase 32-hex so dashed, uppercase, and plain-hex spellings share one ownership, duplicate,
 /// cycle, and lookup entry while stored `CompactionEdge` records keep their original strings.
+/// Below `LEVEL_CANONICAL_COMPACTION_TRACE_KEYS` during replicated apply, returns the exact raw
+/// string to preserve `v1.13.2` rolling-upgrade parity.
 pub(super) fn canonical_compaction_trace_key(trace_id: &str) -> std::borrow::Cow<'_, str> {
+    if crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_CANONICAL_COMPACTION_TRACE_KEYS,
+    ) {
+        return std::borrow::Cow::Borrowed(trace_id);
+    }
     let trimmed = trace_id.trim();
     if let Ok(tid) = crate::model::ids::TraceId::from_hex(trimmed) {
         let hex = tid.to_hex();
