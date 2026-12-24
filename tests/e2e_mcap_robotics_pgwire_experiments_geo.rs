@@ -5296,3 +5296,772 @@ fn multiraft_level2_edge_sync_manifest_with_memories_is_accepted_while_push_enfo
         "refused push mode edge/sync must not append to Raft log"
     );
 }
+
+#[test]
+fn mcap_import_preserves_multimodal_blobs_topic_namespaces_fast_imu_and_null_unmeasured() {
+    use trajectdb::model::ids::Hash256;
+
+    let mut w = McapWriter::new(
+        McapHeader {
+            profile: "ros2".into(),
+            library: "test_mcap".into(),
+        },
+        McapWriteOptions {
+            compression: McapCompression::None,
+            use_chunks: false,
+            chunk_target_bytes: 4096,
+        },
+    );
+    let s_json = w.add_schema("json_msg", "jsonschema", b"{}").unwrap();
+    let s_img = w.add_schema("sensor_msgs/CompressedImage", "raw", b"").unwrap();
+    let s_lidar = w.add_schema("sensor_msgs/PointCloud2", "cdr", b"").unwrap();
+
+    let ch_planner = w.add_channel(s_json, "/planner/state", "json", BTreeMap::new()).unwrap();
+    let ch_aux = w.add_channel(s_json, "/sensors/aux", "json", BTreeMap::new()).unwrap();
+    let ch_cam = w.add_channel(s_img, "/camera/front", "raw", BTreeMap::new()).unwrap();
+    let ch_lidar = w.add_channel(s_lidar, "/lidar/points", "cdr", BTreeMap::new()).unwrap();
+    let ch_imu = w.add_channel(s_json, "/imu/data", "json", BTreeMap::new()).unwrap();
+
+    let long_arr: Vec<String> = (0..80).map(|i| i.to_string()).collect();
+    let long_str = "x".repeat(5000);
+    let planner_payload_0 = format!(
+        r#"{{"status":"planner_ok","temp":22.5,"pose_meta":{{"frame":"base_link"}},"samples":[{}],"long_note":"{}","joint_positions":[0.1,0.2,0.3],"action_chunk":[0.5,-0.5],"ego_position_xyz":[1.0,2.0,3.0]}}"#,
+        long_arr.join(","),
+        long_str
+    );
+    let planner_payload_1 = r#"{"status":"planner_ok_2","temp":23.0,"joint_positions":[0.4,0.5,0.6],"action_chunk":[0.25,-0.25]}"#.to_string();
+    let aux_payload_0 = r#"{"status":"aux_warn","temp":77.0,"aux_only":99}"#;
+    let aux_payload_1 = r#"{"status":"aux_ok","temp":78.5,"aux_only":100}"#;
+
+    // Non-UTF-8 binary camera JPEG-like frames and binary LiDAR frames.
+    let cam_bytes_0: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xAA, 0xBB, 0xCC, 0x00];
+    let cam_bytes_1: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xDD, 0xEE, 0xFF, 0x01];
+    let lidar_bytes_0: Vec<u8> = vec![0x00, 0x01, 0xFE, 0xFF, 0x80, 0x7F, 0x42, 0x11];
+    let lidar_bytes_1: Vec<u8> = vec![0x00, 0x01, 0xFE, 0xFF, 0x81, 0x7E, 0x43, 0x12];
+
+    let t0 = 1_000_000_000u64;
+    let t1 = 1_100_000_000u64;
+
+    w.write_message(&McapMessage {
+        channel_id: ch_planner,
+        sequence: 0,
+        log_time: t0,
+        publish_time: t0,
+        data: planner_payload_0.as_bytes().to_vec(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_planner,
+        sequence: 1,
+        log_time: t1,
+        publish_time: t1,
+        data: planner_payload_1.as_bytes().to_vec(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_aux,
+        sequence: 0,
+        log_time: t0 - 1_000_000,
+        publish_time: t0 - 1_000_000,
+        data: aux_payload_0.as_bytes().to_vec(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_aux,
+        sequence: 1,
+        log_time: t1 - 1_000_000,
+        publish_time: t1 - 1_000_000,
+        data: aux_payload_1.as_bytes().to_vec(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_cam,
+        sequence: 0,
+        log_time: t0 - 500_000,
+        publish_time: t0 - 500_000,
+        data: cam_bytes_0.clone(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_cam,
+        sequence: 1,
+        log_time: t1 - 500_000,
+        publish_time: t1 - 500_000,
+        data: cam_bytes_1.clone(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_lidar,
+        sequence: 0,
+        log_time: t0 - 2_000_000,
+        publish_time: t0 - 2_000_000,
+        data: lidar_bytes_0.clone(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_lidar,
+        sequence: 1,
+        log_time: t1 - 2_000_000,
+        publish_time: t1 - 2_000_000,
+        data: lidar_bytes_1.clone(),
+    })
+    .unwrap();
+    // High-rate IMU: 10 samples at 10 ms intervals (8 between master frames!).
+    for i in 0..10u64 {
+        let imu_ts = t0 + i * 10_000_000;
+        let imu_json = format!(r#"{{"imu_seq":{i},"ax":{}.5}}"#, i);
+        w.write_message(&McapMessage {
+            channel_id: ch_imu,
+            sequence: i as u32,
+            log_time: imu_ts,
+            publish_time: imu_ts,
+            data: imu_json.into_bytes(),
+        })
+        .unwrap();
+    }
+    let mcap_bytes = w.finish().unwrap();
+
+    let dir = TempDir::new("mcap_lossless_multimodal");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/x-mcap".into());
+    let resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/mcap".into(),
+            query: "master_channel=/planner/state&max_skew_ns=50000000&tenant=robo_t1".into(),
+            headers,
+            body: mcap_bytes,
+        },
+    );
+    assert_eq!(
+        resp.status,
+        201,
+        "POST /api/v1/robotics/mcap failed: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    let body_json = trajectdb::codec::json::parse(&String::from_utf8_lossy(&resp.body)).unwrap();
+    let ep_id = body_json
+        .get("episode_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    // 1. Per-topic and total receipt must account for all 18 messages with 0 dropped.
+    assert_eq!(
+        body_json.get("messages_in").and_then(|v| v.as_i64()),
+        Some(18),
+        "receipt must report messages_in=18: {body_json:?}"
+    );
+    assert_eq!(
+        body_json.get("messages_kept").and_then(|v| v.as_i64()),
+        Some(18),
+        "receipt must report messages_kept=18: {body_json:?}"
+    );
+    assert_eq!(
+        body_json.get("messages_dropped").and_then(|v| v.as_i64()),
+        Some(0),
+        "receipt must report messages_dropped=0: {body_json:?}"
+    );
+    assert_eq!(
+        body_json.get("bytes_in").and_then(|v| v.as_i64()),
+        body_json.get("bytes_kept").and_then(|v| v.as_i64()),
+        "receipt bytes_kept must equal bytes_in"
+    );
+    let per_topic = body_json.get("per_topic").unwrap();
+    assert_eq!(
+        per_topic
+            .get("/camera/front")
+            .and_then(|t| t.get("blobs_stored"))
+            .and_then(|v| v.as_i64()),
+        Some(2)
+    );
+    assert_eq!(
+        per_topic
+            .get("/lidar/points")
+            .and_then(|t| t.get("blobs_stored"))
+            .and_then(|v| v.as_i64()),
+        Some(2)
+    );
+    assert_eq!(
+        per_topic
+            .get("/imu/data")
+            .and_then(|t| t.get("messages_kept"))
+            .and_then(|v| v.as_i64()),
+        Some(10)
+    );
+
+    // 2. Unmeasured battery_pct and thermal_c must read as SQL NULL (never 100.0 / 35.0).
+    let sf_sql = db
+        .query(&format!(
+            "SELECT battery_pct, thermal_c FROM sensor_frames WHERE episode_id = '{ep_id}'"
+        ))
+        .unwrap();
+    assert_eq!(sf_sql.rows.len(), 2);
+    for row in &sf_sql.rows {
+        assert_eq!(
+            row[0],
+            JsonValue::Null,
+            "unmeasured battery_pct must be NULL, got {:?}",
+            row[0]
+        );
+        assert_eq!(
+            row[1],
+            JsonValue::Null,
+            "unmeasured thermal_c must be NULL, got {:?}",
+            row[1]
+        );
+    }
+
+    // 3. Binary camera & LiDAR payloads must be stored in content store with exact byte equality,
+    //    and exported LeRobot steps + SQL sensor_frames must carry modal_blob_refs, joint_positions,
+    //    action_chunk, and namespaced topics without cross-topic overwrites.
+    let trace_id_hex = body_json.get("trace_id").and_then(|v| v.as_str()).unwrap();
+    let lerobot_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: format!("/api/v1/robotics/episodes/{ep_id}/lerobot"),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(
+        lerobot_resp.status,
+        200,
+        "GET /api/v1/robotics/episodes/{ep_id}/lerobot failed: {}",
+        String::from_utf8_lossy(&lerobot_resp.body)
+    );
+    let lerobot_json =
+        trajectdb::codec::json::parse(&String::from_utf8_lossy(&lerobot_resp.body)).unwrap();
+    let steps = lerobot_json.get("steps").unwrap().as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    let step0 = &steps[0];
+    // Joints & action_chunk populated!
+    assert_eq!(
+        step0
+            .get("observation.state")
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len),
+        Some(3)
+    );
+    assert_eq!(
+        step0
+            .get("action")
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len),
+        Some(2)
+    );
+
+    let attrs_sql = db
+        .query(&format!(
+            "SELECT attributes FROM sensor_frames WHERE episode_id = '{ep_id}' ORDER BY step_index ASC"
+        ))
+        .unwrap();
+    assert_eq!(attrs_sql.rows.len(), 2);
+    let attrs0 = &attrs_sql.rows[0][0];
+    let topics0 = attrs0.get("topics").unwrap();
+    let cam_h0 = Hash256::from_hex(
+        topics0
+            .get("/camera/front")
+            .and_then(|t| t.get("blob_hash"))
+            .and_then(|v| v.as_str())
+            .expect("camera blob_hash present"),
+    )
+    .unwrap();
+    let lidar_h0 = Hash256::from_hex(
+        topics0
+            .get("/lidar/points")
+            .and_then(|t| t.get("blob_hash"))
+            .and_then(|v| v.as_str())
+            .expect("lidar blob_hash present"),
+    )
+    .unwrap();
+    assert_eq!(
+        db.get_blob_fastcdc(&cam_h0, 1024 * 1024).unwrap().as_deref(),
+        Some(cam_bytes_0.as_slice()),
+        "camera binary payload must round-trip bit-exact from blob store"
+    );
+    assert_eq!(
+        db.get_blob_fastcdc(&lidar_h0, 1024 * 1024).unwrap().as_deref(),
+        Some(lidar_bytes_0.as_slice()),
+        "LiDAR binary payload must round-trip bit-exact from blob store"
+    );
+    // Topic namespace preservation: colliding field names `status` and `temp` both survive!
+    assert_eq!(
+        topics0
+            .get("/planner/state")
+            .and_then(|t| t.get("temp"))
+            .and_then(|v| v.as_f64()),
+        Some(22.5)
+    );
+    assert_eq!(
+        topics0
+            .get("/sensors/aux")
+            .and_then(|t| t.get("temp"))
+            .and_then(|v| v.as_f64()),
+        Some(77.0)
+    );
+    // Nested object, 80-item array, and 5000-byte string survive!
+    assert_eq!(
+        topics0
+            .get("/planner/state")
+            .and_then(|t| t.get("pose_meta"))
+            .and_then(|m| m.get("frame"))
+            .and_then(|v| v.as_str()),
+        Some("base_link")
+    );
+    assert_eq!(
+        topics0
+            .get("/planner/state")
+            .and_then(|t| t.get("samples"))
+            .and_then(|a| a.as_array())
+            .map(<[_]>::len),
+        Some(80)
+    );
+    assert_eq!(
+        topics0
+            .get("/planner/state")
+            .and_then(|t| t.get("long_note"))
+            .and_then(|s| s.as_str())
+            .map(str::len),
+        Some(5000)
+    );
+
+    // 4. All 8 extra high-rate IMU messages between master frames must survive as topic spans.
+    let imu_spans = db
+        .query(&format!(
+            "SELECT COUNT(*) FROM spans WHERE trace_id = '{trace_id_hex}'"
+        ))
+        .unwrap();
+    let total_spans = imu_spans.rows[0][0].as_i64().unwrap();
+    assert!(
+        total_spans >= 10,
+        "2 master frame spans + 8 extra IMU samples must be persisted (>= 10 spans), got {total_spans}"
+    );
+
+    // 5. Positive control: measured battery_pct & thermal_c ARE persisted and readable in SQL!
+    let mut w2 = McapWriter::new(
+        McapHeader::default(),
+        McapWriteOptions {
+            compression: McapCompression::None,
+            use_chunks: false,
+            chunk_target_bytes: 4096,
+        },
+    );
+    let s2 = w2.add_schema("json_msg", "jsonschema", b"{}").unwrap();
+    let c2 = w2.add_channel(s2, "/planner/state", "json", BTreeMap::new()).unwrap();
+    w2.write_message(&McapMessage {
+        channel_id: c2,
+        sequence: 0,
+        log_time: 2_000_000_000,
+        publish_time: 2_000_000_000,
+        data: br#"{"battery_pct":63.5,"thermal_c":41.25}"#.to_vec(),
+    })
+    .unwrap();
+    let mcap2 = w2.finish().unwrap();
+    let res2 = db
+        .ingest_mcap_bytes(&mcap2, "robo_t1", Some("/planner/state"), 50_000_000)
+        .unwrap();
+    let ep2 = res2.get("episode_id").and_then(|v| v.as_str()).unwrap();
+    let sf_sql2 = db
+        .query(&format!(
+            "SELECT battery_pct, thermal_c FROM sensor_frames WHERE episode_id = '{ep2}'"
+        ))
+        .unwrap();
+    assert_eq!(sf_sql2.rows.len(), 1);
+    assert!((sf_sql2.rows[0][0].as_f64().unwrap() - 63.5).abs() < 1e-3);
+    assert!((sf_sql2.rows[0][1].as_f64().unwrap() - 41.25).abs() < 1e-3);
+}
+
+/// MCAP synchronization tracks exact message indices so distinct `publish_time` vs `log_time`
+/// values and duplicate `(topic, sequence == 0, log_time)` messages produce exact 1-to-1 capture.
+#[test]
+fn mcap_ingest_publish_vs_log_time_and_zero_sequence_exact_dedup() {
+    let tmp = TempDir::new("mcap_pub_log_seq0");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    let mut w = McapWriter::new(McapHeader::default(), McapWriteOptions::default());
+    let s_json = w.add_schema("json", "jsonschema", b"{}").unwrap();
+    let ch_master = w
+        .add_channel(s_json, "/robot/state", "json", BTreeMap::new())
+        .unwrap();
+    let ch_imu = w
+        .add_channel(s_json, "/sensor/imu", "json", BTreeMap::new())
+        .unwrap();
+
+    // Master frames with publish_time != log_time and sequence == 0.
+    w.write_message(&McapMessage {
+        channel_id: ch_master,
+        sequence: 0,
+        log_time: 1_000_000_000,
+        publish_time: 1_000_500_000,
+        data: br#"{"joint_positions":[0.1,0.2]}"#.to_vec(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_master,
+        sequence: 0,
+        log_time: 1_100_000_000,
+        publish_time: 1_100_500_000,
+        data: br#"{"joint_positions":[0.3,0.4]}"#.to_vec(),
+    })
+    .unwrap();
+
+    // Two secondary messages sharing sequence == 0 and identical log_time (one synced, one unmatched).
+    w.write_message(&McapMessage {
+        channel_id: ch_imu,
+        sequence: 0,
+        log_time: 1_000_000_000,
+        publish_time: 1_000_400_000,
+        data: br#"{"accel_z":9.81,"sample":"first"}"#.to_vec(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_imu,
+        sequence: 0,
+        log_time: 1_000_000_000,
+        publish_time: 1_000_400_000,
+        data: br#"{"accel_z":9.82,"sample":"second"}"#.to_vec(),
+    })
+    .unwrap();
+
+    let bytes = w.finish().unwrap();
+    let report = db
+        .ingest_mcap_bytes(&bytes, "t_dedup", Some("/robot/state"), 50_000_000)
+        .unwrap();
+    assert_eq!(
+        report.get("messages_count").and_then(|v| v.as_i64()),
+        Some(4)
+    );
+    assert_eq!(
+        report.get("emitted_frames").and_then(|v| v.as_i64()),
+        Some(2)
+    );
+    // Exactly 1 of the two duplicate-timestamp /sensor/imu messages is unmatched (total 3 spans:
+    // 2 synced frame spans + 1 unmatched secondary span), with zero double-capture and zero loss.
+    let span_count = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    assert_eq!(span_count.rows[0][0].as_i64(), Some(3));
+}
+
+/// HTTP `POST /api/v1/robotics/mcap` registers FastCDC blob ACL ownership for the uploading
+/// non-superuser tenant so `GET /api/v1/blobs/<hash>` returns 200 to the owner and 403 to others.
+#[test]
+fn mcap_http_ingest_blob_acl_tenant_isolation() {
+    use std::collections::HashSet;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let tmp = TempDir::new("mcap_http_blob_acl");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    for (role, tenant, key) in [
+        ("role_alpha", "alpha_org", "sk_alpha_mcap"),
+        ("role_beta", "beta_org", "sk_beta_mcap"),
+    ] {
+        db.create_role(RoleDef {
+            role_name: role.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some(key.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{role}"),
+            table_name: "spans".into(),
+            role_name: role.into(),
+            filter_column: "project_id".into(),
+            filter_value: tenant.into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+
+    let mut w = McapWriter::new(McapHeader::default(), McapWriteOptions::default());
+    let s_json = w.add_schema("json", "jsonschema", b"{}").unwrap();
+    let s_img = w.add_schema("sensor_msgs/Image", "raw", b"").unwrap();
+    let ch_state = w
+        .add_channel(s_json, "/robot/state", "json", BTreeMap::new())
+        .unwrap();
+    let ch_cam = w
+        .add_channel(s_img, "/camera/rgb", "raw", BTreeMap::new())
+        .unwrap();
+    let cam_bytes: Vec<u8> = (0..4096u32).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    w.write_message(&McapMessage {
+        channel_id: ch_state,
+        sequence: 1,
+        log_time: 1_000_000_000,
+        publish_time: 1_000_000_000,
+        data: br#"{"joint_positions":[0.5,0.6]}"#.to_vec(),
+    })
+    .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch_cam,
+        sequence: 1,
+        log_time: 1_000_000_000,
+        publish_time: 1_000_000_000,
+        data: cam_bytes.clone(),
+    })
+    .unwrap();
+    let mcap_bytes = w.finish().unwrap();
+
+    let alpha_principal = AuthenticatedPrincipal {
+        actor: "role_alpha".into(),
+        resolved_role: Some("role_alpha".into()),
+        is_admin: false,
+        is_superuser: false,
+        can_write: true,
+        tenant_scopes: vec!["alpha_org".into()],
+        unscoped_single_tenant: false,
+        auth_method: "api_key",
+        forwarding_credential: None,
+    };
+    let beta_principal = AuthenticatedPrincipal {
+        actor: "role_beta".into(),
+        resolved_role: Some("role_beta".into()),
+        is_admin: false,
+        is_superuser: false,
+        can_write: true,
+        tenant_scopes: vec!["beta_org".into()],
+        unscoped_single_tenant: false,
+        auth_method: "api_key",
+        forwarding_credential: None,
+    };
+
+    let mut headers = HashMap::new();
+    headers.insert("x-tenant-id".into(), "alpha_org".into());
+    headers.insert("content-type".into(), "application/x-mcap".into());
+    let ingest_resp = handle_request_with_principal(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/mcap".into(),
+            query: "master_channel=/robot/state&max_skew_ns=50000000&tenant=alpha_org".into(),
+            headers,
+            body: mcap_bytes,
+        },
+        alpha_principal.clone(),
+    );
+    assert_eq!(
+        ingest_resp.status,
+        201,
+        "MCAP upload failed: {}",
+        String::from_utf8_lossy(&ingest_resp.body)
+    );
+
+    // Locate the stored camera blob hash from span attributes.
+    let q = db
+        .query("SELECT attributes FROM spans WHERE name LIKE '%mcap%' LIMIT 10")
+        .unwrap();
+    let mut blob_hash: Option<String> = None;
+    for row in &q.rows {
+        let s = row[0].to_canonical_string();
+        if let Some(pos) = s.find("\"blob_hash\":\"") {
+            let rest = &s[pos + "\"blob_hash\":\"".len()..];
+            if let Some(end) = rest.find('"') {
+                blob_hash = Some(rest[..end].to_string());
+                break;
+            }
+        }
+    }
+    let blob_hash = blob_hash.expect("camera blob_hash recorded in span attributes");
+
+    let get_req = HttpRequest {
+        method: "GET".into(),
+        path: format!("/api/v1/blobs/{blob_hash}"),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: Vec::new(),
+    };
+    let owner_resp = handle_request_with_principal(&db, &get_req, alpha_principal);
+    assert_eq!(
+        owner_resp.status,
+        200,
+        "owning tenant must read its own MCAP camera blob: {}",
+        String::from_utf8_lossy(&owner_resp.body)
+    );
+    let owner_json = json::parse(&String::from_utf8_lossy(&owner_resp.body))
+        .expect("GET /api/v1/blobs/<hash> JSON");
+    assert_eq!(
+        owner_json.get("blob_hash").and_then(|v| v.as_str()),
+        Some(blob_hash.as_str())
+    );
+    assert!(
+        owner_json
+            .get("data_b64")
+            .and_then(|v| v.as_str())
+            .is_some_and(|b64| !b64.is_empty()),
+        "owning tenant blob response must contain base64 payload: {owner_json:?}"
+    );
+    assert_eq!(
+        owner_json.get("raw_bytes").and_then(|v| v.as_i64()),
+        Some(cam_bytes.len() as i64)
+    );
+
+    let other_resp = handle_request_with_principal(&db, &get_req, beta_principal);
+    assert_eq!(
+        other_resp.status,
+        403,
+        "different tenant must receive 403 on another tenant's MCAP blob"
+    );
+}
+
+/// 1-frame MCAP episodes export valid JSON with `"fps": null` (never non-finite `NaN`), and
+/// `SensorFrame::from_json` preserves legacy defaults (`50.0`/`100.0`/`35.0`) at apply level 2.
+#[test]
+fn mcap_single_frame_lerobot_export_and_level2_sensor_frame_null_compat() {
+    let tmp = TempDir::new("mcap_lerobot_l2");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    let mut w = McapWriter::new(McapHeader::default(), McapWriteOptions::default());
+    let s_json = w.add_schema("json", "jsonschema", b"{}").unwrap();
+    let ch = w
+        .add_channel(s_json, "/robot/state", "json", BTreeMap::new())
+        .unwrap();
+    w.write_message(&McapMessage {
+        channel_id: ch,
+        sequence: 1,
+        log_time: 1_000_000_000,
+        publish_time: 1_000_000_000,
+        data: br#"{"joint_positions":[0.1,0.2]}"#.to_vec(),
+    })
+    .unwrap();
+    let bytes = w.finish().unwrap();
+    let rep = db
+        .ingest_mcap_bytes(&bytes, "t_lr", Some("/robot/state"), 50_000_000)
+        .unwrap();
+    let ep_id = rep
+        .get("episode_id")
+        .and_then(|v| v.as_str())
+        .expect("episode_id");
+    let exported = db.export_lerobot_episode(ep_id).unwrap();
+    let encoded = exported.to_canonical_string();
+    assert!(
+        !encoded.contains("NaN"),
+        "LeRobot export must serialize strictly valid JSON without NaN: {encoded}"
+    );
+    let reparsed = json::parse(&encoded).expect("LeRobot export JSON must round-trip cleanly");
+    assert_eq!(reparsed.get("fps"), Some(&JsonValue::Null));
+
+    // Apply level 2 vs level 3 compatibility for explicit JSON `null` on scalar telemetry fields.
+    let raw = json::parse(
+        r#"{"episode_id":"ep_l2","frame_index":0,"timestamp_ns":100,"control_hz":null,"battery_pct":null,"thermal_c":null}"#,
+    )
+    .unwrap();
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        let sf_l2 = SensorFrame::from_json(&raw).unwrap();
+        assert_eq!(sf_l2.control_hz, 50.0);
+        assert_eq!(sf_l2.battery_pct, 100.0);
+        assert_eq!(sf_l2.thermal_c, 35.0);
+    }
+    let sf_l3 = SensorFrame::from_json(&raw).unwrap();
+    assert!(sf_l3.control_hz.is_nan());
+    assert!(sf_l3.battery_pct.is_nan());
+    assert!(sf_l3.thermal_c.is_nan());
+}
+
+/// MCAP ingest enforces the total message cap before allocating spans/blobs and deduplicates
+/// repeated large JSON sensor messages into FastCDC blob references across matched frames.
+#[test]
+fn mcap_message_cap_and_repeated_large_sensor_memory_bound() {
+    let tmp = TempDir::new("mcap_cap_and_repeat");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    // 1. Over-cap recording (>100,000 empty messages) must be rejected with PayloadTooLarge.
+    let mut w_big = McapWriter::new(
+        McapHeader::default(),
+        McapWriteOptions {
+            compression: McapCompression::Zstd,
+            use_chunks: true,
+            chunk_target_bytes: 256 * 1024,
+        },
+    );
+    let s_empty = w_big.add_schema("empty", "raw", b"").unwrap();
+    let ch_empty = w_big
+        .add_channel(s_empty, "/empty", "raw", BTreeMap::new())
+        .unwrap();
+    for i in 0..100_005u32 {
+        w_big
+            .write_message(&McapMessage {
+                channel_id: ch_empty,
+                sequence: i,
+                log_time: 1_000_000_000 + u64::from(i),
+                publish_time: 1_000_000_000 + u64::from(i),
+                data: Vec::new(),
+            })
+            .unwrap();
+    }
+    let big_bytes = w_big.finish().unwrap();
+    let err = db
+        .ingest_mcap_bytes(&big_bytes, "t_cap", None, 50_000_000)
+        .expect_err("MCAP recording exceeding message cap must be rejected");
+    assert!(
+        matches!(err, trajectdb::error::DbError::PayloadTooLarge(_)),
+        "expected PayloadTooLarge, got: {err:?}"
+    );
+    assert_eq!(
+        db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "rejected over-cap MCAP must store zero spans"
+    );
+
+    // 2. Repeated slow large (>4 KiB) secondary JSON message matched across 40 master frames
+    //    stores a FastCDC blob reference on repeated frames instead of cloning inline JSON.
+    let mut w_rep = McapWriter::new(McapHeader::default(), McapWriteOptions::default());
+    let s_json = w_rep.add_schema("json", "jsonschema", b"{}").unwrap();
+    let ch_m = w_rep
+        .add_channel(s_json, "/robot/state", "json", BTreeMap::new())
+        .unwrap();
+    let ch_scan = w_rep
+        .add_channel(s_json, "/sensor/scan", "json", BTreeMap::new())
+        .unwrap();
+    let ranges: Vec<String> = (0..500).map(|i| format!("{:.3}", i as f64 * 0.01)).collect();
+    let big_scan_json = format!(r#"{{"scan_id":1,"ranges":[{}]}}"#, ranges.join(","));
+    assert!(big_scan_json.len() > 2048);
+    w_rep
+        .write_message(&McapMessage {
+            channel_id: ch_scan,
+            sequence: 1,
+            log_time: 2_000_000_000,
+            publish_time: 2_000_000_000,
+            data: big_scan_json.into_bytes(),
+        })
+        .unwrap();
+    for i in 0..40u64 {
+        w_rep
+            .write_message(&McapMessage {
+                channel_id: ch_m,
+                sequence: (i + 1) as u32,
+                log_time: 2_000_000_000 + i * 1_000_000,
+                publish_time: 2_000_000_000 + i * 1_000_000,
+                data: format!(r#"{{"frame_idx":{i}}}"#).into_bytes(),
+            })
+            .unwrap();
+    }
+    let rep_bytes = w_rep.finish().unwrap();
+    let rep = db
+        .ingest_mcap_bytes(&rep_bytes, "t_rep", Some("/robot/state"), 100_000_000)
+        .unwrap();
+    assert_eq!(rep.get("emitted_frames").and_then(|v| v.as_i64()), Some(40));
+    let rows = db
+        .query("SELECT attributes FROM spans ORDER BY start_ns ASC")
+        .unwrap();
+    assert_eq!(rows.rows.len(), 40);
+    let mut repeated_ref_count = 0usize;
+    for r in &rows.rows {
+        let txt = r[0].to_canonical_string();
+        if txt.contains("repeated_from_frame") && txt.contains("blob_hash") {
+            repeated_ref_count += 1;
+        }
+    }
+    assert_eq!(
+        repeated_ref_count, 39,
+        "frames 1..39 must reference the repeated large scan via FastCDC blob_hash"
+    );
+}

@@ -765,6 +765,7 @@ impl Snapshot {
                         return Err(DbError::Corruption("IVF candidate count mismatch".into()));
                     }
                     for (row, sp) in positions.into_iter().zip(rows) {
+                        qctx.exec_stats.note_hybrid_rows_read(1);
                         f((seg_num, row as usize), sp)?;
                     }
                 }
@@ -774,6 +775,7 @@ impl Snapshot {
             let mut row = 0;
             seg.for_each_row_group(None, None, |batch| {
                 qctx.check()?;
+                qctx.exec_stats.note_hybrid_rows_read(batch.len() as u64);
                 for sp in batch {
                     while seg.is_row_deleted(row) {
                         row += 1;
@@ -784,6 +786,7 @@ impl Snapshot {
                 Ok(true)
             })?;
         }
+        qctx.exec_stats.note_hybrid_rows_read(self.mem.len() as u64);
         for (i, sp) in self.mem.iter().enumerate() {
             qctx.check()?;
             f((self.segments.len(), i), (**sp).clone())?;
@@ -841,7 +844,8 @@ impl Snapshot {
         }
         let count = k.saturating_mul(4).max(64).min(ivf.len() as usize);
         qctx.reserve_memory(count.saturating_mul(128))?;
-        let (hits, _) = ivf.search_with_prefilter_stats_budgeted(
+        qctx.exec_stats.note_ivf_index_probe();
+        let (hits, ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
             qvec,
             count,
             0,
@@ -850,6 +854,9 @@ impl Snapshot {
             4,
             Some(qctx),
         )?;
+        if !(ivf.summary().has_exact_tv01 && ivf_stats.used_exact_rerank) {
+            qctx.exec_stats.note_vector_approximate_probe();
+        }
         if hits.len() < k {
             return Ok(None);
         }
@@ -970,42 +977,137 @@ impl Snapshot {
         // Corpus statistics are computed before the WHERE restriction, but
         // only over spans visible under the caller's policies.
         if let (Some(p), Some(acc)) = (&parsed, &mut stats) {
-            self.visit(None, None, qctx, |pos, mut sp| {
-                if !live(pos, &sp) {
-                    return Ok(());
+            if !self.lww && policies.is_empty() && column.is_none() {
+                let mut jpaths: Vec<(String, String)> = Vec::new();
+                for seg in &self.segments {
+                    qctx.check()?;
+                    seg.verify_legacy_crc_before_prune()?;
+                    let has_linked_for_seg = !linked_map.is_empty()
+                        && linked_map
+                            .keys()
+                            .any(|(tid, _)| seg.zonemap.may_match_trace(tid));
+                    if !has_linked_for_seg
+                        && let Some(seg_tokens) = seg.live_bm25_tokens()
+                        && let Some(cands) = fst_candidate_rows_for_parsed_bm25(seg, p)?
+                    {
+                        qctx.exec_stats.note_bm25_index_probe();
+                        let seg_live_rows = seg.live_row_count();
+                        let docs_before = acc.doc_count;
+                        let tokens_before = acc.total_tokens;
+                        if !cands.is_empty() {
+                            for mut sp in seg.read_spans_at_rows_budgeted(&cands, qctx)? {
+                                qctx.check()?;
+                                qctx.exec_stats.note_hybrid_rows_read(1);
+                                let bytes =
+                                    crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?;
+                                qctx.reserve_memory(bytes)?;
+                                let retained = accumulate_span_bm25_stats(
+                                    p,
+                                    acc,
+                                    &sp,
+                                    None,
+                                    &mut jpaths,
+                                );
+                                if retained > 0 {
+                                    qctx.reserve_memory(retained)?;
+                                }
+                                qctx.release_memory(bytes);
+                            }
+                        }
+                        let cand_docs = acc.doc_count.saturating_sub(docs_before);
+                        let cand_tokens = acc.total_tokens.saturating_sub(tokens_before);
+                        acc.doc_count = acc
+                            .doc_count
+                            .saturating_add(seg_live_rows.saturating_sub(cand_docs));
+                        acc.total_tokens = acc
+                            .total_tokens
+                            .saturating_add(seg_tokens.saturating_sub(cand_tokens));
+                        continue;
+                    }
+                    let seg_del_before = seg.deleted_row_count();
+                    let tokens_before_full = acc.total_tokens;
+                    seg.for_each_row_group(None, None, |batch| {
+                        qctx.check()?;
+                        qctx.exec_stats.note_hybrid_rows_read(batch.len() as u64);
+                        for mut sp in batch {
+                            let bytes =
+                                crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?;
+                            qctx.reserve_memory(bytes)?;
+                            let retained = accumulate_span_bm25_stats(
+                                p,
+                                acc,
+                                &sp,
+                                linked_map.get(&(sp.trace_id, sp.span_id)),
+                                &mut jpaths,
+                            );
+                            if retained > 0 {
+                                qctx.reserve_memory(retained)?;
+                            }
+                            qctx.release_memory(bytes);
+                        }
+                        Ok(true)
+                    })?;
+                    if !has_linked_for_seg {
+                        let seg_tokens = acc.total_tokens.saturating_sub(tokens_before_full);
+                        seg.cache_live_bm25_tokens(seg_del_before, seg_tokens);
+                    }
                 }
-                let bytes = crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?;
-                qctx.reserve_memory(bytes)?;
-                let visible = if policies.is_empty() {
-                    true
-                } else {
-                    let row = filtered_row(&mut sp);
-                    let row_bytes = estimate_rowmap_bytes(&row);
-                    qctx.reserve_memory(row_bytes)?;
-                    let ok = row_satisfies_rls(&row, policies);
-                    qctx.release_memory(row_bytes);
-                    ok
-                };
-                if visible {
-                    let retained = if let Some(col) = &column {
-                        let text = span_bm25_column_text(&sp, col, extensions);
-                        p.accumulate_document_stats(acc, &[text.as_ref()], &[])
-                    } else {
-                        accumulate_span_bm25_stats(
-                            p,
-                            acc,
-                            &sp,
-                            linked_map.get(&(sp.trace_id, sp.span_id)),
-                            &mut Vec::new(),
-                        )
-                    };
+                qctx.exec_stats.note_hybrid_rows_read(self.mem.len() as u64);
+                for sp_arc in &self.mem {
+                    qctx.check()?;
+                    let mut sp = (**sp_arc).clone();
+                    let bytes = crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?;
+                    qctx.reserve_memory(bytes)?;
+                    let retained = accumulate_span_bm25_stats(
+                        p,
+                        acc,
+                        &sp,
+                        linked_map.get(&(sp.trace_id, sp.span_id)),
+                        &mut jpaths,
+                    );
                     if retained > 0 {
                         qctx.reserve_memory(retained)?;
                     }
+                    qctx.release_memory(bytes);
                 }
-                qctx.release_memory(bytes);
-                Ok(())
-            })?;
+            } else {
+                self.visit(None, None, qctx, |pos, mut sp| {
+                    if !live(pos, &sp) {
+                        return Ok(());
+                    }
+                    let bytes = crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?;
+                    qctx.reserve_memory(bytes)?;
+                    let visible = if policies.is_empty() {
+                        true
+                    } else {
+                        let row = filtered_row(&mut sp);
+                        let row_bytes = estimate_rowmap_bytes(&row);
+                        qctx.reserve_memory(row_bytes)?;
+                        let ok = row_satisfies_rls(&row, policies);
+                        qctx.release_memory(row_bytes);
+                        ok
+                    };
+                    if visible {
+                        let retained = if let Some(col) = &column {
+                            let text = span_bm25_column_text(&sp, col, extensions);
+                            p.accumulate_document_stats(acc, &[text.as_ref()], &[])
+                        } else {
+                            accumulate_span_bm25_stats(
+                                p,
+                                acc,
+                                &sp,
+                                linked_map.get(&(sp.trace_id, sp.span_id)),
+                                &mut Vec::new(),
+                            )
+                        };
+                        if retained > 0 {
+                            qctx.reserve_memory(retained)?;
+                        }
+                    }
+                    qctx.release_memory(bytes);
+                    Ok(())
+                })?;
+            }
         }
         let need_row = !policies.is_empty() || stmt.where_clause.is_some();
         let visible_matched_width = std::cell::Cell::new(0usize);

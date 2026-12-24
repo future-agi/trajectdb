@@ -780,7 +780,8 @@ fn test_tra229_pgwire_cancel_during_engine_scan_returns_57014() {
         db.ingest_spans(spans).expect("ingest spans");
         db.flush().expect("flush");
     }
-    // Reopened over a saved full-text index, so `WHERE MATCHES` runs the exact engine scan.
+    // Remove the completeness stamp so reopening over the saved full-text index runs the exact engine scan.
+    let _ = std::fs::remove_file(dir.join("indexes").join("fulltext_complete.version"));
     let db = open();
     let pg = spawn_pgwire_server(db.clone(), "127.0.0.1:0").expect("spawn pgwire");
     let gov = global_query_governor();

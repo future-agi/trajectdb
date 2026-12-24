@@ -17,6 +17,7 @@ use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
 struct Count;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[global_allocator]
 static ALLOC: Count = Count;
 unsafe impl GlobalAlloc for Count {
@@ -50,6 +51,7 @@ fn base_cfg(root: &std::path::Path) -> DbConfig {
 
 #[test]
 fn matches_exact_fallback_stays_within_4mib_budget_at_200k_matching_spans() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!(
         "tra337_budget_alloc_{}",
         SpanId::new_random().to_hex()
@@ -132,6 +134,7 @@ fn matches_exact_fallback_stays_within_4mib_budget_at_200k_matching_spans() {
 
 #[test]
 fn matches_complete_index_dedups_and_bounds_repeated_and_many_operands() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::time::Instant;
     use trajectdb::codec::json::JsonValue;
 
@@ -279,6 +282,7 @@ fn matches_complete_index_dedups_and_bounds_repeated_and_many_operands() {
 
 #[test]
 fn exact_bm25_prefix_scan_enforces_query_memory_budget() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!(
         "bm25_prefix_budget_{}",
         SpanId::new_random().to_hex()

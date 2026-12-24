@@ -84,7 +84,8 @@ fn test_tra337_matches_lockfree_ingest_pruning_memory_budget_and_exactness() {
         }
     }
 
-    // Reopen: saved fulltext.tidx has doc_count > 0 so fulltext_complete = false.
+    // Remove the completeness stamp so reopen marks fulltext_complete = false and exercises the exact scan.
+    let _ = std::fs::remove_file(tmp.0.join("indexes").join("fulltext_complete.version"));
     let mut cfg = DbConfig::new(&tmp.0);
     cfg.auto_sketch_embeddings = false;
     let db = Arc::new(TrajectDb::open(cfg).unwrap());
@@ -497,7 +498,8 @@ fn test_tra337_matches_deadline_is_caught_by_the_exact_scan_itself() {
         }
     }
 
-    // Reopen: the saved `fulltext.tidx` has documents, so MATCHES takes the exact fallback.
+    // Remove the completeness stamp so reopen marks fulltext_complete = false and exercises the exact fallback.
+    let _ = std::fs::remove_file(tmp.0.join("indexes").join("fulltext_complete.version"));
     let mut cfg = DbConfig::new(&tmp.0);
     cfg.auto_sketch_embeddings = false;
     cfg.enable_query_cache = false;

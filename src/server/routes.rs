@@ -26912,12 +26912,13 @@ fn handle_robotics_ingest_mcap(
         }
     }
 
-    match db.ingest_mcap_bytes_with_trace_id(
+    match db.ingest_mcap_bytes_with_trace_id_for_principal(
         &mcap_bytes,
         &eff_tenant,
         master_channel.as_deref(),
         max_skew_ns,
         requested_trace_id,
+        Some(principal),
     ) {
         Ok(rep) => HttpResponse::json(201, rep.to_canonical_string()),
         Err(e @ crate::error::DbError::NotFound(_)) => {
@@ -29952,7 +29953,7 @@ fn parse_stream_source_def_json(
                 })?;
             let topic = json_req_str(kind_obj, &["topic"], "topic")?.trim().to_string();
             let partitions = match kind_obj.get("partitions") {
-                None | Some(JsonValue::Null) => vec![0i32],
+                None | Some(JsonValue::Null) => Vec::new(),
                 Some(JsonValue::Array(arr)) => {
                     if arr.len() > 1024 {
                         return Err(crate::error::DbError::PayloadTooLarge(

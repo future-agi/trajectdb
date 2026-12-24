@@ -637,7 +637,7 @@ impl FullTextIndex {
     /// - Exact JSON path predicates `path=value` (e.g. `error.code=429`)
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         let live_docs = self.doc_count();
-        if live_docs == 0 || query.trim().is_empty() {
+        if live_docs == 0 || limit == 0 || query.trim().is_empty() {
             return Vec::new();
         }
         let n = live_docs as f64;
@@ -784,13 +784,17 @@ impl FullTextIndex {
             })
             .collect();
 
-        hits.sort_by(|a, b| {
+        let cmp = |a: &SearchHit, b: &SearchHit| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-        hits.truncate(limit);
+        };
+        if hits.len() > limit {
+            hits.select_nth_unstable_by(limit, cmp);
+            hits.truncate(limit);
+        }
+        hits.sort_unstable_by(cmp);
         hits
     }
 
@@ -806,27 +810,48 @@ impl FullTextIndex {
         top_k: usize,
         allowed_ids: Option<&HashSet<(TraceId, SpanId)>>,
     ) -> Vec<(TraceId, SpanId, f64)> {
+        self.search_with_prefilter_budgeted(query, top_k, allowed_ids, None)
+            .unwrap_or_default()
+    }
+
+    /// Budgeted variant of [`Self::search_with_prefilter`] enforcing periodic deadline checks and
+    /// incremental query memory accounting across score maps, exclusion sets, and ranked buffers.
+    pub(crate) fn search_with_prefilter_budgeted(
+        &self,
+        query: &str,
+        top_k: usize,
+        allowed_ids: Option<&HashSet<(TraceId, SpanId)>>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Vec<(TraceId, SpanId, f64)>> {
         let live_docs = self.doc_count();
         if live_docs == 0 || top_k == 0 || query.trim().is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
+        let mut prefilter_budget = QctxMemGuard::new(qctx);
         let prefilter_doc_ids: Option<HashSet<u32>> = if let Some(allowed) = allowed_ids {
             if allowed.is_empty() {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             if allowed.len() <= 4_096 || allowed.len() <= self.docs.len() / 8 {
                 let mut ids = HashSet::with_capacity(allowed.len().min(self.docs.len()));
+                prefilter_budget.sync(ids.capacity().saturating_mul(8))?;
                 for key in allowed {
                     if let Some(doc_ids) = self.id_to_docs.get(key) {
                         for &doc_id in doc_ids {
-                            if !self.deleted_docs.contains(&doc_id) {
-                                ids.insert(doc_id);
+                            if !self.deleted_docs.contains(&doc_id) && ids.insert(doc_id)
+                                && (ids.len() & 255) == 0
+                            {
+                                prefilter_budget.sync(ids.capacity().saturating_mul(8))?;
                             }
                         }
                     }
                 }
+                prefilter_budget.sync(ids.capacity().saturating_mul(8))?;
                 if ids.is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 Some(ids)
             } else {
@@ -856,14 +881,20 @@ impl FullTextIndex {
         let b = 0.75;
 
         let parsed = ParsedBm25Query::parse(query);
-        let mut scores: HashMap<u32, f64> = HashMap::new();
-        let excluded: HashSet<u32> = self.collect_excluded_from_parsed(&parsed);
-        let mut required: Option<HashSet<u32>> = None;
         if parsed.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        let mut scores: HashMap<u32, f64> = HashMap::new();
+        let mut scores_budget = QctxMemGuard::new(qctx);
+        let (excluded, excluded_bytes) = self.collect_excluded_from_parsed_budgeted(&parsed, qctx)?;
+        let _excluded_guard = QctxMemGuard::from_reserved(qctx, excluded_bytes);
+        let mut required: Option<HashSet<u32>> = None;
+        let mut required_budget = QctxMemGuard::new(qctx);
 
         for (p, v, mult) in &parsed.exact_jps {
+            if let Some(ctx) = qctx {
+                ctx.check()?;
+            }
             let exact = format!("jp:{p}={v}");
             let mut matched = Vec::new();
             if let Some(list) = self.postings.get(&exact) {
@@ -875,7 +906,12 @@ impl FullTextIndex {
                         .ln()
                         .max(0.0);
                     let w = 1.5 * (*mult as f64);
-                    for &(doc_id, tf) in list {
+                    for (i, &(doc_id, tf)) in list.iter().enumerate() {
+                        if (i & 1023) == 0
+                            && let Some(ctx) = qctx
+                        {
+                            ctx.check()?;
+                        }
                         if !doc_is_allowed(doc_id) {
                             continue;
                         }
@@ -884,18 +920,28 @@ impl FullTextIndex {
                         let s = idf * (tf_f * (k1 + 1.0))
                             / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
                         *scores.entry(doc_id).or_insert(0.0) += s * w;
+                        if (scores.len() & 255) == 0 {
+                            scores_budget.sync(scores.capacity().saturating_mul(24))?;
+                        }
                         matched.push(doc_id);
                     }
+                    scores_budget.sync(scores.capacity().saturating_mul(24))?;
                 }
             }
             intersect_required_ids(&mut required, matched);
+            if let Some(ref req) = required {
+                required_budget.sync(req.capacity().saturating_mul(8))?;
+            }
             if required.as_ref().is_some_and(HashSet::is_empty) {
-                return Vec::new();
+                return Ok(Vec::new());
             }
         }
 
         for (req_idxs, pfx) in &parsed.compound_prefixes {
             for &idx in req_idxs {
+                if let Some(ctx) = qctx {
+                    ctx.check()?;
+                }
                 let lead = &parsed.unique_pos_terms[idx].0;
                 let docs = self
                     .postings
@@ -904,34 +950,54 @@ impl FullTextIndex {
                     .flat_map(|list| list.iter().map(|&(id, _)| id))
                     .filter(|&id| doc_is_allowed(id));
                 intersect_required_ids(&mut required, docs);
+                if let Some(ref req) = required {
+                    required_budget.sync(req.capacity().saturating_mul(8))?;
+                }
                 if required.as_ref().is_some_and(HashSet::is_empty) {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
             }
             let mut next = HashSet::new();
+            let mut next_budget = QctxMemGuard::new(qctx);
             for (term, list) in self.postings.range(pfx.clone()..) {
                 if !term.starts_with(pfx.as_str()) {
                     break;
                 }
-                for &(doc_id, _) in list {
+                for (i, &(doc_id, _)) in list.iter().enumerate() {
+                    if (i & 1023) == 0
+                        && let Some(ctx) = qctx
+                    {
+                        ctx.check()?;
+                    }
                     if doc_is_allowed(doc_id)
                         && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                        && next.insert(doc_id)
+                        && (next.len() & 255) == 0
                     {
-                        next.insert(doc_id);
+                        next_budget.sync(next.capacity().saturating_mul(8))?;
                     }
                 }
             }
+            next_budget.sync(next.capacity().saturating_mul(8))?;
             if next.is_empty() {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             required = Some(next);
+            required_budget.replace_with(next_budget);
         }
 
         for (pfx, mult) in dedup_prefixes_with_weights(&parsed.prefixes) {
             let w = mult as f64;
+            let mut scanned_terms = 0usize;
             for (term, list) in self.postings.range(pfx.to_string()..) {
                 if !term.starts_with(pfx) {
                     break;
+                }
+                scanned_terms += 1;
+                if (scanned_terms & 255) == 0
+                    && let Some(ctx) = qctx
+                {
+                    ctx.check()?;
                 }
                 let live_df = self.live_df(list);
                 if live_df == 0 {
@@ -942,7 +1008,12 @@ impl FullTextIndex {
                     .max(1e-12)
                     .ln()
                     .max(0.0);
-                for &(doc_id, tf) in list {
+                for (i, &(doc_id, tf)) in list.iter().enumerate() {
+                    if (i & 1023) == 0
+                        && let Some(ctx) = qctx
+                    {
+                        ctx.check()?;
+                    }
                     if !doc_is_allowed(doc_id) {
                         continue;
                     }
@@ -950,12 +1021,20 @@ impl FullTextIndex {
                     let tf_f = tf as f64;
                     let s = idf * (tf_f * (k1 + 1.0))
                         / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                    let prev_len = scores.len();
                     *scores.entry(doc_id).or_insert(0.0) += s * w;
+                    if scores.len() > prev_len && (scores.len() & 255) == 0 {
+                        scores_budget.sync(scores.capacity().saturating_mul(24))?;
+                    }
                 }
             }
+            scores_budget.sync(scores.capacity().saturating_mul(24))?;
         }
 
         for (tok, mult) in &parsed.unique_pos_terms {
+            if let Some(ctx) = qctx {
+                ctx.check()?;
+            }
             if let Some(list) = self.postings.get(tok) {
                 let live_df = self.live_df(list);
                 if live_df == 0 {
@@ -967,7 +1046,12 @@ impl FullTextIndex {
                     .ln()
                     .max(0.0);
                 let w = *mult as f64;
-                for &(doc_id, tf) in list {
+                for (i, &(doc_id, tf)) in list.iter().enumerate() {
+                    if (i & 1023) == 0
+                        && let Some(ctx) = qctx
+                    {
+                        ctx.check()?;
+                    }
                     if !doc_is_allowed(doc_id) {
                         continue;
                     }
@@ -975,8 +1059,13 @@ impl FullTextIndex {
                     let tf_f = tf as f64;
                     let s = idf * (tf_f * (k1 + 1.0))
                         / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                    let prev_len = scores.len();
                     *scores.entry(doc_id).or_insert(0.0) += s * w;
+                    if scores.len() > prev_len && (scores.len() & 255) == 0 {
+                        scores_budget.sync(scores.capacity().saturating_mul(24))?;
+                    }
                 }
+                scores_budget.sync(scores.capacity().saturating_mul(24))?;
             }
         }
 
@@ -988,8 +1077,9 @@ impl FullTextIndex {
                     && required.as_ref().is_none_or(|req| req.contains(doc_id))
             })
             .collect();
+        scores_budget.sync(ranked.capacity().saturating_mul(16))?;
 
-        ranked.sort_by(|a, b| {
+        let cmp = |a: &(u32, f64), b: &(u32, f64)| {
             b.1.total_cmp(&a.1)
                 .then_with(|| {
                     self.docs[a.0 as usize]
@@ -1003,15 +1093,19 @@ impl FullTextIndex {
                         .0
                         .cmp(&self.docs[b.0 as usize].span_id.0)
                 })
-        });
-        ranked.truncate(top_k);
-        ranked
+        };
+        if ranked.len() > top_k {
+            ranked.select_nth_unstable_by(top_k, cmp);
+            ranked.truncate(top_k);
+        }
+        ranked.sort_unstable_by(cmp);
+        Ok(ranked
             .into_iter()
             .map(|(doc_id, score)| {
                 let d = &self.docs[doc_id as usize];
                 (d.trace_id, d.span_id, score)
             })
-            .collect()
+            .collect())
     }
 
     /// Return all live `(TraceId, SpanId)` documents that hold an exact JSON-path posting
@@ -1286,12 +1380,29 @@ impl FullTextIndex {
         top_k: usize,
         allowed_scoped_ids: &HashSet<(String, TraceId, SpanId)>,
     ) -> Vec<(TraceId, SpanId, f64)> {
-        if top_k == 0 || allowed_scoped_ids.is_empty() || query.trim().is_empty() {
+        self.search_with_scoped_corpus_filtered(query, top_k, allowed_scoped_ids, None)
+    }
+
+    /// Execute Okapi BM25 with corpus statistics (`N`, `avgdl`, `df`) computed strictly over
+    /// `corpus_scoped_ids` (for example, all RLS-visible documents of a tenant before `WHERE`),
+    /// while optionally filtering the returned ranked documents to `filter_ids` (RLS ∩ WHERE).
+    pub fn search_with_scoped_corpus_filtered(
+        &self,
+        query: &str,
+        top_k: usize,
+        corpus_scoped_ids: &HashSet<(String, TraceId, SpanId)>,
+        filter_ids: Option<&HashSet<(TraceId, SpanId)>>,
+    ) -> Vec<(TraceId, SpanId, f64)> {
+        if top_k == 0
+            || corpus_scoped_ids.is_empty()
+            || filter_ids.is_some_and(HashSet::is_empty)
+            || query.trim().is_empty()
+        {
             return Vec::new();
         }
-        let mut scoped_doc_ids: HashSet<u32> = HashSet::with_capacity(allowed_scoped_ids.len());
+        let mut scoped_doc_ids: HashSet<u32> = HashSet::with_capacity(corpus_scoped_ids.len());
         let mut scoped_total_tokens: u64 = 0;
-        for key in allowed_scoped_ids {
+        for key in corpus_scoped_ids {
             if let Some(&doc_id) = self.doc_lookup.get(key)
                 && !self.deleted_docs.contains(&doc_id)
                 && scoped_doc_ids.insert(doc_id)
@@ -1446,18 +1557,31 @@ impl FullTextIndex {
         let mut ranked: Vec<(u32, f64)> = scores
             .into_iter()
             .filter(|(doc_id, score)| {
-                score.is_finite()
-                    && !excluded.contains(doc_id)
-                    && required.as_ref().is_none_or(|req| req.contains(doc_id))
+                if !score.is_finite()
+                    || excluded.contains(doc_id)
+                    || !required.as_ref().is_none_or(|req| req.contains(doc_id))
+                {
+                    return false;
+                }
+                if let Some(allowed) = filter_ids {
+                    let d = &self.docs[*doc_id as usize];
+                    allowed.contains(&(d.trace_id, d.span_id))
+                } else {
+                    true
+                }
             })
             .collect();
 
-        ranked.sort_by(|a, b| {
+        let cmp = |a: &(u32, f64), b: &(u32, f64)| {
             b.1.total_cmp(&a.1)
                 .then_with(|| self.docs[a.0 as usize].trace_id.0.cmp(&self.docs[b.0 as usize].trace_id.0))
                 .then_with(|| self.docs[a.0 as usize].span_id.0.cmp(&self.docs[b.0 as usize].span_id.0))
-        });
-        ranked.truncate(top_k);
+        };
+        if ranked.len() > top_k {
+            ranked.select_nth_unstable_by(top_k, cmp);
+            ranked.truncate(top_k);
+        }
+        ranked.sort_unstable_by(cmp);
         ranked
             .into_iter()
             .map(|(doc_id, score)| {
@@ -1819,6 +1943,49 @@ pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for_each_token(text, |tok| tokens.push(tok.to_string()));
     tokens
+}
+
+/// Exact BM25 document token length (`dl = total_tokens.max(1)`) for a single hydrated span's
+/// default searchable fields and visible attributes, matching `ParsedBm25Query::accumulate_document`.
+pub fn count_span_bm25_tokens(sp: &crate::model::span::Span) -> u64 {
+    let mut total_len: u32 = 0;
+    for s in [
+        sp.name.as_str(),
+        sp.tool_name.as_str(),
+        sp.model.as_str(),
+        sp.agent_name.as_str(),
+        sp.user_id.as_str(),
+        sp.status_message.as_str(),
+        sp.output_text.as_str(),
+        sp.tool_args.as_str(),
+        sp.tool_result.as_str(),
+    ] {
+        if !s.is_empty() {
+            for_each_token(s, |_| {
+                total_len = total_len.saturating_add(1);
+            });
+        }
+    }
+    for msg in &sp.input_messages {
+        if !msg.content.is_empty() {
+            for_each_token(msg.content.as_str(), |_| {
+                total_len = total_len.saturating_add(1);
+            });
+        }
+    }
+    let mut jpaths: Vec<(String, String)> = Vec::new();
+    for (k, v) in &sp.attributes {
+        if crate::model::span::is_hidden_span_attr(k) {
+            continue;
+        }
+        v.flatten_paths(k, &mut jpaths);
+    }
+    for (_, val) in &jpaths {
+        for_each_token(val, |_| {
+            total_len = total_len.saturating_add(1);
+        });
+    }
+    total_len.max(1) as u64
 }
 
 /// Split a prefix operand (the text before the trailing `*`) the way the indexer splits text,

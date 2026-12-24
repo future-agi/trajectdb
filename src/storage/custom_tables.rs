@@ -30685,6 +30685,33 @@ impl CustomTableStore {
         col_name: &str,
         query: &str,
     ) -> Result<Option<CtBm25CorpusStats>> {
+        self.compute_bm25_corpus_stats_with_rls(
+            table,
+            apply_final,
+            col_name,
+            query,
+            &[],
+            None,
+            None,
+        )
+    }
+
+    /// Compute exact corpus-wide (or per-tenant RLS-scoped) Okapi BM25 statistics over a custom
+    /// table's declared string column before `WHERE` predicates are applied.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_bm25_corpus_stats_with_rls(
+        &self,
+        table: &str,
+        apply_final: bool,
+        col_name: &str,
+        query: &str,
+        rls_preds: &[CtColPred],
+        rls_scope: Option<&CtRlsScope<'_>>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Option<CtBm25CorpusStats>> {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         let clauses = parse_bm25_clauses(query);
         let guard = self.tables.get(table)?;
         let state = &*guard;
@@ -30692,13 +30719,40 @@ impl CustomTableStore {
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
             && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
-        if need_lww {
-            return Ok(None);
-        }
+        let has_rls = !rls_preds.is_empty() || rls_scope.is_some();
 
         let Some(col_idx) = find_schema_col_index(&state.schema, col_name) else {
             return Ok(None);
         };
+        let col_def_name = state.schema.columns[col_idx].name.clone();
+        if need_lww || has_rls {
+            if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
+                return Ok(None);
+            }
+            drop(guard);
+            let single_col = [col_def_name.clone()];
+            let needed = if rls_scope.and_then(|s| s.row_filter).is_some() {
+                None
+            } else {
+                Some(single_col.as_slice())
+            };
+            let (rows, charged) = self.read_rows_filtered_with_final_inner_ctx(
+                table,
+                apply_final,
+                rls_preds,
+                needed,
+                None,
+                qctx,
+                rls_scope.is_some(),
+                rls_scope.and_then(|s| s.row_filter),
+            )?;
+            let stats = compute_bm25_corpus_stats_from_rows(&rows, &col_def_name, clauses);
+            drop(rows);
+            if let Some(ctx) = qctx {
+                ctx.release_memory(charged);
+            }
+            return Ok(Some(stats));
+        }
         let col_def = &state.schema.columns[col_idx];
         if let Some(&cleared_seq) = state.schema.col_cleared_before_seq.get(&col_def.col_id)
             && (state
@@ -30776,16 +30830,49 @@ impl CustomTableStore {
         limit: usize,
         desc: bool,
     ) -> Result<Option<(Vec<CtBm25TopKHit>, CtBm25CorpusStats)>> {
+        self.search_bm25_topk_columnar_with_rls(
+            table,
+            apply_final,
+            col_name,
+            query,
+            &[],
+            preds,
+            None,
+            needed_cols,
+            limit,
+            desc,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_bm25_topk_columnar_with_rls(
+        &self,
+        table: &str,
+        apply_final: bool,
+        col_name: &str,
+        query: &str,
+        rls_preds: &[CtColPred],
+        preds: &[CtColPred],
+        rls_scope: Option<&CtRlsScope<'_>>,
+        needed_cols: Option<&[String]>,
+        limit: usize,
+        desc: bool,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Option<(Vec<CtBm25TopKHit>, CtBm25CorpusStats)>> {
         self.run_with_heavy_scan_gate_for_preds_res(table, preds, false, || {
             self.search_bm25_topk_columnar_inner(
                 table,
                 apply_final,
                 col_name,
                 query,
+                rls_preds,
                 preds,
+                rls_scope,
                 needed_cols,
                 limit,
                 desc,
+                qctx,
             )
         })
     }
@@ -30797,11 +30884,17 @@ impl CustomTableStore {
         apply_final: bool,
         col_name: &str,
         query: &str,
+        rls_preds: &[CtColPred],
         preds: &[CtColPred],
+        rls_scope: Option<&CtRlsScope<'_>>,
         needed_cols: Option<&[String]>,
         limit: usize,
         desc: bool,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Option<(Vec<CtBm25TopKHit>, CtBm25CorpusStats)>> {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         let clauses = parse_bm25_clauses(query);
         let guard = self.tables.get(table)?;
         let state = &*guard;
@@ -30809,13 +30902,78 @@ impl CustomTableStore {
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
             && !(state.clean_deduped_for_current_level() && state.memtable.is_empty());
-        if need_lww {
-            return Ok(None);
-        }
+        let has_rls = !rls_preds.is_empty() || rls_scope.is_some();
 
         let Some(col_idx) = find_schema_col_index(&state.schema, col_name) else {
             return Ok(None);
         };
+        let col_def_name = state.schema.columns[col_idx].name.clone();
+        if need_lww || has_rls {
+            if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
+                return Ok(None);
+            }
+            drop(guard);
+            let single_col = [col_def_name.clone()];
+            let stats_needed = if rls_scope.and_then(|s| s.row_filter).is_some() {
+                None
+            } else {
+                Some(single_col.as_slice())
+            };
+            let (corpus_rows, corpus_charged) = self.read_rows_filtered_with_final_inner_ctx(
+                table,
+                apply_final,
+                rls_preds,
+                stats_needed,
+                None,
+                qctx,
+                rls_scope.is_some(),
+                rls_scope.and_then(|s| s.row_filter),
+            )?;
+            let stats = compute_bm25_corpus_stats_from_rows(&corpus_rows, &col_def_name, clauses);
+            drop(corpus_rows);
+            if let Some(ctx) = qctx {
+                ctx.release_memory(corpus_charged);
+            }
+            if limit == 0 {
+                return Ok(Some((Vec::new(), stats)));
+            }
+            let mut combined_preds = Vec::with_capacity(rls_preds.len() + preds.len());
+            combined_preds.extend_from_slice(rls_preds);
+            combined_preds.extend_from_slice(preds);
+            let ext_needed: Option<Vec<String>> =
+                if rls_scope.and_then(|s| s.row_filter).is_some() {
+                    None
+                } else {
+                    needed_cols.map(|nc| {
+                        let mut v = nc.to_vec();
+                        if !v.iter().any(|c| c.eq_ignore_ascii_case(&col_def_name)) {
+                            v.push(col_def_name.clone());
+                        }
+                        v
+                    })
+                };
+            let (matched_rows, matched_charged) = self.read_rows_filtered_with_final_inner_ctx(
+                table,
+                apply_final,
+                &combined_preds,
+                ext_needed.as_deref(),
+                None,
+                qctx,
+                rls_scope.is_some(),
+                rls_scope.and_then(|s| s.row_filter),
+            )?;
+            let hits = score_and_select_bm25_topk_rows(
+                matched_rows,
+                &col_def_name,
+                &stats,
+                limit,
+                desc,
+            );
+            if let Some(ctx) = qctx {
+                ctx.release_memory(matched_charged);
+            }
+            return Ok(Some((hits, stats)));
+        }
         let col_def = &state.schema.columns[col_idx];
         let proj_set = resolve_needed_col_set(&state.schema, needed_cols);
         let kr = self.key_ring_clone();
@@ -123385,6 +123543,178 @@ fn try_search_bm25_topk_ctidx(
         }
     }
     Ok(Some((hits, stats)))
+}
+
+/// Compute exact corpus-wide Okapi BM25 statistics (`N`, `avgdl`, `term_df`, and expanded
+/// `Term`/`Phrase`/`Prefix`/`Fuzzy` vocabulary) over materialized custom-table rows using the
+/// exact same tokenization and clause rules as `scan_custom_table_bm25_inner`.
+fn compute_bm25_corpus_stats_from_rows(
+    rows: &[CustomRow],
+    col_name: &str,
+    clauses: Vec<CtBm25Clause>,
+) -> CtBm25CorpusStats {
+    let total_docs = rows.len() as u64;
+    if total_docs == 0 || clauses.is_empty() {
+        return CtBm25CorpusStats {
+            total_docs,
+            total_tokens: 0,
+            avgdl: 0.0,
+            clauses,
+            term_df: HashMap::new(),
+            expanded_scoring_terms: Vec::new(),
+        };
+    }
+    let mut fixed_terms: Vec<String> = Vec::new();
+    let mut fixed_is_scoring: Vec<bool> = Vec::new();
+    let mut fixed_lookup: HashMap<String, usize> = HashMap::new();
+    let mut prefixes: Vec<Vec<u8>> = Vec::new();
+    let mut fuzzies: Vec<(Vec<u8>, usize)> = Vec::new();
+    for cl in &clauses {
+        match cl {
+            CtBm25Clause::Term(t) => {
+                if let Some(&id) = fixed_lookup.get(t) {
+                    fixed_is_scoring[id] = true;
+                } else {
+                    let id = fixed_terms.len();
+                    fixed_lookup.insert(t.clone(), id);
+                    fixed_terms.push(t.clone());
+                    fixed_is_scoring.push(true);
+                }
+            }
+            CtBm25Clause::Phrase(ptoks) => {
+                if ptoks.len() >= 2 {
+                    for pt in ptoks {
+                        if !fixed_lookup.contains_key(pt) {
+                            let id = fixed_terms.len();
+                            fixed_lookup.insert(pt.clone(), id);
+                            fixed_terms.push(pt.clone());
+                            fixed_is_scoring.push(false);
+                        }
+                    }
+                }
+            }
+            CtBm25Clause::Prefix(p) => prefixes.push(p.as_bytes().to_vec()),
+            CtBm25Clause::Fuzzy { term, max_edits } => {
+                fuzzies.push((term.as_bytes().to_vec(), *max_edits));
+            }
+        }
+    }
+    let has_dynamic = !prefixes.is_empty() || !fuzzies.is_empty();
+    let mut total_tokens = 0u64;
+    let mut fixed_df = vec![0u64; fixed_terms.len()];
+    let mut dyn_df: HashMap<String, u64> = HashMap::new();
+    let mut seen_fixed: Vec<bool> = vec![false; fixed_terms.len()];
+    let mut seen_dyn: HashSet<String> = HashSet::new();
+
+    for row in rows {
+        let Some(JsonValue::String(text)) = row.get(col_name) else {
+            continue;
+        };
+        let toks = ascii_alnum_tokenize_lower(text);
+        total_tokens += toks.len() as u64;
+        seen_fixed.fill(false);
+        if has_dynamic {
+            seen_dyn.clear();
+        }
+        for tok in toks {
+            let mut matched_scoring_fixed = false;
+            if let Some(&tid) = fixed_lookup.get(&tok) {
+                if !seen_fixed[tid] {
+                    seen_fixed[tid] = true;
+                    fixed_df[tid] += 1;
+                }
+                matched_scoring_fixed = fixed_is_scoring[tid];
+            }
+            if has_dynamic && !matched_scoring_fixed {
+                let tb = tok.as_bytes();
+                let mut dyn_hit = false;
+                for pfx in &prefixes {
+                    if tb.len() >= pfx.len() && &tb[..pfx.len()] == pfx.as_slice() {
+                        dyn_hit = true;
+                        break;
+                    }
+                }
+                if !dyn_hit {
+                    for (fterm, max_edits) in &fuzzies {
+                        if ascii_token_dl_within(tb, fterm, *max_edits) {
+                            dyn_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if dyn_hit && seen_dyn.insert(tok.clone()) {
+                    *dyn_df.entry(tok).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let avgdl = (total_tokens as f64) / (total_docs as f64);
+    let mut term_df: HashMap<String, u64> = HashMap::with_capacity(fixed_terms.len() + dyn_df.len());
+    let mut expanded_scoring_terms: Vec<String> = Vec::new();
+    for (tid, tstr) in fixed_terms.into_iter().enumerate() {
+        let df = fixed_df[tid];
+        if df > 0 {
+            term_df.insert(tstr.clone(), df);
+        }
+        if fixed_is_scoring[tid] {
+            expanded_scoring_terms.push(tstr);
+        }
+    }
+    let mut dyn_pairs: Vec<(String, u64)> = dyn_df.into_iter().collect();
+    dyn_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (tstr, df) in dyn_pairs {
+        term_df.entry(tstr.clone()).or_insert(df);
+        expanded_scoring_terms.push(tstr);
+    }
+    CtBm25CorpusStats {
+        total_docs,
+        total_tokens,
+        avgdl,
+        clauses,
+        term_df,
+        expanded_scoring_terms,
+    }
+}
+
+fn score_and_select_bm25_topk_rows(
+    rows: Vec<CustomRow>,
+    col_name: &str,
+    stats: &CtBm25CorpusStats,
+    limit: usize,
+    desc: bool,
+) -> Vec<CtBm25TopKHit> {
+    if limit == 0 || rows.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(f64, usize, CustomRow)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let s = row
+                .get(col_name)
+                .and_then(|v| v.as_str())
+                .map_or(0.0, |text| stats.score_text(text));
+            (s, idx, row)
+        })
+        .collect();
+    let cmp = |a: &(f64, usize, CustomRow), b: &(f64, usize, CustomRow)| {
+        let ord = if desc {
+            b.0.total_cmp(&a.0)
+        } else {
+            a.0.total_cmp(&b.0)
+        };
+        ord.then_with(|| a.1.cmp(&b.1))
+    };
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_unstable_by(cmp);
+    scored
+        .into_iter()
+        .map(|(score, _, row)| CtBm25TopKHit { row, score })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]

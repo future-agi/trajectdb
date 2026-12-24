@@ -1614,6 +1614,31 @@ const SKETCH_INPUT_VERSION: u32 = 2;
 /// bound to a fingerprint of that file. Releases that predate it ignore the file.
 const SKETCH_INPUT_STAMP_FILE: &str = "sketch_input.version";
 
+/// File beside `fulltext.tidx` that records that the persisted in-memory full-text index covered
+/// every span completely (no truncation, no doc cap, no multi-message skips), bound to the exact
+/// fingerprint of `fulltext.tidx` so clean restarts keep full-text index coverage without rebuild.
+const FULLTEXT_COMPLETE_STAMP_FILE: &str = "fulltext_complete.version";
+const FULLTEXT_COMPLETE_STAMP_VERSION: u32 = 1;
+
+fn fulltext_complete_stamp(tidx: &Path) -> Result<String> {
+    let fingerprint = IvfVectorIndex::file_fingerprint(tidx)?;
+    Ok(format!(
+        "{FULLTEXT_COMPLETE_STAMP_VERSION} {}\n",
+        Hash256(fingerprint).to_hex()
+    ))
+}
+
+fn fulltext_complete_stamp_matches(tidx: &Path, stamp: &Path) -> bool {
+    let Ok(found) = fs::read_to_string(stamp) else {
+        return false;
+    };
+    fulltext_complete_stamp(tidx).is_ok_and(|want| found == want)
+}
+
+fn write_fulltext_complete_stamp(tidx: &Path, stamp: &Path) -> Result<()> {
+    write_watermark_atomic(stamp, &fulltext_complete_stamp(tidx)?)
+}
+
 /// Stamp contents for the vector index file at `thnsw`: the current sketch input version and
 /// the file's fingerprint.
 fn sketch_input_stamp(thnsw: &Path) -> Result<String> {
@@ -4433,6 +4458,8 @@ pub struct TrajectDb {
     stateless_rollup_unpublished: Arc<AtomicU64>,
         /// Persisted Kafka / NATS JetStream ingestion source catalog (`<storage_root>/streaming/stream_sources.tsof`).
     stream_sources: Arc<RwLock<StreamSourceCatalog>>,
+    /// Reusable Kafka broker connection pool and topic metadata/coordinator cache.
+    kafka_session_pool: Arc<crate::streaming::kafka_nats::KafkaSessionPool>,
     /// Operator-configured opt-in allowing background Kafka/NATS stream consumers to dial
     /// loopback/RFC1918 brokers (`--allow-private-stream-brokers`); cloud metadata stays blocked.
     allow_private_stream_brokers: Arc<AtomicBool>,
@@ -6101,10 +6128,15 @@ impl TrajectDb {
                         need_full_rebuild = true;
                         FullTextIndex::new()
                     } else {
-                        // Persisted `.tidx` does not record whether historical spans exceeded
-                        // `MAX_SECONDARY_FIELD_BYTES` or carried multiple `input_messages`; require
-                        // exact fallback unless empty or freshly rebuilt losslessly (`TRA-11`).
-                        if ft.doc_count() > 0 {
+                        // Persisted `.tidx` preserves completeness across clean restarts when the
+                        // sibling `fulltext_complete.version` stamp matches its exact fingerprint;
+                        // legacy or truncated indexes stay incomplete so exact fallback runs.
+                        if ft.doc_count() > 0
+                            && !fulltext_complete_stamp_matches(
+                                &tidx_path,
+                                &idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE),
+                            )
+                        {
                             fulltext_complete = false;
                         }
                         ft
@@ -6379,6 +6411,33 @@ impl TrajectDb {
                         }
                     }
                 }
+            }
+        } else if read_only && !config.object_store_primary {
+            let seg_total_rows = columnar.total_rows();
+            let has_unindexed_wal = wal_entries.iter().any(|e| {
+                e.lsn > idx_watermark_lsn
+                    && matches!(
+                        e.record_type,
+                        WalRecordType::Span
+                            | WalRecordType::SpanDelete
+                            | WalRecordType::GdprPurgeUser
+                            | WalRecordType::GdprPurgeTrace
+                            | WalRecordType::RebalancePruneSpans
+                            | WalRecordType::MediaAsset
+                            | WalRecordType::ComputerAction
+                            | WalRecordType::VoiceTurn
+                            | WalRecordType::MediaTrack
+                            | WalRecordType::MediaChunk
+                    )
+            });
+            if need_full_rebuild
+                || columnar.flushed_lsn > idx_watermark_lsn
+                || (idx_watermark_lsn == 0
+                    && seg_total_rows > 0
+                    && fulltext.doc_count() < seg_total_rows)
+                || has_unindexed_wal
+            {
+                fulltext_complete = false;
             }
         }
 
@@ -7082,10 +7141,16 @@ impl TrajectDb {
                 WalRecordType::MediaAsset => {
                     let a = MediaAsset::decode_bin(&entry.payload)?;
                     eval_lsm.put_media_asset(&a)?;
+                    if entry.lsn > idx_watermark_lsn || (idx_watermark_lsn == 0 && !need_full_rebuild) {
+                        fulltext_complete = false;
+                    }
                 }
                 WalRecordType::ComputerAction => {
                     let c = ComputerAction::decode_bin(&entry.payload)?;
                     eval_lsm.put_computer_action(&c)?;
+                    if entry.lsn > idx_watermark_lsn || (idx_watermark_lsn == 0 && !need_full_rebuild) {
+                        fulltext_complete = false;
+                    }
                 }
                 WalRecordType::MaterializedView => {
                     let mv = MaterializedView::decode_bin(&entry.payload)?;
@@ -7635,6 +7700,9 @@ impl TrajectDb {
                 WalRecordType::VoiceTurn => {
                     let vt = VoiceTurn::decode_bin(&entry.payload)?;
                     eval_lsm.put_voice_turn(&vt)?;
+                    if entry.lsn > idx_watermark_lsn || (idx_watermark_lsn == 0 && !need_full_rebuild) {
+                        fulltext_complete = false;
+                    }
                     if !config.disable_inmem_secondary_indexes {
                         let sid = vt
                             .span_id
@@ -7677,10 +7745,18 @@ impl TrajectDb {
                 WalRecordType::MediaTrack => {
                     let mt = MediaTrack::decode_bin(&entry.payload)?;
                     eval_lsm.put_media_track(&mt)?;
+                    if entry.lsn > idx_watermark_lsn || (idx_watermark_lsn == 0 && !need_full_rebuild) {
+                        fulltext_complete = false;
+                    }
                 }
                 WalRecordType::MediaChunk => {
                     if let Some((tid, chunk)) = decode_media_chunk_wal(&entry.payload) {
                         eval_lsm.put_media_chunk(&tid, &chunk)?;
+                        if entry.lsn > idx_watermark_lsn
+                            || (idx_watermark_lsn == 0 && !need_full_rebuild)
+                        {
+                            fulltext_complete = false;
+                        }
                         if !config.disable_inmem_secondary_indexes
                             && let Ok(Some(track)) = eval_lsm.get_media_track_meta(&tid)
                             && index_media_chunk_into_secondary(
@@ -9322,6 +9398,7 @@ impl TrajectDb {
             stateless_rollup_checkpoints_skipped: Arc::new(AtomicU64::new(0)),
             stateless_rollup_unpublished: Arc::new(AtomicU64::new(0)),
             stream_sources,
+            kafka_session_pool: Arc::new(crate::streaming::kafka_nats::KafkaSessionPool::new()),
             allow_private_stream_brokers: Arc::new(AtomicBool::new(false)),
             stream_poll_lock: Arc::new(Mutex::new(())),
             stream_source_edits: Arc::new(Mutex::new(())),
@@ -17562,6 +17639,9 @@ impl TrajectDb {
                                                     let _ =
                                                         fs::remove_file(idx_dir.join("fulltext.tidx"));
                                                     let _ = fs::remove_file(
+                                                        idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE),
+                                                    );
+                                                    let _ = fs::remove_file(
                                                         idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
                                                     );
                                                     for &dim in idx.vector_partitions.keys() {
@@ -23707,6 +23787,12 @@ impl TrajectDb {
                                 &thnsw_path,
                                 &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
                             );
+                        }
+                        let ft_stamp = idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE);
+                        if idx.fulltext_complete && !idx.fulltext.has_non_primary_docs() {
+                            let _ = write_fulltext_complete_stamp(&tidx_path, &ft_stamp);
+                        } else {
+                            let _ = fs::remove_file(&ft_stamp);
                         }
                         let stamped = write_multimodal_synth_id_stamp(
                             &tidx_path,
@@ -36556,6 +36642,7 @@ impl TrajectDb {
                     || fname.ends_with(".tidx")
                     || fname.ends_with(".thnsw")
                     || fname == SKETCH_INPUT_STAMP_FILE
+                    || fname == FULLTEXT_COMPLETE_STAMP_FILE
                     || fname == MULTIMODAL_SYNTH_ID_STAMP_FILE;
                 data_files.push((key, p, is_mutable_active));
             }
@@ -42122,6 +42209,12 @@ fn flush_local_data(
                     &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
                 );
             }
+            let ft_stamp = idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE);
+            if idx.fulltext_complete && !idx.fulltext.has_non_primary_docs() {
+                let _ = write_fulltext_complete_stamp(&idx_dir.join("fulltext.tidx"), &ft_stamp);
+            } else {
+                let _ = fs::remove_file(&ft_stamp);
+            }
             if idx.multimodal_synth_ids_current {
                 let _ = write_multimodal_synth_id_stamp(
                     &idx_dir.join("fulltext.tidx"),
@@ -42141,6 +42234,7 @@ fn flush_local_data(
             if !include_secondary_indexes && idx.has_unpersisted_erasure {
                 let _ = fs::remove_file(idx_dir.join("vectors.thnsw"));
                 let _ = fs::remove_file(idx_dir.join("fulltext.tidx"));
+                let _ = fs::remove_file(idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE));
                 let _ = fs::remove_file(idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE));
                 for &dim in idx.vector_partitions.keys() {
                     let _ = fs::remove_file(idx_dir.join(vector_partition_filename(dim)));
@@ -52657,7 +52751,7 @@ fn is_reserved_mcap_attr_key(k: &str) -> bool {
         || crate::model::ids::is_internal_raw_id_attr(k)
 }
 
-fn sanitize_mcap_json_value(v: JsonValue) -> Option<JsonValue> {
+fn sanitize_mcap_json_value_legacy_l2(v: JsonValue) -> Option<JsonValue> {
     const MAX_MCAP_JSON_STRING_BYTES: usize = 4_096;
     const MAX_MCAP_JSON_ARRAY_LEN: usize = 64;
     match v {
@@ -52697,7 +52791,7 @@ fn sanitize_mcap_json_value(v: JsonValue) -> Option<JsonValue> {
     }
 }
 
-fn extract_mcap_json_metrics(payload: &[u8], attrs: &mut BTreeMap<String, JsonValue>) {
+fn extract_mcap_json_metrics_legacy_l2(payload: &[u8], attrs: &mut BTreeMap<String, JsonValue>) {
     const MAX_MCAP_JSON_KEYS: usize = 64;
     let Ok(s) = std::str::from_utf8(payload) else {
         return;
@@ -52715,12 +52809,151 @@ fn extract_mcap_json_metrics(payload: &[u8], attrs: &mut BTreeMap<String, JsonVa
             if k.len() > 128 || is_reserved_mcap_attr_key(&k) {
                 continue;
             }
-            if let Some(clean_v) = sanitize_mcap_json_value(v) {
+            if let Some(clean_v) = sanitize_mcap_json_value_legacy_l2(v) {
                 attrs.insert(k, clean_v);
                 extracted += 1;
             }
         }
     }
+}
+
+fn sanitize_mcap_json_value_depth(v: JsonValue, depth: usize) -> (Option<JsonValue>, bool) {
+    const MAX_MCAP_JSON_STRING_BYTES: usize = 65_536;
+    const MAX_MCAP_JSON_ARRAY_LEN: usize = 4_096;
+    const MAX_MCAP_JSON_OBJECT_KEYS: usize = 256;
+    const MAX_MCAP_JSON_DEPTH: usize = 16;
+    if depth > MAX_MCAP_JSON_DEPTH {
+        return (None, true);
+    }
+    match v {
+        JsonValue::Null => (Some(JsonValue::Null), false),
+        JsonValue::Float(f) if f.is_finite() => (Some(JsonValue::Float(f)), false),
+        JsonValue::Float(_) => (Some(JsonValue::Null), true),
+        JsonValue::Int(i) => (Some(JsonValue::Int(i)), false),
+        JsonValue::UInt(u) => (Some(JsonValue::UInt(u)), false),
+        JsonValue::Bool(b) => (Some(JsonValue::Bool(b)), false),
+        JsonValue::String(s) => {
+            if s.len() > MAX_MCAP_JSON_STRING_BYTES
+                || s.starts_with(ATTR_CDC_STR_PREFIX)
+                || s.starts_with(ATTR_CDC_JSON_PREFIX)
+            {
+                (None, true)
+            } else {
+                (Some(JsonValue::String(s)), false)
+            }
+        }
+        JsonValue::Array(arr) => {
+            let mut truncated = arr.len() > MAX_MCAP_JSON_ARRAY_LEN;
+            let mut clean = Vec::with_capacity(arr.len().min(MAX_MCAP_JSON_ARRAY_LEN));
+            for item in arr.into_iter().take(MAX_MCAP_JSON_ARRAY_LEN) {
+                let (cv, item_trunc) = sanitize_mcap_json_value_depth(item, depth + 1);
+                truncated |= item_trunc;
+                if let Some(val) = cv {
+                    clean.push(val);
+                }
+            }
+            (Some(JsonValue::Array(clean)), truncated)
+        }
+        JsonValue::Object(map) => {
+            let mut truncated = map.len() > MAX_MCAP_JSON_OBJECT_KEYS;
+            let mut clean = BTreeMap::new();
+            for (k, val) in map.into_iter().take(MAX_MCAP_JSON_OBJECT_KEYS) {
+                if k.len() > 256 {
+                    truncated = true;
+                    continue;
+                }
+                let (cv, val_trunc) = sanitize_mcap_json_value_depth(val, depth + 1);
+                truncated |= val_trunc;
+                if let Some(cval) = cv {
+                    clean.insert(k, cval);
+                }
+            }
+            (Some(JsonValue::Object(clean)), truncated)
+        }
+    }
+}
+
+/// Extract JSON object fields from a single MCAP topic message into both a topic-namespaced map
+/// (`topic_map`, preventing cross-topic collisions and shared key caps) and non-colliding
+/// top-level flat attributes (`flat_attrs`, preserving backward-compatible scenario keys).
+/// Returns `(is_json_object, any_truncated)` so callers can store binary/non-JSON or truncated
+/// payloads losslessly in the content-addressed blob store.
+fn extract_mcap_topic_json_metrics(
+    payload: &[u8],
+    flat_attrs: &mut BTreeMap<String, JsonValue>,
+    topic_map: &mut BTreeMap<String, JsonValue>,
+) -> (bool, bool) {
+    const MAX_MCAP_TOPIC_JSON_KEYS: usize = 256;
+    let Ok(s) = std::str::from_utf8(payload) else {
+        return (false, false);
+    };
+    let trimmed = s.trim();
+    if !trimmed.starts_with('{') {
+        return (false, false);
+    }
+    let Ok(JsonValue::Object(map)) = crate::codec::json::parse(trimmed) else {
+        return (false, false);
+    };
+    let mut truncated = map.len() > MAX_MCAP_TOPIC_JSON_KEYS;
+    let mut extracted = 0usize;
+    for (k, v) in map {
+        if extracted >= MAX_MCAP_TOPIC_JSON_KEYS {
+            truncated = true;
+            break;
+        }
+        if k.len() > 256 || is_reserved_mcap_attr_key(&k) {
+            continue;
+        }
+        let (clean_opt, val_trunc) = sanitize_mcap_json_value_depth(v, 0);
+        truncated |= val_trunc;
+        if let Some(clean_v) = clean_opt {
+            // Promote compact scalar metrics and known robotics kinematics vectors to top-level
+            // flat attributes while keeping oversized (>4 KiB) strings, arbitrary large arrays,
+            // and nested objects exclusively under `topics[topic]` to prevent attribute bloat and
+            // avoid duplicating large JSON trees across both maps.
+            let promote_to_flat = match &clean_v {
+                JsonValue::Null
+                | JsonValue::Bool(_)
+                | JsonValue::Int(_)
+                | JsonValue::UInt(_)
+                | JsonValue::Float(_) => true,
+                JsonValue::String(s) => s.len() <= 4_096,
+                JsonValue::Array(_) => matches!(
+                    k.as_str(),
+                    "ee_pose"
+                        | "ego_position_xyz"
+                        | "joint_positions"
+                        | "joint_velocities"
+                        | "joint_torques"
+                        | "action_chunk"
+                ),
+                JsonValue::Object(_) => false,
+            };
+            if promote_to_flat {
+                topic_map.insert(k.clone(), clean_v.clone());
+                flat_attrs.entry(k).or_insert(clean_v);
+            } else {
+                topic_map.insert(k, clean_v);
+            }
+            extracted += 1;
+        }
+    }
+    (true, truncated)
+}
+
+fn parse_f32_vec_from_json(v: &JsonValue) -> Option<Vec<f32>> {
+    let arr = v.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            JsonValue::Null => out.push(f32::NAN),
+            _ => {
+                let f = item.as_f64()? as f32;
+                out.push(f);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn hash_str_u64(s: &str) -> u64 {
@@ -56165,8 +56398,45 @@ impl TrajectDb {
         max_skew_ns: u64,
         trace_id: Option<TraceId>,
     ) -> Result<JsonValue> {
+        self.ingest_mcap_bytes_with_trace_id_for_principal(
+            mcap_bytes,
+            tenant_id,
+            master_channel,
+            max_skew_ns,
+            trace_id,
+            None,
+        )
+    }
+
+    pub(crate) fn ingest_mcap_bytes_with_trace_id_for_principal(
+        &self,
+        mcap_bytes: &[u8],
+        tenant_id: &str,
+        master_channel: Option<&str>,
+        max_skew_ns: u64,
+        trace_id: Option<TraceId>,
+        principal: Option<&AuthenticatedPrincipal>,
+    ) -> Result<JsonValue> {
+        if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
+            return self.ingest_mcap_bytes_with_trace_id_legacy_l2(
+                mcap_bytes,
+                tenant_id,
+                master_channel,
+                max_skew_ns,
+                trace_id,
+            );
+        }
         self.ensure_writable()?;
         const MAX_INGEST_MCAP_FRAMES: usize = 100_000;
+        const MAX_INGEST_MCAP_MESSAGES: usize = 100_000;
+        const MAX_INGEST_MCAP_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_INGEST_MCAP_INLINE_JSON_BYTES: usize = 32 * 1024 * 1024;
+        if mcap_bytes.len() > MAX_INGEST_MCAP_BYTES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MCAP recording size ({} bytes) exceeds MAX_INGEST_MCAP_BYTES ({MAX_INGEST_MCAP_BYTES})",
+                mcap_bytes.len()
+            )));
+        }
         let tenant = tenant_id.trim();
         if tenant.is_empty() || tenant.len() > 256 {
             return Err(DbError::InvalidArgument(
@@ -56176,13 +56446,49 @@ impl TrajectDb {
         // Fail-closed cross-region geo-residency enforcement BEFORE MCAP sensor/span persistence (`[RT5-P0-4]`)!
         self.enforce_geo_residency_for_tenants(&[tenant.to_string()])?;
         let episode = crate::ingest::mcap::read_mcap(mcap_bytes)?;
-        // O(M) single pass to collect active channel IDs and per-channel frame counts (RT3-12).
+        if episode.messages.len() > MAX_INGEST_MCAP_MESSAGES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MCAP recording message count ({}) exceeds MAX_INGEST_MCAP_MESSAGES ({MAX_INGEST_MCAP_MESSAGES})",
+                episode.messages.len()
+            )));
+        }
+        let decoded_payload_bytes: usize = episode
+            .messages
+            .iter()
+            .try_fold(0usize, |acc, m| acc.checked_add(m.data.len()))
+            .unwrap_or(usize::MAX);
+        if decoded_payload_bytes > MAX_INGEST_MCAP_BYTES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MCAP decoded message payload size ({decoded_payload_bytes} bytes) exceeds MAX_INGEST_MCAP_BYTES ({MAX_INGEST_MCAP_BYTES})"
+            )));
+        }
+
+        // O(M) single pass to collect active channel IDs, per-channel counts, and per-topic input stats.
+        #[derive(Default)]
+        struct TopicReceiptAcc {
+            messages_in: usize,
+            messages_kept: usize,
+            bytes_in: u64,
+            bytes_kept: u64,
+            blobs_stored: usize,
+            unmatched_messages: usize,
+            clock_min_ns: Option<u64>,
+            clock_max_ns: Option<u64>,
+        }
         let mut active_channels: HashSet<u16> = HashSet::with_capacity(episode.channels.len());
         let mut channel_msg_counts: HashMap<u16, usize> =
             HashMap::with_capacity(episode.channels.len());
+        let mut topic_receipts: BTreeMap<String, TopicReceiptAcc> = BTreeMap::new();
         for m in &episode.messages {
             active_channels.insert(m.channel_id);
             *channel_msg_counts.entry(m.channel_id).or_insert(0) += 1;
+            if let Some(ch) = episode.channels.get(&m.channel_id) {
+                let rec = topic_receipts.entry(ch.topic.clone()).or_default();
+                rec.messages_in += 1;
+                rec.bytes_in = rec.bytes_in.saturating_add(m.data.len() as u64);
+                rec.clock_min_ns = Some(rec.clock_min_ns.map_or(m.log_time, |c| c.min(m.log_time)));
+                rec.clock_max_ns = Some(rec.clock_max_ns.map_or(m.log_time, |c| c.max(m.log_time)));
+            }
         }
         let master_topic = match master_channel.map(str::trim).filter(|s| !s.is_empty()) {
             Some(ch) => ch.to_string(),
@@ -56217,6 +56523,21 @@ impl TrajectDb {
             )));
         }
 
+        // Compute observed master control rate from actual timestamps rather than inventing 10 Hz.
+        let inferred_control_hz: f32 = if synced.frames.len() >= 2 {
+            let first_ts = synced.frames.first().unwrap().master_timestamp_ns;
+            let last_ts = synced.frames.last().unwrap().master_timestamp_ns;
+            let span_ns = last_ts.saturating_sub(first_ts);
+            if span_ns > 0 {
+                let intervals = (synced.frames.len() - 1) as f64;
+                ((intervals * 1_000_000_000.0) / (span_ns as f64)) as f32
+            } else {
+                f32::NAN
+            }
+        } else {
+            f32::NAN
+        };
+
         let trace_id = trace_id.unwrap_or_else(TraceId::new_random);
         let episode_id = format!("mcap_{}", &trace_id.to_hex()[..16]);
         let embodiment_id = if !episode.header.profile.is_empty() {
@@ -56225,16 +56546,630 @@ impl TrajectDb {
             "mcap_robot".to_string()
         };
 
+        let sensor_frames =
+            synced.to_sensor_frames(&embodiment_id, &episode_id, trace_id, inferred_control_hz);
+        let sensor_frames_ingested = sensor_frames.len();
+        const MCAP_SPAN_BATCH_CHUNK: usize = 1024;
+        let mut span_batch: Vec<Span> = Vec::with_capacity(MCAP_SPAN_BATCH_CHUNK);
+        let mut spans_ingested = 0usize;
+
+        // Track exact 0-based `episode.messages` indices already captured in synced frames so
+        // publish_time != log_time or duplicate `sequence == 0` timestamps never duplicate or drop
+        // messages, and cache per-message FastCDC blob hashes so slow sensors matched across many
+        // master frames are stored ONCE without cloning large JSON payloads on every repeat frame.
+        let mut captured_msgs: Vec<bool> = vec![false; episode.messages.len()];
+        let mut msg_blob_hashes: Vec<Option<Hash256>> = vec![None; episode.messages.len()];
+        let mut msg_first_frame: Vec<Option<u32>> = vec![None; episode.messages.len()];
+        let mut acl_granted_blobs: HashSet<Hash256> = HashSet::new();
+        let mut total_blobs_stored = 0usize;
+        let mut total_inline_json_bytes = 0usize;
+
+        let channel_meta_for_topic = |topic_name: &str| -> (String, String, String) {
+            if let Some(ch) = episode.channels.values().find(|c| c.topic == topic_name) {
+                let (sname, senc) = episode
+                    .schemas
+                    .get(&ch.schema_id)
+                    .map(|s| (s.name.clone(), s.encoding.clone()))
+                    .unwrap_or_default();
+                (ch.message_encoding.clone(), sname, senc)
+            } else {
+                (String::new(), String::new(), String::new())
+            }
+        };
+
+        let store_msg_blob = |msg_idx: usize,
+                              payload: &[u8],
+                              blob_cache: &mut [Option<Hash256>],
+                              acl_set: &mut HashSet<Hash256>|
+         -> Result<(Hash256, bool)> {
+            if let Some(existing) = blob_cache[msg_idx] {
+                return Ok((existing, false));
+            }
+            let blob_info = self.put_blob_fastcdc(payload)?;
+            let h = blob_info.blob_hash;
+            if let Some(p) = principal
+                && acl_set.insert(h)
+            {
+                self.record_media_owner_for_principal(&h.to_hex(), p)?;
+            }
+            blob_cache[msg_idx] = Some(h);
+            Ok((h, true))
+        };
+
+        for (mut sf, synced_frame) in sensor_frames.into_iter().zip(synced.frames.iter()) {
+            let mut topics_obj: BTreeMap<String, JsonValue> = BTreeMap::new();
+            let frame_idx = synced_frame.frame_index;
+
+            // Helper closure for processing one topic payload on this synced frame.
+            let mut process_frame_topic = |msg_idx: usize,
+                                           topic: &str,
+                                           seq: u32,
+                                           ts_ns: u64,
+                                           payload: &[u8]|
+             -> Result<()> {
+                let is_first_capture = !std::mem::replace(&mut captured_msgs[msg_idx], true);
+                if is_first_capture {
+                    msg_first_frame[msg_idx] = Some(frame_idx);
+                }
+                let mut tmap = BTreeMap::new();
+                let mut newly_stored_blob = false;
+                let spill_repeated_large = !is_first_capture && payload.len() > 1_024;
+                let spill_inline_budget = payload.len() > 4_096
+                    && total_inline_json_bytes.saturating_add(payload.len())
+                        > MAX_INGEST_MCAP_INLINE_JSON_BYTES;
+
+                if spill_repeated_large || spill_inline_budget {
+                    let (blob_hash, fresh) = store_msg_blob(
+                        msg_idx,
+                        payload,
+                        &mut msg_blob_hashes,
+                        &mut acl_granted_blobs,
+                    )?;
+                    newly_stored_blob = fresh;
+                    sf.modal_blob_refs.insert(topic.to_string(), blob_hash);
+                    let (msg_enc, schema_name, schema_enc) = channel_meta_for_topic(topic);
+                    tmap.insert("blob_hash".into(), JsonValue::String(blob_hash.to_hex()));
+                    tmap.insert("byte_len".into(), JsonValue::Int(payload.len() as i64));
+                    if !msg_enc.is_empty() {
+                        tmap.insert("message_encoding".into(), JsonValue::String(msg_enc));
+                    }
+                    if !schema_name.is_empty() {
+                        tmap.insert("schema_name".into(), JsonValue::String(schema_name));
+                    }
+                    if !schema_enc.is_empty() {
+                        tmap.insert("schema_encoding".into(), JsonValue::String(schema_enc));
+                    }
+                    if let Some(first_f) = msg_first_frame[msg_idx]
+                        && !is_first_capture
+                    {
+                        tmap.insert("repeated_from_frame".into(), JsonValue::Int(first_f as i64));
+                    }
+                } else {
+                    let (is_json, truncated) =
+                        extract_mcap_topic_json_metrics(payload, &mut sf.attributes, &mut tmap);
+                    if is_json {
+                        total_inline_json_bytes =
+                            total_inline_json_bytes.saturating_add(payload.len());
+                    }
+                    if !is_json || truncated {
+                        let (blob_hash, fresh) = store_msg_blob(
+                            msg_idx,
+                            payload,
+                            &mut msg_blob_hashes,
+                            &mut acl_granted_blobs,
+                        )?;
+                        newly_stored_blob = fresh;
+                        sf.modal_blob_refs.insert(topic.to_string(), blob_hash);
+                        let (msg_enc, schema_name, schema_enc) = channel_meta_for_topic(topic);
+                        tmap.insert("blob_hash".into(), JsonValue::String(blob_hash.to_hex()));
+                        tmap.insert("byte_len".into(), JsonValue::Int(payload.len() as i64));
+                        if !msg_enc.is_empty() {
+                            tmap.insert("message_encoding".into(), JsonValue::String(msg_enc));
+                        }
+                        if !schema_name.is_empty() {
+                            tmap.insert("schema_name".into(), JsonValue::String(schema_name));
+                        }
+                        if !schema_enc.is_empty() {
+                            tmap.insert("schema_encoding".into(), JsonValue::String(schema_enc));
+                        }
+                    }
+                }
+                tmap.insert("timestamp_ns".into(), JsonValue::Int(ts_ns as i64));
+                tmap.insert("sequence".into(), JsonValue::Int(seq as i64));
+                topics_obj.insert(topic.to_string(), JsonValue::Object(tmap));
+
+                if is_first_capture && let Some(rec) = topic_receipts.get_mut(topic) {
+                    rec.messages_kept += 1;
+                    rec.bytes_kept = rec.bytes_kept.saturating_add(payload.len() as u64);
+                }
+                if newly_stored_blob && let Some(rec) = topic_receipts.get_mut(topic) {
+                    rec.blobs_stored += 1;
+                    total_blobs_stored += 1;
+                }
+                Ok(())
+            };
+
+            process_frame_topic(
+                synced_frame.master_message_index,
+                &synced_frame.master_topic,
+                synced_frame.master_sequence,
+                synced_frame.master_timestamp_ns,
+                &synced_frame.master_payload,
+            )?;
+            for sample in synced_frame.sensors.values() {
+                process_frame_topic(
+                    sample.message_index,
+                    &sample.topic,
+                    sample.sequence,
+                    sample.timestamp_ns,
+                    &sample.payload,
+                )?;
+            }
+
+            if !topics_obj.is_empty() {
+                sf.attributes
+                    .insert("topics".into(), JsonValue::Object(topics_obj));
+            }
+            // Stamp authoritative tenant_id / project_id strictly AFTER extracting untrusted MCAP JSON!
+            sf.attributes
+                .insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
+            sf.attributes
+                .insert("project_id".into(), JsonValue::String(tenant.to_string()));
+            if sf
+                .attributes
+                .get("human_disengagement")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                sf.safety_interlock_triggered = true;
+            }
+            if let Some(arr) = sf
+                .attributes
+                .get("ee_pose")
+                .and_then(|v| v.as_array())
+            {
+                for (i, item) in arr.iter().take(7).enumerate() {
+                    if let Some(val) = item.as_f64() {
+                        sf.ee_pose[i] = val;
+                    }
+                }
+            } else if let Some(arr) = sf
+                .attributes
+                .get("ego_position_xyz")
+                .and_then(|v| v.as_array())
+                && arr.len() >= 3
+                && let (Some(x), Some(y), Some(z)) =
+                    (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+            {
+                sf.ee_pose[0] = x;
+                sf.ee_pose[1] = y;
+                sf.ee_pose[2] = z;
+            }
+            if let Some(jp) = sf
+                .attributes
+                .get("joint_positions")
+                .and_then(parse_f32_vec_from_json)
+            {
+                sf.joint_positions = jp;
+            }
+            if let Some(jv) = sf
+                .attributes
+                .get("joint_velocities")
+                .and_then(parse_f32_vec_from_json)
+            {
+                sf.joint_velocities = jv;
+            }
+            if let Some(jt) = sf
+                .attributes
+                .get("joint_torques")
+                .and_then(parse_f32_vec_from_json)
+            {
+                sf.joint_torques = jt;
+            }
+            if let Some(ac) = sf
+                .attributes
+                .get("action_chunk")
+                .and_then(parse_f32_vec_from_json)
+            {
+                sf.action_chunk = ac;
+            }
+            if let Some(batt) = sf.attributes.get("battery_pct").and_then(|v| v.as_f64()) {
+                sf.battery_pct = batt as f32;
+            }
+            if let Some(therm) = sf.attributes.get("thermal_c").and_then(|v| v.as_f64()) {
+                sf.thermal_c = therm as f32;
+            }
+            if let Some(lat) = sf.attributes.get("vla_latency_ms").and_then(|v| v.as_f64()) {
+                sf.vla_latency_ms = lat;
+            }
+            if let Some(instr) = sf.attributes.get("task_instruction").and_then(|v| v.as_str()) {
+                sf.task_instruction = instr.to_string();
+            }
+            if let Some(rew) = sf.attributes.get("reward").and_then(|v| v.as_f64()) {
+                sf.reward = Some(rew);
+            }
+            if let Some(term) = sf.attributes.get("is_terminal").and_then(|v| v.as_bool()) {
+                sf.is_terminal = term;
+            }
+
+            let mut sp = Span {
+                trace_id,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Custom,
+                name: format!("mcap_frame_{}", synced_frame.frame_index),
+                ..Span::default()
+            };
+            sp.step_index = synced_frame.frame_index;
+            sp.embodiment_id = embodiment_id.clone();
+            sp.start_ns = synced_frame.master_timestamp_ns;
+            sp.end_ns = synced_frame.master_timestamp_ns;
+            sp.attributes = sf.attributes.clone();
+            sp.attributes
+                .insert("episode_id".into(), JsonValue::String(episode_id.clone()));
+            if !sf.modal_blob_refs.is_empty() {
+                let blob_map: BTreeMap<String, JsonValue> = sf
+                    .modal_blob_refs
+                    .iter()
+                    .map(|(k, h)| (k.clone(), JsonValue::String(h.to_hex())))
+                    .collect();
+                sp.attributes
+                    .insert("modal_blob_refs".into(), JsonValue::Object(blob_map));
+            }
+            if let Some(ttc) = sp
+                .attributes
+                .get("ttc_sec")
+                .and_then(|v| v.as_f64())
+                && !sp.attributes.contains_key("ttc_s")
+            {
+                sp.attributes.insert("ttc_s".into(), JsonValue::Float(ttc));
+            }
+            // Persist SensorFrame immediately and flush Spans in bounded batches so peak RAM
+            // stays O(chunk_size) instead of materializing all frames and spans at once.
+            self.put_sensor_frame(sf)?;
+            span_batch.push(sp);
+            if span_batch.len() >= MCAP_SPAN_BATCH_CHUNK {
+                spans_ingested += self.ingest_spans(std::mem::take(&mut span_batch))?.len();
+            }
+        }
+
+        // Preserve every high-rate / unmatched topic message that did not land on a master frame
+        // so zero samples are lost from faster streams (e.g., 100 Hz IMU beside 10 Hz camera).
+        let mut topic_sample_spans_ingested = 0usize;
+        for (msg_idx, msg) in episode.messages.iter().enumerate() {
+            let Some(ch) = episode.channels.get(&msg.channel_id) else {
+                continue;
+            };
+            if std::mem::replace(&mut captured_msgs[msg_idx], true) {
+                continue;
+            }
+            let mut flat = BTreeMap::new();
+            let mut tmap = BTreeMap::new();
+            let spill_inline = msg.data.len() > 4_096
+                && total_inline_json_bytes.saturating_add(msg.data.len())
+                    > MAX_INGEST_MCAP_INLINE_JSON_BYTES;
+            let mut newly_stored_blob = false;
+            if spill_inline {
+                let (blob_hash, fresh) = store_msg_blob(
+                    msg_idx,
+                    &msg.data,
+                    &mut msg_blob_hashes,
+                    &mut acl_granted_blobs,
+                )?;
+                newly_stored_blob = fresh;
+                tmap.insert("blob_hash".into(), JsonValue::String(blob_hash.to_hex()));
+                tmap.insert("byte_len".into(), JsonValue::Int(msg.data.len() as i64));
+                if !ch.message_encoding.is_empty() {
+                    tmap.insert(
+                        "message_encoding".into(),
+                        JsonValue::String(ch.message_encoding.clone()),
+                    );
+                }
+                if let Some(sc) = episode.schemas.get(&ch.schema_id) {
+                    if !sc.name.is_empty() {
+                        tmap.insert("schema_name".into(), JsonValue::String(sc.name.clone()));
+                    }
+                    if !sc.encoding.is_empty() {
+                        tmap.insert(
+                            "schema_encoding".into(),
+                            JsonValue::String(sc.encoding.clone()),
+                        );
+                    }
+                }
+                let mut blob_map = BTreeMap::new();
+                blob_map.insert(ch.topic.clone(), JsonValue::String(blob_hash.to_hex()));
+                flat.insert("modal_blob_refs".into(), JsonValue::Object(blob_map));
+            } else {
+                let (is_json, truncated) =
+                    extract_mcap_topic_json_metrics(&msg.data, &mut flat, &mut tmap);
+                if is_json {
+                    total_inline_json_bytes =
+                        total_inline_json_bytes.saturating_add(msg.data.len());
+                }
+                if !is_json || truncated {
+                    let (blob_hash, fresh) = store_msg_blob(
+                        msg_idx,
+                        &msg.data,
+                        &mut msg_blob_hashes,
+                        &mut acl_granted_blobs,
+                    )?;
+                    newly_stored_blob = fresh;
+                    tmap.insert("blob_hash".into(), JsonValue::String(blob_hash.to_hex()));
+                    tmap.insert("byte_len".into(), JsonValue::Int(msg.data.len() as i64));
+                    if !ch.message_encoding.is_empty() {
+                        tmap.insert(
+                            "message_encoding".into(),
+                            JsonValue::String(ch.message_encoding.clone()),
+                        );
+                    }
+                    if let Some(sc) = episode.schemas.get(&ch.schema_id) {
+                        if !sc.name.is_empty() {
+                            tmap.insert("schema_name".into(), JsonValue::String(sc.name.clone()));
+                        }
+                        if !sc.encoding.is_empty() {
+                            tmap.insert(
+                                "schema_encoding".into(),
+                                JsonValue::String(sc.encoding.clone()),
+                            );
+                        }
+                    }
+                    let mut blob_map = BTreeMap::new();
+                    blob_map.insert(ch.topic.clone(), JsonValue::String(blob_hash.to_hex()));
+                    flat.insert("modal_blob_refs".into(), JsonValue::Object(blob_map));
+                }
+            }
+            tmap.insert("timestamp_ns".into(), JsonValue::Int(msg.log_time as i64));
+            tmap.insert("sequence".into(), JsonValue::Int(msg.sequence as i64));
+            let mut topics_obj = BTreeMap::new();
+            topics_obj.insert(ch.topic.clone(), JsonValue::Object(tmap));
+            flat.insert("topics".into(), JsonValue::Object(topics_obj));
+            flat.insert("mcap_topic".into(), JsonValue::String(ch.topic.clone()));
+            flat.insert("mcap_sequence".into(), JsonValue::Int(msg.sequence as i64));
+            flat.insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
+            flat.insert("project_id".into(), JsonValue::String(tenant.to_string()));
+            flat.insert("episode_id".into(), JsonValue::String(episode_id.clone()));
+
+            let mut sp = Span {
+                trace_id,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Custom,
+                name: format!("mcap_topic_{}", ch.topic.trim_start_matches('/')),
+                ..Span::default()
+            };
+            sp.embodiment_id = embodiment_id.clone();
+            sp.start_ns = msg.log_time;
+            sp.end_ns = msg.log_time;
+            sp.attributes = flat;
+            span_batch.push(sp);
+            topic_sample_spans_ingested += 1;
+            if span_batch.len() >= MCAP_SPAN_BATCH_CHUNK {
+                spans_ingested += self.ingest_spans(std::mem::take(&mut span_batch))?.len();
+            }
+
+            if let Some(rec) = topic_receipts.get_mut(&ch.topic) {
+                rec.messages_kept += 1;
+                rec.unmatched_messages += 1;
+                rec.bytes_kept = rec.bytes_kept.saturating_add(msg.data.len() as u64);
+                if newly_stored_blob {
+                    rec.blobs_stored += 1;
+                    total_blobs_stored += 1;
+                }
+            }
+        }
+
+        if !span_batch.is_empty() {
+            spans_ingested += self.ingest_spans(span_batch)?.len();
+        }
+
+        let mut total_messages_in = 0usize;
+        let mut total_messages_kept = 0usize;
+        let mut total_bytes_in = 0u64;
+        let mut total_bytes_kept = 0u64;
+        let mut per_topic = BTreeMap::new();
+        for (topic, rec) in &topic_receipts {
+            total_messages_in += rec.messages_in;
+            total_messages_kept += rec.messages_kept;
+            total_bytes_in = total_bytes_in.saturating_add(rec.bytes_in);
+            total_bytes_kept = total_bytes_kept.saturating_add(rec.bytes_kept);
+            let mut tm = BTreeMap::new();
+            tm.insert("messages_in".into(), JsonValue::Int(rec.messages_in as i64));
+            tm.insert("messages_kept".into(), JsonValue::Int(rec.messages_kept as i64));
+            tm.insert(
+                "messages_dropped".into(),
+                JsonValue::Int(rec.messages_in.saturating_sub(rec.messages_kept) as i64),
+            );
+            tm.insert("bytes_in".into(), JsonValue::Int(rec.bytes_in as i64));
+            tm.insert("bytes_kept".into(), JsonValue::Int(rec.bytes_kept as i64));
+            tm.insert("blobs_stored".into(), JsonValue::Int(rec.blobs_stored as i64));
+            tm.insert(
+                "unmatched_messages".into(),
+                JsonValue::Int(rec.unmatched_messages as i64),
+            );
+            if let Some(cmin) = rec.clock_min_ns {
+                tm.insert("clock_min_ns".into(), JsonValue::Int(cmin as i64));
+            }
+            if let Some(cmax) = rec.clock_max_ns {
+                tm.insert("clock_max_ns".into(), JsonValue::Int(cmax as i64));
+            }
+            if let Some(metrics) = synced.stats.per_topic.get(topic) {
+                tm.insert(
+                    "matched_frames".into(),
+                    JsonValue::Int(metrics.matched_frames as i64),
+                );
+                tm.insert(
+                    "missing_frames".into(),
+                    JsonValue::Int(metrics.missing_frames as i64),
+                );
+                tm.insert(
+                    "mean_abs_skew_ns".into(),
+                    JsonValue::Float(metrics.mean_abs_skew_ns),
+                );
+                tm.insert(
+                    "max_abs_skew_ns".into(),
+                    JsonValue::Int(metrics.max_abs_skew_ns as i64),
+                );
+            }
+            per_topic.insert(topic.clone(), JsonValue::Object(tm));
+        }
+        // Include any configured synced sensor topics that had zero input messages.
+        for (topic, metrics) in &synced.stats.per_topic {
+            if !per_topic.contains_key(topic) {
+                let mut tm = BTreeMap::new();
+                tm.insert("messages_in".into(), JsonValue::Int(0));
+                tm.insert("messages_kept".into(), JsonValue::Int(0));
+                tm.insert("messages_dropped".into(), JsonValue::Int(0));
+                tm.insert("bytes_in".into(), JsonValue::Int(0));
+                tm.insert("bytes_kept".into(), JsonValue::Int(0));
+                tm.insert("blobs_stored".into(), JsonValue::Int(0));
+                tm.insert("unmatched_messages".into(), JsonValue::Int(0));
+                tm.insert(
+                    "matched_frames".into(),
+                    JsonValue::Int(metrics.matched_frames as i64),
+                );
+                tm.insert(
+                    "missing_frames".into(),
+                    JsonValue::Int(metrics.missing_frames as i64),
+                );
+                tm.insert(
+                    "mean_abs_skew_ns".into(),
+                    JsonValue::Float(metrics.mean_abs_skew_ns),
+                );
+                tm.insert(
+                    "max_abs_skew_ns".into(),
+                    JsonValue::Int(metrics.max_abs_skew_ns as i64),
+                );
+                per_topic.insert(topic.clone(), JsonValue::Object(tm));
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        out.insert("episode_id".into(), JsonValue::String(episode_id));
+        out.insert("trace_id".into(), JsonValue::String(trace_id.to_hex()));
+        out.insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
+        out.insert("profile".into(), JsonValue::String(episode.header.profile));
+        out.insert("library".into(), JsonValue::String(episode.header.library));
+        out.insert("master_topic".into(), JsonValue::String(master_topic));
+        out.insert(
+            "channels_count".into(),
+            JsonValue::Int(episode.channels.len() as i64),
+        );
+        out.insert(
+            "messages_count".into(),
+            JsonValue::Int(episode.messages.len() as i64),
+        );
+        out.insert("messages_in".into(), JsonValue::Int(total_messages_in as i64));
+        out.insert(
+            "messages_kept".into(),
+            JsonValue::Int(total_messages_kept as i64),
+        );
+        out.insert(
+            "messages_dropped".into(),
+            JsonValue::Int(total_messages_in.saturating_sub(total_messages_kept) as i64),
+        );
+        out.insert("bytes_in".into(), JsonValue::Int(total_bytes_in as i64));
+        out.insert("bytes_kept".into(), JsonValue::Int(total_bytes_kept as i64));
+        out.insert(
+            "blobs_stored".into(),
+            JsonValue::Int(total_blobs_stored as i64),
+        );
+        out.insert(
+            "topic_sample_spans_ingested".into(),
+            JsonValue::Int(topic_sample_spans_ingested as i64),
+        );
+        out.insert(
+            "total_master_frames".into(),
+            JsonValue::Int(synced.stats.total_master_frames as i64),
+        );
+        out.insert(
+            "emitted_frames".into(),
+            JsonValue::Int(synced.stats.emitted_frames as i64),
+        );
+        out.insert(
+            "complete_frames".into(),
+            JsonValue::Int(synced.stats.complete_frames as i64),
+        );
+        out.insert(
+            "sensor_frames_ingested".into(),
+            JsonValue::Int(sensor_frames_ingested as i64),
+        );
+        out.insert(
+            "spans_ingested".into(),
+            JsonValue::Int(spans_ingested as i64),
+        );
+        out.insert("per_topic".into(), JsonValue::Object(per_topic));
+        Ok(JsonValue::Object(out))
+    }
+
+    fn ingest_mcap_bytes_with_trace_id_legacy_l2(
+        &self,
+        mcap_bytes: &[u8],
+        tenant_id: &str,
+        master_channel: Option<&str>,
+        max_skew_ns: u64,
+        trace_id: Option<TraceId>,
+    ) -> Result<JsonValue> {
+        self.ensure_writable()?;
+        const MAX_INGEST_MCAP_FRAMES: usize = 100_000;
+        let tenant = tenant_id.trim();
+        if tenant.is_empty() || tenant.len() > 256 {
+            return Err(DbError::InvalidArgument(
+                "tenant_id must be 1..=256 bytes for MCAP ingest".into(),
+            ));
+        }
+        self.enforce_geo_residency_for_tenants(&[tenant.to_string()])?;
+        let episode = crate::ingest::mcap::read_mcap(mcap_bytes)?;
+        let mut active_channels: HashSet<u16> = HashSet::with_capacity(episode.channels.len());
+        let mut channel_msg_counts: HashMap<u16, usize> =
+            HashMap::with_capacity(episode.channels.len());
+        for m in &episode.messages {
+            active_channels.insert(m.channel_id);
+            *channel_msg_counts.entry(m.channel_id).or_insert(0) += 1;
+        }
+        let master_topic = match master_channel.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ch) => ch.to_string(),
+            None => episode
+                .channels
+                .values()
+                .find(|ch| active_channels.contains(&ch.id))
+                .or_else(|| episode.channels.values().next())
+                .map(|ch| ch.topic.clone())
+                .ok_or_else(|| {
+                    DbError::InvalidArgument("MCAP recording contains no channels".into())
+                })?,
+        };
+        let master_frame_count: usize = episode
+            .channels
+            .values()
+            .filter(|ch| ch.topic == master_topic)
+            .map(|ch| channel_msg_counts.get(&ch.id).copied().unwrap_or(0))
+            .sum();
+        if master_frame_count > MAX_INGEST_MCAP_FRAMES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MCAP recording master channel frame count ({master_frame_count}) exceeds MAX_INGEST_MCAP_FRAMES ({MAX_INGEST_MCAP_FRAMES})"
+            )));
+        }
+        let sync_cfg = crate::ingest::mcap::AsofSyncConfig::new(master_topic.clone(), max_skew_ns);
+        let synced = crate::ingest::mcap::sync_multi_sensor_episode(&episode, &sync_cfg)?;
+        if synced.frames.len() > MAX_INGEST_MCAP_FRAMES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MCAP synced frame count ({}) exceeds MAX_INGEST_MCAP_FRAMES ({MAX_INGEST_MCAP_FRAMES})",
+                synced.frames.len()
+            )));
+        }
+        let trace_id = trace_id.unwrap_or_else(TraceId::new_random);
+        let episode_id = format!("mcap_{}", &trace_id.to_hex()[..16]);
+        let embodiment_id = if !episode.header.profile.is_empty() {
+            episode.header.profile.clone()
+        } else {
+            "mcap_robot".to_string()
+        };
         let mut sensor_frames =
             synced.to_sensor_frames(&embodiment_id, &episode_id, trace_id, 10.0);
         let mut spans: Vec<Span> = Vec::with_capacity(synced.frames.len());
-
         for (sf, synced_frame) in sensor_frames.iter_mut().zip(synced.frames.iter()) {
-            extract_mcap_json_metrics(&synced_frame.master_payload, &mut sf.attributes);
+            extract_mcap_json_metrics_legacy_l2(&synced_frame.master_payload, &mut sf.attributes);
             for sample in synced_frame.sensors.values() {
-                extract_mcap_json_metrics(&sample.payload, &mut sf.attributes);
+                extract_mcap_json_metrics_legacy_l2(&sample.payload, &mut sf.attributes);
             }
-            // Stamp authoritative tenant_id / project_id strictly AFTER extracting untrusted MCAP JSON (RT3-01)!
             sf.attributes
                 .insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
             sf.attributes
@@ -56259,7 +57194,6 @@ impl TrajectDb {
                 sf.ee_pose[1] = y;
                 sf.ee_pose[2] = z;
             }
-
             let mut sp = Span {
                 trace_id,
                 span_id: SpanId::new_random(),
@@ -56284,7 +57218,6 @@ impl TrajectDb {
             }
             spans.push(sp);
         }
-
         let sensor_frames_ingested = sensor_frames.len();
         for sf in sensor_frames {
             self.put_sensor_frame(sf)?;
@@ -56294,7 +57227,6 @@ impl TrajectDb {
         } else {
             self.ingest_spans(spans)?.len()
         };
-
         let mut per_topic = BTreeMap::new();
         for (topic, metrics) in &synced.stats.per_topic {
             let mut tm = BTreeMap::new();
@@ -56316,7 +57248,6 @@ impl TrajectDb {
             );
             per_topic.insert(topic.clone(), JsonValue::Object(tm));
         }
-
         let mut out = BTreeMap::new();
         out.insert("episode_id".into(), JsonValue::String(episode_id));
         out.insert("trace_id".into(), JsonValue::String(trace_id.to_hex()));
@@ -61582,6 +62513,7 @@ impl TrajectDb {
         &self,
         snapshot: &StreamSourceCatalog,
         id: &str,
+        partition: Option<i32>,
         staged: &crate::streaming::kafka_nats::OffsetCheckpointStore,
         acknowledge: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
@@ -61595,7 +62527,10 @@ impl TrajectDb {
         if !next.same_registration(snapshot, id) {
             return Err(DbError::InvalidArgument("stream source changed while polling".into()));
         }
-        next.merge_source_checkpoints(id, staged);
+        match partition {
+            Some(part) => next.merge_partition_checkpoint(id, part, staged),
+            None => next.merge_source_checkpoints(id, staged),
+        }
         // Serialize the whole current catalog, including registrations made
         // since polling began. A failed snapshot write or fsync must not ACK.
         next.save_to_path_with_checkpoints(
@@ -61609,7 +62544,7 @@ impl TrajectDb {
     /// Poll all enabled registrations once. Snapshot the catalog before broker
     /// I/O, then report outcomes only if the same registration is still live.
     pub fn poll_stream_sources_once(&self) -> Result<StreamPollSummary> {
-        use crate::streaming::kafka_nats::StreamSourceKind;
+        use crate::streaming::kafka_nats::{KafkaClientConfig, StreamSourceKind};
 
         if self.read_only || self.is_multi_raft_replica_guard() {
             return Ok(StreamPollSummary::default());
@@ -61632,49 +62567,246 @@ impl TrajectDb {
                     }
                 }
             }
-            let parts: &[i32] = match &original.kind {
-                StreamSourceKind::Kafka { partitions, .. } if !partitions.is_empty() => partitions,
-                _ => &[0],
-            };
-            let mut worker_res = snapshot.spawn_poll_worker(id, def);
-            for &part in parts {
-                let result = match (&mut worker_res, &original.kind) {
-                    (Err(e), _) => Err(DbError::InvalidArgument(e.to_string())),
-                    (Ok(worker), StreamSourceKind::Kafka { .. }) => {
-                        worker.poll_kafka_staged(
-                            id, part, 1024 * 1024, None, true,
-                            |spans| self.ingest_stream_batch(spans),
-                            |_, staged, ack| self.commit_stream_checkpoint(&snapshot, id, staged, ack),
-                        ).map(|batch| {
-                            if batch.raw_records_fetched > 0 {
-                                summary.kafka_batches += 1;
-                                summary.spans_ingested += batch.spans.len();
-                            }
-                        })
+            match &def.kind {
+                StreamSourceKind::Kafka {
+                    brokers,
+                    topic,
+                    partitions,
+                    sasl_plain,
+                    use_tls,
+                    tls_server_name,
+                    timeout_ms,
+                    allow_private_endpoints_for_test,
+                    ..
+                } => {
+                    let route_opt = brokers.first().map(|first_broker| {
+                        let meta_cfg = KafkaClientConfig {
+                            broker: first_broker.clone(),
+                            client_id: format!("trajectdb-{id}"),
+                            use_tls: *use_tls,
+                            tls_server_name: tls_server_name.clone(),
+                            sasl_plain: sasl_plain.clone(),
+                            timeout_ms: *timeout_ms,
+                            allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
+                        };
+                        self.kafka_session_pool.resolve_topic_route(
+                            brokers,
+                            &meta_cfg,
+                            topic,
+                            None,
+                            false,
+                        )
+                    });
+                    let supports_parallel =
+                        route_opt.as_ref().is_some_and(|r| r.supports_metadata);
+                    let parts: Vec<i32> = if !partitions.is_empty() {
+                        partitions.clone()
+                    } else if let Some(ref route) = route_opt
+                        && !route.partitions.is_empty()
+                    {
+                        let mut cat = self
+                            .stream_sources
+                            .write()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if cat.same_registration(&snapshot, id) {
+                            cat.set_discovered_partitions(id, route.partitions.clone());
+                        }
+                        route.partitions.clone()
+                    } else {
+                        vec![0]
+                    };
+
+                    type KafkaPartitionPollOutcome = (i32, Result<(usize, usize, i64, i64)>);
+                    let max_wait_ms = if parts.len() > 1 { 50 } else { 150 };
+                    let mut outcomes: Vec<KafkaPartitionPollOutcome> =
+                        Vec::with_capacity(parts.len());
+
+                    if parts.len() <= 1 || !supports_parallel {
+                        for &part in &parts {
+                            let mut worker_res =
+                                snapshot.spawn_partition_poll_worker(id, part, def.clone());
+                            let res = match &mut worker_res {
+                                Err(e) => Err(DbError::InvalidArgument(e.to_string())),
+                                Ok(worker) => worker
+                                    .poll_kafka_staged_with_options(
+                                        id,
+                                        part,
+                                        1024 * 1024,
+                                        max_wait_ms,
+                                        None,
+                                        true,
+                                        Some(self.kafka_session_pool.as_ref()),
+                                        |spans| self.ingest_stream_batch(spans),
+                                        |_, staged, ack| {
+                                            self.commit_stream_checkpoint(
+                                                &snapshot,
+                                                id,
+                                                Some(part),
+                                                staged,
+                                                ack,
+                                            )
+                                        },
+                                    )
+                                    .map(|batch| {
+                                        (
+                                            batch.raw_records_fetched,
+                                            batch.spans.len(),
+                                            batch.high_watermark,
+                                            batch.resolved_fetch_offset,
+                                        )
+                                    }),
+                            };
+                            outcomes.push((part, res));
+                        }
+                    } else {
+                        // Poll partitions concurrently (bounded chunks) so idle partitions never
+                        // head-of-line block active partitions across brokers.
+                        const MAX_CONCURRENT_PARTITIONS: usize = 16;
+                        for chunk in parts.chunks(MAX_CONCURRENT_PARTITIONS) {
+                            let chunk_outcomes: Vec<KafkaPartitionPollOutcome> =
+                                std::thread::scope(|scope| {
+                                    let handles: Vec<_> = chunk
+                                        .iter()
+                                        .map(|&part| {
+                                            let def_c = def.clone();
+                                            let snap_ref = &snapshot;
+                                            scope.spawn(move || {
+                                                let mut worker_res = snap_ref
+                                                    .spawn_partition_poll_worker(id, part, def_c);
+                                                let res = match &mut worker_res {
+                                                    Err(e) => {
+                                                        Err(DbError::InvalidArgument(e.to_string()))
+                                                    }
+                                                    Ok(worker) => worker
+                                                        .poll_kafka_staged_with_options(
+                                                            id,
+                                                            part,
+                                                            1024 * 1024,
+                                                            max_wait_ms,
+                                                            None,
+                                                            true,
+                                                            Some(self.kafka_session_pool.as_ref()),
+                                                            |spans| self.ingest_stream_batch(spans),
+                                                            |_, staged, ack| {
+                                                                self.commit_stream_checkpoint(
+                                                                    snap_ref,
+                                                                    id,
+                                                                    Some(part),
+                                                                    staged,
+                                                                    ack,
+                                                                )
+                                                            },
+                                                        )
+                                                        .map(|batch| {
+                                                            if let Ok(mut cat) =
+                                                                self.stream_sources.write()
+                                                                && cat.same_registration(snap_ref, id)
+                                                            {
+                                                                cat.set_partition_hwm_and_base(
+                                                                    id,
+                                                                    part,
+                                                                    batch.high_watermark,
+                                                                    batch.resolved_fetch_offset,
+                                                                );
+                                                                cat.set_poll_error(id, part, None);
+                                                            }
+                                                            (
+                                                                batch.raw_records_fetched,
+                                                                batch.spans.len(),
+                                                                batch.high_watermark,
+                                                                batch.resolved_fetch_offset,
+                                                            )
+                                                        }),
+                                                };
+                                                (part, res)
+                                            })
+                                        })
+                                        .collect();
+                                    handles
+                                        .into_iter()
+                                        .map(|h| {
+                                            h.join().unwrap_or_else(|_| {
+                                                (
+                                                    -1,
+                                                    Err(DbError::Http(
+                                                        "Kafka partition poll worker panicked"
+                                                            .into(),
+                                                    )),
+                                                )
+                                            })
+                                        })
+                                        .collect()
+                                });
+                            outcomes.extend(chunk_outcomes);
+                        }
                     }
-                    (Ok(worker), StreamSourceKind::NatsJetStream { .. }) => {
-                        worker.poll_nats_staged(
-                            id, 256, 200_000_000, None,
-                            |spans| self.ingest_stream_batch(spans),
-                            |_, staged, ack| self.commit_stream_checkpoint(&snapshot, id, staged, ack),
-                        ).map(|batch| {
-                            if batch.messages_pulled > 0 {
-                                summary.nats_batches += 1;
-                                summary.spans_ingested += batch.spans.len();
-                            }
-                        })
+
+                    let mut cat = self
+                        .stream_sources
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if !cat.same_registration(&snapshot, id) {
+                        continue;
                     }
-                };
-                let mut cat = self.stream_sources.write()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if !cat.same_registration(&snapshot, id) {
-                    break;
+                    for (part, result) in outcomes {
+                        if part < 0 {
+                            if let Err(e) = result {
+                                summary.errors.push((id.clone(), e.to_string()));
+                            }
+                            continue;
+                        }
+                        match result {
+                            Ok((raw_fetched, spans_len, hwm, base_off)) => {
+                                if raw_fetched > 0 {
+                                    summary.kafka_batches += 1;
+                                    summary.spans_ingested += spans_len;
+                                }
+                                cat.set_partition_hwm_and_base(id, part, hwm, base_off);
+                                cat.set_poll_error(id, part, None);
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                summary.errors.push((format!("{id}[{part}]"), msg.clone()));
+                                cat.set_poll_error(id, part, Some(msg));
+                            }
+                        }
+                    }
                 }
-                let error = result.err().map(|e| e.to_string());
-                if let Some(msg) = &error {
-                    summary.errors.push((format!("{id}[{part}]"), msg.clone()));
+                StreamSourceKind::NatsJetStream { .. } => {
+                    let mut worker_res = snapshot.spawn_poll_worker(id, def);
+                    let result = match &mut worker_res {
+                        Err(e) => Err(DbError::InvalidArgument(e.to_string())),
+                        Ok(worker) => worker
+                            .poll_nats_staged(
+                                id,
+                                256,
+                                200_000_000,
+                                None,
+                                |spans| self.ingest_stream_batch(spans),
+                                |_, staged, ack| {
+                                    self.commit_stream_checkpoint(&snapshot, id, None, staged, ack)
+                                },
+                            )
+                            .map(|batch| {
+                                if batch.messages_pulled > 0 {
+                                    summary.nats_batches += 1;
+                                    summary.spans_ingested += batch.spans.len();
+                                }
+                            }),
+                    };
+                    let mut cat = self
+                        .stream_sources
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if !cat.same_registration(&snapshot, id) {
+                        continue;
+                    }
+                    let error = result.err().map(|e| e.to_string());
+                    if let Some(msg) = &error {
+                        summary.errors.push((format!("{id}[0]"), msg.clone()));
+                    }
+                    cat.set_poll_error(id, 0, error);
                 }
-                cat.set_poll_error(id, part, error);
             }
         }
         Ok(summary)
