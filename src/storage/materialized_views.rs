@@ -4723,6 +4723,7 @@ impl LoadedMv {
     fn ingest_span_tracked(
         &mut self,
         span: &Span,
+        span_exts: &[crate::engine::BuiltinColumnExtension],
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
@@ -4736,7 +4737,7 @@ impl LoadedMv {
                     .iter()
                     .map(|(a, v)| (a.as_str(), v.as_str()))
                     .collect();
-                let base_accessor = SpanAccessor(span);
+                let base_accessor = SpanAccessor::new(span, span_exts);
                 let bound = BoundRowAccessor {
                     inner: &base_accessor,
                     bindings: &refs,
@@ -4755,7 +4756,7 @@ impl LoadedMv {
             }
             return any_changed;
         }
-        let accessor = SpanAccessor(span);
+        let accessor = SpanAccessor::new(span, span_exts);
         self.ingest_span_tracked_one(
             span,
             &accessor,
@@ -4972,6 +4973,7 @@ impl LoadedMv {
     fn ingest_score_tracked(
         &mut self,
         score: &EvalScore,
+        score_exts: &[crate::engine::BuiltinColumnExtension],
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
@@ -5002,7 +5004,7 @@ impl LoadedMv {
             self.retract_seen_record(&prev, touched_groups);
             retracted_prior = true;
         }
-        let accessor = ScoreAccessor(score);
+        let accessor = ScoreAccessor::new(score, score_exts);
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor, canonical_mode) {
             touched_groups.insert(canon_key.clone());
             let rec = SeenSpanRecord {
@@ -6213,6 +6215,8 @@ pub struct MaterializedViewCatalog {
     /// WAL replay on a level-1 Multi-Raft shard).
     canonical_non_finite_state: AtomicBool,
     key_ring: RwLock<Option<KeyRing>>,
+    span_extensions: RwLock<Arc<Vec<crate::engine::BuiltinColumnExtension>>>,
+    score_extensions: RwLock<Arc<Vec<crate::engine::BuiltinColumnExtension>>>,
 }
 
 impl MaterializedViewCatalog {
@@ -6439,6 +6443,8 @@ impl MaterializedViewCatalog {
             score_io: std::sync::Mutex::new(()),
             mvs: RwLock::new(mvs),
             key_ring: RwLock::new(key_ring),
+            span_extensions: RwLock::new(Arc::new(Vec::new())),
+            score_extensions: RwLock::new(Arc::new(Vec::new())),
         };
         // First writable open normalizes interim v3 and MWD2 data only
         // after all version checks and WAL replay have succeeded.
@@ -6650,6 +6656,7 @@ impl MaterializedViewCatalog {
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
+        let span_exts = self.span_extensions_snapshot();
         scan(&mut |batch| {
             for fresh in &mut replacements {
                 // The scan emits each LWW winner once, including tombstone
@@ -6657,6 +6664,7 @@ impl MaterializedViewCatalog {
                 for span in batch {
                     fresh.ingest_span_tracked(
                         span,
+                        &span_exts,
                         &empty,
                         &mut groups,
                         &mut seen,
@@ -7383,6 +7391,8 @@ impl MaterializedViewCatalog {
         if self.populations.active(&MvSourceTable::Spans) {return true;}
         const HEAVY_PAYLOAD_KEYS: &[&str] = &[
             "input",
+            "input_text",
+            "input_messages",
             "output",
             "output_text",
             "tool_args",
@@ -7390,6 +7400,38 @@ impl MaterializedViewCatalog {
             "attributes_extra",
         ];
         self.spans_mvs_reference_any_key(HEAVY_PAYLOAD_KEYS)
+    }
+
+    /// Update the cached built-in `spans` schema extensions mirrored from `TrajectDb`.
+    pub fn set_span_extensions(&self, exts: Vec<crate::engine::BuiltinColumnExtension>) {
+        if let Ok(mut guard) = self.span_extensions.write() {
+            *guard = Arc::new(exts);
+        }
+    }
+
+    /// Update the cached built-in `scores` schema extensions mirrored from `TrajectDb`.
+    pub fn set_score_extensions(&self, exts: Vec<crate::engine::BuiltinColumnExtension>) {
+        if let Ok(mut guard) = self.score_extensions.write() {
+            *guard = Arc::new(exts);
+        }
+    }
+
+    pub(crate) fn span_extensions_snapshot(
+        &self,
+    ) -> Arc<Vec<crate::engine::BuiltinColumnExtension>> {
+        self.span_extensions
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(Vec::new()))
+    }
+
+    pub(crate) fn score_extensions_snapshot(
+        &self,
+    ) -> Arc<Vec<crate::engine::BuiltinColumnExtension>> {
+        self.score_extensions
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(Vec::new()))
     }
 
     /// Returns `true` if any registered `spans`-sourced MV references small attribute map columns
@@ -7418,10 +7460,20 @@ impl MaterializedViewCatalog {
         let Ok(idx) = self.defs_index_cache.read() else {
             return true;
         };
-        let key = key.to_ascii_lowercase();
+        let key_low = key.to_ascii_lowercase();
+        let mut owned_names: Vec<String> = vec![key_low.clone()];
+        let exts = self.span_extensions_snapshot();
+        for ext in exts.iter() {
+            if ext.attr_key.eq_ignore_ascii_case(&key_low)
+                && !ext.name.eq_ignore_ascii_case(&key_low)
+            {
+                owned_names.push(ext.name.to_ascii_lowercase());
+            }
+        }
+        let key_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
         Self::span_defs_reference_any_key(
             idx.span_defs.iter().map(|d| d.as_ref()),
-            &[key.as_str()],
+            &key_refs,
             true,
         )
     }
@@ -7635,12 +7687,14 @@ impl MaterializedViewCatalog {
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
+        let span_exts = self.span_extensions_snapshot();
         let matched = spans
             .iter()
             .filter(|sp| {
                 (sp.is_lww_deleted() || mv.def.span_matches_live_scope(sp))
                     && mv.ingest_span_tracked(
                         sp,
+                        &span_exts,
                         &prefetched,
                         &mut groups,
                         &mut seen,
@@ -7733,9 +7787,11 @@ impl MaterializedViewCatalog {
         let mut touched_groups = HashSet::new();
         let mut touched_seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
+        let score_exts = self.score_extensions_snapshot();
         for score in scores {
             if mv.ingest_score_tracked(
                 score,
+                &score_exts,
                 &prefetched_seen,
                 &mut touched_groups,
                 &mut touched_seen,
@@ -10085,30 +10141,54 @@ impl RowAccessor for CostReadProbeRowAccessor<'_> {
     }
 }
 
-struct SpanAccessor<'a>(&'a Span);
+fn resolve_builtin_ext_value_mv(
+    ext: &crate::engine::BuiltinColumnExtension,
+    raw_attr: Option<&JsonValue>,
+    row_ts_ns: i64,
+    write_epoch: u64,
+) -> JsonValue {
+    let cleared = if ext.cleared_at_epoch > 0 {
+        write_epoch < ext.cleared_at_epoch
+    } else {
+        ext.cleared_before_ns
+            .is_some_and(|cutoff| row_ts_ns < cutoff)
+    };
+    let effective = if cleared { None } else { raw_attr };
+    if let Some(v) = effective
+        && !matches!(v, JsonValue::Null)
+    {
+        return ext.col_type.coerce_value(v);
+    }
+    if let Some(ref dexpr) = ext.default_expr {
+        let v = crate::storage::custom_tables::eval_default_expr(dexpr);
+        return ext.col_type.coerce_value(&v);
+    }
+    if let Some(ref dval) = ext.default_value {
+        return ext.col_type.coerce_value(dval);
+    }
+    JsonValue::Null
+}
 
-impl RowAccessor for SpanAccessor<'_> {
-    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
-        def.span_matches_live_scope(self.0)
+struct SpanAccessor<'a> {
+    span: &'a Span,
+    exts: &'a [crate::engine::BuiltinColumnExtension],
+}
+
+impl<'a> SpanAccessor<'a> {
+    #[inline]
+    fn new(span: &'a Span, exts: &'a [crate::engine::BuiltinColumnExtension]) -> Self {
+        Self { span, exts }
     }
-    fn is_span_row(&self) -> bool {
-        true
-    }
-    fn get_value(&self, field: &str) -> Option<JsonValue> {
-        let s = self.0;
-        if field == "1" {
-            return Some(JsonValue::Int(1));
-        }
-        if let Some(attr_key) = field
-            .strip_prefix("attr:")
-            .or_else(|| field.strip_prefix("attributes."))
-        {
-            return s.attributes.get(attr_key).cloned();
-        }
+
+    fn core_field_value(s: &Span, field: &str, extended_aliases: bool) -> Option<JsonValue> {
         match field {
             "trace_id" => Some(JsonValue::String(s.display_trace_id().into_owned())),
             "span_id" => Some(JsonValue::String(s.display_span_id().into_owned())),
+            "id" if extended_aliases => Some(JsonValue::String(s.display_span_id().into_owned())),
             "parent_span_id" => s
+                .display_parent_span_id()
+                .map(|p| JsonValue::String(p.into_owned())),
+            "parent_id" if extended_aliases => s
                 .display_parent_span_id()
                 .map(|p| JsonValue::String(p.into_owned())),
             "project_id" => s
@@ -10130,6 +10210,15 @@ impl RowAccessor for SpanAccessor<'_> {
             }
             "conversation_id" => Some(JsonValue::String(s.conversation_id.clone())),
             "user_id" => Some(JsonValue::String(s.user_id.clone())),
+            "end_user_id" if extended_aliases => {
+                if !s.user_id.is_empty() {
+                    Some(JsonValue::String(s.user_id.clone()))
+                } else if let Some(v) = s.attributes.get("end_user_id") {
+                    Some(v.clone())
+                } else {
+                    Some(JsonValue::String(String::new()))
+                }
+            }
             "agent_name" => Some(JsonValue::String(s.agent_name.clone())),
             "agent_version" => Some(JsonValue::String(s.agent_version.clone())),
             "generation_id" => Some(JsonValue::String(s.generation_id.clone())),
@@ -10157,6 +10246,66 @@ impl RowAccessor for SpanAccessor<'_> {
             "step_index" => Some(JsonValue::Int(s.step_index as i64)),
             "tool_name" => Some(JsonValue::String(s.tool_name.clone())),
             "mcp_method" => Some(JsonValue::String(s.mcp_method.clone())),
+            "mcp_resource_uri" if extended_aliases => {
+                Some(JsonValue::String(s.mcp_resource_uri.clone()))
+            }
+            "context_depth" if extended_aliases => Some(JsonValue::Int(s.context_depth as i64)),
+            "output_text" | "output" if extended_aliases => {
+                if !s.output_text.is_empty() {
+                    Some(JsonValue::String(s.output_text.clone()))
+                } else if let Some(v) = s
+                    .attributes
+                    .get(field)
+                    .or_else(|| s.attributes.get("output_text"))
+                    .or_else(|| s.attributes.get("output"))
+                {
+                    Some(v.clone())
+                } else {
+                    Some(JsonValue::String(String::new()))
+                }
+            }
+            "input_text" | "input" if extended_aliases => {
+                let text = s.input_text();
+                if !text.is_empty() {
+                    Some(JsonValue::String(text))
+                } else if let Some(v) = s
+                    .attributes
+                    .get(field)
+                    .or_else(|| s.attributes.get("input_text"))
+                    .or_else(|| s.attributes.get("input"))
+                {
+                    Some(v.clone())
+                } else {
+                    Some(JsonValue::String(String::new()))
+                }
+            }
+            "tool_args" if extended_aliases => {
+                if !s.tool_args.is_empty() {
+                    Some(JsonValue::String(s.tool_args.clone()))
+                } else if let Some(v) = s.attributes.get("tool_args") {
+                    Some(v.clone())
+                } else {
+                    Some(JsonValue::String(String::new()))
+                }
+            }
+            "tool_result" if extended_aliases => {
+                if !s.tool_result.is_empty() {
+                    Some(JsonValue::String(s.tool_result.clone()))
+                } else if let Some(v) = s.attributes.get("tool_result") {
+                    Some(v.clone())
+                } else {
+                    Some(JsonValue::String(String::new()))
+                }
+            }
+            "tags" if extended_aliases => Some(JsonValue::Array(
+                s.tags.iter().cloned().map(JsonValue::String).collect(),
+            )),
+            "events" if extended_aliases => Some(JsonValue::Array(
+                s.events.iter().map(|e| e.to_json()).collect(),
+            )),
+            "embedding" if extended_aliases => s.embedding.as_ref().map(|emb| {
+                JsonValue::Array(emb.iter().map(|&v| JsonValue::Float(v as f64)).collect())
+            }),
             "experiment_id" => Some(JsonValue::String(s.experiment_id.clone())),
             "dataset_item_id" => Some(JsonValue::String(s.dataset_item_id.clone())),
             "is_deleted" => Some(
@@ -10165,27 +10314,89 @@ impl RowAccessor for SpanAccessor<'_> {
                     .cloned()
                     .unwrap_or(JsonValue::Int(0)),
             ),
-            other => s.attributes.get(other).cloned(),
+            _ => None,
         }
-    }
-
-    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
-        self.0.attributes.get(key).cloned()
     }
 }
 
-struct ScoreAccessor<'a>(&'a EvalScore);
-
-impl RowAccessor for ScoreAccessor<'_> {
+impl RowAccessor for SpanAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
-        def.score_matches_live_scope(self.0)
+        def.span_matches_live_scope(self.span)
+    }
+    fn is_span_row(&self) -> bool {
+        true
     }
     fn get_value(&self, field: &str) -> Option<JsonValue> {
-        let sc = self.0;
+        let s = self.span;
         if field == "1" {
             return Some(JsonValue::Int(1));
         }
-        match field {
+        if let Some(attr_key) = field
+            .strip_prefix("attr:")
+            .or_else(|| field.strip_prefix("attributes."))
+        {
+            return s.attributes.get(attr_key).cloned();
+        }
+        let extended = crate::cluster::apply_level::span_mv_aliases_and_defaults_active();
+        if extended
+            && let Some(ext) = self.exts.iter().find(|e| e.name.eq_ignore_ascii_case(field))
+        {
+            let raw = s
+                .attributes
+                .get(&ext.attr_key)
+                .or_else(|| s.attributes.get(&ext.name));
+            if raw.is_none()
+                && !ext.is_cleared()
+                && let Some(core_val) = Self::core_field_value(s, field, true)
+                && !matches!(core_val, JsonValue::Null)
+            {
+                return Some(core_val);
+            }
+            let val = resolve_builtin_ext_value_mv(
+                ext,
+                raw,
+                s.start_ns.max(s.end_ns) as i64,
+                s.write_epoch(),
+            );
+            return if matches!(val, JsonValue::Null) {
+                None
+            } else {
+                Some(val)
+            };
+        }
+        if let Some(v) = Self::core_field_value(s, field, extended) {
+            return Some(v);
+        }
+        s.attributes.get(field).cloned()
+    }
+
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.span.attributes.get(key).cloned()
+    }
+}
+
+struct ScoreAccessor<'a> {
+    score: &'a EvalScore,
+    exts: &'a [crate::engine::BuiltinColumnExtension],
+}
+
+impl<'a> ScoreAccessor<'a> {
+    #[inline]
+    fn new(score: &'a EvalScore, exts: &'a [crate::engine::BuiltinColumnExtension]) -> Self {
+        Self { score, exts }
+    }
+}
+
+impl RowAccessor for ScoreAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        def.score_matches_live_scope(self.score)
+    }
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        let sc = self.score;
+        if field == "1" {
+            return Some(JsonValue::Int(1));
+        }
+        let core_val = match field {
             "score_id" | "id" => Some(JsonValue::String(sc.score_id.clone())),
             "trace_id" => Some(JsonValue::String(sc.trace_id.to_hex())),
             "span_id" | "observation_span_id" => {
@@ -10219,7 +10430,25 @@ impl RowAccessor for ScoreAccessor<'_> {
             }
             "is_deleted" => Some(JsonValue::Int(0)),
             _ => None,
+        };
+        if core_val.is_some() {
+            return core_val;
         }
+        if crate::cluster::apply_level::span_mv_aliases_and_defaults_active()
+            && let Some(ext) = self.exts.iter().find(|e| e.name.eq_ignore_ascii_case(field))
+        {
+            let meta = sc.parse_rationale_metadata();
+            let raw = meta
+                .as_ref()
+                .and_then(|m| m.get(&ext.attr_key).or_else(|| m.get(&ext.name)));
+            let val = resolve_builtin_ext_value_mv(ext, raw, sc.created_ns as i64, 0);
+            return if matches!(val, JsonValue::Null) {
+                None
+            } else {
+                Some(val)
+            };
+        }
+        None
     }
 }
 
@@ -10404,13 +10633,13 @@ impl MvEvalOutcome {
 
 /// Evaluate a nested ClickHouse MV expression against a [`Span`] (P0 #13).
 pub fn eval_mv_expr_on_span(expr: &str, span: &Span) -> Option<JsonValue> {
-    eval_mv_expr(expr, &SpanAccessor(span))
+    eval_mv_expr(expr, &SpanAccessor::new(span, &[]))
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`Span`], distinguishing missing values
 /// from expressions the per-row evaluator does not support.
 pub fn eval_mv_expr_outcome_on_span(expr: &str, span: &Span) -> MvEvalOutcome {
-    eval_mv_expr_outcome_depth(expr, &SpanAccessor(span), 0)
+    eval_mv_expr_outcome_depth(expr, &SpanAccessor::new(span, &[]), 0)
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`CustomRow`] (P0 #13).

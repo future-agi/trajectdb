@@ -242,3 +242,5 @@ mod e2e_object_store_primary_manifest_refresh;
 mod e2e_vector_hnsw_ivf_lww_erasure;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;
+#[path = "mv_span_aliases_and_defaults.rs"]
+mod mv_span_aliases_and_defaults;

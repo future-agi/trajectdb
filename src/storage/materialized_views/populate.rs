@@ -460,9 +460,11 @@ impl<'a> Population<'a> {
                     .map_err(|(_, e)| e)?
             };
             let canonical_mode = self.catalog.canonical_non_finite_mode();
+            let span_exts = self.catalog.span_extensions_snapshot();
             for sp in chunk {
                 if mv.ingest_span_tracked(
                     sp,
+                    &span_exts,
                     &previous,
                     &mut groups,
                     &mut seen,
@@ -517,9 +519,11 @@ impl<'a> Population<'a> {
                 .read(self.kr.as_ref())
                 .map_err(|(_, e)| e)?;
             let canonical_mode = self.catalog.canonical_non_finite_mode();
+            let score_exts = self.catalog.score_extensions_snapshot();
             for score in chunk {
                 if mv.ingest_score_tracked(
                     score,
+                    &score_exts,
                     &previous,
                     &mut groups,
                     &mut seen,

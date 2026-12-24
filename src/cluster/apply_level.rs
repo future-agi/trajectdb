@@ -80,6 +80,13 @@ pub const APPLY_LEVEL_MAX: u32 = 3;
 /// level-2 behavior.
 pub const LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS: u32 = 3;
 
+/// First level at which Multi-Raft apply resolves span/score materialized view columns using the
+/// same documented SQL aliases (`end_user_id`, `id`, `output_text`, `output`, `input_text`,
+/// `input`, `tool_args`, `tool_result`) and `ALTER TABLE ... ADD/RENAME/CLEAR COLUMN` extension
+/// defaults/coercions as direct reads. Below level 3 (rolling upgrades from `v1.13.2`), replicated
+/// apply preserves level-2 MV column lookup behavior.
+pub const LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS: u32 = 3;
+
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
 pub const APPLY_LEVEL_UNSTAMPED: u32 = 1;
@@ -737,6 +744,7 @@ std::thread_local! {
     static WORKER_LEGACY_RELATIONAL_TYPE_COERCION: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_TUPLE_ELEMENT_OBJECT: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -824,6 +832,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_relational_type_coercion: bool,
     legacy_tuple_element_object: bool,
     legacy_iceberg_monotonic_timestamps: bool,
+    legacy_span_mv_aliases_and_defaults: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -849,6 +858,7 @@ impl ApplyContextSnapshot {
             || self.legacy_relational_type_coercion
             || self.legacy_tuple_element_object
             || self.legacy_iceberg_monotonic_timestamps
+            || self.legacy_span_mv_aliases_and_defaults
     }
 }
 
@@ -864,6 +874,19 @@ pub(crate) fn iceberg_monotonic_timestamps_active() -> bool {
 #[inline]
 pub(crate) fn legacy_iceberg_monotonic_timestamps_active() -> bool {
     !iceberg_monotonic_timestamps_active()
+}
+
+/// Returns `true` when incremental span/score MVs resolve documented SQL column aliases and
+/// `ALTER TABLE` built-in extension defaults/coercions (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn span_mv_aliases_and_defaults_active() -> bool {
+    !replicated_apply_below(LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS)
+        && !WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_span_mv_aliases_and_defaults_active() -> bool {
+    !span_mv_aliases_and_defaults_active()
 }
 
 /// Returns `true` when `ORDER BY` window evaluation must use level-1 legacy rules on this thread
@@ -1084,6 +1107,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_relational_type_coercion: legacy_relational_type_coercion_active(),
         legacy_tuple_element_object: legacy_tuple_element_object_active(),
         legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
+        legacy_span_mv_aliases_and_defaults: legacy_span_mv_aliases_and_defaults_active(),
     }
 }
 
@@ -1111,6 +1135,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_rel_coerce: bool,
         prev_tuple_elem_obj: bool,
         prev_iceberg_ts: bool,
+        prev_span_mv_aliases: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1137,6 +1162,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_RELATIONAL_TYPE_COERCION.with(|c| c.set(self.prev_rel_coerce));
             WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(|c| c.set(self.prev_tuple_elem_obj));
             WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(|c| c.set(self.prev_iceberg_ts));
+            WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS.with(|c| c.set(self.prev_span_mv_aliases));
         }
     }
     let _restore = Restore {
@@ -1177,6 +1203,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_tuple_element_object)),
         prev_iceberg_ts: WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS
             .with(|c| c.replace(ctx.legacy_iceberg_monotonic_timestamps)),
+        prev_span_mv_aliases: WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS
+            .with(|c| c.replace(ctx.legacy_span_mv_aliases_and_defaults)),
     };
     f()
 }
