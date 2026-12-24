@@ -5638,6 +5638,20 @@ impl TrajectDb {
 
         let migrations = Arc::new(MigrationStore::open(&storage_root)?);
         let initial_builtin_exts = load_builtin_schema_extensions(&storage_root)?;
+        mv_catalog.set_span_extensions(
+            initial_builtin_exts
+                .tables
+                .get("spans")
+                .cloned()
+                .unwrap_or_default(),
+        );
+        mv_catalog.set_score_extensions(
+            initial_builtin_exts
+                .tables
+                .get("scores")
+                .cloned()
+                .unwrap_or_default(),
+        );
         let initial_span_clear_epoch = initial_builtin_exts
             .clear_epochs
             .get("spans")
@@ -8288,15 +8302,24 @@ impl TrajectDb {
                     }
                 }
                 if !mv_replay_spans.is_empty() {
-                    // WAL frames carry Merkle pointers for large attributes. Live ingest
-                    // fed the views raw values, so never group replayed rows by a pointer.
-                    let mut attrs = HashMap::new();
-                    hydrate_view_attributes(
-                        &mut mv_replay_spans,
-                        &merkle.read_handle(),
-                        &mut attrs,
-                        |key| mv_catalog.spans_mvs_read_attribute(key),
-                    )?;
+                    // WAL frames carry Merkle pointers for large attributes and payloads. Live
+                    // ingest fed the views raw values, so never group replayed rows by a pointer.
+                    let mh = merkle.read_handle();
+                    if mv_catalog.spans_mvs_need_payloads() {
+                        for sp in &mut mv_replay_spans {
+                            if !sp.is_lww_deleted() {
+                                let _ = hydrate_span_with_handle(sp, &mh)?;
+                            }
+                        }
+                    } else {
+                        let mut attrs = HashMap::new();
+                        hydrate_view_attributes(
+                            &mut mv_replay_spans,
+                            &mh,
+                            &mut attrs,
+                            |key| mv_catalog.spans_mvs_read_attribute(key),
+                        )?;
+                    }
                     mv_catalog.on_spans_ingested(&mv_replay_spans)?;
                 }
             }
@@ -10957,7 +10980,15 @@ impl TrajectDb {
         Ok(())
     }
 
+    fn sync_mv_catalog_builtin_extensions(&self) {
+        self.mv_catalog
+            .set_span_extensions(self.builtin_table_extensions("spans"));
+        self.mv_catalog
+            .set_score_extensions(self.builtin_table_extensions("scores"));
+    }
+
     fn sync_stateless_builtin_extensions_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.sync_mv_catalog_builtin_extensions();
         if let Some(s3_eng) = self.stateless_s3() {
             s3_eng.put_state_object(BUILTIN_SCHEMA_EXTENSIONS_FILE, bytes)?;
         }
