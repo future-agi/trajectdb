@@ -2606,3 +2606,945 @@ fn kafka_multi_broker_leader_routing_read_committed_parallel_and_lag() {
     b1_handle.join().unwrap();
     b2_handle.join().unwrap();
 }
+
+/// Multi-partition concurrent poll rounds (3 partitions and 20 partitions > 16 chunk boundary)
+/// advance each partition checkpoint independently without reverting sibling partitions, while
+/// preserving per-partition `skipped_count` and `last_decode_error`.
+#[test]
+fn kafka_multi_partition_concurrent_polls_preserve_all_checkpoints_and_metadata() {
+    use trajectdb::streaming::kafka_nats::KAFKA_API_METADATA;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    for num_partitions in [3i32, 20i32] {
+        let dir = TempDirGuard::new(&format!("multipart_p{num_partitions}"));
+        let mk_rec = |payload: &[u8]| KafkaProduceRecord {
+            key: None,
+            value: Some(payload.to_vec()),
+            timestamp_ms: None,
+            headers: Vec::new(),
+        };
+
+        type MultiPartBatchMap = HashMap<i32, Vec<(i64, Vec<u8>, i64)>>;
+        struct MultiPartCluster {
+            topic: String,
+            num_partitions: i32,
+            /// partition -> list of (base_offset, encoded_batch, next_offset)
+            batches: Mutex<MultiPartBatchMap>,
+            committed: Mutex<HashMap<i32, i64>>,
+            stop: AtomicBool,
+        }
+
+        let mut initial_batches: HashMap<i32, Vec<(i64, Vec<u8>, i64)>> = HashMap::new();
+        for p in 0..num_partitions {
+            // Poll 1: partition 0 includes a malformed JSON record (offset 0) followed by a valid
+            // record (offset 1); other partitions include a valid record at offset 0.
+            let b = if p == 0 {
+                let good = r#"{"name":"p0_r1","start_ns":1700000000000000100,"end_ns":1700000000000000200}"#;
+                encode_record_batch_v2_with_codec(
+                    0,
+                    &[mk_rec(b"{bad_json"), mk_rec(good.as_bytes())],
+                    0,
+                )
+                .unwrap()
+            } else {
+                let good = format!(
+                    r#"{{"name":"p{p}_r1","start_ns":1700000000000000100,"end_ns":1700000000000000200}}"#
+                );
+                encode_record_batch_v2_with_codec(0, &[mk_rec(good.as_bytes())], 0).unwrap()
+            };
+            let next = if p == 0 { 2 } else { 1 };
+            initial_batches.insert(p, vec![(0, b, next)]);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+        let shared = Arc::new(MultiPartCluster {
+            topic: format!("mp-topic-{num_partitions}"),
+            num_partitions,
+            batches: Mutex::new(initial_batches),
+            committed: Mutex::new(HashMap::new()),
+            stop: AtomicBool::new(false),
+        });
+        let st_srv = Arc::clone(&shared);
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !st_srv.stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let st_w = Arc::clone(&st_srv);
+                        workers.push(thread::spawn(move || {
+                            let _ = sock.set_nonblocking(false);
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+                            while !st_w.stop.load(Ordering::Acquire) {
+                                let mut len_buf = [0u8; 4];
+                                match sock.read_exact(&mut len_buf) {
+                                    Ok(()) => {}
+                                    Err(ref e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                                let frame_len = u32::from_be_bytes(len_buf) as usize;
+                                let mut body = vec![0u8; frame_len];
+                                if sock.read_exact(&mut body).is_err() {
+                                    break;
+                                }
+                                let mut r = KafkaWireReader::new(&body);
+                                let api_key = r.read_i16().unwrap();
+                                let _api_ver = r.read_i16().unwrap();
+                                let corr_id = r.read_i32().unwrap();
+                                let _client_id = r.read_nullable_string().unwrap();
+
+                                let mut w = KafkaWireWriter::new();
+                                w.write_i32(corr_id);
+                                match api_key {
+                                    KAFKA_API_METADATA => {
+                                        w.write_i32(1); // 1 broker
+                                        w.write_i32(1);
+                                        w.write_string("127.0.0.1").unwrap();
+                                        w.write_i32(port);
+                                        w.write_nullable_string(None).unwrap();
+                                        w.write_i32(1); // controller
+                                        w.write_i32(1); // 1 topic
+                                        w.write_i16(0);
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i8(0);
+                                        w.write_i32(st_w.num_partitions);
+                                        for p in 0..st_w.num_partitions {
+                                            w.write_i16(0);
+                                            w.write_i32(p);
+                                            w.write_i32(1);
+                                            w.write_i32(1);
+                                            w.write_i32(1);
+                                            w.write_i32(1);
+                                            w.write_i32(1);
+                                        }
+                                    }
+                                    KAFKA_API_FIND_COORDINATOR => {
+                                        w.write_i16(0);
+                                        w.write_i32(1);
+                                        w.write_string("127.0.0.1").unwrap();
+                                        w.write_i32(port);
+                                    }
+                                    9 => {
+                                        // OffsetFetch v1
+                                        let _group = r.read_string().unwrap();
+                                        let _tc = r.read_array_len().unwrap();
+                                        let _tn = r.read_string().unwrap();
+                                        let _pc = r.read_array_len().unwrap();
+                                        let pidx = r.read_i32().unwrap();
+                                        let cur = st_w
+                                            .committed
+                                            .lock()
+                                            .unwrap()
+                                            .get(&pidx)
+                                            .copied()
+                                            .unwrap_or(-1);
+                                        w.write_i32(1);
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i32(1);
+                                        w.write_i32(pidx);
+                                        w.write_i64(cur);
+                                        w.write_nullable_string(None).unwrap();
+                                        w.write_i16(0);
+                                    }
+                                    8 => {
+                                        // OffsetCommit v2
+                                        let _group = r.read_string().unwrap();
+                                        let _gen = r.read_i32().unwrap();
+                                        let _member = r.read_string().unwrap();
+                                        let _ret = r.read_i64().unwrap();
+                                        let _tc = r.read_array_len().unwrap();
+                                        let _tn = r.read_string().unwrap();
+                                        let _pc = r.read_array_len().unwrap();
+                                        let pidx = r.read_i32().unwrap();
+                                        let off = r.read_i64().unwrap();
+                                        let _meta = r.read_nullable_string().unwrap();
+                                        st_w.committed.lock().unwrap().insert(pidx, off);
+                                        w.write_i32(1);
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i32(1);
+                                        w.write_i32(pidx);
+                                        w.write_i16(0);
+                                    }
+                                    2 => {
+                                        // ListOffsets v1
+                                        let _rep = r.read_i32().unwrap();
+                                        let _tc = r.read_array_len().unwrap();
+                                        let _tn = r.read_string().unwrap();
+                                        let _pc = r.read_array_len().unwrap();
+                                        let pidx = r.read_i32().unwrap();
+                                        w.write_i32(1);
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i32(1);
+                                        w.write_i32(pidx);
+                                        w.write_i16(0);
+                                        w.write_i64(-1);
+                                        w.write_i64(0);
+                                    }
+                                    1 => {
+                                        // Fetch v4
+                                        let _rep = r.read_i32().unwrap();
+                                        let _max_wait = r.read_i32().unwrap();
+                                        let _min_bytes = r.read_i32().unwrap();
+                                        let _max_bytes = r.read_i32().unwrap();
+                                        let _iso = r.read_i8().unwrap();
+                                        let _tc = r.read_array_len().unwrap();
+                                        let _tn = r.read_string().unwrap();
+                                        let _pc = r.read_array_len().unwrap();
+                                        let pidx = r.read_i32().unwrap();
+                                        let fetch_off = r.read_i64().unwrap();
+                                        let _pmax = r.read_i32().unwrap();
+                                        let guard = st_w.batches.lock().unwrap();
+                                        let plist = guard.get(&pidx).cloned().unwrap_or_default();
+                                        drop(guard);
+                                        let hwm = plist.last().map(|x| x.2).unwrap_or(0);
+                                        let mut rec_bytes = Vec::new();
+                                        for (base, bytes, end) in &plist {
+                                            if *end > fetch_off {
+                                                let _ = base;
+                                                rec_bytes.extend_from_slice(bytes);
+                                            }
+                                        }
+                                        w.write_i32(0); // throttle_ms
+                                        w.write_i32(1);
+                                        w.write_string(&st_w.topic).unwrap();
+                                        w.write_i32(1);
+                                        w.write_i32(pidx);
+                                        w.write_i16(0);
+                                        w.write_i64(hwm);
+                                        w.write_i64(hwm);
+                                        w.write_i32(0); // aborted_txs
+                                        w.write_nullable_bytes(Some(&rec_bytes)).unwrap();
+                                    }
+                                    _ => break,
+                                }
+                                let resp = w.into_bytes();
+                                let mut framed = Vec::with_capacity(4 + resp.len());
+                                framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                                framed.extend_from_slice(&resp);
+                                if sock.write_all(&framed).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.set_allow_private_stream_brokers(true);
+        db.register_stream_source(StreamSourceDef {
+            source_id: format!("src_mp_{num_partitions}"),
+            tenant_id: "t1".into(),
+            org_id: None,
+            payload_format: PayloadFormat::Auto,
+            kind: StreamSourceKind::Kafka {
+                brokers: vec![addr.to_string()],
+                topic: shared.topic.clone(),
+                partitions: Vec::new(),
+                consumer_group: format!("cg_mp_{num_partitions}"),
+                sasl_plain: None,
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: 2000,
+                allow_private_endpoints_for_test: true,
+            },
+            enabled: true,
+            created_ns: 1,
+        })
+        .unwrap();
+
+        // Poll #1: consumes initial records on all partitions (partition 0 skips offset 0 + consumes offset 1).
+        let s1 = db.poll_stream_sources_once().unwrap();
+        assert_eq!(s1.spans_ingested, num_partitions as usize);
+
+        // Poll #2: produce new records ONLY on partitions 1..num_partitions; partition 0 stays idle.
+        {
+            let mut bmap = shared.batches.lock().unwrap();
+            for p in 1..num_partitions {
+                let good = format!(
+                    r#"{{"name":"p{p}_r2","start_ns":1700000000000000300,"end_ns":1700000000000000400}}"#
+                );
+                let batch = encode_record_batch_v2_with_codec(1, &[mk_rec(good.as_bytes())], 0).unwrap();
+                bmap.get_mut(&p).unwrap().push((1, batch, 2));
+            }
+        }
+        let s2 = db.poll_stream_sources_once().unwrap();
+        assert_eq!(
+            s2.spans_ingested,
+            (num_partitions - 1) as usize,
+            "poll #2 must consume only new records on partitions 1..{num_partitions}"
+        );
+
+        // Poll #3: produce new records on ALL partitions (including partition 0 at offset 2).
+        {
+            let mut bmap = shared.batches.lock().unwrap();
+            for p in 0..num_partitions {
+                let next_off = 2i64;
+                let good = format!(
+                    r#"{{"name":"p{p}_r3","start_ns":1700000000000000500,"end_ns":1700000000000000600}}"#
+                );
+                let batch =
+                    encode_record_batch_v2_with_codec(next_off, &[mk_rec(good.as_bytes())], 0)
+                        .unwrap();
+                bmap.get_mut(&p)
+                    .unwrap()
+                    .push((next_off, batch, next_off + 1));
+            }
+        }
+        let s3 = db.poll_stream_sources_once().unwrap();
+        assert_eq!(
+            s3.spans_ingested, num_partitions as usize,
+            "poll #3 must advance every partition without re-reading prior offsets"
+        );
+
+        // Poll #4 (idle): must ingest 0 spans (no checkpoint regression on any partition!).
+        let s4 = db.poll_stream_sources_once().unwrap();
+        assert_eq!(s4.spans_ingested, 0, "idle poll #4 must ingest zero spans");
+
+        // Verify total span count AND partition 0's skipped_count / last_decode_error preserved!
+        let total = db.query("SELECT COUNT(*) FROM spans").unwrap();
+        let expected_total = (num_partitions as i64) * 3 - 1;
+        assert_eq!(total.rows[0][0].as_i64(), Some(expected_total));
+
+        let sources = db.list_stream_sources(None).unwrap();
+        let src = sources
+            .iter()
+            .find(|v| {
+                v.get("source_id").and_then(|s| s.as_str())
+                    == Some(format!("src_mp_{num_partitions}").as_str())
+            })
+            .expect("source listed");
+        let pstats = src.get("partition_status").unwrap().as_array().unwrap();
+        assert_eq!(pstats.len(), num_partitions as usize);
+        let p0 = pstats
+            .iter()
+            .find(|ps| ps.get("partition").and_then(|v| v.as_i64()) == Some(0))
+            .expect("partition 0 status");
+        assert_eq!(p0.get("next_offset").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(
+            p0.get("skipped_count").and_then(|v| v.as_i64()),
+            Some(1),
+            "partition 0 skipped_count must survive sibling partition commits: {p0:?}"
+        );
+        assert!(
+            p0.get("last_error")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "partition 0 last_decode_error must survive sibling partition commits: {p0:?}"
+        );
+        for p in 1..num_partitions {
+            let ps = pstats
+                .iter()
+                .find(|x| x.get("partition").and_then(|v| v.as_i64()) == Some(i64::from(p)))
+                .expect("partition status");
+            assert_eq!(ps.get("next_offset").and_then(|v| v.as_i64()), Some(3));
+        }
+
+        shared.stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+    }
+}
+
+/// Session pool metadata failover tries `brokers[1..]` when `brokers[0]` accepts TCP but fails
+/// `Metadata`, and isolates cached broker sessions/metadata across SASL password and timeout scope.
+#[test]
+fn kafka_session_pool_metadata_failover_and_scope_isolation() {
+    use trajectdb::streaming::SecretString;
+    use trajectdb::streaming::kafka_nats::{KAFKA_API_METADATA, KafkaSaslPlain};
+    use trajectdb::{DbConfig, TrajectDb};
+
+    // Broker 0: accepts TCP, reads the Metadata request frame, and closes immediately.
+    let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    bad_listener.set_nonblocking(true).unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap();
+
+    // Broker 1: serves Metadata (2 partitions), SASL PLAIN, FindCoordinator, OffsetFetch, ListOffsets, Fetch.
+    let good_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    good_listener.set_nonblocking(true).unwrap();
+    let good_addr = good_listener.local_addr().unwrap();
+    let good_port = i32::from(good_addr.port());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let good_conns = Arc::new(AtomicUsize::new(0));
+    let auth_payloads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let stop_bad = Arc::clone(&stop);
+    let h_bad = thread::spawn(move || {
+        while !stop_bad.load(Ordering::Acquire) {
+            match bad_listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut hdr = [0u8; 4];
+                    let _ = sock.read_exact(&mut hdr);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let stop_good = Arc::clone(&stop);
+    let conns_good = Arc::clone(&good_conns);
+    let auth_log = Arc::clone(&auth_payloads);
+    let h_good = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_good.load(Ordering::Acquire) {
+            match good_listener.accept() {
+                Ok((mut sock, _)) => {
+                    conns_good.fetch_add(1, Ordering::AcqRel);
+                    let st_w = Arc::clone(&stop_good);
+                    let al_w = Arc::clone(&auth_log);
+                    workers.push(thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+                        while !st_w.load(Ordering::Acquire) {
+                            let mut len_buf = [0u8; 4];
+                            match sock.read_exact(&mut len_buf) {
+                                Ok(()) => {}
+                                Err(ref e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let frame_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; frame_len];
+                            if sock.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let mut r = KafkaWireReader::new(&body);
+                            let api_key = r.read_i16().unwrap();
+                            let _ver = r.read_i16().unwrap();
+                            let corr_id = r.read_i32().unwrap();
+                            let _cid = r.read_nullable_string().unwrap();
+                            let mut w = KafkaWireWriter::new();
+                            w.write_i32(corr_id);
+                            match api_key {
+                                KAFKA_API_METADATA => {
+                                    w.write_i32(1);
+                                    w.write_i32(2);
+                                    w.write_string("127.0.0.1").unwrap();
+                                    w.write_i32(good_port);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i32(2);
+                                    w.write_i32(1);
+                                    w.write_i16(0);
+                                    w.write_string("failover-topic").unwrap();
+                                    w.write_i8(0);
+                                    w.write_i32(2);
+                                    for p in 0..2i32 {
+                                        w.write_i16(0);
+                                        w.write_i32(p);
+                                        w.write_i32(2);
+                                        w.write_i32(1);
+                                        w.write_i32(2);
+                                        w.write_i32(1);
+                                        w.write_i32(2);
+                                    }
+                                }
+                                KAFKA_API_FIND_COORDINATOR => {
+                                    w.write_i16(0);
+                                    w.write_i32(2);
+                                    w.write_string("127.0.0.1").unwrap();
+                                    w.write_i32(good_port);
+                                }
+                                17 => {
+                                    // SaslHandshake v1 -> PLAIN
+                                    w.write_i16(0);
+                                    w.write_i32(1);
+                                    w.write_string("PLAIN").unwrap();
+                                }
+                                36 => {
+                                    // SaslAuthenticate v0
+                                    if let Ok(Some(raw)) = r.read_nullable_bytes() {
+                                        al_w.lock()
+                                            .unwrap()
+                                            .push(String::from_utf8_lossy(&raw).into_owned());
+                                    }
+                                    w.write_i16(0);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_nullable_bytes(Some(&[])).unwrap();
+                                }
+                                9 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    w.write_i32(1);
+                                    w.write_string("failover-topic").unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i64(-1);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i16(0);
+                                }
+                                2 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    w.write_i32(1);
+                                    w.write_string("failover-topic").unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(-1);
+                                    w.write_i64(0);
+                                }
+                                1 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _mw = r.read_i32().unwrap();
+                                    let _mb = r.read_i32().unwrap();
+                                    let _mxb = r.read_i32().unwrap();
+                                    let _iso = r.read_i8().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let _off = r.read_i64().unwrap();
+                                    let _pmax = r.read_i32().unwrap();
+                                    w.write_i32(0);
+                                    w.write_i32(1);
+                                    w.write_string("failover-topic").unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(0);
+                                    w.write_i64(0);
+                                    w.write_i32(0);
+                                    w.write_nullable_bytes(Some(&[])).unwrap();
+                                }
+                                _ => break,
+                            }
+                            let resp = w.into_bytes();
+                            let mut framed = Vec::with_capacity(4 + resp.len());
+                            framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&resp);
+                            if sock.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let dir = TempDirGuard::new("pool_failover_scope");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    cfg.encryption_key = Some([0x42u8; 32]);
+    let db = TrajectDb::open(cfg).unwrap();
+    db.set_allow_private_stream_brokers(true);
+
+    // 1. Source with [bad_addr, good_addr] must fail over to brokers[1] and discover both partitions.
+    db.register_stream_source(StreamSourceDef {
+        source_id: "src_failover".into(),
+        tenant_id: "t1".into(),
+        org_id: None,
+        payload_format: PayloadFormat::Auto,
+        kind: StreamSourceKind::Kafka {
+            brokers: vec![bad_addr.to_string(), good_addr.to_string()],
+            topic: "failover-topic".into(),
+            partitions: Vec::new(),
+            consumer_group: "cg_fo".into(),
+            sasl_plain: None,
+            use_tls: false,
+            tls_server_name: None,
+            timeout_ms: 1500,
+            allow_private_endpoints_for_test: true,
+        },
+        enabled: true,
+        created_ns: 1,
+    })
+    .unwrap();
+    let _ = db.poll_stream_sources_once().unwrap();
+    let sources = db.list_stream_sources(None).unwrap();
+    let src_fo = sources
+        .iter()
+        .find(|v| v.get("source_id").and_then(|s| s.as_str()) == Some("src_failover"))
+        .expect("failover source listed");
+    let pstats = src_fo
+        .get("partition_status")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        pstats.len(),
+        2,
+        "failover to brokers[1] must discover both Metadata partitions: {src_fo:?}"
+    );
+
+    // 2. Two sources on the same broker address with distinct SASL passwords must authenticate
+    //    separately instead of sharing a cached broker session.
+    let conns_before = good_conns.load(Ordering::Acquire);
+    for (sid, pw, tmo) in [
+        ("src_pw_a", "secret-alpha", 1500u64),
+        ("src_pw_b", "secret-beta", 2500u64),
+    ] {
+        db.register_stream_source(StreamSourceDef {
+            source_id: sid.into(),
+            tenant_id: "t1".into(),
+            org_id: None,
+            payload_format: PayloadFormat::Auto,
+            kind: StreamSourceKind::Kafka {
+                brokers: vec![good_addr.to_string()],
+                topic: "failover-topic".into(),
+                partitions: vec![0],
+                consumer_group: format!("cg_{sid}"),
+                sasl_plain: Some(KafkaSaslPlain {
+                    username: "svc".into(),
+                    password: SecretString::new(pw),
+                }),
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: tmo,
+                allow_private_endpoints_for_test: true,
+            },
+            enabled: true,
+            created_ns: 2,
+        })
+        .unwrap();
+    }
+    let _ = db.poll_stream_sources_once().unwrap();
+    let conns_after = good_conns.load(Ordering::Acquire);
+    let auths = auth_payloads.lock().unwrap().clone();
+    assert!(
+        conns_after.saturating_sub(conns_before) >= 2,
+        "distinct SASL/timeout scopes must open isolated sessions (before={conns_before}, after={conns_after})"
+    );
+    assert!(
+        auths.iter().any(|a| a.contains("secret-alpha"))
+            && auths.iter().any(|a| a.contains("secret-beta")),
+        "both SASL credentials must authenticate independently: {auths:?}"
+    );
+
+    stop.store(true, Ordering::Release);
+    h_bad.join().unwrap();
+    h_good.join().unwrap();
+}
+
+/// Under KIP-98 `read_committed`, non-transactional batches with `base_offset >= last_stable_offset`
+/// are withheld until LSO advances, and uncheckpointed pruned empty partitions (`earliest == hwm > 0`)
+/// report `lag == 0`.
+#[test]
+fn kafka_read_committed_lso_non_transactional_and_pruned_empty_partition_lag() {
+    use trajectdb::streaming::kafka_nats::KAFKA_API_METADATA;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = TempDirGuard::new("kip98_lso_and_lag");
+    let mk_rec = |payload: &[u8]| KafkaProduceRecord {
+        key: None,
+        value: Some(payload.to_vec()),
+        timestamp_ms: None,
+        headers: Vec::new(),
+    };
+    let plain_0 = encode_record_batch_v2_with_codec(
+        0,
+        &[mk_rec(
+            br#"{"name":"below_lso","start_ns":1700000000000000100,"end_ns":1700000000000000200}"#,
+        )],
+        0,
+    )
+    .unwrap();
+    let plain_1 = encode_record_batch_v2_with_codec(
+        1,
+        &[mk_rec(
+            br#"{"name":"at_lso","start_ns":1700000000000000300,"end_ns":1700000000000000400}"#,
+        )],
+        0,
+    )
+    .unwrap();
+
+    struct LsoShared {
+        topic: String,
+        lso_p0: Mutex<i64>,
+        batches_p0: Vec<(i64, Vec<u8>)>,
+        stop: AtomicBool,
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = i32::from(addr.port());
+    let shared = Arc::new(LsoShared {
+        topic: "kip98-topic".into(),
+        lso_p0: Mutex::new(1), // offset 0 < LSO(1), offset 1 >= LSO(1)
+        batches_p0: vec![(0, plain_0), (1, plain_1)],
+        stop: AtomicBool::new(false),
+    });
+    let st_srv = Arc::clone(&shared);
+    let srv = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !st_srv.stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let st_w = Arc::clone(&st_srv);
+                    workers.push(thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+                        while !st_w.stop.load(Ordering::Acquire) {
+                            let mut len_buf = [0u8; 4];
+                            match sock.read_exact(&mut len_buf) {
+                                Ok(()) => {}
+                                Err(ref e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let frame_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; frame_len];
+                            if sock.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let mut r = KafkaWireReader::new(&body);
+                            let api_key = r.read_i16().unwrap();
+                            let _ver = r.read_i16().unwrap();
+                            let corr_id = r.read_i32().unwrap();
+                            let _cid = r.read_nullable_string().unwrap();
+                            let mut w = KafkaWireWriter::new();
+                            w.write_i32(corr_id);
+                            match api_key {
+                                KAFKA_API_METADATA => {
+                                    w.write_i32(1);
+                                    w.write_i32(1);
+                                    w.write_string("127.0.0.1").unwrap();
+                                    w.write_i32(port);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(1);
+                                    w.write_i16(0);
+                                    w.write_string(&st_w.topic).unwrap();
+                                    w.write_i8(0);
+                                    w.write_i32(2); // p0 (LSO test) + p1 (pruned empty earliest=hwm=50)
+                                    for p in 0..2i32 {
+                                        w.write_i16(0);
+                                        w.write_i32(p);
+                                        w.write_i32(1);
+                                        w.write_i32(1);
+                                        w.write_i32(1);
+                                        w.write_i32(1);
+                                        w.write_i32(1);
+                                    }
+                                }
+                                KAFKA_API_FIND_COORDINATOR => {
+                                    w.write_i16(0);
+                                    w.write_i32(1);
+                                    w.write_string("127.0.0.1").unwrap();
+                                    w.write_i32(port);
+                                }
+                                9 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    w.write_i32(1);
+                                    w.write_string(&st_w.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i64(-1);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i16(0);
+                                }
+                                8 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _gen = r.read_i32().unwrap();
+                                    let _member = r.read_string().unwrap();
+                                    let _ret = r.read_i64().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let _off = r.read_i64().unwrap();
+                                    let _meta = r.read_nullable_string().unwrap();
+                                    w.write_i32(1);
+                                    w.write_string(&st_w.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                }
+                                2 => {
+                                    // ListOffsets v1: p0 earliest=0, p1 earliest=50 (pruned empty partition)
+                                    let _rep = r.read_i32().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let earliest = if pidx == 1 { 50i64 } else { 0i64 };
+                                    w.write_i32(1);
+                                    w.write_string(&st_w.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(-1);
+                                    w.write_i64(earliest);
+                                }
+                                1 => {
+                                    // Fetch v4
+                                    let _rep = r.read_i32().unwrap();
+                                    let _mw = r.read_i32().unwrap();
+                                    let _mb = r.read_i32().unwrap();
+                                    let _mxb = r.read_i32().unwrap();
+                                    let _iso = r.read_i8().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let fetch_off = r.read_i64().unwrap();
+                                    let _pmax = r.read_i32().unwrap();
+                                    w.write_i32(0);
+                                    w.write_i32(1);
+                                    w.write_string(&st_w.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    if pidx == 0 {
+                                        let lso = *st_w.lso_p0.lock().unwrap();
+                                        let mut rec_bytes = Vec::new();
+                                        for (base, bytes) in &st_w.batches_p0 {
+                                            if *base >= fetch_off {
+                                                rec_bytes.extend_from_slice(bytes);
+                                            }
+                                        }
+                                        w.write_i64(2); // hwm = 2
+                                        w.write_i64(lso);
+                                        w.write_i32(0);
+                                        w.write_nullable_bytes(Some(&rec_bytes)).unwrap();
+                                    } else {
+                                        // Pruned empty partition: earliest=50, hwm=50, lso=50, no records.
+                                        w.write_i64(50);
+                                        w.write_i64(50);
+                                        w.write_i32(0);
+                                        w.write_nullable_bytes(Some(&[])).unwrap();
+                                    }
+                                }
+                                _ => break,
+                            }
+                            let resp = w.into_bytes();
+                            let mut framed = Vec::with_capacity(4 + resp.len());
+                            framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&resp);
+                            if sock.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.set_allow_private_stream_brokers(true);
+    db.register_stream_source(StreamSourceDef {
+        source_id: "src_kip98".into(),
+        tenant_id: "t1".into(),
+        org_id: None,
+        payload_format: PayloadFormat::Auto,
+        kind: StreamSourceKind::Kafka {
+            brokers: vec![addr.to_string()],
+            topic: shared.topic.clone(),
+            partitions: Vec::new(),
+            consumer_group: "cg_kip98".into(),
+            sasl_plain: None,
+            use_tls: false,
+            tls_server_name: None,
+            timeout_ms: 2000,
+            allow_private_endpoints_for_test: true,
+        },
+        enabled: true,
+        created_ns: 1,
+    })
+    .unwrap();
+
+    // Poll #1 with LSO=1 on p0: only offset 0 ("below_lso") is ingested; non-transactional offset 1
+    // at base_offset == LSO must be withheld!
+    let s1 = db.poll_stream_sources_once().unwrap();
+    assert_eq!(s1.spans_ingested, 1);
+    let r1 = db
+        .query("SELECT name FROM spans ORDER BY start_ns ASC")
+        .unwrap();
+    assert_eq!(r1.rows.len(), 1);
+    assert_eq!(r1.rows[0][0].as_str(), Some("below_lso"));
+
+    // Verify pruned empty partition 1 reports lag == 0 (starting from earliest=50, not 0).
+    let sources = db.list_stream_sources(None).unwrap();
+    let src = sources
+        .iter()
+        .find(|v| v.get("source_id").and_then(|s| s.as_str()) == Some("src_kip98"))
+        .expect("source listed");
+    let pstats = src.get("partition_status").unwrap().as_array().unwrap();
+    let p1 = pstats
+        .iter()
+        .find(|ps| ps.get("partition").and_then(|v| v.as_i64()) == Some(1))
+        .expect("partition 1 status");
+    assert_eq!(
+        p1.get("lag").and_then(|v| v.as_i64()),
+        Some(0),
+        "pruned empty partition (earliest==hwm==50) must report lag=0: {p1:?}"
+    );
+
+    // Advance LSO to 2 on p0 -> offset 1 ("at_lso") is now consumed!
+    *shared.lso_p0.lock().unwrap() = 2;
+    let s2 = db.poll_stream_sources_once().unwrap();
+    assert_eq!(s2.spans_ingested, 1);
+    let r2 = db
+        .query("SELECT COUNT(*) FROM spans WHERE name = 'at_lso'")
+        .unwrap();
+    assert_eq!(r2.rows[0][0].as_i64(), Some(1));
+
+    shared.stop.store(true, Ordering::Release);
+    srv.join().unwrap();
+}

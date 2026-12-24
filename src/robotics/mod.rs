@@ -223,6 +223,7 @@ impl SensorFrame {
                     }
             }
         }
+        let legacy_null_defaults = crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active();
         Ok(Self {
             frame_id: v
                 .get("frame_id")
@@ -235,7 +236,7 @@ impl SensorFrame {
             step_index: v.get("step_index").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             timestamp_ns: v.get("timestamp_ns").and_then(|x| x.as_u64()).unwrap_or(now),
             control_hz: match v.get("control_hz") {
-                Some(JsonValue::Null) => f32::NAN,
+                Some(JsonValue::Null) if !legacy_null_defaults => f32::NAN,
                 Some(x) => x.as_f64().unwrap_or(50.0) as f32,
                 None => 50.0,
             },
@@ -252,12 +253,12 @@ impl SensorFrame {
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
             battery_pct: match v.get("battery_pct") {
-                Some(JsonValue::Null) => f32::NAN,
+                Some(JsonValue::Null) if !legacy_null_defaults => f32::NAN,
                 Some(x) => x.as_f64().unwrap_or(100.0) as f32,
                 None => 100.0,
             },
             thermal_c: match v.get("thermal_c") {
-                Some(JsonValue::Null) => f32::NAN,
+                Some(JsonValue::Null) if !legacy_null_defaults => f32::NAN,
                 Some(x) => x.as_f64().unwrap_or(35.0) as f32,
                 None => 35.0,
             },
@@ -431,7 +432,7 @@ pub fn export_lerobot_episode(episode_id: &str, frames: &[SensorFrame]) -> JsonV
     m.insert("length".into(), JsonValue::Int(sorted.len() as i64));
     if let Some(first) = sorted.first() {
         m.insert("embodiment_id".into(), JsonValue::String(first.embodiment_id.clone()));
-        m.insert("fps".into(), JsonValue::Float(first.control_hz as f64));
+        m.insert("fps".into(), f32_to_json(first.control_hz));
         m.insert("task".into(), JsonValue::String(first.task_instruction.clone()));
     }
     let steps: Vec<JsonValue> = sorted

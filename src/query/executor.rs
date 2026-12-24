@@ -17030,25 +17030,49 @@ fn execute_statement_inner_body(
             })
         }
         Statement::HybridSearch { query, limit } => {
-            let caller = resolve_caller_identity(db, active_role)?;
-            let span_rls: Vec<RlsPolicy> = if caller.is_admin {
-                Vec::new()
-            } else if let Some(role_name) = active_role {
-                let g = db
-                    .inner
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                g.all_policies_effective()?
-                    .into_iter()
-                    .filter(|p| {
-                        p.role_name.eq_ignore_ascii_case(role_name)
-                            && p.table_name.eq_ignore_ascii_case("spans")
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let rows = if span_rls.is_empty() {
+            let (is_unscoped_su, span_rls): (bool, Vec<RlsPolicy>) =
+                if let Some(role_name) = active_role {
+                    let g = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    let Some(role) = g.get_role_effective(role_name)? else {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: unknown role '{role_name}'"
+                        )));
+                    };
+                    if role.is_superuser {
+                        (true, Vec::new())
+                    } else {
+                        let pols: Vec<RlsPolicy> = g
+                            .policies_for_role_effective(role_name)?
+                            .into_iter()
+                            .filter(|p| {
+                                p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*"
+                            })
+                            .collect();
+                        if pols.is_empty() {
+                            let allow_legacy_unscoped_admin = role.can_admin
+                                && crate::cluster::apply_level::replicated_apply_below(
+                                    crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+                                )
+                                && !g.has_policy_for_role_effective(&role.role_name)?;
+                            if allow_legacy_unscoped_admin {
+                                (true, Vec::new())
+                            } else {
+                                return Err(DbError::PermissionDenied(format!(
+                                    "permission denied: role '{}' requires SUPERUSER or an active row-level security policy on 'spans' or '*' for HYBRID SEARCH",
+                                    role.role_name
+                                )));
+                            }
+                        } else {
+                            (false, pols)
+                        }
+                    }
+                } else {
+                    (true, Vec::new())
+                };
+            let rows = if is_unscoped_su {
                 let hits = db.search_hybrid_with_filter(
                     &query,
                     limit,
@@ -17071,12 +17095,13 @@ fn execute_statement_inner_body(
                     })
                     .collect()
             } else {
-                // Tenant-scoped HYBRID SEARCH: enforce spans RLS strictly before computing BM25
-                // statistics and vector distances so other tenants' rows and vocabulary remain isolated.
+                // Tenant-scoped HYBRID SEARCH: enforce spans/'*' RLS, legacy CRC checks, LWW dedup
+                // & tombstones, Merkle hydration BEFORE RLS evaluation, and strict qctx memory
+                // budgets so other tenants' rows and vocabulary remain isolated.
                 validate_fulltext_query_operands("search_hybrid", &query)?;
                 let lim = limit.clamp(1, 1000);
                 let parsed = crate::storage::fulltext::ParsedBm25Query::parse(&query);
-                let (segs, mem, merkle, vec_dim) = {
+                let (mut segs, mem, merkle, vec_dim, lww_dedup, lww_tombstones, key_ring) = {
                     let g = db
                         .inner
                         .read()
@@ -17091,83 +17116,214 @@ fn execute_statement_inner_body(
                         g.snapshot_all_memtable(),
                         g.merkle.read_handle(),
                         dim,
+                        g.lww_read_dedup_needed.load(AtomicOrdering::Acquire)
+                            || g.has_active_lww_tombstones(),
+                        g.active_lww_tombstone_snapshot(),
+                        g.config.resolved_key_ring(),
                     )
                 };
+                segs.sort_by_key(|s| s.zonemap.segment_id);
+                let span_exts = db.builtin_table_extensions("spans");
                 let qvec = crate::storage::vector::embed_text_sketch(&query, vec_dim);
-                let mut visible_spans: Vec<Span> = Vec::new();
-                for seg in &segs {
-                    qctx.check()?;
-                    for mut sp in seg.read_all_spans()? {
-                        if let Some(ref ex) = qctx.exclude_migrated_ring
-                            && ex.should_exclude_trace_id(&sp.trace_id)
-                        {
-                            continue;
+
+                // Resolve LWW winners first (streaming key-only map, bounded by qctx) when active.
+                let mut lww_winners: HashMap<SpanLwwKey, (u64, u8, u64, usize)> = HashMap::new();
+                let mut retained_bytes = 0usize;
+                if lww_dedup {
+                    for seg in &segs {
+                        seg.verify_legacy_crc()?;
+                        let seg_id = seg.zonemap.segment_id;
+                        let mut row_idx = 0usize;
+                        seg.for_each_row_group(None, None, |batch| {
+                            qctx.check()?;
+                            for sp in batch {
+                                while seg.is_row_deleted(row_idx) {
+                                    row_idx += 1;
+                                }
+                                let key = sp.lww_key();
+                                let rank = (
+                                    span_lww_version(&sp),
+                                    u8::from(span_is_lww_deleted(&sp)),
+                                    seg_id,
+                                    row_idx,
+                                );
+                                if let Some(old) = lww_winners.get_mut(&key) {
+                                    if rank > *old {
+                                        *old = rank;
+                                    }
+                                } else {
+                                    let entry_b = 256usize
+                                        .saturating_add(key.tenant_scope.len())
+                                        .saturating_add(
+                                            key.raw_span_id.as_ref().map_or(0, String::len),
+                                        );
+                                    qctx.reserve_memory(entry_b)?;
+                                    retained_bytes = retained_bytes.saturating_add(entry_b);
+                                    lww_winners.insert(key, rank);
+                                }
+                                row_idx += 1;
+                            }
+                            Ok(true)
+                        })?;
+                    }
+                    for (mem_idx, sp_arc) in mem.iter().enumerate() {
+                        qctx.check()?;
+                        let key = sp_arc.lww_key();
+                        let rank = (
+                            span_lww_version(sp_arc),
+                            u8::from(span_is_lww_deleted(sp_arc)),
+                            u64::MAX,
+                            mem_idx,
+                        );
+                        if let Some(old) = lww_winners.get_mut(&key) {
+                            if rank > *old {
+                                *old = rank;
+                            }
+                        } else {
+                            let entry_b = 256usize
+                                .saturating_add(key.tenant_scope.len())
+                                .saturating_add(key.raw_span_id.as_ref().map_or(0, String::len));
+                            qctx.reserve_memory(entry_b)?;
+                            retained_bytes = retained_bytes.saturating_add(entry_b);
+                            lww_winners.insert(key, rank);
                         }
-                        let row = span_to_row(&sp);
-                        if row_satisfies_rls(&row, &span_rls) {
-                            crate::engine::hydrate_span_with_handle(&mut sp, &merkle)?;
-                            visible_spans.push(sp);
+                    }
+                    if !lww_tombstones.is_empty() && !lww_winners.is_empty() {
+                        let tombs =
+                            lww_tombstones.lookup_many(lww_winners.keys(), key_ring.as_ref())?;
+                        if !tombs.is_empty() {
+                            lww_winners
+                                .retain(|k, &mut (ver, _, _, _)| tombs.get(k).is_none_or(|&tv| ver > tv));
                         }
                     }
                 }
-                for sp_arc in &mem {
-                    qctx.check()?;
-                    let mut sp = (**sp_arc).clone();
-                    if let Some(ref ex) = qctx.exclude_migrated_ring
-                        && ex.should_exclude_trace_id(&sp.trace_id)
-                    {
-                        continue;
-                    }
-                    let row = span_to_row(&sp);
-                    if row_satisfies_rls(&row, &span_rls) {
-                        crate::engine::hydrate_span_with_handle(&mut sp, &merkle)?;
-                        visible_spans.push(sp);
-                    }
-                }
+
+                let rls_needs_embedding = span_rls.iter().any(|p| {
+                    p.filter_column
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("embedding"))
+                });
                 let mut acc = parsed.new_accum();
                 let mut jpaths = Vec::new();
                 let mut vec_ranked: Vec<(TraceId, SpanId, f32)> = Vec::new();
-                let mut previews: HashMap<(TraceId, SpanId), String> =
-                    HashMap::with_capacity(visible_spans.len());
-                for sp in &visible_spans {
-                    accumulate_span_bm25(&parsed, &mut acc, sp, None, &mut jpaths, true);
-                    let dist = sp
-                        .embedding
-                        .as_deref()
-                        .and_then(|e| {
-                            exact_vector_distance(
-                                e,
-                                &qvec,
-                                crate::query::ast::VectorDistanceOp::Cosine,
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            let sketch_text = if !sp.output_text.is_empty() {
-                                sp.output_text.as_str()
-                            } else {
-                                sp.name.as_str()
-                            };
-                            let sv =
-                                crate::storage::vector::embed_text_sketch(sketch_text, vec_dim);
-                            exact_vector_distance(
-                                &sv,
-                                &qvec,
-                                crate::query::ast::VectorDistanceOp::Cosine,
-                            )
-                            .unwrap_or(1.0)
-                        });
-                    vec_ranked.push((sp.trace_id, sp.span_id, dist));
-                    let preview = if !sp.output_text.is_empty() {
-                        sp.output_text.chars().take(120).collect::<String>()
-                    } else {
-                        sp.name.clone()
-                    };
-                    previews.insert((sp.trace_id, sp.span_id), preview);
+                let mut previews: HashMap<(TraceId, SpanId), String> = HashMap::new();
+                let mut visible_count = 0usize;
+
+                let mut process_span = |seg_id: u64, row_idx: usize, mut sp: Span| -> Result<()> {
+                    qctx.check()?;
+                    if let Some(ref ex) = qctx.exclude_migrated_ring
+                        && ex.should_exclude_trace_id(&sp.trace_id)
+                    {
+                        return Ok(());
+                    }
+                    if crate::engine::span_is_deleted(&sp) || span_is_lww_deleted(&sp) {
+                        return Ok(());
+                    }
+                    if lww_dedup {
+                        let rank = (span_lww_version(&sp), 0u8, seg_id, row_idx);
+                        if lww_winners.get(&sp.lww_key()) != Some(&rank) {
+                            return Ok(());
+                        }
+                    }
+                    let hydrated = crate::engine::hydrate_span_with_handle(&mut sp, &merkle)?;
+                    qctx.reserve_memory(hydrated)?;
+                    let saved_emb = (!rls_needs_embedding).then(|| sp.embedding.take());
+                    let row = span_to_row_with_exts(&sp, &span_exts);
+                    if let Some(emb) = saved_emb {
+                        sp.embedding = emb;
+                    }
+                    let row_bytes = estimate_rowmap_bytes(&row);
+                    qctx.reserve_memory(row_bytes)?;
+                    let visible = row_satisfies_rls(&row, &span_rls);
+                    drop(row);
+                    qctx.release_memory(row_bytes);
+                    if visible {
+                        visible_count += 1;
+                        let bm_ret =
+                            accumulate_span_bm25(&parsed, &mut acc, &sp, None, &mut jpaths, true);
+                        if bm_ret > 0 {
+                            qctx.reserve_memory(bm_ret)?;
+                            retained_bytes = retained_bytes.saturating_add(bm_ret);
+                        }
+                        let dist = sp
+                            .embedding
+                            .as_deref()
+                            .and_then(|e| {
+                                exact_vector_distance(
+                                    e,
+                                    &qvec,
+                                    crate::query::ast::VectorDistanceOp::Cosine,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                let sketch_text = if !sp.output_text.is_empty() {
+                                    sp.output_text.as_str()
+                                } else {
+                                    sp.name.as_str()
+                                };
+                                let sv = crate::storage::vector::embed_text_sketch(
+                                    sketch_text,
+                                    vec_dim,
+                                );
+                                exact_vector_distance(
+                                    &sv,
+                                    &qvec,
+                                    crate::query::ast::VectorDistanceOp::Cosine,
+                                )
+                                .unwrap_or(1.0)
+                            });
+                        let vec_b = std::mem::size_of::<(TraceId, SpanId, f32)>();
+                        qctx.reserve_memory(vec_b)?;
+                        retained_bytes = retained_bytes.saturating_add(vec_b);
+                        vec_ranked.push((sp.trace_id, sp.span_id, dist));
+                        let preview = if !sp.output_text.is_empty() {
+                            sp.output_text.chars().take(120).collect::<String>()
+                        } else {
+                            sp.name.clone()
+                        };
+                        let prev_b = preview.len().saturating_add(64);
+                        qctx.reserve_memory(prev_b)?;
+                        retained_bytes = retained_bytes.saturating_add(prev_b);
+                        previews.insert((sp.trace_id, sp.span_id), preview);
+                    }
+                    qctx.release_memory(hydrated);
+                    Ok(())
+                };
+
+                let scan_res: Result<()> = (|| {
+                    for seg in &segs {
+                        if !lww_dedup {
+                            seg.verify_legacy_crc()?;
+                        }
+                        let seg_id = seg.zonemap.segment_id;
+                        let mut row_idx = 0usize;
+                        seg.for_each_row_group(None, None, |batch| {
+                            qctx.check()?;
+                            for sp in batch {
+                                while seg.is_row_deleted(row_idx) {
+                                    row_idx += 1;
+                                }
+                                process_span(seg_id, row_idx, sp)?;
+                                row_idx += 1;
+                            }
+                            Ok(true)
+                        })?;
+                    }
+                    for (mem_idx, sp_arc) in mem.iter().enumerate() {
+                        process_span(u64::MAX, mem_idx, (**sp_arc).clone())?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = scan_res {
+                    qctx.release_memory(retained_bytes);
+                    return Err(e);
                 }
+
                 let bm25_hits = parsed.finalize_bm25_topk_filtered(
                     vec![acc],
                     None,
-                    visible_spans.len().max(1),
+                    visible_count.max(1),
                     true,
                 );
                 vec_ranked.sort_by(|a, b| a.2.total_cmp(&b.2));
@@ -17179,7 +17335,7 @@ fn execute_statement_inner_body(
                     1.0,
                     1.0,
                 );
-                fused
+                let out_rows = fused
                     .into_iter()
                     .map(|h| {
                         let prev = previews
@@ -17198,7 +17354,9 @@ fn execute_statement_inner_body(
                             JsonValue::String(prev),
                         ]
                     })
-                    .collect()
+                    .collect();
+                qctx.release_memory(retained_bytes);
+                out_rows
             };
             Ok(QueryResult {
                 columns: vec![
@@ -17219,7 +17377,7 @@ fn execute_statement_inner_body(
         }
         Statement::Explain(inner) => {
             enforce_explain_access(db, &inner, active_role, &HashSet::new())?;
-            let text = render_explain_statement(db, &inner, active_role)?;
+            let text = render_explain_statement(db, &inner, active_role, qctx.branch.is_some())?;
             Ok(QueryResult {
                 columns: vec!["plan".into()],
                 rows: vec![vec![JsonValue::String(text.clone())]],
@@ -17233,7 +17391,8 @@ fn execute_statement_inner_body(
         Statement::ExplainAnalyze(inner) => {
             enforce_explain_access(db, &inner, active_role, &HashSet::new())?;
             let caller = resolve_caller_identity(db, active_role)?;
-            let plan_txt = render_explain_statement(db, &inner, active_role)?;
+            let plan_txt =
+                render_explain_statement(db, &inner, active_role, qctx.branch.is_some())?;
             let exec_start = Instant::now();
             let executed = execute_statement_inner(db, *inner, active_role, session_id, qctx, BindMode::Bound)?;
             let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
@@ -42442,6 +42601,8 @@ fn execute_select_leaf_inner(
                     plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
                 }
                 if !stmt_uses_bm25
+                    && stmt.joins.is_empty()
+                    && non_main_branch.is_none()
                     && all_hints.trajectory_patterns.is_empty()
                     && let Some(ref where_expr) = stmt.where_clause
                 {
@@ -46922,8 +47083,26 @@ fn execute_select_leaf_inner(
                 // for custom tables (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`).
                 let legacy_bm25_rls =
                     crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active();
+                let custom_has_undeclared_rls_col = rls_applies_to_custom
+                    && ((!caller_is_admin
+                        && rls_policies.iter().any(|p| {
+                            !schema
+                                .columns
+                                .iter()
+                                .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                        }))
+                        || (!caller_id.is_admin
+                            && schema.allow_extra_columns
+                            && span_rls_policies.iter().any(|p| {
+                                !schema
+                                    .columns
+                                    .iter()
+                                    .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                            })));
                 if (!rls_applies_to_custom
-                    || (!legacy_bm25_rls && stmt.from_column_aliases.is_empty()))
+                    || (!legacy_bm25_rls
+                        && !custom_has_undeclared_rls_col
+                        && stmt.from_column_aliases.is_empty()))
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46997,6 +47176,7 @@ fn execute_select_leaf_inner(
                         },
                         &stmt,
                         &ctx,
+                        qctx,
                         start,
                     )? {
                         return Ok(bm25_res);
@@ -47835,9 +48015,29 @@ fn execute_select_leaf_inner(
                         });
                     }
                 }
+                let stats_has_undeclared_rls_col = rls_applies_to_custom
+                    && ((!caller_is_admin
+                        && rls_policies.iter().any(|p| {
+                            !schema
+                                .columns
+                                .iter()
+                                .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                        }))
+                        || (!caller_id.is_admin
+                            && schema.allow_extra_columns
+                            && span_rls_policies.iter().any(|p| {
+                                !schema
+                                    .columns
+                                    .iter()
+                                    .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                                    && cols
+                                        .iter()
+                                        .any(|c| c.eq_ignore_ascii_case(&p.filter_column))
+                            })));
                 if stmt.joins.is_empty()
                     && (!rls_applies_to_custom
-                        || !crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active())
+                        || (!crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active()
+                            && !stats_has_undeclared_rls_col))
                 {
                     if rls_applies_to_custom {
                         let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
@@ -47875,6 +48075,20 @@ fn execute_select_leaf_inner(
                         let ct_cols_have_dups = apply_table_rls
                             && !stmt.from_column_aliases.is_empty()
                             && has_ci_duplicate_cols(&cols);
+                        let extra_span_rls: Vec<&RlsPolicy> =
+                            if !caller_id.is_admin && schema.allow_extra_columns {
+                                span_rls_policies
+                                    .iter()
+                                    .filter(|p| {
+                                        !schema
+                                            .columns
+                                            .iter()
+                                            .any(|c| c.name.eq_ignore_ascii_case(&p.filter_column))
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                         let rls_filter = |row: &CustomRow| -> bool {
                             if apply_table_rls {
                                 let visible = if stmt.from_column_aliases.is_empty() {
@@ -47892,13 +48106,22 @@ fn execute_select_leaf_inner(
                                     return false;
                                 }
                             }
-                            declared_span_rls.iter().all(|pol| {
+                            if !declared_span_rls.iter().all(|pol| {
                                 row.iter()
                                     .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
                                     .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+                            }) {
+                                return false;
+                            }
+                            extra_span_rls.iter().all(|pol| {
+                                row.iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                    .is_none_or(|(_, v)| rls_value_matches(v, &pol.filter_value))
                             })
                         };
-                        let has_row_filter = apply_table_rls || !declared_span_rls.is_empty();
+                        let has_row_filter = apply_table_rls
+                            || !declared_span_rls.is_empty()
+                            || !extra_span_rls.is_empty();
                         let rls_scope = CtRlsScope {
                             row_filter: if has_row_filter {
                                 Some(&rls_filter)
@@ -47915,6 +48138,7 @@ fn execute_select_leaf_inner(
                             Some(&rls_scope),
                             &stmt,
                             &mut ctx,
+                            qctx,
                         )?;
                     } else {
                         populate_custom_bm25_stats_in_ctx(
@@ -47926,6 +48150,7 @@ fn execute_select_leaf_inner(
                             None,
                             &stmt,
                             &mut ctx,
+                            qctx,
                         )?;
                     }
                 }
@@ -78286,6 +78511,7 @@ fn try_custom_table_bm25_topk(
     rls_scope: Option<&CtRlsScope<'_>>,
     stmt: &SelectStmt,
     ctx: &EvalContext,
+    qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     if stmt.order_by.len() != 1 {
@@ -78398,6 +78624,7 @@ fn try_custom_table_bm25_topk(
         needed_vec.as_deref(),
         k,
         ob.desc,
+        Some(qctx),
     )?
     else {
         return Ok(None);
@@ -78429,9 +78656,15 @@ fn try_custom_table_bm25_topk(
         if stats_map.contains_key(&key) {
             continue;
         }
-        if let Some(other_stats) = db
-            .custom_tables()
-            .compute_bm25_corpus_stats_with_rls(table, apply_final, &col, &q, rls_preds, rls_scope)?
+        if let Some(other_stats) = db.custom_tables().compute_bm25_corpus_stats_with_rls(
+            table,
+            apply_final,
+            &col,
+            &q,
+            rls_preds,
+            rls_scope,
+            Some(qctx),
+        )?
         {
             stats_map.insert(key, other_stats);
         }
@@ -78577,6 +78810,7 @@ fn populate_custom_bm25_stats_in_ctx(
     rls_scope: Option<&CtRlsScope<'_>>,
     stmt: &SelectStmt,
     ctx: &mut EvalContext,
+    qctx: &QueryExecutionContext,
 ) -> Result<()> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     let alias = stmt.from_alias.as_deref();
@@ -78602,9 +78836,15 @@ fn populate_custom_bm25_stats_in_ctx(
     let mut stats_map: HashMap<(String, String), crate::storage::custom_tables::CtBm25CorpusStats> =
         HashMap::with_capacity(pairs.len());
     for (col, q) in pairs {
-        if let Some(stats) = db
-            .custom_tables()
-            .compute_bm25_corpus_stats_with_rls(table, apply_final, &col, &q, rls_preds, rls_scope)?
+        if let Some(stats) = db.custom_tables().compute_bm25_corpus_stats_with_rls(
+            table,
+            apply_final,
+            &col,
+            &q,
+            rls_preds,
+            rls_scope,
+            Some(qctx),
+        )?
         {
             stats_map.insert((col.to_ascii_lowercase(), q), stats);
         }
@@ -128574,7 +128814,7 @@ fn load_rls_policies_for_table_locked(
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Ok(Vec::new());
     };
-    if role.is_superuser || role.can_admin {
+    if role.is_superuser {
         return Ok(Vec::new());
     }
     let mut pols = Vec::new();
@@ -128741,6 +128981,7 @@ fn render_explain_statement(
     db: &TrajectDb,
     inner: &Statement,
     active_role: Option<&str>,
+    qctx_has_branch: bool,
 ) -> Result<String> {
     let caller = resolve_caller_identity(db, active_role)?;
     if let Statement::Select(sel) = inner
@@ -128753,6 +128994,12 @@ fn render_explain_statement(
         .inner
         .read()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let caller_is_superuser = match active_role {
+        None => true,
+        Some(role_name) => inner_guard
+            .get_role_effective(role_name)?
+            .is_some_and(|r| r.is_superuser),
+    };
     let zms: Vec<_> = inner_guard
         .columnar
         .segments
@@ -128762,12 +129009,19 @@ fn render_explain_statement(
     let text = match inner {
         Statement::Select(sel) => {
             let table_lower = table_ref_name_lower(&sel.from);
-            let rls_policies = if caller.is_admin {
+            let rls_policies = if caller_is_superuser {
                 Vec::new()
             } else {
                 load_rls_policies_for_table_locked(&inner_guard, active_role, &table_lower)?
             };
-            let has_rls = !caller.is_admin && !rls_policies.is_empty();
+            let has_rls = !caller_is_superuser && !rls_policies.is_empty();
+            let legacy_bm25_rls =
+                crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active();
+            let route_rls_active = if legacy_bm25_rls {
+                !caller_is_superuser || !rls_policies.is_empty()
+            } else {
+                !rls_policies.is_empty()
+            };
             let mut effective_sel = sel.clone();
             if has_rls {
                 effective_sel.where_clause =
@@ -128791,8 +129045,9 @@ fn render_explain_statement(
                 None
             };
             let hybrid_route_opt = hybrid_spec_opt.as_ref().map(|spec| {
-                // Evaluate routing against `sel` (matching runtime before RLS injection, with `has_rls`
-                // passed explicitly) so EXPLAIN and runtime execute the exact same decision function.
+                // Evaluate routing against `sel` (matching runtime before RLS injection, with
+                // `qctx_has_branch` and `route_rls_active` passed explicitly) so EXPLAIN and
+                // runtime execute the exact same decision function.
                 let rrf_calls = rank_fusion::calls(sel);
                 let specialized_covers_rrf = rrf_calls.is_empty()
                     || (rrf_calls.len() == 1
@@ -128808,8 +129063,8 @@ fn render_explain_statement(
                         db.stateless_s3().is_some(),
                         false,
                         false,
-                        false,
-                        has_rls,
+                        qctx_has_branch,
+                        route_rls_active,
                     )
                 }
             });
@@ -128908,7 +129163,7 @@ fn render_explain_statement(
                         let vmode = if !uses_tiv2 {
                             "exact_scan"
                         } else if vector_exact {
-                            "exact_tv01_rerank"
+                            "approximate_ivf_tv01_rerank"
                         } else {
                             "approximate_ivf"
                         };
@@ -128923,7 +129178,7 @@ fn render_explain_statement(
                         let vmode = if !uses_tiv2 {
                             "exact_scan"
                         } else if vector_exact {
-                            "exact_ivf_rerank"
+                            "approximate_ivf_tv01_rerank"
                         } else {
                             "approximate_ivf"
                         };
@@ -129913,11 +130168,18 @@ fn fst_candidate_rows_for_parsed_bm25(
         return Ok(None);
     }
 
+    // JSON-serialized attributes escape backslashes, quotes, and control bytes (`\\`, `\"`,
+    // `\n`, `\t`, `\u00XX`), so a raw trigram lookup on the unescaped value can miss matches in
+    // segments whose `.tidx` indexed the serialized JSON text. Fall back cleanly when present.
+    let needs_json_escape_fallback = |s: &str| -> bool {
+        s.bytes().any(|b| b == b'\\' || b == b'"' || b < 0x20)
+    };
+
     let mut union_rows: Vec<u32> = Vec::new();
     let mut covered_any = false;
 
     for (tok, _) in &parsed.unique_pos_terms {
-        if !is_unicode_fold_queryable(tok) {
+        if !is_unicode_fold_queryable(tok) || needs_json_escape_fallback(tok) {
             return Ok(None);
         }
         let Some(rows) = seg.fst_search_rows(tok, FstQueryScope::AllText)? else {
@@ -129932,7 +130194,7 @@ fn fst_candidate_rows_for_parsed_bm25(
     }
 
     for pfx in &parsed.prefixes {
-        if !is_unicode_fold_queryable(pfx) {
+        if !is_unicode_fold_queryable(pfx) || needs_json_escape_fallback(pfx) {
             return Ok(None);
         }
         let Some(rows) = seg.fst_search_rows(pfx, FstQueryScope::AllText)? else {
@@ -129947,7 +130209,7 @@ fn fst_candidate_rows_for_parsed_bm25(
     }
 
     for (_, pfx) in &parsed.compound_prefixes {
-        if !is_unicode_fold_queryable(pfx) {
+        if !is_unicode_fold_queryable(pfx) || needs_json_escape_fallback(pfx) {
             return Ok(None);
         }
         let Some(rows) = seg.fst_search_rows(pfx, FstQueryScope::AllText)? else {
@@ -129962,7 +130224,7 @@ fn fst_candidate_rows_for_parsed_bm25(
     }
 
     for (_, val, _) in &parsed.exact_jps {
-        if !is_unicode_fold_queryable(val) {
+        if !is_unicode_fold_queryable(val) || needs_json_escape_fallback(val) {
             return Ok(None);
         }
         let Some(rows) = seg.fst_search_rows(val, FstQueryScope::AllText)? else {
@@ -130089,6 +130351,7 @@ fn exact_fulltext_matching_ids_from_snapshot(
                             break;
                         }
                         let seg = &segs[idx];
+                        seg.verify_legacy_crc()?;
                         let has_linked_for_seg = !linked_ref.is_empty()
                             && linked_ref
                                 .keys()
@@ -130534,6 +130797,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                             break;
                         }
                         let seg = &segs[idx];
+                        seg.verify_legacy_crc()?;
                         let has_linked_for_seg = col_ref.is_none()
                             && !linked_ref.is_empty()
                             && linked_ref
@@ -130894,6 +131158,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                             break;
                         }
                         let seg = &segs[idx];
+                        seg.verify_legacy_crc()?;
                         let has_linked_for_seg = col_ref.is_none()
                             && !linked_ref.is_empty()
                             && linked_ref
@@ -131153,56 +131418,6 @@ pub(crate) fn exact_bm25_full_corpus_topk_from_snapshot(
     })
 }
 
-/// Compute exact Okapi BM25 strictly over `allowed_map` (using untruncated hydrated spans,
-/// ALL `input_messages`, ALL attributes, and linked media/computer/voice text) so RLS-scoped
-/// BM25 `N`, `avgdl`, and `df(term)` NEVER depend on out-of-scope tenants (`TRA-11`).
-#[inline(never)]
-fn score_bm25_local_corpus(
-    allowed_map: &HashMap<(TraceId, SpanId), (Span, RowMap)>,
-    linked_map: &LinkedSpanTextMap,
-    bm25_q: &str,
-    bm25_col: Option<&str>,
-    leg_k: usize,
-    descending: bool,
-    qctx: &QueryExecutionContext,
-) -> Result<Vec<(TraceId, SpanId, f64)>> {
-    use crate::storage::fulltext::ParsedBm25Query;
-    let parsed = ParsedBm25Query::parse(bm25_q);
-    if parsed.is_empty() || leg_k == 0 || allowed_map.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut acc = parsed.new_accum();
-    let mut jpaths: Vec<(String, String)> = Vec::new();
-    for (&(tid, sid), (sp, row)) in allowed_map {
-        qctx.check()?;
-        let retained = if let Some(col) = bm25_col {
-            let bare = col.rsplit('.').next().unwrap_or(col);
-            let hay = row
-                .get(bare)
-                .or_else(|| {
-                    row.iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(bare))
-                        .map(|(_, v)| v)
-                })
-                .or_else(|| canonical_span_alias(bare).and_then(|alias| row.get(alias)))
-                .map(format_cell)
-                .unwrap_or_default();
-            if hay.trim().is_empty() {
-                parsed.accumulate_document(&mut acc, tid, sid, &[], &[], true)
-            } else {
-                parsed.accumulate_document(&mut acc, tid, sid, &[hay.as_str()], &[], true)
-            }
-        } else {
-            let extra = linked_map.get(&(tid, sid));
-            accumulate_span_bm25(&parsed, &mut acc, sp, extra, &mut jpaths, true)
-        };
-        if retained > 0 {
-            qctx.reserve_memory(retained)?;
-        }
-    }
-    Ok(parsed.finalize_bm25_topk(vec![acc], leg_k, descending))
-}
-
 /// Compute exact vector distance (`Cosine`, `L2`, or negated `Dot` for ascending top-k ranking).
 fn exact_vector_distance(emb: &[f32], qvec: &[f32], metric: VectorDistanceOp) -> Option<f32> {
     if emb.is_empty() || emb.len() != qvec.len() {
@@ -131255,10 +131470,26 @@ fn exact_vector_distance(emb: &[f32], qvec: &[f32], metric: VectorDistanceOp) ->
 /// `output_text`, `input_messages`, `tool_args`, `tool_result`, or `attributes`), so top-K ID/meta
 /// projections can skip 4 MiB solid Merkle block hydration safely.
 fn stmt_needs_span_merkle_hydration(stmt: &SelectStmt, rls_policies: &[RlsPolicy]) -> bool {
+    let alias_lower = stmt.from_alias.as_deref().map(str::to_ascii_lowercase);
     let is_inline_core_col = |raw: &str| -> bool {
-        let col = raw.rsplit('.').next().unwrap_or(raw).to_ascii_lowercase();
+        let low = raw.trim().to_ascii_lowercase();
+        let bare = if let Some(rest) = low.strip_prefix("spans.") {
+            rest
+        } else if let Some(ref al) = alias_lower
+            && let Some(rest) = low.strip_prefix(al.as_str())
+            && let Some(after_dot) = rest.strip_prefix('.')
+        {
+            after_dot
+        } else {
+            low.as_str()
+        };
+        // Any remaining `.` (e.g. `attributes.request.model`) refers to a nested attribute path
+        // that may be Merkle-offloaded and must always trigger hydration.
+        if bare.contains('.') {
+            return false;
+        }
         matches!(
-            col.as_str(),
+            bare,
             "trace_id"
                 | "span_id"
                 | "parent_span_id"
@@ -131320,7 +131551,12 @@ fn stmt_needs_span_merkle_hydration(stmt: &SelectStmt, rls_policies: &[RlsPolicy
                     let up = name.to_ascii_uppercase();
                     if matches!(
                         up.as_str(),
-                        "SEARCH_TEXT" | "ANY_ATTR_CONTAINS" | "__WILDCARD_EXCEPT__"
+                        "SEARCH_TEXT"
+                            | "ANY_ATTR_CONTAINS"
+                            | "__WILDCARD_EXCEPT__"
+                            | "BM25_SCORE"
+                            | "RRF"
+                            | "MATCHES"
                     ) {
                         return true;
                     }
@@ -131349,6 +131585,27 @@ fn stmt_needs_span_merkle_hydration(stmt: &SelectStmt, rls_policies: &[RlsPolicy
         && expr_needs_hydration(w)
     {
         return true;
+    }
+    if let Some(ref h) = stmt.having
+        && expr_needs_hydration(h)
+    {
+        return true;
+    }
+    for ob in &stmt.order_by {
+        if let Some(ref e) = ob.expr
+            && expr_needs_hydration(e)
+        {
+            return true;
+        }
+        if !ob.column.is_empty() && !is_inline_core_col(&ob.column) {
+            // Check if column is a SELECT alias; if not, require hydration conservatively.
+            let is_alias = stmt.projections.iter().any(|p| {
+                matches!(p, SelectItem::Expr { alias: Some(al), .. } if al.eq_ignore_ascii_case(&ob.column))
+            });
+            if !is_alias {
+                return true;
+            }
+        }
     }
     for p in &stmt.projections {
         match p {
@@ -131520,19 +131777,32 @@ fn decide_span_hybrid_route_locked(
     let ivf_exact = ivf_opt
         .as_ref()
         .is_some_and(|ivf| ivf.summary().has_exact_tv01);
-    let cbo_ok = cbo_hybrid_stmt_eligible(
-        stmt,
-        spec,
-        stateless_s3,
-        exclude_migrated_ring,
-        qctx_has_branch,
-    );
+    let legacy_bm25_rls = crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active();
+    let legacy_rls_where_bailout = legacy_bm25_rls
+        && rls_active
+        && stmt.where_clause.is_some()
+        && matches!(spec.kind, HybridQueryKind::Bm25Only | HybridQueryKind::HybridRrf);
+    let cbo_ok = !legacy_rls_where_bailout
+        && cbo_hybrid_stmt_eligible(
+            stmt,
+            spec,
+            stateless_s3,
+            exclude_migrated_ring,
+            qctx_has_branch,
+        );
     let vtk_ok = !stateless_s3 && !exclude_migrated_ring && vector_topk::plan(stmt).is_some();
     let uses_ft_index = spec.bm25_query.is_some()
         && has_ft
         && ft_is_complete
         && !lww_dedup
         && spec.bm25_column.is_none();
+    // Unfiltered admin VectorOnly/HybridRrf when `.tivf` does not cover all live tiers
+    // (uncovered segments or live memtable rows) routes via `VectorTopKSnapshot` so exact
+    // full-corpus recall holds across covered segments, uncovered segments, and memtable.
+    let prefer_exact_vtk = stmt.where_clause.is_none()
+        && !rls_active
+        && (!all_segs_ivf_covered || mem_rows > 0)
+        && vtk_ok;
 
     match spec.kind {
         HybridQueryKind::VectorOnly | HybridQueryKind::HybridRrf => {
@@ -131540,6 +131810,7 @@ fn decide_span_hybrid_route_locked(
                 && ivf_ok
                 && !lww_dedup
                 && !in_replicated_apply
+                && !prefer_exact_vtk
                 && needed_k <= crate::query::cbo::DEFAULT_HYBRID_MAX_OVERFETCH
             {
                 SpanHybridRoute::CboHybrid {
@@ -131560,7 +131831,7 @@ fn decide_span_hybrid_route_locked(
                     && needed_k <= crate::query::cbo::DEFAULT_HYBRID_MAX_OVERFETCH;
                 SpanHybridRoute::VectorTopKSnapshot {
                     uses_tiv2: vtk_uses_tiv2,
-                    vector_exact: true,
+                    vector_exact: !vtk_uses_tiv2 || ivf_exact,
                 }
             } else if cbo_ok {
                 SpanHybridRoute::CboHybrid {
@@ -131655,6 +131926,8 @@ fn try_execute_cbo_hybrid_search(
         merkle_handle,
         eval_lsm_snap,
         lww_dedup,
+        lww_tombstones,
+        key_ring,
         mem_rows,
         corpus_rows,
         ivf_opt,
@@ -131716,7 +131989,9 @@ fn try_execute_cbo_hybrid_search(
             // Budgeted linked-text snapshot: only the linked namespaces are cloned under the
             // guard, each entry charged to `qctx` (`TRA-337`).
             guard.eval_lsm.linked_search_text_snapshot(qctx)?,
-            lww_dedup_chk,
+            lww_dedup_chk || guard.has_active_lww_tombstones(),
+            guard.active_lww_tombstone_snapshot(),
+            guard.config.resolved_key_ring(),
             mem_rows,
             corpus_rows,
             ivf_opt,
@@ -131860,111 +132135,28 @@ fn try_execute_cbo_hybrid_search(
             .saturating_add(sp.attributes.len().saturating_mul(64))
     };
 
-    type PrefilterAllowedMap = HashMap<(TraceId, SpanId), (Span, RowMap)>;
-    let run_prefilter_scan = |ctx_ref: &EvalContext|
-     -> Result<(PrefilterAllowedMap, HashSet<(TraceId, SpanId)>)> {
-        let mut sorted_segs: Vec<&Arc<ColumnarSegment>> =
-            segments_snap.iter().collect();
-        sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
-        let track_uncovered = spec.query_vector.is_some();
-        let mut uncovered_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-        let mut scan_charged = 0usize;
-        let live_spans: Vec<Span> = if lww_dedup {
-            let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
-            for seg in sorted_segs {
-                qctx.check()?;
-                segments_scanned.set(segments_scanned.get() + 1);
-                let seg_id = seg.zonemap.segment_id;
-                let seg_uncovered = track_uncovered && !ivf_covered_segs.contains(&seg_id);
-                for sp in seg.read_all_spans()? {
-                    if seg_uncovered {
-                        uncovered_ids.insert((sp.trace_id, sp.span_id));
-                    }
-                    let delta = estimate_span_bytes(&sp).saturating_add(96);
-                    let prev_len = dedup.len();
-                    insert_span_lww(&mut dedup, seg_id, sp);
-                    if dedup.len() > prev_len {
-                        qctx.reserve_memory(delta)?;
-                        scan_charged = scan_charged.saturating_add(delta);
-                    }
-                }
-            }
-            for sp in &mem_snap_all {
-                if track_uncovered {
-                    uncovered_ids.insert((sp.trace_id, sp.span_id));
-                }
-                let delta = estimate_span_bytes(sp).saturating_add(96);
-                let prev_len = dedup.len();
-                insert_span_lww(&mut dedup, u64::MAX, (**sp).clone());
-                if dedup.len() > prev_len {
-                    qctx.reserve_memory(delta)?;
-                    scan_charged = scan_charged.saturating_add(delta);
-                }
-            }
-            dedup
-                .into_values()
-                .filter_map(|merger| {
-                    let (_, del, _, sp) = merger.finalize();
-                    (!del).then_some(sp)
-                })
-                .collect()
-        } else {
-            let mut raw_live: Vec<Span> = Vec::new();
-            for seg in sorted_segs {
-                seg.verify_legacy_crc()?;
-                if !crate::query::planner::segment_may_match(&seg.zonemap, &prefilter_hints, true) {
-                    continue;
-                }
-                qctx.check()?;
-                segments_scanned.set(segments_scanned.get() + 1);
-                let seg_uncovered = track_uncovered && !ivf_covered_segs.contains(&seg.zonemap.segment_id);
-                let seg_spans = seg.read_all_spans()?;
-                qctx.exec_stats.note_hybrid_rows_read(seg_spans.len() as u64);
-                for sp in seg_spans {
-                    if seg_uncovered {
-                        uncovered_ids.insert((sp.trace_id, sp.span_id));
-                    }
-                    let delta = estimate_span_bytes(&sp);
-                    qctx.reserve_memory(delta)?;
-                    scan_charged = scan_charged.saturating_add(delta);
-                    raw_live.push(sp);
-                }
-            }
-            for sp in &mem_snap_all {
-                if track_uncovered {
-                    uncovered_ids.insert((sp.trace_id, sp.span_id));
-                }
-                let delta = estimate_span_bytes(sp);
-                qctx.reserve_memory(delta)?;
-                scan_charged = scan_charged.saturating_add(delta);
-                raw_live.push((**sp).clone());
-            }
-            raw_live
-        };
-        let mut out: HashMap<(TraceId, SpanId), (Span, RowMap)> =
-            HashMap::with_capacity(live_spans.len().min(4096));
-        for mut sp in live_spans {
-            qctx.check()?;
-            let hydrated = crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?;
-            qctx.reserve_memory(hydrated)?;
-            let row = span_to_row_with_exts(&sp, &span_exts);
-            let row_bytes = estimate_rowmap_bytes(&row);
-            qctx.reserve_memory(row_bytes)?;
-            let passed = eval_row_passes(&row, ctx_ref);
-            if let Some(err) = ctx_ref.take_eval_error() {
-                qctx.release_memory(hydrated.saturating_add(row_bytes));
-                return Err(err);
-            }
-            if passed {
-                let retained = estimate_span_bytes(&sp).saturating_add(64);
-                qctx.reserve_memory(retained)?;
-                out.insert((sp.trace_id, sp.span_id), (sp, row));
-            } else {
-                qctx.release_memory(hydrated.saturating_add(row_bytes));
-            }
+    // Avoid expanding large 768/1536-dim embedding vectors into temporary JSON RowMaps unless
+    // RLS or WHERE explicitly references `embedding`.
+    let mut filter_col_refs: Vec<String> = Vec::new();
+    if let Some(ref w) = stmt.where_clause {
+        collect_col_refs_deep_expr(w, &mut filter_col_refs);
+    }
+    let filter_needs_embedding = rls_policies
+        .iter()
+        .map(|p| p.filter_column.as_str())
+        .chain(filter_col_refs.iter().map(String::as_str))
+        .any(|col| {
+            col.rsplit('.')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("embedding"))
+        });
+    let build_filter_row = |sp: &mut Span| -> RowMap {
+        let saved = (!filter_needs_embedding).then(|| sp.embedding.take());
+        let row = span_to_row_with_exts(sp, &span_exts);
+        if let Some(emb) = saved {
+            sp.embedding = emb;
         }
-        qctx.release_memory(scan_charged);
-        Ok((out, uncovered_ids))
+        row
     };
 
     // Helper: hydrate & verify a specific candidate ID set against WHERE + RLS (used by IndexFirst!).
@@ -132021,6 +132213,7 @@ fn try_execute_cbo_hybrid_search(
         let live_spans: Vec<Span> = if lww_dedup {
             let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
             for seg in sorted_segs {
+                seg.verify_legacy_crc()?;
                 if !cand_traces
                     .iter()
                     .any(|tid| seg.zonemap.may_match_trace(tid))
@@ -132049,6 +132242,7 @@ fn try_execute_cbo_hybrid_search(
         } else {
             let mut raw_live: Vec<Span> = Vec::new();
             for seg in sorted_segs {
+                seg.verify_legacy_crc()?;
                 if !cand_traces
                     .iter()
                     .any(|tid| seg.zonemap.may_match_trace(tid))
@@ -132120,267 +132314,351 @@ fn try_execute_cbo_hybrid_search(
     let mut bm25_score_map: HashMap<(String, String), f64> = HashMap::new();
     let mut cbo_extra_json: Option<JsonValue> = None;
 
-    let run_prefilter_rank = |allowed_map: HashMap<(TraceId, SpanId), (Span, RowMap)>,
-                              uncovered_ids: &HashSet<(TraceId, SpanId)>,
-                              rrf_out: &mut HashMap<(String, String), f64>,
-                              bm25_out: &mut HashMap<(String, String), f64>|
+    let run_streaming_prefilter_rank = |ctx_ref: &EvalContext,
+                                        rrf_out: &mut HashMap<(String, String), f64>,
+                                        bm25_out: &mut HashMap<(String, String), f64>|
      -> Result<(Vec<RowMap>, Option<JsonValue>)> {
-        if allowed_map.is_empty() {
-            return Ok((Vec::new(), None));
-        }
-        let allowed_ids_bytes = allowed_map.len().saturating_mul(64);
-        qctx.reserve_memory(allowed_ids_bytes)?;
-        let allowed_ids: HashSet<(TraceId, SpanId)> = allowed_map.keys().copied().collect();
-        let leg_k = allowed_ids.len().max(needed_k.saturating_mul(4));
+        let mut sorted_segs: Vec<&Arc<ColumnarSegment>> = segments_snap.iter().collect();
+        sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
 
-        // 1. BM25 leg:
-        //    - Under RLS (`rls_active`), corpus statistics (`N`, `avgdl`, `df`) MUST stay strictly
-        //      tenant-scoped (no cross-tenant IDF side channel).
-        //    - For admin callers (`!rls_active`), corpus statistics ALWAYS come from the WHOLE live
-        //      corpus — matching complete-index `search_with_prefilter` semantics even when the
-        //      in-memory index is capped, truncated, multi-message, or LWW-deduped (`TRA-11`)!
-        let mut bm25_hits: Vec<(TraceId, SpanId, f64)> = Vec::new();
-        if let Some(ref bm25_q) = spec.bm25_query {
-            if rls_active {
-                let mut used_scoped_index = false;
-                if stmt.where_clause.is_some() {
-                    // Compute exact pre-WHERE tenant-scoped BM25 statistics over ALL RLS-visible
-                    // spans (pruned via `rls_only_hints`) and return ONLY hits passing `allowed_ids`
-                    // (RLS ∩ WHERE), ensuring zero cross-tenant IDF distortion and pre-WHERE parity!
-                    let mut rls_live: Vec<Span> = Vec::new();
-                    let mut rls_scan_charged = 0usize;
-                    let mut sorted_segs: Vec<&Arc<ColumnarSegment>> = segments_snap.iter().collect();
-                    sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
-                    if lww_dedup {
-                        let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> =
-                            HashMap::new();
-                        for seg in sorted_segs {
-                            qctx.check()?;
-                            let seg_id = seg.zonemap.segment_id;
-                            for sp in seg.read_all_spans()? {
-                                qctx.exec_stats.note_hybrid_rows_read(1);
-                                let delta = estimate_span_bytes(&sp).saturating_add(96);
-                                let prev = dedup.len();
-                                insert_span_lww(&mut dedup, seg_id, sp);
-                                if dedup.len() > prev {
-                                    qctx.reserve_memory(delta)?;
-                                    rls_scan_charged = rls_scan_charged.saturating_add(delta);
-                                }
-                            }
+        // 1. Optional lightweight LWW winner resolution (key-only ranks, never storing full Spans).
+        let mut lww_winners: HashMap<SpanLwwKey, (u64, u8, u64, usize)> = HashMap::new();
+        let mut retained_bytes = 0usize;
+        if lww_dedup {
+            for seg in &sorted_segs {
+                seg.verify_legacy_crc()?;
+                let seg_id = seg.zonemap.segment_id;
+                let mut row_idx = 0usize;
+                seg.for_each_row_group(None, None, |batch| {
+                    qctx.check()?;
+                    for sp in batch {
+                        while seg.is_row_deleted(row_idx) {
+                            row_idx += 1;
                         }
-                        for sp in &mem_snap_all {
-                            qctx.exec_stats.note_hybrid_rows_read(1);
-                            let delta = estimate_span_bytes(sp).saturating_add(96);
-                            let prev = dedup.len();
-                            insert_span_lww(&mut dedup, u64::MAX, (**sp).clone());
-                            if dedup.len() > prev {
-                                qctx.reserve_memory(delta)?;
-                                rls_scan_charged = rls_scan_charged.saturating_add(delta);
+                        let key = sp.lww_key();
+                        let rank = (
+                            span_lww_version(&sp),
+                            u8::from(span_is_lww_deleted(&sp)),
+                            seg_id,
+                            row_idx,
+                        );
+                        if let Some(old) = lww_winners.get_mut(&key) {
+                            if rank > *old {
+                                *old = rank;
                             }
+                        } else {
+                            let b = 256usize
+                                .saturating_add(key.tenant_scope.len())
+                                .saturating_add(key.raw_span_id.as_ref().map_or(0, String::len));
+                            qctx.reserve_memory(b)?;
+                            retained_bytes = retained_bytes.saturating_add(b);
+                            lww_winners.insert(key, rank);
                         }
-                        for merger in dedup.into_values() {
-                            let (_, del, _, sp) = merger.finalize();
-                            if !del {
-                                rls_live.push(sp);
-                            }
+                        row_idx += 1;
+                    }
+                    Ok(true)
+                })?;
+            }
+            for (mem_idx, sp_arc) in mem_snap_all.iter().enumerate() {
+                qctx.check()?;
+                let key = sp_arc.lww_key();
+                let rank = (
+                    span_lww_version(sp_arc),
+                    u8::from(span_is_lww_deleted(sp_arc)),
+                    u64::MAX,
+                    mem_idx,
+                );
+                if let Some(old) = lww_winners.get_mut(&key) {
+                    if rank > *old {
+                        *old = rank;
+                    }
+                } else {
+                    let b = 256usize
+                        .saturating_add(key.tenant_scope.len())
+                        .saturating_add(key.raw_span_id.as_ref().map_or(0, String::len));
+                    qctx.reserve_memory(b)?;
+                    retained_bytes = retained_bytes.saturating_add(b);
+                    lww_winners.insert(key, rank);
+                }
+            }
+            if !lww_tombstones.is_empty() && !lww_winners.is_empty() {
+                let tombs = lww_tombstones.lookup_many(lww_winners.keys(), key_ring.as_ref())?;
+                if !tombs.is_empty() {
+                    lww_winners
+                        .retain(|k, &mut (ver, _, _, _)| tombs.get(k).is_none_or(|&tv| ver > tv));
+                }
+            }
+        }
+
+        // 2. Single streaming pass over pruned segments + memtable:
+        //    - Computes `allowed_ids` (40B per row; ZERO full Spans or RowMaps retained in RAM!)
+        //    - Under RLS + BM25, simultaneously accumulates tenant-scoped pre-WHERE BM25 corpus
+        //      stats and matching hits in streaming memory!
+        //    - For VectorOnly / HybridRrf, simultaneously maintains bounded O(K) heaps for
+        //      `top_exact_vec` and `top_uncovered_vec` plus exact vector-width coverage counters!
+        let rls_bm25_streaming = rls_active && spec.bm25_query.is_some();
+        let parsed_rls = if rls_bm25_streaming {
+            spec.bm25_query
+                .as_deref()
+                .map(crate::storage::fulltext::ParsedBm25Query::parse)
+                .filter(|p| !p.is_empty())
+        } else {
+            None
+        };
+        let linked_map = if parsed_rls.is_some() && spec.bm25_column.is_none() {
+            read_linked_text_with_retry(db, &eval_lsm_snap, qctx, |snap| {
+                collect_linked_searchable_text_from_snapshot(snap, qctx)
+            })?
+        } else {
+            HashMap::new()
+        };
+        let mut rls_acc = parsed_rls.as_ref().map(|p| p.new_accum());
+        let mut rls_jpaths: Vec<(String, String)> = Vec::new();
+        let bm25_col_lower = spec
+            .bm25_column
+            .as_deref()
+            .map(|c| c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase());
+
+        let scan_hints = if rls_bm25_streaming && stmt.where_clause.is_some() {
+            &rls_only_hints
+        } else {
+            &prefilter_hints
+        };
+
+        let asc_dist = match spec.kind {
+            HybridQueryKind::HybridRrf => true,
+            _ => match spec.vector_metric {
+                Some(VectorDistanceOp::Dot) => spec.descending,
+                _ => !spec.descending,
+            },
+        };
+        let vec_heap_cap = match spec.kind {
+            HybridQueryKind::VectorOnly => needed_k.max(1),
+            _ => needed_k
+                .saturating_mul(4)
+                .clamp(256, DEFAULT_HYBRID_MAX_OVERFETCH),
+        };
+        let cmp_vec = |a_d: f32, a_t: TraceId, a_s: SpanId, b_d: f32, b_t: TraceId, b_s: SpanId| {
+            let ord = if asc_dist {
+                a_d.total_cmp(&b_d)
+            } else {
+                b_d.total_cmp(&a_d)
+            };
+            ord.then_with(|| a_t.0.cmp(&b_t.0))
+                .then_with(|| a_s.0.cmp(&b_s.0))
+        };
+        let push_bounded_vec =
+            |heap: &mut Vec<(TraceId, SpanId, f32)>, tid: TraceId, sid: SpanId, dist: f32| {
+                if heap.len() >= vec_heap_cap
+                    && let Some(worst) = heap.last()
+                    && cmp_vec(dist, tid, sid, worst.2, worst.0, worst.1)
+                        != std::cmp::Ordering::Less
+                {
+                    return;
+                }
+                let pos = heap
+                    .binary_search_by(|e| cmp_vec(e.2, e.0, e.1, dist, tid, sid))
+                    .unwrap_or_else(|i| i);
+                if pos < vec_heap_cap {
+                    heap.insert(pos, (tid, sid, dist));
+                    if heap.len() > vec_heap_cap {
+                        heap.pop();
+                    }
+                }
+            };
+
+        let mut allowed_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        let mut top_exact_vec: Vec<(TraceId, SpanId, f32)> = Vec::new();
+        let mut top_uncovered_vec: Vec<(TraceId, SpanId, f32)> = Vec::new();
+        let mut visible_matched_w = 0usize;
+        let mut visible_mismatched_rows = 0usize;
+        let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
+
+        let stream_needs_hydration =
+            parsed_rls.is_some() || !rls_policies.is_empty() || stmt.where_clause.is_some();
+
+        let mut visit_span =
+            |seg_id: u64, row_idx: usize, is_uncovered: bool, mut sp: Span| -> Result<()> {
+                qctx.check()?;
+                qctx.exec_stats.note_hybrid_rows_read(1);
+                if crate::engine::span_is_deleted(&sp) || span_is_lww_deleted(&sp) {
+                    return Ok(());
+                }
+                if lww_dedup {
+                    let rank = (span_lww_version(&sp), 0u8, seg_id, row_idx);
+                    if lww_winners.get(&sp.lww_key()) != Some(&rank) {
+                        return Ok(());
+                    }
+                }
+                let hydrated = if stream_needs_hydration {
+                    crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?
+                } else {
+                    0
+                };
+                if hydrated > 0 {
+                    qctx.reserve_memory(hydrated)?;
+                }
+
+                let (rls_ok, where_ok) = if !rls_policies.is_empty() || stmt.where_clause.is_some()
+                {
+                    let row = build_filter_row(&mut sp);
+                    let row_bytes = estimate_rowmap_bytes(&row);
+                    qctx.reserve_memory(row_bytes)?;
+                    let r_ok = eval_rls_only(&row);
+                    let w_ok = if r_ok {
+                        match &stmt.where_clause {
+                            Some(w) => eval_bool(w, &row, ctx_ref),
+                            None => true,
                         }
                     } else {
-                        for seg in sorted_segs {
-                            seg.verify_legacy_crc()?;
-                            if !crate::query::planner::segment_may_match(
-                                &seg.zonemap,
-                                &rls_only_hints,
-                                true,
-                            ) {
-                                continue;
-                            }
-                            qctx.check()?;
-                            let seg_spans = seg.read_all_spans()?;
-                            qctx.exec_stats.note_hybrid_rows_read(seg_spans.len() as u64);
-                            for sp in seg_spans {
-                                let delta = estimate_span_bytes(&sp);
-                                qctx.reserve_memory(delta)?;
-                                rls_scan_charged = rls_scan_charged.saturating_add(delta);
-                                rls_live.push(sp);
-                            }
-                        }
-                        for sp in &mem_snap_all {
-                            qctx.exec_stats.note_hybrid_rows_read(1);
-                            let delta = estimate_span_bytes(sp);
-                            qctx.reserve_memory(delta)?;
-                            rls_scan_charged = rls_scan_charged.saturating_add(delta);
-                            rls_live.push((**sp).clone());
-                        }
+                        false
+                    };
+                    let eval_err = ctx_ref.take_eval_error();
+                    drop(row);
+                    qctx.release_memory(row_bytes);
+                    if let Some(err) = eval_err {
+                        qctx.release_memory(hydrated);
+                        return Err(err);
                     }
-
-                    if ft_is_complete
-                        && has_ft
-                        && !lww_dedup
-                        && spec.bm25_column.is_none()
-                        && let Ok(idx_g) = indexes_arc.read()
-                    {
-                        let mut rls_scoped_ids: HashSet<(String, TraceId, SpanId)> =
-                            HashSet::with_capacity(rls_live.len().min(4096));
-                        let mut all_indexed = true;
-                        for sp in &rls_live {
-                            qctx.check()?;
-                            let mut sp_chk = sp.clone();
-                            let hbytes = crate::engine::hydrate_span_with_handle(
-                                &mut sp_chk,
-                                &merkle_handle,
-                            )?;
-                            qctx.reserve_memory(hbytes)?;
-                            let row = span_to_row_with_exts(&sp_chk, &span_exts);
-                            let ok = eval_rls_only(&row);
-                            qctx.release_memory(hbytes);
-                            if ok {
-                                let ts = sp_chk.lww_key().tenant_scope;
-                                if !idx_g.fulltext.has_scoped_document(
-                                    &ts,
-                                    sp_chk.trace_id,
-                                    sp_chk.span_id,
-                                ) {
-                                    all_indexed = false;
-                                    break;
-                                }
-                                rls_scoped_ids.insert((ts, sp_chk.trace_id, sp_chk.span_id));
-                            }
-                        }
-                        if all_indexed {
-                            qctx.exec_stats.note_bm25_index_probe();
-                            bm25_hits = idx_g.fulltext.search_with_scoped_corpus_filtered(
-                                bm25_q,
-                                leg_k,
-                                &rls_scoped_ids,
-                                Some(&allowed_ids),
-                            );
-                            used_scoped_index = true;
-                        }
-                    }
-                    if !used_scoped_index {
-                        let linked_map = if spec.bm25_column.is_none() {
-                            read_linked_text_with_retry(db, &eval_lsm_snap, qctx, |snap| {
-                                collect_linked_searchable_text_from_snapshot(snap, qctx)
-                            })?
-                        } else {
-                            HashMap::new()
-                        };
-                        let parsed_rls = crate::storage::fulltext::ParsedBm25Query::parse(bm25_q);
-                        if !parsed_rls.is_empty() {
-                            let mut acc = parsed_rls.new_accum();
-                            let mut jpaths: Vec<(String, String)> = Vec::new();
-                            let col_lower = spec
-                                .bm25_column
-                                .as_deref()
-                                .map(|c| c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase());
-                            for mut sp in rls_live {
-                                qctx.check()?;
-                                let hbytes = crate::engine::hydrate_span_with_handle(
-                                    &mut sp,
-                                    &merkle_handle,
-                                )?;
-                                qctx.reserve_memory(hbytes)?;
-                                let row = span_to_row_with_exts(&sp, &span_exts);
-                                let visible = eval_rls_only(&row);
-                                if visible {
-                                    let retained = if let Some(ref col) = col_lower {
-                                        let hay = span_bm25_column_text(&sp, col, &span_exts);
-                                        if hay.trim().is_empty() {
-                                            parsed_rls.accumulate_document(
-                                                &mut acc,
-                                                sp.trace_id,
-                                                sp.span_id,
-                                                &[],
-                                                &[],
-                                                true,
-                                            )
-                                        } else {
-                                            parsed_rls.accumulate_document(
-                                                &mut acc,
-                                                sp.trace_id,
-                                                sp.span_id,
-                                                &[hay.as_ref()],
-                                                &[],
-                                                true,
-                                            )
-                                        }
-                                    } else {
-                                        let extra = linked_map.get(&(sp.trace_id, sp.span_id));
-                                        accumulate_span_bm25(
-                                            &parsed_rls,
-                                            &mut acc,
-                                            &sp,
-                                            extra,
-                                            &mut jpaths,
-                                            true,
-                                        )
-                                    };
-                                    if retained > 0 {
-                                        qctx.reserve_memory(retained)?;
-                                    }
-                                }
-                                qctx.release_memory(hbytes);
-                            }
-                            acc.matches
-                                .retain(|m| allowed_ids.contains(&(m.trace_id, m.span_id)));
-                            bm25_hits =
-                                parsed_rls.finalize_bm25_topk(vec![acc], leg_k, spec.descending);
-                        }
-                    }
-                    qctx.release_memory(rls_scan_charged);
+                    (r_ok, w_ok)
                 } else {
-                    if ft_is_complete
-                        && has_ft
-                        && !lww_dedup
-                        && spec.bm25_column.is_none()
-                        && let Ok(idx_g) = indexes_arc.read()
-                    {
-                        let all_indexed = allowed_map.iter().all(|(&(tid, sid), (sp, _))| {
-                            idx_g.fulltext.has_scoped_document(
-                                &sp.lww_key().tenant_scope,
-                                tid,
-                                sid,
+                    (true, true)
+                };
+
+                if rls_ok
+                    && let (Some(parsed_p), Some(acc)) = (&parsed_rls, &mut rls_acc)
+                {
+                    let bm_ret = if let Some(col) = bm25_col_lower.as_deref() {
+                        let hay = span_bm25_column_text(&sp, col, &span_exts);
+                        if hay.trim().is_empty() {
+                            parsed_p.accumulate_document(
+                                acc,
+                                sp.trace_id,
+                                sp.span_id,
+                                &[],
+                                &[],
+                                true,
                             )
-                        });
-                        if all_indexed {
-                            let scoped_ids: HashSet<(String, TraceId, SpanId)> = allowed_map
-                                .iter()
-                                .map(|(&(tid, sid), (sp, _))| (sp.lww_key().tenant_scope, tid, sid))
-                                .collect();
-                            qctx.exec_stats.note_bm25_index_probe();
-                            bm25_hits = idx_g.fulltext.search_with_scoped_corpus(
-                                bm25_q,
-                                leg_k,
-                                &scoped_ids,
-                            );
-                            used_scoped_index = true;
+                        } else {
+                            parsed_p.accumulate_document(
+                                acc,
+                                sp.trace_id,
+                                sp.span_id,
+                                &[hay.as_ref()],
+                                &[],
+                                true,
+                            )
+                        }
+                    } else {
+                        let extra = linked_map.get(&(sp.trace_id, sp.span_id));
+                        accumulate_span_bm25(
+                            parsed_p,
+                            acc,
+                            &sp,
+                            extra,
+                            &mut rls_jpaths,
+                            true,
+                        )
+                    };
+                    if bm_ret > 0 {
+                        qctx.reserve_memory(bm_ret)?;
+                        retained_bytes = retained_bytes.saturating_add(bm_ret);
+                    }
+                }
+
+                if where_ok {
+                    if allowed_ids.insert((sp.trace_id, sp.span_id)) {
+                        let id_b = 40usize;
+                        qctx.reserve_memory(id_b)?;
+                        retained_bytes = retained_bytes.saturating_add(id_b);
+                    }
+                    if let (Some(qvec), Some(metric)) = (&spec.query_vector, spec.vector_metric)
+                        && let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty())
+                    {
+                        if emb.len() == qvec.len() {
+                            visible_matched_w += 1;
+                            if let Some(dist) = exact_vec_dist(emb, qvec, metric) {
+                                push_bounded_vec(&mut top_exact_vec, sp.trace_id, sp.span_id, dist);
+                                if is_uncovered {
+                                    push_bounded_vec(
+                                        &mut top_uncovered_vec,
+                                        sp.trace_id,
+                                        sp.span_id,
+                                        dist,
+                                    );
+                                }
+                            }
+                        } else {
+                            visible_mismatched_rows += 1;
+                            visible_mismatched_dims.insert(emb.len());
                         }
                     }
-                    if !used_scoped_index {
-                        let linked_map = if spec.bm25_column.is_none() {
-                            read_linked_text_with_retry(db, &eval_lsm_snap, qctx, |snap| {
-                                collect_linked_searchable_text_from_snapshot(snap, qctx)
-                            })?
-                        } else {
-                            HashMap::new()
-                        };
-                        bm25_hits = score_bm25_local_corpus(
-                            &allowed_map,
-                            &linked_map,
-                            bm25_q,
-                            spec.bm25_column.as_deref(),
-                            leg_k,
-                            spec.descending,
-                            qctx,
-                        )?;
+                }
+                if hydrated > 0 {
+                    qctx.release_memory(hydrated);
+                }
+                Ok(())
+            };
+
+        let stream_res: Result<()> = (|| {
+            for seg in &sorted_segs {
+                if !lww_dedup {
+                    seg.verify_legacy_crc()?;
+                    if !crate::query::planner::segment_may_match(&seg.zonemap, scan_hints, true) {
+                        continue;
                     }
+                }
+                qctx.check()?;
+                segments_scanned.set(segments_scanned.get() + 1);
+                let seg_id = seg.zonemap.segment_id;
+                let seg_uncovered = !ivf_covered_segs.contains(&seg_id);
+                let mut row_idx = 0usize;
+                seg.for_each_row_group(None, None, |batch| {
+                    qctx.check()?;
+                    for sp in batch {
+                        while seg.is_row_deleted(row_idx) {
+                            row_idx += 1;
+                        }
+                        visit_span(seg_id, row_idx, seg_uncovered, sp)?;
+                        row_idx += 1;
+                    }
+                    Ok(true)
+                })?;
+            }
+            for (mem_idx, sp_arc) in mem_snap_all.iter().enumerate() {
+                visit_span(u64::MAX, mem_idx, true, (**sp_arc).clone())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = stream_res {
+            qctx.release_memory(retained_bytes);
+            return Err(e);
+        }
+
+        if allowed_ids.is_empty() {
+            qctx.release_memory(retained_bytes);
+            return Ok((Vec::new(), None));
+        }
+
+        // 3. BM25 leg
+        let bm25_leg_k = needed_k
+            .saturating_mul(4)
+            .clamp(256, DEFAULT_HYBRID_MAX_OVERFETCH)
+            .min(allowed_ids.len());
+        let mut bm25_hits: Vec<(TraceId, SpanId, f64)> = Vec::new();
+        if let Some(bm25_q) = spec.bm25_query.as_deref() {
+            if rls_active {
+                if let (Some(parsed_p), Some(mut acc)) = (parsed_rls, rls_acc) {
+                    acc.matches
+                        .retain(|m| allowed_ids.contains(&(m.trace_id, m.span_id)));
+                    bm25_hits = parsed_p.finalize_bm25_topk(vec![acc], bm25_leg_k, spec.descending);
                 }
             } else if ft_is_complete && has_ft && !lww_dedup && spec.bm25_column.is_none() {
                 if let Ok(idx_g) = indexes_arc.read() {
                     qctx.exec_stats.note_bm25_index_probe();
                     bm25_hits = idx_g.fulltext.search_with_prefilter_budgeted(
                         bm25_q,
-                        leg_k,
+                        bm25_leg_k,
                         Some(&allowed_ids),
                         Some(qctx),
                     )?;
@@ -132396,7 +132674,7 @@ fn try_execute_cbo_hybrid_search(
                         spec.bm25_column.as_deref(),
                         Some(&allowed_ids),
                         &span_exts,
-                        leg_k,
+                        bm25_leg_k,
                         spec.descending,
                         lww_dedup,
                         false,
@@ -132406,132 +132684,16 @@ fn try_execute_cbo_hybrid_search(
             }
         }
 
-        // 2. Vector leg
+        // 4. Vector leg
         let mut vec_hits: Vec<(TraceId, SpanId, f32)> = Vec::new();
         let mut prefilter_extra_json: Option<JsonValue> = None;
         if let (Some(qvec), Some(metric)) = (&spec.query_vector, spec.vector_metric) {
-            if let Some(ivf) = ivf_usable(qvec, metric)
-                && !lww_dedup
-            {
-                // Pass `nprobe = 0` so `IvfVectorIndex` uses its built-in `sqrt(nlist)` auto-probe
-                // (no artificial 16-cluster recall ceiling!).
-                let nprobe = 0usize;
-                qctx.exec_stats.note_ivf_index_probe();
-                let (mut hits, mut ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
-                    qvec,
-                    leg_k,
-                    nprobe,
-                    inline_tenant.as_deref(),
-                    Some(&allowed_ids),
-                    4,
-                    Some(qctx),
-                )?;
-                // Retry without `inline_tenant` when `.tivf` tenant tags mismatch or are empty!
-                let mut dropped_inline_tenant = false;
-                if hits.is_empty() && inline_tenant.is_some() {
-                    qctx.exec_stats.note_ivf_index_probe();
-                    let (retry_hits, retry_stats) = ivf.search_with_prefilter_stats_budgeted(
-                        qvec,
-                        leg_k,
-                        nprobe,
-                        None,
-                        Some(&allowed_ids),
-                        4,
-                        Some(qctx),
-                    )?;
-                    hits = retry_hits;
-                    ivf_stats = retry_stats;
-                    dropped_inline_tenant = true;
-                }
-                if !(ivf.summary().has_exact_tv01 && ivf_stats.used_exact_rerank) {
-                    qctx.exec_stats.note_vector_approximate_probe();
-                }
-                let trust_ivf_exact = !base_must_recompute_vec_dist
-                    && !dropped_inline_tenant
-                    && ivf.summary().has_exact_tv01
-                    && ivf_stats.used_exact_rerank;
-                let recompute_here = !trust_ivf_exact;
-                let mut seen_vec: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(hits.len());
-                for h in hits {
-                    if let Some((sp, _)) = allowed_map.get(&(h.trace_id, h.span_id)) {
-                        let must_verify_zero_cos = !h.distance.is_finite()
-                            || (matches!(metric, VectorDistanceOp::Cosine)
-                                && (h.distance - 1.0).abs() <= 1e-6);
-                        if recompute_here || must_verify_zero_cos {
-                            seen_vec.insert((h.trace_id, h.span_id));
-                            if let Some(ref emb) = sp.embedding
-                                && let Some(dist) = exact_vec_dist(emb, qvec, metric)
-                            {
-                                vec_hits.push((h.trace_id, h.span_id, dist));
-                            }
-                        } else {
-                            seen_vec.insert((h.trace_id, h.span_id));
-                            vec_hits.push((h.trace_id, h.span_id, h.distance));
-                        }
-                    }
-                }
-                // Supplement any allowed spans not covered by `.tivf` (`TRA-79`):
-                // - If `.tivf` returned 0 hits, `mem_rows > 0`, or `allowed_map.len() <= 4_096`,
-                //   exact-score ALL missing allowed rows (preserving 100% recall when memtable is non-empty).
-                // - Otherwise (`mem_rows == 0` and `allowed_map.len() > 4_096`), score every live span
-                //   from segments NOT in `ivf_covered_segs`!
-                if seen_vec.is_empty()
-                    || (seen_vec.len() < allowed_map.len()
-                        && (mem_rows > 0 || allowed_map.len() <= 4_096))
-                {
-                    for (&id, (sp, _)) in &allowed_map {
-                        if seen_vec.contains(&id) {
-                            continue;
-                        }
-                        if let Some(ref emb) = sp.embedding
-                            && let Some(dist) = exact_vec_dist(emb, qvec, metric)
-                        {
-                            vec_hits.push((id.0, id.1, dist));
-                        }
-                    }
-                } else if !uncovered_ids.is_empty() {
-                    for &id in uncovered_ids {
-                        if seen_vec.contains(&id) {
-                            continue;
-                        }
-                        if let Some((sp, _)) = allowed_map.get(&id)
-                            && let Some(ref emb) = sp.embedding
-                            && let Some(dist) = exact_vec_dist(emb, qvec, metric)
-                        {
-                            vec_hits.push((id.0, id.1, dist));
-                        }
-                    }
-                }
-            } else {
-                for (&id, (sp, _)) in &allowed_map {
-                    if let Some(ref emb) = sp.embedding
-                        && let Some(dist) = exact_vec_dist(emb, qvec, metric)
-                    {
-                        vec_hits.push((id.0, id.1, dist));
-                    }
-                }
-            }
-            // Reject wrong-width ranking queries when visible rows have stored embeddings but
-            // none match the query width, computing available dimensions strictly from visible rows.
-            let mut visible_matched_w = 0usize;
-            let mut visible_mismatched_rows = 0usize;
-            let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
-            for (sp, _) in allowed_map.values() {
-                if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
-                    if emb.len() == qvec.len() {
-                        visible_matched_w += 1;
-                    } else {
-                        visible_mismatched_rows += 1;
-                        visible_mismatched_dims.insert(emb.len());
-                    }
-                }
-            }
             if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
                 let dims_list: Vec<String> = visible_mismatched_dims
                     .iter()
                     .map(usize::to_string)
                     .collect();
-                qctx.release_memory(allowed_ids_bytes);
+                qctx.release_memory(retained_bytes);
                 return Err(DbError::InvalidArgument(format!(
                     "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
                     qvec.len(),
@@ -132561,15 +132723,105 @@ fn try_execute_cbo_hybrid_search(
                 );
                 prefilter_extra_json = Some(JsonValue::Object(meta));
             }
+            if let Some(ivf) = ivf_usable(qvec, metric)
+                && !lww_dedup
+            {
+                let ivf_k = vec_heap_cap.min(allowed_ids.len());
+                let nprobe = 0usize;
+                qctx.exec_stats.note_ivf_index_probe();
+                let (mut hits, mut ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
+                    qvec,
+                    ivf_k,
+                    nprobe,
+                    inline_tenant.as_deref(),
+                    Some(&allowed_ids),
+                    4,
+                    Some(qctx),
+                )?;
+                let mut dropped_inline_tenant = false;
+                if hits.is_empty() && inline_tenant.is_some() {
+                    qctx.exec_stats.note_ivf_index_probe();
+                    let (retry_hits, retry_stats) = ivf.search_with_prefilter_stats_budgeted(
+                        qvec,
+                        ivf_k,
+                        nprobe,
+                        None,
+                        Some(&allowed_ids),
+                        4,
+                        Some(qctx),
+                    )?;
+                    hits = retry_hits;
+                    ivf_stats = retry_stats;
+                    dropped_inline_tenant = true;
+                }
+                if !(ivf.summary().has_exact_tv01 && ivf_stats.used_exact_rerank) {
+                    qctx.exec_stats.note_vector_approximate_probe();
+                }
+                let trust_ivf_exact = !base_must_recompute_vec_dist
+                    && !dropped_inline_tenant
+                    && ivf.summary().has_exact_tv01
+                    && ivf_stats.used_exact_rerank;
+                let recompute_here = !trust_ivf_exact;
+                let need_verify_ids: HashSet<(TraceId, SpanId)> = hits
+                    .iter()
+                    .filter(|h| {
+                        allowed_ids.contains(&(h.trace_id, h.span_id))
+                            && (recompute_here
+                                || !h.distance.is_finite()
+                                || (matches!(metric, VectorDistanceOp::Cosine)
+                                    && (h.distance - 1.0).abs() <= 1e-6))
+                    })
+                    .map(|h| (h.trace_id, h.span_id))
+                    .collect();
+                let verified_ivf_spans = if need_verify_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    resolve_candidates_by_id(&need_verify_ids, ctx_ref)?
+                };
+                let mut seen_vec: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(hits.len());
+                for h in hits {
+                    let id = (h.trace_id, h.span_id);
+                    if !allowed_ids.contains(&id) {
+                        continue;
+                    }
+                    if need_verify_ids.contains(&id) {
+                        seen_vec.insert(id);
+                        if let Some((sp, _)) = verified_ivf_spans.get(&id)
+                            && let Some(ref emb) = sp.embedding
+                            && let Some(dist) = exact_vec_dist(emb, qvec, metric)
+                        {
+                            vec_hits.push((id.0, id.1, dist));
+                        }
+                    } else {
+                        seen_vec.insert(id);
+                        vec_hits.push((id.0, id.1, h.distance));
+                    }
+                }
+                if seen_vec.is_empty()
+                    || (seen_vec.len() < allowed_ids.len()
+                        && (mem_rows > 0 || allowed_ids.len() <= 4_096))
+                {
+                    for (tid, sid, dist) in top_exact_vec {
+                        if seen_vec.insert((tid, sid)) {
+                            vec_hits.push((tid, sid, dist));
+                        }
+                    }
+                } else {
+                    for (tid, sid, dist) in top_uncovered_vec {
+                        if seen_vec.insert((tid, sid)) {
+                            vec_hits.push((tid, sid, dist));
+                        }
+                    }
+                }
+            } else {
+                vec_hits = top_exact_vec;
+            }
         }
 
-        // 3. Fuse / sort & materialize ordered rows
-        let hits_bytes = bm25_hits
-            .len()
-            .saturating_add(vec_hits.len())
-            .saturating_mul(64);
-        qctx.reserve_memory(hits_bytes)?;
+        // 5. Fuse / sort to <= needed_k winners and materialize ONLY those final rows!
         let mut ordered_ids: Vec<(TraceId, SpanId)> = Vec::new();
+        let mut pending_rrf: HashMap<(TraceId, SpanId), (f64, Option<f64>)> = HashMap::new();
+        let mut pending_bm25: HashMap<(TraceId, SpanId), f64> = HashMap::new();
         match spec.kind {
             HybridQueryKind::HybridRrf => {
                 let fused = fuse_hybrid_rrf(
@@ -132581,21 +132833,8 @@ fn try_execute_cbo_hybrid_search(
                     spec.vec_weight,
                 );
                 for h in fused {
-                    if let Some((_, row)) = allowed_map.get(&(h.trace_id, h.span_id)) {
-                        let k = (
-                            row.get("trace_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            row.get("span_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                        );
-                        rrf_out.insert(k.clone(), h.rrf_score);
-                        if let Some(bs) = h.bm25_score {
-                            bm25_out.insert(k, bs);
-                        }
+                    if allowed_ids.contains(&(h.trace_id, h.span_id)) {
+                        pending_rrf.insert((h.trace_id, h.span_id), (h.rrf_score, h.bm25_score));
                         ordered_ids.push((h.trace_id, h.span_id));
                     }
                 }
@@ -132612,27 +132851,13 @@ fn try_execute_cbo_hybrid_search(
                 });
                 bm25_hits.truncate(needed_k);
                 for (tid, sid, s) in bm25_hits {
-                    if let Some((_, row)) = allowed_map.get(&(tid, sid)) {
-                        let k = (
-                            row.get("trace_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            row.get("span_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                        );
-                        bm25_out.insert(k, s);
+                    if allowed_ids.contains(&(tid, sid)) {
+                        pending_bm25.insert((tid, sid), s);
                         ordered_ids.push((tid, sid));
                     }
                 }
             }
             HybridQueryKind::VectorOnly => {
-                let asc_dist = match spec.vector_metric {
-                    Some(VectorDistanceOp::Dot) => spec.descending,
-                    _ => !spec.descending,
-                };
                 vec_hits.sort_by(|a, b| {
                     let ord = if asc_dist {
                         a.2.total_cmp(&b.2)
@@ -132644,21 +132869,40 @@ fn try_execute_cbo_hybrid_search(
                 });
                 vec_hits.truncate(needed_k);
                 for (tid, sid, _) in vec_hits {
-                    if allowed_map.contains_key(&(tid, sid)) {
+                    if allowed_ids.contains(&(tid, sid)) {
                         ordered_ids.push((tid, sid));
                     }
                 }
             }
         }
 
+        let winner_set: HashSet<(TraceId, SpanId)> = ordered_ids.iter().copied().collect();
+        let mut materialized = resolve_candidates_by_id(&winner_set, ctx_ref)?;
         let mut rows_out = Vec::with_capacity(ordered_ids.len());
-        let mut owned = allowed_map;
         for id in ordered_ids {
-            if let Some((_, row)) = owned.remove(&id) {
+            if let Some((_, row)) = materialized.remove(&id) {
+                let k = (
+                    row.get("trace_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    row.get("span_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                if let Some((rrf_s, bm_opt)) = pending_rrf.get(&id) {
+                    rrf_out.insert(k.clone(), *rrf_s);
+                    if let Some(bs) = bm_opt {
+                        bm25_out.insert(k.clone(), *bs);
+                    }
+                } else if let Some(&bs) = pending_bm25.get(&id) {
+                    bm25_out.insert(k, bs);
+                }
                 rows_out.push(row);
             }
         }
-        qctx.release_memory(allowed_ids_bytes.saturating_add(hits_bytes));
+        qctx.release_memory(retained_bytes);
         Ok((rows_out, prefilter_extra_json))
     };
 
@@ -132814,7 +133058,7 @@ fn try_execute_cbo_hybrid_search(
         let max_attempts = if effective_fallback_expand { 2 } else { 1 };
         for attempt in 0..max_attempts {
             qctx.check()?;
-            let bm25_raw: Vec<(TraceId, SpanId, f64)> = if let Some(ref bm25_q) = spec.bm25_query {
+            let bm25_raw: Vec<(TraceId, SpanId, f64)> = if let Some(bm25_q) = spec.bm25_query.as_deref() {
                 if ft_is_complete && has_ft && spec.bm25_column.is_none() {
                     let idx_g = indexes_arc
                         .read()
@@ -132949,22 +133193,16 @@ fn try_execute_cbo_hybrid_search(
                     }
                 }
             }
-            // Also compute exact vector distances for any verified BM25 candidates not returned in
-            // `vec_raw` / `uncovered_vec_rows` so RRF fusion never drops a live/BM25 candidate's
-            // vector contribution.
-            if matches!(spec.kind, HybridQueryKind::HybridRrf)
-                && let (Some(qvec), Some(metric)) = (&spec.query_vector, spec.vector_metric)
-            {
-                let mut seen_ver: HashSet<(TraceId, SpanId)> =
-                    vec_ver.iter().map(|&(t, s, _)| (t, s)).collect();
-                for (&(tid, sid), (sp, _)) in &verified {
-                    if seen_ver.insert((tid, sid))
-                        && let Some(emb) = sp.embedding.as_deref()
-                        && let Some(d) = exact_vec_dist(emb, qvec, metric)
-                    {
-                        vec_ver.push((tid, sid, d));
-                    }
-                }
+            // Keep `vec_ver` strictly to genuine top-M vector-leg hits (sorted by true distance)
+            // so BM25-only hits outside vector top-M never receive fabricated contiguous vector
+            // ranks `m+1..` that inflate antipodal RRF scores.
+            if matches!(spec.kind, HybridQueryKind::HybridRrf) && vec_ver.len() > m {
+                vec_ver.sort_by(|a, b| {
+                    a.2.total_cmp(&b.2)
+                        .then_with(|| a.0.0.cmp(&b.0.0))
+                        .then_with(|| a.1.0.cmp(&b.1.0))
+                });
+                vec_ver.truncate(m);
             }
 
             let leg_starved = (spec.bm25_query.is_some() && bm25_ver.is_empty())
@@ -133087,7 +133325,7 @@ fn try_execute_cbo_hybrid_search(
         if matches!(spec.kind, HybridQueryKind::Bm25Only)
             && stmt.where_clause.is_none()
             && !rls_active
-            && let Some(ref bm25_q) = spec.bm25_query
+            && let Some(bm25_q) = spec.bm25_query.as_deref()
         {
             let top_hits = read_linked_text_with_retry(db, &eval_lsm_snap, qctx, |snap| {
                 exact_bm25_full_corpus_topk_offlock(
@@ -133127,10 +133365,8 @@ fn try_execute_cbo_hybrid_search(
                 }
             }
         } else {
-            let (allowed_map, uncovered_ids) = run_prefilter_scan(ctx)?;
-            let (ranked_rows, ranked_extra) = run_prefilter_rank(
-                allowed_map,
-                &uncovered_ids,
+            let (ranked_rows, ranked_extra) = run_streaming_prefilter_rank(
+                ctx,
                 &mut rrf_score_map,
                 &mut bm25_score_map,
             )?;

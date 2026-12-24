@@ -1722,6 +1722,8 @@ pub struct SyncedSensorSample {
     pub channel_id: u16,
     pub sequence: u32,
     pub timestamp_ns: u64,
+    /// Exact 0-based index of this sample inside [`McapEpisode::messages`].
+    pub message_index: usize,
     /// Signed clock skew `sample_timestamp_ns - master_timestamp_ns` (always `<= 0` in `Backward` mode).
     pub skew_ns: i64,
     /// Zero-copy shared payload reference (prevents O(N_master * payload_size) memory amplification).
@@ -1735,6 +1737,8 @@ pub struct SyncedSensorFrame {
     pub master_topic: String,
     pub master_timestamp_ns: u64,
     pub master_sequence: u32,
+    /// Exact 0-based index of the master message inside [`McapEpisode::messages`].
+    pub master_message_index: usize,
     /// Zero-copy shared master payload reference.
     pub master_payload: Arc<[u8]>,
     pub sensors: BTreeMap<String, SyncedSensorSample>,
@@ -1991,6 +1995,7 @@ pub fn sync_multi_sensor_episode(
                         channel_id: s_msg.channel_id,
                         sequence: s_msg.sequence,
                         timestamp_ns: s_ts,
+                        message_index: s_idx,
                         skew_ns: signed_skew,
                         payload: get_shared_payload(s_idx, &mut shared_payloads),
                     },
@@ -2022,6 +2027,7 @@ pub fn sync_multi_sensor_episode(
             master_topic: config.master_topic.clone(),
             master_timestamp_ns: m_ts,
             master_sequence: m_msg.sequence,
+            master_message_index: m_idx,
             master_payload: get_shared_payload(m_idx, &mut shared_payloads),
             sensors,
             missing_topics,

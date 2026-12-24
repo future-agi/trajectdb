@@ -6412,6 +6412,33 @@ impl TrajectDb {
                     }
                 }
             }
+        } else if read_only && !config.object_store_primary {
+            let seg_total_rows = columnar.total_rows();
+            let has_unindexed_wal = wal_entries.iter().any(|e| {
+                e.lsn > idx_watermark_lsn
+                    && matches!(
+                        e.record_type,
+                        WalRecordType::Span
+                            | WalRecordType::SpanDelete
+                            | WalRecordType::GdprPurgeUser
+                            | WalRecordType::GdprPurgeTrace
+                            | WalRecordType::RebalancePruneSpans
+                            | WalRecordType::MediaAsset
+                            | WalRecordType::ComputerAction
+                            | WalRecordType::VoiceTurn
+                            | WalRecordType::MediaTrack
+                            | WalRecordType::MediaChunk
+                    )
+            });
+            if need_full_rebuild
+                || columnar.flushed_lsn > idx_watermark_lsn
+                || (idx_watermark_lsn == 0
+                    && seg_total_rows > 0
+                    && fulltext.doc_count() < seg_total_rows)
+                || has_unindexed_wal
+            {
+                fulltext_complete = false;
+            }
         }
 
         // Check replay boundaries before advancing the next LSN. A legacy WAL
@@ -7114,10 +7141,16 @@ impl TrajectDb {
                 WalRecordType::MediaAsset => {
                     let a = MediaAsset::decode_bin(&entry.payload)?;
                     eval_lsm.put_media_asset(&a)?;
+                    if entry.lsn > idx_watermark_lsn || (idx_watermark_lsn == 0 && !need_full_rebuild) {
+                        fulltext_complete = false;
+                    }
                 }
                 WalRecordType::ComputerAction => {
                     let c = ComputerAction::decode_bin(&entry.payload)?;
                     eval_lsm.put_computer_action(&c)?;
+                    if entry.lsn > idx_watermark_lsn || (idx_watermark_lsn == 0 && !need_full_rebuild) {
+                        fulltext_complete = false;
+                    }
                 }
                 WalRecordType::MaterializedView => {
                     let mv = MaterializedView::decode_bin(&entry.payload)?;
@@ -7667,6 +7700,9 @@ impl TrajectDb {
                 WalRecordType::VoiceTurn => {
                     let vt = VoiceTurn::decode_bin(&entry.payload)?;
                     eval_lsm.put_voice_turn(&vt)?;
+                    if entry.lsn > idx_watermark_lsn || (idx_watermark_lsn == 0 && !need_full_rebuild) {
+                        fulltext_complete = false;
+                    }
                     if !config.disable_inmem_secondary_indexes {
                         let sid = vt
                             .span_id
@@ -7709,10 +7745,18 @@ impl TrajectDb {
                 WalRecordType::MediaTrack => {
                     let mt = MediaTrack::decode_bin(&entry.payload)?;
                     eval_lsm.put_media_track(&mt)?;
+                    if entry.lsn > idx_watermark_lsn || (idx_watermark_lsn == 0 && !need_full_rebuild) {
+                        fulltext_complete = false;
+                    }
                 }
                 WalRecordType::MediaChunk => {
                     if let Some((tid, chunk)) = decode_media_chunk_wal(&entry.payload) {
                         eval_lsm.put_media_chunk(&tid, &chunk)?;
+                        if entry.lsn > idx_watermark_lsn
+                            || (idx_watermark_lsn == 0 && !need_full_rebuild)
+                        {
+                            fulltext_complete = false;
+                        }
                         if !config.disable_inmem_secondary_indexes
                             && let Ok(Some(track)) = eval_lsm.get_media_track_meta(&tid)
                             && index_media_chunk_into_secondary(
@@ -23745,7 +23789,7 @@ impl TrajectDb {
                             );
                         }
                         let ft_stamp = idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE);
-                        if idx.fulltext_complete {
+                        if idx.fulltext_complete && !idx.fulltext.has_non_primary_docs() {
                             let _ = write_fulltext_complete_stamp(&tidx_path, &ft_stamp);
                         } else {
                             let _ = fs::remove_file(&ft_stamp);
@@ -42166,7 +42210,7 @@ fn flush_local_data(
                 );
             }
             let ft_stamp = idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE);
-            if idx.fulltext_complete {
+            if idx.fulltext_complete && !idx.fulltext.has_non_primary_docs() {
                 let _ = write_fulltext_complete_stamp(&idx_dir.join("fulltext.tidx"), &ft_stamp);
             } else {
                 let _ = fs::remove_file(&ft_stamp);
@@ -52863,10 +52907,34 @@ fn extract_mcap_topic_json_metrics(
         let (clean_opt, val_trunc) = sanitize_mcap_json_value_depth(v, 0);
         truncated |= val_trunc;
         if let Some(clean_v) = clean_opt {
-            topic_map.insert(k.clone(), clean_v.clone());
-            // Keep backward-compatible top-level scenario/metric keys without letting later
-            // topics silently clobber earlier topics' flat keys.
-            flat_attrs.entry(k).or_insert(clean_v);
+            // Promote compact scalar metrics and known robotics kinematics vectors to top-level
+            // flat attributes while keeping oversized (>4 KiB) strings, arbitrary large arrays,
+            // and nested objects exclusively under `topics[topic]` to prevent attribute bloat and
+            // avoid duplicating large JSON trees across both maps.
+            let promote_to_flat = match &clean_v {
+                JsonValue::Null
+                | JsonValue::Bool(_)
+                | JsonValue::Int(_)
+                | JsonValue::UInt(_)
+                | JsonValue::Float(_) => true,
+                JsonValue::String(s) => s.len() <= 4_096,
+                JsonValue::Array(_) => matches!(
+                    k.as_str(),
+                    "ee_pose"
+                        | "ego_position_xyz"
+                        | "joint_positions"
+                        | "joint_velocities"
+                        | "joint_torques"
+                        | "action_chunk"
+                ),
+                JsonValue::Object(_) => false,
+            };
+            if promote_to_flat {
+                topic_map.insert(k.clone(), clean_v.clone());
+                flat_attrs.entry(k).or_insert(clean_v);
+            } else {
+                topic_map.insert(k, clean_v);
+            }
             extracted += 1;
         }
     }
@@ -56330,6 +56398,25 @@ impl TrajectDb {
         max_skew_ns: u64,
         trace_id: Option<TraceId>,
     ) -> Result<JsonValue> {
+        self.ingest_mcap_bytes_with_trace_id_for_principal(
+            mcap_bytes,
+            tenant_id,
+            master_channel,
+            max_skew_ns,
+            trace_id,
+            None,
+        )
+    }
+
+    pub(crate) fn ingest_mcap_bytes_with_trace_id_for_principal(
+        &self,
+        mcap_bytes: &[u8],
+        tenant_id: &str,
+        master_channel: Option<&str>,
+        max_skew_ns: u64,
+        trace_id: Option<TraceId>,
+        principal: Option<&AuthenticatedPrincipal>,
+    ) -> Result<JsonValue> {
         if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
             return self.ingest_mcap_bytes_with_trace_id_legacy_l2(
                 mcap_bytes,
@@ -56341,7 +56428,9 @@ impl TrajectDb {
         }
         self.ensure_writable()?;
         const MAX_INGEST_MCAP_FRAMES: usize = 100_000;
+        const MAX_INGEST_MCAP_MESSAGES: usize = 100_000;
         const MAX_INGEST_MCAP_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_INGEST_MCAP_INLINE_JSON_BYTES: usize = 32 * 1024 * 1024;
         if mcap_bytes.len() > MAX_INGEST_MCAP_BYTES {
             return Err(DbError::PayloadTooLarge(format!(
                 "MCAP recording size ({} bytes) exceeds MAX_INGEST_MCAP_BYTES ({MAX_INGEST_MCAP_BYTES})",
@@ -56357,6 +56446,12 @@ impl TrajectDb {
         // Fail-closed cross-region geo-residency enforcement BEFORE MCAP sensor/span persistence (`[RT5-P0-4]`)!
         self.enforce_geo_residency_for_tenants(&[tenant.to_string()])?;
         let episode = crate::ingest::mcap::read_mcap(mcap_bytes)?;
+        if episode.messages.len() > MAX_INGEST_MCAP_MESSAGES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MCAP recording message count ({}) exceeds MAX_INGEST_MCAP_MESSAGES ({MAX_INGEST_MCAP_MESSAGES})",
+                episode.messages.len()
+            )));
+        }
         let decoded_payload_bytes: usize = episode
             .messages
             .iter()
@@ -56451,16 +56546,23 @@ impl TrajectDb {
             "mcap_robot".to_string()
         };
 
-        let mut sensor_frames =
+        let sensor_frames =
             synced.to_sensor_frames(&embodiment_id, &episode_id, trace_id, inferred_control_hz);
-        let mut spans: Vec<Span> = Vec::with_capacity(episode.messages.len());
+        let sensor_frames_ingested = sensor_frames.len();
+        const MCAP_SPAN_BATCH_CHUNK: usize = 1024;
+        let mut span_batch: Vec<Span> = Vec::with_capacity(MCAP_SPAN_BATCH_CHUNK);
+        let mut spans_ingested = 0usize;
 
-        // Track `(topic, sequence, timestamp_ns)` keys already captured in synced frames so every
-        // high-rate/unmatched message (e.g. fast IMU samples between slow master frames) is also
-        // preserved on its own topic track rather than silently dropped.
-        let mut captured_msg_keys: HashSet<(String, u32, u64)> =
-            HashSet::with_capacity(synced.frames.len() * 2);
+        // Track exact 0-based `episode.messages` indices already captured in synced frames so
+        // publish_time != log_time or duplicate `sequence == 0` timestamps never duplicate or drop
+        // messages, and cache per-message FastCDC blob hashes so slow sensors matched across many
+        // master frames are stored ONCE without cloning large JSON payloads on every repeat frame.
+        let mut captured_msgs: Vec<bool> = vec![false; episode.messages.len()];
+        let mut msg_blob_hashes: Vec<Option<Hash256>> = vec![None; episode.messages.len()];
+        let mut msg_first_frame: Vec<Option<u32>> = vec![None; episode.messages.len()];
+        let mut acl_granted_blobs: HashSet<Hash256> = HashSet::new();
         let mut total_blobs_stored = 0usize;
+        let mut total_inline_json_bytes = 0usize;
 
         let channel_meta_for_topic = |topic_name: &str| -> (String, String, String) {
             if let Some(ch) = episode.channels.values().find(|c| c.topic == topic_name) {
@@ -56475,30 +56577,58 @@ impl TrajectDb {
             }
         };
 
-        for (sf, synced_frame) in sensor_frames.iter_mut().zip(synced.frames.iter()) {
+        let store_msg_blob = |msg_idx: usize,
+                              payload: &[u8],
+                              blob_cache: &mut [Option<Hash256>],
+                              acl_set: &mut HashSet<Hash256>|
+         -> Result<(Hash256, bool)> {
+            if let Some(existing) = blob_cache[msg_idx] {
+                return Ok((existing, false));
+            }
+            let blob_info = self.put_blob_fastcdc(payload)?;
+            let h = blob_info.blob_hash;
+            if let Some(p) = principal
+                && acl_set.insert(h)
+            {
+                self.record_media_owner_for_principal(&h.to_hex(), p)?;
+            }
+            blob_cache[msg_idx] = Some(h);
+            Ok((h, true))
+        };
+
+        for (mut sf, synced_frame) in sensor_frames.into_iter().zip(synced.frames.iter()) {
             let mut topics_obj: BTreeMap<String, JsonValue> = BTreeMap::new();
+            let frame_idx = synced_frame.frame_index;
 
             // Helper closure for processing one topic payload on this synced frame.
-            let mut process_frame_topic = |topic: &str,
+            let mut process_frame_topic = |msg_idx: usize,
+                                           topic: &str,
                                            seq: u32,
                                            ts_ns: u64,
                                            payload: &[u8]|
              -> Result<()> {
-                let is_first_capture =
-                    captured_msg_keys.insert((topic.to_string(), seq, ts_ns));
+                let is_first_capture = !std::mem::replace(&mut captured_msgs[msg_idx], true);
+                if is_first_capture {
+                    msg_first_frame[msg_idx] = Some(frame_idx);
+                }
                 let mut tmap = BTreeMap::new();
-                let (is_json, truncated) =
-                    extract_mcap_topic_json_metrics(payload, &mut sf.attributes, &mut tmap);
-                let mut stored_blob = false;
-                if !is_json || truncated {
-                    let blob_info = self.put_blob_fastcdc(payload)?;
-                    sf.modal_blob_refs
-                        .insert(topic.to_string(), blob_info.blob_hash);
+                let mut newly_stored_blob = false;
+                let spill_repeated_large = !is_first_capture && payload.len() > 1_024;
+                let spill_inline_budget = payload.len() > 4_096
+                    && total_inline_json_bytes.saturating_add(payload.len())
+                        > MAX_INGEST_MCAP_INLINE_JSON_BYTES;
+
+                if spill_repeated_large || spill_inline_budget {
+                    let (blob_hash, fresh) = store_msg_blob(
+                        msg_idx,
+                        payload,
+                        &mut msg_blob_hashes,
+                        &mut acl_granted_blobs,
+                    )?;
+                    newly_stored_blob = fresh;
+                    sf.modal_blob_refs.insert(topic.to_string(), blob_hash);
                     let (msg_enc, schema_name, schema_enc) = channel_meta_for_topic(topic);
-                    tmap.insert(
-                        "blob_hash".into(),
-                        JsonValue::String(blob_info.blob_hash.to_hex()),
-                    );
+                    tmap.insert("blob_hash".into(), JsonValue::String(blob_hash.to_hex()));
                     tmap.insert("byte_len".into(), JsonValue::Int(payload.len() as i64));
                     if !msg_enc.is_empty() {
                         tmap.insert("message_encoding".into(), JsonValue::String(msg_enc));
@@ -56509,7 +56639,40 @@ impl TrajectDb {
                     if !schema_enc.is_empty() {
                         tmap.insert("schema_encoding".into(), JsonValue::String(schema_enc));
                     }
-                    stored_blob = true;
+                    if let Some(first_f) = msg_first_frame[msg_idx]
+                        && !is_first_capture
+                    {
+                        tmap.insert("repeated_from_frame".into(), JsonValue::Int(first_f as i64));
+                    }
+                } else {
+                    let (is_json, truncated) =
+                        extract_mcap_topic_json_metrics(payload, &mut sf.attributes, &mut tmap);
+                    if is_json {
+                        total_inline_json_bytes =
+                            total_inline_json_bytes.saturating_add(payload.len());
+                    }
+                    if !is_json || truncated {
+                        let (blob_hash, fresh) = store_msg_blob(
+                            msg_idx,
+                            payload,
+                            &mut msg_blob_hashes,
+                            &mut acl_granted_blobs,
+                        )?;
+                        newly_stored_blob = fresh;
+                        sf.modal_blob_refs.insert(topic.to_string(), blob_hash);
+                        let (msg_enc, schema_name, schema_enc) = channel_meta_for_topic(topic);
+                        tmap.insert("blob_hash".into(), JsonValue::String(blob_hash.to_hex()));
+                        tmap.insert("byte_len".into(), JsonValue::Int(payload.len() as i64));
+                        if !msg_enc.is_empty() {
+                            tmap.insert("message_encoding".into(), JsonValue::String(msg_enc));
+                        }
+                        if !schema_name.is_empty() {
+                            tmap.insert("schema_name".into(), JsonValue::String(schema_name));
+                        }
+                        if !schema_enc.is_empty() {
+                            tmap.insert("schema_encoding".into(), JsonValue::String(schema_enc));
+                        }
+                    }
                 }
                 tmap.insert("timestamp_ns".into(), JsonValue::Int(ts_ns as i64));
                 tmap.insert("sequence".into(), JsonValue::Int(seq as i64));
@@ -56518,15 +56681,16 @@ impl TrajectDb {
                 if is_first_capture && let Some(rec) = topic_receipts.get_mut(topic) {
                     rec.messages_kept += 1;
                     rec.bytes_kept = rec.bytes_kept.saturating_add(payload.len() as u64);
-                    if stored_blob {
-                        rec.blobs_stored += 1;
-                        total_blobs_stored += 1;
-                    }
+                }
+                if newly_stored_blob && let Some(rec) = topic_receipts.get_mut(topic) {
+                    rec.blobs_stored += 1;
+                    total_blobs_stored += 1;
                 }
                 Ok(())
             };
 
             process_frame_topic(
+                synced_frame.master_message_index,
                 &synced_frame.master_topic,
                 synced_frame.master_sequence,
                 synced_frame.master_timestamp_ns,
@@ -56534,6 +56698,7 @@ impl TrajectDb {
             )?;
             for sample in synced_frame.sensors.values() {
                 process_frame_topic(
+                    sample.message_index,
                     &sample.topic,
                     sample.sequence,
                     sample.timestamp_ns,
@@ -56658,31 +56823,40 @@ impl TrajectDb {
             {
                 sp.attributes.insert("ttc_s".into(), JsonValue::Float(ttc));
             }
-            spans.push(sp);
+            // Persist SensorFrame immediately and flush Spans in bounded batches so peak RAM
+            // stays O(chunk_size) instead of materializing all frames and spans at once.
+            self.put_sensor_frame(sf)?;
+            span_batch.push(sp);
+            if span_batch.len() >= MCAP_SPAN_BATCH_CHUNK {
+                spans_ingested += self.ingest_spans(std::mem::take(&mut span_batch))?.len();
+            }
         }
 
         // Preserve every high-rate / unmatched topic message that did not land on a master frame
         // so zero samples are lost from faster streams (e.g., 100 Hz IMU beside 10 Hz camera).
         let mut topic_sample_spans_ingested = 0usize;
-        for msg in &episode.messages {
+        for (msg_idx, msg) in episode.messages.iter().enumerate() {
             let Some(ch) = episode.channels.get(&msg.channel_id) else {
                 continue;
             };
-            let key = (ch.topic.clone(), msg.sequence, msg.log_time);
-            if !captured_msg_keys.insert(key) {
+            if std::mem::replace(&mut captured_msgs[msg_idx], true) {
                 continue;
             }
             let mut flat = BTreeMap::new();
             let mut tmap = BTreeMap::new();
-            let (is_json, truncated) =
-                extract_mcap_topic_json_metrics(&msg.data, &mut flat, &mut tmap);
-            let mut stored_blob = false;
-            if !is_json || truncated {
-                let blob_info = self.put_blob_fastcdc(&msg.data)?;
-                tmap.insert(
-                    "blob_hash".into(),
-                    JsonValue::String(blob_info.blob_hash.to_hex()),
-                );
+            let spill_inline = msg.data.len() > 4_096
+                && total_inline_json_bytes.saturating_add(msg.data.len())
+                    > MAX_INGEST_MCAP_INLINE_JSON_BYTES;
+            let mut newly_stored_blob = false;
+            if spill_inline {
+                let (blob_hash, fresh) = store_msg_blob(
+                    msg_idx,
+                    &msg.data,
+                    &mut msg_blob_hashes,
+                    &mut acl_granted_blobs,
+                )?;
+                newly_stored_blob = fresh;
+                tmap.insert("blob_hash".into(), JsonValue::String(blob_hash.to_hex()));
                 tmap.insert("byte_len".into(), JsonValue::Int(msg.data.len() as i64));
                 if !ch.message_encoding.is_empty() {
                     tmap.insert(
@@ -56702,12 +56876,46 @@ impl TrajectDb {
                     }
                 }
                 let mut blob_map = BTreeMap::new();
-                blob_map.insert(
-                    ch.topic.clone(),
-                    JsonValue::String(blob_info.blob_hash.to_hex()),
-                );
+                blob_map.insert(ch.topic.clone(), JsonValue::String(blob_hash.to_hex()));
                 flat.insert("modal_blob_refs".into(), JsonValue::Object(blob_map));
-                stored_blob = true;
+            } else {
+                let (is_json, truncated) =
+                    extract_mcap_topic_json_metrics(&msg.data, &mut flat, &mut tmap);
+                if is_json {
+                    total_inline_json_bytes =
+                        total_inline_json_bytes.saturating_add(msg.data.len());
+                }
+                if !is_json || truncated {
+                    let (blob_hash, fresh) = store_msg_blob(
+                        msg_idx,
+                        &msg.data,
+                        &mut msg_blob_hashes,
+                        &mut acl_granted_blobs,
+                    )?;
+                    newly_stored_blob = fresh;
+                    tmap.insert("blob_hash".into(), JsonValue::String(blob_hash.to_hex()));
+                    tmap.insert("byte_len".into(), JsonValue::Int(msg.data.len() as i64));
+                    if !ch.message_encoding.is_empty() {
+                        tmap.insert(
+                            "message_encoding".into(),
+                            JsonValue::String(ch.message_encoding.clone()),
+                        );
+                    }
+                    if let Some(sc) = episode.schemas.get(&ch.schema_id) {
+                        if !sc.name.is_empty() {
+                            tmap.insert("schema_name".into(), JsonValue::String(sc.name.clone()));
+                        }
+                        if !sc.encoding.is_empty() {
+                            tmap.insert(
+                                "schema_encoding".into(),
+                                JsonValue::String(sc.encoding.clone()),
+                            );
+                        }
+                    }
+                    let mut blob_map = BTreeMap::new();
+                    blob_map.insert(ch.topic.clone(), JsonValue::String(blob_hash.to_hex()));
+                    flat.insert("modal_blob_refs".into(), JsonValue::Object(blob_map));
+                }
             }
             tmap.insert("timestamp_ns".into(), JsonValue::Int(msg.log_time as i64));
             tmap.insert("sequence".into(), JsonValue::Int(msg.sequence as i64));
@@ -56731,29 +56939,26 @@ impl TrajectDb {
             sp.start_ns = msg.log_time;
             sp.end_ns = msg.log_time;
             sp.attributes = flat;
-            spans.push(sp);
+            span_batch.push(sp);
             topic_sample_spans_ingested += 1;
+            if span_batch.len() >= MCAP_SPAN_BATCH_CHUNK {
+                spans_ingested += self.ingest_spans(std::mem::take(&mut span_batch))?.len();
+            }
 
             if let Some(rec) = topic_receipts.get_mut(&ch.topic) {
                 rec.messages_kept += 1;
                 rec.unmatched_messages += 1;
                 rec.bytes_kept = rec.bytes_kept.saturating_add(msg.data.len() as u64);
-                if stored_blob {
+                if newly_stored_blob {
                     rec.blobs_stored += 1;
                     total_blobs_stored += 1;
                 }
             }
         }
 
-        let sensor_frames_ingested = sensor_frames.len();
-        for sf in sensor_frames {
-            self.put_sensor_frame(sf)?;
+        if !span_batch.is_empty() {
+            spans_ingested += self.ingest_spans(span_batch)?.len();
         }
-        let spans_ingested = if spans.is_empty() {
-            0
-        } else {
-            self.ingest_spans(spans)?.len()
-        };
 
         let mut total_messages_in = 0usize;
         let mut total_messages_kept = 0usize;
@@ -62308,6 +62513,7 @@ impl TrajectDb {
         &self,
         snapshot: &StreamSourceCatalog,
         id: &str,
+        partition: Option<i32>,
         staged: &crate::streaming::kafka_nats::OffsetCheckpointStore,
         acknowledge: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
@@ -62321,7 +62527,10 @@ impl TrajectDb {
         if !next.same_registration(snapshot, id) {
             return Err(DbError::InvalidArgument("stream source changed while polling".into()));
         }
-        next.merge_source_checkpoints(id, staged);
+        match partition {
+            Some(part) => next.merge_partition_checkpoint(id, part, staged),
+            None => next.merge_source_checkpoints(id, staged),
+        }
         // Serialize the whole current catalog, including registrations made
         // since polling began. A failed snapshot write or fsync must not ACK.
         next.save_to_path_with_checkpoints(
@@ -62407,14 +62616,15 @@ impl TrajectDb {
                         vec![0]
                     };
 
-                    type KafkaPartitionPollOutcome = (i32, Result<(usize, usize, i64)>);
+                    type KafkaPartitionPollOutcome = (i32, Result<(usize, usize, i64, i64)>);
                     let max_wait_ms = if parts.len() > 1 { 50 } else { 150 };
                     let mut outcomes: Vec<KafkaPartitionPollOutcome> =
                         Vec::with_capacity(parts.len());
 
                     if parts.len() <= 1 || !supports_parallel {
                         for &part in &parts {
-                            let mut worker_res = snapshot.spawn_poll_worker(id, def.clone());
+                            let mut worker_res =
+                                snapshot.spawn_partition_poll_worker(id, part, def.clone());
                             let res = match &mut worker_res {
                                 Err(e) => Err(DbError::InvalidArgument(e.to_string())),
                                 Ok(worker) => worker
@@ -62428,7 +62638,13 @@ impl TrajectDb {
                                         Some(self.kafka_session_pool.as_ref()),
                                         |spans| self.ingest_stream_batch(spans),
                                         |_, staged, ack| {
-                                            self.commit_stream_checkpoint(&snapshot, id, staged, ack)
+                                            self.commit_stream_checkpoint(
+                                                &snapshot,
+                                                id,
+                                                Some(part),
+                                                staged,
+                                                ack,
+                                            )
                                         },
                                     )
                                     .map(|batch| {
@@ -62436,6 +62652,7 @@ impl TrajectDb {
                                             batch.raw_records_fetched,
                                             batch.spans.len(),
                                             batch.high_watermark,
+                                            batch.resolved_fetch_offset,
                                         )
                                     }),
                             };
@@ -62454,8 +62671,8 @@ impl TrajectDb {
                                             let def_c = def.clone();
                                             let snap_ref = &snapshot;
                                             scope.spawn(move || {
-                                                let mut worker_res =
-                                                    snap_ref.spawn_poll_worker(id, def_c);
+                                                let mut worker_res = snap_ref
+                                                    .spawn_partition_poll_worker(id, part, def_c);
                                                 let res = match &mut worker_res {
                                                     Err(e) => {
                                                         Err(DbError::InvalidArgument(e.to_string()))
@@ -62472,7 +62689,11 @@ impl TrajectDb {
                                                             |spans| self.ingest_stream_batch(spans),
                                                             |_, staged, ack| {
                                                                 self.commit_stream_checkpoint(
-                                                                    snap_ref, id, staged, ack,
+                                                                    snap_ref,
+                                                                    id,
+                                                                    Some(part),
+                                                                    staged,
+                                                                    ack,
                                                                 )
                                                             },
                                                         )
@@ -62481,10 +62702,11 @@ impl TrajectDb {
                                                                 self.stream_sources.write()
                                                                 && cat.same_registration(snap_ref, id)
                                                             {
-                                                                cat.set_partition_hwm(
+                                                                cat.set_partition_hwm_and_base(
                                                                     id,
                                                                     part,
                                                                     batch.high_watermark,
+                                                                    batch.resolved_fetch_offset,
                                                                 );
                                                                 cat.set_poll_error(id, part, None);
                                                             }
@@ -62492,6 +62714,7 @@ impl TrajectDb {
                                                                 batch.raw_records_fetched,
                                                                 batch.spans.len(),
                                                                 batch.high_watermark,
+                                                                batch.resolved_fetch_offset,
                                                             )
                                                         }),
                                                 };
@@ -62533,12 +62756,12 @@ impl TrajectDb {
                             continue;
                         }
                         match result {
-                            Ok((raw_fetched, spans_len, hwm)) => {
+                            Ok((raw_fetched, spans_len, hwm, base_off)) => {
                                 if raw_fetched > 0 {
                                     summary.kafka_batches += 1;
                                     summary.spans_ingested += spans_len;
                                 }
-                                cat.set_partition_hwm(id, part, hwm);
+                                cat.set_partition_hwm_and_base(id, part, hwm, base_off);
                                 cat.set_poll_error(id, part, None);
                             }
                             Err(e) => {
@@ -62561,7 +62784,7 @@ impl TrajectDb {
                                 None,
                                 |spans| self.ingest_stream_batch(spans),
                                 |_, staged, ack| {
-                                    self.commit_stream_checkpoint(&snapshot, id, staged, ack)
+                                    self.commit_stream_checkpoint(&snapshot, id, None, staged, ack)
                                 },
                             )
                             .map(|batch| {

@@ -3029,14 +3029,30 @@ impl ColumnarSegment {
                 _ => None,
             };
 
-        let persisted_bm25_tokens = if sorted.iter().all(|s| !span_has_offloaded_text(s)) {
+        let persisted_bm25_tokens = {
             let mut sum = 0u64;
+            let mut all_ok = true;
             for s in &sorted {
-                sum = sum.saturating_add(crate::storage::fulltext::count_span_bm25_tokens(s));
+                if span_has_offloaded_text(s) {
+                    if let Some(mh) = merkle_handle {
+                        let mut hydrated = (*s).clone();
+                        if crate::engine::hydrate_span_with_handle(&mut hydrated, mh).is_ok() {
+                            sum = sum.saturating_add(
+                                crate::storage::fulltext::count_span_bm25_tokens(&hydrated),
+                            );
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                } else {
+                    sum = sum.saturating_add(crate::storage::fulltext::count_span_bm25_tokens(s));
+                }
             }
-            Some(sum)
-        } else {
-            None
+            all_ok.then_some(sum)
         };
 
         let mut sections: Vec<(String, Vec<u8>)> = Vec::with_capacity(32 + rg_sections.len());

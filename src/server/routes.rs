@@ -26912,12 +26912,13 @@ fn handle_robotics_ingest_mcap(
         }
     }
 
-    match db.ingest_mcap_bytes_with_trace_id(
+    match db.ingest_mcap_bytes_with_trace_id_for_principal(
         &mcap_bytes,
         &eff_tenant,
         master_channel.as_deref(),
         max_skew_ns,
         requested_trace_id,
+        Some(principal),
     ) {
         Ok(rep) => HttpResponse::json(201, rep.to_canonical_string()),
         Err(e @ crate::error::DbError::NotFound(_)) => {

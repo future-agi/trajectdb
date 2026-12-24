@@ -2369,3 +2369,1073 @@ fn repro_sql_hybrid_and_filtered_vector_uses_index_and_matches_explain() {
         "live unflushed memtable span must rank #1 during active .tivf routing"
     );
 }
+
+/// `HYBRID SEARCH` enforces wildcard `*` RLS policies, non-superuser `can_admin` RLS policies,
+/// fail-closed refusal when a non-superuser role lacks an applicable policy, Merkle hydration of
+/// large RLS attributes, LWW tombstones & updates, and `max_query_memory_bytes`.
+#[test]
+fn hybrid_search_rls_wildcard_admin_merkle_lww_and_memory_budget() {
+    let dir = TempDir::new("hybrid_search_rls_lww");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Roles:
+    // 1. oidc_wildcard: non-superuser with wildcard `*` policy (tenant_a).
+    // 2. scoped_admin: non-superuser with `can_admin = true` AND policy on `spans` (tenant_a).
+    // 3. unscoped_reader: non-superuser with `allowed_tables = {"*"}` and NO policy (must fail closed).
+    for (name, can_admin) in [
+        ("oidc_wildcard", false),
+        ("scoped_admin", true),
+        ("unscoped_reader", false),
+    ] {
+        db.create_role(RoleDef {
+            role_name: name.into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_oidc_star".into(),
+        table_name: "*".into(),
+        role_name: "oidc_wildcard".into(),
+        filter_column: "project_id".into(),
+        filter_value: "tenant_a".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_scoped_admin".into(),
+        table_name: "spans".into(),
+        role_name: "scoped_admin".into(),
+        filter_column: "project_id".into(),
+        filter_value: "tenant_a".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // Spans:
+    // - live tenant_a span with large Merkle-offloaded attributes (>6 KiB)
+    // - deleted tenant_a span (will be removed via DELETE FROM spans)
+    // - superseded tenant_a span (v1 text replaced by v2 text)
+    // - tenant_b span with matching text (must never appear for tenant_a roles)
+    let tid_a_live = TraceId::new_random();
+    let sid_a_live = SpanId::new_random();
+    let mut sp_a_live = make_span(
+        tid_a_live,
+        sid_a_live,
+        "tenant_a",
+        "gpt-4o",
+        "live_a",
+        "prompt",
+        "hybridneedle live merkle alpha",
+        0.01,
+        1_000,
+        10,
+        None,
+    );
+    sp_a_live.attributes.insert(
+        "large_blob_pad".into(),
+        JsonValue::String("x".repeat(6_000)),
+    );
+
+    let tid_a_del = TraceId::new_random();
+    let sid_a_del = SpanId::new_random();
+    let sp_a_del = make_span(
+        tid_a_del,
+        sid_a_del,
+        "tenant_a",
+        "gpt-4o",
+        "deleted_a",
+        "prompt",
+        "hybridneedle deleted_marker_xyz",
+        0.01,
+        1_000,
+        10,
+        None,
+    );
+
+    let tid_a_upd = TraceId::new_random();
+    let sid_a_upd = SpanId::new_random();
+    let mut sp_a_v1 = make_span(
+        tid_a_upd,
+        sid_a_upd,
+        "tenant_a",
+        "gpt-4o",
+        "upd_a",
+        "prompt",
+        "hybridneedle stale_v1_marker",
+        0.01,
+        1_000,
+        10,
+        None,
+    );
+    sp_a_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    let mut sp_a_v2 = make_span(
+        tid_a_upd,
+        sid_a_upd,
+        "tenant_a",
+        "gpt-4o",
+        "upd_a",
+        "prompt",
+        "hybridneedle fresh_v2_marker",
+        0.01,
+        1_000,
+        10,
+        None,
+    );
+    sp_a_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+
+    let tid_b = TraceId::new_random();
+    let sid_b = SpanId::new_random();
+    let mut sp_b = make_span(
+        tid_b,
+        sid_b,
+        "tenant_b",
+        "gpt-4o",
+        "other_b",
+        "prompt",
+        "hybridneedle beta_only_row",
+        0.01,
+        1_000,
+        10,
+        None,
+    );
+    sp_b.attributes.insert(
+        "large_blob_pad".into(),
+        JsonValue::String("y".repeat(6_000)),
+    );
+
+    db.ingest_spans(vec![sp_a_live, sp_a_del, sp_a_v1, sp_b])
+        .unwrap();
+    db.flush().unwrap();
+    db.ingest_spans(vec![sp_a_v2]).unwrap();
+    db.flush().unwrap();
+    db.query(&format!(
+        "DELETE FROM spans WHERE span_id = '{}'",
+        sid_a_del.to_hex()
+    ))
+    .unwrap();
+    db.flush().unwrap();
+
+    // Unscoped non-superuser role must be refused fail-closed.
+    assert!(
+        db.query_as_role("HYBRID SEARCH 'hybridneedle' LIMIT 20", Some("unscoped_reader"))
+            .is_err(),
+        "non-superuser role without a spans or '*' policy must be denied on HYBRID SEARCH"
+    );
+
+    // Both wildcard `*` OIDC role and non-superuser `can_admin` role must see ONLY live tenant_a
+    // spans (including the Merkle-offloaded span and v2 update, excluding deleted, v1, and tenant_b).
+    for role in ["oidc_wildcard", "scoped_admin"] {
+        let res = db
+            .query_as_role("HYBRID SEARCH 'hybridneedle' LIMIT 20", Some(role))
+            .unwrap();
+        let got_sids: HashSet<String> = res
+            .rows
+            .iter()
+            .filter_map(|r| r.get(1).and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        assert!(
+            got_sids.contains(&sid_a_live.to_hex()),
+            "[{role}] Merkle-offloaded tenant_a span must be hydrated and returned: {got_sids:?}"
+        );
+        assert!(
+            got_sids.contains(&sid_a_upd.to_hex()),
+            "[{role}] LWW-updated tenant_a span must be returned: {got_sids:?}"
+        );
+        assert!(
+            !got_sids.contains(&sid_a_del.to_hex()),
+            "[{role}] deleted span must be excluded: {got_sids:?}"
+        );
+        assert!(
+            !got_sids.contains(&sid_b.to_hex()),
+            "[{role}] tenant_b span must never appear: {got_sids:?}"
+        );
+        let all_text: String = res
+            .rows
+            .iter()
+            .map(|r| JsonValue::Array(r.clone()).to_canonical_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all_text.contains("stale_v1_marker") && !all_text.contains("beta_only_row"),
+            "[{role}] stale LWW v1 or cross-tenant text appeared: {all_text}"
+        );
+    }
+
+    // Memory budget check: open with a tiny max_query_memory_bytes and confirm HYBRID SEARCH fails cleanly.
+    drop(db);
+    let mut tiny_cfg = DbConfig::new(&dir.0);
+    tiny_cfg.auto_sketch_embeddings = false;
+    tiny_cfg.max_query_memory_bytes = 1024;
+    let db_tiny = TrajectDb::open(tiny_cfg).unwrap();
+    let mem_err = db_tiny
+        .query_as_role("HYBRID SEARCH 'hybridneedle' LIMIT 20", Some("oidc_wildcard"))
+        .expect_err("HYBRID SEARCH must honor max_query_memory_bytes");
+    assert!(
+        mem_err.to_string().to_ascii_lowercase().contains("memory"),
+        "expected memory budget error, got: {mem_err}"
+    );
+}
+
+/// Custom-table BM25 ranking and stats fall back to the full RLS path whenever an active RLS
+/// policy references an undeclared extra column, and honor `max_query_memory_bytes`.
+#[test]
+fn custom_table_bm25_undeclared_rls_column_and_memory_budget() {
+    let dir = TempDir::new("custom_bm25_extra_rls");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Schema declares ONLY (id, body) — default allow_extra_columns = true.
+    db.query("CREATE TABLE notes_extra (id Int64, body String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+
+    let mut rows: Vec<CustomRow> = Vec::new();
+    for i in 0..8i64 {
+        let mut r = CustomRow::new();
+        r.insert("id".into(), JsonValue::Int(i));
+        r.insert(
+            "body".into(),
+            JsonValue::String(format!("alpha extra note timeout retry doc {i}")),
+        );
+        r.insert("extra_tenant".into(), JsonValue::String("org_a".into()));
+        r.insert("project_id".into(), JsonValue::String("org_a".into()));
+        rows.push(r);
+    }
+    for i in 100..120i64 {
+        let mut r = CustomRow::new();
+        r.insert("id".into(), JsonValue::Int(i));
+        r.insert(
+            "body".into(),
+            JsonValue::String(format!("beta extra note timeout retry timeout doc {i}")),
+        );
+        r.insert("extra_tenant".into(), JsonValue::String("org_b".into()));
+        r.insert("project_id".into(), JsonValue::String("org_b".into()));
+        rows.push(r);
+    }
+    db.insert_custom_rows("notes_extra", rows).unwrap();
+
+    // Role 1: explicit policy on undeclared column `extra_tenant`.
+    // Role 2: inherited `spans` policy on undeclared column `project_id`.
+    for (role, table, col) in [
+        ("extra_direct_r", "notes_extra", "extra_tenant"),
+        ("extra_inherited_r", "spans", "project_id"),
+    ] {
+        db.create_role(RoleDef {
+            role_name: role.into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["notes_extra".to_string(), "spans".to_string()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{role}"),
+            table_name: table.into(),
+            role_name: role.into(),
+            filter_column: col.into(),
+            filter_value: "org_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+
+    for role in ["extra_direct_r", "extra_inherited_r"] {
+        let res = db
+            .query_as_role(
+                "SELECT id, BM25_SCORE(body, 'timeout retry') AS s FROM notes_extra ORDER BY s DESC LIMIT 10",
+                Some(role),
+            )
+            .unwrap();
+        assert_eq!(res.rows.len(), 8, "[{role}] expected only 8 org_a rows");
+        for row in &res.rows {
+            let id = json_i64(&row[0]);
+            assert!(id < 100, "[{role}] cross-tenant row id={id} returned");
+        }
+    }
+
+    // Memory budget check on ReplacingMergeTree custom table BM25 with unmerged rows.
+    db.query(
+        "CREATE TABLE rmt_budget (id Int64, tenant String, ver Int64, body String) \
+         ENGINE = ReplacingMergeTree(ver) ORDER BY id",
+    )
+    .unwrap();
+    let pad = "budgetterm ".repeat(300);
+    let mut batch1 = Vec::new();
+    let mut batch2 = Vec::new();
+    for i in 0..40i64 {
+        let mut r1 = CustomRow::new();
+        r1.insert("id".into(), JsonValue::Int(i));
+        r1.insert("tenant".into(), JsonValue::String("org_a".into()));
+        r1.insert("ver".into(), JsonValue::Int(1));
+        r1.insert("body".into(), JsonValue::String(format!("{pad} v1_{i}")));
+        batch1.push(r1);
+        let mut r2 = CustomRow::new();
+        r2.insert("id".into(), JsonValue::Int(i));
+        r2.insert("tenant".into(), JsonValue::String("org_a".into()));
+        r2.insert("ver".into(), JsonValue::Int(2));
+        r2.insert("body".into(), JsonValue::String(format!("{pad} v2_{i}")));
+        batch2.push(r2);
+    }
+    db.insert_custom_rows("rmt_budget", batch1).unwrap();
+    db.insert_custom_rows("rmt_budget", batch2).unwrap();
+    drop(db);
+
+    let mut tiny_cfg = DbConfig::new(&dir.0);
+    tiny_cfg.auto_sketch_embeddings = false;
+    tiny_cfg.max_query_memory_bytes = 4096;
+    let db_tiny = TrajectDb::open(tiny_cfg).unwrap();
+    let err = db_tiny
+        .query("SELECT id, BM25_SCORE(body, 'budgetterm') AS s FROM rmt_budget FINAL ORDER BY s DESC LIMIT 5")
+        .expect_err("custom-table BM25 with unmerged rows must honor max_query_memory_bytes");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("memory"),
+        "expected memory budget error, got: {err}"
+    );
+}
+
+/// Under `.tivf`-backed `CboHybrid` RRF, a BM25-only hit with an antipodal vector (outside top-M)
+/// receives only its BM25 RRF term and never a fabricated vector rank `m + 1`.
+#[test]
+fn hybrid_rrf_antipodal_bm25_only_does_not_receive_fabricated_vector_rank() {
+    let dir = TempDir::new("rrf_no_fabricated_rank");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let mut qvec = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; l2_normalize(&mut qvec);
+    let qvec_sql = "[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]";
+
+    let mut spans = Vec::with_capacity(260);
+    let mut ivf_items = Vec::with_capacity(260);
+
+    // Balanced hybrid span: aligned vector + matches 'rareneedle'.
+    let tid_bal = TraceId::new_random();
+    let sid_bal = SpanId::new_random();
+    let mut v_bal = vec![1.0f32, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; l2_normalize(&mut v_bal);
+    spans.push(make_span(
+        tid_bal,
+        sid_bal,
+        "acme",
+        "gpt-4o",
+        "balanced_hybrid",
+        "prompt",
+        "rareneedle balanced result",
+        0.01,
+        1_000,
+        10,
+        Some(v_bal.clone()),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: tid_bal,
+        span_id: sid_bal,
+        tenant_id: "acme".into(),
+        vector: v_bal,
+    });
+
+    // Antipodal BM25-only span: very high BM25 term frequency, opposite direction vector (-1, 0...).
+    let tid_anti = TraceId::new_random();
+    let sid_anti = SpanId::new_random();
+    let mut v_anti = vec![-1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; l2_normalize(&mut v_anti);
+    spans.push(make_span(
+        tid_anti,
+        sid_anti,
+        "acme",
+        "gpt-4o",
+        "antipodal_text_only",
+        "prompt",
+        "rareneedle rareneedle rareneedle rareneedle rareneedle",
+        0.01,
+        1_000,
+        10,
+        Some(v_anti.clone()),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: tid_anti,
+        span_id: sid_anti,
+        tenant_id: "acme".into(),
+        vector: v_anti,
+    });
+
+    // 240 filler spans with positive x alignment so antipodal span is guaranteed outside vector top-M.
+    for i in 0..240usize {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let angle = 0.05 + (i as f32) * 0.004;
+        let mut v = vec![angle.cos(), angle.sin(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; l2_normalize(&mut v);
+        spans.push(make_span(
+            tid,
+            sid,
+            "acme",
+            "gpt-4o",
+            "filler",
+            "prompt",
+            "ordinary background span text",
+            0.01,
+            1_000,
+            10,
+            Some(v.clone()),
+        ));
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: "acme".into(),
+            vector: v,
+        });
+    }
+
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    let ivf_cfg = IvfBuildConfig {
+        dim: 8,
+        nlist: 8,
+        rabitq_bits: IvfQuantBits::Bits4,
+        ..IvfBuildConfig::default()
+    };
+    db.build_ivf_vector_index(&ivf_items, &ivf_cfg).unwrap();
+
+    let sql = format!(
+        "SELECT span_id, RRF(BM25_SCORE('rareneedle'), COSINE_DISTANCE(embedding, {qvec_sql})) AS rrf \
+         FROM spans ORDER BY rrf DESC LIMIT 5"
+    );
+    let exp = db.query(&format!("EXPLAIN {sql}")).unwrap();
+    let exp_txt = exp.text_output.as_deref().unwrap_or("");
+    assert!(
+        exp_txt.contains("ExecutionRoute: CboHybrid(") && exp_txt.contains("tiv2=true"),
+        "expected CboHybrid(tiv2=true), got:\n{exp_txt}"
+    );
+    assert!(
+        !exp_txt.contains("exact_tv01_rerank"),
+        "EXPLAIN must not claim exact_tv01_rerank for approximate IVF search:\n{exp_txt}"
+    );
+
+    let res = db.query(&sql).unwrap();
+    assert_eq!(
+        json_str(&res.rows[0][0]),
+        sid_bal.to_hex(),
+        "balanced hybrid hit must outrank antipodal BM25-only hit: {:?}",
+        res.rows
+    );
+    if let Some(anti_row) = res
+        .rows
+        .iter()
+        .find(|r| json_str(&r[0]) == sid_anti.to_hex())
+    {
+        let anti_score = json_f64(&anti_row[1]);
+        assert!(
+            anti_score <= (1.0 / 61.0) + 1e-9,
+            "antipodal BM25-only hit must receive at most its BM25-only RRF term (<= 1/61), got {anti_score}"
+        );
+    }
+    let _ = qvec;
+}
+
+/// Full-text completeness stamp excludes non-primary docs, read-only opens fall back when the
+/// saved index lags behind flushed segments or WAL, post-crash WAL replay of multimodal records
+/// invalidates the stamp, and flushed segments persist hydrated BM25 token totals.
+#[test]
+fn fulltext_completeness_non_primary_readonly_and_wal_multimodal_replay() {
+    use std::collections::BTreeMap;
+    use trajectdb::model::ids::Hash256;
+    use trajectdb::multimodal::{
+        ComputerAction, ComputerActionType, MediaAsset, MediaModality, VoiceSpeaker, VoiceTurn,
+    };
+
+    let dir = TempDir::new("ft_completeness_wal_ro");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let big_out = format!("{} hydratedtokencountneedle", "alpha ".repeat(1_000));
+        let sp = make_span(
+            tid,
+            sid,
+            "acme",
+            "gpt-4o",
+            "hydrated_span",
+            "prompt",
+            &big_out,
+            0.01,
+            1_000,
+            10,
+            None,
+        );
+        db.ingest_spans(vec![sp]).unwrap();
+        db.flush().unwrap();
+
+        // Write multimodal records AFTER flush (into WAL + eval_lsm) and simulate non-primary docs.
+        db.put_media_blob(
+            b"img",
+            MediaAsset {
+                asset_id: "m_wal_1".into(),
+                trace_id: tid,
+                span_id: Some(sid),
+                user_id: "u1".into(),
+                step_index: 1,
+                timestamp_ns: now_unix_nanos(),
+                modality: MediaModality::Screenshot,
+                mime_type: "image/png".into(),
+                blob_hash: Hash256::ZERO,
+                byte_len: 0,
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+            sample_rate_hz: None,
+            fps: None,
+            codec: "png".into(),
+            transcript: "mediawalreplayneedle".into(),
+            caption: "cap".into(),
+                storage_tier: "HOT".into(),
+                attributes: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        db.put_computer_action(ComputerAction {
+            action_id: "a_wal_1".into(),
+            trace_id: tid,
+            span_id: Some(sid),
+            user_id: "u1".into(),
+            step_index: 1,
+            timestamp_ns: now_unix_nanos(),
+            action_type: ComputerActionType::Click,
+            x: Some(1),
+            y: Some(2),
+            end_x: None,
+            end_y: None,
+            button: "left".into(),
+            text_input: "actionwalreplayneedle".into(),
+            key_combo: String::new(),
+            scroll_dx: 0,
+            scroll_dy: 0,
+            target_selector: "#ok".into(),
+            app_name: "App".into(),
+            window_title: "Win".into(),
+            url: "https://example.test".into(),
+            viewport_w: Some(800),
+            viewport_h: Some(600),
+            before_media_id: None,
+            after_media_id: None,
+            audio_media_id: None,
+            latency_ms: 0.0,
+            succeeded: true,
+            attributes: BTreeMap::new(),
+        })
+        .unwrap();
+        db.put_voice_turn(VoiceTurn {
+            turn_id: "v_wal_1".into(),
+            session_id: "s_wal_1".into(),
+            trace_id: tid,
+            span_id: Some(sid),
+            user_id: "u1".into(),
+            turn_index: 1,
+            speaker: VoiceSpeaker::User,
+            speech_start_ns: 1,
+            speech_end_ns: 2,
+            spoken_text: "voicewalreplayneedle".into(),
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+    }
+
+    // Reopen cleanly and verify WAL-replayed multimodal texts + large hydrated output are all searchable!
+    {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        for needle in [
+            "hydratedtokencountneedle",
+            "mediawalreplayneedle",
+            "actionwalreplayneedle",
+            "voicewalreplayneedle",
+        ] {
+            let r = db
+                .query(&format!(
+                    "SELECT COUNT(*) FROM spans WHERE MATCHES '{needle}'"
+                ))
+                .unwrap();
+            assert_eq!(
+                r.rows[0][0].as_i64(),
+                Some(1),
+                "reopened store must find '{needle}'"
+            );
+        }
+    }
+
+    // Read-only open when `columnar.flushed_lsn > idx_watermark_lsn` (older saved fulltext.tidx
+    // with a matching completeness stamp from an earlier flush) must mark `fulltext_complete = false`
+    // and fall back to exact scan so newly flushed spans are never missed.
+    let ro_dir = TempDir::new("ft_ro_stale_idx");
+    let idx_backup = ro_dir.0.join("indexes_backup");
+    {
+        let mut cfg = DbConfig::new(&ro_dir.0);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let sp1 = make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "acme",
+            "gpt-4o",
+            "seg1",
+            "prompt",
+            "initialindexedspan",
+            0.01,
+            1_000,
+            10,
+            None,
+        );
+        db.ingest_spans(vec![sp1]).unwrap();
+        db.flush().unwrap();
+    }
+    // Snapshot the stamped indexes/ directory at watermark L1.
+    fs::create_dir_all(&idx_backup).unwrap();
+    for entry in fs::read_dir(ro_dir.0.join("indexes")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            fs::copy(entry.path(), idx_backup.join(entry.file_name())).unwrap();
+        }
+    }
+    // Flush a second segment advancing `columnar.flushed_lsn` to L2 > L1.
+    {
+        let mut cfg = DbConfig::new(&ro_dir.0);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let sp2 = make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "acme",
+            "gpt-4o",
+            "seg2",
+            "prompt",
+            "readonlyflushedbehindneedle",
+            0.01,
+            1_000,
+            10,
+            None,
+        );
+        db.ingest_spans(vec![sp2]).unwrap();
+        db.flush().unwrap();
+    }
+    // Restore the L1 indexes/ files (with valid L1 completeness stamp) while segments are at L2.
+    for entry in fs::read_dir(&idx_backup).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            fs::copy(entry.path(), ro_dir.0.join("indexes").join(entry.file_name())).unwrap();
+        }
+    }
+    let mut ro_cfg = DbConfig::new(&ro_dir.0);
+    ro_cfg.auto_sketch_embeddings = false;
+    ro_cfg.read_only = true;
+    let db_ro = TrajectDb::open(ro_cfg).unwrap();
+    let r_ro = db_ro
+        .query("SELECT COUNT(*) FROM spans WHERE MATCHES 'readonlyflushedbehindneedle'")
+        .unwrap();
+    assert_eq!(
+        r_ro.rows[0][0].as_i64(),
+        Some(1),
+        "read-only open with flushed_lsn > idx_watermark_lsn must find newly flushed span"
+    );
+}
+
+/// `MATCHES` with backslashes and quotes inside >2 KiB attributes finds exact rows after flush/reopen.
+#[test]
+fn matches_json_escaped_backslash_and_quotes_on_large_attributes() {
+    let dir = TempDir::new("matches_json_escape");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let mut sp = make_span(
+            tid,
+            sid,
+            "acme",
+            "gpt-4o",
+            "win_path_span",
+            "prompt",
+            "ok",
+            0.01,
+            1_000,
+            10,
+            None,
+        );
+        sp.attributes
+            .insert("pad_large".into(), JsonValue::String("z".repeat(4_096)));
+        sp.attributes.insert(
+            "req.path".into(),
+            JsonValue::String(r"C:\logs\app.txt".into()),
+        );
+        sp.attributes.insert(
+            "req.quote".into(),
+            JsonValue::String("say_\"hello\"".into()),
+        );
+        db.ingest_spans(vec![sp]).unwrap();
+        db.flush().unwrap();
+    }
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let r_path = db
+        .query(r#"SELECT span_id FROM spans WHERE MATCHES 'req.path=C:\logs\app.txt'"#)
+        .unwrap();
+    assert_eq!(r_path.rows.len(), 1);
+    assert_eq!(json_str(&r_path.rows[0][0]), sid.to_hex());
+
+    let r_quote = db
+        .query(r#"SELECT span_id FROM spans WHERE MATCHES 'req.quote=say_"hello"'"#)
+        .unwrap();
+    assert_eq!(r_quote.rows.len(), 1);
+    assert_eq!(json_str(&r_quote.rows[0][0]), sid.to_hex());
+}
+
+/// Vector-ordered queries projecting `BM25_SCORE(...)` or nested large attributes such as
+/// `attributes.request.model` hydrate Merkle-offloaded payloads before projection evaluation.
+#[test]
+fn vector_projection_hydrates_bm25_score_and_nested_large_attributes() {
+    let dir = TempDir::new("vec_proj_hydration");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let mut qvec = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; l2_normalize(&mut qvec);
+    let qvec_sql = "[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]";
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let mut sp = make_span(
+        tid,
+        sid,
+        "acme",
+        "core-model",
+        "large_proj_span",
+        "prompt",
+        &format!("{} offloadedbm25needle", "filler ".repeat(1_000)),
+        0.01,
+        1_000,
+        10,
+        Some(qvec.clone()),
+    );
+    let mut req_obj = std::collections::BTreeMap::new();
+    req_obj.insert("model".into(), JsonValue::String("nested-large-model".into()));
+    req_obj.insert("pad".into(), JsonValue::String("p".repeat(5_000)));
+    sp.attributes
+        .insert("request".into(), JsonValue::Object(req_obj));
+
+    let mut spans = vec![sp];
+    let mut items = vec![IvfVectorItem {
+        trace_id: tid,
+        span_id: sid,
+        tenant_id: "acme".into(),
+        vector: qvec.clone(),
+    }];
+    for i in 0..30usize {
+        let t = TraceId::new_random();
+        let s = SpanId::new_random();
+        let mut v = vec![0.2f32, 0.9, (i as f32) * 0.01, 0.0, 0.0, 0.0, 0.0, 0.0]; l2_normalize(&mut v);
+        spans.push(make_span(
+            t,
+            s,
+            "acme",
+            "gpt-4o",
+            "bg",
+            "p",
+            "background",
+            0.01,
+            1_000,
+            10,
+            Some(v.clone()),
+        ));
+        items.push(IvfVectorItem {
+            trace_id: t,
+            span_id: s,
+            tenant_id: "acme".into(),
+            vector: v,
+        });
+    }
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    let ivf_cfg = IvfBuildConfig {
+        dim: 8,
+        nlist: 4,
+        rabitq_bits: IvfQuantBits::Bits4,
+        ..IvfBuildConfig::default()
+    };
+    db.build_ivf_vector_index(&items, &ivf_cfg).unwrap();
+
+    let r_bm25 = db
+        .query(&format!(
+            "SELECT span_id, BM25_SCORE('offloadedbm25needle') AS s FROM spans \
+             WHERE project_id = 'acme' ORDER BY COSINE_DISTANCE(embedding, {qvec_sql}) ASC LIMIT 3"
+        ))
+        .unwrap();
+    assert_eq!(json_str(&r_bm25.rows[0][0]), sid.to_hex());
+    assert!(
+        json_f64(&r_bm25.rows[0][1]) > 0.0,
+        "BM25_SCORE projection on vector-ordered query must hydrate Merkle-offloaded text"
+    );
+
+    let r_nested = db
+        .query(&format!(
+            "SELECT span_id, attributes.request.model FROM spans \
+             WHERE project_id = 'acme' ORDER BY COSINE_DISTANCE(embedding, {qvec_sql}) ASC LIMIT 3"
+        ))
+        .unwrap();
+    assert_eq!(json_str(&r_nested.rows[0][0]), sid.to_hex());
+    assert_eq!(
+        r_nested.rows[0][1].as_str(),
+        Some("nested-large-model"),
+        "nested attributes.request.model must hydrate rather than matching core column 'model'"
+    );
+}
+
+/// Filtered vector and hybrid queries over `.tivf` execute in streaming bounded memory without
+/// materializing all matching rows (succeeding under a tight memory budget on 768-dim spans).
+#[test]
+fn vector_and_hybrid_index_streaming_bounded_memory_under_tight_budget() {
+    let dir = TempDir::new("streaming_bounded_768d");
+    const DIM: usize = 768;
+    const N_SPANS: usize = 1_600;
+    let mut qvec = vec![0.0f32; DIM];
+    qvec[0] = 1.0;
+
+    let winner_sid = SpanId::new_random();
+    {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.auto_sketch_embeddings = false;
+        cfg.vector_dim = DIM;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let mut ivf_items = Vec::with_capacity(N_SPANS);
+        for chunk in 0..8usize {
+            let mut batch = Vec::with_capacity(N_SPANS / 8);
+            for j in 0..(N_SPANS / 8) {
+                let idx = chunk * (N_SPANS / 8) + j;
+                let tid = TraceId::new_random();
+                let sid = if idx == 42 {
+                    winner_sid
+                } else {
+                    SpanId::new_random()
+                };
+                let mut v = vec![0.0f32; DIM];
+                if idx == 42 {
+                    v[0] = 1.0;
+                } else {
+                    v[0] = 0.05 + ((idx % 50) as f32) * 0.005;
+                    v[(idx % (DIM - 1)) + 1] = 1.0;
+                    l2_normalize(&mut v);
+                }
+                let txt = if idx == 42 {
+                    "streamneedle exact winner"
+                } else if idx.is_multiple_of(10) {
+                    "streamneedle background"
+                } else {
+                    "ordinary background row"
+                };
+                batch.push(make_span(
+                    tid,
+                    sid,
+                    "acme",
+                    "gpt-4o",
+                    "s768",
+                    "prompt",
+                    txt,
+                    0.01,
+                    1_000,
+                    10,
+                    Some(v.clone()),
+                ));
+                ivf_items.push(IvfVectorItem {
+                    trace_id: tid,
+                    span_id: sid,
+                    tenant_id: "acme".into(),
+                    vector: v,
+                });
+            }
+            db.ingest_spans(batch).unwrap();
+            db.flush().unwrap();
+        }
+        let ivf_cfg = IvfBuildConfig {
+            dim: DIM,
+            nlist: 16,
+            rabitq_bits: IvfQuantBits::Bits4,
+            ..IvfBuildConfig::default()
+        };
+        db.build_ivf_vector_index(&ivf_items, &ivf_cfg).unwrap();
+    }
+
+    // Reopen with a tight 16 MiB budget (full materialization of 1,600 x 768-dim Span+RowMap
+    // exceeds 16 MiB, whereas streaming bounded-memory execution stays far below it).
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    cfg.vector_dim = DIM;
+    cfg.max_query_memory_bytes = 16 * 1024 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let mut q_parts = vec!["0.0"; DIM];
+    q_parts[0] = "1.0";
+    let qvec_sql = format!("[{}]", q_parts.join(","));
+
+    let r_vec = db
+        .query(&format!(
+            "SELECT span_id FROM spans WHERE model = 'gpt-4o' \
+             ORDER BY COSINE_DISTANCE(embedding, {qvec_sql}) ASC LIMIT 5"
+        ))
+        .expect("filtered 768-dim vector search must succeed within 16 MiB budget");
+    assert_eq!(json_str(&r_vec.rows[0][0]), winner_sid.to_hex());
+
+    let r_rrf = db
+        .query(&format!(
+            "SELECT span_id FROM spans WHERE model = 'gpt-4o' \
+             ORDER BY RRF(BM25_SCORE('streamneedle'), COSINE_DISTANCE(embedding, {qvec_sql})) DESC LIMIT 5"
+        ))
+        .expect("filtered 768-dim hybrid RRF must succeed within 16 MiB budget");
+    assert_eq!(json_str(&r_rrf.rows[0][0]), winner_sid.to_hex());
+}
+
+/// `EXPLAIN` matches runtime execution route for non-main branches, non-superuser `can_admin`
+/// roles with RLS, apply level 2 RLS+WHERE queries, and JOIN / branch `MATCHES` pruning guards.
+#[test]
+fn explain_parity_for_branch_non_superuser_admin_and_level2_rls() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::query::executor::{execute_statement_with_ctx, QueryExecutionContext};
+    use trajectdb::query::parser::parse_query;
+
+    let dir = TempDir::new("explain_route_parity");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let mut qvec = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; l2_normalize(&mut qvec);
+    let qvec_sql = "[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]";
+    let mut spans = Vec::new();
+    let mut items = Vec::new();
+    for i in 0..40usize {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let mut v = vec![1.0f32, (i as f32) * 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; l2_normalize(&mut v);
+        spans.push(make_span(
+            tid,
+            sid,
+            if i % 2 == 0 { "acme" } else { "beta" },
+            "gpt-4o",
+            "s_par",
+            "prompt",
+            "parityneedle text",
+            0.01,
+            1_000,
+            10,
+            Some(v.clone()),
+        ));
+        items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: if i % 2 == 0 { "acme".into() } else { "beta".into() },
+            vector: v,
+        });
+    }
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    let ivf_cfg = IvfBuildConfig {
+        dim: 8,
+        nlist: 4,
+        rabitq_bits: IvfQuantBits::Bits4,
+        ..IvfBuildConfig::default()
+    };
+    db.build_ivf_vector_index(&items, &ivf_cfg).unwrap();
+
+    db.create_role(RoleDef {
+        role_name: "admin_with_rls".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: true,
+        allowed_tables: HashSet::from(["spans".to_string()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_admin_rls".into(),
+        table_name: "spans".into(),
+        role_name: "admin_with_rls".into(),
+        filter_column: "project_id".into(),
+        filter_value: "acme".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let check_parity = |sql: &str, branch: Option<&str>, role: Option<&str>| {
+        let exp = db
+            .query_as_role_on_branch(&format!("EXPLAIN {sql}"), branch, role)
+            .unwrap()
+            .text_output
+            .unwrap_or_default();
+        let mut qctx = QueryExecutionContext::default();
+        if let Some(br) = branch {
+            qctx = qctx.with_branch(br);
+        }
+        let _ = execute_statement_with_ctx(
+            &db,
+            parse_query(sql).expect("parse sql"),
+            role,
+            "__default__",
+            &qctx,
+        )
+        .unwrap();
+        let vtk = qctx.exec_stats.vector_topk_routes();
+        let cbo = qctx.exec_stats.cbo_hybrid_routes();
+        if exp.contains("ExecutionRoute: CboHybrid(") {
+            assert_eq!((vtk, cbo), (0, 1), "EXPLAIN/runtime mismatch:\n{exp}");
+        } else if exp.contains("ExecutionRoute: VectorTopKSnapshot(") {
+            assert_eq!((vtk, cbo), (1, 0), "EXPLAIN/runtime mismatch:\n{exp}");
+        } else if exp.contains("ExecutionRoute: GenericScan") {
+            assert_eq!((vtk, cbo), (0, 0), "EXPLAIN/runtime mismatch:\n{exp}");
+        } else {
+            panic!("missing ExecutionRoute in EXPLAIN:\n{exp}");
+        }
+        exp
+    };
+
+    let sql_rrf = format!(
+        "SELECT span_id, RRF(BM25_SCORE('parityneedle'), COSINE_DISTANCE(embedding, {qvec_sql})) AS s \
+         FROM spans WHERE model = 'gpt-4o' ORDER BY s DESC LIMIT 5"
+    );
+    // 1. Non-superuser `can_admin` role with RLS at level 3: EXPLAIN == runtime.
+    let _ = check_parity(&sql_rrf, None, Some("admin_with_rls"));
+
+    // 2. Apply level 2: RLS + WHERE + RRF bails out of CboHybrid in BOTH EXPLAIN and runtime.
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        let exp_l2 = check_parity(&sql_rrf, None, Some("admin_with_rls"));
+        assert!(
+            !exp_l2.contains("ExecutionRoute: CboHybrid("),
+            "level-2 RLS+WHERE RRF must not advertise CboHybrid:\n{exp_l2}"
+        );
+    }
+
+    // 3. Non-main branch: EXPLAIN honors `qctx_has_branch` and does not prune branch MATCHES.
+    db.query("CREATE BRANCH 'parity_br'").unwrap();
+    let exp_br = check_parity(&sql_rrf, Some("parity_br"), None);
+    assert!(
+        !exp_br.contains("ExecutionRoute: CboHybrid("),
+        "non-main branch must not advertise CboHybrid:\n{exp_br}"
+    );
+    let br_res = db
+        .query_as_role_on_branch(
+            "SELECT COUNT(*) FROM spans WHERE MATCHES 'parityneedle'",
+            Some("parity_br"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(br_res.rows[0][0].as_i64(), Some(40));
+    let _ = qvec;
+}

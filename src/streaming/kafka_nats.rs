@@ -1238,11 +1238,11 @@ fn decode_record_batch_v2_resumable(
     let is_transactional = (attributes & 0x0010) != 0;
     let is_control = (attributes & 0x0020) != 0;
     let batch_last_offset = base_offset.saturating_add(i64::from(last_offset_delta.max(0)));
-    // In read_committed mode, do not expose transactional batches at or above last_stable_offset.
-    if is_transactional
-        && budget
-            .read_committed_lso
-            .is_some_and(|lso| base_offset >= lso)
+    // In read_committed mode (KIP-98), stop at last_stable_offset regardless of whether a batch
+    // is transactional, since an open transaction at LSO gates visibility of all higher offsets.
+    if budget
+        .read_committed_lso
+        .is_some_and(|lso| base_offset >= lso)
     {
         return Ok(false);
     }
@@ -3416,13 +3416,13 @@ impl KafkaCoordinatorSession {
         }
         let coord = if !force_refresh
             && let Some(p) = pool
-            && let Some(cached) = p.cached_coordinator(ctx.brokers, group_id)
+            && let Some(cached) = p.cached_coordinator(ctx.brokers, group_id, ctx.base_cfg)
         {
             cached
         } else {
             let discovered = find_coordinator_with_retries(bootstrap_client, ctx, group_id)?;
             if let Some(p) = pool {
-                p.cache_coordinator(ctx.brokers, group_id, discovered.clone());
+                p.cache_coordinator(ctx.brokers, group_id, ctx.base_cfg, discovered.clone());
             }
             discovered
         };
@@ -3506,7 +3506,7 @@ impl KafkaCoordinatorSession {
                 Ok(offsets) => return Ok(offsets),
                 Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
                     if let Some(p) = pool {
-                        p.invalidate_coordinator(ctx.brokers, group_id);
+                        p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
                     }
                     last_err = Some(err);
                     force_refresh = true;
@@ -3521,7 +3521,7 @@ impl KafkaCoordinatorSession {
                     self.dedicated = None;
                     self.uses_bootstrap = None;
                     if let Some(p) = pool {
-                        p.invalidate_coordinator(ctx.brokers, group_id);
+                        p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
                     }
                     last_err = Some(err);
                     force_refresh = true;
@@ -3562,7 +3562,7 @@ impl KafkaCoordinatorSession {
                 Ok(()) => return Ok(()),
                 Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
                     if let Some(p) = pool {
-                        p.invalidate_coordinator(ctx.brokers, group_id);
+                        p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
                     }
                     last_err = Some(err);
                     force_refresh = true;
@@ -3576,7 +3576,7 @@ impl KafkaCoordinatorSession {
                     self.dedicated = None;
                     self.uses_bootstrap = None;
                     if let Some(p) = pool {
-                        p.invalidate_coordinator(ctx.brokers, group_id);
+                        p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
                     }
                     last_err = Some(err);
                     force_refresh = true;
@@ -3602,20 +3602,50 @@ fn is_retryable_leader_error(code: i16) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BrokerPoolKey {
-    broker: String,
+struct KafkaPoolScopeKey {
     use_tls: bool,
     tls_server_name: Option<String>,
     sasl_username: Option<String>,
+    sasl_password_hash: Option<[u8; 32]>,
+    allow_private_endpoints_for_test: bool,
+    timeout_ms: u64,
+}
+
+impl KafkaPoolScopeKey {
+    fn from_cfg(cfg: &KafkaClientConfig) -> Self {
+        let (sasl_username, sasl_password_hash) = match cfg.sasl_plain.as_ref() {
+            Some(s) => {
+                let mut h = crate::crypto::blake3::Blake3Hasher::new();
+                h.update(b"tdb-kafka-pool-sasl-v1 ");
+                h.update(s.username.as_bytes());
+                h.update(b" ");
+                h.update(s.password.expose().as_bytes());
+                (Some(s.username.clone()), Some(h.finalize()))
+            }
+            None => (None, None),
+        };
+        Self {
+            use_tls: cfg.use_tls,
+            tls_server_name: cfg.tls_server_name.clone(),
+            sasl_username,
+            sasl_password_hash,
+            allow_private_endpoints_for_test: cfg.allow_private_endpoints_for_test,
+            timeout_ms: cfg.timeout_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BrokerPoolKey {
+    broker: String,
+    scope: KafkaPoolScopeKey,
 }
 
 impl BrokerPoolKey {
     fn from_cfg(cfg: &KafkaClientConfig) -> Self {
         Self {
             broker: cfg.broker.clone(),
-            use_tls: cfg.use_tls,
-            tls_server_name: cfg.tls_server_name.clone(),
-            sasl_username: cfg.sasl_plain.as_ref().map(|s| s.username.clone()),
+            scope: KafkaPoolScopeKey::from_cfg(cfg),
         }
     }
 }
@@ -3629,12 +3659,15 @@ pub(crate) struct TopicRouteSnapshot {
     pub(crate) leaders: HashMap<i32, String>,
 }
 
-type KafkaCoordCache = HashMap<(Vec<String>, String), (Instant, KafkaCoordinator)>;
+type KafkaMetaKey = (Vec<String>, String, KafkaPoolScopeKey);
+type KafkaNegativeMetaKey = (Vec<String>, String, KafkaPoolScopeKey, String);
+type KafkaCoordCache = HashMap<(Vec<String>, String, KafkaPoolScopeKey), (Instant, KafkaCoordinator)>;
 
 /// Reusable thread-safe Kafka broker connection pool and topic metadata/coordinator cache.
 pub(crate) struct KafkaSessionPool {
     conns: Mutex<HashMap<BrokerPoolKey, Vec<KafkaWireClient>>>,
-    meta_cache: RwLock<HashMap<(Vec<String>, String), TopicRouteSnapshot>>,
+    meta_cache: RwLock<HashMap<KafkaMetaKey, TopicRouteSnapshot>>,
+    negative_meta_cache: RwLock<HashMap<KafkaNegativeMetaKey, TopicRouteSnapshot>>,
     coord_cache: RwLock<KafkaCoordCache>,
 }
 
@@ -3649,6 +3682,7 @@ impl KafkaSessionPool {
         Self {
             conns: Mutex::new(HashMap::new()),
             meta_cache: RwLock::new(HashMap::new()),
+            negative_meta_cache: RwLock::new(HashMap::new()),
             coord_cache: RwLock::new(HashMap::new()),
         }
     }
@@ -3678,8 +3712,17 @@ impl KafkaSessionPool {
         }
     }
 
-    fn cached_coordinator(&self, brokers: &[String], group_id: &str) -> Option<KafkaCoordinator> {
-        let key = (brokers.to_vec(), group_id.to_string());
+    fn cached_coordinator(
+        &self,
+        brokers: &[String],
+        group_id: &str,
+        base_cfg: &KafkaClientConfig,
+    ) -> Option<KafkaCoordinator> {
+        let key = (
+            brokers.to_vec(),
+            group_id.to_string(),
+            KafkaPoolScopeKey::from_cfg(base_cfg),
+        );
         let guard = self.coord_cache.read().ok()?;
         let (ts, coord) = guard.get(&key)?;
         if ts.elapsed() < KAFKA_META_TTL {
@@ -3689,24 +3732,58 @@ impl KafkaSessionPool {
         }
     }
 
-    fn cache_coordinator(&self, brokers: &[String], group_id: &str, coord: KafkaCoordinator) {
-        let key = (brokers.to_vec(), group_id.to_string());
+    fn cache_coordinator(
+        &self,
+        brokers: &[String],
+        group_id: &str,
+        base_cfg: &KafkaClientConfig,
+        coord: KafkaCoordinator,
+    ) {
+        let key = (
+            brokers.to_vec(),
+            group_id.to_string(),
+            KafkaPoolScopeKey::from_cfg(base_cfg),
+        );
         if let Ok(mut guard) = self.coord_cache.write() {
             guard.insert(key, (Instant::now(), coord));
         }
     }
 
-    fn invalidate_coordinator(&self, brokers: &[String], group_id: &str) {
-        let key = (brokers.to_vec(), group_id.to_string());
+    fn invalidate_coordinator(
+        &self,
+        brokers: &[String],
+        group_id: &str,
+        base_cfg: &KafkaClientConfig,
+    ) {
+        let key = (
+            brokers.to_vec(),
+            group_id.to_string(),
+            KafkaPoolScopeKey::from_cfg(base_cfg),
+        );
         if let Ok(mut guard) = self.coord_cache.write() {
             guard.remove(&key);
         }
     }
 
-    pub(crate) fn invalidate_topic(&self, brokers: &[String], topic: &str) {
-        let key = (brokers.to_vec(), topic.to_string());
+    pub(crate) fn invalidate_topic(
+        &self,
+        brokers: &[String],
+        topic: &str,
+        base_cfg: &KafkaClientConfig,
+    ) {
+        let scope = KafkaPoolScopeKey::from_cfg(base_cfg);
+        let key = (brokers.to_vec(), topic.to_string(), scope.clone());
         if let Ok(mut guard) = self.meta_cache.write() {
             guard.remove(&key);
+        }
+        let neg_key = (
+            brokers.to_vec(),
+            topic.to_string(),
+            scope,
+            base_cfg.client_id.clone(),
+        );
+        if let Ok(mut guard) = self.negative_meta_cache.write() {
+            guard.remove(&neg_key);
         }
     }
 
@@ -3718,17 +3795,43 @@ impl KafkaSessionPool {
         tls_cfg: Option<&TlsClientConfig>,
         force_refresh: bool,
     ) -> TopicRouteSnapshot {
-        let key = (brokers.to_vec(), topic.to_string());
-        if !force_refresh
-            && let Ok(guard) = self.meta_cache.read()
-            && let Some(cached) = guard.get(&key)
-            && cached.fetched_at.elapsed() < KAFKA_META_TTL
-        {
-            return cached.clone();
+        let scope = KafkaPoolScopeKey::from_cfg(base_cfg);
+        let key = (brokers.to_vec(), topic.to_string(), scope.clone());
+        let neg_key = (
+            brokers.to_vec(),
+            topic.to_string(),
+            scope,
+            base_cfg.client_id.clone(),
+        );
+        if !force_refresh {
+            if let Ok(guard) = self.meta_cache.read()
+                && let Some(cached) = guard.get(&key)
+                && cached.fetched_at.elapsed() < KAFKA_META_TTL
+            {
+                return cached.clone();
+            }
+            if let Ok(guard) = self.negative_meta_cache.read()
+                && let Some(cached) = guard.get(&neg_key)
+                && cached.fetched_at.elapsed() < KAFKA_META_TTL
+            {
+                return cached.clone();
+            }
         }
-        let route = fetch_topic_route_uncached(brokers, base_cfg, topic, tls_cfg, Some(self));
-        if let Ok(mut guard) = self.meta_cache.write() {
-            guard.insert(key, route.clone());
+        let (route, any_broker_connected) =
+            fetch_topic_route_uncached(brokers, base_cfg, topic, tls_cfg, Some(self));
+        if route.supports_metadata {
+            if let Ok(mut guard) = self.meta_cache.write() {
+                guard.insert(key, route.clone());
+            }
+            if let Ok(mut guard) = self.negative_meta_cache.write() {
+                guard.remove(&neg_key);
+            }
+        } else if any_broker_connected {
+            // Scope negative Metadata results to this source/client_id so another source
+            // never inherits a failed probe, and do not cache when all brokers were unreachable.
+            if let Ok(mut guard) = self.negative_meta_cache.write() {
+                guard.insert(neg_key, route.clone());
+            }
         }
         route
     }
@@ -3740,10 +3843,11 @@ fn fetch_topic_route_uncached(
     topic: &str,
     tls_cfg: Option<&TlsClientConfig>,
     pool: Option<&KafkaSessionPool>,
-) -> TopicRouteSnapshot {
+) -> (TopicRouteSnapshot, bool) {
     let policy = NetworkEndpointPolicy {
         allow_private_endpoints_for_test: base_cfg.allow_private_endpoints_for_test,
     };
+    let mut any_broker_connected = false;
     for broker in brokers {
         let mut cfg = base_cfg.clone();
         cfg.broker = broker.clone();
@@ -3755,6 +3859,7 @@ fn fetch_topic_route_uncached(
         let Ok(mut client) = first_attempt else {
             continue;
         };
+        any_broker_connected = true;
         let meta_res = match client.metadata(Some(&[topic])) {
             Ok(m) => {
                 if let Some(p) = pool {
@@ -3803,27 +3908,27 @@ fn fetch_topic_route_uncached(
                 partitions.sort_unstable();
                 partitions.dedup();
             }
-            return TopicRouteSnapshot {
-                fetched_at: Instant::now(),
-                supports_metadata: true,
-                partitions,
-                leaders,
-            };
+            return (
+                TopicRouteSnapshot {
+                    fetched_at: Instant::now(),
+                    supports_metadata: true,
+                    partitions,
+                    leaders,
+                },
+                true,
+            );
         }
-        // Connected broker closed/rejected Metadata (e.g. minimal mock); stop probing others.
-        return TopicRouteSnapshot {
+        // Try remaining bootstrap brokers before giving up on Metadata support.
+    }
+    (
+        TopicRouteSnapshot {
             fetched_at: Instant::now(),
             supports_metadata: false,
             partitions: Vec::new(),
             leaders: HashMap::new(),
-        };
-    }
-    TopicRouteSnapshot {
-        fetched_at: Instant::now(),
-        supports_metadata: false,
-        partitions: Vec::new(),
-        leaders: HashMap::new(),
-    }
+        },
+        any_broker_connected,
+    )
 }
 
 // ============================================================================
@@ -6303,6 +6408,7 @@ pub struct KafkaPollBatch {
     pub duplicates_skipped: usize,
     pub highest_offset: Option<u64>,
     pub high_watermark: i64,
+    pub resolved_fetch_offset: i64,
 }
 
 /// Batch of spans pulled from NATS JetStream.
@@ -6532,6 +6638,9 @@ pub struct StreamSourceCatalog {
     poll_errors: BTreeMap<(String, i32), String>,
     /// Runtime high-watermark observed per `(source_id, partition)` for lag reporting.
     partition_hwm: BTreeMap<(String, i32), i64>,
+    /// Runtime starting offset resolved via `OffsetFetch`/`ListOffsets(EARLIEST)` per
+    /// `(source_id, partition)` so uncheckpointed pruned empty partitions report zero lag.
+    partition_base_offset: BTreeMap<(String, i32), i64>,
     /// Runtime partition list discovered via Kafka `Metadata` when configured `partitions` is empty.
     discovered_partitions: BTreeMap<String, Vec<i32>>,
     checkpoints: OffsetCheckpointStore,
@@ -6546,6 +6655,7 @@ impl Default for StreamSourceCatalog {
             stream_epoch_hwm: BTreeMap::new(),
             poll_errors: BTreeMap::new(),
             partition_hwm: BTreeMap::new(),
+            partition_base_offset: BTreeMap::new(),
             discovered_partitions: BTreeMap::new(),
             checkpoints: OffsetCheckpointStore::new(),
         }
@@ -6594,6 +6704,30 @@ impl StreamSourceCatalog {
         Ok(worker)
     }
 
+    /// Build an isolated single-partition worker catalog copying only `(id, partition)` state
+    /// so concurrent or sequential per-partition polls never carry stale sibling checkpoints.
+    pub(crate) fn spawn_partition_poll_worker(
+        &self,
+        id: &str,
+        partition: i32,
+        def: StreamSourceDef,
+    ) -> Result<Self> {
+        let mut worker = Self::new();
+        worker.register_source(def)?;
+        if let Some(reg_gen) = self.registrations.get(id).copied() {
+            worker.registrations.insert(id.to_string(), reg_gen);
+        } else {
+            worker.registrations.remove(id);
+        }
+        if let Some(&epoch) = self.stream_epoch_hwm.get(&(id.to_string(), partition)) {
+            worker
+                .stream_epoch_hwm
+                .insert((id.to_string(), partition), epoch);
+        }
+        worker.merge_partition_checkpoint(id, partition, &self.checkpoints);
+        Ok(worker)
+    }
+
     pub fn register_source(&mut self, def: StreamSourceDef) -> Result<()> {
         self.register_source_with_runtime_policy(def, false)
     }
@@ -6622,6 +6756,8 @@ impl StreamSourceCatalog {
             // with deterministic IDs from the earlier target or registration.
             self.checkpoints.remove_source(&def.source_id);
             self.partition_hwm.retain(|(id, _), _| id != &def.source_id);
+            self.partition_base_offset
+                .retain(|(id, _), _| id != &def.source_id);
             self.discovered_partitions.remove(&def.source_id);
             let reg_gen = self.allocate_registration_gen();
             self.registrations.insert(def.source_id.clone(), reg_gen);
@@ -6635,6 +6771,8 @@ impl StreamSourceCatalog {
         self.registrations.remove(source_id);
         self.poll_errors.retain(|(id, _), _| id != source_id);
         self.partition_hwm.retain(|(id, _), _| id != source_id);
+        self.partition_base_offset
+            .retain(|(id, _), _| id != source_id);
         self.discovered_partitions.remove(source_id);
         self.checkpoints.remove_source(source_id);
         removed
@@ -6666,9 +6804,19 @@ impl StreamSourceCatalog {
         }
     }
 
-    pub(crate) fn set_partition_hwm(&mut self, id: &str, partition: i32, hwm: i64) {
+    pub(crate) fn set_partition_hwm_and_base(
+        &mut self,
+        id: &str,
+        partition: i32,
+        hwm: i64,
+        base_offset: i64,
+    ) {
         if hwm >= 0 {
             self.partition_hwm.insert((id.to_owned(), partition), hwm);
+        }
+        if base_offset >= 0 {
+            self.partition_base_offset
+                .insert((id.to_owned(), partition), base_offset);
         }
     }
 
@@ -6704,7 +6852,14 @@ impl StreamSourceCatalog {
             let mut status = BTreeMap::new();
             let count = cp.map_or(0, |c| c.skipped_count);
             skipped = skipped.saturating_add(count);
-            let next_off_i64 = cp.map_or(0i64, |c| i64::try_from(c.next_offset).unwrap_or(i64::MAX));
+            let next_off_i64 = cp
+                .map(|c| i64::try_from(c.next_offset).unwrap_or(i64::MAX))
+                .or_else(|| {
+                    self.partition_base_offset
+                        .get(&(source.source_id.clone(), part))
+                        .copied()
+                })
+                .unwrap_or(0i64);
             if let Some(cp) = cp {
                 status.insert("next_offset".into(), JsonValue::Int(cp.next_offset as i64));
                 if let Some(offset) = cp.last_skipped_offset {
@@ -7070,6 +7225,7 @@ impl StreamSourceCatalog {
                 checkpoints,
                 poll_errors: BTreeMap::new(),
                 partition_hwm: BTreeMap::new(),
+                partition_base_offset: BTreeMap::new(),
                 discovered_partitions: BTreeMap::new(),
             })
         })();
@@ -7081,17 +7237,40 @@ impl StreamSourceCatalog {
     pub fn merge_source_checkpoints(&mut self, source_id: &str, other: &OffsetCheckpointStore) {
         for ((sid, part), cp) in other.all() {
             if sid == source_id {
-                if cp.stream_epoch > 0 {
-                    self.stream_epoch_hwm
-                        .entry((sid.clone(), *part))
-                        .and_modify(|e| *e = (*e).max(cp.stream_epoch))
-                        .or_insert(cp.stream_epoch);
-                }
-                self.checkpoints
-                    .checkpoints
-                    .insert((sid.clone(), *part), cp.clone());
+                self.merge_single_checkpoint(sid, *part, cp);
             }
         }
+    }
+
+    /// Merge ONLY the single `(source_id, partition)` checkpoint updated by a per-partition worker,
+    /// preserving all sibling partitions' offsets, skipped counts, and decode errors and never
+    /// regressing `next_offset` within the same stream epoch.
+    pub fn merge_partition_checkpoint(
+        &mut self,
+        source_id: &str,
+        partition: i32,
+        other: &OffsetCheckpointStore,
+    ) {
+        if let Some(cp) = other.get(source_id, partition) {
+            self.merge_single_checkpoint(source_id, partition, cp);
+        }
+    }
+
+    fn merge_single_checkpoint(&mut self, source_id: &str, partition: i32, cp: &PartitionCheckpoint) {
+        if cp.stream_epoch > 0 {
+            self.stream_epoch_hwm
+                .entry((source_id.to_string(), partition))
+                .and_modify(|e| *e = (*e).max(cp.stream_epoch))
+                .or_insert(cp.stream_epoch);
+        }
+        let key = (source_id.to_string(), partition);
+        if let Some(existing) = self.checkpoints.checkpoints.get(&key)
+            && existing.stream_epoch == cp.stream_epoch
+            && existing.next_offset > cp.next_offset
+        {
+            return;
+        }
+        self.checkpoints.checkpoints.insert(key, cp.clone());
     }
 
     /// Poll a Kafka source partition, decode all records into tenant-bound [`Span`]s, invoke
@@ -7216,7 +7395,7 @@ impl StreamSourceCatalog {
         let connect_leader = |force_refresh: bool| -> Result<(KafkaClientConfig, KafkaWireClient)> {
             let route = match pool {
                 Some(p) => p.resolve_topic_route(brokers, &base_cfg, topic, tls_cfg, force_refresh),
-                None => fetch_topic_route_uncached(brokers, &base_cfg, topic, tls_cfg, None),
+                None => fetch_topic_route_uncached(brokers, &base_cfg, topic, tls_cfg, None).0,
             };
             let mut candidates: Vec<String> = Vec::with_capacity(brokers.len() + 1);
             if let Some(leader_addr) = route.leaders.get(&partition) {
@@ -7284,7 +7463,7 @@ impl StreamSourceCatalog {
                                 {
                                     last_err = Some(err);
                                     if let Some(p) = pool {
-                                        p.invalidate_topic(brokers, topic);
+                                        p.invalidate_topic(brokers, topic, &base_cfg);
                                     }
                                     let (new_cfg, new_client) = connect_leader(true)?;
                                     leader_cfg = new_cfg;
@@ -7338,7 +7517,7 @@ impl StreamSourceCatalog {
                 Err((Some(code), err)) if is_retryable_leader_error(code) && attempt < 2 => {
                     fetch_err = Some(err);
                     if let Some(p) = pool {
-                        p.invalidate_topic(brokers, topic);
+                        p.invalidate_topic(brokers, topic, &base_cfg);
                     }
                     let (new_cfg, new_client) = connect_leader(true)?;
                     leader_cfg = new_cfg;
@@ -7502,6 +7681,7 @@ impl StreamSourceCatalog {
             duplicates_skipped,
             highest_offset,
             high_watermark: resp.high_watermark,
+            resolved_fetch_offset: fetch_offset,
         })
     }
 

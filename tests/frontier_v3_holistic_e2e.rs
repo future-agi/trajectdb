@@ -2165,7 +2165,6 @@ fn test_v3_security_cte_rbac_query_log_redaction_and_raft_mtls_identity() {
 
     // Global ATQL/diagnostic statements & `table_stats` MUST be denied for non-admin tenants!
     for bad_q in [
-        "HYBRID SEARCH 's2' LIMIT 10".to_string(),
         format!("SHOW TIMELINE '{}'", tid_b.to_hex()),
         format!("SHOW TREE '{}'", tid_b.to_hex()),
         "ANALYZE TABLE users".to_string(),
@@ -2177,6 +2176,30 @@ fn test_v3_security_cte_rbac_query_log_redaction_and_raft_mtls_identity() {
             "tenant_a MUST be denied on global statement/table: {bad_q}"
         );
     }
+    // HYBRID SEARCH denies roles without `spans` access and non-superuser roles without RLS policies,
+    // while scoping roles that carry an active `spans` RLS policy strictly to their own rows.
+    assert!(
+        db.query_as_role("HYBRID SEARCH 's2' LIMIT 10", Some("traces_only"))
+            .is_err(),
+        "traces_only MUST be denied on HYBRID SEARCH"
+    );
+    assert!(
+        db.query_as_role("HYBRID SEARCH 's2' LIMIT 10", Some("writer_only"))
+            .is_err(),
+        "non-superuser role without a spans or wildcard RLS policy MUST be denied on HYBRID SEARCH"
+    );
+    let r_hs_ta = db
+        .query_as_role("HYBRID SEARCH 's2' LIMIT 10", Some("tenant_a"))
+        .unwrap();
+    let tid_b_hex = tid_b.to_hex();
+    assert!(
+        r_hs_ta
+            .rows
+            .iter()
+            .all(|row| row.iter().all(|v| v.as_str() != Some(tid_b_hex.as_str()))),
+        "tenant_a HYBRID SEARCH MUST NOT return proj_b spans! rows={:?}",
+        r_hs_ta.rows
+    );
 
     // Materialized view ownership + DEFINER refresh safety + anti-shadowing!
     db.query("CREATE MATERIALIZED VIEW mv_admin_only AS SELECT COUNT(*) AS cnt FROM spans")

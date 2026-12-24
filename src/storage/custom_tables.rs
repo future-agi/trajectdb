@@ -30685,11 +30685,20 @@ impl CustomTableStore {
         col_name: &str,
         query: &str,
     ) -> Result<Option<CtBm25CorpusStats>> {
-        self.compute_bm25_corpus_stats_with_rls(table, apply_final, col_name, query, &[], None)
+        self.compute_bm25_corpus_stats_with_rls(
+            table,
+            apply_final,
+            col_name,
+            query,
+            &[],
+            None,
+            None,
+        )
     }
 
     /// Compute exact corpus-wide (or per-tenant RLS-scoped) Okapi BM25 statistics over a custom
     /// table's declared string column before `WHERE` predicates are applied.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_bm25_corpus_stats_with_rls(
         &self,
         table: &str,
@@ -30698,7 +30707,11 @@ impl CustomTableStore {
         query: &str,
         rls_preds: &[CtColPred],
         rls_scope: Option<&CtRlsScope<'_>>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Option<CtBm25CorpusStats>> {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         let clauses = parse_bm25_clauses(query);
         let guard = self.tables.get(table)?;
         let state = &*guard;
@@ -30723,17 +30736,21 @@ impl CustomTableStore {
             } else {
                 Some(single_col.as_slice())
             };
-            let (rows, _) = self.read_rows_filtered_with_final_inner_ctx(
+            let (rows, charged) = self.read_rows_filtered_with_final_inner_ctx(
                 table,
                 apply_final,
                 rls_preds,
                 needed,
                 None,
-                None,
+                qctx,
                 rls_scope.is_some(),
                 rls_scope.and_then(|s| s.row_filter),
             )?;
             let stats = compute_bm25_corpus_stats_from_rows(&rows, &col_def_name, clauses);
+            drop(rows);
+            if let Some(ctx) = qctx {
+                ctx.release_memory(charged);
+            }
             return Ok(Some(stats));
         }
         let col_def = &state.schema.columns[col_idx];
@@ -30824,6 +30841,7 @@ impl CustomTableStore {
             needed_cols,
             limit,
             desc,
+            None,
         )
     }
 
@@ -30840,6 +30858,7 @@ impl CustomTableStore {
         needed_cols: Option<&[String]>,
         limit: usize,
         desc: bool,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Option<(Vec<CtBm25TopKHit>, CtBm25CorpusStats)>> {
         self.run_with_heavy_scan_gate_for_preds_res(table, preds, false, || {
             self.search_bm25_topk_columnar_inner(
@@ -30853,6 +30872,7 @@ impl CustomTableStore {
                 needed_cols,
                 limit,
                 desc,
+                qctx,
             )
         })
     }
@@ -30870,7 +30890,11 @@ impl CustomTableStore {
         needed_cols: Option<&[String]>,
         limit: usize,
         desc: bool,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Option<(Vec<CtBm25TopKHit>, CtBm25CorpusStats)>> {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         let clauses = parse_bm25_clauses(query);
         let guard = self.tables.get(table)?;
         let state = &*guard;
@@ -30895,18 +30919,21 @@ impl CustomTableStore {
             } else {
                 Some(single_col.as_slice())
             };
-            let (corpus_rows, _) = self.read_rows_filtered_with_final_inner_ctx(
+            let (corpus_rows, corpus_charged) = self.read_rows_filtered_with_final_inner_ctx(
                 table,
                 apply_final,
                 rls_preds,
                 stats_needed,
                 None,
-                None,
+                qctx,
                 rls_scope.is_some(),
                 rls_scope.and_then(|s| s.row_filter),
             )?;
             let stats = compute_bm25_corpus_stats_from_rows(&corpus_rows, &col_def_name, clauses);
             drop(corpus_rows);
+            if let Some(ctx) = qctx {
+                ctx.release_memory(corpus_charged);
+            }
             if limit == 0 {
                 return Ok(Some((Vec::new(), stats)));
             }
@@ -30925,13 +30952,13 @@ impl CustomTableStore {
                         v
                     })
                 };
-            let (matched_rows, _) = self.read_rows_filtered_with_final_inner_ctx(
+            let (matched_rows, matched_charged) = self.read_rows_filtered_with_final_inner_ctx(
                 table,
                 apply_final,
                 &combined_preds,
                 ext_needed.as_deref(),
                 None,
-                None,
+                qctx,
                 rls_scope.is_some(),
                 rls_scope.and_then(|s| s.row_filter),
             )?;
@@ -30942,6 +30969,9 @@ impl CustomTableStore {
                 limit,
                 desc,
             );
+            if let Some(ctx) = qctx {
+                ctx.release_memory(matched_charged);
+            }
             return Ok(Some((hits, stats)));
         }
         let col_def = &state.schema.columns[col_idx];
