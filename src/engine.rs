@@ -6968,8 +6968,19 @@ impl TrajectDb {
                                         new_del,
                                         1,
                                     ) {
+                                        if !read_only {
+                                            let loser_refs = crate::storage::merkle_dag::span_reclaim_owned_refs(existing);
+                                            if !loser_refs.is_empty() {
+                                                merkle.queue_reclaim_owned(loser_refs, entry.lsn)?;
+                                            }
+                                        }
                                         replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
                                         span_memtable[existing_idx] = Arc::new(sp);
+                                    } else if !read_only {
+                                        let loser_refs = crate::storage::merkle_dag::span_reclaim_owned_refs(&sp);
+                                        if !loser_refs.is_empty() {
+                                            merkle.queue_reclaim_owned(loser_refs, entry.lsn)?;
+                                        }
                                     }
                                 } else {
                                     let idx = span_memtable.len();

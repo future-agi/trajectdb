@@ -3450,6 +3450,8 @@ fn open_read_only_does_not_create_or_mutate_purge_pending_or_reclaim_owners() ->
 
     let tid = TraceId::new_random();
     let sid = SpanId::new_random();
+    let tid_unflushed = TraceId::new_random();
+    let sid_unflushed = SpanId::new_random();
     {
         let db = TrajectDb::open(cfg.clone())?;
         let mut v1 = make_lww_span(tid, sid, 1, 1, 20, 10);
@@ -3460,19 +3462,33 @@ fn open_read_only_does_not_create_or_mutate_purge_pending_or_reclaim_owners() ->
         db.flush()?;
         db.ingest_spans_lww(vec![v2])?;
         db.flush()?;
+        // Also leave an unflushed v1->v2 overwrite in the WAL tail so read-only replay exercises
+        // the SpanPut LWW overwrite branch alongside DeleteUser.
+        let mut u1 = make_lww_span(tid_unflushed, sid_unflushed, 2, 1, 20, 10);
+        u1.user_id = "bob".into();
+        let mut u2 = make_lww_span(tid_unflushed, sid_unflushed, 2, 2, 20, 10);
+        u2.user_id = "bob".into();
+        db.ingest_spans_lww(vec![u1])?;
+        db.ingest_spans_lww(vec![u2])?;
         // Erase alice without flushing/vacuuming so WAL tail has DeleteUser("alice").
         db.delete_user_data("alice")?;
         drop(db);
     }
 
-    // Clone directory and remove purge.pending on the copy so read-only WAL replay actually
-    // encounters the un-flushed DeleteUser record with no purge.pending file present on disk.
+    // Clone directory, remove purge.pending, and append torn trailing bytes to lww_reclaim.owners
+    // so read-only WAL replay encounters both unflushed LWW overwrites and DeleteUser without
+    // truncating or modifying any file on disk.
     copy_tree(&src_dir, &ro_copy)?;
     let ro_pending = ro_copy.join("chunks").join("purge.pending");
     if ro_pending.exists() {
         fs::remove_file(&ro_pending)?;
     }
     let owners_path = ro_copy.join("lww_reclaim.owners");
+    if owners_path.is_file() {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&owners_path)?;
+        f.write_all(&[0xDE, 0xAD, 0xBE])?;
+    }
     let owners_before = fs::read(&owners_path).ok();
 
     let mut ro_cfg = DbConfig::new(&ro_copy).with_read_only(true);
@@ -3675,6 +3691,89 @@ fn gdpr_erasure_preserves_post_purge_writes_across_backup_and_restart() -> Resul
     assert!(
         merkle.read_blob(h_post_out).is_ok(),
         "post-purge chunk must NOT be erased by restart or backup scan"
+    );
+    Ok(())
+}
+
+#[test]
+fn gdpr_erasure_reclaims_unflushed_wal_replayed_superseded_lww_span() -> Result<()> {
+    let f = Fixture::new("gdpr_unflushed_wal_replay_lww");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let v1_secret = format!("unflushed-v1-secret-{}", pseudo_payload(0x1357_2468, 28));
+    let v2_text = format!("unflushed-v2-latest-{}", pseudo_payload(0x2468_1357, 28));
+
+    let h_v1 = {
+        let db = TrajectDb::open(f.config())?;
+        let mut v1 = Span {
+            trace_id: tid,
+            span_id: sid,
+            user_id: "alice".into(),
+            name: "chat".into(),
+            output_text: v1_secret.clone(),
+            start_ns: 1_734_000_000_000_000_001,
+            end_ns: 1_734_000_000_000_000_002,
+            ..Span::default()
+        };
+        v1.attributes.insert("_version".into(), JsonValue::Int(1));
+        db.ingest_spans_lww(vec![v1])?;
+        let h_v1 = db.get_trace_spans(&tid)?[0]
+            .output_blob_ref
+            .expect("unflushed v1 output must be offloaded to Merkle chunk");
+
+        let mut v2 = Span {
+            trace_id: tid,
+            span_id: sid,
+            user_id: "alice".into(),
+            name: "chat".into(),
+            output_text: v2_text.clone(),
+            start_ns: 1_734_000_000_000_000_003,
+            end_ns: 1_734_000_000_000_000_004,
+            ..Span::default()
+        };
+        v2.attributes.insert("_version".into(), JsonValue::Int(2));
+        // Overwrite in memtable WITHOUT calling flush().
+        db.ingest_spans_lww(vec![v2])?;
+        drop(db);
+        // Simulate pre-flush crash / missing lww_reclaim.owners so open-time WAL replay must
+        // repopulate owner-attributed superseded roots from the replayed WAL memtable overwrite!
+        let owners_path = f.0.join("lww_reclaim.owners");
+        if owners_path.exists() {
+            fs::remove_file(&owners_path)?;
+        }
+        let pending_path = f.0.join("lww_reclaim.pending");
+        if pending_path.exists() {
+            fs::remove_file(&pending_path)?;
+        }
+        h_v1
+    };
+
+    // Reopen (WAL replay replays v1 then v2 into memtable), erase alice, and VACUUM.
+    let db = TrajectDb::open(f.config())?;
+    assert_eq!(db.get_trace_spans_hydrated(&tid)?[0].output_text, v2_text);
+    db.delete_user_data("alice")?;
+    let vac = db.vacuum()?;
+    assert_eq!(
+        vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    for entry in db.wal_entries_since(0, 5000)? {
+        let s = String::from_utf8_lossy(&entry.payload);
+        assert!(
+            !s.contains(&v1_secret),
+            "WAL must redact unflushed superseded v1 payload after pre-flush restart + DELETE USER + VACUUM"
+        );
+        assert!(
+            !s.contains(&v2_text),
+            "WAL must redact v2 payload after DELETE USER + VACUUM"
+        );
+    }
+    drop(db);
+
+    let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+    assert!(
+        merkle.read_blob(h_v1).is_err(),
+        "unflushed WAL-replayed superseded v1 chunk must be physically removed from chunks/"
     );
     Ok(())
 }
