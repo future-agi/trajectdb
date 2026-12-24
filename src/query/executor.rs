@@ -15849,13 +15849,14 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx(
-                db,
-                eff_tenant.as_deref(),
-                active_role,
-                qctx,
-            )?;
-            let mut res = dag.scan_pii_secrets_semiring()?;
+            let (dag, _dag_scratch) =
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx_guarded(
+                    db,
+                    eff_tenant.as_deref(),
+                    active_role,
+                    qctx,
+                )?;
+            let mut res = dag.scan_pii_secrets_semiring_with_ctx(Some(qctx))?;
             let mut rows = Vec::with_capacity(res.matched_trajectories.len().min(cap));
             for rec in res.matched_trajectories.iter().take(cap) {
                 let kinds: Vec<JsonValue> = crate::query::dag_algebra::PiiSecretKind::ALL
@@ -15916,14 +15917,16 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx(
-                db,
-                eff_tenant.as_deref(),
-                active_role,
-                qctx,
-            )?;
+            let (dag, _dag_scratch) =
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx_guarded(
+                    db,
+                    eff_tenant.as_deref(),
+                    active_role,
+                    qctx,
+                )?;
             let pat_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
-            let mut res = dag.scan_patterns_semiring(&pat_refs, case_insensitive)?;
+            let mut res =
+                dag.scan_patterns_semiring_with_ctx(&pat_refs, case_insensitive, Some(qctx))?;
             let mut rows = Vec::with_capacity(res.matched_trajectories.len().min(cap));
             for rec in res.matched_trajectories.iter().take(cap) {
                 let matched: Vec<JsonValue> = patterns
@@ -15975,13 +15978,14 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx(
-                db,
-                eff_tenant.as_deref(),
-                active_role,
-                qctx,
-            )?;
-            let res = dag.search_bm25_factorized(&query, limit)?;
+            let (dag, _dag_scratch) =
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx_guarded(
+                    db,
+                    eff_tenant.as_deref(),
+                    active_role,
+                    qctx,
+                )?;
+            let res = dag.search_bm25_factorized_with_ctx(&query, limit, Some(qctx))?;
             let rows = res
                 .hits
                 .iter()
@@ -16117,21 +16121,21 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = if strip_dynamic_root_prefix {
-                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx(
+            let (dag, _dag_scratch) = if strip_dynamic_root_prefix {
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx_guarded(
                     db,
                     eff_tenant.as_deref(),
                     active_role,
                     qctx,
                 )?
             } else {
-                crate::query::dag_algebra::FactorizedMerkleDag::from_db_headers_only_with_role_and_ctx(
+                let (d, _, _, sc) = crate::query::dag_algebra::FactorizedMerkleDag::from_db_headers_only_with_role_and_ctx_guarded(
                     db,
                     eff_tenant.as_deref(),
                     active_role,
                     qctx,
-                )?
-                .0
+                )?;
+                (d, sc)
             };
             let cfg = crate::query::dag_algebra::KvCounterfactualConfig {
                 input_usd_per_1m,
@@ -16141,7 +16145,7 @@ fn execute_statement_inner_body(
                 num_gpu_replicas: replicas,
                 ..Default::default()
             };
-            let res = dag.simulate_kv_counterfactual_and_routing(&cfg)?;
+            let res = dag.simulate_kv_counterfactual_and_routing_with_ctx(&cfg, Some(qctx))?;
             let row = vec![
                 JsonValue::Int(res.baseline.unique_roots as i64),
                 JsonValue::Int(res.counterfactual.unique_roots as i64),
@@ -71960,11 +71964,14 @@ fn push_fst_needle_checked(
     // appear as escape sequences (`\"`, `\\`, `\n`, `\t`, `\u00xx`). Splitting attribute-scoped
     // needles on JSON-escaped characters guarantees every pushed trigram exists verbatim in both
     // decoded strings and escaped JSON blobs (on existing and newly written `.tidx` files alike).
-    let split_json_escapes = matches!(
-        scope,
-        crate::storage::fst_index::FstQueryScope::AttributesOnly
-            | crate::storage::fst_index::FstQueryScope::AllText
-    );
+    // Gated on apply level 3 during replicated apply so level-1/2 replicas match shipped v1.13.2.
+    let split_json_escapes =
+        !crate::cluster::apply_level::legacy_offloaded_json_escape_filter_active()
+            && matches!(
+                scope,
+                crate::storage::fst_index::FstQueryScope::AttributesOnly
+                    | crate::storage::fst_index::FstQueryScope::AllText
+            );
     if split_json_escapes {
         for piece in needle.split(is_json_escaped_char) {
             if crate::storage::fst_index::is_unicode_fold_queryable(piece) {
@@ -73141,20 +73148,49 @@ impl StreamingMerkleMemo {
         slot: u16,
         nb: &[u8],
     ) -> Result<bool> {
-        let key = (5u8, slot, *blob_hash);
+        let legacy = crate::cluster::apply_level::legacy_offloaded_json_escape_filter_active();
+        let cache_tag = if legacy { 6u8 } else { 5u8 };
+        let key = (cache_tag, slot, *blob_hash);
         if let Some(&hit) = self.cache.get(&key) {
             return Ok(hit);
         }
-        let mut hit = merkle.fastcdc_blob_contains_ascii_ci(blob_hash, nb)?;
-        if !hit
-            && nb.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20)
-            && let Some(raw) = merkle.get_blob_fastcdc(blob_hash, 64 * 1024 * 1024)?
-            && let Ok(txt) = std::str::from_utf8(&raw)
-            && let Ok(val) = crate::codec::json::parse(txt)
-            && let Ok(needle_str) = std::str::from_utf8(nb)
-        {
-            hit = json_contains_substring_ci(&val, &needle_str.to_lowercase());
-        }
+        let hit = if legacy {
+            merkle.fastcdc_blob_contains_ascii_ci(blob_hash, nb)?
+        } else {
+            let has_escape_char = nb.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20);
+            let has_json_syntax = nb
+                .iter()
+                .any(|&b| matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b','));
+            if has_escape_char {
+                // Decode JSON directly so escaped sequences (`\n`, `\"`, `\\`) match decoded
+                // string values accurately without false-positive raw-byte matches on JSON syntax.
+                if let Some(raw) = merkle.get_blob_fastcdc(blob_hash, 64 * 1024 * 1024)? {
+                    if let Ok(txt) = std::str::from_utf8(&raw)
+                        && let Ok(val) = crate::codec::json::parse(txt)
+                        && let Ok(needle_str) = std::str::from_utf8(nb)
+                    {
+                        json_contains_substring_ci(&val, &needle_str.to_lowercase())
+                    } else {
+                        merkle.fastcdc_blob_contains_ascii_ci(blob_hash, nb)?
+                    }
+                } else {
+                    false
+                }
+            } else {
+                let raw_hit = merkle.fastcdc_blob_contains_ascii_ci(blob_hash, nb)?;
+                if raw_hit
+                    && has_json_syntax
+                    && let Some(raw) = merkle.get_blob_fastcdc(blob_hash, 64 * 1024 * 1024)?
+                    && let Ok(txt) = std::str::from_utf8(&raw)
+                    && let Ok(val) = crate::codec::json::parse(txt)
+                    && let Ok(needle_str) = std::str::from_utf8(nb)
+                {
+                    json_contains_substring_ci(&val, &needle_str.to_lowercase())
+                } else {
+                    raw_hit
+                }
+            }
+        };
         if self.cache.len() < 65_536 {
             self.cache.insert(key, hit);
         }

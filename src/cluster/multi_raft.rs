@@ -62123,7 +62123,7 @@ mod tests {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
         };
-        assert_eq!(APPLY_LEVEL_MAX, 2);
+        assert!(APPLY_LEVEL_MAX >= 2);
         let dir = temp_dir("apply_level_2_voter_gated");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         let mut peers = HashMap::new();

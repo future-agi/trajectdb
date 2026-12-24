@@ -275,6 +275,18 @@ fn matches_exact_key_value_and_negation_over_128_bytes() {
             ))
             .unwrap();
         assert_eq!(r300_neg.rows.len(), 2, "{stage}: 300-byte -key=val exclusion");
+
+        // Positive prefix queries must not expose internal `jp:` or `jp_h:` posting keys.
+        for pfx_q in ["jp_h*", "jp*"] {
+            let pfx_res = db
+                .query(&format!("SELECT span_id FROM spans WHERE MATCHES '{pfx_q}'"))
+                .unwrap();
+            assert_eq!(
+                pfx_res.rows.len(),
+                0,
+                "{stage}: positive prefix '{pfx_q}' must not match internal JSON-path postings"
+            );
+        }
     };
 
     {
@@ -298,6 +310,37 @@ fn matches_exact_key_value_and_negation_over_128_bytes() {
         cfg.async_secondary_indexing = false;
         let db = TrajectDb::open(cfg).unwrap();
         check_queries(&db, "after_reopen");
+
+        // Multi-Raft apply-level gating: below level 3 (matching shipped v1.13.2 at level 2),
+        // replicated apply ignores >128-byte exact key=val matches; at level 3 it matches them.
+        {
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+            let l2_res = db
+                .query(&format!(
+                    "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_150}' LIMIT 9"
+                ))
+                .unwrap();
+            assert_eq!(
+                l2_res.rows.len(),
+                0,
+                "level-2 replicated apply must preserve <=128-byte exact MATCHES semantics"
+            );
+        }
+        {
+            let _lvl3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                trajectdb::cluster::apply_level::LEVEL_FULLTEXT_LONG_JP_EXACT,
+            );
+            let l3_res = db
+                .query(&format!(
+                    "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_150}' LIMIT 8"
+                ))
+                .unwrap();
+            assert_eq!(
+                l3_res.rows.len(),
+                1,
+                "level-3 replicated apply must match >128-byte exact MATCHES key=val"
+            );
+        }
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -387,6 +430,62 @@ fn large_json_object_attribute_escaped_chars_survive_flush_filters() {
             res.rows.len(),
             2,
             "after flush '{label}' must still return both the >=2KiB object and the <2KiB control"
+        );
+    }
+
+    // Negative false-positive parity: raw JSON escape sequences (`\n`, `\"`) and JSON syntax
+    // punctuation (`":"`) do not exist in the decoded attribute values, so offloaded >= 2 KiB
+    // JSON attributes must return 0 rows just like inline < 2 KiB attributes.
+    for (label, q) in [
+        (
+            "any_attr_literal_backslash_n",
+            r"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('\n')",
+        ),
+        (
+            "any_attr_literal_backslash_quote",
+            r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('\"')"#,
+        ),
+        (
+            "any_attr_json_syntax_colon_quote",
+            r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('":"')"#,
+        ),
+        (
+            "search_text_literal_backslash_n",
+            r"SELECT span_id FROM spans WHERE SEARCH_TEXT('\n')",
+        ),
+    ] {
+        let res = db.query(&format!("{q} LIMIT 12")).unwrap();
+        assert_eq!(
+            res.rows.len(),
+            0,
+            "after flush '{label}' must not false-positive on raw JSON escape sequences or syntax"
+        );
+    }
+
+    // Multi-Raft apply-level gating: level-2 replicated apply keeps legacy raw-byte behavior on
+    // offloaded >= 2 KiB JSON blobs, while level-3 replicated apply matches direct SQL semantics.
+    {
+        let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_res = db
+            .query(r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 13"#)
+            .unwrap();
+        assert_eq!(
+            l2_res.rows.len(),
+            1,
+            "level-2 replicated apply must preserve v1.13.2 semantics (only inline <2KiB matches)"
+        );
+    }
+    {
+        let _lvl3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+            trajectdb::cluster::apply_level::LEVEL_OFFLOADED_JSON_ESCAPE_FILTER,
+        );
+        let l3_res = db
+            .query(r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 14"#)
+            .unwrap();
+        assert_eq!(
+            l3_res.rows.len(),
+            2,
+            "level-3 replicated apply must match both >=2KiB offloaded and <2KiB inline attributes"
         );
     }
 

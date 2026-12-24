@@ -624,9 +624,22 @@ impl FactorizedMerkleDag {
         active_role: Option<&str>,
         qctx: &crate::query::executor::QueryExecutionContext,
     ) -> Result<Self> {
-        let (dag, _, _) =
+        let (dag, _, _, _scratch) =
             Self::from_db_with_role_and_ctx_inner(db, tenant_filter, active_role, qctx, true)?;
         Ok(dag)
+    }
+
+    /// Internal builder that returns the live [`crate::query::executor::QueryScratch`] guard so
+    /// the DAG's memory reservation remains active throughout post-build compute execution.
+    pub(crate) fn from_db_with_role_and_ctx_guarded<'a>(
+        db: &TrajectDb,
+        tenant_filter: Option<&str>,
+        active_role: Option<&str>,
+        qctx: &'a crate::query::executor::QueryExecutionContext,
+    ) -> Result<(Self, crate::query::executor::QueryScratch<'a>)> {
+        let (dag, _, _, scratch) =
+            Self::from_db_with_role_and_ctx_inner(db, tenant_filter, active_role, qctx, true)?;
+        Ok((dag, scratch))
     }
 
     /// Build a header-only [`FactorizedMerkleDag`] (without reading Merkle chunk payloads) under
@@ -642,6 +655,25 @@ impl FactorizedMerkleDag {
         HashMap<[u8; 32], Hash256>,
         crate::storage::merkle_dag::MerkleReadHandle,
     )> {
+        let (dag, node_chunks, merkle_handle, _scratch) =
+            Self::from_db_with_role_and_ctx_inner(db, tenant_filter, active_role, qctx, false)?;
+        Ok((dag, node_chunks, merkle_handle))
+    }
+
+    /// Internal header-only builder returning the live [`crate::query::executor::QueryScratch`]
+    /// guard so DAG header allocations remain charged throughout post-build compute execution.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn from_db_headers_only_with_role_and_ctx_guarded<'a>(
+        db: &TrajectDb,
+        tenant_filter: Option<&str>,
+        active_role: Option<&str>,
+        qctx: &'a crate::query::executor::QueryExecutionContext,
+    ) -> Result<(
+        Self,
+        HashMap<[u8; 32], Hash256>,
+        crate::storage::merkle_dag::MerkleReadHandle,
+        crate::query::executor::QueryScratch<'a>,
+    )> {
         Self::from_db_with_role_and_ctx_inner(db, tenant_filter, active_role, qctx, false)
     }
 
@@ -654,17 +686,21 @@ impl FactorizedMerkleDag {
         config: &CausalForkConfig,
         qctx: &crate::query::executor::QueryExecutionContext,
     ) -> Result<CausalForkDiscoveryResult> {
-        let (dag, node_chunks, merkle_handle) =
-            Self::from_db_headers_only_with_role_and_ctx(db, tenant_filter, active_role, qctx)?;
+        let (dag, node_chunks, merkle_handle, mut build_scratch) =
+            Self::from_db_headers_only_with_role_and_ctx_guarded(
+                db,
+                tenant_filter,
+                active_role,
+                qctx,
+            )?;
         qctx.check()?;
-        let mut res = dag.discover_causal_failure_forks(config)?;
+        let mut res = dag.discover_causal_failure_forks_with_ctx(config, Some(qctx))?;
         if !res.findings.is_empty() && !node_chunks.is_empty() {
-            let mut scratch = crate::query::executor::QueryScratch::new(qctx);
             for finding in &mut res.findings {
                 qctx.check()?;
                 if let Some(&chunk_hash) = node_chunks.get(&finding.child_hash) {
                     let blob = merkle_handle.read_blob(chunk_hash)?;
-                    scratch.reserve(blob.len())?;
+                    build_scratch.reserve(blob.len())?;
                     let (role, payload) = parse_merkle_chunk_role_and_payload(blob);
                     finding.child_role = role;
                     finding.payload_preview =
@@ -672,19 +708,22 @@ impl FactorizedMerkleDag {
                 }
             }
         }
+        drop(build_scratch);
         Ok(res)
     }
 
-    fn from_db_with_role_and_ctx_inner(
+    #[allow(clippy::type_complexity)]
+    fn from_db_with_role_and_ctx_inner<'a>(
         db: &TrajectDb,
         tenant_filter: Option<&str>,
         active_role: Option<&str>,
-        qctx: &crate::query::executor::QueryExecutionContext,
+        qctx: &'a crate::query::executor::QueryExecutionContext,
         load_payloads: bool,
     ) -> Result<(
         Self,
         HashMap<[u8; 32], Hash256>,
         crate::storage::merkle_dag::MerkleReadHandle,
+        crate::query::executor::QueryScratch<'a>,
     )> {
         qctx.check()?;
         let mut scratch = crate::query::executor::QueryScratch::new(qctx);
@@ -769,7 +808,7 @@ impl FactorizedMerkleDag {
         }
 
         if authorized_spans.is_empty() {
-            return Ok((Self::new(), HashMap::new(), merkle_handle));
+            return Ok((Self::new(), HashMap::new(), merkle_handle, scratch));
         }
 
         // Index verified RL signals and eval reward scores strictly for authorized traces.
@@ -895,7 +934,6 @@ impl FactorizedMerkleDag {
         let mut node_chunk_hashes: HashMap<[u8; 32], Hash256> = HashMap::new();
         let mut raw_nodes: Vec<RawDagNode> = Vec::with_capacity(dag_nodes.len());
         if load_payloads {
-            const CHUNK_BATCH_SIZE: usize = 64;
             let mut unique_chunk_hashes: Vec<Hash256> = Vec::new();
             let mut chunk_hash_idx: HashMap<Hash256, usize> = HashMap::new();
             for node in dag_nodes.values() {
@@ -907,17 +945,43 @@ impl FactorizedMerkleDag {
                     unique_chunk_hashes.push(node.chunk_hash);
                 }
             }
+            let mut tmp_chunks_scratch = crate::query::executor::QueryScratch::new(qctx);
             let mut parsed_chunks: Vec<(String, Vec<u8>)> =
                 Vec::with_capacity(unique_chunk_hashes.len());
-            for hash_batch in unique_chunk_hashes.chunks(CHUNK_BATCH_SIZE) {
+            let mut cursor = 0usize;
+            while cursor < unique_chunk_hashes.len() {
                 qctx.check()?;
-                let blobs = merkle_handle.read_blobs_batch(hash_batch)?;
-                for blob in blobs {
+                let remaining = qctx
+                    .max_memory_bytes
+                    .saturating_sub(qctx.used_bytes.load(std::sync::atomic::Ordering::Relaxed));
+                // Adapt batch size to remaining budget so tight query budgets never read dozens
+                // of full blobs into RAM before accounting them.
+                let batch_len = if remaining < 4 * 1024 * 1024 {
+                    1
+                } else if remaining < 16 * 1024 * 1024 {
+                    4
+                } else {
+                    16
+                };
+                let end = (cursor + batch_len).min(unique_chunk_hashes.len());
+                let hash_batch = &unique_chunk_hashes[cursor..end];
+                cursor = end;
+                if hash_batch.len() == 1 {
+                    let blob = merkle_handle.read_blob(hash_batch[0])?;
                     let (role, payload) = parse_merkle_chunk_role_and_payload(blob);
-                    scratch.reserve(
+                    tmp_chunks_scratch.reserve(
                         std::mem::size_of::<(String, Vec<u8>)>() + role.len() + payload.len(),
                     )?;
                     parsed_chunks.push((role, payload));
+                } else {
+                    let blobs = merkle_handle.read_blobs_batch(hash_batch)?;
+                    for blob in blobs {
+                        let (role, payload) = parse_merkle_chunk_role_and_payload(blob);
+                        tmp_chunks_scratch.reserve(
+                            std::mem::size_of::<(String, Vec<u8>)>() + role.len() + payload.len(),
+                        )?;
+                        parsed_chunks.push((role, payload));
+                    }
                 }
             }
 
@@ -938,6 +1002,8 @@ impl FactorizedMerkleDag {
                     token_count: Some(node.approx_tokens),
                 });
             }
+            drop(parsed_chunks);
+            drop(tmp_chunks_scratch);
         } else {
             node_chunk_hashes.reserve(dag_nodes.len());
             for (idx, node) in dag_nodes.values().enumerate() {
@@ -961,18 +1027,32 @@ impl FactorizedMerkleDag {
 
         let mut raw_trajectories: Vec<RawTrajectoryEndpoint> =
             Vec::with_capacity(dag_backed_spans.len());
-        for (sp, head) in dag_backed_spans {
+        for (idx, (sp, head)) in dag_backed_spans.into_iter().enumerate() {
+            if idx.is_multiple_of(256) {
+                qctx.check()?;
+            }
             let reward = resolve_span_reward(&sp, &reward_by_trace);
+            let span_id = sp.display_span_id().into_owned();
+            let trace_id = sp.display_trace_id().into_owned();
+            let tenant_id = span_effective_tenant(&sp);
+            let model = sp.model.clone();
+            scratch.reserve(
+                std::mem::size_of::<RawTrajectoryEndpoint>()
+                    + span_id.len()
+                    + trace_id.len()
+                    + model.len()
+                    + tenant_id.len(),
+            )?;
             raw_trajectories.push(RawTrajectoryEndpoint {
-                span_id: sp.display_span_id().into_owned(),
-                trace_id: sp.display_trace_id().into_owned(),
+                span_id,
+                trace_id,
                 head_hash: head.0,
                 failed: sp.status == SpanStatus::Error,
                 reward,
                 latency_ms: sp.duration_ms(),
                 cost_usd: sp.cost_usd,
-                model: sp.model.clone(),
-                tenant_id: span_effective_tenant(&sp),
+                model,
+                tenant_id,
             });
         }
 
@@ -993,23 +1073,34 @@ impl FactorizedMerkleDag {
                 parent = Some(dag.intern_inline_message(parent, msg)?);
             }
             if let Some(head_node) = parent {
+                let span_id = sp.display_span_id().into_owned();
+                let trace_id = sp.display_trace_id().into_owned();
+                let tenant_id = span_effective_tenant(&sp);
+                let model = sp.model.clone();
+                scratch.reserve(
+                    std::mem::size_of::<TrajectoryMeta>()
+                        + span_id.len()
+                        + trace_id.len()
+                        + model.len()
+                        + tenant_id.len(),
+                )?;
                 dag.add_trajectory_with_head(
                     head_node,
                     TrajectoryMeta {
-                        span_id: sp.display_span_id().into_owned(),
-                        trace_id: sp.display_trace_id().into_owned(),
+                        span_id,
+                        trace_id,
                         failed: sp.status == SpanStatus::Error,
                         reward,
                         latency_ms: sp.duration_ms(),
                         cost_usd: sp.cost_usd,
-                        model: sp.model.clone(),
-                        tenant_id: span_effective_tenant(&sp),
+                        model,
+                        tenant_id,
                     },
                 )?;
             }
         }
 
-        Ok((dag, node_chunk_hashes, merkle_handle))
+        Ok((dag, node_chunk_hashes, merkle_handle, scratch))
     }
 
     /// Verify strict topological order (`parent < v`), depth consistency, and valid trajectory heads.
@@ -1153,6 +1244,34 @@ impl FactorizedMerkleDag {
         case_insensitive: bool,
         max_threads: usize,
     ) -> Result<SemiringPatternScanResult> {
+        self.scan_patterns_semiring_with_threads_and_ctx(patterns, case_insensitive, max_threads, None)
+    }
+
+    /// Context-aware variant of [`Self::scan_patterns_semiring`] enforcing `qctx` memory budget,
+    /// deadline, and cooperative cancellation across node evaluation, monoid sweep, and projection.
+    pub fn scan_patterns_semiring_with_ctx(
+        &self,
+        patterns: &[&str],
+        case_insensitive: bool,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<SemiringPatternScanResult> {
+        self.scan_patterns_semiring_with_threads_and_ctx(
+            patterns,
+            case_insensitive,
+            default_parallel_threads(),
+            qctx,
+        )
+    }
+
+    pub fn scan_patterns_semiring_with_threads_and_ctx(
+        &self,
+        patterns: &[&str],
+        case_insensitive: bool,
+        max_threads: usize,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<SemiringPatternScanResult> {
+        let mut scratch = OptQueryScratch::new(qctx);
+        scratch.check()?;
         if patterns.len() > MAX_PATTERN_SLOTS {
             return Err(DbError::InvalidArgument(format!(
                 "scan_patterns_semiring supports at most {MAX_PATTERN_SLOTS} patterns per sweep, got {}",
@@ -1175,11 +1294,19 @@ impl FactorizedMerkleDag {
         }
 
         let compiled = CompiledPatternSet::new(patterns, case_insensitive);
+        let work_bytes = v_len
+            .checked_mul(
+                std::mem::size_of::<u64>() * 2 + std::mem::size_of::<u32>(),
+            )
+            .ok_or_else(|| DbError::ResourceExhausted("pattern scan working buffer overflow".into()))?;
+        scratch.reserve(work_bytes)?;
         let mut local_mask: Vec<u64> = vec![0; v_len];
         let workers = max_threads.max(1);
 
         if workers > 1 && v_len >= PARALLEL_NODE_THRESHOLD {
             let chunk_size = v_len.div_ceil(workers);
+            let aborted = std::sync::atomic::AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<DbError>> = std::sync::Mutex::new(None);
             std::thread::scope(|scope| {
                 let mut rem_masks = local_mask.as_mut_slice();
                 let mut offset = 0usize;
@@ -1188,20 +1315,46 @@ impl FactorizedMerkleDag {
                     let (mask_chunk, rest) = rem_masks.split_at_mut(take);
                     let node_chunk = &self.nodes[offset..offset + take];
                     let comp_ref = &compiled;
+                    let aborted_ref = &aborted;
+                    let err_ref = &first_err;
                     scope.spawn(move || {
-                        let mut scratch = Vec::new();
-                        for (dst, node) in mask_chunk.iter_mut().zip(node_chunk.iter()) {
-                            *dst = comp_ref.eval_payload(&node.payload, &mut scratch);
+                        let mut lower_buf = Vec::new();
+                        for (i, (dst, node)) in
+                            mask_chunk.iter_mut().zip(node_chunk.iter()).enumerate()
+                        {
+                            if i.is_multiple_of(128) {
+                                if aborted_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                                    break;
+                                }
+                                if let Some(ctx) = qctx
+                                    && let Err(e) = ctx.check()
+                                {
+                                    aborted_ref.store(true, std::sync::atomic::Ordering::Release);
+                                    if let Ok(mut g) = err_ref.lock()
+                                        && g.is_none()
+                                    {
+                                        *g = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                            *dst = comp_ref.eval_payload(&node.payload, &mut lower_buf);
                         }
                     });
                     rem_masks = rest;
                     offset += take;
                 }
             });
+            if let Some(e) = first_err.into_inner().ok().flatten() {
+                return Err(e);
+            }
         } else {
-            let mut scratch = Vec::new();
-            for (dst, node) in local_mask.iter_mut().zip(self.nodes.iter()) {
-                *dst = compiled.eval_payload(&node.payload, &mut scratch);
+            let mut lower_buf = Vec::new();
+            for (i, (dst, node)) in local_mask.iter_mut().zip(self.nodes.iter()).enumerate() {
+                if i.is_multiple_of(128) {
+                    scratch.check()?;
+                }
+                *dst = compiled.eval_payload(&node.payload, &mut lower_buf);
             }
         }
 
@@ -1213,6 +1366,9 @@ impl FactorizedMerkleDag {
         let mut per_pattern_introducing_node_counts: Vec<usize> = vec![0; p_count];
 
         for v in 0..v_len {
+            if v.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let (p_cum, p_intro) = match self.nodes[v].parent {
                 Some(p) => (cum_mask[p as usize], first_intro[p as usize]),
                 None => (0u64, u32::MAX),
@@ -1242,6 +1398,9 @@ impl FactorizedMerkleDag {
         let mut per_pattern_trajectory_counts = vec![0usize; p_count];
 
         for (traj_idx, traj) in self.trajectories.iter().enumerate() {
+            if traj_idx.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let h = traj.head_node as usize;
             let mask = cum_mask[h];
             if mask != 0 {
@@ -1253,6 +1412,11 @@ impl FactorizedMerkleDag {
                     per_pattern_trajectory_counts[tz] += 1;
                     bits &= bits - 1;
                 }
+                scratch.reserve(
+                    std::mem::size_of::<PatternMatchRecord>()
+                        + traj.span_id.len()
+                        + traj.trace_id.len(),
+                )?;
                 matched_trajectories.push(PatternMatchRecord {
                     trajectory_idx: traj_idx,
                     span_id: traj.span_id.clone(),
@@ -1281,7 +1445,16 @@ impl FactorizedMerkleDag {
     /// `Ssn`, `CreditCard` with Luhn verification, `Jwt`, `PrivateKey`) in ONE `O(|V| + |S|)`
     /// Boolean semiring pass, reporting exact matches and exact first-introducing Merkle nodes.
     pub fn scan_pii_secrets_semiring(&self) -> Result<PiiSecretScanResult> {
-        self.scan_pii_secrets_semiring_with_threads(default_parallel_threads())
+        self.scan_pii_secrets_semiring_with_threads_and_ctx(default_parallel_threads(), None)
+    }
+
+    /// Context-aware variant of [`Self::scan_pii_secrets_semiring`] enforcing `qctx` memory budget,
+    /// deadline, and cooperative cancellation.
+    pub fn scan_pii_secrets_semiring_with_ctx(
+        &self,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<PiiSecretScanResult> {
+        self.scan_pii_secrets_semiring_with_threads_and_ctx(default_parallel_threads(), qctx)
     }
 
     /// Identical to [`Self::scan_pii_secrets_semiring`] with an explicit worker thread budget.
@@ -1289,6 +1462,16 @@ impl FactorizedMerkleDag {
         &self,
         max_threads: usize,
     ) -> Result<PiiSecretScanResult> {
+        self.scan_pii_secrets_semiring_with_threads_and_ctx(max_threads, None)
+    }
+
+    pub fn scan_pii_secrets_semiring_with_threads_and_ctx(
+        &self,
+        max_threads: usize,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<PiiSecretScanResult> {
+        let mut scratch = OptQueryScratch::new(qctx);
+        scratch.check()?;
         let v_len = self.nodes.len();
         let s_len = self.trajectories.len();
         if v_len == 0 {
@@ -1301,11 +1484,21 @@ impl FactorizedMerkleDag {
             });
         }
 
+        let work_bytes = v_len
+            .checked_mul(
+                std::mem::size_of::<u64>() * 2
+                    + std::mem::size_of::<u32>()
+                    + std::mem::size_of::<[u32; PII_KIND_COUNT]>(),
+            )
+            .ok_or_else(|| DbError::ResourceExhausted("PII scan working buffer overflow".into()))?;
+        scratch.reserve(work_bytes)?;
         let mut local_mask: Vec<u64> = vec![0; v_len];
         let workers = max_threads.max(1);
 
         if workers > 1 && v_len >= PARALLEL_NODE_THRESHOLD {
             let chunk_size = v_len.div_ceil(workers);
+            let aborted = std::sync::atomic::AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<DbError>> = std::sync::Mutex::new(None);
             std::thread::scope(|scope| {
                 let mut rem_masks = local_mask.as_mut_slice();
                 let mut offset = 0usize;
@@ -1313,8 +1506,28 @@ impl FactorizedMerkleDag {
                     let take = chunk_size.min(rem_masks.len());
                     let (mask_chunk, rest) = rem_masks.split_at_mut(take);
                     let node_chunk = &self.nodes[offset..offset + take];
+                    let aborted_ref = &aborted;
+                    let err_ref = &first_err;
                     scope.spawn(move || {
-                        for (dst, node) in mask_chunk.iter_mut().zip(node_chunk.iter()) {
+                        for (i, (dst, node)) in
+                            mask_chunk.iter_mut().zip(node_chunk.iter()).enumerate()
+                        {
+                            if i.is_multiple_of(128) {
+                                if aborted_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                                    break;
+                                }
+                                if let Some(ctx) = qctx
+                                    && let Err(e) = ctx.check()
+                                {
+                                    aborted_ref.store(true, std::sync::atomic::Ordering::Release);
+                                    if let Ok(mut g) = err_ref.lock()
+                                        && g.is_none()
+                                    {
+                                        *g = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
                             *dst = detect_pii_secrets(&node.payload);
                         }
                     });
@@ -1322,8 +1535,14 @@ impl FactorizedMerkleDag {
                     offset += take;
                 }
             });
+            if let Some(e) = first_err.into_inner().ok().flatten() {
+                return Err(e);
+            }
         } else {
-            for (dst, node) in local_mask.iter_mut().zip(self.nodes.iter()) {
+            for (i, (dst, node)) in local_mask.iter_mut().zip(self.nodes.iter()).enumerate() {
+                if i.is_multiple_of(128) {
+                    scratch.check()?;
+                }
                 *dst = detect_pii_secrets(&node.payload);
             }
         }
@@ -1337,6 +1556,9 @@ impl FactorizedMerkleDag {
         let mut per_kind_introducing_node_counts = [0usize; PII_KIND_COUNT];
 
         for v in 0..v_len {
+            if v.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let loc = local_mask[v];
             let (p_cum, p_any, mut kind_intro) = match self.nodes[v].parent {
                 Some(p) => (
@@ -1375,6 +1597,9 @@ impl FactorizedMerkleDag {
         let mut per_kind_trajectory_counts = [0usize; PII_KIND_COUNT];
 
         for (traj_idx, traj) in self.trajectories.iter().enumerate() {
+            if traj_idx.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let h = traj.head_node as usize;
             let mask = cum_mask[h];
             if mask != 0 {
@@ -1390,6 +1615,11 @@ impl FactorizedMerkleDag {
                         }
                     }
                 }
+                scratch.reserve(
+                    std::mem::size_of::<PiiMatchRecord>()
+                        + traj.span_id.len()
+                        + traj.trace_id.len(),
+                )?;
                 matched_trajectories.push(PiiMatchRecord {
                     trajectory_idx: traj_idx,
                     span_id: traj.span_id.clone(),
@@ -1421,11 +1651,27 @@ impl FactorizedMerkleDag {
     /// multi-turn trajectory histories in `O(|V| * m + |S| * m)`, achieving `< 1e-9` score
     /// parity against full flat-document BM25 while tokenizing each unique Merkle node ONCE.
     pub fn search_bm25_factorized(&self, query: &str, top_k: usize) -> Result<FactorizedBm25Result> {
+        self.search_bm25_factorized_with_ctx(query, top_k, None)
+    }
+
+    /// Context-aware variant of [`Self::search_bm25_factorized`] enforcing `qctx` memory budget,
+    /// deadline, and cooperative cancellation.
+    pub fn search_bm25_factorized_with_ctx(
+        &self,
+        query: &str,
+        top_k: usize,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<FactorizedBm25Result> {
         let cfg = Bm25Config {
             top_k,
             ..Bm25Config::default()
         };
-        self.search_bm25_factorized_with_config(query, &cfg, default_parallel_threads())
+        self.search_bm25_factorized_with_config_and_ctx(
+            query,
+            &cfg,
+            default_parallel_threads(),
+            qctx,
+        )
     }
 
     /// Execute exact factorized BM25 with explicit hyperparameters and thread budget.
@@ -1435,6 +1681,20 @@ impl FactorizedMerkleDag {
         config: &Bm25Config,
         max_threads: usize,
     ) -> Result<FactorizedBm25Result> {
+        self.search_bm25_factorized_with_config_and_ctx(query, config, max_threads, None)
+    }
+
+    /// Context-aware variant of [`Self::search_bm25_factorized_with_config`] charging the `tf_flat`
+    /// matrix and working buffers against `qctx` before allocation and checking `qctx` periodically.
+    pub fn search_bm25_factorized_with_config_and_ctx(
+        &self,
+        query: &str,
+        config: &Bm25Config,
+        max_threads: usize,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<FactorizedBm25Result> {
+        let mut scratch = OptQueryScratch::new(qctx);
+        scratch.check()?;
         if !config.k1.is_finite() || config.k1 < 0.0 {
             return Err(DbError::InvalidArgument(format!(
                 "BM25 k1 must be finite and >= 0.0, got {}",
@@ -1476,6 +1736,15 @@ impl FactorizedMerkleDag {
         let total_tf_cells = v_len.checked_mul(m).ok_or_else(|| {
             DbError::ResourceExhausted("BM25 cumulative term-frequency matrix overflow".into())
         })?;
+        let tf_bytes = total_tf_cells
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| {
+                DbError::ResourceExhausted("BM25 cumulative term-frequency matrix overflow".into())
+            })?;
+        let len_bytes = v_len
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| DbError::ResourceExhausted("BM25 document length buffer overflow".into()))?;
+        scratch.reserve(tf_bytes.saturating_add(len_bytes))?;
         let mut tf_flat: Vec<u32> = vec![0; total_tf_cells];
         let mut cum_len: Vec<u64> = vec![0; v_len];
 
@@ -1485,6 +1754,8 @@ impl FactorizedMerkleDag {
         // Phase 1: Tokenize & count query TFs ONCE per unique Merkle node `v`.
         if workers > 1 && v_len >= PARALLEL_NODE_THRESHOLD {
             let chunk_size = v_len.div_ceil(workers);
+            let aborted = std::sync::atomic::AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<DbError>> = std::sync::Mutex::new(None);
             std::thread::scope(|scope| {
                 let mut rem_tf = tf_flat.as_mut_slice();
                 let mut rem_len = cum_len.as_mut_slice();
@@ -1495,8 +1766,26 @@ impl FactorizedMerkleDag {
                     let (tf_chunk, next_tf) = rem_tf.split_at_mut(take * m);
                     let node_chunk = &self.nodes[offset..offset + take];
                     let matcher_ref = &matcher;
+                    let aborted_ref = &aborted;
+                    let err_ref = &first_err;
                     scope.spawn(move || {
                         for (i, node) in node_chunk.iter().enumerate() {
+                            if i.is_multiple_of(128) {
+                                if aborted_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                                    break;
+                                }
+                                if let Some(ctx) = qctx
+                                    && let Err(e) = ctx.check()
+                                {
+                                    aborted_ref.store(true, std::sync::atomic::Ordering::Release);
+                                    if let Ok(mut g) = err_ref.lock()
+                                        && g.is_none()
+                                    {
+                                        *g = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
                             let tf_row = &mut tf_chunk[i * m..(i + 1) * m];
                             len_chunk[i] = matcher_ref.eval_payload(&node.payload, tf_row);
                         }
@@ -1506,8 +1795,14 @@ impl FactorizedMerkleDag {
                     offset += take;
                 }
             });
+            if let Some(e) = first_err.into_inner().ok().flatten() {
+                return Err(e);
+            }
         } else {
             for (v, node) in self.nodes.iter().enumerate() {
+                if v.is_multiple_of(128) {
+                    scratch.check()?;
+                }
                 let tf_row = &mut tf_flat[v * m..(v + 1) * m];
                 cum_len[v] = matcher.eval_payload(&node.payload, tf_row);
             }
@@ -1516,6 +1811,9 @@ impl FactorizedMerkleDag {
         // Phase 2: In-place top-down additive monoid sweep `0..V`.
         // Since `parent < v`, `tf_flat[p*m..(p+1)*m]` and `cum_len[p]` are finalized before `v`.
         for v in 0..v_len {
+            if v.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             if let Some(p) = self.nodes[v].parent {
                 let p = p as usize;
                 cum_len[v] = cum_len[v].saturating_add(cum_len[p]);
@@ -1531,7 +1829,10 @@ impl FactorizedMerkleDag {
         // Phase 3: Exact corpus-wide `df[t]` and `avgdl` in `O(|S| * m)` without touching payloads.
         let mut df: Vec<u64> = vec![0; m];
         let mut total_doc_len: u128 = 0;
-        for traj in &self.trajectories {
+        for (i, traj) in self.trajectories.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let h = traj.head_node as usize;
             total_doc_len += cum_len[h] as u128;
             let row = &tf_flat[h * m..(h + 1) * m];
@@ -1560,6 +1861,9 @@ impl FactorizedMerkleDag {
 
         let mut candidates: Vec<(usize, f64)> = Vec::new();
         for (traj_idx, traj) in self.trajectories.iter().enumerate() {
+            if traj_idx.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let h = traj.head_node as usize;
             let row = &tf_flat[h * m..(h + 1) * m];
             let dl = cum_len[h] as f64;
@@ -1575,6 +1879,7 @@ impl FactorizedMerkleDag {
                 }
             }
             if any_match && score > 0.0 {
+                scratch.reserve(std::mem::size_of::<(usize, f64)>())?;
                 candidates.push((traj_idx, score));
             }
         }
@@ -1642,6 +1947,18 @@ impl FactorizedMerkleDag {
         &self,
         config: &CausalForkConfig,
     ) -> Result<CausalForkDiscoveryResult> {
+        self.discover_causal_failure_forks_with_ctx(config, None)
+    }
+
+    /// Context-aware variant of [`Self::discover_causal_failure_forks`] accounting working buffers
+    /// in `QueryScratch` and checking `qctx` periodically.
+    pub fn discover_causal_failure_forks_with_ctx(
+        &self,
+        config: &CausalForkConfig,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<CausalForkDiscoveryResult> {
+        let mut scratch = OptQueryScratch::new(qctx);
+        scratch.check()?;
         let v_len = self.nodes.len();
         let s_len = self.trajectories.len();
         if v_len == 0 || s_len == 0 {
@@ -1655,6 +1972,14 @@ impl FactorizedMerkleDag {
             });
         }
 
+        let work_bytes = v_len
+            .checked_mul(
+                std::mem::size_of::<u64>() * 4
+                    + std::mem::size_of::<f64>() * 4
+                    + std::mem::size_of::<u32>(),
+            )
+            .ok_or_else(|| DbError::ResourceExhausted("causal fork working buffer overflow".into()))?;
+        scratch.reserve(work_bytes)?;
         let mut sub_total: Vec<u64> = vec![0; v_len];
         let mut sub_failed: Vec<u64> = vec![0; v_len];
         let mut sub_reward_sum: Vec<f64> = vec![0.0; v_len];
@@ -1663,7 +1988,10 @@ impl FactorizedMerkleDag {
         let mut active_children: Vec<u32> = vec![0; v_len];
 
         let mut total_failed_fleet = 0u64;
-        for traj in &self.trajectories {
+        for (i, traj) in self.trajectories.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let h = traj.head_node as usize;
             sub_total[h] += 1;
             if traj.failed {
@@ -1677,6 +2005,9 @@ impl FactorizedMerkleDag {
 
         // Single reverse sweep `(0..V).rev()`: exact subtree accumulation in `O(|V|)`.
         for v in (0..v_len).rev() {
+            if v.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             if sub_total[v] == 0 {
                 continue;
             }
@@ -1698,6 +2029,9 @@ impl FactorizedMerkleDag {
         let mut child_failed_sum: Vec<u64> = vec![0; v_len];
 
         for c in 0..v_len {
+            if c.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let nc = sub_total[c];
             if nc == 0 {
                 continue;
@@ -1720,6 +2054,9 @@ impl FactorizedMerkleDag {
         }
         // Account for trajectories terminating directly at `p` (as an implicit terminal branch).
         for p in 0..v_len {
+            if p.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let np = sub_total[p];
             if np > child_total_sum[p] {
                 let n_term = np - child_total_sum[p];
@@ -1739,6 +2076,9 @@ impl FactorizedMerkleDag {
         let mut findings: Vec<CausalForkFinding> = Vec::new();
 
         for c in 0..v_len {
+            if c.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let nc = sub_total[c];
             if nc < min_support {
                 continue;
@@ -1811,6 +2151,12 @@ impl FactorizedMerkleDag {
 
             let child_node = &self.nodes[c];
             let parent_node = &self.nodes[p];
+            let preview = preview_utf8_bytes(&child_node.payload, config.preview_max_bytes);
+            scratch.reserve(
+                std::mem::size_of::<CausalForkFinding>()
+                    + child_node.role.len()
+                    + preview.len(),
+            )?;
             findings.push(CausalForkFinding {
                 parent_node: p_u32,
                 parent_hash: parent_node.hash,
@@ -1818,7 +2164,7 @@ impl FactorizedMerkleDag {
                 child_hash: child_node.hash,
                 fork_depth: child_node.depth,
                 child_role: child_node.role.clone(),
-                payload_preview: preview_utf8_bytes(&child_node.payload, config.preview_max_bytes),
+                payload_preview: preview,
                 parent_total: np,
                 parent_failed: fp,
                 parent_fail_rate,
@@ -1879,6 +2225,18 @@ impl FactorizedMerkleDag {
         &self,
         config: &KvCounterfactualConfig,
     ) -> Result<KvCounterfactualRoutingResult> {
+        self.simulate_kv_counterfactual_and_routing_with_ctx(config, None)
+    }
+
+    /// Context-aware variant of [`Self::simulate_kv_counterfactual_and_routing`] charging working
+    /// arrays, counterfactual maps, and replica bitsets against `qctx` and checking `qctx` periodically.
+    pub fn simulate_kv_counterfactual_and_routing_with_ctx(
+        &self,
+        config: &KvCounterfactualConfig,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<KvCounterfactualRoutingResult> {
+        let mut scratch = OptQueryScratch::new(qctx);
+        scratch.check()?;
         if !config.input_usd_per_1m.is_finite() || config.input_usd_per_1m < 0.0 {
             return Err(DbError::InvalidArgument(format!(
                 "input_usd_per_1m must be finite and >= 0.0, got {}",
@@ -1931,6 +2289,12 @@ impl FactorizedMerkleDag {
             });
         }
 
+        let base_bytes = v_len
+            .checked_mul(std::mem::size_of::<CompactDagNode>())
+            .and_then(|n| n.checked_add(s_len.saturating_mul(std::mem::size_of::<u32>())))
+            .ok_or_else(|| DbError::ResourceExhausted("KV simulation buffer overflow".into()))?;
+        scratch.reserve(base_bytes)?;
+
         // 1. Baseline lightweight DAG view & exact KV simulation.
         let baseline_nodes: Vec<CompactDagNode> = self
             .nodes
@@ -1943,12 +2307,13 @@ impl FactorizedMerkleDag {
             })
             .collect();
         let baseline_heads: Vec<u32> = self.trajectories.iter().map(|t| t.head_node).collect();
-        let baseline = simulate_single_cache_kv(&baseline_nodes, &baseline_heads, config);
+        let baseline = simulate_single_cache_kv(&baseline_nodes, &baseline_heads, config, qctx)?;
 
         // 2. Counterfactual O(|V|) top-down DAG transformation (strip dynamic root prefix + max turns).
         let (cf_nodes, cf_heads) = if !config.strip_dynamic_root_prefix
             && config.max_context_turns.is_none()
         {
+            scratch.reserve(base_bytes)?;
             (baseline_nodes.clone(), baseline_heads.clone())
         } else {
             build_counterfactual_compact_dag(
@@ -1956,10 +2321,11 @@ impl FactorizedMerkleDag {
                 &baseline_heads,
                 config.strip_dynamic_root_prefix,
                 config.max_context_turns,
-            )
+                qctx,
+            )?
         };
 
-        let counterfactual = simulate_single_cache_kv(&cf_nodes, &cf_heads, config);
+        let counterfactual = simulate_single_cache_kv(&cf_nodes, &cf_heads, config, qctx)?;
         let counterfactual_collapsed_nodes = baseline
             .unique_nodes
             .saturating_sub(counterfactual.unique_nodes);
@@ -1969,7 +2335,7 @@ impl FactorizedMerkleDag {
             sanitize_finite(counterfactual_snapshot_savings_usd * config.monthly_scale_factor);
 
         // 3. Optimal R-Replica GPU Prefix-Affinity Router on the active counterfactual DAG.
-        let routing = simulate_r_replica_routing(&cf_nodes, &cf_heads, config);
+        let routing = simulate_r_replica_routing(&cf_nodes, &cf_heads, config, qctx)?;
 
         // Baseline random-routed cost (if we had NOT refactored prefixes AND used random routing).
         let baseline_random_cost = if !config.strip_dynamic_root_prefix
@@ -1977,7 +2343,7 @@ impl FactorizedMerkleDag {
         {
             routing.random_routing_cost_usd
         } else {
-            simulate_random_routing_cost_only(&baseline_nodes, &baseline_heads, config)
+            simulate_random_routing_cost_only(&baseline_nodes, &baseline_heads, config, qctx)?
         };
         let monthly_combined_savings_usd = sanitize_finite(
             (baseline_random_cost - routing.merkle_routing_cost_usd) * config.monthly_scale_factor,
@@ -1992,6 +2358,38 @@ impl FactorizedMerkleDag {
             routing,
             monthly_combined_savings_usd,
         })
+    }
+}
+
+/// Optional wrapper around [`crate::query::executor::QueryScratch`] for compute kernels that
+/// support both standalone (`qctx = None`) and query-budgeted (`qctx = Some(...)`) execution.
+struct OptQueryScratch<'a> {
+    qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
+    scratch: Option<crate::query::executor::QueryScratch<'a>>,
+}
+
+impl<'a> OptQueryScratch<'a> {
+    fn new(qctx: Option<&'a crate::query::executor::QueryExecutionContext>) -> Self {
+        Self {
+            qctx,
+            scratch: qctx.map(crate::query::executor::QueryScratch::new),
+        }
+    }
+
+    #[inline]
+    fn check(&self) -> Result<()> {
+        if let Some(ctx) = self.qctx {
+            ctx.check()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if let Some(ref mut s) = self.scratch {
+            s.reserve(bytes)?;
+        }
+        Ok(())
     }
 }
 
@@ -3644,21 +4042,31 @@ fn simulate_single_cache_kv(
     nodes: &[CompactDagNode],
     heads: &[u32],
     cfg: &KvCounterfactualConfig,
-) -> KvSimulationMetrics {
+    qctx: Option<&crate::query::executor::QueryExecutionContext>,
+) -> Result<KvSimulationMetrics> {
+    let mut scratch = OptQueryScratch::new(qctx);
+    scratch.check()?;
     let v_len = nodes.len();
     if v_len == 0 || heads.is_empty() {
-        return KvSimulationMetrics::default();
+        return Ok(KvSimulationMetrics::default());
     }
 
+    scratch.reserve(v_len.saturating_mul(std::mem::size_of::<u64>() * 2))?;
     let mut sub_count: Vec<u64> = vec![0; v_len];
     let mut sub_depth_sum: Vec<u64> = vec![0; v_len];
-    for &h in heads {
+    for (i, &h) in heads.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         let idx = h as usize;
         sub_count[idx] += 1;
         sub_depth_sum[idx] += nodes[idx].depth as u64;
     }
 
     for v in (0..v_len).rev() {
+        if v.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         if sub_count[v] == 0 {
             continue;
         }
@@ -3679,6 +4087,9 @@ fn simulate_single_cache_kv(
     let mut mt_uncached: u128 = 0;
 
     for v in 0..v_len {
+        if v.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         let k = sub_count[v];
         if k == 0 {
             continue;
@@ -3731,7 +4142,7 @@ fn simulate_single_cache_kv(
         cfg.cached_input_usd_per_1m,
     );
 
-    KvSimulationMetrics {
+    Ok(KvSimulationMetrics {
         unique_nodes: unique_active_nodes,
         unique_roots: unique_active_roots,
         total_prefill_tokens,
@@ -3743,7 +4154,7 @@ fn simulate_single_cache_kv(
         multiturn_cached_tokens,
         multiturn_kv_hit_ratio,
         multiturn_cost_usd,
-    }
+    })
 }
 
 fn build_counterfactual_compact_dag(
@@ -3751,8 +4162,20 @@ fn build_counterfactual_compact_dag(
     orig_heads: &[u32],
     strip_dynamic_root_prefix: bool,
     max_context_turns: Option<u32>,
-) -> (Vec<CompactDagNode>, Vec<u32>) {
+    qctx: Option<&crate::query::executor::QueryExecutionContext>,
+) -> Result<(Vec<CompactDagNode>, Vec<u32>)> {
+    let mut scratch = OptQueryScratch::new(qctx);
+    scratch.check()?;
     let v_len = orig_nodes.len();
+    let est_bytes = v_len
+        .checked_mul(
+            std::mem::size_of::<CompactDagNode>()
+                + std::mem::size_of::<([u8; 32], u32)>()
+                + std::mem::size_of::<u32>(),
+        )
+        .and_then(|n| n.checked_add(orig_heads.len().saturating_mul(std::mem::size_of::<u32>())))
+        .ok_or_else(|| DbError::ResourceExhausted("counterfactual DAG buffer overflow".into()))?;
+    scratch.reserve(est_bytes)?;
     let mut cf_nodes: Vec<CompactDagNode> = Vec::with_capacity(v_len);
     let mut cf_hash_to_id: HashMap<[u8; 32], u32> = HashMap::with_capacity(v_len);
     // Maps every original node `v` to its active counterfactual node index (falling back to
@@ -3760,6 +4183,9 @@ fn build_counterfactual_compact_dag(
     let mut orig_to_cf: Vec<u32> = vec![0; v_len];
 
     for v in 0..v_len {
+        if v.is_multiple_of(512) {
+            scratch.check()?;
+        }
         let node = &orig_nodes[v];
         if let Some(max_t) = max_context_turns
             && node.depth > max_t
@@ -3803,7 +4229,7 @@ fn build_counterfactual_compact_dag(
         .iter()
         .map(|&h| orig_to_cf[h as usize])
         .collect();
-    (cf_nodes, cf_heads)
+    Ok((cf_nodes, cf_heads))
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -3862,14 +4288,24 @@ fn count_distinct_replicas_per_node(
     heads: &[u32],
     traj_replicas: &[usize],
     num_replicas: usize,
-) -> Vec<u64> {
+    qctx: Option<&crate::query::executor::QueryExecutionContext>,
+) -> Result<Vec<u64>> {
+    let mut scratch = OptQueryScratch::new(qctx);
+    scratch.check()?;
     let v_len = nodes.len();
     if num_replicas <= 64 {
+        scratch.reserve(v_len.saturating_mul(std::mem::size_of::<u64>()))?;
         let mut masks: Vec<u64> = vec![0; v_len];
-        for (&h, &r) in heads.iter().zip(traj_replicas.iter()) {
+        for (i, (&h, &r)) in heads.iter().zip(traj_replicas.iter()).enumerate() {
+            if i.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             masks[h as usize] |= 1u64 << r;
         }
         for v in (0..v_len).rev() {
+            if v.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let m = masks[v];
             if m != 0
                 && let Some(p) = nodes[v].parent
@@ -3877,14 +4313,31 @@ fn count_distinct_replicas_per_node(
                 masks[p as usize] |= m;
             }
         }
-        masks.into_iter().map(|m| m.count_ones() as u64).collect()
+        Ok(masks.into_iter().map(|m| m.count_ones() as u64).collect())
     } else {
         let words = num_replicas.div_ceil(64);
-        let mut bitset: Vec<u64> = vec![0; v_len * words];
-        for (&h, &r) in heads.iter().zip(traj_replicas.iter()) {
+        let bitset_words = v_len.checked_mul(words).ok_or_else(|| {
+            DbError::ResourceExhausted("KV routing replica bitset overflow".into())
+        })?;
+        let bitset_bytes = bitset_words
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| {
+                DbError::ResourceExhausted("KV routing replica bitset overflow".into())
+            })?;
+        scratch.reserve(
+            bitset_bytes.saturating_add(v_len.saturating_mul(std::mem::size_of::<u64>())),
+        )?;
+        let mut bitset: Vec<u64> = vec![0; bitset_words];
+        for (i, (&h, &r)) in heads.iter().zip(traj_replicas.iter()).enumerate() {
+            if i.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             bitset[(h as usize) * words + (r / 64)] |= 1u64 << (r % 64);
         }
         for v in (0..v_len).rev() {
+            if v.is_multiple_of(512) {
+                scratch.check()?;
+            }
             if let Some(p) = nodes[v].parent {
                 let p = p as usize;
                 let (left, right) = bitset.split_at_mut(v * words);
@@ -3897,13 +4350,16 @@ fn count_distinct_replicas_per_node(
         }
         let mut counts = Vec::with_capacity(v_len);
         for v in 0..v_len {
+            if v.is_multiple_of(1024) {
+                scratch.check()?;
+            }
             let ones: u64 = bitset[v * words..(v + 1) * words]
                 .iter()
                 .map(|w| w.count_ones() as u64)
                 .sum();
             counts.push(ones);
         }
-        counts
+        Ok(counts)
     }
 }
 
@@ -3911,14 +4367,28 @@ fn simulate_random_routing_cost_only(
     nodes: &[CompactDagNode],
     heads: &[u32],
     cfg: &KvCounterfactualConfig,
-) -> f64 {
+    qctx: Option<&crate::query::executor::QueryExecutionContext>,
+) -> Result<f64> {
+    let mut scratch = OptQueryScratch::new(qctx);
+    scratch.check()?;
     let v_len = nodes.len();
     let r = cfg.num_gpu_replicas;
+    scratch.reserve(
+        v_len
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(heads.len().saturating_mul(std::mem::size_of::<usize>())),
+    )?;
     let mut sub_count: Vec<u64> = vec![0; v_len];
-    for &h in heads {
+    for (i, &h) in heads.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         sub_count[h as usize] += 1;
     }
     for v in (0..v_len).rev() {
+        if v.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         if sub_count[v] > 0
             && let Some(p) = nodes[v].parent
         {
@@ -3928,10 +4398,13 @@ fn simulate_random_routing_cost_only(
     let rand_replicas: Vec<usize> = (0..heads.len())
         .map(|i| deterministic_random_replica(i, r))
         .collect();
-    let rand_touches = count_distinct_replicas_per_node(nodes, heads, &rand_replicas, r);
+    let rand_touches = count_distinct_replicas_per_node(nodes, heads, &rand_replicas, r, qctx)?;
     let mut cached: u128 = 0;
     let mut uncached: u128 = 0;
     for v in 0..v_len {
+        if v.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         let k = sub_count[v];
         if k == 0 {
             continue;
@@ -3941,29 +4414,45 @@ fn simulate_random_routing_cost_only(
         uncached += (touches as u128) * tok;
         cached += ((k - touches) as u128) * tok;
     }
-    compute_kv_cost_usd(
+    Ok(compute_kv_cost_usd(
         uncached.min(u64::MAX as u128) as u64,
         cached.min(u64::MAX as u128) as u64,
         cfg.input_usd_per_1m,
         cfg.cached_input_usd_per_1m,
-    )
+    ))
 }
 
 fn simulate_r_replica_routing(
     nodes: &[CompactDagNode],
     heads: &[u32],
     cfg: &KvCounterfactualConfig,
-) -> ReplicaRoutingMetrics {
+    qctx: Option<&crate::query::executor::QueryExecutionContext>,
+) -> Result<ReplicaRoutingMetrics> {
+    let mut scratch = OptQueryScratch::new(qctx);
+    scratch.check()?;
     let v_len = nodes.len();
     let s_len = heads.len();
     let r = cfg.num_gpu_replicas;
     if v_len == 0 || s_len == 0 {
-        return ReplicaRoutingMetrics::empty(r);
+        return Ok(ReplicaRoutingMetrics::empty(r));
     }
+
+    let work_bytes = v_len
+        .checked_mul(
+            std::mem::size_of::<u64>() * 5
+                + std::mem::size_of::<u32>() * 3
+                + std::mem::size_of::<usize>() * 2,
+        )
+        .and_then(|n| n.checked_add(s_len.saturating_mul(std::mem::size_of::<usize>() * 2)))
+        .ok_or_else(|| DbError::ResourceExhausted("KV routing working buffer overflow".into()))?;
+    scratch.reserve(work_bytes)?;
 
     // Top-down cumulative prefix tokens per node.
     let mut cum_tokens: Vec<u64> = vec![0; v_len];
     for v in 0..v_len {
+        if v.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         let local_t = nodes[v].token_count as u64;
         cum_tokens[v] = match nodes[v].parent {
             Some(p) => cum_tokens[p as usize].saturating_add(local_t),
@@ -3978,7 +4467,10 @@ fn simulate_r_replica_routing(
     let mut sub_depth_sum: Vec<u64> = vec![0; v_len];
     let mut sub_work_tokens: Vec<u64> = vec![0; v_len];
 
-    for &h in heads {
+    for (i, &h) in heads.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         let idx = h as usize;
         term_count[idx] += 1;
         sub_count[idx] += 1;
@@ -3988,6 +4480,9 @@ fn simulate_r_replica_routing(
 
     let mut child_degree: Vec<u32> = vec![0; v_len];
     for v in (0..v_len).rev() {
+        if v.is_multiple_of(1024) {
+            scratch.check()?;
+        }
         if sub_count[v] == 0 {
             continue;
         }
@@ -4040,7 +4535,12 @@ fn simulate_r_replica_routing(
     let mut unsplit_heavy: Vec<FrontierEntry> = Vec::new();
 
     if r > 1 {
+        let mut split_iters = 0usize;
         while let Some(top) = frontier.peek().copied() {
+            if split_iters.is_multiple_of(1024) {
+                scratch.check()?;
+            }
+            split_iters += 1;
             let u = top.node_id as usize;
             let c_start = child_offsets[u];
             let c_end = child_offsets[u + 1];
@@ -4090,6 +4590,7 @@ fn simulate_r_replica_routing(
     let mut replica_token_loads = vec![0u64; r];
     let mut replica_trajectory_counts = vec![0u64; r];
     let mut node_replica: Vec<u32> = vec![u32::MAX; v_len];
+    scratch.reserve(units.len().saturating_mul(std::mem::size_of::<PrefixRoutingRule>()))?;
     let mut rules: Vec<PrefixRoutingRule> = Vec::with_capacity(units.len());
 
     for (nid, weight, traj_cnt, is_terminal_only) in units {
@@ -4143,8 +4644,10 @@ fn simulate_r_replica_routing(
         .collect();
 
     // Exact bottom-up bitmask-OR distinct replica counts for BOTH Merkle and Random routing!
-    let merkle_touches = count_distinct_replicas_per_node(nodes, heads, &merkle_traj_replicas, r);
-    let random_touches = count_distinct_replicas_per_node(nodes, heads, &random_traj_replicas, r);
+    let merkle_touches =
+        count_distinct_replicas_per_node(nodes, heads, &merkle_traj_replicas, r, qctx)?;
+    let random_touches =
+        count_distinct_replicas_per_node(nodes, heads, &random_traj_replicas, r, qctx)?;
 
     let mut total_snap_tokens: u128 = 0;
     let mut rand_snap_cached: u128 = 0;
@@ -4262,7 +4765,7 @@ fn simulate_r_replica_routing(
         0.0
     };
 
-    ReplicaRoutingMetrics {
+    Ok(ReplicaRoutingMetrics {
         num_replicas: r,
         random_routing_cached_tokens,
         random_routing_uncached_tokens,
@@ -4284,7 +4787,7 @@ fn simulate_r_replica_routing(
         replica_trajectory_counts,
         load_imbalance_ratio,
         rules,
-    }
+    })
 }
 
 /// Normalize dynamic cache-busting fields (ISO-8601 timestamps, dates, UUIDs, epoch timestamps,
@@ -5081,7 +5584,15 @@ mod tests {
         db.ingest_spans(batch).expect("ingest spans");
         db.flush().expect("flush spans");
 
-        // Control: re-opening the same store with a generous budget succeeds for every operator.
+        // Control: re-opening the same store with a generous budget succeeds for every operator
+        // across both SQL and all 5 REST routes.
+        let make_post = |path: &str, body: &str| crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: body.as_bytes().to_vec(),
+        };
         drop(db);
         {
             let mut large_cfg = DbConfig::new(&dir);
@@ -5095,6 +5606,7 @@ mod tests {
                 "SEARCH MERKLE_BM25 'turn_0001_needle' LIMIT 5",
                 "DISCOVER CAUSAL_FORKS MIN_SUPPORT 5 LIMIT 1",
                 "SIMULATE KV_ROUTING REPLICAS 4",
+                "SIMULATE KV_ROUTING REPLICAS 4 NO_STRIP_DYNAMIC",
             ] {
                 let res = large_db
                     .query(sql)
@@ -5108,6 +5620,36 @@ mod tests {
                             .contains("branch_failing_route_preview")
                     );
                 }
+            }
+            for (path, body) in [
+                ("/api/v1/merkle/scan-pii", r#"{"limit":5}"#),
+                (
+                    "/api/v1/merkle/scan-patterns",
+                    r#"{"patterns":["turn_0001_needle"],"limit":5}"#,
+                ),
+                (
+                    "/api/v1/merkle/bm25",
+                    r#"{"query":"turn_0001_needle","top_k":5}"#,
+                ),
+                (
+                    "/api/v1/merkle/causal-forks",
+                    r#"{"min_support":5,"top_k":1}"#,
+                ),
+                (
+                    "/api/v1/merkle/simulate-kv",
+                    r#"{"replicas":4,"strip_dynamic_root_prefix":true}"#,
+                ),
+                (
+                    "/api/v1/merkle/simulate-kv",
+                    r#"{"replicas":4,"strip_dynamic_root_prefix":false}"#,
+                ),
+            ] {
+                let resp = crate::server::routes::handle_request(&large_db, &make_post(path, body));
+                assert_eq!(
+                    resp.status, 200,
+                    "REST control {path} {body} failed under 64 MiB: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
             }
         }
 
@@ -5133,6 +5675,56 @@ mod tests {
             );
         }
 
+        // REST routes under tight 2 MiB budget: payload-loading routes MUST return 429, while
+        // header-only causal-forks and non-stripping simulate-kv MUST succeed with 200.
+        for (path, body) in [
+            ("/api/v1/merkle/scan-pii", r#"{"limit":5}"#),
+            (
+                "/api/v1/merkle/scan-patterns",
+                r#"{"patterns":["turn_0001_needle"],"limit":5}"#,
+            ),
+            (
+                "/api/v1/merkle/bm25",
+                r#"{"query":"turn_0001_needle","top_k":5}"#,
+            ),
+            (
+                "/api/v1/merkle/simulate-kv",
+                r#"{"replicas":4,"strip_dynamic_root_prefix":true}"#,
+            ),
+        ] {
+            let resp = crate::server::routes::handle_request(&tight_db, &make_post(path, body));
+            assert_eq!(
+                resp.status, 429,
+                "REST {path} {body} must return 429 under 2 MiB budget, got {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        for (path, body) in [
+            (
+                "/api/v1/merkle/causal-forks",
+                r#"{"min_support":5,"top_k":1}"#,
+            ),
+            (
+                "/api/v1/merkle/simulate-kv",
+                r#"{"replicas":4,"strip_dynamic_root_prefix":false}"#,
+            ),
+        ] {
+            let resp = crate::server::routes::handle_request(&tight_db, &make_post(path, body));
+            assert_eq!(
+                resp.status, 200,
+                "header-only REST {path} {body} must succeed under 2 MiB budget, got {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+
+        // Header-only SQL `SIMULATE KV_ROUTING ... NO_STRIP_DYNAMIC` also fits within 2 MiB.
+        let kv_hdr = tight_db
+            .query("SIMULATE KV_ROUTING REPLICAS 4 NO_STRIP_DYNAMIC")
+            .expect("SIMULATE KV_ROUTING NO_STRIP_DYNAMIC must fit in 2 MiB via header-only traversal");
+        assert_eq!(kv_hdr.rows.len(), 1);
+
         // DISCOVER CAUSAL_FORKS works from node headers and only loads previews for the returned
         // top-K rows, so it succeeds within the 2 MiB budget and returns the exact preview.
         let disc = tight_db
@@ -5145,6 +5737,71 @@ mod tests {
                 .unwrap_or("")
                 .contains("branch_failing_route_preview")
         );
+
+        // Post-build compute kernel memory budget and cooperative cancellation enforcement.
+        let (hdr_dag, _, _) = FactorizedMerkleDag::from_db_headers_only_with_role_and_ctx(
+            &tight_db,
+            None,
+            None,
+            &tight_db.default_query_ctx(None),
+        )
+        .expect("header-only build");
+        let tiny_mem_ctx = crate::query::executor::QueryExecutionContext::new(
+            None,
+            1024, // 1 KiB — too small for BM25 tf_flat or replica bitsets
+            None,
+        );
+        let many_terms = (0..64)
+            .map(|i| format!("term_{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(matches!(
+            hdr_dag.search_bm25_factorized_with_ctx(&many_terms, 5, Some(&tiny_mem_ctx)),
+            Err(DbError::ResourceExhausted(_))
+        ));
+        let wide_kv_cfg = KvCounterfactualConfig {
+            num_gpu_replicas: 512,
+            strip_dynamic_root_prefix: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            hdr_dag.simulate_kv_counterfactual_and_routing_with_ctx(
+                &wide_kv_cfg,
+                Some(&tiny_mem_ctx)
+            ),
+            Err(DbError::ResourceExhausted(_))
+        ));
+        let cancelled_ctx = crate::query::executor::QueryExecutionContext::new(
+            None,
+            64 * 1024 * 1024,
+            Some(Arc::new(AtomicBool::new(true))),
+        );
+        assert!(matches!(
+            hdr_dag.scan_pii_secrets_semiring_with_ctx(Some(&cancelled_ctx)),
+            Err(DbError::QueryCancelled(_))
+        ));
+        assert!(matches!(
+            hdr_dag.scan_patterns_semiring_with_ctx(&["needle"], false, Some(&cancelled_ctx)),
+            Err(DbError::QueryCancelled(_))
+        ));
+        assert!(matches!(
+            hdr_dag.search_bm25_factorized_with_ctx("needle", 5, Some(&cancelled_ctx)),
+            Err(DbError::QueryCancelled(_))
+        ));
+        assert!(matches!(
+            hdr_dag.discover_causal_failure_forks_with_ctx(
+                &CausalForkConfig::default(),
+                Some(&cancelled_ctx)
+            ),
+            Err(DbError::QueryCancelled(_))
+        ));
+        assert!(matches!(
+            hdr_dag.simulate_kv_counterfactual_and_routing_with_ctx(
+                &wide_kv_cfg,
+                Some(&cancelled_ctx)
+            ),
+            Err(DbError::QueryCancelled(_))
+        ));
 
         // Pre-cancelled query context (KILL QUERY) must cancel immediately.
         let cancelled = Arc::new(AtomicBool::new(true));
