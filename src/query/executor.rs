@@ -15920,12 +15920,14 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
-                db,
-                eff_tenant.as_deref(),
-                active_role,
-            )?;
-            let mut res = dag.scan_pii_secrets_semiring()?;
+            let (dag, _dag_scratch) =
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx_guarded(
+                    db,
+                    eff_tenant.as_deref(),
+                    active_role,
+                    qctx,
+                )?;
+            let mut res = dag.scan_pii_secrets_semiring_with_ctx(Some(qctx))?;
             let mut rows = Vec::with_capacity(res.matched_trajectories.len().min(cap));
             for rec in res.matched_trajectories.iter().take(cap) {
                 let kinds: Vec<JsonValue> = crate::query::dag_algebra::PiiSecretKind::ALL
@@ -15986,13 +15988,16 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
-                db,
-                eff_tenant.as_deref(),
-                active_role,
-            )?;
+            let (dag, _dag_scratch) =
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx_guarded(
+                    db,
+                    eff_tenant.as_deref(),
+                    active_role,
+                    qctx,
+                )?;
             let pat_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
-            let mut res = dag.scan_patterns_semiring(&pat_refs, case_insensitive)?;
+            let mut res =
+                dag.scan_patterns_semiring_with_ctx(&pat_refs, case_insensitive, Some(qctx))?;
             let mut rows = Vec::with_capacity(res.matched_trajectories.len().min(cap));
             for rec in res.matched_trajectories.iter().take(cap) {
                 let matched: Vec<JsonValue> = patterns
@@ -16044,12 +16049,14 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
-                db,
-                eff_tenant.as_deref(),
-                active_role,
-            )?;
-            let res = dag.search_bm25_factorized(&query, limit)?;
+            let (dag, _dag_scratch) =
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx_guarded(
+                    db,
+                    eff_tenant.as_deref(),
+                    active_role,
+                    qctx,
+                )?;
+            let res = dag.search_bm25_factorized_with_ctx(&query, limit, Some(qctx))?;
             let rows = res
                 .hits
                 .iter()
@@ -16101,11 +16108,6 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
-                db,
-                eff_tenant.as_deref(),
-                active_role,
-            )?;
             let cfg = crate::query::dag_algebra::CausalForkConfig {
                 min_support,
                 min_failure_lift: min_lift,
@@ -16113,7 +16115,13 @@ fn execute_statement_inner_body(
                 top_k: limit,
                 ..Default::default()
             };
-            let res = dag.discover_causal_failure_forks(&cfg)?;
+            let res = crate::query::dag_algebra::FactorizedMerkleDag::discover_causal_forks_from_db_with_ctx(
+                db,
+                eff_tenant.as_deref(),
+                active_role,
+                &cfg,
+                qctx,
+            )?;
             let rows = res
                 .findings
                 .iter()
@@ -16184,11 +16192,22 @@ fn execute_statement_inner_body(
                 ));
             }
             let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dag = crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
-                db,
-                eff_tenant.as_deref(),
-                active_role,
-            )?;
+            let (dag, _dag_scratch) = if strip_dynamic_root_prefix {
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role_and_ctx_guarded(
+                    db,
+                    eff_tenant.as_deref(),
+                    active_role,
+                    qctx,
+                )?
+            } else {
+                let (d, _, _, sc) = crate::query::dag_algebra::FactorizedMerkleDag::from_db_headers_only_with_role_and_ctx_guarded(
+                    db,
+                    eff_tenant.as_deref(),
+                    active_role,
+                    qctx,
+                )?;
+                (d, sc)
+            };
             let cfg = crate::query::dag_algebra::KvCounterfactualConfig {
                 input_usd_per_1m,
                 cached_input_usd_per_1m,
@@ -16197,7 +16216,7 @@ fn execute_statement_inner_body(
                 num_gpu_replicas: replicas,
                 ..Default::default()
             };
-            let res = dag.simulate_kv_counterfactual_and_routing(&cfg)?;
+            let res = dag.simulate_kv_counterfactual_and_routing_with_ctx(&cfg, Some(qctx))?;
             let row = vec![
                 JsonValue::Int(res.baseline.unique_roots as i64),
                 JsonValue::Int(res.counterfactual.unique_roots as i64),
@@ -72338,6 +72357,11 @@ fn fst_scope_for_expr(expr: &Expr) -> Option<(crate::storage::fst_index::FstQuer
     }
 }
 
+#[inline]
+fn is_json_escaped_char(ch: char) -> bool {
+    ch == '"' || ch == '\\' || (ch as u32) < 0x20
+}
+
 fn push_fst_needle_checked(
     needle: &str,
     scope: crate::storage::fst_index::FstQueryScope,
@@ -72345,7 +72369,26 @@ fn push_fst_needle_checked(
     via_upper: bool,
     out: &mut Vec<(String, crate::storage::fst_index::FstQueryScope, bool)>,
 ) {
-    if split_newlines {
+    // Offloaded >=2 KiB JSON object/array attributes are indexed in `.tidx` from their serialized
+    // JSON representation, where quotes, backslashes, and control characters (including `\n`/`\t`)
+    // appear as escape sequences (`\"`, `\\`, `\n`, `\t`, `\u00xx`). Splitting attribute-scoped
+    // needles on JSON-escaped characters guarantees every pushed trigram exists verbatim in both
+    // decoded strings and escaped JSON blobs (on existing and newly written `.tidx` files alike).
+    // Gated on apply level 3 during replicated apply so level-1/2 replicas match shipped v1.13.2.
+    let split_json_escapes =
+        !crate::cluster::apply_level::legacy_offloaded_json_escape_filter_active()
+            && matches!(
+                scope,
+                crate::storage::fst_index::FstQueryScope::AttributesOnly
+                    | crate::storage::fst_index::FstQueryScope::AllText
+            );
+    if split_json_escapes {
+        for piece in needle.split(is_json_escaped_char) {
+            if crate::storage::fst_index::is_unicode_fold_queryable(piece) {
+                out.push((piece.to_string(), scope, via_upper));
+            }
+        }
+    } else if split_newlines {
         for piece in needle.split('\n') {
             if crate::storage::fst_index::is_unicode_fold_queryable(piece) {
                 out.push((piece.to_string(), scope, via_upper));
@@ -72520,13 +72563,10 @@ fn extract_conjunctive_fst_needles(
                                 out.push((tok, FstQueryScope::AllText, false));
                             }
                         }
-                    } else if crate::storage::fst_index::is_unicode_fold_queryable(needle)
-                        // Numeric-only needles could match unindexed numeric span columns (`start_ns`, `cost_usd`, `input_tokens`)
-                        && !needle.bytes().all(|b| {
-                            b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E')
-                        })
-                    {
-                        out.push((needle.clone(), FstQueryScope::AllText, false));
+                    } else if !needle.bytes().all(|b| {
+                        b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E')
+                    }) {
+                        push_fst_needle_checked(needle, FstQueryScope::AllText, true, false, out);
                     }
                 }
             }
@@ -72552,10 +72592,14 @@ fn extract_conjunctive_fst_needles(
                 }
             }
             "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" => {
-                if let Some(Expr::Literal(Literal::Str(needle))) = args.first()
-                    && crate::storage::fst_index::is_unicode_fold_queryable(needle)
-                {
-                    out.push((needle.clone(), FstQueryScope::AttributesOnly, false));
+                if let Some(Expr::Literal(Literal::Str(needle))) = args.first() {
+                    push_fst_needle_checked(
+                        needle,
+                        FstQueryScope::AttributesOnly,
+                        false,
+                        false,
+                        out,
+                    );
                 }
             }
             "CONTAINS"
@@ -73506,6 +73550,62 @@ impl StreamingMerkleMemo {
         }
         Ok(hit)
     }
+
+    fn fastcdc_json_contains(
+        &mut self,
+        merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+        blob_hash: &crate::model::ids::Hash256,
+        slot: u16,
+        nb: &[u8],
+    ) -> Result<bool> {
+        let legacy = crate::cluster::apply_level::legacy_offloaded_json_escape_filter_active();
+        let cache_tag = if legacy { 6u8 } else { 5u8 };
+        let key = (cache_tag, slot, *blob_hash);
+        if let Some(&hit) = self.cache.get(&key) {
+            return Ok(hit);
+        }
+        let hit = if legacy {
+            merkle.fastcdc_blob_contains_ascii_ci(blob_hash, nb)?
+        } else {
+            let has_escape_char = nb.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20);
+            let has_json_syntax = nb
+                .iter()
+                .any(|&b| matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b','));
+            if has_escape_char {
+                // Decode JSON directly so escaped sequences (`\n`, `\"`, `\\`) match decoded
+                // string values accurately without false-positive raw-byte matches on JSON syntax.
+                if let Some(raw) = merkle.get_blob_fastcdc(blob_hash, 64 * 1024 * 1024)? {
+                    if let Ok(txt) = std::str::from_utf8(&raw)
+                        && let Ok(val) = crate::codec::json::parse(txt)
+                        && let Ok(needle_str) = std::str::from_utf8(nb)
+                    {
+                        json_contains_substring_ci(&val, &needle_str.to_lowercase())
+                    } else {
+                        merkle.fastcdc_blob_contains_ascii_ci(blob_hash, nb)?
+                    }
+                } else {
+                    false
+                }
+            } else {
+                let raw_hit = merkle.fastcdc_blob_contains_ascii_ci(blob_hash, nb)?;
+                if raw_hit
+                    && has_json_syntax
+                    && let Some(raw) = merkle.get_blob_fastcdc(blob_hash, 64 * 1024 * 1024)?
+                    && let Ok(txt) = std::str::from_utf8(&raw)
+                    && let Ok(val) = crate::codec::json::parse(txt)
+                    && let Ok(needle_str) = std::str::from_utf8(nb)
+                {
+                    json_contains_substring_ci(&val, &needle_str.to_lowercase())
+                } else {
+                    raw_hit
+                }
+            }
+        };
+        if self.cache.len() < 65_536 {
+            self.cache.insert(key, hit);
+        }
+        Ok(hit)
+    }
 }
 
 fn span_matches_single_search_text_inline(sp: &Span, needle: &str, nb: &[u8]) -> bool {
@@ -73617,12 +73717,15 @@ fn span_matches_single_search_text_merkle(
             continue;
         }
         if let JsonValue::String(s) = v {
-            let hex_opt = s
-                .strip_prefix(crate::engine::ATTR_CDC_STR_PREFIX)
-                .or_else(|| s.strip_prefix(crate::engine::ATTR_CDC_JSON_PREFIX));
-            if let Some(hex) = hex_opt
+            if let Some(hex) = s.strip_prefix(crate::engine::ATTR_CDC_STR_PREFIX) {
+                if let Ok(bh) = crate::model::ids::Hash256::from_hex(hex)
+                    && memo.fastcdc_contains(merkle, &bh, slot, nb)?
+                {
+                    return Ok(true);
+                }
+            } else if let Some(hex) = s.strip_prefix(crate::engine::ATTR_CDC_JSON_PREFIX)
                 && let Ok(bh) = crate::model::ids::Hash256::from_hex(hex)
-                && memo.fastcdc_contains(merkle, &bh, slot, nb)?
+                && memo.fastcdc_json_contains(merkle, &bh, slot, nb)?
             {
                 return Ok(true);
             }
@@ -73816,12 +73919,15 @@ fn span_matches_any_attr_contains_merkle(
             continue;
         }
         if let JsonValue::String(s) = v {
-            let hex_opt = s
-                .strip_prefix(crate::engine::ATTR_CDC_STR_PREFIX)
-                .or_else(|| s.strip_prefix(crate::engine::ATTR_CDC_JSON_PREFIX));
-            if let Some(hex) = hex_opt
+            if let Some(hex) = s.strip_prefix(crate::engine::ATTR_CDC_STR_PREFIX) {
+                if let Ok(bh) = crate::model::ids::Hash256::from_hex(hex)
+                    && memo.fastcdc_contains(merkle, &bh, 0, nb)?
+                {
+                    return Ok(true);
+                }
+            } else if let Some(hex) = s.strip_prefix(crate::engine::ATTR_CDC_JSON_PREFIX)
                 && let Ok(bh) = crate::model::ids::Hash256::from_hex(hex)
-                && memo.fastcdc_contains(merkle, &bh, 0, nb)?
+                && memo.fastcdc_json_contains(merkle, &bh, 0, nb)?
             {
                 return Ok(true);
             }
@@ -136200,7 +136306,7 @@ mod tests {
 
     #[test]
     fn parallel_ctseg_join_agg_empty_not_in_respects_apply_level_on_worker_threads() {
-        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
         use crate::storage::custom_tables::{BulkColumnInput, with_ct_worker_cap_for_test};
 
         // 1. Scoped worker pool threads must inherit the caller's apply-level and
@@ -136242,9 +136348,11 @@ mod tests {
             assert_worker_flags(true, true);
             {
                 let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+                // Level 2 satisfies LEVEL_TUPLE_IN_3VL (`legacy_tuple_in_apply == false`), while
+                // level-3 legacy gates remain forwarded to worker threads during level-2 rolling upgrades.
                 assert_worker_flags(false, true);
             }
-            let _lvl_max = ApplyLevelScope::enter(crate::cluster::apply_level::APPLY_LEVEL_MAX);
+            let _lvl_max = ApplyLevelScope::enter(APPLY_LEVEL_MAX);
             assert_worker_flags(false, false);
         }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {

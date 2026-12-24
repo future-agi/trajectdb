@@ -187,3 +187,390 @@ fn test_full_sql_and_atql_suite() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn matches_exact_key_value_and_negation_over_128_bytes() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_matches_long_kv_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let url_100 = format!("https://example.test/short/{}", "a".repeat(73));
+    let url_150 = format!("https://example.test/mid/{}", "b".repeat(125));
+    let url_300 = format!("https://example.test/long/{}", "c".repeat(274));
+    assert_eq!(url_100.len(), 100);
+    assert_eq!(url_150.len(), 150);
+    assert_eq!(url_300.len(), 300);
+
+    let make_span = |url: &str, ts: u64| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("http.url".into(), JsonValue::String(url.into()));
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            parent_span_id: None,
+            name: "error".into(),
+            kind: SpanKind::Tool,
+            start_ns: ts,
+            end_ns: ts + 1000,
+            status: SpanStatus::Error,
+            status_message: "error".into(),
+            model: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0,
+            input_messages: Vec::new(),
+            output_text: "error".into(),
+            tool_name: String::new(),
+            tool_args: String::new(),
+            tool_result: String::new(),
+            attributes: attrs,
+            ..Default::default()
+        }
+    };
+
+    let check_queries = |db: &TrajectDb, stage: &str| {
+        // Control (100 bytes)
+        let r100 = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_100}'"
+            ))
+            .unwrap();
+        assert_eq!(r100.rows.len(), 1, "{stage}: 100-byte positive control");
+
+        let r100_neg = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'error -http.url={url_100}'"
+            ))
+            .unwrap();
+        assert_eq!(r100_neg.rows.len(), 2, "{stage}: 100-byte negated control");
+
+        // 150-byte URL (> 128 bytes, <= 256 bytes: index path before reopen, scan path after)
+        let r150 = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_150}'"
+            ))
+            .unwrap();
+        assert_eq!(r150.rows.len(), 1, "{stage}: 150-byte key=val match");
+
+        let r150_neg = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'error -http.url={url_150}'"
+            ))
+            .unwrap();
+        assert_eq!(r150_neg.rows.len(), 2, "{stage}: 150-byte -key=val exclusion");
+
+        // 300-byte URL (> 256 bytes: exact fallback scan path)
+        let r300 = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_300}'"
+            ))
+            .unwrap();
+        assert_eq!(r300.rows.len(), 1, "{stage}: 300-byte key=val match");
+
+        let r300_neg = db
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE MATCHES 'error -http.url={url_300}'"
+            ))
+            .unwrap();
+        assert_eq!(r300_neg.rows.len(), 2, "{stage}: 300-byte -key=val exclusion");
+
+        // Positive prefix queries must not expose internal `jp:` or `jp_h:` posting keys.
+        for pfx_q in ["jp_h*", "jp*"] {
+            let pfx_res = db
+                .query(&format!("SELECT span_id FROM spans WHERE MATCHES '{pfx_q}'"))
+                .unwrap();
+            assert_eq!(
+                pfx_res.rows.len(),
+                0,
+                "{stage}: positive prefix '{pfx_q}' must not match internal JSON-path postings"
+            );
+        }
+    };
+
+    {
+        let mut cfg = trajectdb::DbConfig::new(&dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.ingest_spans(vec![
+            make_span(&url_100, 1_700_000_000_000_000_001),
+            make_span(&url_150, 1_700_000_000_000_000_002),
+            make_span(&url_300, 1_700_000_000_000_000_003),
+        ])
+        .unwrap();
+        check_queries(&db, "before_flush");
+        db.flush().unwrap();
+        check_queries(&db, "after_flush");
+    }
+
+    // Reopen from disk to exercise exact scan path after restart as well.
+    {
+        let mut cfg = trajectdb::DbConfig::new(&dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        check_queries(&db, "after_reopen");
+
+        // Multi-Raft apply-level gating: below level 3 (matching shipped v1.13.2 at level 2),
+        // replicated apply ignores >128-byte exact key=val matches; at level 3 it matches them.
+        {
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+            let l2_res = db
+                .query(&format!(
+                    "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_150}' LIMIT 9"
+                ))
+                .unwrap();
+            assert_eq!(
+                l2_res.rows.len(),
+                0,
+                "level-2 replicated apply must preserve <=128-byte exact MATCHES semantics"
+            );
+        }
+        {
+            let _lvl3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                trajectdb::cluster::apply_level::LEVEL_FULLTEXT_LONG_JP_EXACT,
+            );
+            let l3_res = db
+                .query(&format!(
+                    "SELECT span_id FROM spans WHERE MATCHES 'http.url={url_150}' LIMIT 8"
+                ))
+                .unwrap();
+            assert_eq!(
+                l3_res.rows.len(),
+                1,
+                "level-3 replicated apply must match >128-byte exact MATCHES key=val"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_json_object_attribute_escaped_chars_survive_flush_filters() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_large_json_attr_escape_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let make_obj_span = |pad_len: usize, ts: u64| {
+        let mut inner = BTreeMap::new();
+        inner.insert("code".into(), JsonValue::String(r#"print("done")"#.into()));
+        inner.insert(
+            "log".into(),
+            JsonValue::String("failed\nTraceback".into()),
+        );
+        inner.insert(
+            "path".into(),
+            JsonValue::String(r"C:\Users\demo".into()),
+        );
+        inner.insert("tab".into(), JsonValue::String("col1\tcol2".into()));
+        inner.insert("pad".into(), JsonValue::String("p".repeat(pad_len)));
+        let mut attrs = BTreeMap::new();
+        attrs.insert("request".into(), JsonValue::Object(inner));
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            parent_span_id: None,
+            name: format!("obj_{pad_len}"),
+            kind: SpanKind::Llm,
+            start_ns: ts,
+            end_ns: ts + 1000,
+            status: SpanStatus::Ok,
+            status_message: String::new(),
+            model: "gpt-4o".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: 0.0,
+            input_messages: Vec::new(),
+            output_text: String::new(),
+            tool_name: String::new(),
+            tool_args: String::new(),
+            tool_result: String::new(),
+            attributes: attrs,
+            ..Default::default()
+        }
+    };
+
+    // One large (>= 2 KiB) object attribute + one small (< 2 KiB) control span.
+    db.ingest_spans(vec![
+        make_obj_span(2100, 1_700_000_000_000_000_001),
+        make_obj_span(100, 1_700_000_000_000_000_002),
+    ])
+    .unwrap();
+
+    let nested_queries = [
+        ("like_quote", r#"SELECT span_id FROM spans WHERE attributes->'request'->>'code' LIKE '%print("done")%'"#),
+        ("pos_newline", "SELECT span_id FROM spans WHERE position(attributes->'request'->>'log', 'failed\nTraceback') > 0"),
+        ("contains_backslash", r"SELECT span_id FROM spans WHERE CONTAINS(attributes->'request'->>'path', 'C:\Users')"),
+        ("contains_tab", "SELECT span_id FROM spans WHERE CONTAINS(attributes->'request'->>'tab', 'col1\tcol2')"),
+    ];
+    let attr_scan_queries = [
+        ("any_attr_quote", r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')"#),
+        ("search_text_quote", r#"SELECT span_id FROM spans WHERE SEARCH_TEXT('print("done")')"#),
+    ];
+
+    // Before flush: nested path filters match both spans.
+    for (label, q) in &nested_queries {
+        let res = db.query(&format!("{q} LIMIT 10")).unwrap();
+        assert_eq!(res.rows.len(), 2, "before flush '{label}'");
+    }
+
+    // Flush to disk (.tseg + .tidx), then re-query with LIMIT 11 to avoid query cache reuse.
+    db.query("SYSTEM FLUSH").unwrap();
+
+    for (label, q) in nested_queries.iter().chain(attr_scan_queries.iter()) {
+        let res = db.query(&format!("{q} LIMIT 11")).unwrap();
+        assert_eq!(
+            res.rows.len(),
+            2,
+            "after flush '{label}' must still return both the >=2KiB object and the <2KiB control"
+        );
+    }
+
+    // Negative false-positive parity: raw JSON escape sequences (`\n`, `\"`) and JSON syntax
+    // punctuation (`":"`) do not exist in the decoded attribute values, so offloaded >= 2 KiB
+    // JSON attributes must return 0 rows just like inline < 2 KiB attributes.
+    for (label, q) in [
+        (
+            "any_attr_literal_backslash_n",
+            r"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('\n')",
+        ),
+        (
+            "any_attr_literal_backslash_quote",
+            r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('\"')"#,
+        ),
+        (
+            "any_attr_json_syntax_colon_quote",
+            r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('":"')"#,
+        ),
+        (
+            "search_text_literal_backslash_n",
+            r"SELECT span_id FROM spans WHERE SEARCH_TEXT('\n')",
+        ),
+    ] {
+        let res = db.query(&format!("{q} LIMIT 12")).unwrap();
+        assert_eq!(
+            res.rows.len(),
+            0,
+            "after flush '{label}' must not false-positive on raw JSON escape sequences or syntax"
+        );
+    }
+
+    // Multi-Raft apply-level gating: level-2 replicated apply keeps legacy raw-byte behavior on
+    // offloaded >= 2 KiB JSON blobs, while level-3 replicated apply matches direct SQL semantics.
+    {
+        let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_res = db
+            .query(r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 13"#)
+            .unwrap();
+        assert_eq!(
+            l2_res.rows.len(),
+            1,
+            "level-2 replicated apply must preserve v1.13.2 semantics (only inline <2KiB matches)"
+        );
+    }
+    {
+        let _lvl3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+            trajectdb::cluster::apply_level::LEVEL_OFFLOADED_JSON_ESCAPE_FILTER,
+        );
+        let l3_res = db
+            .query(r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 14"#)
+            .unwrap();
+        assert_eq!(
+            l3_res.rows.len(),
+            2,
+            "level-3 replicated apply must match both >=2KiB offloaded and <2KiB inline attributes"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_json_object_attribute_escape_filter_level2_parallel_workers() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_large_json_attr_escape_par_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Seed 72 offloaded >= 2 KiB JSON object spans (exceeding the >= 64 parallel Merkle worker
+    // threshold in `filter_spans_streaming_pred`) plus 8 small < 2 KiB inline control spans.
+    let mut batch = Vec::with_capacity(80);
+    for i in 0..80u64 {
+        let pad_len = if i < 72 { 2100 } else { 100 };
+        let mut inner = BTreeMap::new();
+        inner.insert("code".into(), JsonValue::String(r#"print("done")"#.into()));
+        inner.insert(
+            "pad".into(),
+            JsonValue::String(format!("p{i:03}_") + &"x".repeat(pad_len)),
+        );
+        let mut attrs = BTreeMap::new();
+        attrs.insert("request".into(), JsonValue::Object(inner));
+        batch.push(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("par_obj_{i}"),
+            kind: SpanKind::Llm,
+            start_ns: 1_700_000_000_000_000_000 + i,
+            end_ns: 1_700_000_000_000_001_000 + i,
+            status: SpanStatus::Ok,
+            model: "gpt-4o".into(),
+            attributes: attrs,
+            ..Default::default()
+        });
+    }
+    db.ingest_spans(batch).unwrap();
+    db.query("SYSTEM FLUSH").unwrap();
+
+    // Direct SQL (no apply scope): all 80 spans match across parallel workers.
+    let direct = db
+        .query(r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 200"#)
+        .unwrap();
+    assert_eq!(direct.rows.len(), 80);
+
+    // Level-2 replicated apply: EVERY ScopedWorkerPool worker thread must inherit
+    // `legacy_offloaded_json_escape_filter_active = true` and return only the 8 inline spans.
+    {
+        let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2 = db
+            .query(
+                r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 201"#,
+            )
+            .unwrap();
+        assert_eq!(
+            l2.rows.len(),
+            8,
+            "parallel worker threads under level-2 apply must preserve legacy offloaded filter semantics"
+        );
+    }
+
+    // Level-3 replicated apply: parallel worker threads decode offloaded JSON and match all 80.
+    {
+        let _lvl3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+            trajectdb::cluster::apply_level::LEVEL_OFFLOADED_JSON_ESCAPE_FILTER,
+        );
+        let l3 = db
+            .query(
+                r#"SELECT span_id FROM spans WHERE ANY_ATTR_CONTAINS('print("done")') LIMIT 202"#,
+            )
+            .unwrap();
+        assert_eq!(
+            l3.rows.len(),
+            80,
+            "parallel worker threads under level-3 apply must match all 72 offloaded + 8 inline spans"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

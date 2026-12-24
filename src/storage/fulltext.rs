@@ -57,6 +57,51 @@ pub struct FullTextIndex {
     legacy_ascii_format: bool,
 }
 
+/// Return `true` for internal JSON-path posting keys (`jp:...` and hashed `jp_h:...`).
+#[inline]
+fn is_json_path_term(term: &str) -> bool {
+    term.starts_with("jp:") || term.starts_with("jp_h:")
+}
+
+/// Return `true` when `term` is an internal JSON-path posting key that must be skipped during
+/// positive prefix range scans. Directly and at apply level 3+, both `jp:` and `jp_h:` are
+/// skipped; inside replicated apply below level 3 (matching shipped `v1.13.2`), only newly added
+/// `jp_h:` keys are skipped.
+#[inline]
+fn skip_json_path_term_in_positive_prefix(term: &str, legacy_long_jp: bool) -> bool {
+    if legacy_long_jp {
+        term.starts_with("jp_h:")
+    } else {
+        is_json_path_term(term)
+    }
+}
+
+/// Format the exact JSON-path equality posting term for `(path_lower, val_lower)`.
+/// Values up to 128 bytes use the inline `jp:<path>=<val>` key; longer values use a fixed-width
+/// BLAKE3 digest key `jp_h:<path>=<hex>` so postings remain compact without dropping long values.
+fn exact_jp_posting_term(path_lower: &str, val_lower: &str) -> String {
+    if val_lower.len() <= 128 {
+        format!("jp:{path_lower}={val_lower}")
+    } else {
+        let digest = crate::crypto::blake3::hash(val_lower.as_bytes());
+        format!(
+            "jp_h:{path_lower}={}",
+            crate::codec::base64::hex_encode(&digest)
+        )
+    }
+}
+
+/// Lookup key for exact JSON-path equality predicates honoring Multi-Raft apply-level gating:
+/// below apply level 3 during replicated apply, values > 128 bytes query the legacy `jp:<p>=<v>`
+/// key (matching shipped `v1.13.2` where > 128-byte values had no exact posting).
+fn exact_jp_query_term(path_lower: &str, val_lower: &str, legacy_long_jp: bool) -> String {
+    if legacy_long_jp {
+        format!("jp:{path_lower}={val_lower}")
+    } else {
+        exact_jp_posting_term(path_lower, val_lower)
+    }
+}
+
 impl FullTextIndex {
     pub fn new() -> Self {
         Self::default()
@@ -210,10 +255,8 @@ impl FullTextIndex {
         for (path, val) in json_paths {
             let p_lower = path.to_lowercase();
             let v_lower = val.to_lowercase();
-            if v_lower.len() <= 128 {
-                let exact_tok = format!("jp:{p_lower}={v_lower}");
-                *tf_map.entry(exact_tok).or_insert(0) += 1;
-            }
+            let exact_tok = exact_jp_posting_term(&p_lower, &v_lower);
+            *tf_map.entry(exact_tok).or_insert(0) += 1;
             for tok in tokenize(val) {
                 let field_tok = format!("jp:{p_lower}:{tok}");
                 *tf_map.entry(field_tok).or_insert(0) += 1;
@@ -271,10 +314,8 @@ impl FullTextIndex {
         for (path, val) in json_paths {
             let p_lower = path.to_lowercase();
             let v_lower = val.to_lowercase();
-            if v_lower.len() <= 128 {
-                let exact_tok = format!("jp:{p_lower}={v_lower}");
-                *tf_map.entry(exact_tok).or_insert(0) += 1;
-            }
+            let exact_tok = exact_jp_posting_term(&p_lower, &v_lower);
+            *tf_map.entry(exact_tok).or_insert(0) += 1;
             for tok in tokenize(val) {
                 let field_tok = format!("jp:{p_lower}:{tok}");
                 *tf_map.entry(field_tok).or_insert(0) += 1;
@@ -430,12 +471,13 @@ impl FullTextIndex {
     ) -> crate::error::Result<(HashSet<u32>, usize)> {
         let mut excluded = HashSet::new();
         let mut excluded_budget = QctxMemGuard::new(qctx);
+        let legacy_long_jp = crate::cluster::apply_level::legacy_fulltext_long_jp_exact_active();
 
         for (p, v) in &parsed.neg_jps {
             if let Some(ctx) = qctx {
                 ctx.check()?;
             }
-            let exact = format!("jp:{p}={v}");
+            let exact = exact_jp_query_term(p, v, legacy_long_jp);
             if let Some(list) = self.postings.get(&exact) {
                 for (i, &(doc_id, _)) in list.iter().enumerate() {
                     if (i & 1023) == 0
@@ -537,7 +579,7 @@ impl FullTextIndex {
                     if !term.starts_with(pfx.as_str()) {
                         break;
                     }
-                    if term.starts_with("jp:") {
+                    if is_json_path_term(term) {
                         continue;
                     }
                     if let Some(ctx) = qctx {
@@ -601,7 +643,7 @@ impl FullTextIndex {
                     if !term.starts_with(pfx.as_str()) {
                         break;
                     }
-                    if term.starts_with("jp:") {
+                    if is_json_path_term(term) {
                         continue;
                     }
                     if let Some(ctx) = qctx {
@@ -652,9 +694,10 @@ impl FullTextIndex {
         let mut scores: HashMap<u32, f64> = HashMap::new();
         let excluded: HashSet<u32> = self.collect_excluded_from_parsed(&parsed);
         let mut required: Option<HashSet<u32>> = None;
+        let legacy_long_jp = crate::cluster::apply_level::legacy_fulltext_long_jp_exact_active();
 
         for (p, v, mult) in &parsed.exact_jps {
-            let exact = format!("jp:{p}={v}");
+            let exact = exact_jp_query_term(p, v, legacy_long_jp);
             let mut matched = Vec::new();
             if let Some(list) = self.postings.get(&exact) {
                 let live_df = self.live_df(list);
@@ -703,6 +746,9 @@ impl FullTextIndex {
                 if !term.starts_with(pfx.as_str()) {
                     break;
                 }
+                if skip_json_path_term_in_positive_prefix(term, legacy_long_jp) {
+                    continue;
+                }
                 for &(doc_id, _) in list {
                     if !self.deleted_docs.contains(&doc_id)
                         && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
@@ -722,6 +768,9 @@ impl FullTextIndex {
             for (term, list) in self.postings.range(pfx.to_string()..) {
                 if !term.starts_with(pfx) {
                     break;
+                }
+                if skip_json_path_term_in_positive_prefix(term, legacy_long_jp) {
+                    continue;
                 }
                 let live_df = self.live_df(list);
                 if live_df == 0 {
@@ -862,9 +911,10 @@ impl FullTextIndex {
         if parsed.is_empty() {
             return Vec::new();
         }
+        let legacy_long_jp = crate::cluster::apply_level::legacy_fulltext_long_jp_exact_active();
 
         for (p, v, mult) in &parsed.exact_jps {
-            let exact = format!("jp:{p}={v}");
+            let exact = exact_jp_query_term(p, v, legacy_long_jp);
             let mut matched = Vec::new();
             if let Some(list) = self.postings.get(&exact) {
                 let live_df = self.live_df(list);
@@ -913,6 +963,9 @@ impl FullTextIndex {
                 if !term.starts_with(pfx.as_str()) {
                     break;
                 }
+                if skip_json_path_term_in_positive_prefix(term, legacy_long_jp) {
+                    continue;
+                }
                 for &(doc_id, _) in list {
                     if doc_is_allowed(doc_id)
                         && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
@@ -932,6 +985,9 @@ impl FullTextIndex {
             for (term, list) in self.postings.range(pfx.to_string()..) {
                 if !term.starts_with(pfx) {
                     break;
+                }
+                if skip_json_path_term_in_positive_prefix(term, legacy_long_jp) {
+                    continue;
                 }
                 let live_df = self.live_df(list);
                 if live_df == 0 {
@@ -1069,15 +1125,18 @@ impl FullTextIndex {
     /// posting under `attr_key` (`jp:<attr_key>=...`, `jp:<attr_key>:...`, `jp:<attr_key>....`,
     /// or `jp:<attr_key>[...`).
     pub fn has_live_json_path_attr(&self, attr_key: &str) -> bool {
-        let pfx = format!("jp:{}", attr_key.to_ascii_lowercase());
-        for (term, list) in self.postings.range(pfx.clone()..) {
-            let Some(rest) = term.strip_prefix(pfx.as_str()) else {
-                break;
-            };
-            if matches!(rest.as_bytes().first(), Some(b'=' | b':' | b'.' | b'['))
-                && self.live_df(list) > 0
-            {
-                return true;
+        let key_low = attr_key.to_ascii_lowercase();
+        for kind in ["jp:", "jp_h:"] {
+            let pfx = format!("{kind}{key_low}");
+            for (term, list) in self.postings.range(pfx.clone()..) {
+                let Some(rest) = term.strip_prefix(pfx.as_str()) else {
+                    break;
+                };
+                if matches!(rest.as_bytes().first(), Some(b'=' | b':' | b'.' | b'['))
+                    && self.live_df(list) > 0
+                {
+                    return true;
+                }
             }
         }
         false
@@ -1107,13 +1166,14 @@ impl FullTextIndex {
 
         let mut required: Option<HashSet<u32>> = None;
         let mut required_guard = QctxMemGuard::new(qctx);
+        let legacy_long_jp = crate::cluster::apply_level::legacy_fulltext_long_jp_exact_active();
 
         let result_ids: HashSet<u32> = 'eval: {
             for (p, v, _) in &parsed.exact_jps {
                 if let Some(ctx) = qctx {
                     ctx.check()?;
                 }
-                let exact = format!("jp:{p}={v}");
+                let exact = exact_jp_query_term(p, v, legacy_long_jp);
                 let mut next = HashSet::new();
                 let mut next_guard = QctxMemGuard::new(qctx);
                 if let Some(list) = self.postings.get(&exact) {
@@ -1181,6 +1241,9 @@ impl FullTextIndex {
                     if !term.starts_with(pfx.as_str()) {
                         break;
                     }
+                    if skip_json_path_term_in_positive_prefix(term, legacy_long_jp) {
+                        continue;
+                    }
                     if let Some(ctx) = qctx {
                         ctx.check()?;
                     }
@@ -1220,6 +1283,9 @@ impl FullTextIndex {
                 for (term, list) in self.postings.range(pfx.to_string()..) {
                     if !term.starts_with(pfx) {
                         break;
+                    }
+                    if skip_json_path_term_in_positive_prefix(term, legacy_long_jp) {
+                        continue;
                     }
                     if let Some(ctx) = qctx {
                         ctx.check()?;
@@ -1316,9 +1382,10 @@ impl FullTextIndex {
         }
         let excluded: HashSet<u32> = self.collect_excluded_from_parsed(&parsed);
         let mut required: Option<HashSet<u32>> = None;
+        let legacy_long_jp = crate::cluster::apply_level::legacy_fulltext_long_jp_exact_active();
 
         for (p, v, mult) in &parsed.exact_jps {
-            let exact = format!("jp:{p}={v}");
+            let exact = exact_jp_query_term(p, v, legacy_long_jp);
             let mut matched = Vec::new();
             if let Some(list) = self.postings.get(&exact) {
                 let scoped_df = list
@@ -1370,6 +1437,9 @@ impl FullTextIndex {
                 if !term.starts_with(pfx.as_str()) {
                     break;
                 }
+                if skip_json_path_term_in_positive_prefix(term, legacy_long_jp) {
+                    continue;
+                }
                 for &(doc_id, _) in list {
                     if scoped_doc_ids.contains(&doc_id)
                         && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
@@ -1389,6 +1459,9 @@ impl FullTextIndex {
             for (term, list) in self.postings.range(pfx.to_string()..) {
                 if !term.starts_with(pfx) {
                     break;
+                }
+                if skip_json_path_term_in_positive_prefix(term, legacy_long_jp) {
+                    continue;
                 }
                 let scoped_df = list
                     .iter()
@@ -1477,7 +1550,7 @@ impl FullTextIndex {
 
         if q.is_empty() {
             for (term, list) in self.postings.iter().take(4096) {
-                if !term.contains('=') && term.len() >= 2 {
+                if !term.contains('=') && !is_json_path_term(term) && term.len() >= 2 {
                     let df = self.live_df(list);
                     if df > 0 {
                         results.push((term.clone(), df, 0));
@@ -1493,7 +1566,7 @@ impl FullTextIndex {
             if !term.starts_with(&q) {
                 break;
             }
-            if term.contains('=') {
+            if term.contains('=') || is_json_path_term(term) {
                 continue;
             }
             let df = self.live_df(list);
@@ -1512,7 +1585,7 @@ impl FullTextIndex {
             let max_dist = if q_chars.len() <= 4 { 1 } else { 2 };
             let q_is_ascii = q.is_ascii();
             for (term, list) in &self.postings {
-                if term.contains('=') || term.starts_with("jp:") || seen.contains(term) {
+                if term.contains('=') || is_json_path_term(term) || seen.contains(term) {
                     continue;
                 }
                 if q_is_ascii && term.is_ascii() {
@@ -2495,7 +2568,7 @@ impl ParsedBm25Query {
                            neg_pfx_seen: &mut [(Vec<bool>, bool)],
                            excluded: &mut bool| {
             for (state, (leads, pfx)) in neg_pfx_seen.iter_mut().zip(self.neg_prefixes.iter()) {
-                if !tok.starts_with("jp:") && tok.starts_with(pfx.as_str()) {
+                if !is_json_path_term(tok) && tok.starts_with(pfx.as_str()) {
                     state.1 = true;
                 }
                 for (seen, lead) in state.0.iter_mut().zip(leads.iter()) {
@@ -2553,8 +2626,11 @@ impl ParsedBm25Query {
             });
         }
 
+        let legacy_long_jp = crate::cluster::apply_level::legacy_fulltext_long_jp_exact_active();
         for (path, val) in json_paths {
-            if (!self.exact_jps.is_empty() || !self.neg_jps.is_empty()) && val.len() <= 128 {
+            if (!self.exact_jps.is_empty() || !self.neg_jps.is_empty())
+                && (!legacy_long_jp || val.len() <= 128)
+            {
                 let p_low = path.to_lowercase();
                 let v_low = val.to_lowercase();
                 for (jidx, (jp_p, jp_v, _)) in self.exact_jps.iter().enumerate() {
@@ -3209,5 +3285,89 @@ mod tests {
         let loaded = FullTextIndex::load(&p).unwrap();
         assert_eq!(loaded.search("anthropic", 5).len(), 1);
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_positive_prefix_skips_internal_json_path_postings() {
+        let mut idx = FullTextIndex::new();
+        let t1 = TraceId::new_random();
+        let s1 = SpanId::new_random();
+        let t2 = TraceId::new_random();
+        let s2 = SpanId::new_random();
+
+        let long_val = format!("https://example.com/{}", "a".repeat(160));
+        idx.index_document_scoped(
+            "default",
+            t1,
+            s1,
+            &["normal log entry without prefix"],
+            &[("http.url".into(), long_val.clone())],
+        );
+        idx.index_document_scoped(
+            "default",
+            t2,
+            s2,
+            &["genuine jp_helper token"],
+            &[("status".into(), "ok".into())],
+        );
+
+        let all_ids: HashSet<(TraceId, SpanId)> = [(t1, s1), (t2, s2)].into_iter().collect();
+        let scoped_ids: HashSet<(String, TraceId, SpanId)> = [
+            ("default".to_string(), t1, s1),
+            ("default".to_string(), t2, s2),
+        ]
+        .into_iter()
+        .collect();
+
+        // Positive prefix queries `jp_h*` and `jp*` must match ONLY doc 2 (`jp_helper`) and
+        // never match doc 1 via internal `jp:` or `jp_h:` posting keys across every search path.
+        for q in ["jp_h*", "jp*", "normal-jp_h*"] {
+            let expected_len = if q == "normal-jp_h*" { 0 } else { 1 };
+            let hits = idx.search(q, 10);
+            assert_eq!(hits.len(), expected_len, "search('{q}'): {hits:?}");
+            if expected_len == 1 {
+                assert_eq!(hits[0].doc_ref.span_id, s2);
+            }
+
+            let pre = idx.search_with_prefilter(q, 10, Some(&all_ids));
+            assert_eq!(pre.len(), expected_len, "search_with_prefilter('{q}'): {pre:?}");
+
+            let md = idx.matching_docs(q);
+            assert_eq!(md.len(), expected_len, "matching_docs('{q}'): {md:?}");
+
+            let sc = idx.search_with_scoped_corpus(q, 10, &scoped_ids);
+            assert_eq!(sc.len(), expected_len, "search_with_scoped_corpus('{q}'): {sc:?}");
+        }
+
+        // Exact fallback scan parity for `jp_h*` and `jp*`.
+        for q in ["jp_h*", "jp*"] {
+            let parsed = ParsedBm25Query::parse(q);
+            let mut accum = parsed.new_accum();
+            parsed.accumulate_document(
+                &mut accum,
+                t1,
+                s1,
+                &["normal log entry without prefix"],
+                &[("http.url".into(), long_val.clone())],
+                false,
+            );
+            parsed.accumulate_document(
+                &mut accum,
+                t2,
+                s2,
+                &["genuine jp_helper token"],
+                &[("status".into(), "ok".into())],
+                false,
+            );
+            assert_eq!(accum.matches.len(), 1, "fallback '{q}' must match only s2");
+            assert_eq!(accum.matches[0].span_id, s2);
+        }
+
+        // Autocomplete must not expose internal `jp:` / `jp_h:` keys.
+        let sug = idx.suggest_terms("jp", 20);
+        assert!(
+            sug.iter().all(|(t, _)| !t.starts_with("jp:") && !t.starts_with("jp_h:")),
+            "suggest_terms must omit internal JSON-path keys: {sug:?}"
+        );
     }
 }

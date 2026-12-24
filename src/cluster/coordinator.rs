@@ -7303,18 +7303,7 @@ fn fwd_hdrs_is_read_only(fwd_hdrs: &[(String, String)]) -> bool {
 }
 
 fn is_sql_readonly_statement(stmt: &crate::query::ast::Statement) -> bool {
-    use crate::query::ast::Statement;
-    !matches!(
-        stmt,
-        Statement::BeginTx { .. }
-            | Statement::CommitTx { .. }
-            | Statement::RollbackTx { .. }
-            | Statement::Savepoint { .. }
-            | Statement::ReleaseSavepoint { .. }
-            | Statement::RollbackToSavepoint { .. }
-            | Statement::SetRole { .. }
-            | Statement::UseDatabase { .. }
-    ) && crate::query::executor::is_read_only_sql_stmt(stmt)
+    crate::query::executor::is_read_only_sql_stmt(stmt)
 }
 
 /// Fail-closed SQL write classifier: returns `true` unless the statement cleanly parses as a
@@ -17300,7 +17289,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         parsed_stmt,
         Some(crate::query::ast::Statement::ProveErasure { .. })
     );
-    let is_read_only_select = single_shard_meta
+    let is_scatter_gather_select = single_shard_meta
         || sharded_show.is_some()
         || explain_mode.is_some()
         || hybrid_search_limit.is_some()
@@ -17310,6 +17299,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 | Some(crate::query::ast::Statement::SetOp { .. })
                 | Some(crate::query::ast::Statement::Stats)
         );
+    let is_read_only_select = is_scatter_gather_select
+        || parsed_stmt
+            .as_ref()
+            .is_some_and(is_sql_readonly_statement);
     // Any non-read-only SQL executed via single-shard Coordinator (DELETE, CREATE POLICY/ROLE,
     // GRANT, PURGE, REFRESH MV, etc.) must linearize & invalidate `CoordQueryCache`!
     let _single_shard_mut_guard = if !is_read_only_select && !sql_text.is_empty() {
@@ -17659,7 +17652,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate (route by trace_id or use a mergeable aggregate)".into(),
                 ));
             }
-        } else if !is_read_only_select && !is_prove_erasure && !sql_text.is_empty() {
+        } else if !is_scatter_gather_select && !is_prove_erasure && !sql_text.is_empty() {
             return Err((
                 400,
                 "distributed scatter-gather only allows read-only SELECT, HYBRID SEARCH, EXPLAIN, EXPLAIN ANALYZE, and STATS statements across multiple shards".into(),

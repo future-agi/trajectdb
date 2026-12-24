@@ -70,6 +70,13 @@ const COALESCE_FULL_SEGMENT_THRESHOLD_BYTES: u64 = 512 * 1024;
 const MAX_INLINE_TRACE_BLOOM_ITEMS: usize = 1_600;
 /// Maximum input segments merged in a single `compact_segments()` call to bound peak RAM.
 const MAX_COMPACT_INPUT_SEGMENTS: usize = 256;
+/// Target maximum live rows per compacted stateless `.tseg` output segment.
+const STATELESS_COMPACT_TARGET_ROWS: usize = 262_144;
+/// Target maximum byte size per compacted stateless `.tseg` output segment (128 MiB).
+const STATELESS_COMPACT_TARGET_BYTES: u64 = 128 * 1024 * 1024;
+/// Conservative upper bound on row groups per compacted stateless `.tseg` output segment, kept
+/// well below `MAX_TSEG_FOOTER_SECTIONS` (8,192) so every compacted segment opens cleanly.
+const STATELESS_COMPACT_MAX_ROW_GROUPS: usize = 4_096;
 
 /// Write durability mode for stateless S3-direct ingest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -432,6 +439,63 @@ fn dedup_lww_spans(ranked_spans: Vec<(usize, Span)>, retain_tombstones: bool) ->
     (out, tombstones_retained)
 }
 
+/// Split `spans` into contiguous slices where every emitted `.tseg` stays within
+/// `STATELESS_COMPACT_TARGET_ROWS`, `STATELESS_COMPACT_TARGET_BYTES`, and
+/// `STATELESS_COMPACT_MAX_ROW_GROUPS` (guaranteed below `MAX_TSEG_FOOTER_SECTIONS`).
+fn split_spans_into_bounded_chunks(spans: &[Span]) -> Vec<&[Span]> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks: Vec<&[Span]> = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_rows = 0usize;
+    let mut chunk_bytes = 0u64;
+    let mut chunk_rgs = 0usize;
+    let mut rg_rows = 0usize;
+    let mut rg_bytes = 0usize;
+
+    for (idx, sp) in spans.iter().enumerate() {
+        let sp_bytes = estimate_span_bytes(sp).saturating_add(8);
+        let starts_new_rg = rg_rows == 0
+            || rg_rows >= crate::storage::columnar_seg::ROW_GROUP_ROWS
+            || rg_bytes.saturating_add(sp_bytes)
+                > crate::storage::columnar_seg::ROW_GROUP_MAX_RAW_BYTES;
+        let next_rgs = if starts_new_rg {
+            chunk_rgs.saturating_add(1)
+        } else {
+            chunk_rgs
+        };
+        if chunk_rows > 0
+            && (chunk_rows >= STATELESS_COMPACT_TARGET_ROWS
+                || next_rgs > STATELESS_COMPACT_MAX_ROW_GROUPS
+                || chunk_bytes.saturating_add(sp_bytes as u64) > STATELESS_COMPACT_TARGET_BYTES)
+        {
+            chunks.push(&spans[chunk_start..idx]);
+            chunk_start = idx;
+            chunk_rows = 0;
+            chunk_bytes = 0;
+            chunk_rgs = 1;
+            rg_rows = 1;
+            rg_bytes = sp_bytes;
+        } else {
+            if starts_new_rg {
+                chunk_rgs = next_rgs;
+                rg_rows = 1;
+                rg_bytes = sp_bytes;
+            } else {
+                rg_rows += 1;
+                rg_bytes = rg_bytes.saturating_add(sp_bytes);
+            }
+        }
+        chunk_rows += 1;
+        chunk_bytes = chunk_bytes.saturating_add(sp_bytes as u64);
+    }
+    if chunk_start < spans.len() {
+        chunks.push(&spans[chunk_start..]);
+    }
+    chunks
+}
+
 /// Build a compact (~<= 2 KiB) inline Split-Block TraceId Bloom filter serialized as base64 for
 /// zero-GET single-trace segment skipping in `StatelessSegmentMeta`.
 fn build_inline_trace_bloom_b64(spans: &[Span]) -> Option<String> {
@@ -732,11 +796,29 @@ pub struct RetiredSegmentEntry {
     /// Version of the manifest that retired the segment. GC also reads the Last-Modified time
     /// of that manifest object and counts the grace from the later of the two times.
     pub retired_at_version: u64,
-    /// Object key of the compaction output that replaced the segment, if the commit wrote one.
+    /// Object key of the first compaction output that replaced the segment, if the commit wrote one.
     pub replaced_by: Option<String>,
+    /// Full ordered list of compaction output object keys that replaced the segment when a single
+    /// compaction split into multiple bounded output segments. Empty for single-output or legacy
+    /// manifests; use [`Self::replacement_keys`] to read the complete replacement set.
+    pub replaced_by_keys: Vec<String>,
 }
 
 impl RetiredSegmentEntry {
+    /// Return all compaction output object keys that replaced this segment, in manifest order.
+    pub fn replacement_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if let Some(ref first) = self.replaced_by {
+            keys.push(first.clone());
+        }
+        for k in &self.replaced_by_keys {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        keys
+    }
+
     fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("segment".into(), self.segment.to_json());
@@ -747,6 +829,17 @@ impl RetiredSegmentEntry {
         );
         if let Some(ref out) = self.replaced_by {
             m.insert("replaced_by".into(), JsonValue::String(out.clone()));
+        }
+        if !self.replaced_by_keys.is_empty() {
+            m.insert(
+                "replaced_by_keys".into(),
+                JsonValue::Array(
+                    self.replaced_by_keys
+                        .iter()
+                        .map(|k| JsonValue::String(k.clone()))
+                        .collect(),
+                ),
+            );
         }
         JsonValue::Object(m)
     }
@@ -763,14 +856,37 @@ impl RetiredSegmentEntry {
                     "stateless retired-segment entry missing retired_at_version".into(),
                 )
             })?;
+        let replaced_by = v
+            .get("replaced_by")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let replaced_by_keys = match v.get("replaced_by_keys") {
+            Some(JsonValue::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item.as_str().ok_or_else(|| {
+                        DbError::Corruption(
+                            "stateless retired-segment entry has non-string replaced_by_keys item"
+                                .into(),
+                        )
+                    })?;
+                    out.push(s.to_string());
+                }
+                out
+            }
+            Some(JsonValue::Null) | None => Vec::new(),
+            Some(_) => {
+                return Err(DbError::Corruption(
+                    "stateless retired-segment entry has invalid replaced_by_keys".into(),
+                ));
+            }
+        };
         Ok(Self {
             segment,
             retired_at_ns: v.get("retired_at_ns").and_then(|x| x.as_u64()).unwrap_or(0),
             retired_at_version,
-            replaced_by: v
-                .get("replaced_by")
-                .and_then(|x| x.as_str())
-                .map(str::to_string),
+            replaced_by,
+            replaced_by_keys,
         })
     }
 }
@@ -1821,51 +1937,73 @@ fn plan_retired_queue_change(
     let is_expired =
         |e: &RetiredSegmentEntry| expired.contains(&(e.segment.segment_id, e.retired_at_version));
     let mut segments = base.manifest.segments.clone();
-    let mut restore_outputs: Vec<String> = Vec::new();
-    let mut held_outputs: HashSet<String> = HashSet::new();
+    let mut restore_groups: Vec<Vec<String>> = Vec::new();
+    let mut held_groups: HashSet<Vec<String>> = HashSet::new();
+    let mut checked_groups: HashSet<Vec<String>> = HashSet::new();
+
     for entry in queue.entries.iter().filter(|e| is_expired(e)) {
-        let Some(out) = entry.replaced_by.as_deref() else {
-            continue;
-        };
-        if restore_outputs.iter().any(|o| o == out)
-            || held_outputs.contains(out)
-            || !segments.iter().any(|s| s.object_key == out)
-        {
-            // An output that is no longer listed was itself replaced or rolled back.
+        let rep_keys = entry.replacement_keys();
+        if rep_keys.is_empty() || !checked_groups.insert(rep_keys.clone()) {
             continue;
         }
-        match store.exists(out) {
-            Ok(true) => {}
-            Ok(false) => restore_outputs.push(out.to_string()),
-            Err(e) => {
-                eprintln!(
-                    "[trajectdb] WARN: stateless GC kept the retired inputs of '{out}' queued: existence check failed: {e}"
-                );
-                held_outputs.insert(out.to_string());
+        let live_outs: Vec<&str> = rep_keys
+            .iter()
+            .map(String::as_str)
+            .filter(|out| segments.iter().any(|s| s.object_key == *out))
+            .collect();
+        if live_outs.is_empty() {
+            // Every output of this compaction is no longer listed (all replaced or rolled back).
+            continue;
+        }
+        let mut missing_out: Option<&str> = None;
+        let mut check_err: Option<(&str, DbError)> = None;
+        for out in live_outs {
+            match store.exists(out) {
+                Ok(true) => {}
+                Ok(false) => {
+                    missing_out = Some(out);
+                    break;
+                }
+                Err(e) => {
+                    check_err = Some((out, e));
+                }
             }
         }
+        if missing_out.is_some() {
+            restore_groups.push(rep_keys);
+        } else if let Some((out, e)) = check_err {
+            eprintln!(
+                "[trajectdb] WARN: stateless GC kept the retired inputs of '{out}' queued: existence check failed: {e}"
+            );
+            held_groups.insert(rep_keys);
+        }
     }
+
     let mut restored = 0usize;
-    for out in &restore_outputs {
+    for rep_keys in &restore_groups {
         let group: Vec<&RetiredSegmentEntry> = queue
             .entries
             .iter()
-            .filter(|e| e.replaced_by.as_deref() == Some(out.as_str()))
+            .filter(|e| e.replacement_keys() == *rep_keys)
             .collect();
+        let label = rep_keys.join(", ");
         if let Some(missing) = group
             .iter()
             .find_map(|e| missing_segment_object_in(store, &e.segment))
         {
             eprintln!(
-                "[trajectdb] ERROR: stateless compaction output '{out}' is listed but missing, and its retired input '{missing}' is missing too; the inputs stay queued and nothing is deleted"
+                "[trajectdb] ERROR: stateless compaction output set [{label}] has a listed missing object, and its retired input '{missing}' is missing too; the inputs stay queued and nothing is deleted"
             );
-            held_outputs.insert(out.clone());
+            held_groups.insert(rep_keys.clone());
             continue;
         }
-        let Some(pos) = segments.iter().position(|s| &s.object_key == out) else {
+        let Some(pos) = segments
+            .iter()
+            .position(|s| rep_keys.iter().any(|k| k == &s.object_key))
+        else {
             continue;
         };
-        segments.remove(pos);
+        segments.retain(|s| !rep_keys.iter().any(|k| k == &s.object_key));
         let mut at = pos;
         for e in group {
             if !segments.iter().any(|s| s.segment_id == e.segment.segment_id) {
@@ -1875,7 +2013,7 @@ fn plan_retired_queue_change(
         }
         restored += at - pos;
         eprintln!(
-            "[trajectdb] WARN: stateless GC restored {} retired input segment(s) of compaction output '{out}', which is listed but missing from the object store",
+            "[trajectdb] WARN: stateless GC restored {} retired input segment(s) of compaction output set [{label}], which had a listed object missing from the object store",
             at - pos
         );
     }
@@ -1888,10 +2026,8 @@ fn plan_retired_queue_change(
             changed = true;
             continue;
         }
-        let held = entry
-            .replaced_by
-            .as_ref()
-            .is_some_and(|out| held_outputs.contains(out));
+        let rep_keys = entry.replacement_keys();
+        let held = !rep_keys.is_empty() && held_groups.contains(&rep_keys);
         if is_expired(entry) && !held {
             deleted.push(entry.segment.clone());
             changed = true;
@@ -2767,6 +2903,15 @@ impl StatelessIngestorCore {
         let tidx_path = seg_path.with_extension("tidx");
         let file_size_bytes = seg.file_size_bytes;
 
+        // Release writer handle and verify the encoded `.tseg` footer parses cleanly before
+        // uploading to object storage or committing a manifest CAS.
+        drop(seg);
+        let verified = ColumnarSegment::open_with_keyring(
+            &seg_path,
+            self.key_ring.as_deref().cloned(),
+        )?;
+        drop(verified);
+
         let tseg_bytes = fs::read(&seg_path)?;
         let tidx_bytes = if tidx_path.exists() {
             Some(fs::read(&tidx_path)?)
@@ -2774,8 +2919,7 @@ impl StatelessIngestorCore {
             None
         };
 
-        // Release handle and unlink scratch files immediately before S3 upload!
-        drop(seg);
+        // Unlink scratch files immediately before S3 upload!
         let _ = fs::remove_file(&seg_path);
         if tidx_path.exists() {
             let _ = fs::remove_file(&tidx_path);
@@ -2885,7 +3029,7 @@ impl StatelessIngestorCore {
         upload_started: Option<Instant>,
     ) -> Result<(u64, u32)> {
         self.commit_manifest_change_cas(
-            Some(new_seg),
+            std::slice::from_ref(new_seg),
             &[],
             false,
             None,
@@ -2974,85 +3118,85 @@ impl StatelessIngestorCore {
         None
     }
 
-    /// Roll back a commit of `seg` that failed its post-commit check. `queued` is true when the
+    /// Roll back a commit of `bad_segs` that failed its post-commit check. `queued` is true when the
     /// commit queued `retired_inputs` in the queued manifest format: they are then protected by
-    /// the queue, so they are restored even while `seg` is still present, and `seg` is queued.
+    /// the queue, so they are restored even while `bad_segs` are still present, and `bad_segs` are
+    /// queued.
     fn attempt_safe_rollback(
         &self,
-        seg: &StatelessManifestSegment,
+        bad_segs: &[StatelessManifestSegment],
         retired_inputs: &[StatelessManifestSegment],
         reason: &str,
         context_label: &str,
         queued: bool,
     ) -> DbError {
+        let label_key = bad_segs
+            .first()
+            .map(|s| s.object_key.as_str())
+            .unwrap_or("<empty>");
         if !retired_inputs.is_empty() {
-            // Legacy format: for a committed compaction whose output object still exists in
-            // object storage, leaving the GC-protected output in place is strictly safer than
+            // Legacy format: for a committed compaction whose output objects still exist in
+            // object storage, leaving the GC-protected outputs in place is strictly safer than
             // racing to restore unreferenced retired inputs that another pod's GC could reclaim
             // mid-CAS.
-            if !queued && self.missing_segment_object(std::slice::from_ref(seg)).is_none() {
+            if !queued && self.missing_segment_object(bad_segs).is_none() {
                 eprintln!(
-                    "[trajectdb] WARN: {context_label} skipped compaction rollback for '{}' ({reason}): committed compaction output is still present in object store",
-                    seg.object_key
+                    "[trajectdb] WARN: {context_label} skipped compaction rollback for '{label_key}' ({reason}): committed compaction output is still present in object store",
                 );
                 return DbError::Storage(format!(
-                    "{reason}; skipped compensating rollback because committed compaction output '{}' is still present in object store; no ACK returned",
-                    seg.object_key
+                    "{reason}; skipped compensating rollback because committed compaction output '{label_key}' is still present in object store; no ACK returned",
                 ));
             }
             if let Some(missing) = self.missing_segment_object(retired_inputs) {
                 eprintln!(
-                    "[trajectdb] ERROR: {context_label} skipped compaction rollback for '{}' ({reason}): retired input '{missing}' is no longer present",
-                    seg.object_key
+                    "[trajectdb] ERROR: {context_label} skipped compaction rollback for '{label_key}' ({reason}): retired input '{missing}' is no longer present",
                 );
                 return DbError::Storage(format!(
                     "{reason}; skipped compensating rollback because retired input '{missing}' is no longer present in object store; no ACK returned"
                 ));
             }
         }
-        let rb_err = match self.rollback_committed_manifest_change(seg, retired_inputs, queued) {
+        let rb_err = match self.rollback_committed_manifest_change(bad_segs, retired_inputs, queued) {
             Ok(Some((rb_ver, _))) => {
                 return DbError::Storage(format!(
                     "{reason}; rolled back {context_label} with compensating Full snapshot v{rb_ver} without ACK"
                 ));
             }
             // Queued format only: orphan GC removed an input from the queue, which it does only
-            // after checking that `seg` is listed and present, so the compaction stays committed.
-            // This is the safe outcome, not a failed rollback.
+            // after checking that the output is listed and present, so the compaction stays
+            // committed. This is the safe outcome, not a failed rollback.
             Ok(None) if queued => {
                 return DbError::Storage(format!(
-                    "{reason}; compaction kept ({context_label}): its retired inputs left the retired-segment queue after orphan GC verified that the output '{}' is listed and present; no ACK returned",
-                    seg.object_key
+                    "{reason}; compaction kept ({context_label}): its retired inputs left the retired-segment queue after orphan GC verified that the output '{label_key}' is listed and present; no ACK returned",
                 ));
             }
             Ok(None) => DbError::Storage(format!(
-                "compensating rollback of segment '{}' aborted unexpectedly",
-                seg.object_key
+                "compensating rollback of segment '{label_key}' aborted unexpectedly",
             )),
             Err(rb_err) => rb_err,
         };
         eprintln!(
-            "[trajectdb] ERROR: {context_label} rollback failed for '{}' ({reason}): {rb_err}",
-            seg.object_key
+            "[trajectdb] ERROR: {context_label} rollback failed for '{label_key}' ({reason}): {rb_err}",
         );
         DbError::Storage(format!(
             "{reason}; CRITICAL: compensating rollback ({context_label}) ALSO failed ({rb_err}); no ACK returned"
         ))
     }
 
-    /// Commit the compensating Full snapshot that retires `bad_seg` and restores `restore_segs`.
+    /// Commit the compensating Full snapshot that retires `bad_segs` and restores `restore_segs`.
     /// Returns `None`, writing nothing, when the prefix is in the queued format (`queued`) and
     /// orphan GC has already removed one of `restore_segs` from the retired-segment queue: the
     /// compaction that retired them then stays committed.
     fn rollback_committed_manifest_change(
         &self,
-        bad_seg: &StatelessManifestSegment,
+        bad_segs: &[StatelessManifestSegment],
         restore_segs: &[StatelessManifestSegment],
         queued: bool,
     ) -> Result<Option<(u64, u32)>> {
+        let bad_ids: Vec<u64> = bad_segs.iter().map(|s| s.segment_id).collect();
         self.commit_manifest_change_cas_inner(
-            None,
-            &[bad_seg.segment_id],
+            &[],
+            &bad_ids,
             &[],
             restore_segs,
             true,
@@ -3069,7 +3213,7 @@ impl StatelessIngestorCore {
 
     fn commit_manifest_change_cas(
         &self,
-        new_seg: Option<&StatelessManifestSegment>,
+        new_segs: &[StatelessManifestSegment],
         retired_inputs: &[StatelessManifestSegment],
         force_full: bool,
         required_base_version: Option<u64>,
@@ -3078,7 +3222,7 @@ impl StatelessIngestorCore {
     ) -> Result<Option<(u64, u32)>> {
         let retired_ids: Vec<u64> = retired_inputs.iter().map(|s| s.segment_id).collect();
         self.commit_manifest_change_cas_inner(
-            new_seg,
+            new_segs,
             &retired_ids,
             retired_inputs,
             &[],
@@ -3093,7 +3237,7 @@ impl StatelessIngestorCore {
     #[allow(clippy::too_many_arguments)]
     fn commit_manifest_change_cas_inner(
         &self,
-        new_seg: Option<&StatelessManifestSegment>,
+        new_segs: &[StatelessManifestSegment],
         retired_ids: &[u64],
         retired_inputs_for_already_present: &[StatelessManifestSegment],
         restore_segs: &[StatelessManifestSegment],
@@ -3154,36 +3298,45 @@ impl StatelessIngestorCore {
             let queued_format = base_queued || retire_mode == RetireMode::Finalize;
             let queue_retired = queued_format && retire_mode == RetireMode::Queue;
 
-            // Check whether a prior ambiguous attempt already landed `seg` BEFORE running the
-            // pre-CAS deadline abort so retries past the deadline always roll back cleanly (`TRA-20`).
-            if let Some(seg) = new_seg
-                && base_state
-                    .manifest
-                    .segments
-                    .iter()
-                    .any(|s| s.object_key == seg.object_key)
+            // Check whether a prior ambiguous attempt already landed `new_segs` BEFORE running the
+            // pre-CAS deadline abort so retries past the deadline always roll back cleanly.
+            if !new_segs.is_empty()
+                && new_segs.iter().all(|seg| {
+                    base_state
+                        .manifest
+                        .segments
+                        .iter()
+                        .any(|s| s.object_key == seg.object_key)
+                })
             {
-                // The manifest that lists `seg` was written no earlier than the commit that
-                // added it, so its store-time age is at least that commit's.
                 let listing_key =
                     stateless_manifest_key(&self.config.prefix, base_state.manifest.version);
-                let live_check = match self.verify_segment_live_within_deadline(
-                    seg,
-                    cas_started,
-                    Some(listing_key.as_str()),
-                ) {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(reason)) => Err(reason),
-                    Err(head_err) => Err(format!(
-                        "post-commit HEAD/existence check failed for '{}': {head_err}",
-                        seg.object_key
-                    )),
-                };
+                let mut live_check = Ok(());
+                for seg in new_segs {
+                    match self.verify_segment_live_within_deadline(
+                        seg,
+                        cas_started,
+                        Some(listing_key.as_str()),
+                    ) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(reason)) => {
+                            live_check = Err(reason);
+                            break;
+                        }
+                        Err(head_err) => {
+                            live_check = Err(format!(
+                                "post-commit HEAD/existence check failed for '{}': {head_err}",
+                                seg.object_key
+                            ));
+                            break;
+                        }
+                    }
+                }
                 if let Err(reason) = live_check {
                     self.last_manifest_version
                         .fetch_max(base_state.manifest.version, Ordering::AcqRel);
                     return Err(self.attempt_safe_rollback(
-                        seg,
+                        new_segs,
                         retired_inputs_for_already_present,
                         &reason,
                         &format!("already-present manifest v{}", base_state.manifest.version),
@@ -3199,14 +3352,16 @@ impl StatelessIngestorCore {
                 return Ok(Some((base_state.manifest.version, conflicts)));
             }
 
-            // Pre-CAS guard (`TRA-20`): abort BEFORE writing a manifest if the uploaded object was
+            // Pre-CAS guard: abort BEFORE writing a manifest if any uploaded object was
             // already reclaimed or has reached the commit deadline (`<= 30s`).
-            if let Some(seg) = new_seg
-                && let Err(reason) = self.verify_segment_live_within_deadline(seg, cas_started, None)?
-            {
-                return Err(DbError::Storage(format!(
-                    "{reason}; aborting CAS without ACK"
-                )));
+            for seg in new_segs {
+                if let Err(reason) =
+                    self.verify_segment_live_within_deadline(seg, cas_started, None)?
+                {
+                    return Err(DbError::Storage(format!(
+                        "{reason}; aborting CAS without ACK"
+                    )));
+                }
             }
 
             // Full compaction that dropped tombstones MUST abort if ANY new manifest version
@@ -3277,8 +3432,8 @@ impl StatelessIngestorCore {
                 .iter()
                 .position(|s| retired_set.contains(&s.segment_id))
                 .unwrap_or(merged_segments.len());
-            if let Some(seg) = new_seg {
-                merged_segments.insert(position, seg.clone());
+            for (idx, seg) in new_segs.iter().enumerate() {
+                merged_segments.insert(position + idx, seg.clone());
             }
             if is_rollback && !retired_segments_for_rollback.is_empty() {
                 let mut pos = position;
@@ -3300,7 +3455,7 @@ impl StatelessIngestorCore {
             } else {
                 ManifestFormat::Delta {
                     base_version: base_full_version,
-                    added_segments: new_seg.cloned().into_iter().collect(),
+                    added_segments: new_segs.to_vec(),
                     retired_segment_ids: actually_retired,
                 }
             };
@@ -3341,7 +3496,12 @@ impl StatelessIngestorCore {
                     let replaced_by = if is_rollback {
                         None
                     } else {
-                        new_seg.map(|s| s.object_key.clone())
+                        new_segs.first().map(|s| s.object_key.clone())
+                    };
+                    let replaced_by_keys: Vec<String> = if is_rollback || new_segs.len() <= 1 {
+                        Vec::new()
+                    } else {
+                        new_segs.iter().map(|s| s.object_key.clone()).collect()
                     };
                     for seg in &retired_segments_for_rollback {
                         entries.push(RetiredSegmentEntry {
@@ -3352,6 +3512,7 @@ impl StatelessIngestorCore {
                             retired_at_ns: created_ns,
                             retired_at_version: next_version,
                             replaced_by: replaced_by.clone(),
+                            replaced_by_keys: replaced_by_keys.clone(),
                         });
                     }
                 }
@@ -3450,19 +3611,28 @@ impl StatelessIngestorCore {
                 // the post-commit HEAD/existence check itself errored, publish a compensating Full
                 // snapshot retiring `seg.segment_id` AND restoring any retired compaction inputs,
                 // check its result (never silently discard with `let _ =`), and return `Err`.
-                if let Some(seg) = new_seg {
-                    let post_check = match self.verify_segment_live_within_deadline(
-                        seg,
-                        cas_started,
-                        Some(target_key.as_str()),
-                    ) {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(reason)) => Err(reason),
-                        Err(head_err) => Err(format!(
-                            "post-commit HEAD/existence check failed for '{}': {head_err}",
-                            seg.object_key
-                        )),
-                    };
+                if !new_segs.is_empty() {
+                    let mut post_check = Ok(());
+                    for seg in new_segs {
+                        match self.verify_segment_live_within_deadline(
+                            seg,
+                            cas_started,
+                            Some(target_key.as_str()),
+                        ) {
+                            Ok(Ok(())) => {}
+                            Ok(Err(reason)) => {
+                                post_check = Err(reason);
+                                break;
+                            }
+                            Err(head_err) => {
+                                post_check = Err(format!(
+                                    "post-commit HEAD/existence check failed for '{}': {head_err}",
+                                    seg.object_key
+                                ));
+                                break;
+                            }
+                        }
+                    }
                     if let Err(reason) = post_check {
                         let current_key = stateless_current_key(&self.config.prefix);
                         let _ = self
@@ -3471,7 +3641,7 @@ impl StatelessIngestorCore {
                         self.last_manifest_version
                             .fetch_max(next_version, Ordering::AcqRel);
                         return Err(self.attempt_safe_rollback(
-                            seg,
+                            new_segs,
                             &retired_segments_for_rollback,
                             &reason,
                             &format!("manifest v{next_version}"),
@@ -3521,12 +3691,13 @@ impl StatelessIngestorCore {
             if let Some((entry, queue)) = winner {
                 let mut next = base_state;
                 apply_manifest_entry(&mut next, entry, queue);
-                if let Some(seg) = new_seg
-                    && next
-                        .manifest
-                        .segments
-                        .iter()
-                        .any(|s| s.object_key == seg.object_key)
+                if !new_segs.is_empty()
+                    && new_segs.iter().any(|seg| {
+                        next.manifest
+                            .segments
+                            .iter()
+                            .any(|s| s.object_key == seg.object_key)
+                    })
                 {
                     confirmed_losses_only = false;
                 }
@@ -3543,12 +3714,14 @@ impl StatelessIngestorCore {
             }
         }
 
-        if confirmed_losses_only && let Some(seg) = new_seg {
+        if confirmed_losses_only {
             // Every conditional create was refused, and every read-back
             // identified another writer. Failed deletes remain eligible for GC.
-            let _ = self.store.delete(&seg.object_key);
-            if let Some(key) = &seg.tidx_object_key {
-                let _ = self.store.delete(key);
+            for seg in new_segs {
+                let _ = self.store.delete(&seg.object_key);
+                if let Some(key) = &seg.tidx_object_key {
+                    let _ = self.store.delete(key);
+                }
             }
         }
         Err(DbError::Storage(format!(
@@ -4217,11 +4390,14 @@ impl StatelessS3Ingestor {
         Ok(Some(receipt))
     }
 
-    /// Merge old micro-segments into a single compacted `.tseg` + `.tidx` (applying cross-segment
-    /// `SpanLwwKey` deduplication and tombstone suppression/retention), committing atomically via
-    /// optimistic CAS (`ManifestFormat::Full` checkpoint retiring the merged input segment IDs).
+    /// Merge eligible micro-segments into one or more size-bounded `.tseg` + `.tidx` outputs
+    /// (applying cross-segment `SpanLwwKey` deduplication and tombstone suppression/retention),
+    /// committing atomically via optimistic CAS (`ManifestFormat::Full` checkpoint retiring the
+    /// merged input segment IDs).
     ///
-    /// Returns `Ok(None)` if fewer than `min_segments.max(2)` segments are currently active.
+    /// Segments already at the target row or byte cap are skipped so compacted outputs never grow
+    /// unboundedly past the `.tseg` footer section limit. Returns `Ok(None)` if no eligible
+    /// contiguous run of at least `min_segments.max(2)` segments can make compaction progress.
     pub fn compact_segments(&self, min_segments: usize) -> Result<Option<StatelessCompactStats>> {
         ensure_stateless_not_rollback_pinned(self.core.store.as_ref(), &self.core.config.prefix)?;
         let threshold = min_segments.max(2);
@@ -4242,91 +4418,168 @@ impl StatelessS3Ingestor {
             return Ok(None);
         };
 
-        let total_segs = resolved.manifest.segments.len();
+        let all_segs = &resolved.manifest.segments;
+        let total_segs = all_segs.len();
         if total_segs < threshold {
             return Ok(None);
         }
 
-        let take_n = total_segs.min(MAX_COMPACT_INPUT_SEGMENTS);
-        let compacting_all = take_n == total_segs;
-        let candidates = &resolved.manifest.segments[..take_n];
-        let retired_ids: Vec<u64> = candidates.iter().map(|s| s.segment_id).collect();
+        let is_at_target = |s: &StatelessManifestSegment| -> bool {
+            s.row_count >= STATELESS_COMPACT_TARGET_ROWS as u64
+                || s.file_size_bytes >= STATELESS_COMPACT_TARGET_BYTES
+        };
 
-        let mut ranked_spans: Vec<(usize, Span)> = Vec::new();
-        let mut input_rows = 0usize;
-        let mut next_rank = 0usize;
-        for seg_meta in candidates {
-            let placeholder = remote_segment_placeholder(seg_meta.segment_id);
-            let remote_seg = ColumnarSegment::open_remote_with_keyring(
-                placeholder,
-                seg_meta.object_key.clone(),
-                seg_meta.file_size_bytes,
-                Arc::clone(&self.core.store),
-                self.core.key_ring.as_deref().cloned(),
-            )?;
-            let spans = remote_seg.read_all_spans()?;
-            input_rows = input_rows.saturating_add(spans.len());
-            for sp in spans {
-                ranked_spans.push((next_rank, sp));
-                next_rank = next_rank.saturating_add(1);
+        let mut cursor = 0usize;
+        while cursor < total_segs {
+            while cursor < total_segs && is_at_target(&all_segs[cursor]) {
+                cursor += 1;
+            }
+            let run_start = cursor;
+            while cursor < total_segs && !is_at_target(&all_segs[cursor]) {
+                cursor += 1;
+            }
+            let run_end = cursor;
+            if run_end.saturating_sub(run_start) < threshold {
+                continue;
+            }
+
+            let mut batch_start = run_start;
+            while run_end.saturating_sub(batch_start) >= threshold {
+                let mut batch_end = batch_start;
+                let mut est_rows = 0u64;
+                let mut est_bytes = 0u64;
+                while batch_end < run_end
+                    && batch_end.saturating_sub(batch_start) < MAX_COMPACT_INPUT_SEGMENTS
+                {
+                    let seg = &all_segs[batch_end];
+                    let count_so_far = batch_end.saturating_sub(batch_start);
+                    if count_so_far >= threshold
+                        && (est_rows.saturating_add(seg.row_count)
+                            > (STATELESS_COMPACT_TARGET_ROWS as u64).saturating_mul(2)
+                            || est_bytes.saturating_add(seg.file_size_bytes)
+                                > STATELESS_COMPACT_TARGET_BYTES.saturating_mul(2))
+                    {
+                        break;
+                    }
+                    est_rows = est_rows.saturating_add(seg.row_count);
+                    est_bytes = est_bytes.saturating_add(seg.file_size_bytes);
+                    batch_end += 1;
+                }
+
+                let take_n = batch_end.saturating_sub(batch_start);
+                if take_n < threshold {
+                    break;
+                }
+                let candidates = &all_segs[batch_start..batch_end];
+                let compacting_all = take_n == total_segs;
+                let retired_ids: Vec<u64> = candidates.iter().map(|s| s.segment_id).collect();
+
+                let mut ranked_spans: Vec<(usize, Span)> = Vec::new();
+                let mut input_rows = 0usize;
+                let mut next_rank = 0usize;
+                for seg_meta in candidates {
+                    let placeholder = remote_segment_placeholder(seg_meta.segment_id);
+                    let remote_seg = ColumnarSegment::open_remote_with_keyring(
+                        placeholder,
+                        seg_meta.object_key.clone(),
+                        seg_meta.file_size_bytes,
+                        Arc::clone(&self.core.store),
+                        self.core.key_ring.as_deref().cloned(),
+                    )?;
+                    let spans = remote_seg.read_all_spans()?;
+                    input_rows = input_rows.saturating_add(spans.len());
+                    for sp in spans {
+                        ranked_spans.push((next_rank, sp));
+                        next_rank = next_rank.saturating_add(1);
+                    }
+                }
+
+                // Drop winning tombstones ONLY when compacting every active segment; retain
+                // winning tombstones during partial compaction so uncompacted segments never
+                // resurrect deleted rows!
+                let retain_tombstones = !compacting_all;
+                let (output_spans, tombstones_retained) =
+                    dedup_lww_spans(ranked_spans, retain_tombstones);
+                let output_rows = output_spans.len();
+                let span_chunks = split_spans_into_bounded_chunks(&output_spans);
+
+                // Require strict reduction in segment count or row count so repeated passes
+                // always terminate even when highly compressible segments split cleanly.
+                if span_chunks.len() >= candidates.len() && output_rows >= input_rows {
+                    batch_start = batch_end;
+                    continue;
+                }
+
+                let required_base_version = compacting_all.then_some(resolved.manifest.version);
+                let Some((manifest_version, new_segments)) = self.commit_replacements(
+                    candidates,
+                    &span_chunks,
+                    required_base_version,
+                    RetireMode::Queue,
+                )?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(StatelessCompactStats {
+                    manifest_version,
+                    input_segments: take_n,
+                    input_rows,
+                    output_rows,
+                    tombstones_retained,
+                    compacted_segment_key: new_segments.into_iter().next().map(|s| s.object_key),
+                    retired_segment_ids: retired_ids,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn commit_replacements(
+        &self,
+        retired_inputs: &[StatelessManifestSegment],
+        output_chunks: &[&[Span]],
+        required_base_version: Option<u64>,
+        retire_mode: RetireMode,
+    ) -> Result<Option<(u64, Vec<StatelessManifestSegment>)>> {
+        // Compaction and DELETE/erasure rewrites count a failed segment upload or manifest CAS
+        // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner`.
+        // A clean conflict abort (`Ok(None)`) is not an error and is not counted.
+        let mut new_segs: Vec<StatelessManifestSegment> = Vec::with_capacity(output_chunks.len());
+        let mut uploaded_bytes = 0u64;
+        let mut earliest_cas_started: Option<Instant> = None;
+
+        for chunk in output_chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            match self.core.encode_and_upload_segment(chunk) {
+                Ok((seg_entry, _, up_bytes, started)) => {
+                    uploaded_bytes = uploaded_bytes.saturating_add(up_bytes);
+                    earliest_cas_started = Some(match earliest_cas_started {
+                        Some(prev) => prev.min(started),
+                        None => started,
+                    });
+                    new_segs.push(seg_entry);
+                }
+                Err(e) => {
+                    for orphan in &new_segs {
+                        let _ = self.core.store.delete(&orphan.object_key);
+                        if let Some(ref tidx_key) = orphan.tidx_object_key {
+                            let _ = self.core.store.delete(tidx_key);
+                        }
+                    }
+                    self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
             }
         }
 
-        // Drop winning tombstones ONLY when compacting every active segment; retain winning
-        // tombstones during partial compaction so uncompacted segments never resurrect deleted rows!
-        let retain_tombstones = !compacting_all;
-        let (output_spans, tombstones_retained) = dedup_lww_spans(ranked_spans, retain_tombstones);
-        let output_rows = output_spans.len();
-
-        let required_base_version = compacting_all.then_some(resolved.manifest.version);
-        let Some((manifest_version, new_segment)) = self.commit_replacement(
-            candidates,
-            &output_spans,
-            required_base_version,
-            RetireMode::Queue,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(StatelessCompactStats {
-            manifest_version,
-            input_segments: take_n,
-            input_rows,
-            output_rows,
-            tombstones_retained,
-            compacted_segment_key: new_segment.map(|s| s.object_key),
-            retired_segment_ids: retired_ids,
-        }))
-    }
-
-    fn commit_replacement(
-        &self,
-        retired_inputs: &[StatelessManifestSegment],
-        output_spans: &[Span],
-        required_base_version: Option<u64>,
-        retire_mode: RetireMode,
-    ) -> Result<Option<(u64, Option<StatelessManifestSegment>)>> {
-        // Compaction and DELETE/erasure rewrites count a failed segment upload or manifest CAS
-        // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner` (`TRA-346`).
-        // A clean conflict abort (`Ok(None)`) is not an error and is not counted.
-        let (new_seg_opt, uploaded_bytes, cas_started) =
-            if output_spans.is_empty() {
-                (None, 0u64, None)
-            } else {
-                let (seg_entry, _, up_bytes, started) = self
-                    .core
-                    .encode_and_upload_segment(output_spans)
-                    .inspect_err(|_| {
-                        self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
-                    })?;
-                (Some(seg_entry), up_bytes, Some(started))
-            };
         let cas_res = self.core.commit_manifest_change_cas(
-            new_seg_opt.as_ref(),
+            &new_segs,
             retired_inputs,
             true,
             required_base_version,
-            cas_started,
+            earliest_cas_started,
             retire_mode,
         );
         let Some((manifest_version, _)) = cas_res.inspect_err(|_| {
@@ -4334,8 +4587,8 @@ impl StatelessS3Ingestor {
         })?
         else {
             // Cleanly aborted due to concurrent compaction or concurrent flush while dropping
-            // tombstones: confirmed NOT committed -> safe to delete newly uploaded orphan object!
-            if let Some(ref orphan) = new_seg_opt {
+            // tombstones: confirmed NOT committed -> safe to delete newly uploaded orphan objects!
+            for orphan in &new_segs {
                 let _ = self.core.store.delete(&orphan.object_key);
                 if let Some(ref tidx_key) = orphan.tidx_object_key {
                     let _ = self.core.store.delete(tidx_key);
@@ -4351,11 +4604,13 @@ impl StatelessS3Ingestor {
         self.core
             .last_manifest_version
             .fetch_max(manifest_version, Ordering::AcqRel);
-        if new_seg_opt.is_some() {
-            self.core.segments_flushed.fetch_add(1, Ordering::Relaxed);
+        if !new_segs.is_empty() {
+            self.core
+                .segments_flushed
+                .fetch_add(new_segs.len() as u64, Ordering::Relaxed);
         }
 
-        Ok(Some((manifest_version, new_seg_opt)))
+        Ok(Some((manifest_version, new_segs)))
     }
 
     /// Count the inputs actually committed, including any intermediate
@@ -4397,7 +4652,7 @@ impl StatelessS3Ingestor {
         let (version, _) = self
             .core
             .commit_manifest_change_cas_inner(
-                None,
+                &[],
                 &[],
                 &[],
                 &[],
@@ -6986,14 +7241,19 @@ impl StatelessS3ServerEngine {
         &self,
         retired: &[StatelessSegmentMeta],
         spans: &[Span],
-    ) -> Result<Option<StatelessSegmentMeta>> {
+    ) -> Result<Vec<StatelessSegmentMeta>> {
         // Inputs of a delete or erasure rewrite hold the deleted rows, so they are not queued:
         // orphan GC reclaims them by object age, as before the queued format.
+        let chunks: Vec<&[Span]> = if spans.is_empty() {
+            Vec::new()
+        } else {
+            split_spans_into_bounded_chunks(spans)
+        };
         let result = self
             .ingestor
-            .commit_replacement(retired, spans, None, RetireMode::Drop);
+            .commit_replacements(retired, &chunks, None, RetireMode::Drop);
         self.reader.invalidate_poll_ttl();
-        result?.map(|(_, replacement)| replacement).ok_or_else(|| {
+        result?.map(|(_, replacements)| replacements).ok_or_else(|| {
             DbError::Storage("stateless delete input was concurrently replaced; retry".into())
         })
     }
@@ -7072,8 +7332,54 @@ impl StatelessS3ServerEngine {
             return Ok(0);
         };
         let mut segments = manifest.segments;
-        let losers = self.superseded_rows(&segments)?;
+        let mut losers = self.superseded_rows(&segments)?;
+
+        // Identify winning live spans that carry an incomplete partial-update mask so we can
+        // evaluate predicates against their effective merged fields and avoid dropping the base
+        // revisions that surviving partial winners still depend on.
+        let mut partial_winner_keys: HashSet<SpanLwwKey> = HashSet::new();
+        for (i, seg) in segments.iter().enumerate() {
+            for (row, span) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                if !losers[i].contains(row as u32)
+                    && !span.is_lww_deleted()
+                    && span.has_incomplete_partial_mask()
+                {
+                    partial_winner_keys.insert(span.lww_key());
+                }
+            }
+        }
+        let mut merged_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if !partial_winner_keys.is_empty() {
+            let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                HashMap::with_capacity(partial_winner_keys.len());
+            let mut rank = 0u128;
+            for seg in &segments {
+                for span in self.read_spans(seg, None)? {
+                    let key = span.lww_key();
+                    if partial_winner_keys.contains(&key) {
+                        let ver = span.lww_version();
+                        let del = span.is_lww_deleted();
+                        match mergers.get_mut(&key) {
+                            Some(m) => {
+                                m.push(ver, del, rank, span);
+                            }
+                            None => {
+                                mergers.insert(key, SpanLwwMerger::new(ver, del, rank, span));
+                            }
+                        }
+                    }
+                    rank = rank.saturating_add(1);
+                }
+            }
+            for (k, m) in mergers {
+                let (_, _, _, merged) = m.finalize();
+                merged_partials.insert(k, merged);
+            }
+        }
+
         let mut selected = vec![RoaringBitmap32::new(); segments.len()];
+        let mut selected_keys: HashSet<SpanLwwKey> = HashSet::new();
+        let mut matched_loser_keys: HashSet<SpanLwwKey> = HashSet::new();
         let mut removed = 0;
         let mut matched = false;
         for (i, seg) in segments.iter().enumerate() {
@@ -7083,13 +7389,23 @@ impl StatelessS3ServerEngine {
                 if !include_hidden && (loser || tombstone) {
                     continue;
                 }
-                if matches(&mut span)? {
+                let key = span.lww_key();
+                let hit = if !loser && let Some(merged) = merged_partials.get(&key) {
+                    let mut effective = merged.clone();
+                    matches(&mut effective)?
+                } else {
+                    matches(&mut span)?
+                };
+                if hit {
                     matched = true;
                     // The first rewrite pass drops losers. Only remap actual
                     // winners by key or a matching loser could delete a survivor.
                     if !loser {
                         selected[i].insert(row as u32);
+                        selected_keys.insert(key);
                         removed += usize::from(!tombstone);
+                    } else {
+                        matched_loser_keys.insert(key);
                     }
                 }
             }
@@ -7098,49 +7414,159 @@ impl StatelessS3ServerEngine {
             return Ok(0);
         }
         before_commit()?;
+
+        // Surviving partial winners must keep their base revisions intact unless an
+        // `include_hidden` erasure explicitly matched a base revision of that key; in that case,
+        // materialize the complete merged winner first so retiring the base revision preserves
+        // all non-overridden fields.
+        let mut surviving_partial_keys: HashSet<SpanLwwKey> = partial_winner_keys
+            .difference(&selected_keys)
+            .cloned()
+            .collect();
+        let materialize_keys: HashSet<SpanLwwKey> = surviving_partial_keys
+            .intersection(&matched_loser_keys)
+            .cloned()
+            .collect();
+        if !materialize_keys.is_empty() {
+            let mut any_materialized = false;
+            let mut next_segments: Vec<StatelessSegmentMeta> = Vec::with_capacity(segments.len());
+            let mut next_selected: Vec<RoaringBitmap32> = Vec::with_capacity(selected.len());
+            let mut deferred_remaps: Vec<(Range<usize>, HashSet<SpanLwwKey>)> = Vec::new();
+            for ((seg, sel), seg_losers) in segments.into_iter().zip(selected).zip(losers.iter()) {
+                let mut spans = self.read_spans(&seg, None)?;
+                let mut keys_to_remap = HashSet::new();
+                let mut touched = false;
+                for (row, sp) in spans.iter_mut().enumerate() {
+                    if sel.contains(row as u32) {
+                        keys_to_remap.insert(sp.lww_key());
+                    }
+                    if !seg_losers.contains(row as u32) {
+                        let k = sp.lww_key();
+                        if materialize_keys.contains(&k)
+                            && let Some(merged) = merged_partials.get(&k)
+                        {
+                            *sp = merged.clone();
+                            touched = true;
+                        }
+                    }
+                }
+                if !touched {
+                    next_segments.push(seg);
+                    next_selected.push(sel);
+                    continue;
+                }
+                any_materialized = true;
+                let replacements =
+                    self.commit_filtered_segments(std::slice::from_ref(&seg), &spans)?;
+                if replacements.is_empty() {
+                    return Err(DbError::Storage(
+                        "missing stateless materialized partial winners".into(),
+                    ));
+                }
+                let rep_start = next_segments.len();
+                for rep in replacements {
+                    next_segments.push(rep);
+                    next_selected.push(RoaringBitmap32::new());
+                }
+                let rep_end = next_segments.len();
+                if !keys_to_remap.is_empty() {
+                    deferred_remaps.push((rep_start..rep_end, keys_to_remap));
+                }
+            }
+            segments = next_segments;
+            selected = next_selected;
+            if any_materialized {
+                losers = self.superseded_rows(&segments)?;
+                // Defer Pass-1 winner remapping until `losers` is recomputed across the split
+                // replacements so an earlier superseded copy in `rep0` never steals selection from
+                // the actual winning row in `rep1`.
+                for (rep_range, mut keys_to_remap) in deferred_remaps {
+                    for seg_idx in rep_range {
+                        if keys_to_remap.is_empty() {
+                            break;
+                        }
+                        for (row, sp) in self.read_spans(&segments[seg_idx], None)?.into_iter().enumerate() {
+                            if losers[seg_idx].contains(row as u32) {
+                                continue;
+                            }
+                            if keys_to_remap.remove(&sp.lww_key()) {
+                                selected[seg_idx].insert(row as u32);
+                            }
+                        }
+                    }
+                    if !keys_to_remap.is_empty() {
+                        return Err(DbError::Storage("lost stateless delete winners".into()));
+                    }
+                }
+                for k in &materialize_keys {
+                    surviving_partial_keys.remove(k);
+                }
+            }
+        }
+
         // Inputs left with no rows are retired together, one commit per pass.
         let mut retired: Vec<StatelessSegmentMeta> = Vec::new();
         // Retire superseded versions before deleting any winners. Even a crash
         // between commits must not expose an older copy in another segment.
-        for (i, skip) in losers.into_iter().enumerate() {
+        let mut next_segments: Vec<StatelessSegmentMeta> = Vec::with_capacity(segments.len());
+        let mut next_selected: Vec<RoaringBitmap32> = Vec::with_capacity(selected.len());
+        for ((seg, sel), skip) in segments.into_iter().zip(selected).zip(losers) {
             if skip.is_empty() {
+                next_segments.push(seg);
+                next_selected.push(sel);
                 continue;
             }
-            let mut spans = self.read_spans(&segments[i], None)?;
+            let mut spans = self.read_spans(&seg, None)?;
             let mut keys = HashSet::new();
+            let mut dropped_any = false;
             let mut row = 0;
             spans.retain(|sp| {
-                if selected[i].contains(row) {
+                if sel.contains(row) {
                     keys.insert(sp.lww_key());
                 }
-                let keep = !skip.contains(row);
+                let drop_row =
+                    skip.contains(row) && !surviving_partial_keys.contains(&sp.lww_key());
                 row += 1;
-                keep
+                if drop_row {
+                    dropped_any = true;
+                }
+                !drop_row
             });
-            if spans.is_empty() {
-                // Only superseded rows, so no selected winner needs remapping.
-                retired.push(segments[i].clone());
+            if !dropped_any {
+                next_segments.push(seg);
+                next_selected.push(sel);
                 continue;
             }
-            let replacement =
-                self.commit_filtered_segments(std::slice::from_ref(&segments[i]), &spans)?;
-            if !keys.is_empty() {
-                // Segment encoding sorts rows; remap the already evaluated
-                // predicate rather than evaluating it again after a mutation.
-                segments[i] = replacement.ok_or_else(|| {
-                    DbError::Storage("missing stateless delete winners".into())
-                })?;
-                selected[i] = RoaringBitmap32::new();
-                for (row, sp) in self.read_spans(&segments[i], None)?.into_iter().enumerate() {
-                    if keys.remove(&sp.lww_key()) {
-                        selected[i].insert(row as u32);
+            if spans.is_empty() {
+                // Only superseded rows, so no selected winner needs remapping.
+                retired.push(seg);
+                continue;
+            }
+            let replacements =
+                self.commit_filtered_segments(std::slice::from_ref(&seg), &spans)?;
+            if !keys.is_empty() && replacements.is_empty() {
+                return Err(DbError::Storage("missing stateless delete winners".into()));
+            }
+            for rep in replacements {
+                let mut rep_sel = RoaringBitmap32::new();
+                if !keys.is_empty() {
+                    // Segment encoding sorts rows; remap the already evaluated
+                    // predicate rather than evaluating it again after a mutation.
+                    for (row, sp) in self.read_spans(&rep, None)?.into_iter().enumerate() {
+                        if keys.remove(&sp.lww_key()) {
+                            rep_sel.insert(row as u32);
+                        }
                     }
                 }
-                if !keys.is_empty() {
-                    return Err(DbError::Storage("lost stateless delete winners".into()));
-                }
+                next_segments.push(rep);
+                next_selected.push(rep_sel);
+            }
+            if !keys.is_empty() {
+                return Err(DbError::Storage("lost stateless delete winners".into()));
             }
         }
+        segments = next_segments;
+        selected = next_selected;
         // Still before deleting any winner.
         if !retired.is_empty() {
             let _ = self.commit_filtered_segments(&retired, &[])?;
@@ -7839,6 +8265,7 @@ mod tests {
             retired_at_ns: 2_000 * 1_000_000_000,
             retired_at_version: 4,
             replaced_by: Some("p/stateless_segments/seg_8.tseg".into()),
+            replaced_by_keys: Vec::new(),
         };
         assert_eq!(retired_at_secs(&entry, Some(Some(3_000))), Some(3_000));
         assert_eq!(retired_at_secs(&entry, Some(Some(1_000))), Some(2_000));
@@ -9289,5 +9716,533 @@ mod tests {
         assert_eq!(all.len(), 2);
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_stateless_compaction_splits_large_row_counts_into_bounded_segments() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_stateless_bounded_compact_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            max_batch_spans: 100_000,
+            max_batch_bytes: 256 * 1024 * 1024,
+            max_retry_bytes: 512 * 1024 * 1024,
+            flush_interval_ms: 60_000,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 64 * 1024 * 1024,
+            prefix: "bounded-compact-test".into(),
+            durability: StatelessDurability::Async,
+            ..StatelessS3Config::default()
+        };
+
+        // Positive control: small segment set (200 rows across 4 segments) compacts to 1 segment.
+        let ctrl_cfg = StatelessS3Config {
+            prefix: "bounded-compact-ctrl".into(),
+            ..cfg.clone()
+        };
+        let ctrl_ingestor = StatelessS3Ingestor::new(Arc::clone(&store), ctrl_cfg.clone());
+        for seg_idx in 0..4u64 {
+            let batch: Vec<Span> = (0..50u64)
+                .map(|i| make_span(1_000_000 + seg_idx * 1_000 + i, "gpt-4o"))
+                .collect();
+            ctrl_ingestor.ingest_spans(batch).unwrap();
+            ctrl_ingestor.flush_now().unwrap();
+        }
+        ctrl_ingestor.compact_until_idle().unwrap();
+        let ctrl_manifest =
+            load_latest_stateless_manifest(store.as_ref(), &ctrl_cfg.prefix, 0)
+                .unwrap()
+                .expect("control manifest");
+        assert_eq!(ctrl_manifest.segments.len(), 1);
+        assert_eq!(ctrl_manifest.segments[0].row_count, 200);
+
+        // Large prefix: 300,000 live spans across 6 segments (> 262,144 row target cap).
+        // Compaction must split outputs into bounded readable segments instead of merging
+        // every span into a single unbounded .tseg.
+        let ingestor = StatelessS3Ingestor::new(Arc::clone(&store), cfg.clone());
+        let total_rows = 300_000usize;
+        let per_seg = 50_000usize;
+        for seg_idx in 0..(total_rows / per_seg) {
+            let mut batch = Vec::with_capacity(per_seg);
+            for i in 0..per_seg {
+                let ts = 1_700_000_000_000_000_000u64 + (seg_idx * per_seg + i) as u64;
+                batch.push(make_span(ts, "gpt-4o"));
+            }
+            ingestor.ingest_spans(batch).unwrap();
+            ingestor.flush_now().unwrap();
+        }
+
+        ingestor.compact_until_idle().unwrap();
+        let manifest = load_latest_stateless_manifest(store.as_ref(), &cfg.prefix, 0)
+            .unwrap()
+            .expect("compacted manifest");
+        assert!(
+            manifest.segments.len() >= 2,
+            "300,000 rows must be split into multiple bounded segments, got {} segment(s)",
+            manifest.segments.len()
+        );
+        let max_rows_per_seg = 262_144u64;
+        let mut sum_rows = 0u64;
+        for seg in &manifest.segments {
+            assert!(
+                seg.row_count <= max_rows_per_seg,
+                "compacted segment {} has {} rows, exceeding cap {}",
+                seg.segment_id,
+                seg.row_count,
+                max_rows_per_seg
+            );
+            sum_rows += seg.row_count;
+            let remote = ColumnarSegment::open_remote_with_keyring(
+                remote_segment_placeholder(seg.segment_id),
+                seg.object_key.clone(),
+                seg.file_size_bytes,
+                Arc::clone(&store),
+                None,
+            )
+            .expect("every compacted segment must open cleanly");
+            assert_eq!(remote.zonemap.row_count as u64, seg.row_count);
+        }
+        assert_eq!(sum_rows, total_rows as u64);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_stateless_rewrite_matching_spans_handles_multi_chunk_split_and_json_sizing() {
+        use crate::model::span::PartialSpanMask;
+        use std::collections::BTreeSet;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_stateless_multichunk_rewrite_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            max_batch_spans: 10_000,
+            max_batch_bytes: 512 * 1024 * 1024,
+            max_retry_bytes: 512 * 1024 * 1024,
+            flush_interval_ms: 60_000,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 64 * 1024 * 1024,
+            prefix: "multichunk-rewrite-test".into(),
+            durability: StatelessDurability::Async,
+            ..StatelessS3Config::default()
+        };
+        let engine = StatelessS3ServerEngine::new(Arc::clone(&store), cfg.clone(), None).unwrap();
+
+        // Build 265 spans each holding a 512 KiB nested JSON object attribute (~135 MiB total >
+        // 128 MiB STATELESS_COMPACT_TARGET_BYTES) so `split_spans_into_bounded_chunks` (using
+        // `estimate_span_bytes`) must split any rewrite of this single segment into >= 2 chunks.
+        let big_payload = "p".repeat(512 * 1024);
+        let make_nested_json_span = |ts: u64, user_id: &str| -> Span {
+            let mut sp = make_span(ts, "gpt-4o");
+            sp.user_id = user_id.into();
+            let mut inner = BTreeMap::new();
+            inner.insert("blob".into(), JsonValue::String(big_payload.clone()));
+            sp.attributes
+                .insert("nested_payload".into(), JsonValue::Object(inner));
+            sp
+        };
+
+        // Verify JSON object size accounting directly splits into >= 2 chunks.
+        let mut seg0_spans: Vec<Span> = Vec::with_capacity(266);
+        for i in 0..265u64 {
+            // Put matching winners at BOTH the low and high ends of the segment so they land
+            // across different bounded chunks when split.
+            let user = if !(10..255).contains(&i) {
+                "erase_target"
+            } else {
+                "keep_user"
+            };
+            seg0_spans.push(make_nested_json_span(1_700_000_000_000_000_000 + i, user));
+        }
+        assert!(
+            split_spans_into_bounded_chunks(&seg0_spans).len() >= 2,
+            "nested JSON object spans totaling > 128 MiB must split into >= 2 bounded chunks"
+        );
+
+        // Pick one span in seg0 to supersede in seg1 (forces Pass 2 loser-removal rewrite on seg0).
+        let superseded_tid = seg0_spans[100].trace_id;
+        let superseded_sid = seg0_spans[100].span_id;
+        seg0_spans[100]
+            .attributes
+            .insert("_version".into(), JsonValue::Int(1));
+
+        // Add a partial-update winner in seg0 whose base revision in seg1 matches `include_hidden`
+        // (forces Pass 1 materialization rewrite on seg0 as well).
+        let partial_tid = TraceId::new_random();
+        let partial_sid = SpanId::new_random();
+        let mut partial_base = make_span(1_700_000_000_000_000_500, "gpt-4o");
+        partial_base.trace_id = partial_tid;
+        partial_base.span_id = partial_sid;
+        partial_base.user_id = "erase_target".into();
+        partial_base.name = "preserved_base_name".into();
+        partial_base.status_message = "old_status".into();
+        partial_base
+            .attributes
+            .insert("_version".into(), JsonValue::Int(1));
+
+        let mut partial_winner = make_nested_json_span(1_700_000_000_000_000_501, "keep_user");
+        partial_winner.trace_id = partial_tid;
+        partial_winner.span_id = partial_sid;
+        partial_winner.name = String::new();
+        partial_winner.status_message = "updated_status".into();
+        partial_winner
+            .attributes
+            .insert("_version".into(), JsonValue::Int(2));
+        partial_winner.set_partial_mask(Some(&PartialSpanMask {
+            present: PartialSpanMask::BIT_USER_ID | PartialSpanMask::BIT_STATUS_MESSAGE,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        }));
+
+        // Flush base revision first (seg 0), then the oversized segment with winners + partial
+        // winner + superseded revision (seg 1), then the newer winner for span 100 (seg 2).
+        engine.ingest(vec![partial_base]).unwrap();
+        engine.flush().unwrap();
+
+        seg0_spans.push(partial_winner);
+        engine.ingest(seg0_spans).unwrap();
+        engine.flush().unwrap();
+
+        let mut newer_100 = make_span(1_700_000_000_000_000_999, "gpt-4o");
+        newer_100.trace_id = superseded_tid;
+        newer_100.span_id = superseded_sid;
+        newer_100.user_id = "keep_user".into();
+        newer_100
+            .attributes
+            .insert("_version".into(), JsonValue::Int(2));
+        engine.ingest(vec![newer_100]).unwrap();
+        engine.flush().unwrap();
+
+        // Execute erasure matching `user_id == "erase_target"` across both materialization,
+        // loser-removal, and multi-chunk winner deletion passes.
+        let removed = engine
+            .delete_spans_matching(
+                |sp| Ok(sp.user_id == "erase_target"),
+                || Ok(()),
+            )
+            .expect("multi-chunk rewrite_matching_spans must succeed");
+        assert_eq!(
+            removed, 20,
+            "all 20 matching winners across both bounded chunks must be erased"
+        );
+
+        let manifest = load_latest_stateless_manifest(store.as_ref(), &cfg.prefix, 0)
+            .unwrap()
+            .expect("manifest after rewrite");
+        assert!(
+            manifest.segments.len() >= 2,
+            "rewritten oversized segment must remain split across >= 2 bounded segments"
+        );
+
+        let remaining_live = engine.reader.scan_all().unwrap();
+        assert!(
+            remaining_live.iter().all(|sp| sp.user_id != "erase_target"),
+            "zero spans for erase_target may survive in any rewritten chunk"
+        );
+        // 265 - 20 erased + 1 partial winner = 246 live spans (span 100 deduplicated to newer_100).
+        assert_eq!(remaining_live.len(), 246);
+        let materialized = remaining_live
+            .iter()
+            .find(|sp| sp.trace_id == partial_tid && sp.span_id == partial_sid)
+            .expect("materialized partial winner must survive");
+        assert_eq!(materialized.name, "preserved_base_name");
+        assert_eq!(materialized.status_message, "updated_status");
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_stateless_pass1_materialization_split_never_maps_loser_as_winner() {
+        use crate::model::span::PartialSpanMask;
+        use std::collections::BTreeSet;
+
+        // Reusable 2 MiB compressible status payload so ~66 spans cross the 128 MiB
+        // `STATELESS_COMPACT_TARGET_BYTES` split boundary quickly without JSON overhead.
+        let big_msg = "a".repeat(2 * 1024 * 1024);
+
+        // Run both Subcase A (rep0 has loser K_v1 plus surviving spans) and Subcase B
+        // (rep0 has ONLY losers including K_v1, so Pass 2 retires rep0 while K_v2 is in rep1).
+        for (subcase, rep0_has_survivors) in [("subcase_a_mixed_rep0", true), ("subcase_b_loser_only_rep0", false)] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let cache_dir = std::env::temp_dir().join(format!(
+                "tdb_stateless_pass1_split_{subcase}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let cfg = StatelessS3Config {
+                max_batch_spans: 10_000,
+                max_batch_bytes: 512 * 1024 * 1024,
+                max_retry_bytes: 512 * 1024 * 1024,
+                flush_interval_ms: 60_000,
+                local_cache_dir: cache_dir.clone(),
+                max_cache_bytes: 64 * 1024 * 1024,
+                prefix: format!("pass1-split-{subcase}"),
+                durability: StatelessDurability::Async,
+                ..StatelessS3Config::default()
+            };
+            let engine = StatelessS3ServerEngine::new(Arc::clone(&store), cfg, None).unwrap();
+
+            // Base revision of partial winner P in seg 0, matching erasure predicate.
+            let partial_tid = TraceId::new_random();
+            let partial_sid = SpanId::new_random();
+            let mut p_v1 = make_span(1_700_000_000_000_000_000, "gpt-4o");
+            p_v1.trace_id = partial_tid;
+            p_v1.span_id = partial_sid;
+            p_v1.user_id = "erase_target".into();
+            p_v1.name = format!("base_name_{subcase}");
+            p_v1.status_message = "old_status".into();
+            p_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+            engine.ingest(vec![p_v1]).unwrap();
+            engine.flush().unwrap();
+
+            // Key K has BOTH its superseded loser K_v1 (at earliest ts, landing in rep0)
+            // AND its selected winner K_v2 (at latest ts, landing in rep1) inside seg 1
+            // alongside partial winner P_v2 (forcing Pass-1 materialization split on seg 1).
+            let k_tid = TraceId::new_random();
+            let k_sid = SpanId::new_random();
+            let mut k_v1 = make_span(1_700_000_000_000_000_001, "gpt-4o");
+            k_v1.trace_id = k_tid;
+            k_v1.span_id = k_sid;
+            k_v1.user_id = "keep_user".into();
+            k_v1.status_message = big_msg.clone();
+            k_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+
+            let mut seg1_spans: Vec<Span> = Vec::with_capacity(68);
+            seg1_spans.push(k_v1);
+
+            let mut filler_winners: Vec<Span> = Vec::new();
+            for i in 0..65u64 {
+                let mut sp = make_span(1_700_000_000_000_000_002 + i, "gpt-4o");
+                sp.user_id = "keep_user".into();
+                sp.status_message = big_msg.clone();
+                if !rep0_has_survivors {
+                    // Supersede every filler span in seg 2 so rep0 holds 100% losers.
+                    sp.attributes.insert("_version".into(), JsonValue::Int(1));
+                    let mut win = make_span(1_700_000_000_000_001_000 + i, "gpt-4o");
+                    win.trace_id = sp.trace_id;
+                    win.span_id = sp.span_id;
+                    win.user_id = "keep_user".into();
+                    win.status_message = format!("filler_winner_{i}");
+                    win.attributes.insert("_version".into(), JsonValue::Int(2));
+                    filler_winners.push(win);
+                }
+                seg1_spans.push(sp);
+            }
+
+            let mut k_v2 = make_span(1_700_000_000_000_000_500, "gpt-4o");
+            k_v2.trace_id = k_tid;
+            k_v2.span_id = k_sid;
+            k_v2.user_id = "erase_target".into();
+            k_v2.status_message = "k_winner_to_erase".into();
+            k_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+            seg1_spans.push(k_v2);
+
+            let mut p_v2 = make_span(1_700_000_000_000_000_501, "gpt-4o");
+            p_v2.trace_id = partial_tid;
+            p_v2.span_id = partial_sid;
+            p_v2.user_id = "keep_user".into();
+            p_v2.name = String::new();
+            p_v2.status_message = format!("updated_partial_{subcase}");
+            p_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+            p_v2.set_partial_mask(Some(&PartialSpanMask {
+                present: PartialSpanMask::BIT_USER_ID | PartialSpanMask::BIT_STATUS_MESSAGE,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            }));
+            seg1_spans.push(p_v2);
+
+            // Prove deterministically that Pass-1 split places K_v1 in chunks[0] and K_v2 in chunks[1].
+            let chunks = split_spans_into_bounded_chunks(&seg1_spans);
+            assert!(chunks.len() >= 2, "{subcase}: expected >= 2 bounded chunks");
+            assert!(
+                chunks[0]
+                    .iter()
+                    .any(|s| s.trace_id == k_tid && s.span_id == k_sid && s.user_id == "keep_user"),
+                "{subcase}: chunks[0] must contain loser K_v1"
+            );
+            assert!(
+                chunks[1..]
+                    .iter()
+                    .flat_map(|c| c.iter())
+                    .any(|s| s.trace_id == k_tid && s.span_id == k_sid && s.user_id == "erase_target"),
+                "{subcase}: later replacement chunk must contain selected winner K_v2"
+            );
+
+            engine.ingest(seg1_spans).unwrap();
+            engine.flush().unwrap();
+            if !filler_winners.is_empty() {
+                engine.ingest(filler_winners).unwrap();
+                engine.flush().unwrap();
+            }
+
+            let removed = engine
+                .delete_spans_matching(|sp| Ok(sp.user_id == "erase_target"), || Ok(()))
+                .unwrap_or_else(|e| panic!("{subcase}: delete_spans_matching failed: {e}"));
+            assert_eq!(removed, 1, "{subcase}: winner K_v2 must be counted as removed");
+
+            let live = engine.reader.scan_all().unwrap();
+            assert!(
+                live.iter().all(|sp| sp.user_id != "erase_target"),
+                "{subcase}: K_v2 must not survive erasure"
+            );
+            assert!(
+                live.iter()
+                    .all(|sp| !(sp.trace_id == k_tid && sp.span_id == k_sid)),
+                "{subcase}: neither K_v1 nor K_v2 may remain live"
+            );
+            // 65 surviving filler spans + 1 materialized partial winner P_v2 = 66 live spans.
+            assert_eq!(live.len(), 66, "{subcase}: unexpected live span count");
+            let mat = live
+                .iter()
+                .find(|sp| sp.trace_id == partial_tid && sp.span_id == partial_sid)
+                .expect("materialized partial winner P_v2 must survive");
+            assert_eq!(mat.name, format!("base_name_{subcase}"));
+            assert_eq!(mat.status_message, format!("updated_partial_{subcase}"));
+
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+    }
+
+    #[test]
+    fn test_retired_queue_tracks_and_restores_all_multi_output_compaction_keys() {
+        let make_meta = |id: u64, key: &str| -> StatelessManifestSegment {
+            StatelessManifestSegment::from_json(
+                &json::parse(&format!(
+                    r#"{{"segment_id":{id},"object_key":"{key}","file_size_bytes":16}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let in1 = make_meta(1, "p/stateless_segments/in1.tseg");
+        let in2 = make_meta(2, "p/stateless_segments/in2.tseg");
+        let out1 = make_meta(10, "p/stateless_segments/out1.tseg");
+        let out2 = make_meta(11, "p/stateless_segments/out2.tseg");
+        let out3 = make_meta(12, "p/stateless_segments/out3.tseg");
+
+        // 1. Round-trip serialization of multi-output `replaced_by_keys` and legacy `replaced_by`.
+        let multi_entry = RetiredSegmentEntry {
+            segment: in1.clone(),
+            retired_at_ns: 1_000_000_000,
+            retired_at_version: 5,
+            replaced_by: Some(out1.object_key.clone()),
+            replaced_by_keys: vec![out1.object_key.clone(), out2.object_key.clone()],
+        };
+        let decoded_multi = RetiredSegmentEntry::from_json(&multi_entry.to_json()).unwrap();
+        assert_eq!(decoded_multi, multi_entry);
+        assert_eq!(
+            decoded_multi.replacement_keys(),
+            vec![out1.object_key.clone(), out2.object_key.clone()]
+        );
+
+        let legacy_json = json::parse(
+            r#"{"segment":{"segment_id":1,"object_key":"p/stateless_segments/in1.tseg","file_size_bytes":16},"retired_at_ns":1000,"retired_at_version":5,"replaced_by":"p/stateless_segments/out1.tseg"}"#,
+        )
+        .unwrap();
+        let decoded_legacy = RetiredSegmentEntry::from_json(&legacy_json).unwrap();
+        assert_eq!(
+            decoded_legacy.replacement_keys(),
+            vec![out1.object_key.clone()]
+        );
+
+        let make_base = |segs: Vec<StatelessManifestSegment>| -> ResolvedManifestState {
+            let entry1 = RetiredSegmentEntry {
+                segment: in1.clone(),
+                retired_at_ns: 1_000_000_000,
+                retired_at_version: 5,
+                replaced_by: Some(out1.object_key.clone()),
+                replaced_by_keys: vec![out1.object_key.clone(), out2.object_key.clone()],
+            };
+            let entry2 = RetiredSegmentEntry {
+                segment: in2.clone(),
+                retired_at_ns: 1_000_000_000,
+                retired_at_version: 5,
+                replaced_by: Some(out1.object_key.clone()),
+                replaced_by_keys: vec![out1.object_key.clone(), out2.object_key.clone()],
+            };
+            ResolvedManifestState {
+                manifest: StatelessManifest {
+                    version: 5,
+                    parent_version: 4,
+                    created_ns: 1_000_000_000,
+                    writer_pod_id: "pod-test".into(),
+                    commit_nonce: "nonce-5".into(),
+                    segments: segs,
+                },
+                last_full_version: 5,
+                retired_queue: Some(Arc::new(RetiredSegmentQueue {
+                    gc_grace_secs: 60,
+                    entries: vec![entry1, entry2],
+                })),
+            }
+        };
+        let expired: HashSet<(u64, u64)> = [(1, 5), (2, 5)].into_iter().collect();
+
+        // 2. Case A: O2 missing while O1 exists -> MUST NOT delete retired inputs; MUST remove
+        // BOTH O1 and O2 and restore in1, in2 atomically.
+        {
+            let store = InMemoryObjectStore::new();
+            store.put(&in1.object_key, b"in1").unwrap();
+            store.put(&in2.object_key, b"in2").unwrap();
+            store.put(&out1.object_key, b"out1").unwrap();
+            let base = make_base(vec![out1.clone(), out2.clone()]);
+            let change = plan_retired_queue_change(&store, &base, &expired).unwrap();
+            assert!(change.deleted.is_empty(), "must not delete retired inputs when O2 is missing");
+            assert_eq!(change.restored, 2);
+            let live_ids: Vec<u64> = change.segments.iter().map(|s| s.segment_id).collect();
+            assert_eq!(live_ids, vec![1, 2], "both O1 and O2 must be removed and replaced by in1, in2");
+        }
+
+        // 3. Case B: O1 missing while O2 exists -> MUST remove BOTH O1 and O2 and restore in1, in2
+        // (no leftover O2 causing row duplication).
+        {
+            let store = InMemoryObjectStore::new();
+            store.put(&in1.object_key, b"in1").unwrap();
+            store.put(&in2.object_key, b"in2").unwrap();
+            store.put(&out2.object_key, b"out2").unwrap();
+            let base = make_base(vec![out1.clone(), out2.clone()]);
+            let change = plan_retired_queue_change(&store, &base, &expired).unwrap();
+            assert!(change.deleted.is_empty());
+            assert_eq!(change.restored, 2);
+            let live_ids: Vec<u64> = change.segments.iter().map(|s| s.segment_id).collect();
+            assert_eq!(live_ids, vec![1, 2], "O2 must not remain live alongside restored inputs");
+        }
+
+        // 4. Case C: O1 re-compacted away into O3 while O2 is still live and missing -> MUST still
+        // check O2 and MUST NOT delete retired inputs.
+        {
+            let store = InMemoryObjectStore::new();
+            store.put(&in1.object_key, b"in1").unwrap();
+            store.put(&in2.object_key, b"in2").unwrap();
+            store.put(&out3.object_key, b"out3").unwrap();
+            let base = make_base(vec![out3.clone(), out2.clone()]);
+            let change = plan_retired_queue_change(&store, &base, &expired).unwrap();
+            assert!(
+                change.deleted.is_empty(),
+                "must not delete retired inputs when O2 is still live and missing even if O1 was replaced"
+            );
+            assert_eq!(change.restored, 2);
+            let live_ids: Vec<u64> = change.segments.iter().map(|s| s.segment_id).collect();
+            assert_eq!(live_ids, vec![12, 1, 2]);
+        }
+
+        // 5. Positive control: both O1 and O2 exist -> expired inputs are cleanly deleted.
+        {
+            let store = InMemoryObjectStore::new();
+            store.put(&in1.object_key, b"in1").unwrap();
+            store.put(&in2.object_key, b"in2").unwrap();
+            store.put(&out1.object_key, b"out1").unwrap();
+            store.put(&out2.object_key, b"out2").unwrap();
+            let base = make_base(vec![out1.clone(), out2.clone()]);
+            let change = plan_retired_queue_change(&store, &base, &expired).unwrap();
+            assert_eq!(change.restored, 0);
+            assert_eq!(change.deleted.len(), 2);
+            let live_ids: Vec<u64> = change.segments.iter().map(|s| s.segment_id).collect();
+            assert_eq!(live_ids, vec![10, 11]);
+        }
     }
 }
